@@ -1627,3 +1627,29 @@ Privacy scan: `privacy-scan: clean (origin/main..HEAD)`
 Not done:
 - **Not pushed to `origin/main`**; Windows CI has not run on `09319ad..HEAD`.
 - **Stage 2 real-environment acceptance (`V1`–`V5`) not started**: all Stage 1 checks used offline fakes/mocks, local bare repos, and Playwright.
+
+## Pre-acceptance post-CI audit fixes (Seatbelt proxy SBPL + Hub::close Worker drain + Windows skill link pruning)
+
+Commits:
+- `3bf2c75` `fix: harden seatbelt proxy sbpl, wait for cancelled workers on shutdown, and prune stale skill links`
+
+Tests:
+- Previous `main@4b61129` passed GitHub Actions dual-platform CI (`macos-latest` and `windows-latest`, run `46140304454`).
+- On `3bf2c75`:
+  - `cargo fmt --all -- --check`: clean.
+  - `cargo clippy --locked --workspace --all-targets -- -D warnings`: clean.
+  - `cargo test --locked --workspace`: **224 passed, 0 failed, 0 ignored** across 28 test suites (including `seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile` validated with `/usr/bin/sandbox-exec`, `prepare_isolated_home_links_only_credentials_and_skills`, and `hub_close_cancels_active_workers_and_waits_for_settlement`).
+
+Hand check:
+- Offline Rust test suite + real `/usr/bin/sandbox-exec` SBPL syntax check on macOS; Stage 2 real-environment acceptance (`V1`–`V5`) remains next.
+
+Issues:
+- None opened in `PLAN-ISSUES.md`. `docs/superpowers/reviews/` remains untracked per user instruction.
+
+Cleanup:
+- All test servers, barriers, and listeners closed; no background daemon or fake agent left running.
+
+Privacy scan: pending pre-push check.
+
+Not done:
+- **Stage 2 real-environment acceptance (`V1`–`V5`) not started**: ready to run on real Mac + real vendor CLIs + real GitHub + Tailscale Serve + phone.
