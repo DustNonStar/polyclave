@@ -108,7 +108,9 @@ impl MacosSeatbeltIsolation {
             if ip.is_loopback() {
                 return Some(format!("(remote tcp \"localhost:{port}\")"));
             }
-            return Some(format!("(remote tcp \"{ip}:{port}\")"));
+            return Some(format!(
+                "(require-all (remote tcp \"*:{port}\") (require-not (remote ip \"localhost:*\")))"
+            ));
         }
         if !host
             .bytes()
@@ -116,7 +118,9 @@ impl MacosSeatbeltIsolation {
         {
             return None;
         }
-        Some(format!("(remote tcp \"*:{port}\")"))
+        Some(format!(
+            "(require-all (remote tcp \"*:{port}\") (require-not (remote ip \"localhost:*\")))"
+        ))
     }
 
     fn escape_sbpl_path(path: &Path) -> Result<String, Error> {

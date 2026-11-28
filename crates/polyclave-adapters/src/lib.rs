@@ -168,6 +168,21 @@ pub fn prepare_isolated_home_from(
     Ok(isolated)
 }
 
+fn normalize_link_target(target: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = target.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    target.to_path_buf()
+}
+
 fn sync_isolated_skills_dir(src_skills: &Path, dst_skills: &Path) -> Result<(), Error> {
     let src_real = if src_skills.is_dir() {
         Some(canonical_real_path(src_skills)?)
@@ -182,7 +197,8 @@ fn sync_isolated_skills_dir(src_skills: &Path, dst_skills: &Path) -> Result<(), 
             };
             if meta.file_type().is_symlink() {
                 let points_into_src = src_real.as_ref().is_some_and(|root| {
-                    std::fs::read_link(&path).is_ok_and(|target| target.starts_with(root))
+                    std::fs::read_link(&path)
+                        .is_ok_and(|target| normalize_link_target(&target).starts_with(root))
                 });
                 let still_exists = src_real
                     .as_ref()

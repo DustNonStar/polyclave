@@ -1300,6 +1300,8 @@ impl Hub {
                 }
             }
         }
+        let runner = self.runner.clone();
+        let _ = tokio::task::spawn_blocking(move || runner.wait_idle(Duration::from_secs(3))).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         {
             let active = self.lifecycle.sessions.lock().unwrap();

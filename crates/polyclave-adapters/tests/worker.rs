@@ -209,6 +209,22 @@ fn prepare_isolated_home_links_only_credentials_and_skills() {
         .file_type()
         .is_symlink());
     assert!(!claude_iso.join("settings.json").exists());
+
+    // Removing a skill from source removes its isolated link while preserving host-managed skills.
+    let src_skill = src_claude.join("skills").join("from-user");
+    let host_skill = claude_iso.join("skills").join("host-managed");
+    std::fs::create_dir_all(&src_skill).unwrap();
+    std::fs::create_dir_all(&host_skill).unwrap();
+    prepare_isolated_home_from(&state, Vendor::Claude, Some(&src_claude)).unwrap();
+    assert!(claude_iso.join("skills").join("from-user").exists());
+    std::fs::remove_dir_all(&src_skill).unwrap();
+    prepare_isolated_home_from(&state, Vendor::Claude, Some(&src_claude)).unwrap();
+    assert!(claude_iso
+        .join("skills")
+        .join("from-user")
+        .symlink_metadata()
+        .is_err());
+    assert!(host_skill.is_dir());
 }
 
 #[test]
@@ -899,14 +915,31 @@ fn seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile() {
                 "http://127.0.0.1:7890".into(),
                 "socks5h://user:pass@localhost:1080".into(),
                 "https://proxy.corp:8443".into(),
+                "http://10.0.0.1:8080".into(),
                 "http://bad\"quote:9999".into(),
             ])
             .build_profile(&[state.join("work")])
             .unwrap();
         assert!(with_proxy.contains("(remote tcp \"localhost:7890\")"));
         assert!(with_proxy.contains("(remote tcp \"localhost:1080\")"));
-        assert!(with_proxy.contains("(remote tcp \"*:8443\")"));
+        assert!(with_proxy.contains(
+            "(require-all (remote tcp \"*:8443\") (require-not (remote ip \"localhost:*\")))"
+        ));
+        assert!(with_proxy.contains(
+            "(require-all (remote tcp \"*:8080\") (require-not (remote ip \"localhost:*\")))"
+        ));
+        assert!(!with_proxy.contains("10.0.0.1"));
         assert!(!with_proxy.contains("9999"));
         assert!(!with_proxy.contains("(allow network-outbound (remote ip \"localhost:*\"))"));
+
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &with_proxy, "/usr/bin/true"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sandbox-exec rejected proxy SBPL profile: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

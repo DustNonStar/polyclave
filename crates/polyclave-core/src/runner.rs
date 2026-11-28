@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -41,6 +41,7 @@ pub struct TurnRunner {
     dsh: PathBuf,
     confinement: Option<Arc<dyn ClaudeIsolation>>,
     active: Arc<Mutex<Active>>,
+    idle: Arc<Condvar>,
     events: Arc<EventSink>,
 }
 
@@ -89,8 +90,29 @@ impl TurnRunner {
             dsh: PathBuf::from("dsh"),
             confinement: config.claude_isolation,
             active: Arc::new(Mutex::new(HashMap::new())),
+            idle: Arc::new(Condvar::new()),
             events: Arc::new(events),
         })
+    }
+
+    /// Waits up to `timeout` for all active Worker turn threads to exit and settle.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut jobs) = self.active.lock() else {
+            return true;
+        };
+        while !jobs.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = match self.idle.wait_timeout(jobs, remaining) {
+                Ok(res) => res,
+                Err(_) => return true,
+            };
+            jobs = guard;
+        }
+        true
     }
 
     pub fn with_agy(mut self, path: PathBuf) -> Self {
@@ -188,6 +210,7 @@ impl TurnRunner {
             .spawn(move || {
                 let _slot = Slot {
                     active: runner.active.clone(),
+                    idle: runner.idle.clone(),
                     id: owned.clone(),
                 };
                 runner.execute(work, mode, text, &cancel, allow_correction)
@@ -195,6 +218,7 @@ impl TurnRunner {
             Ok(thread) => Ok(thread),
             Err(_) => {
                 jobs.remove(&run_id);
+                self.idle.notify_all();
                 let rid = run_id;
                 let _ = self.runs.store.write(move |db| {
                     let changed = db.execute(
@@ -703,6 +727,7 @@ impl TurnRunner {
 
 struct Slot {
     active: Arc<Mutex<Active>>,
+    idle: Arc<Condvar>,
     id: String,
 }
 impl Drop for Slot {
@@ -710,6 +735,7 @@ impl Drop for Slot {
         if let Ok(mut a) = self.active.lock() {
             a.remove(&self.id);
         }
+        self.idle.notify_all();
     }
 }
 struct Exit {

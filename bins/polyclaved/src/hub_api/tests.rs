@@ -4525,3 +4525,93 @@ async fn revoking_paired_device_closes_open_sse_stream_immediately() {
         "expected SSE stream to close after device revocation"
     );
 }
+
+#[tokio::test]
+async fn hub_close_cancels_active_workers_and_waits_for_settlement() {
+    use std::io::Read as _;
+
+    let (_dir, hub, repo, server) = worker_hub().await;
+    let source = hub
+        .store
+        .hub_enqueue("hub", "close-wait", "block on barrier")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            source.id,
+            "Close wait",
+            json!({
+                "goal": "block on barrier",
+                "allowed_paths": ["README.md"],
+                "forbidden_actions": [],
+                "acceptance_criteria": []
+            }),
+            1,
+        )
+        .unwrap();
+    let (run, _) = hub
+        .runs
+        .accept(polyclave_core::runs::RunRequest {
+            hub_session_id: "hub".into(),
+            repo_cwd: repo.into(),
+            base_branch: "main".into(),
+            vendor: polyclave_proto::Vendor::Codex,
+            model: Some("fixture".into()),
+            instructions: "block on barrier".into(),
+            request_id: "close-wait-1".into(),
+            ticket_id: Some(ticket.id),
+        })
+        .unwrap();
+
+    let barrier = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = barrier.local_addr().unwrap();
+    let worker_handle = hub
+        .runner
+        .schedule(
+            &run.id,
+            polyclave_proto::TurnMode::Start,
+            format!("Fixture barrier: {address}"),
+        )
+        .unwrap();
+    hub.track(run.id.clone(), worker_handle);
+
+    let (mut pending, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || barrier.accept().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    pending
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut signal = [0; 8];
+    pending.read_exact(&mut signal).unwrap();
+    assert_eq!(&signal, b"started\n");
+
+    hub.close().await;
+
+    assert!(
+        hub.runner.wait_idle(Duration::ZERO),
+        "runner should be idle when Hub::close returns"
+    );
+    let settled = hub.runs.get(&run.id).unwrap();
+    assert_ne!(settled.status, polyclave_proto::RunStatus::Running);
+    assert_ne!(settled.status, polyclave_proto::RunStatus::Pending);
+    let running_turns: i64 = hub
+        .store
+        .read({
+            let rid = run.id.clone();
+            move |db| {
+                Ok(db.query_row(
+                    "SELECT COUNT(*) FROM turns WHERE run_id=?1 AND status='running'",
+                    [&rid],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap();
+    assert_eq!(running_turns, 0);
+    server.abort();
+}
