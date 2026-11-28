@@ -1653,3 +1653,32 @@ Privacy scan: pending pre-push check.
 
 Not done:
 - **Stage 2 real-environment acceptance (`V1`–`V5`) not started**: ready to run on real Mac + real vendor CLIs + real GitHub + Tailscale Serve + phone.
+
+## Stage 2 real-environment acceptance — partial run (V1 codex, V2) and Claude sandbox login fix
+
+Commits:
+- `fix: give sandboxed claude workers a host-bound login and keep cli failure detail` (this commit)
+
+Tests:
+- Base `main@3e328d2` passed native macOS and Windows CI (run `46194602691`).
+- With this change: `cargo fmt --all -- --check` clean; `cargo clippy --locked --workspace --all-targets -- -D warnings` clean; `cargo test --locked --workspace` 225 passed, 0 failed. UI unchanged; on `3e328d2` `tsc --noEmit`, `npm run build`, `test:browser` (chrome) passed and `proto.ts` has no diff.
+- New test: `reported_worker_error_reads_cli_failures_from_stdout_json`. No existing test changed.
+
+Hand check (real `codex` / `claude` CLIs, real `polyclaved`, details in `handcheck/stage2-acceptance/measurements.md`):
+- V1 codex: passed (`done`, `result_source=agent`).
+- V1 claude: **failed — real P0.** The Seatbelt profile denies Keychain reads (needed: it stops a sandboxed agent from reading other Keychain items), but the Claude CLI keeps its login there, so every Claude Worker exits with "Not logged in" and three silent attempts. Fixed in this commit: the host passes `CLAUDE_CODE_OAUTH_TOKEN` from the explicitly bound Keychain item `Polyclave.Claude` / `oauth_token` (or the daemon's env), and a Worker's own stdout error (`result.is_error`, Codex `error` / `turn.failed`) now lands in the Run detail. Re-run still pending: the token must be created with `claude setup-token`.
+- Sandbox probe: `~/.ssh` read denied; DNS + HTTPS 443 work.
+- V2: passed. SIGTERM exit 2.1 s, SIGKILL 0.1 s, no leftover Worker processes after 3 s, runs settled to `needs_review` on restart, two consecutive restarts consistent; page at 1440 and 375 matches SQLite (`v2-desktop-after-restarts.jpg`, `v2-phone-375-after-restarts.jpg`).
+- Observation (not fixed): in a plain browser tab, a daemon restart rotates the loopback token; until the person pastes the new one the page keeps showing the last snapshot (e.g. a `Running` card) under "Daemon credential rejected". The Tauri shell and paired phones re-authenticate on their own.
+
+Issues: none opened.
+
+Cleanup: acceptance daemon stopped; fixtures kept under `/tmp/polyclave-hc/` for the rest of the run.
+
+Privacy scan: see the last line of the pre-push run.
+
+Not done:
+- V1 claude re-run (needs `claude setup-token` + Keychain item `Polyclave.Claude` / `oauth_token`).
+- V3 / V4 (need a test repository and the two `Polyclave.GitHub` tokens `bot_token`, `reviewer_token`).
+- V5 (needs `tailscale serve --bg 4310`, `POLYCLAVE_TAILSCALE_ORIGIN` and the phone).
+- Not pushed.

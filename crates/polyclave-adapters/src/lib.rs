@@ -321,17 +321,39 @@ pub fn base_environment() -> Vec<(OsString, OsString)> {
     env
 }
 
-/// Returns non-empty Claude API/OAuth credentials from the host environment for
-/// controlled passthrough to Claude Worker and Hub CLI subprocesses.
+/// Keychain service and account holding a long-lived Claude OAuth token
+/// (`claude setup-token`). The Seatbelt profile denies keychain reads, so the
+/// sandboxed Claude CLI cannot reach its own login; the host reads this one
+/// explicitly bound credential instead and passes it in the environment.
+pub const CLAUDE_CREDENTIAL_SERVICE: &str = "Polyclave.Claude";
+pub const CLAUDE_CREDENTIAL_ACCOUNT: &str = "oauth_token";
+
+/// Returns non-empty Claude API/OAuth credentials for controlled passthrough to
+/// Claude Worker and Hub CLI subprocesses: the host environment first, then the
+/// explicitly bound `Polyclave.Claude` keychain token.
 pub fn claude_auth_environment() -> Vec<(OsString, OsString)> {
-    ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]
+    let env: Vec<(OsString, OsString)> = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]
         .into_iter()
         .filter_map(|k| {
             std::env::var_os(k)
                 .filter(|v| !v.is_empty())
                 .map(|v| (OsString::from(k), v))
         })
-        .collect()
+        .collect();
+    if !env.is_empty() {
+        return env;
+    }
+    polyclave_os::read_provider_credential(CLAUDE_CREDENTIAL_SERVICE, CLAUDE_CREDENTIAL_ACCOUNT)
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            vec![(
+                OsString::from("CLAUDE_CODE_OAUTH_TOKEN"),
+                OsString::from(token),
+            )]
+        })
+        .unwrap_or_default()
 }
 
 fn push_option(args: &mut Vec<OsString>, flag: &str, value: impl AsRef<OsStr>) {

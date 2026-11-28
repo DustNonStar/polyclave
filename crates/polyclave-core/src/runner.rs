@@ -448,14 +448,18 @@ impl TurnRunner {
         let (events, receiver) = std::sync::mpsc::sync_channel(256);
         let vendor = work.run.vendor;
         let mut secrets = vec![token.to_owned()];
-        for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.is_empty() {
-                    secrets.push(value);
+        if matches!(vendor, Vendor::Claude) {
+            for (_, value) in polyclave_adapters::claude_auth_environment() {
+                if let Some(value) = value.to_str() {
+                    secrets.push(value.to_owned());
                 }
             }
         }
         let stdout_secrets = secrets.clone();
+        // The CLI's own failure report (e.g. Claude's "Not logged in") arrives on
+        // stdout, not stderr; keep the last one so a failed turn is diagnosable.
+        let reported_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let reader_error = reported_error.clone();
         let reader_thread = if let Some(mut stdout) = stdout {
             Some(std::thread::spawn(move || {
                 let mut text = String::new();
@@ -473,6 +477,11 @@ impl TurnRunner {
                     }
                     if stdout_secrets.iter().any(|s| text.contains(s)) {
                         continue;
+                    }
+                    if let Some(message) = reported_worker_error(&text) {
+                        if let Ok(mut slot) = reader_error.lock() {
+                            *slot = Some(message);
+                        }
                     }
                     let ev = match vendor {
                         Vendor::Codex => parse_codex(&text),
@@ -543,6 +552,13 @@ impl TurnRunner {
                         stderr_thread
                             .and_then(|handle| handle.join().ok())
                             .and_then(|raw| redact_stderr_tail(&raw, &secrets))
+                            .or_else(|| {
+                                reported_error
+                                    .lock()
+                                    .ok()
+                                    .and_then(|slot| slot.clone())
+                                    .and_then(|raw| redact_stderr_tail(&raw, &secrets))
+                            })
                             .map(|tail| format!("worker exited with status {code}: {tail}"))
                     } else {
                         None
@@ -760,6 +776,22 @@ impl Exit {
     }
 }
 
+/// The error a Worker CLI reports on its JSON stdout stream: Claude's
+/// `result` with `is_error`, Codex's `error` or `turn.failed` events.
+pub(crate) fn reported_worker_error(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let text = match v.get("type")?.as_str()? {
+        "result" if v.get("is_error").and_then(|e| e.as_bool()) == Some(true) => {
+            v.get("result")?.as_str()?
+        }
+        "error" => v.get("message")?.as_str()?,
+        "turn.failed" => v.get("error")?.get("message")?.as_str()?,
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 pub(crate) fn redact_stderr_tail(raw: &str, secrets: &[String]) -> Option<String> {
     let mut sanitized = raw.to_owned();
     for secret in secrets {
@@ -827,7 +859,29 @@ pub(crate) fn load_turn(db: &Connection, id: i64) -> Result<TurnDto> {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_stderr_tail;
+    use super::{redact_stderr_tail, reported_worker_error};
+
+    #[test]
+    fn reported_worker_error_reads_cli_failures_from_stdout_json() {
+        let claude = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#;
+        assert_eq!(
+            reported_worker_error(claude).as_deref(),
+            Some("Not logged in · Please run /login")
+        );
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#;
+        assert_eq!(reported_worker_error(ok), None);
+        let codex_err = r#"{"type":"error","message":"stream disconnected"}"#;
+        assert_eq!(
+            reported_worker_error(codex_err).as_deref(),
+            Some("stream disconnected")
+        );
+        let codex_failed = r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#;
+        assert_eq!(
+            reported_worker_error(codex_failed).as_deref(),
+            Some("usage limit reached")
+        );
+        assert_eq!(reported_worker_error("not json"), None);
+    }
 
     #[test]
     fn redact_stderr_tail_strips_secrets_bearer_tokens_and_bounds_length() {

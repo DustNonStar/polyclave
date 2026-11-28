@@ -61,6 +61,12 @@ For PR Gate and GitHub SCM automation, store two distinct GitHub tokens in the O
 - `bot_token`: bot/author account used to push branches, open PRs, and enable/execute merges.
 - `reviewer_token`: distinct reviewer account used to submit independent PR reviews.
 
+Claude Workers run inside a macOS Seatbelt profile that denies Keychain reads, so the Claude CLI cannot reach the login it keeps there. Give the host a long-lived token instead: run `claude setup-token`, then store the printed token under service `Polyclave.Claude`, account `oauth_token` (or set `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` in the daemon's environment):
+
+```sh
+security add-generic-password -s Polyclave.Claude -a oauth_token -w
+```
+
 Only one daemon can own a state directory at a time.
 
 ### Reaching the daemon from a phone
