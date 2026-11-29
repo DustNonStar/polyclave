@@ -160,3 +160,24 @@
   5. **如实分层汇报**：拆成「已用命令/测试实证」与「未覆盖、需真机验证」两栏；没逐行读到的文件直接写“未检查”，不要写“无问题”。
   - 同时坚持：**高风险或跨模块改动自检完，仍必须新开干净会话并尽量换异构模型做独立盲审**。
 - **反哺 Polyclave 设计：** 可直接用于 Polyclave Worker 交付前自查提示词与 Reviewer 评审清单，要求汇报严格区分“已实证”与“未覆盖”。
+
+
+### 19. 用 Polyclave 自己开发 Stage 3A 的首次狗粮实战（Dogfooding）复盘
+- **发生了什么：** 我们用 Polyclave 自己调度本机 `codex` Worker（Task 1–2 使用 `gpt-6.2-sol`，Task 3–5 使用 `gpt-6.1-terra`）完整开发了 Stage 3A（5 个原子 Task、共 6 次真实 Run）。结果：5 个成功 Task 全部在 Attempt 1 一次性通过 R1 核证，主工作区零污染，`allowed_paths` 严格拦截越界写入，每次回执都诚实标注了沙箱未覆盖项（`receipt_not_done`）；Task 3 首跑 `r11990a09` 发现“高风险 2 Reviewer 下限”与“Daily 1 Reviewer”冲突时也严格停工。同时，真用自己干活立刻暴露了 6 个单测测不出的真实痛点：
+  1. Worker 遇冲突正常退出（exit 0 且不交回执）时，宿主会盲目补跑 2 轮 `correction` 并只报 `no accepted result after 2 corrections`，具体冲突原因被埋在 rollout 日志里；
+  2. 同一 Ticket 下重派成功后，旧的 `failed` Run 依然长期留在 `Needs you` 列表里，既没有自动归档也没有手动 `Archive` 按钮；
+  3. 未签名的 `target/debug/polyclaved`（`Signature=adhoc`、无 `Info.plist`）导致 macOS TCC 无法持久记住文件夹访问授权，每次派任务都弹窗；
+  4. `commit_and_stage` 默认作者硬编码无效占位邮箱，与 `scripts/privacy-scan.sh` 的 noreply 校验冲突，合流前必须全分支 `--reset-author`；
+  5. `isolated-homes/<vendor>/` 保住了隔离，但也让各厂商原生客户端看不到 Polyclave 跑过的会话记录；
+  6. Worker 沙箱内无法运行嵌套 `sandbox-exec`、loopback 绑定或 Playwright Chrome（例如 `role-presets-review-modes.mjs` 在 375px 下漏切 `Workspace` 面板），仍需宿主外层兜底。
+- **根因：** 离线单测聚焦“正确路径与已知异常”，只有把 Polyclave 真正当成日常生产工具连续跑完一个多步骤 Feature，才会触碰到跨轮次 UX 降噪、OS 签名授权、Git 提交身份与沙箱能力边界这些真实接缝。
+- **流程改进：**
+  1. 采用**中档 Worker + 高档 Reviewer** 的错档配置（Worker 用 `Terra` / `Sonnet` / `Hydrogen` + `medium`；Reviewer 至少高一档模型或高一级思考额度，如 Opus 5.5 `medium`）；
+  2. 按原子 Task 拆分 Run，沙箱内做 `fmt`/`clippy`/`tsc`/`build` 与纯内存单测，宿主外层做全量 workspace 测试与 Playwright 浏览器门禁；
+  3. 对话与工具链中尽量通过带稳定签名的 `Polyclave.app`（或本地开发自签证书）运行 `polyclaved`，避免重复触发 macOS TCC 弹窗。
+- **反哺 Polyclave 设计：**
+  1. **补齐 `raise_plan_issue` 与无回执退出摘要透出**：让 Worker 遇冲突直接结构化上报并停止无意义 `correction`，UI 直接看到冲突内容；
+  2. **失败 Run 自动/手动归档（不物理删库）**：同 Ticket 有新 Run 完成后自动归档旧 `failed` Run，并在 `failed` 卡片提供手动 `Archive`；
+  3. **`commit_and_stage` 继承仓库作者配置**：用仓库的 `git config user.name/email` 落提交，仅用 `Run-Id` trailer 标识 Worker 产出；
+  4. **全厂商原生会话受控镜像导出（方案 A）**：轮次结束后由可信宿主脱敏并把 `cwd` 映射回原仓库，只读镜像到各家原生会话目录；
+  5. **宿主外层 `host_run` 验证**：由可信宿主承担无法在沙箱内运行的集成测试与浏览器门禁。
