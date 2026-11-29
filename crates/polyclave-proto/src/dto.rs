@@ -21,6 +21,51 @@ pub enum Vendor {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Hub,
+    Worker,
+    Reviewer,
+    CouncilSeat,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    DailyHeterogeneous,
+    TokenSaverBlind,
+    MilestoneCrossReview,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub struct RolePresetDto {
+    pub role: AgentRole,
+    pub vendor: Vendor,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub struct ReviewPolicyDto {
+    pub mode: ReviewMode,
+    pub blind_seats: Vec<RolePresetDto>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
 pub enum MessageSource {
     User,
     Agent,

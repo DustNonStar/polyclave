@@ -22,6 +22,11 @@ mod tests {
         let definitions = decls!(
             SessionRole,
             Vendor,
+            AgentRole,
+            ReasoningEffort,
+            ReviewMode,
+            RolePresetDto,
+            ReviewPolicyDto,
             MessageSource,
             ClientKind,
             TicketSource,

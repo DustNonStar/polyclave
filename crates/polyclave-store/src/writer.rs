@@ -132,6 +132,7 @@ impl Store {
         crate::stage2::upgrade(&migration)?;
         crate::mesh_limits::upgrade(&migration)?;
         crate::remote_dispatch::upgrade(&migration)?;
+        crate::role_presets::upgrade(&migration)?;
         crate::scm_cursors::upgrade(&migration)?;
         crate::test_results::upgrade(&migration)?;
         migration.commit()?;
