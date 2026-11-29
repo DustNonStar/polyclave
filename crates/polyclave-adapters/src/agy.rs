@@ -35,7 +35,6 @@ pub fn agy_args(
     if let Some(model) = model {
         push_option(&mut args, "--model", model);
     }
-    push_option(&mut args, "-p", "");
     args
 }
 

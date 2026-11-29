@@ -385,7 +385,6 @@ fn agy_and_dsh_args_match_expected_flags() {
             "auto"
         ]
     );
-    assert_eq!(&agy_strs[agy_strs.len() - 2..], ["-p", ""]);
     assert!(agy_strs.windows(2).any(|w| w == ["--add-dir", "worktree"]));
     assert!(agy_strs.windows(2).any(|w| w == ["--add-dir", "staging"]));
     assert!(agy_strs

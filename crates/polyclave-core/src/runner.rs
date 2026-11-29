@@ -401,12 +401,16 @@ impl TurnRunner {
         if cancel.load(Ordering::Acquire) {
             return Exit::cancelled();
         }
-        let command=match self.command(work,turn,token){
+        let mut command=match self.command(work,turn,token){
             Ok(c)=>c,
             Err(polyclave_adapters::Error::ClaudeIsolationUnavailable)=>return Exit::error("Claude worker not started: no verified external filesystem and network sandbox is available"),
             Err(polyclave_adapters::Error::DshModelUnsupported)=>return Exit::error("DeepSeek Harness worker not started: `dsh headless` has no way to choose a model; leave the model unset for dsh"),
             Err(_)=>return Exit::error("worker configuration unavailable"),
         };
+        if work.run.vendor == Vendor::Agy {
+            command.args.push("-p".into());
+            command.args.push(prompt.clone().into());
+        }
         let mut secrets = vec![token.to_owned()];
         if matches!(work.run.vendor, Vendor::Claude) {
             for (key, value) in &command.env {
@@ -457,7 +461,12 @@ impl TurnRunner {
                 Exit::cancelled()
             };
         }
-        if wrapper.go(prompt.as_bytes()).is_err() {
+        let stdin_input = if work.run.vendor == Vendor::Agy {
+            &[][..]
+        } else {
+            prompt.as_bytes()
+        };
+        if wrapper.go(stdin_input).is_err() {
             let _ = wrapper.cancel();
             let _ = wrapper.wait();
             return Exit::error("could not release worker");
