@@ -1738,3 +1738,35 @@ Cleanup: acceptance daemon stopped, port 4310 closed, `tailscale serve` turned o
 Privacy scan: see the last line of the pre-push run.
 
 Not done: nothing from the runbook.
+
+## Stage 3A — Role presets and 3-tier review modes (dogfooded via Polyclave)
+
+Commits (on branch `codex/stage3a-role-presets`, rebased author to noreply):
+- `b2bf506` `feat(store): add role presets and tiered review mode settings` (Run `rd278e524`)
+- `ba2d12d` `feat(adapters): pass reasoning effort to codex and claude cli runners` (Run `r39339b64`)
+- `6dcb05e` `feat(hub): wire role presets and 3-tier review modes into pr gate and council` (Run `rcc3a33b8`, `gpt-6.1-terra`)
+- `ed01838` `feat(daemon): expose role preset and review mode api and hub defaults` (Run `r51f98173`, `gpt-6.1-terra`)
+- `12124bc` `feat(ui): add role presets and 3-tier review mode controls in settings` (Run `r7fcb5ba2`, `gpt-6.1-terra`, plus 375px Settings tab fix in `role-presets-review-modes.mjs`)
+
+Tests (verified on host outside sandbox):
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`: clean.
+- `cargo test --locked --workspace`: **240 passed, 0 failed, 0 ignored** across 28 test suites (including `role_presets`, `codex`/`claude` effort args, `TurnRunner` `Medium` default, `pr_gate`/`council` 3-tier mode & anonymity tests, HTTP CRUD/auth/fallback tests).
+- `git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts`: clean.
+- UI: `npx tsc --noEmit`, `npm run build`, and `POLYCLAVE_BROWSER_CHANNEL=chrome npm run test:browser` (all 9 browser suites including `tests/role-presets-review-modes.mjs` at `1440×900` and `375×812`) passed.
+
+5-point adversarial self-check:
+1. Edge cases: high-risk daily review retains 2-reviewer minimum (`unavailable_reviewer_escalates_before_any_push_or_pr` untouched); single-seat blind review rejected (400); `Max -> xhigh` mapped for Codex; `dsh`/`agy` omit unsupported effort flags; `375×812` Settings pane tested without horizontal overflow.
+2. Fallbacks/errors: unconfigured `AgentRole::Worker` defaults to `ReasoningEffort::Medium` for `codex`/`claude`; explicit caller arguments always override presets; empty `model` string rejected (400).
+3. In-flight state: existing active PR Gates keep `I1` and are not mutated by subsequent Settings updates.
+4. Real-environment assumptions: CLI `--effort` / `-c model_reasoning_effort` behavior with real `codex` / `claude` binaries and full branch review by Opus 5.5 (`medium`) remain for post-branch review / real-machine check.
+5. Honest split: all 240 Rust tests and 9 Playwright browser suites passed on host; real `codex`/`claude` `--effort` live invocation and dual-platform CI on this branch have not run yet.
+
+Issues: none opened in `PLAN-ISSUES.md` (the high-risk 2-reviewer vs 1-reviewer rule conflict encountered by `r11990a09` was resolved in-band in `rcc3a33b8` by keeping the 2-reviewer floor for high-risk daily reviews).
+
+Cleanup: dogfood `polyclaved` daemon stopped, port 4310 closed.
+
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)`
+
+Not done:
+- Independent review by Opus 5.5 (`medium`) before merging `codex/stage3a-role-presets` into `main` and running dual-platform CI.
