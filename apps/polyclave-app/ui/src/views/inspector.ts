@@ -441,10 +441,8 @@ function prGatesSection(api: Api, act: Actions): Node[] {
         : null,
       canRunGate
         ? button([icon('review', 'ic--sm'), 'Run PR Gate'], () => {
-            void api.runPrGate(active.id).then(async () => {
-              act.tell('PR Gate started', 'info');
-              await act.refresh();
-            }).catch(act.problem);
+            // A re-run names its heterogeneous reviewer again, as opening one does.
+            void api.run(active.run_id).then(d => openPrGateDialog(api, act, d.run, active)).catch(act.problem);
           }, 'btn-primary', { 'data-focus-key': 'run-pr-gate', disabled: S.pause.paused })
         : null));
   nodes.push(gateCard);

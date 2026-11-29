@@ -1,6 +1,6 @@
 // Dialog flows that create durable records. Each one shows the exact data and saves only on explicit confirmation.
 import type { Api } from '../api/client.js';
-import type { CouncilLevel, MemoryKind, PlanningPreference, RunDto, Vendor } from '../generated/proto.js';
+import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDto, RunDto, Vendor } from '../generated/proto.js';
 import { S, selectedSession } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, h } from './elements.js';
@@ -171,12 +171,15 @@ export function tokenDialog(act: Actions): void {
   ], { footer: [go] });
 }
 
-export function openPrGateDialog(api: Api, act: Actions, run: RunDto): void {
+// `rerun` re-runs that gate (failed, escalated, scope violation or paused):
+// the reviewer is chosen again here, because a re-run without one falls back
+// to repository defaults that rarely hold a heterogeneous reviewer.
+export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto): void {
   const defaultReviewer: Vendor = run.vendor === 'claude' ? 'codex' : 'claude';
   let reviewerVendor: Vendor = defaultReviewer;
   let modelEdited = false;
-  const [slugL, slug] = textField('GitHub repository (owner/repo)', { placeholder: 'owner/repo', mono: true });
-  const [branchL, branch] = textField('PR branch', { value: 'polyclave/' + run.id, mono: true });
+  const [slugL, slug] = textField('GitHub repository (owner/repo)', { placeholder: 'owner/repo', value: rerun?.repo_slug, mono: true });
+  const [branchL, branch] = textField('PR branch', { value: rerun?.branch ?? 'polyclave/' + run.id, mono: true });
   const [titleL, title] = textField('PR title', { value: (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
   const [modelL, model] = textField('Reviewer model', { value: reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default', mono: true });
   model.addEventListener('input', () => { modelEdited = true; });
@@ -191,11 +194,11 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto): void {
     { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', dsh: 'DSH' },
   );
   const err = errorLine();
-  const go = button([icon('review'), 'Open PR Gate'], () => {
+  const go = button([icon('review'), rerun ? 'Run PR Gate' : 'Open PR Gate'], () => {
     const repoSlug = slug.value.trim();
     if (!/^[^/\s]+\/[^/\s]+$/.test(repoSlug)) { err.textContent = 'Enter repository as owner/repo.'; return; }
     go.disabled = true;
-    void api.runPrGate(run.id, {
+    void api.runPrGate(rerun?.id ?? run.id, {
       repo_slug: repoSlug,
       branch: branch.value.trim() || undefined,
       pr_title: title.value.trim() || undefined,
@@ -210,7 +213,7 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto): void {
       await act.refresh();
     }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : 'PR Gate could not be started'; });
   }, 'btn-primary');
-  openDialog('Open PR Gate · ' + run.id, [
+  openDialog(rerun ? 'Run PR Gate · ' + rerun.id : 'Open PR Gate · ' + run.id, [
     h('p', { text: 'Pushes R1-verified commit ' + run.result_sha?.slice(0, 7) + ' and runs heterogeneous review before asking for your approval.' }),
     slugL, h('div', { class: 'grid-2' }, branchL, titleL),
     h('div', { class: 'field-label' }, h('span', { text: 'Reviewer vendor' }), revSeg),
