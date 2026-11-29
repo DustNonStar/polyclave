@@ -1,7 +1,6 @@
-// Offline browser check of re-running a stopped PR gate. A paused or failed gate
-// is re-run through the same dialog that opens one: it keeps the gate's
-// repository and branch and names a heterogeneous reviewer again, so the POST
-// never relies on repository defaults that hold no heterogeneous reviewer.
+// Offline browser check of Stage 3A role presets, review modes (including Off,
+// custom max_revise_rounds, and 1-seat/multi-seat blind configs), and PR Gate
+// dialog submission at 1440x900 and 375x812 with zero horizontal overflow.
 import assert from 'node:assert/strict';
 import { resolve, sep } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -20,7 +19,7 @@ const stoppedGate = status => ({
 let gate = stoppedGate('paused');
 let posts = [];
 let presets = [];
-let policy = { mode: 'daily_heterogeneous', blind_seats: [], updated_at: '' };
+let policy = { mode: 'daily_heterogeneous', blind_seats: [], max_revise_rounds: 3, updated_at: '' };
 let puts = [];
 
 async function handle(route) {
@@ -35,7 +34,7 @@ async function handle(route) {
     if (path === '/api/pr-gates') return json([gate]);
     if (path.endsWith('/run') && path.startsWith('/api/pr-gates/') && route.request().method() === 'POST') {
       posts.push({ path, body: JSON.parse(route.request().postData() ?? '{}') });
-      gate = { ...gate, id: 'g2', status: 'pending' };
+      gate = { ...gate, id: 'g2', status: 'paused' };
       return json(gate);
     }
     if (path === '/api/sessions') return json([session]);
@@ -69,11 +68,12 @@ try {
     gate = stoppedGate(status);
     posts = [];
     presets = [];
-    policy = { mode: 'daily_heterogeneous', blind_seats: [], updated_at: '' };
+    policy = { mode: 'daily_heterogeneous', blind_seats: [], max_revise_rounds: 3, updated_at: '' };
     puts = [];
     const page = await browser.newPage({ viewport: { width, height } });
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
+    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
     await page.route('**/*', handle);
     await page.addInitScript(() => { try { sessionStorage.setItem('pc-session', 'f'.repeat(32)); } catch { /* ignore */ } });
     await page.goto('http://127.0.0.1:4310/?visit=1');
@@ -88,11 +88,14 @@ try {
     await presetSaved;
     assert.deepEqual(puts.at(-1), { role: 'reviewer', vendor: 'claude', model: 'custom-model', reasoning_effort: 'high', updated_at: '' });
     await page.locator('#set-review-mode').getByLabel('Review mode').selectOption('token_saver_blind');
-    await page.getByRole('button', { name: 'Add blind seats' }).click();
+    await page.locator('#set-review-mode').getByLabel('Max revise rounds').fill('5');
+    await page.getByRole('button', { name: 'Add review seat' }).click();
+    await page.getByRole('button', { name: 'Add review seat' }).click();
     const policySaved = page.waitForResponse(r => r.url().endsWith('/api/settings/review-policy') && r.request().method() === 'PUT');
     await page.getByRole('button', { name: 'Save review mode' }).click();
     await policySaved;
     assert.equal(puts.at(-1).mode, 'token_saver_blind');
+    assert.equal(puts.at(-1).max_revise_rounds, 5);
     assert.equal(puts.at(-1).blind_seats.length, 2);
     assert.equal('updated_at' in puts.at(-1), false);
     assert.deepEqual(puts.at(-1).blind_seats.map(s => s.vendor), ['codex', 'claude']);
@@ -103,6 +106,7 @@ try {
     await page.getByRole('button', { name: /Settings/ }).first().click();
     assert.equal(await page.getByLabel('Reviewer Model').inputValue(), 'custom-model');
     assert.equal(await page.locator('#set-review-mode').getByLabel('Review mode').inputValue(), 'token_saver_blind');
+    assert.equal(await page.locator('#set-review-mode').getByLabel('Max revise rounds').inputValue(), '5');
     assert.equal(await page.locator('#set-review-mode').getByLabel('Seat 2 Vendor').inputValue(), 'claude');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.getByRole('button', { name: 'Close' }).click();
@@ -115,21 +119,33 @@ try {
     await page.locator('[data-focus-key="run-pr-gate"]').click();
     await page.locator('#dialog-title').waitFor({ state: 'visible', timeout: 5000 });
     assert.equal(await page.locator('#dialog-title').textContent(), 'Run PR Gate · g1');
-    assert.match(await page.locator('.dlg-body').innerText(), /Token-saver blind/);
-    assert.deepEqual(posts, [], 'nothing is sent before a reviewer is named');
+    assert.match(await page.locator('.dlg-body').innerText(), /Configured seats \(2\)/);
+    assert.deepEqual(posts, [], 'nothing is sent before confirming');
     const fields = page.locator('.dlg-body input');
     assert.equal(await fields.nth(0).inputValue(), 'org/repo', 'repository kept from the gate');
     assert.equal(await fields.nth(1).inputValue(), 'feat/x', 'branch kept from the gate');
     const overflow = await page.evaluate(() => ({ body: document.documentElement.scrollWidth, viewport: innerWidth }));
     assert.equal(overflow.body, width, 'no horizontal overflow with the dialog open');
 
+    // Blind mode with configured blind_seats omits `reviewers` so the server uses policy.blind_seats.
     await page.locator('.dlg-foot').getByRole('button', { name: 'Run PR Gate' }).click();
     await page.waitForFunction(() => !document.querySelector('dialog')?.open, null, { timeout: 5000 });
     assert.equal(posts.length, 1);
     assert.equal(posts[0].path, '/api/pr-gates/g1/run', 'the re-run targets the stopped gate');
     assert.equal(posts[0].body.repo_slug, 'org/repo');
     assert.equal(posts[0].body.branch, 'feat/x');
-    assert.deepEqual(posts[0].body.reviewers, [{ vendor: 'claude', model: 'custom-model', reasoning_effort: 'high' }], 'a heterogeneous reviewer is named');
+    assert.equal(posts[0].body.review_mode, 'token_saver_blind');
+    assert.equal('reviewers' in posts[0].body, false, 'blind mode uses configured blind_seats');
+
+    // Switching to Off in the dialog sends review_mode: "off" without reviewers.
+    await page.locator('[data-focus-key="run-pr-gate"]').click();
+    await page.locator('#dialog-title').waitFor({ state: 'visible', timeout: 5000 });
+    await page.locator('.dlg-body').getByRole('radio', { name: 'Off' }).click();
+    await page.locator('.dlg-foot').getByRole('button', { name: 'Run PR Gate' }).click();
+    await page.waitForFunction(() => !document.querySelector('dialog')?.open, null, { timeout: 5000 });
+    assert.equal(posts.length, 2);
+    assert.equal(posts[1].body.review_mode, 'off');
+    assert.equal('reviewers' in posts[1].body, false);
 
     assert.deepEqual(errors, []);
     console.log('pr gate rerun ' + status + ' ' + width + 'x' + height + ' ok');

@@ -1,6 +1,6 @@
 // Dialog flows that create durable records. Each one shows the exact data and saves only on explicit confirmation.
 import type { Api } from '../api/client.js';
-import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDto, RunDto, Vendor } from '../generated/proto.js';
+import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDto, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
 import { S, selectedSession } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, h } from './elements.js';
@@ -176,8 +176,10 @@ export function tokenDialog(act: Actions): void {
 // to repository defaults that rarely hold a heterogeneous reviewer.
 export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto): void {
   const defaultReviewer: Vendor = run.vendor === 'claude' ? 'codex' : 'claude';
-  const preset = S.rolePresets.find(p => p.role === 'reviewer' && p.vendor !== run.vendor);
+  const preset = S.rolePresets.find(p => p.role === 'reviewer');
+  let selectedMode: ReviewMode = S.reviewPolicy.mode ?? 'daily_heterogeneous';
   let reviewerVendor: Vendor = preset?.vendor ?? defaultReviewer;
+  let reviewerEffort: string = preset?.reasoning_effort ?? 'default';
   let modelEdited = false;
   const [slugL, slug] = textField('GitHub repository (owner/repo)', { placeholder: 'owner/repo', value: rerun?.repo_slug, mono: true });
   const [branchL, branch] = textField('PR branch', { value: rerun?.branch ?? 'polyclave/' + run.id, mono: true });
@@ -185,8 +187,8 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
   const [modelL, model] = textField('Reviewer model', { value: preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
   model.addEventListener('input', () => { modelEdited = true; });
   const revSeg = segmented(
-    'Heterogeneous reviewer',
-    (['codex', 'claude', 'agy', 'dsh'] as const).filter(v => v !== run.vendor),
+    'Reviewer vendor',
+    ['codex', 'claude', 'agy', 'dsh'] as const,
     reviewerVendor,
     v => {
       reviewerVendor = v;
@@ -194,18 +196,66 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
     },
     { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', dsh: 'DSH' },
   );
+  const effortSeg = segmented(
+    'Reviewer reasoning effort',
+    ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const,
+    reviewerEffort as 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max',
+    v => { reviewerEffort = v; },
+    { default: 'Default', low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max' },
+  );
+  const reviewerWrap = h('div', { style: 'display:grid;gap:10px;min-width:0' },
+    h('div', { class: 'field-label' }, h('span', { text: 'Reviewer vendor' }), revSeg),
+    modelL,
+    h('div', { class: 'field-label' }, h('span', { text: 'Reviewer reasoning effort' }), effortSeg),
+  );
+  const seatsSummary = h('p', { class: 'field-hint' });
+  const syncModeUi = () => {
+    const isOff = selectedMode === 'off';
+    const usesConfiguredBlindSeats =
+      (selectedMode === 'token_saver_blind' || selectedMode === 'milestone_cross_review') &&
+      S.reviewPolicy.blind_seats.length > 0;
+    reviewerWrap.style.display = isOff || usesConfiguredBlindSeats ? 'none' : 'grid';
+    if (isOff) {
+      seatsSummary.textContent = 'AI review is off for this PR: pushes and opens the PR for direct human approval (auto-merge is never armed).';
+      seatsSummary.style.display = 'block';
+    } else if (usesConfiguredBlindSeats) {
+      seatsSummary.textContent = 'Configured seats (' + S.reviewPolicy.blind_seats.length + '): ' + S.reviewPolicy.blind_seats.map(s => s.vendor + (s.model ? '/' + s.model : '') + (s.reasoning_effort ? ' (' + s.reasoning_effort + ')' : '')).join(', ');
+      seatsSummary.style.display = 'block';
+    } else {
+      seatsSummary.style.display = 'none';
+    }
+  };
+  const modeSeg = segmented(
+    'Review mode',
+    ['off', 'daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const,
+    selectedMode,
+    v => { selectedMode = v; syncModeUi(); },
+    { off: 'Off', daily_heterogeneous: 'Daily', token_saver_blind: 'Blind', milestone_cross_review: 'Milestone' },
+  );
+  syncModeUi();
   const err = errorLine();
   const go = button([icon('review'), rerun ? 'Run PR Gate' : 'Open PR Gate'], () => {
     const repoSlug = slug.value.trim();
     if (!/^[^/\s]+\/[^/\s]+$/.test(repoSlug)) { err.textContent = 'Enter repository as owner/repo.'; return; }
     go.disabled = true;
-    void api.runPrGate(rerun?.id ?? run.id, {
+    const usesConfiguredBlindSeats =
+      (selectedMode === 'token_saver_blind' || selectedMode === 'milestone_cross_review') &&
+      S.reviewPolicy.blind_seats.length > 0;
+    const payload: Record<string, unknown> = {
       repo_slug: repoSlug,
       branch: branch.value.trim() || undefined,
       pr_title: title.value.trim() || undefined,
-      reviewers: [{ vendor: reviewerVendor, model: model.value.trim() || 'default', ...(preset?.reasoning_effort && reviewerVendor === preset.vendor ? { reasoning_effort: preset.reasoning_effort } : {}) }],
+      review_mode: selectedMode,
       hub_session_id: run.hub_session_id,
-    }).then(async gate => {
+    };
+    if (selectedMode !== 'off' && !usesConfiguredBlindSeats) {
+      payload.reviewers = [{
+        vendor: reviewerVendor,
+        model: model.value.trim() || 'default',
+        ...(reviewerEffort !== 'default' ? { reasoning_effort: reviewerEffort } : {}),
+      }];
+    }
+    void api.runPrGate(rerun?.id ?? run.id, payload).then(async gate => {
       closeDialog();
       S.activePrGate = gate.id;
       S.reviewView = 'pr_gates';
@@ -215,10 +265,10 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
     }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : 'PR Gate could not be started'; });
   }, 'btn-primary');
   openDialog(rerun ? 'Run PR Gate · ' + rerun.id : 'Open PR Gate · ' + run.id, [
-    h('p', { text: 'Pushes R1-verified commit ' + run.result_sha?.slice(0, 7) + ' and runs heterogeneous review before asking for your approval.' }),
-    h('p', { class: 'field-hint', text: 'Review mode: ' + ({ daily_heterogeneous: 'Daily heterogeneous', token_saver_blind: 'Token-saver blind', milestone_cross_review: 'Milestone cross-review' }[S.reviewPolicy.mode] ?? 'Daily heterogeneous') }),
+    h('p', { text: 'Pushes R1-verified commit ' + run.result_sha?.slice(0, 7) + ' and runs review before asking for your approval.' }),
+    h('div', { class: 'field-label' }, h('span', { text: 'Review mode' }), modeSeg),
+    seatsSummary,
     slugL, h('div', { class: 'grid-2' }, branchL, titleL),
-    h('div', { class: 'field-label' }, h('span', { text: 'Reviewer vendor' }), revSeg),
-    modelL, err,
+    reviewerWrap, err,
   ], { footer: [button('Cancel', closeDialog, 'btn-ghost'), go] });
 }

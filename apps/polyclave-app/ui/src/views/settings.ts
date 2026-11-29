@@ -328,7 +328,11 @@ function rolePresetsSection(api: Api, act: Actions): HTMLElement {
 }
 
 function reviewPolicySection(api: Api, act: Actions): HTMLElement {
-  const [modeL, mode] = selectField('Review mode', ['daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const, S.reviewPolicy.mode);
+  const [modeL, mode] = selectField('Review mode', ['off', 'daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const, S.reviewPolicy.mode);
+  const [roundsL, rounds] = textField('Max revise rounds', { value: String(S.reviewPolicy.max_revise_rounds || 3), placeholder: '3' });
+  rounds.type = 'number';
+  rounds.min = '1';
+  rounds.max = '10';
   const list = h('div', { style: 'display:grid;gap:10px;min-width:0' });
   let seats = S.reviewPolicy.blind_seats.map(p => ({ ...p }));
   const draw = () => {
@@ -340,13 +344,21 @@ function reviewPolicySection(api: Api, act: Actions): HTMLElement {
     });
   };
   draw();
-  const add = button('Add blind seats', () => { const count = seats.length === 0 ? 2 : 1; for (let i = 0; i < count; i++) seats.push({ role: 'reviewer', vendor: seats.length % 2 ? 'claude' : 'codex', model: null, reasoning_effort: null, updated_at: '' }); draw(); }, 'btn-ghost');
+  const add = button('Add review seat', () => {
+    if (seats.length >= 5) { act.tell('At most 5 review seats are supported'); return; }
+    seats.push({ role: 'council_seat', vendor: seats.length % 2 ? 'claude' : 'codex', model: null, reasoning_effort: null, updated_at: '' });
+    draw();
+  }, 'btn-ghost');
   const save = button('Save review mode', () => {
-    if (seats.length === 1) { act.tell('Use zero or at least two blind seats'); return; }
+    const maxRounds = Number.parseInt(rounds.value.trim(), 10);
+    if (!Number.isFinite(maxRounds) || maxRounds < 1 || maxRounds > 10) {
+      act.tell('Max revise rounds must be between 1 and 10');
+      return;
+    }
     save.disabled = true;
-    void api.saveReviewPolicy({ mode: mode.value as ReviewMode, blind_seats: seats }).then(saved => { S.reviewPolicy = saved; act.tell('Review mode saved', 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
+    void api.saveReviewPolicy({ mode: mode.value as ReviewMode, blind_seats: seats, max_revise_rounds: maxRounds }).then(saved => { S.reviewPolicy = saved; act.tell('Review mode saved', 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
   }, 'btn-primary');
-  return h('div', { style: 'display:grid;gap:10px;min-width:0' }, modeL, h('p', { class: 'field-hint', text: 'Leave seats empty to use the default fallback, or configure at least two.' }), list, h('div', { class: 'actions' }, add, save));
+  return h('div', { style: 'display:grid;gap:10px;min-width:0' }, modeL, roundsL, h('p', { class: 'field-hint', text: 'Recommended default: 2+ heterogeneous seats (required for high-risk). Non-high-risk tasks allow 1 seat with a different model or effort, or Off to skip AI review.' }), list, h('div', { class: 'actions' }, add, save));
 }
 
 export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) => void): void {
