@@ -64,10 +64,28 @@ pub fn router(app: App, auth: LocalAuth) -> Router {
     } else {
         root
     };
-    root.fallback_service(tower_http::set_header::SetResponseHeader::overriding(
-        tower_http::services::ServeDir::new(directory),axum::http::header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")
-    ))
+    root.fallback_service(static_ui_service(directory))
+}
+
+fn static_ui_service(
+    directory: PathBuf,
+) -> tower_http::set_header::SetResponseHeader<
+    tower_http::set_header::SetResponseHeader<
+        tower_http::services::ServeDir,
+        axum::http::HeaderValue,
+    >,
+    axum::http::HeaderValue,
+> {
+    let with_csp = tower_http::set_header::SetResponseHeader::overriding(
+        tower_http::services::ServeDir::new(directory),
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"),
+    );
+    tower_http::set_header::SetResponseHeader::overriding(
+        with_csp,
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    )
 }
 
 fn resolve_ui_dir() -> PathBuf {
@@ -704,5 +722,25 @@ mod tests {
             panic!("expected change events");
         };
         assert!(events.iter().any(|e| e.topic == ChangeTopic::Inbox));
+    }
+
+    #[tokio::test]
+    async fn static_ui_responses_include_csp_and_no_cache_header() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<!doctype html>").unwrap();
+        let app = Router::new().fallback_service(static_ui_service(dir.path().to_path_buf()));
+        let resp = app
+            .oneshot(Request::get("/index.html").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(axum::http::header::CACHE_CONTROL),
+            Some(&axum::http::HeaderValue::from_static("no-cache"))
+        );
+        assert!(resp
+            .headers()
+            .get(axum::http::header::CONTENT_SECURITY_POLICY)
+            .is_some());
     }
 }
