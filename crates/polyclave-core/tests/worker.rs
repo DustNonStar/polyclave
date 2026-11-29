@@ -505,6 +505,7 @@ async fn commit_and_stage_uses_only_the_authorized_attempt_and_preserves_r1() {
 
     #[cfg(target_os = "macos")]
     {
+        polyclave_adapters::set_claude_keychain_disabled(true);
         let isolation = polyclave_adapters::default_claude_isolation(&state).unwrap();
         let cmd =
             polyclave_adapters::claude_worker(&ctx, uuid::Uuid::new_v4(), Some(isolation.as_ref()))
@@ -785,6 +786,7 @@ async fn revision_commit_and_stage_preserves_prior_attempt_changes_with_partial_
 
 #[tokio::test]
 async fn prelaunch_error_persists_into_run_detail_and_default_max_attempts_is_five() {
+    polyclave_adapters::set_claude_keychain_disabled(true);
     let f = fixture().await;
     let mut req = f.request.clone();
     req.vendor = polyclave_proto::Vendor::Claude;

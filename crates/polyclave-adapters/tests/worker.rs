@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 #[test]
 fn worker_reasoning_effort_preserves_existing_arguments() {
+    polyclave_adapters::set_claude_keychain_disabled(true);
     use polyclave_proto::ReasoningEffort;
 
     let dir = tempfile::tempdir().unwrap();
@@ -211,6 +212,7 @@ fn stream_events_use_the_same_contract() {
 
 #[test]
 fn worker_write_roots_cannot_overlap_host_paths() {
+    polyclave_adapters::set_claude_keychain_disabled(true);
     let tmp = tempfile::tempdir().unwrap();
     let stage = tmp.path().join("staging");
     let mirror = stage.join("mirror");
@@ -312,6 +314,7 @@ fn prepare_isolated_home_links_only_credentials_and_skills() {
 
 #[test]
 fn claude_worker_sets_secure_storage_dir_when_isolated() {
+    polyclave_adapters::set_claude_keychain_disabled(true);
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let work = dir.path().join("work");
@@ -791,6 +794,7 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
 #[cfg(target_os = "macos")]
 #[test]
 fn claude_worker_seatbelt_isolates_host_state_and_allows_only_its_mcp_port() {
+    polyclave_adapters::set_claude_keychain_disabled(true);
     use polyclave_adapters::MacosSeatbeltIsolation;
     use std::{ffi::OsStr, net::TcpListener, process::Command};
 
@@ -972,6 +976,7 @@ fn macos_seatbelt_allows_mdns_resolution_and_denies_sensitive_home_paths() {
 
 #[test]
 fn seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile() {
+    polyclave_adapters::set_claude_keychain_disabled(true);
     let _ = polyclave_adapters::base_environment();
     let _ = polyclave_adapters::claude_auth_environment();
     #[cfg(target_os = "macos")]

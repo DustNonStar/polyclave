@@ -407,6 +407,18 @@ impl TurnRunner {
             Err(polyclave_adapters::Error::DshModelUnsupported)=>return Exit::error("DeepSeek Harness worker not started: `dsh headless` has no way to choose a model; leave the model unset for dsh"),
             Err(_)=>return Exit::error("worker configuration unavailable"),
         };
+        let mut secrets = vec![token.to_owned()];
+        if matches!(work.run.vendor, Vendor::Claude) {
+            for (key, value) in &command.env {
+                if (key == "ANTHROPIC_API_KEY" || key == "CLAUDE_CODE_OAUTH_TOKEN")
+                    && !value.is_empty()
+                {
+                    if let Some(value) = value.to_str() {
+                        secrets.push(value.to_owned());
+                    }
+                }
+            }
+        }
         let spec = SpawnSpec {
             supervisor: self.supervisor.clone(),
             worker: command.executable,
@@ -454,14 +466,6 @@ impl TurnRunner {
         let stderr = wrapper.take_stderr();
         let (events, receiver) = std::sync::mpsc::sync_channel(256);
         let vendor = work.run.vendor;
-        let mut secrets = vec![token.to_owned()];
-        if matches!(vendor, Vendor::Claude) {
-            for (_, value) in polyclave_adapters::claude_auth_environment() {
-                if let Some(value) = value.to_str() {
-                    secrets.push(value.to_owned());
-                }
-            }
-        }
         let stdout_secrets = secrets.clone();
         // The CLI's own failure report (e.g. Claude's "Not logged in") arrives on
         // stdout, not stderr; keep the last one so a failed turn is diagnosable.

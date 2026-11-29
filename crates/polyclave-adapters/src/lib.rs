@@ -342,6 +342,15 @@ pub fn base_environment() -> Vec<(OsString, OsString)> {
 pub const CLAUDE_CREDENTIAL_SERVICE: &str = "Polyclave.Claude";
 pub const CLAUDE_CREDENTIAL_ACCOUNT: &str = "oauth_token";
 
+static CLAUDE_KEYCHAIN_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Disables macOS/Windows Keychain lookup in [`claude_auth_environment`] (for
+/// offline tests that must not touch the developer's real keychain).
+pub fn set_claude_keychain_disabled(disabled: bool) {
+    CLAUDE_KEYCHAIN_DISABLED.store(disabled, std::sync::atomic::Ordering::Release);
+}
+
 /// Returns non-empty Claude API/OAuth credentials for controlled passthrough to
 /// Claude Worker and Hub CLI subprocesses: the host environment first, then the
 /// explicitly bound `Polyclave.Claude` keychain token.
@@ -356,6 +365,11 @@ pub fn claude_auth_environment() -> Vec<(OsString, OsString)> {
         .collect();
     if !env.is_empty() {
         return env;
+    }
+    if CLAUDE_KEYCHAIN_DISABLED.load(std::sync::atomic::Ordering::Acquire)
+        || std::env::var_os("POLYCLAVE_NO_KEYCHAIN").is_some_and(|v| !v.is_empty() && v != "0")
+    {
+        return Vec::new();
     }
     polyclave_os::read_provider_credential(CLAUDE_CREDENTIAL_SERVICE, CLAUDE_CREDENTIAL_ACCOUNT)
         .ok()
