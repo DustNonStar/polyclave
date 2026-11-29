@@ -487,6 +487,7 @@ mod tests {
     fn request(model: &str) -> HubRequest {
         HubRequest {
             model: model.into(),
+            reasoning_effort: None,
             messages: vec![
                 ChatMessage::text(Role::System, "system"),
                 ChatMessage::text(Role::User, "hello"),

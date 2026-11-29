@@ -1369,6 +1369,7 @@ async fn mesh_worker_run(
                 request_id,
                 vendor,
                 model,
+                reasoning_effort: None,
                 repo_cwd: repo,
                 instructions: req.instructions,
                 base_branch,

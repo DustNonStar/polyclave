@@ -3,7 +3,7 @@ use crate::{
     WorkerContext,
 };
 use polyclave_os::resolve_cli_binary;
-use polyclave_proto::{AgentEvent, Vendor};
+use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::Value;
 use std::{ffi::OsString, path::PathBuf};
 
@@ -12,6 +12,27 @@ pub fn codex_args(
     url: &str,
     model: Option<&str>,
     thread: Option<&str>,
+) -> Result<Vec<OsString>, Error> {
+    codex_args_with_effort(roots, url, model, thread, None)
+}
+
+pub fn codex_effort_args(effort: ReasoningEffort) -> [OsString; 2] {
+    let level = crate::effort_level(match effort {
+        ReasoningEffort::Max => ReasoningEffort::Xhigh,
+        effort => effort,
+    });
+    [
+        "-c".into(),
+        format!(r#"model_reasoning_effort="{level}""#).into(),
+    ]
+}
+
+fn codex_args_with_effort(
+    roots: &[PathBuf],
+    url: &str,
+    model: Option<&str>,
+    thread: Option<&str>,
+    effort: Option<ReasoningEffort>,
 ) -> Result<Vec<OsString>, Error> {
     let mut args = vec!["exec".into()];
     if thread.is_some() {
@@ -49,6 +70,7 @@ pub fn codex_args(
     if let Some(model) = model {
         push_option(&mut args, "--model", model);
     }
+    args.extend(effort.into_iter().flat_map(codex_effort_args));
     args.push("--".into());
     if let Some(thread) = thread {
         args.push(thread.into());
@@ -67,7 +89,13 @@ pub fn codex_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
     Ok(WorkerCommand {
         executable: resolve_cli_binary(ctx.executable)?,
-        args: codex_args(&paths[..1], ctx.mcp_url, ctx.model, ctx.thread)?,
+        args: codex_args_with_effort(
+            &paths[..1],
+            ctx.mcp_url,
+            ctx.model,
+            ctx.thread,
+            ctx.reasoning_effort,
+        )?,
         env,
         cwd: paths[0].clone(),
     })

@@ -403,6 +403,7 @@ impl ReviewerExecutor for HostReviewerExecutor {
                 .complete(
                     HubRequest {
                         model: req.model,
+                        reasoning_effort: None,
                         messages: vec![
                             ChatMessage::text(
                                 Role::System,
@@ -1523,6 +1524,7 @@ impl Hub {
         for _ in 0..8 {
             let request = HubRequest {
                 model: claim.model.clone(),
+                reasoning_effort: None,
                 messages: messages.clone(),
                 tools: tools.clone(),
             };
@@ -1791,6 +1793,7 @@ mod stage2_host_executors_tests {
             .complete(
                 HubRequest {
                     model: "gpt-5.4".into(),
+                    reasoning_effort: None,
                     messages: vec![ChatMessage::text(Role::User, "review")],
                     tools: Vec::new(),
                 },

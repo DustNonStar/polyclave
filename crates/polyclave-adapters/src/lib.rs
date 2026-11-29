@@ -8,12 +8,14 @@ pub mod mcp;
 pub use agy::{agy_args, agy_worker, parse_agy};
 #[cfg(target_os = "macos")]
 pub use claude::MacosSeatbeltIsolation;
-pub use claude::{claude_args, claude_worker, default_claude_isolation, parse_claude};
-pub use codex::{codex_args, codex_worker, parse_codex};
+pub use claude::{
+    claude_args, claude_effort_args, claude_worker, default_claude_isolation, parse_claude,
+};
+pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
 pub use dsh::{dsh_args, dsh_worker, parse_dsh};
 
 use polyclave_os::{canonical_real_path, create_private_dir, prepare_isolated_link};
-use polyclave_proto::Vendor;
+use polyclave_proto::{ReasoningEffort, Vendor};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -69,7 +71,18 @@ pub struct WorkerContext<'a> {
     pub turn_id: i64,
     pub token: &'a str,
     pub model: Option<&'a str>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub thread: Option<&'a str>,
+}
+
+fn effort_level(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max => "max",
+    }
 }
 
 pub fn tmp_config_path(state_dir: &Path, turn_id: i64) -> PathBuf {

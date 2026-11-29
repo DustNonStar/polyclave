@@ -6,8 +6,8 @@ use crate::{
 use polyclave_adapters::mcp::{AttemptScope, HostTools};
 use polyclave_os::canonical_real_path;
 use polyclave_proto::{
-    AttemptDto, ChangeTopic, ResultSource, RunDto, RunEvidenceDto, RunStatus, TestStatus, TurnMode,
-    Vendor, WriterCheck,
+    AttemptDto, ChangeTopic, ReasoningEffort, ResultSource, RunDto, RunEvidenceDto, RunStatus,
+    TestStatus, TurnMode, Vendor, WriterCheck,
 };
 use polyclave_store::{
     decode_enum, enum_value, insert_run_origin_snapshot, new_id, now, parse_json, reserve_ticket,
@@ -17,6 +17,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -44,7 +45,8 @@ type ReceiptRow = (
 pub struct RunManager {
     pub store: Store,
     pub git: Arc<MirrorManager>,
-    gate: Arc<Mutex<()>>,
+    // The admission lock also guards explicit effort carried by this host.
+    gate: Arc<Mutex<HashMap<String, ReasoningEffort>>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -54,6 +56,8 @@ pub struct RunRequest {
     pub request_id: String,
     pub vendor: Vendor,
     pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub repo_cwd: PathBuf,
     pub instructions: String,
     pub base_branch: String,
@@ -74,6 +78,7 @@ pub struct RunWork {
     pub attempt: AttemptDto,
     pub id: AttemptGit,
     pub workspace: Workspace,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl RunManager {
@@ -81,7 +86,7 @@ impl RunManager {
         Self {
             store,
             git,
-            gate: Arc::new(Mutex::new(())),
+            gate: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     pub fn get(&self, id: &str) -> Result<RunDto> {
@@ -126,7 +131,7 @@ impl RunManager {
         guard: Option<Arc<dyn AdmissionGuard>>,
         require_staging_scope: bool,
     ) -> Result<(RunDto, bool)> {
-        let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
+        let mut efforts = self.gate.lock().map_err(|_| Error::Closed)?;
         if request.request_id.trim().is_empty()
             || request.request_id.len() > 256
             || request.instructions.trim().is_empty()
@@ -151,6 +156,7 @@ impl RunManager {
             if !same_repo
                 || saved.vendor != request.vendor
                 || saved.model != request.model
+                || efforts.get(&id).copied() != request.reasoning_effort
                 || saved.instructions != request.instructions
                 || saved.base_branch != request.base_branch
                 || request
@@ -198,7 +204,8 @@ impl RunManager {
         // Snapshot origin for the post-R1 publish step only; it never affects
         // admission, dispatch or verification.
         let origin = self.git.origin_snapshot(&repo);
-        self.store.write(move |db|{
+        let effort = request.reasoning_effort;
+        let (run, created) = self.store.write(move |db|{
             let stamp=now(db)?;
             let ticket=if let Some(ticket)=request.ticket_id {
                 let owner:Option<String>=db.query_row("SELECT hub_session_id FROM tickets WHERE id=?1",[&ticket],|r|r.get(0)).optional()?;
@@ -230,7 +237,11 @@ impl RunManager {
             change(db,ChangeTopic::Ticket,&ticket,&ticket_state(db,&ticket)?)?;
             change(db,ChangeTopic::Run,&id,&load_run(db,&id)?)?;
             Ok((load_run(db,&id)?,true))
-        })
+        })?;
+        if let Some(effort) = effort {
+            efforts.insert(run.id.clone(), effort);
+        }
+        Ok((run, created))
     }
 
     /// Reused Runs from before host staging may still have an implicit Ticket.
@@ -253,7 +264,7 @@ impl RunManager {
     }
 
     pub fn begin(&self, id: &str, mode: TurnMode) -> Result<RunWork> {
-        let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
+        let efforts = self.gate.lock().map_err(|_| Error::Closed)?;
         let run = self.get(id)?;
         if matches!(run.status, RunStatus::Done | RunStatus::Failed) {
             return Err(Error::ConflictError);
@@ -264,6 +275,7 @@ impl RunManager {
         if occupied {
             return Err(Error::BusyError);
         }
+        let reasoning_effort = efforts.get(id).copied();
         let previous = self.store.read(|db| current_attempt(db, &run))?;
         let new = match mode {
             TurnMode::Start if run.status == RunStatus::Pending && previous.is_none() => true,
@@ -335,6 +347,7 @@ impl RunManager {
                 attempt,
                 id: git,
                 workspace,
+                reasoning_effort,
             });
         }
         let (attempt, git) = self.create_attempt(&run, previous, None, false)?;
@@ -351,6 +364,7 @@ impl RunManager {
             attempt,
             id: git,
             workspace,
+            reasoning_effort,
         })
     }
 
@@ -420,7 +434,7 @@ impl RunManager {
     /// `needs_review` with no `result_sha`, which the PR gate refuses. The prior
     /// SHA and any approval of it are never reused.
     pub fn begin_revision(&self, id: &str) -> Result<RunWork> {
-        let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
+        let efforts = self.gate.lock().map_err(|_| Error::Closed)?;
         let run = self.get(id)?;
         let Some(prior) = self.r1_verified_sha(&run)? else {
             return Err(Error::ConflictError);
@@ -435,6 +449,7 @@ impl RunManager {
         if occupied {
             return Err(Error::BusyError);
         }
+        let reasoning_effort = efforts.get(id).copied();
         let previous = self.store.read(|db| current_attempt(db, &run))?;
         let (attempt, git) = self.create_attempt(&run, previous, Some(&prior), true)?;
         let workspace = match self.git.prepare_revision_attempt(&git, &prior) {
@@ -450,6 +465,7 @@ impl RunManager {
             attempt,
             id: git,
             workspace,
+            reasoning_effort,
         })
     }
 
@@ -748,6 +764,12 @@ impl RunManager {
 
     pub(crate) fn old_work(&self, id: &str, attempt_id: i64) -> Result<RunWork> {
         let run = self.get(id)?;
+        let reasoning_effort = self
+            .gate
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .get(id)
+            .copied();
         let attempt = self.store.read(|db| load_attempt(db, attempt_id))?;
         if attempt.run_id != run.id {
             return Err(Error::ConflictError);
@@ -763,6 +785,7 @@ impl RunManager {
             attempt,
             id: a,
             workspace,
+            reasoning_effort,
         })
     }
 }

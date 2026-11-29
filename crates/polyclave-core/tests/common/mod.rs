@@ -62,6 +62,7 @@ pub fn repository() -> (tempfile::TempDir, RunManager, RunRequest) {
         request_id: "create".into(),
         vendor: Vendor::Codex,
         model: None,
+        reasoning_effort: None,
         repo_cwd: repo,
         instructions: "change worktree".into(),
         base_branch: "main".into(),

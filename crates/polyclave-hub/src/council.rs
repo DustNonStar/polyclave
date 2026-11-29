@@ -151,6 +151,7 @@ async fn run_isolated_participant(
         let (tx, _rx) = tokio::sync::broadcast::channel::<ProviderEvent>(32);
         let req = HubRequest {
             model: participant.model.clone(),
+            reasoning_effort: None,
             messages: messages.clone(),
             tools: Vec::new(),
         };

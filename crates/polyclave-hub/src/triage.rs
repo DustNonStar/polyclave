@@ -231,6 +231,7 @@ mod tests {
             request_id: "dispatch-1".into(),
             vendor: Vendor::Codex,
             model: None,
+            reasoning_effort: None,
             repo_cwd: repo,
             instructions: "change one file".into(),
             base_branch: "main".into(),

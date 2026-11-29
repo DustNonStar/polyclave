@@ -9,6 +9,87 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[test]
+fn worker_reasoning_effort_preserves_existing_arguments() {
+    use polyclave_proto::ReasoningEffort;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("work");
+    let stage = dir.path().join("stage");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    for path in [&state.join("tmp"), &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = dir
+        .path()
+        .join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 21,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: Some(ReasoningEffort::Max),
+        thread: None,
+    };
+    assert!(matches!(
+        dsh_worker(&WorkerContext {
+            model: Some("custom"),
+            ..ctx
+        }),
+        Err(Error::DshModelUnsupported)
+    ));
+    for (build, effort_flag) in [
+        (
+            codex_worker as fn(&WorkerContext<'_>) -> Result<_, Error>,
+            Some(["-c", r#"model_reasoning_effort="xhigh""#]),
+        ),
+        (
+            |ctx| claude_worker(ctx, Uuid::nil(), Some(&MockClaudeIsolation)),
+            Some(["--effort", "max"]),
+        ),
+        (agy_worker, None),
+        (dsh_worker, None),
+    ] {
+        let config = state.join("tmp/mcp-turn-21.json");
+        let mut actual = build(&ctx).unwrap().args;
+        if config.exists() {
+            std::fs::remove_file(&config).unwrap();
+        }
+        let expected = build(&WorkerContext {
+            reasoning_effort: None,
+            ..ctx
+        })
+        .unwrap()
+        .args;
+        if config.exists() {
+            std::fs::remove_file(&config).unwrap();
+        }
+        if let Some(flag) = effort_flag {
+            let index = actual.windows(2).position(|pair| pair == flag).unwrap();
+            if let Some(separator) = actual.iter().position(|arg| arg == "--") {
+                assert!(index < separator);
+            }
+            actual.drain(index..index + 2);
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn vendor_args_do_not_enable_user_configuration_or_disable_claude_tools() {
     let paths: Vec<_> = ["worktree", "staging"]
         .into_iter()
@@ -60,6 +141,7 @@ fn unverified_claude_launch_fails_before_any_config_write_or_cli_resolution() {
         turn_id: 1,
         token: "fixture-turn-key",
         model: None,
+        reasoning_effort: None,
         thread: None,
     };
     assert!(matches!(
@@ -148,6 +230,7 @@ fn worker_write_roots_cannot_overlap_host_paths() {
         turn_id: 1,
         token: "fixture-turn-key",
         model: None,
+        reasoning_effort: None,
         thread: None,
     };
     assert!(matches!(codex_worker(&ctx), Err(Error::Invalid)));
@@ -260,6 +343,7 @@ fn claude_worker_sets_secure_storage_dir_when_isolated() {
         turn_id: 7,
         token: "fixture-turn-key",
         model: None,
+        reasoning_effort: None,
         thread: None,
     };
     let cmd = claude_worker(&ctx, Uuid::nil(), Some(&MockClaudeIsolation)).unwrap();
@@ -378,6 +462,7 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         turn_id: 10,
         token: "fixture-turn-key",
         model: None,
+        reasoning_effort: None,
         thread: None,
     };
     assert!(matches!(agy_worker(&overlap_ctx), Err(Error::Invalid)));
@@ -394,6 +479,7 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         turn_id: 11,
         token: "fixture-turn-key",
         model: None,
+        reasoning_effort: None,
         thread: None,
     };
     let agy_cmd = agy_worker(&valid_ctx).unwrap();
@@ -668,6 +754,7 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
         turn_id: 12,
         token: "fixture-turn-key",
         model,
+        reasoning_effort: None,
         thread: Some("dsh-session-9"),
     };
 
@@ -740,6 +827,7 @@ fn claude_worker_seatbelt_isolates_host_state_and_allows_only_its_mcp_port() {
         turn_id: 11,
         token: "fixture-turn",
         model: None,
+        reasoning_effort: None,
         thread: None,
     };
     let iso = MacosSeatbeltIsolation::detect(&state).unwrap();

@@ -8,8 +8,8 @@ use polyclave_os::{
     spawn_supervised, SpawnSpec,
 };
 use polyclave_proto::{
-    AgentEvent, ChangeTopic, EndReason, RunDto, RunStatus, TurnDto, TurnMode, TurnStatus, Vendor,
-    WriterCheck,
+    AgentEvent, ChangeTopic, EndReason, ReasoningEffort, RunDto, RunStatus, TurnDto, TurnMode,
+    TurnStatus, Vendor, WriterCheck,
 };
 use polyclave_store::{decode_enum, enum_value, now, Error, Store};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -623,6 +623,7 @@ impl TurnRunner {
             turn_id: turn,
             token,
             model: work.run.model.as_deref(),
+            reasoning_effort: worker_effort(work.run.vendor, work.reasoning_effort),
             thread: work.attempt.agent_thread_id.as_deref(),
         };
         match work.run.vendor {
@@ -857,9 +858,32 @@ pub(crate) fn load_turn(db: &Connection, id: i64) -> Result<TurnDto> {
        .optional()?.ok_or(Error::NotFound)
 }
 
+fn worker_effort(vendor: Vendor, effort: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
+    match vendor {
+        Vendor::Codex | Vendor::Claude => Some(effort.unwrap_or(ReasoningEffort::Medium)),
+        Vendor::Agy | Vendor::Dsh => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{redact_stderr_tail, reported_worker_error};
+
+    #[test]
+    fn worker_reasoning_effort_defaults_to_medium_for_supported_vendors() {
+        use super::{worker_effort, ReasoningEffort, Vendor};
+
+        for vendor in [Vendor::Codex, Vendor::Claude] {
+            assert_eq!(worker_effort(vendor, None), Some(ReasoningEffort::Medium));
+            assert_eq!(
+                worker_effort(vendor, Some(ReasoningEffort::Max)),
+                Some(ReasoningEffort::Max)
+            );
+        }
+        for vendor in [Vendor::Dsh, Vendor::Agy] {
+            assert_eq!(worker_effort(vendor, None), None);
+        }
+    }
 
     #[test]
     fn reported_worker_error_reads_cli_failures_from_stdout_json() {

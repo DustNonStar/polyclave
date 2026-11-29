@@ -6,7 +6,8 @@ use crate::{
     },
     Error, Result,
 };
-use polyclave_proto::{AgentEvent, MemoryItemDto, Vendor};
+use polyclave_adapters::{claude_effort_args, codex_effort_args};
+use polyclave_proto::{AgentEvent, MemoryItemDto, ReasoningEffort, Vendor};
 use polyclave_store::{HubCompletion, HubTurn, Store, ThreadDelta};
 use serde_json::{json, Value};
 use std::{
@@ -47,9 +48,9 @@ pub fn cli_hub_args(
     config: &Path,
     system_prompt: Option<(&str, bool)>,
 ) -> Vec<OsString> {
-    args(
+    args_with_effort(
         vendor,
-        model,
+        (model, None),
         thread,
         manager,
         mcp_url,
@@ -58,9 +59,9 @@ pub fn cli_hub_args(
     )
 }
 
-fn args(
+fn args_with_effort(
     vendor: Vendor,
-    model: &str,
+    (model, effort): (&str, Option<ReasoningEffort>),
     thread: Option<&str>,
     manager: bool,
     mcp_url: &str,
@@ -94,6 +95,7 @@ fn args(
             if model != "default" {
                 a.extend(["--model".into(), model.into()]);
             }
+            a.extend(effort.into_iter().flat_map(codex_effort_args));
             a.push("--".into());
             if let Some(t) = thread {
                 a.push(t.into());
@@ -126,6 +128,7 @@ fn args(
             if let Some(t) = thread {
                 a.extend(["--resume".into(), t.into()]);
             }
+            a.extend(effort.into_iter().flat_map(claude_effort_args));
             if let Some((sys, append)) = system_prompt {
                 a.extend([
                     if append {
@@ -197,6 +200,7 @@ pub struct Conversation {
     pub native_thread: Option<String>,
     pub history: Vec<ChatMessage>,
     pub included: Vec<i64>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 pub struct CliHubProvider {
@@ -264,16 +268,33 @@ impl CliHubProvider {
             native_thread: handle,
             history,
             included,
+            reasoning_effort: None,
         })
     }
     pub fn reply(
+        &self,
+        claim: HubTurn,
+        system: &str,
+        memory: &[MemoryItemDto],
+        events: broadcast::Sender<ProviderEvent>,
+    ) -> Result<HubReply> {
+        self.reply_with_effort(claim, system, memory, events, None)
+    }
+
+    fn reply_with_effort(
         &self,
         mut claim: HubTurn,
         system: &str,
         memory: &[MemoryItemDto],
         events: broadcast::Sender<ProviderEvent>,
+        reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<HubReply> {
-        let mut session = self.prepare(&claim, false, system, memory)?;
+        let prepare = |claim: &HubTurn, rebuild| {
+            let mut session = self.prepare(claim, rebuild, system, memory)?;
+            session.reasoning_effort = reasoning_effort;
+            Ok::<_, Error>(session)
+        };
+        let mut session = prepare(&claim, false)?;
         let mut rebuilt = false;
         let output = self.transport.execute(&claim, &session, events.clone());
         let result = match output {
@@ -285,7 +306,7 @@ impl CliHubProvider {
                     .hub_replace_missing_turn(claim)
                     .map_err(|_| Error::Store)?;
                 self.transport.terminal(old);
-                session = self.prepare(&claim, true, system, memory)?;
+                session = prepare(&claim, true)?;
                 self.transport.execute(&claim, &session, events)
             }
             other => other,
@@ -370,9 +391,17 @@ impl HubModelProvider for ClaimedCliProvider {
                 self.system.clone(),
                 self.memory.clone(),
             );
-            tokio::task::spawn_blocking(move || provider.reply(claim, &system, &memory, events))
-                .await
-                .map_err(|_| Error::Transport)?
+            tokio::task::spawn_blocking(move || {
+                provider.reply_with_effort(
+                    claim,
+                    &system,
+                    &memory,
+                    events,
+                    request.reasoning_effort,
+                )
+            })
+            .await
+            .map_err(|_| Error::Transport)?
         })
     }
 }
@@ -482,9 +511,9 @@ impl CliTransport for SupervisedCli {
             supervisor: self.supervisor.clone(),
             worker: polyclave_os::resolve_cli_binary(&self.executable)
                 .map_err(|_| Error::NotStarted)?,
-            args: args(
+            args: args_with_effort(
                 self.vendor,
-                &claim.model,
+                (&claim.model, conversation.reasoning_effort),
                 conversation.native_thread.as_deref(),
                 self.manager,
                 &self.mcp_url,
@@ -792,7 +821,46 @@ impl Drop for Cleanup {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{cli_hub_args as args, *};
+    #[test]
+    fn hub_reasoning_effort_preserves_existing_arguments() {
+        for (vendor, effort_args) in [
+            (
+                Vendor::Codex,
+                Some(["-c", r#"model_reasoning_effort="xhigh""#]),
+            ),
+            (Vendor::Claude, Some(["--effort", "max"])),
+            (Vendor::Agy, None),
+            (Vendor::Dsh, None),
+        ] {
+            let url = "http://127.0.0.1:1/mcp";
+            let config = Path::new("config.json");
+            let mut with_effort = args_with_effort(
+                vendor,
+                ("default", Some(ReasoningEffort::Max)),
+                Some("thread"),
+                false,
+                url,
+                config,
+                None,
+            );
+            if let Some(flag) = effort_args {
+                let index = with_effort
+                    .windows(2)
+                    .position(|pair| pair == flag)
+                    .unwrap();
+                if let Some(separator) = with_effort.iter().position(|arg| arg == "--") {
+                    assert!(index < separator);
+                }
+                with_effort.drain(index..index + 2);
+            }
+            assert_eq!(
+                with_effort,
+                cli_hub_args(vendor, "default", Some("thread"), false, url, config, None)
+            );
+        }
+    }
+
     #[test]
     fn claude_subscription_hub_strips_builtin_tools_and_manager_lacks_dispatch() {
         let arguments = args(

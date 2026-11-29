@@ -104,6 +104,24 @@ fn assert_cleanup(f: &Fixture) {
     assert!(f._temp.path().join("state/isolated-homes/codex").is_dir());
 }
 
+#[test]
+fn run_reasoning_effort_is_shared_by_cloned_managers_and_rejects_conflicting_replays() {
+    use polyclave_proto::ReasoningEffort;
+    let (_temp, manager, mut request) = repository();
+    request.reasoning_effort = Some(ReasoningEffort::High);
+    let (run, created) = manager.accept(request.clone()).unwrap();
+    assert!(created);
+    let manager = manager.clone();
+    let (replayed, created) = manager.accept(request.clone()).unwrap();
+    assert_eq!(replayed.id, run.id);
+    assert!(!created);
+    request.reasoning_effort = Some(ReasoningEffort::Low);
+    assert!(matches!(manager.accept(request), Err(Error::ConflictError)));
+
+    let work = manager.begin(&run.id, TurnMode::Start).unwrap();
+    assert_eq!(work.reasoning_effort, Some(ReasoningEffort::High));
+}
+
 #[tokio::test]
 async fn verified_receipt_wins_even_if_the_worker_exits_nonzero() {
     let f = fixture().await;
@@ -459,6 +477,7 @@ async fn commit_and_stage_uses_only_the_authorized_attempt_and_preserves_r1() {
         turn_id: 1,
         token: key,
         model: None,
+        reasoning_effort: None,
         thread: None,
     };
 

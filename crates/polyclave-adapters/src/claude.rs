@@ -3,7 +3,7 @@ use crate::{
     tmp_config_path, ClaudeIsolation, Error, WorkerCommand, WorkerContext,
 };
 use polyclave_os::{create_private_dir, resolve_cli_binary, write_private_file};
-use polyclave_proto::{AgentEvent, Vendor};
+use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::{json, Value};
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -298,6 +298,10 @@ pub fn claude_args(config: &Path, id: Uuid, resume: bool, model: Option<&str>) -
     args
 }
 
+pub fn claude_effort_args(effort: ReasoningEffort) -> [OsString; 2] {
+    ["--effort".into(), crate::effort_level(effort).into()]
+}
+
 pub fn claude_worker(
     ctx: &WorkerContext<'_>,
     new_id: Uuid,
@@ -312,7 +316,12 @@ pub fn claude_worker(
         .transpose()
         .map_err(|_| Error::Invalid)?
         .unwrap_or(new_id);
-    let args = claude_args(&config, id, ctx.thread.is_some(), ctx.model);
+    let mut args = claude_args(&config, id, ctx.thread.is_some(), ctx.model);
+    args.extend(
+        ctx.reasoning_effort
+            .into_iter()
+            .flat_map(claude_effort_args),
+    );
     let (executable, args) = isolation.verified_worker_command(
         &resolve_cli_binary(ctx.executable)?,
         &args,

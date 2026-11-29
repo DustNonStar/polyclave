@@ -1,5 +1,5 @@
 use crate::{Error, Result};
-use polyclave_proto::{MemoryItemDto, MemoryKind, MemoryStatus};
+use polyclave_proto::{MemoryItemDto, MemoryKind, MemoryStatus, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{future::Future, pin::Pin};
@@ -60,6 +60,7 @@ pub struct ToolCall {
 #[derive(Clone, Debug)]
 pub struct HubRequest {
     pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<Value>,
 }
