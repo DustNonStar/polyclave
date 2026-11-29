@@ -345,6 +345,23 @@ mod provider_profile_upgrade_tests {
                            ('builtin-dsh','dsh','dsh_cli','[]','now')",
                     [],
                 )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+                     VALUES('t1','s1','/tmp/repo','T','{}','explicit_user',4,'active','now','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w-agy','W agy','worker','agy','/tmp/repo','builtin-agy','default','now'),
+                           ('w-dsh','W dsh','worker','dsh','/tmp/repo','builtin-dsh','default','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES('r-agy','t1','s1','w-agy','req-agy','/tmp/repo','agy','do','/tmp/m','main','000','pending','now','now'),
+                           ('r-dsh','t1','s1','w-dsh','req-dsh','/tmp/repo','dsh','do','/tmp/m','main','000','pending','now','now')",
+                    [],
+                )?;
                 let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
                 assert_eq!(version, 10);
                 Ok(())

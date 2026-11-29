@@ -139,6 +139,7 @@ impl Store {
         crate::test_results::upgrade(&migration)?;
         migration.commit()?;
         upgrade_provider_profiles(&mut db)?;
+        upgrade_runs_vendor(&mut db)?;
         let (tx, rx) = mpsc::sync_channel::<Job>(128);
         let thread = std::thread::Builder::new()
             .name("polyclave-sqlite-writer".into())
@@ -316,6 +317,65 @@ fn upgrade_provider_profiles(db: &mut Connection) -> Result<()> {
                FROM provider_profiles;
              DROP TABLE provider_profiles;
              ALTER TABLE provider_profiles_rebuilt RENAME TO provider_profiles;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = db.pragma_update(None, "foreign_keys", true);
+    res
+}
+
+fn upgrade_runs_vendor(db: &mut Connection) -> Result<()> {
+    let sql: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("'agy'") && sql.contains("'dsh'") {
+        return Ok(());
+    }
+    db.pragma_update(None, "foreign_keys", false)?;
+    let res = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE runs_rebuilt (
+                id                  TEXT PRIMARY KEY,
+                ticket_id           TEXT NOT NULL REFERENCES tickets(id),
+                hub_session_id      TEXT NOT NULL REFERENCES sessions(id),
+                worker_session_id   TEXT NOT NULL UNIQUE REFERENCES sessions(id),
+                request_id          TEXT NOT NULL,
+                repo_cwd            TEXT NOT NULL,
+                vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh')),
+                model               TEXT,
+                instructions        TEXT NOT NULL,
+                context_refs_json   TEXT,
+                mirror_remote       TEXT NOT NULL,
+                base_branch         TEXT NOT NULL,
+                base_sha            TEXT NOT NULL,
+                status              TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'interrupted', 'failed', 'needs_review')),
+                current_attempt     INTEGER NOT NULL DEFAULT 0,
+                max_attempts        INTEGER NOT NULL DEFAULT 5,
+                accepted_attempt_id INTEGER,
+                detail              TEXT,
+                result_sha          TEXT,
+                observed_sha        TEXT,
+                result_source       TEXT CHECK (result_source IN ('agent', 'user')),
+                resolution          TEXT,
+                created_at          TEXT NOT NULL,
+                updated_at          TEXT NOT NULL,
+                reasoning_effort    TEXT
+             );
+             INSERT INTO runs_rebuilt(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,context_refs_json,mirror_remote,base_branch,base_sha,status,current_attempt,max_attempts,accepted_attempt_id,detail,result_sha,observed_sha,result_source,resolution,created_at,updated_at,reasoning_effort)
+               SELECT id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,context_refs_json,mirror_remote,base_branch,base_sha,status,current_attempt,max_attempts,accepted_attempt_id,detail,result_sha,observed_sha,result_source,resolution,created_at,updated_at,reasoning_effort
+               FROM runs;
+             DROP TABLE runs;
+             ALTER TABLE runs_rebuilt RENAME TO runs;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotent_req ON runs(hub_session_id, request_id);",
         )?;
         tx.commit()?;
         Ok(())

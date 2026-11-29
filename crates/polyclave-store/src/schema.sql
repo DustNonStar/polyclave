@@ -74,7 +74,7 @@ CREATE TABLE runs (
   worker_session_id   TEXT NOT NULL UNIQUE REFERENCES sessions(id),
   request_id          TEXT NOT NULL,
   repo_cwd            TEXT NOT NULL,
-  vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude')),
+  vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh')),
   model               TEXT,
   instructions        TEXT NOT NULL,
   context_refs_json   TEXT,
