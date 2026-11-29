@@ -301,3 +301,54 @@ mod tests {
         assert_eq!(store.get_review_policy().unwrap(), off);
     }
 }
+
+#[cfg(test)]
+mod provider_profile_upgrade_tests {
+    use crate::Store;
+    use rusqlite::Connection;
+
+    #[test]
+    fn legacy_v10_provider_profiles_upgrades_to_allow_agy_cli_and_dsh_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-v10.db");
+        drop(Store::open(&path).unwrap());
+
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db.execute_batch(
+            "CREATE TABLE provider_profiles_old (
+                id              TEXT PRIMARY KEY,
+                display_name    TEXT NOT NULL,
+                kind            TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic_compat', 'codex_cli', 'claude_cli')),
+                base_url        TEXT,
+                keyring_account TEXT,
+                models_json     TEXT NOT NULL,
+                created_at      TEXT NOT NULL
+             );
+             DROP TABLE provider_profiles;
+             ALTER TABLE provider_profiles_old RENAME TO provider_profiles;
+             INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+               VALUES('builtin-hub','Hub','codex_cli','[]','now');
+             INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+               VALUES('s1','Hub','hub','/tmp/repo','builtin-hub','default','now');",
+        )
+        .unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        drop(db);
+
+        let reopened = Store::open(&path).unwrap();
+        reopened
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('builtin-agy','agy','agy_cli','[]','now'),
+                           ('builtin-dsh','dsh','dsh_cli','[]','now')",
+                    [],
+                )?;
+                let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+                assert_eq!(version, 10);
+                Ok(())
+            })
+            .unwrap();
+    }
+}

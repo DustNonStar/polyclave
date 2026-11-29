@@ -218,6 +218,8 @@ pub enum ProviderKind {
     AnthropicCompat,
     CodexCli,
     ClaudeCli,
+    AgyCli,
+    DshCli,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]

@@ -1,6 +1,8 @@
 use crate::{enum_value, now, Error, Result};
 use polyclave_proto::{ChangeTopic, SseEnvelope};
-use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -136,6 +138,7 @@ impl Store {
         crate::scm_cursors::upgrade(&migration)?;
         crate::test_results::upgrade(&migration)?;
         migration.commit()?;
+        upgrade_provider_profiles(&mut db)?;
         let (tx, rx) = mpsc::sync_channel::<Job>(128);
         let thread = std::thread::Builder::new()
             .name("polyclave-sqlite-writer".into())
@@ -279,4 +282,44 @@ impl Store {
         )?;
         Ok(seq)
     }
+}
+
+fn upgrade_provider_profiles(db: &mut Connection) -> Result<()> {
+    let sql: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='provider_profiles'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("'agy_cli'") && sql.contains("'dsh_cli'") {
+        return Ok(());
+    }
+    db.pragma_update(None, "foreign_keys", false)?;
+    let res = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE provider_profiles_rebuilt (
+                id              TEXT PRIMARY KEY,
+                display_name    TEXT NOT NULL,
+                kind            TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic_compat', 'codex_cli', 'claude_cli', 'agy_cli', 'dsh_cli')),
+                base_url        TEXT,
+                keyring_account TEXT,
+                models_json     TEXT NOT NULL,
+                created_at      TEXT NOT NULL
+             );
+             INSERT INTO provider_profiles_rebuilt
+               SELECT id, display_name, kind, base_url, keyring_account, models_json, created_at
+               FROM provider_profiles;
+             DROP TABLE provider_profiles;
+             ALTER TABLE provider_profiles_rebuilt RENAME TO provider_profiles;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = db.pragma_update(None, "foreign_keys", true);
+    res
 }
