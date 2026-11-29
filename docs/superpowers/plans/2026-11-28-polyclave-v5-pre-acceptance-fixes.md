@@ -109,6 +109,7 @@
 ## 3. 阶段三：真机验收通过后的下一阶段待办（本轮明确不做）
 
 - **角色级模型与推理等级预设 + 三级审查模式**：在 Settings 中为各 Agent / 角色（Hub、Worker、Reviewer、盲审席位）预先绑定默认模型与推理等级（reasoning effort / thinking budget），派工与发起盲审时自动生效；内置“日常单异构 / 省 Token 单轮多模型盲审 / 里程碑多轮交叉互评”三档审查模式。
+- **全厂商原生会话受控镜像导出（方案 A）**：所有厂商 Agent（`codex`、`claude`、`agy`、`dsh`）运行时仍严格隔离在 `<state-dir>/isolated-homes/<vendor>/`（绝不开放用户全局配置目录写权限）；轮次结算后由可信宿主按 Settings 开关执行脱敏（剥离一次性 MCP token 与凭据）、将 `cwd` 从 `worktrees/<runId>-a<n>` 映射回原仓库路径，并通过 `canonical_real_path` 校验后受控导出到各厂商原生会话目录（如 `~/.codex/sessions/`、`~/.claude/projects/` 及 `agy`/`dsh` 原生历史目录），方便用户在各家原生客户端/CLI 中随时回看 Polyclave 派出的全部会话。
 - 借鉴 `dsh-superagent-prototype` 的 4 项进阶工程能力：**`SETUP.md` AI 引导式配置** + **面向外部读者的编号短文文档（`000`–`005`）**、**真实启动环境预检（Setup Problems 面板）与只读数据库快照回放**、**PR Gate `dry-run` / `Observe` 演习模式**、**人的优先槽位 + 失败三次进系统问题降噪**。
 - Spec Decision 15（`raise_plan_issue` 4 段式决策卡、2 轮返工熔断）及此前暂停的 Mesh、`host_run`、CUA、自进化/社区蒸馏扩展。
 - **明确不抄的红线**：不引入团队多源准入矩阵与飞书/第三方 IM 云入口、不把只读 Hub 缩成薄 Router、不用提示词代替宿主安全边界、不采用“tree 不变允许改写历史”的审批模型、不复用脏目录跳过 Attempt 隔离。
