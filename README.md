@@ -1,10 +1,27 @@
 # Polyclave
 
-Polyclave is a local daemon that runs coding agents from several vendors and checks their work itself. A Hub session (the manager you talk to) plans the work and hands coding tasks to Worker Runs. A Worker can be Codex, Claude Code, Antigravity (`agy`) or DeepSeek Harness (`dsh`). Polyclave does not take an agent's word that a task is done. A Run is `done` only when the host's own Git mirror agrees with the agent's signed receipt.
+Polyclave is a lightweight, local-first multi-vendor coding-agent orchestration hub with host-verified Git delivery and human-approved PR gating.
+
+It is **not an IDE** — there is no built-in code editor, terminal emulator, or embedded browser. Polyclave plugs into your existing machine, editor, repositories, and vendor CLIs (`codex`, `claude`, `agy`, `dsh`) as an external control and verification layer: a Hub session plans and delegates work, isolated Worker Runs execute in per-Attempt worktrees, and the host verifies every delivery against its own Git mirror before anything is accepted, pushed, or merged.
 
 This is v5: a Rust daemon (`polyclaved`), a Tauri v2 desktop shell, and a TypeScript UI. The Node v4 prototype was removed from the tree in `01c8645`; see the last entry of `HANDOFF.md` for what that removal does and does not prove.
 
 The governing design is `docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`.
+
+## Core Principles
+
+- **Zero trust in agent self-reports (R1):** A Run is never marked `done` just because an agent says it finished. The host checks the agent's one-shot MCP receipt against the host-owned append-only Git mirror (`receive.denyDeletes`, `receive.denyNonFastForwards`), verifying the exact SHA, base ancestry, `Run-Id` commit trailers, and `allowed_paths` scope. Unknown states never upgrade to `done`.
+- **Attempt isolation over dirty retries:** Each Attempt gets its own worktree and bare staging repository. If a Worker is cancelled or crashes while writes may still be in flight, that Attempt is marked `cancelled` or `superseded` and the next retry starts fresh from a clean base.
+- **Separation of execution, review, and merge:** Cross-vendor reviewers inspect full-range diffs in disposable read-only worktrees, while human approval on desktop or phone is bound to the exact verified SHA (`expectedHeadOid`).
+- **Local-first privacy:** The daemon binds to `127.0.0.1` only, isolates vendor homes, blocks public push/mesh endpoints by default, and treats external GitHub/CI events as untrusted host observations rather than user instructions.
+
+## Core Features
+
+- **Lightweight multi-vendor orchestration:** Hub sessions (API or CLI) coordinate coding tasks across Codex, Claude Code, Antigravity (`agy`), and DeepSeek Harness (`dsh`) without replacing your local editor or shell.
+- **Host-verified Git delivery & brokered staging:** Host-owned bare mirrors, per-Attempt worktrees/staging repos, host-signed `commit_and_stage` with path enforcement, and one-shot `submit_result` MCP receipts.
+- **Cross-vendor PR Gate & Council:** Automated preflight checks, disposable read-only review worktrees, configurable review modes (`Off`, `DailyHeterogeneous`, `TokenSaverBlind`, `MilestoneCrossReview`), three-tier evidence separation (R1 delivery vs. same-SHA CI vs. human judgment), `expectedHeadOid` merge locking, and instant global Pause auto-merge revocation.
+- **Private remote approval & cross-machine Mesh:** Tailscale Serve QR pairing with device revocation, private `ntfy`/UnifiedPush metadata alerts, and deny-by-default cross-machine Agent Mesh dispatch using attenuated capability tokens inspired by `google/agentmesh`.
+- **Durable local memory & log-driven workflow review:** SQLite (WAL) + FTS5 local memory and scheduled workflow evolution once real run logs accumulate.
 
 ## Layout
 
@@ -176,3 +193,7 @@ UI checks, from `apps/polyclave-app/ui`: `npm run typecheck`, `npm run build`, a
 | Lessons | `docs/LESSONS.md` |
 | Product and design system | `PRODUCT.md`, `DESIGN.md` |
 | v4 design (history) | `docs/superpowers/specs/2026-11-25-agent-console-design-v4.md` |
+
+## License
+
+[MIT](LICENSE)
