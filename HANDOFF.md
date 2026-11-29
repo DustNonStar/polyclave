@@ -1682,3 +1682,32 @@ Not done:
 - V3 / V4 (need a test repository and the two `Polyclave.GitHub` tokens `bot_token`, `reviewer_token`).
 - V5 (needs `tailscale serve --bg 4310`, `POLYCLAVE_TAILSCALE_ORIGIN` and the phone).
 - Not pushed.
+
+## Stage 2 real-environment acceptance — V1 Claude, V3, V4 and PR Gate re-run fix
+
+Commits:
+- `245f133 fix: give sandboxed claude workers a host-bound login and keep cli failure detail` (pushed; native CI run `46202354043` passed on macOS and Windows)
+- `376a14a fix: re-run a stopped pr gate through the reviewer dialog`
+
+Tests:
+- On `376a14a`: `cargo fmt --all -- --check` clean; `cargo clippy --locked --workspace --all-targets -- -D warnings` clean; `cargo test --locked --workspace` 225 passed, 0 failed. `tsc --noEmit` clean, `npm run build` ok, `test:browser` (system Chrome) passed, `proto.ts` no diff.
+- New browser test `tests/pr-gate-rerun.mjs` (paused gate at 1440, failed gate at 375): fails on the old code (no dialog, timeout), passes with the fix. No existing test changed.
+- Native CI for `376a14a`: pending until pushed.
+
+Hand check (real `codex`, real `claude`, real `polyclaved`, private GitHub test repository with two accounts; numbers in `handcheck/stage2-acceptance/measurements.md`):
+- V1 claude: passed after the token fix — run `r4243339c` `done`, `result_source=agent`, 24 s. The token value appears nowhere in state, log or fixture repo.
+- V3: passed. Real heterogeneous review (codex Worker, claude Reviewer posting as the second account). A seeded defect drew `CHANGES_REQUESTED`; Attempt 2 `262bce2` has parent `d0e6689` (Attempt 1), changes only `notes.md`, keeps `README.md` byte-identical; the second review `APPROVED`; gate `awaiting_human_approval`, one active gate per run (`v3-desktop-awaiting-approval-after-revise.jpg`). The first gate failed preflight correctly because the fixture `main` did not require an approving review.
+- V4 A: passed. Approving a `CLEAN` PR merged it at once (PR #2 `MERGED`, no auto-merge request), gate `merged` (`v4a-desktop-merged.jpg`).
+- V4 B: passed. Approving while the required check ran armed auto-merge (`SQUASH` on GitHub), hid `Run PR Gate`, and refused sibling gates through the API (409, no new row); global Pause removed the auto-merge request on GitHub and left the gate `paused` (`v4b-desktop-auto-merge-armed.jpg`, `v4b-desktop-paused-disarmed.jpg`, `v4b-phone-375-paused-gate.jpg`, 375 px no overflow).
+- Real defect found and fixed: `Run PR Gate` on a stopped gate sent no reviewer, the host fell back to `manager`-session defaults (none here), and the page showed a bare 409; a paused gate could not be resumed from the UI. After the fix the dialog opens prefilled (`fix-desktop-rerun-dialog.jpg`) and the real re-run of the paused gate produced gate `g8da71fd1`, reviewed and `awaiting_human_approval` on PR #1.
+- Observations (not fixed): a cancelled GitHub check is recorded as `failed` evidence; human PR reviews only become Hub notices, so a revise from a human `REQUEST_CHANGES` needs a working Hub provider (the fixture Hub had no DeepSeek key).
+
+Issues: none opened in `PLAN-ISSUES.md`.
+
+Cleanup: slow CI run cancelled and the `SLOW_CI` variable removed; the acceptance daemon is still running on port 4310 for V5; fixtures kept under `/tmp/polyclave-hc/`.
+
+Privacy scan: see the last line of the pre-push run.
+
+Not done:
+- V5 (needs `tailscale serve --bg 4310`, `POLYCLAVE_TAILSCALE_ORIGIN` and the phone).
+- PR #1 on the test repository stays open (its last CI run was cancelled on purpose).

@@ -24,6 +24,43 @@ Sandbox probe with an equivalent profile (`sandbox-exec`): `ls ~/.ssh` → `Oper
 
 Page after the restarts, reloaded with the new loopback token: no `Running` card, no stale stream text, status bar `0 running · 3 to review`. 375 px: `documentElement.scrollWidth <= clientWidth`, no element with visible horizontal overflow.
 
+## V1 — Claude re-run with the bound token
+
+| Run | Vendor | Result |
+|---|---|---|
+| `r4243339c` | claude | `done`, `result_source=agent`, `result_sha=05c148f3…`, 24 s |
+
+Token scan after the run: the exact token value and `sk-ant-` occur nowhere in the state dir, `daemon.log` or the fixture repo.
+
+## V3 — real GitHub, two accounts, revise from `from_sha`
+
+Test repository: private `polyclave-acceptance-sandbox`, `main` protected (required check `check`, 1 approving review), squash + auto-merge allowed. `bot_token` → owner account, `reviewer_token` → a second account with write access (verified with `GET /user` on each token).
+
+| Step | Evidence |
+|---|---|
+| First gate `g5b0e49a4` | `failed` at preflight: `branch 'main' does not require at least 1 approving review` (fixture lacked the rule; added, then re-run) |
+| Gate `ge3c1746f` (run `reb06cb31`, codex → claude reviewer) | PR #1 opened by bot, reviewer account `APPROVED` with `[agent-reviewer · claude/claude-sonnet-4-6 · e4f2939…]`, gate `awaiting_human_approval` |
+| Gate `g8e77c28b` (run `r35e76eb8`, seeded defect `7 * 8 = 54` in `notes.md`) | reviewer `CHANGES_REQUESTED` @ `d0e6689` ("arithmetic error — 7 * 8 = 56"); Attempt 2 commit `262bce2` parent `d0e6689`; `git diff d0e6689 262bce2` touches only `notes.md`; `README.md` identical to Attempt 1; reviewer `APPROVED` @ `262bce2`; gate `awaiting_human_approval`, `revise_rounds=1`; attempts `1 superseded`, `2 completed` |
+| I1 | one active gate per run at every check |
+
+Screenshot: `v3-desktop-awaiting-approval-after-revise.jpg`.
+
+## V4 — merge and auto-merge
+
+| Branch | Evidence |
+|---|---|
+| A: approve `g8e77c28b` with PR #2 `CLEAN`, `check: SUCCESS` | PR #2 `MERGED` by the bot account (merge commit `4e8b356`), `autoMergeRequest` null, gate `merged` (`v4a-desktop-merged.jpg`) |
+| B: approve `ge3c1746f` while PR #1 required check `IN_PROGRESS` (`BLOCKED`) | gate `auto_merge_armed`, PR #1 `autoMergeRequest {method: SQUASH}`; no `Run PR Gate` button; `POST /api/pr-gates/reb06cb31/run` and `/ge3c1746f/run` → 409, no new gate row (`v4b-desktop-auto-merge-armed.jpg`) |
+| B: global Pause | PR #1 `autoMergeRequest` null on GitHub, gate `paused`, `auto_merge_armed=0` (`v4b-desktop-paused-disarmed.jpg`); 375 px gate card: `scrollWidth 375/375`, no visible overflow (`v4b-phone-375-paused-gate.jpg`) |
+
+PR #1 is approved by both reviewer rounds but stays open: its last CI run was cancelled on purpose after the Pause check.
+
+## Fix found during V3/V4 — re-running a stopped gate
+
+`Run PR Gate` on a `failed` / `paused` gate POSTed `/api/pr-gates/<gate>/run` with an empty body → 409 `Request refused in the current state` (network log, both for `g5b0e49a4` failed and `ge3c1746f` paused). The server then takes reviewers from `manager` sessions of the repo; the fixture (like most setups) has none, so no heterogeneous reviewer is selected. After the fix the button opens the PR Gate dialog prefilled with the gate's repository and branch (`fix-desktop-rerun-dialog.jpg`); submitting it on the real daemon created gate `g8da71fd1`, which reused PR #1, was reviewed by claude and reached `awaiting_human_approval`.
+
+Observation: a cancelled GitHub check is reported as `check 'check' (pending->failed)` and shown as `failed` evidence.
+
 ## Not run
 
-V1 Claude (needs a `Polyclave.Claude` token), V3/V4 (no `Polyclave.GitHub` tokens, no test repository), V5 (Tailscale Serve not configured, needs the phone).
+V5 (Tailscale Serve not configured, needs the phone).
