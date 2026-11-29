@@ -304,11 +304,18 @@ impl TurnRunner {
                     {
                         let id = work.attempt.id;
                         let exit = outcome.code;
+                        let clear_stale_thread =
+                            exit != Some(0) && work.attempt.agent_thread_id.is_some();
                         self.runs.store.write(move |db|{
                             let stamp=now(db)?;
                             db.execute("UPDATE turns SET status=?2,end_reason='exit',writer_check='excluded',exit_code=?3,ended_at=?4 WHERE id=?1",
                                 params![turn,if exit==Some(0){"completed"}else{"failed"},exit,stamp])?;
-                            db.execute("UPDATE attempts SET corrections=corrections+1 WHERE id=?1",[id])?;
+                            db.execute(
+                                "UPDATE attempts SET corrections=corrections+1,
+                                    agent_thread_id=CASE WHEN ?2 THEN NULL ELSE agent_thread_id END
+                                 WHERE id=?1",
+                                params![id, clear_stale_thread],
+                            )?;
                             change(db,ChangeTopic::Turn,&turn.to_string(),&load_turn(db,turn)?)?;
                             change(db,ChangeTopic::Attempt,&id.to_string(),&load_attempt(db,id)?)
                         })?;
@@ -628,7 +635,16 @@ impl TurnRunner {
         };
         match work.run.vendor {
             Vendor::Codex => codex_worker(&ctx),
-            Vendor::Claude => claude_worker(&ctx, Uuid::new_v4(), self.confinement.as_deref()),
+            Vendor::Claude => {
+                if let Some(thread_id) = work.attempt.agent_thread_id.as_deref() {
+                    polyclave_adapters::sync_claude_session_for_worktree(
+                        &self.state,
+                        &work.workspace.cwd,
+                        thread_id,
+                    );
+                }
+                claude_worker(&ctx, Uuid::new_v4(), self.confinement.as_deref())
+            }
             Vendor::Agy => agy_worker(&ctx),
             Vendor::Dsh => dsh_worker(&ctx),
         }

@@ -2,7 +2,9 @@ use crate::{
     base_environment, claude_secure_storage_dir, prepare_isolated_home, push_option, roots,
     tmp_config_path, ClaudeIsolation, Error, WorkerCommand, WorkerContext,
 };
-use polyclave_os::{create_private_dir, resolve_cli_binary, write_private_file};
+use polyclave_os::{
+    canonical_real_path, create_private_dir, resolve_cli_binary, write_private_file,
+};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::{json, Value};
 #[cfg(target_os = "macos")]
@@ -300,6 +302,48 @@ pub fn claude_args(config: &Path, id: Uuid, resume: bool, model: Option<&str>) -
 
 pub fn claude_effort_args(effort: ReasoningEffort) -> [OsString; 2] {
     ["--effort".into(), crate::effort_level(effort).into()]
+}
+
+/// Copies `<session_id>.jsonl` into `<isolated-claude>/projects/<encoded_new_cwd>/`
+/// when a revision Attempt inherits a session from an earlier worktree so
+/// `claude --resume <session_id>` can find it and hit the prompt cache.
+pub fn sync_claude_session_for_worktree(state_dir: &Path, new_cwd: &Path, session_id: &str) {
+    if session_id.trim().is_empty() || session_id.contains(['/', '\\', '\0']) {
+        return;
+    }
+    let Ok(isolated) = prepare_isolated_home(state_dir, Vendor::Claude) else {
+        return;
+    };
+    let projects = isolated.join("projects");
+    let canonical_cwd = canonical_real_path(new_cwd).unwrap_or_else(|_| new_cwd.to_path_buf());
+    let encoded: String = canonical_cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | '.') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let dst_dir = projects.join(encoded);
+    let file_name = format!("{session_id}.jsonl");
+    let dst_file = dst_dir.join(&file_name);
+    if dst_file.is_file() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&projects) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&file_name);
+        if candidate.is_file() {
+            let _ = create_private_dir(&dst_dir);
+            let _ = std::fs::copy(&candidate, &dst_file);
+            break;
+        }
+    }
 }
 
 pub fn claude_worker(

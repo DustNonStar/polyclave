@@ -10,6 +10,7 @@ pub use agy::{agy_args, agy_worker, parse_agy};
 pub use claude::MacosSeatbeltIsolation;
 pub use claude::{
     claude_args, claude_effort_args, claude_worker, default_claude_isolation, parse_claude,
+    sync_claude_session_for_worktree,
 };
 pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
 pub use dsh::{dsh_args, dsh_worker, parse_dsh};

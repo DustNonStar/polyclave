@@ -959,3 +959,122 @@ async fn revision_commit_and_stage_resolves_earlier_attempt_when_previous_attemp
     );
     server.abort();
 }
+
+#[test]
+fn run_reasoning_effort_persists_across_reopen_and_revision_reuses_worker_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("a.rs"), "v0\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let db_path = dir.path().join("ledger.db");
+    let state_dir = dir.path().join("state");
+    let store = polyclave_store::Store::open(&db_path).unwrap();
+    let repo_canon = polyclave_os::canonical_real_path(&repo).unwrap();
+    let repo_text = repo_canon.to_str().unwrap().to_owned();
+    store
+        .write({
+            let repo_text = repo_text.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('builtin-hub','Hub','codex_cli','[]','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('s1','Hub','hub',?1,'builtin-hub','default','now')",
+                    [&repo_text],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mirror = Arc::new(polyclave_core::mirror::MirrorManager::new(&state_dir).unwrap());
+    let manager = RunManager::new(store, mirror);
+    let mut req = RunRequest {
+        hub_session_id: "s1".into(),
+        request_id: "req-effort-persist".into(),
+        vendor: polyclave_proto::Vendor::Codex,
+        model: Some("gpt-6.1-terra".into()),
+        reasoning_effort: Some(polyclave_proto::ReasoningEffort::Xhigh),
+        repo_cwd: repo.clone(),
+        instructions: "do work".into(),
+        base_branch: "main".into(),
+        ticket_id: None,
+    };
+    let (run, created) = manager.accept(req.clone()).unwrap();
+    assert!(created);
+    drop(manager);
+
+    let reopened_store = polyclave_store::Store::open(&db_path).unwrap();
+    let reopened_mirror = Arc::new(polyclave_core::mirror::MirrorManager::new(&state_dir).unwrap());
+    let reopened = RunManager::new(reopened_store, reopened_mirror);
+
+    let (replayed, created_again) = reopened.accept(req.clone()).unwrap();
+    assert!(!created_again);
+    assert_eq!(replayed.id, run.id);
+
+    req.reasoning_effort = Some(polyclave_proto::ReasoningEffort::Low);
+    assert!(matches!(
+        reopened.accept(req),
+        Err(polyclave_store::Error::ConflictError)
+    ));
+
+    let work1 = reopened.begin(&run.id, TurnMode::Start).unwrap();
+    assert_eq!(
+        work1.reasoning_effort,
+        Some(polyclave_proto::ReasoningEffort::Xhigh)
+    );
+
+    let head_sha = git(&repo, &["rev-parse", "HEAD"]);
+    git(
+        &work1.id.run.mirror,
+        &["update-ref", &work1.id.full_ref(), &head_sha],
+    );
+    let attempt1 = work1.attempt.id;
+    let rid = run.id.clone();
+    let payload = serde_json::json!({"sha": head_sha}).to_string();
+    reopened
+        .store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                 VALUES(1,'s1',?1,?2,'start','completed','authorized','host','boot','tok','now')",
+                rusqlite::params![rid, attempt1],
+            )?;
+            db.execute(
+                "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                 VALUES(?1,?2,1,1,?3,'now')",
+                rusqlite::params![rid, attempt1, payload],
+            )?;
+            db.execute(
+                "UPDATE attempts SET status='completed', agent_thread_id='thread-abc-123' WHERE id=?1",
+                [attempt1],
+            )?;
+            db.execute(
+                "UPDATE runs SET status='done', result_sha=?2, result_source='agent', accepted_attempt_id=?3 WHERE id=?1",
+                rusqlite::params![rid, head_sha, attempt1],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let work2 = reopened.begin_revision(&run.id).unwrap();
+    assert_eq!(work2.attempt.attempt_no, 2);
+    assert_eq!(
+        work2.reasoning_effort,
+        Some(polyclave_proto::ReasoningEffort::Xhigh)
+    );
+    assert_eq!(
+        work2.attempt.agent_thread_id.as_deref(),
+        Some("thread-abc-123")
+    );
+}
