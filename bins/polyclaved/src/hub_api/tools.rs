@@ -96,6 +96,7 @@ impl Hub {
                         return Err(Error::Profile);
                     }
                     Ok(StartCouncilRequest {
+    review_mode: None,
                         council_id: req_input.council_id,
                         hub_session_id: Some(caller_clone.session),
                         ticket_id: req_input.ticket_id,
@@ -124,6 +125,7 @@ impl Hub {
                 let reviewers = req_input.reviewers.map(|list| {
                     list.into_iter()
                         .map(|r| ReviewerSpec {
+                            reasoning_effort: None,
                             vendor: r.vendor,
                             model: r.model,
                         })

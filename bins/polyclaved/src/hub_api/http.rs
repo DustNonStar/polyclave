@@ -526,6 +526,7 @@ async fn start_council(State(hub): State<Hub>, Json(body): Json<StartCouncilBody
             ));
         }
         Ok(StartCouncilRequest {
+            review_mode: None,
             council_id: body.council_id,
             hub_session_id: body.hub_session_id,
             ticket_id: body.ticket_id,
@@ -721,6 +722,7 @@ async fn run_pr_gate(
         items
             .into_iter()
             .map(|r| ReviewerSpec {
+                reasoning_effort: None,
                 vendor: r.vendor,
                 model: r.model,
             })

@@ -6,7 +6,7 @@ use crate::{
 use futures_util::future::join_all;
 use polyclave_proto::{
     CouncilDto, CouncilLevel, CouncilProposalDto, CouncilStatus, PlanningPreference,
-    ProposalPayload, Vendor,
+    ProposalPayload, ReasoningEffort, ReviewMode, Vendor,
 };
 use polyclave_store::{NewCouncil, NewProposal, Store};
 use serde_json::Value;
@@ -18,6 +18,7 @@ const MAX_SCHEMA_RETRIES: usize = 2;
 
 #[derive(Clone)]
 pub struct CouncilParticipant {
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub vendor: Vendor,
     pub model: String,
     pub provider: Arc<dyn HubModelProvider>,
@@ -25,6 +26,7 @@ pub struct CouncilParticipant {
 
 #[derive(Clone)]
 pub struct StartCouncilRequest {
+    pub review_mode: Option<ReviewMode>,
     pub council_id: Option<String>,
     pub hub_session_id: Option<String>,
     pub ticket_id: Option<String>,
@@ -151,7 +153,7 @@ async fn run_isolated_participant(
         let (tx, _rx) = tokio::sync::broadcast::channel::<ProviderEvent>(32);
         let req = HubRequest {
             model: participant.model.clone(),
-            reasoning_effort: None,
+            reasoning_effort: participant.reasoning_effort,
             messages: messages.clone(),
             tools: Vec::new(),
         };
@@ -417,6 +419,89 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
     }
 
     let current = store.council(&council.id).map_err(map_store_err)?;
+    if req.review_mode == Some(ReviewMode::MilestoneCrossReview) {
+        let mut summary = current
+            .proposals
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}: {}",
+                    p.label,
+                    serde_json::to_string(&p.payload).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for participant in &req.participants {
+            for name in [vendor_slug(participant.vendor), participant.model.as_str()] {
+                if !name.is_empty() {
+                    summary = crate::pr_gate::redact_case_insensitive(&summary, name);
+                }
+            }
+        }
+        let prompt = format!("Cross-critique these anonymized proposals and return your revised proposal.\n{summary}");
+        let results = join_all(req.participants.iter().zip(labels.iter()).enumerate().map(
+            |(idx, (participant, label))| {
+                let prompt = prompt.clone();
+                let council_id = council.id.clone();
+                let label = label.clone();
+                let repo_cwd = req.repo_cwd.clone();
+                async move {
+                    let step = format!("cross_review:{idx}");
+                    let hash = compute_input_hash(
+                        &council_id,
+                        level,
+                        &repo_cwd,
+                        &prompt,
+                        participant.vendor,
+                        &participant.model,
+                    );
+                    let payload = if let Some(cp) = store
+                        .council_checkpoint(&council_id, &step)
+                        .map_err(|e| e.to_string())?
+                    {
+                        if cp.input_hash != hash {
+                            return Err("cross-review checkpoint mismatch".to_owned());
+                        }
+                        serde_json::from_value(cp.output)
+                            .map_err(|e| format!("corrupt cross-review checkpoint: {e}"))?
+                    } else {
+                        let payload =
+                            run_isolated_participant(participant, &repo_cwd, level, &prompt)
+                                .await?;
+                        store
+                            .record_council_checkpoint(
+                                &council_id,
+                                &step,
+                                &hash,
+                                serde_json::to_value(&payload).map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        payload
+                    };
+                    Ok::<_, String>(CouncilProposalDto {
+                        label,
+                        payload,
+                        vendor: None,
+                        model: None,
+                    })
+                }
+            },
+        ))
+        .await;
+        let mut critiques = Vec::new();
+        for result in results {
+            match result {
+                Ok(critique) => critiques.push(critique),
+                Err(err) => failure_reasons.push(err),
+            }
+        }
+        failure_reasons.extend(
+            evaluate_escalations(level, &critiques)
+                .into_iter()
+                .map(|reason| format!("cross-review: {reason}")),
+        );
+    }
     let mut escalation_reasons = evaluate_escalations(level, &current.proposals);
     escalation_reasons.extend(failure_reasons);
 
@@ -555,6 +640,7 @@ mod tests {
         let council = start_council(
             &store,
             StartCouncilRequest {
+                review_mode: None,
                 council_id: None,
                 hub_session_id: Some("hub".into()),
                 ticket_id: None,
@@ -564,16 +650,19 @@ mod tests {
                 prompt: "Design feature X".into(),
                 participants: vec![
                     CouncilParticipant {
+                        reasoning_effort: None,
                         vendor: Vendor::Codex,
                         model: "gpt-5.3-codex".into(),
                         provider: p1.clone(),
                     },
                     CouncilParticipant {
+                        reasoning_effort: None,
                         vendor: Vendor::Claude,
                         model: "claude-sonnet-4-6".into(),
                         provider: p2.clone(),
                     },
                     CouncilParticipant {
+                        reasoning_effort: None,
                         vendor: Vendor::Dsh,
                         model: "deepseek-reasoner".into(),
                         provider: p3.clone(),
@@ -669,6 +758,7 @@ mod tests {
         let result = start_council(
             &store,
             StartCouncilRequest {
+                review_mode: None,
                 council_id: Some(created.id.clone()),
                 hub_session_id: None,
                 ticket_id: None,
@@ -678,11 +768,13 @@ mod tests {
                 prompt: "Implement Y".into(),
                 participants: vec![
                     CouncilParticipant {
+                        reasoning_effort: None,
                         vendor: Vendor::Codex,
                         model: "gpt-5".into(),
                         provider: p1.clone(),
                     },
                     CouncilParticipant {
+                        reasoning_effort: None,
                         vendor: Vendor::Claude,
                         model: "claude-opus".into(),
                         provider: p2.clone(),
@@ -751,6 +843,7 @@ mod tests {
         let result = start_council(
             &store,
             StartCouncilRequest {
+                review_mode: None,
                 council_id: None,
                 hub_session_id: None,
                 ticket_id: None,
@@ -759,6 +852,7 @@ mod tests {
                 preference: PlanningPreference::Balanced,
                 prompt: "Do Z".into(),
                 participants: vec![CouncilParticipant {
+                    reasoning_effort: None,
                     vendor: Vendor::Codex,
                     model: "gpt-5".into(),
                     provider: bad.clone(),
@@ -771,5 +865,55 @@ mod tests {
         assert_eq!(bad.call_count(), 3);
         assert_eq!(result.status, CouncilStatus::Failed);
         assert!(!result.escalation_reasons.is_empty());
+    }
+    #[tokio::test]
+    async fn milestone_cross_critique_is_anonymous_and_once_per_seat() {
+        let (_dir, store) = setup_store();
+        let first = valid_payload_json("Codex model-alpha proposes a change", &["src/a.rs"]);
+        let second = valid_payload_json("Claude model-beta proposes another", &["src/b.rs"]);
+        let p1 = ScriptedProvider::new(vec![&first, &first]);
+        let p2 = ScriptedProvider::new(vec![&second, &second]);
+        let result = start_council(
+            &store,
+            StartCouncilRequest {
+                review_mode: Some(ReviewMode::MilestoneCrossReview),
+                council_id: None,
+                hub_session_id: None,
+                ticket_id: None,
+                repo_cwd: "/tmp/repo".into(),
+                level: None,
+                preference: PlanningPreference::Balanced,
+                prompt: "Design".into(),
+                participants: vec![
+                    CouncilParticipant {
+                        vendor: Vendor::Codex,
+                        model: "model-alpha".into(),
+                        reasoning_effort: None,
+                        provider: p1.clone(),
+                    },
+                    CouncilParticipant {
+                        vendor: Vendor::Claude,
+                        model: "model-beta".into(),
+                        reasoning_effort: None,
+                        provider: p2.clone(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, CouncilStatus::AwaitingUser);
+        for p in [p1, p2] {
+            assert_eq!(p.call_count(), 2);
+            let prompts = p.seen_prompts.lock().unwrap();
+            let prompt = prompts[1].to_lowercase();
+            for name in ["codex", "claude", "model-alpha", "model-beta"] {
+                assert!(!prompt.contains(name), "{prompt}");
+            }
+        }
+        assert!(result
+            .proposals
+            .iter()
+            .all(|p| p.vendor.is_none() && p.model.is_none()));
     }
 }

@@ -399,11 +399,15 @@ impl ReviewerExecutor for HostReviewerExecutor {
                  Diff:\n{}",
                 req.pr_number, req.repo_slug, req.base_sha, req.head_sha, commits, diff
             );
+            let prompt = match req.cross_review_summary {
+                Some(summary) => format!("{prompt}\n\nAnonymized first-round reviews:\n{summary}"),
+                None => prompt,
+            };
             let reply = provider
                 .complete(
                     HubRequest {
                         model: req.model,
-                        reasoning_effort: None,
+                        reasoning_effort: req.reasoning_effort,
                         messages: vec![
                             ChatMessage::text(
                                 Role::System,
@@ -968,6 +972,7 @@ impl Hub {
                 _ => continue,
             };
             out.push(CouncilParticipant {
+                reasoning_effort: None,
                 vendor,
                 model,
                 provider,
@@ -1005,6 +1010,7 @@ impl Hub {
             .unwrap_or_default();
         rows.into_iter()
             .map(|(profile_id, model, vendor_col, base_url)| ReviewerSpec {
+                reasoning_effort: None,
                 vendor: infer_vendor(
                     vendor_col.as_deref(),
                     &profile_id,
@@ -1244,6 +1250,7 @@ impl Hub {
             _ => PrGatePrepError::Internal,
         })?;
         let req = RunPrGateRequest {
+            review_mode: None,
             run_id: run.id.clone(),
             hub_session_id,
             mirror_path: PathBuf::from(mirror_remote),

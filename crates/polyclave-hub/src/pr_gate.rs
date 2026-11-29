@@ -10,7 +10,10 @@ use crate::{
 };
 use polyclave_core::{scope::check_touched_paths, worktree::WorktreeManager, GitError};
 use polyclave_os::resolve_cli_binary;
-use polyclave_proto::{PauseStateDto, PrGateDto, PrGateStatus, ReviewVerdict, Vendor};
+use polyclave_proto::{
+    AgentRole, PauseStateDto, PrGateDto, PrGateStatus, ReasoningEffort, ReviewMode, ReviewVerdict,
+    Vendor,
+};
 use polyclave_store::{NewPrGate, NewPrReview, Store};
 use std::{
     collections::HashMap,
@@ -117,12 +120,15 @@ pub fn diff_capped(
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReviewerSpec {
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub vendor: Vendor,
     pub model: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct ReviewWorktreeRequest {
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub cross_review_summary: Option<String>,
     pub gate_id: String,
     pub repo_slug: String,
     pub pr_number: u64,
@@ -530,6 +536,7 @@ impl MirrorPusher for GitMirrorPusher {
 
 #[derive(Clone)]
 pub struct RunPrGateRequest {
+    pub review_mode: Option<ReviewMode>,
     pub run_id: String,
     pub hub_session_id: Option<String>,
     pub mirror_path: PathBuf,
@@ -629,18 +636,26 @@ fn lookup_author_launch(store: &Store, run_id: &str) -> Result<(Vendor, Option<S
     Ok((parse_vendor(&vendor_str)?, model))
 }
 
-fn is_heterogeneous(
-    author_vendor: Vendor,
-    author_model: Option<&str>,
-    reviewer: &ReviewerSpec,
-) -> bool {
-    if reviewer.vendor != author_vendor {
-        return true;
+pub(crate) fn redact_case_insensitive(text: &str, needle: &str) -> String {
+    if !needle.is_ascii() {
+        return "[redacted]".to_owned();
     }
-    match author_model {
-        Some(m) if !m.is_empty() => reviewer.model != m,
-        _ => false,
+    let mut out = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest
+            .get(..needle.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+        {
+            out.push_str("[redacted]");
+            rest = &rest[needle.len()..];
+        } else {
+            let ch = rest.chars().next().expect("nonempty");
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
     }
+    out
 }
 
 /// The Hub session that owns a Run, so a gate notice reaches a real inbox
@@ -755,16 +770,40 @@ pub fn admit_pr_gate(
         return Err(Error::Policy);
     }
 
-    let (author_vendor, author_model) = lookup_author_launch(store, &req.run_id)?;
-    let required_reviewers = if req.is_high_risk { 2 } else { 1 };
-    let selected_reviewers: Vec<ReviewerSpec> = req
-        .reviewers
-        .iter()
-        .filter(|r| is_heterogeneous(author_vendor, author_model.as_deref(), r))
-        .take(required_reviewers)
-        .cloned()
-        .collect();
-    if selected_reviewers.len() < required_reviewers {
+    let (author_vendor, _) = lookup_author_launch(store, &req.run_id)?;
+    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    let mut configured = req.reviewers.clone();
+    if configured.is_empty() {
+        if let Some(preset) = store
+            .get_role_presets()
+            .map_err(map_store_err)?
+            .into_iter()
+            .find(|p| p.role == AgentRole::Reviewer)
+        {
+            configured.push(ReviewerSpec {
+                vendor: preset.vendor,
+                model: preset.model.unwrap_or_default(),
+                reasoning_effort: preset.reasoning_effort,
+            });
+        }
+    }
+    let selected_reviewers: Vec<ReviewerSpec> = match mode {
+        ReviewMode::DailyHeterogeneous => configured
+            .iter()
+            .filter(|r| r.vendor != author_vendor)
+            .take(if req.is_high_risk { 2 } else { 1 })
+            .cloned()
+            .collect(),
+        _ => configured,
+    };
+    let minimum = if mode == ReviewMode::DailyHeterogeneous && !req.is_high_risk {
+        1
+    } else {
+        2
+    };
+    if selected_reviewers.len() < minimum
+        || !selected_reviewers.iter().any(|r| r.vendor != author_vendor)
+    {
         return Err(Error::Policy);
     }
 
@@ -1092,76 +1131,130 @@ pub async fn execute_admitted_pr_gate(
             .map_err(map_store_err)?;
 
         let mut revise_comments = Vec::new();
-        for spec in &selected_reviewers {
-            let mirror = req.mirror_path.clone();
-            let sha = current_head.clone();
-            let gate_id = gate.id.clone();
-            let repo_slug = req.repo_slug.clone();
-            let pr_number = pr.number;
-            let base_sha = req.base_sha.clone();
-            let reviewer = deps.reviewer.clone();
-            let spec_clone = spec.clone();
-
-            let outcome = WorktreeManager::with_disposable_review_worktree_async(
-                &mirror,
-                &sha.clone(),
-                move |wt_path| async move {
-                    reviewer
-                        .run_review(ReviewWorktreeRequest {
-                            gate_id,
-                            repo_slug,
-                            pr_number,
-                            base_sha,
-                            head_sha: sha,
-                            worktree_path: wt_path,
-                            vendor: spec_clone.vendor,
-                            model: spec_clone.model,
-                        })
-                        .await
-                        .map_err(|_| GitError::Command("heterogeneous review failed"))
-                },
-            )
-            .await
-            .map_err(map_git_err)?;
-
-            let event = match outcome.verdict {
-                ReviewVerdict::Approve => ReviewEvent::Approve,
-                ReviewVerdict::Revise => ReviewEvent::RequestChanges,
+        let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+        let rounds = if mode == ReviewMode::MilestoneCrossReview {
+            2
+        } else {
+            1
+        };
+        let mut first_round: Vec<ReviewOutcome> = Vec::new();
+        for round in 0..rounds {
+            let summary = if round == 1 {
+                let mut summary = first_round
+                    .iter()
+                    .enumerate()
+                    .map(|(i, outcome)| {
+                        format!(
+                            "Reviewer {}: {:?}\n{}",
+                            (b'A' + i as u8) as char,
+                            outcome.verdict,
+                            outcome.comments
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n---\n");
+                for spec in &selected_reviewers {
+                    for name in [vendor_slug(spec.vendor), spec.model.as_str()] {
+                        if !name.is_empty() {
+                            summary = redact_case_insensitive(&summary, name);
+                        }
+                    }
+                }
+                Some(summary)
+            } else {
+                None
             };
-            let submitted = deps
-                .scm
-                .submit_review(SubmitReviewRequest {
-                    repo_slug: req.repo_slug.clone(),
-                    pr_number: pr.number,
-                    reviewed_sha: current_head.clone(),
-                    vendor: vendor_slug(spec.vendor).to_owned(),
-                    model: spec.model.clone(),
-                    event,
-                    body: outcome.comments.clone(),
-                })
-                .await
-                .map_err(map_scm_err)?;
+            for (seat, spec) in selected_reviewers.iter().enumerate() {
+                let mirror = req.mirror_path.clone();
+                let sha = current_head.clone();
+                let gate_id = gate.id.clone();
+                let repo_slug = req.repo_slug.clone();
+                let pr_number = pr.number;
+                let base_sha = req.base_sha.clone();
+                let reviewer = deps.reviewer.clone();
+                let spec_clone = spec.clone();
 
-            gate = deps
-                .store
-                .record_pr_review(
-                    &gate.id,
-                    NewPrReview {
-                        reviewer_vendor: spec.vendor,
-                        reviewer_model: spec.model.clone(),
-                        reviewed_sha: current_head.clone(),
-                        verdict: outcome.verdict,
-                        comments: outcome.comments.clone(),
-                        github_review_id: Some(submitted.id as i64),
+                let summary = summary.clone();
+                let mut outcome = WorktreeManager::with_disposable_review_worktree_async(
+                    &mirror,
+                    &sha.clone(),
+                    move |wt_path| async move {
+                        reviewer
+                            .run_review(ReviewWorktreeRequest {
+                                reasoning_effort: spec_clone.reasoning_effort,
+                                cross_review_summary: summary,
+                                gate_id,
+                                repo_slug,
+                                pr_number,
+                                base_sha,
+                                head_sha: sha,
+                                worktree_path: wt_path,
+                                vendor: spec_clone.vendor,
+                                model: spec_clone.model,
+                            })
+                            .await
+                            .map_err(|_| GitError::Command("heterogeneous review failed"))
                     },
                 )
-                .map_err(map_store_err)?;
+                .await
+                .map_err(map_git_err)?;
 
-            if outcome.verdict == ReviewVerdict::Revise {
-                revise_comments.push(outcome.comments);
+                if round == 0 && rounds == 2 {
+                    first_round.push(outcome);
+                    continue;
+                }
+                if mode != ReviewMode::DailyHeterogeneous {
+                    for reviewer in &selected_reviewers {
+                        for name in [vendor_slug(reviewer.vendor), reviewer.model.as_str()] {
+                            if !name.is_empty() {
+                                outcome.comments = redact_case_insensitive(&outcome.comments, name);
+                            }
+                        }
+                    }
+                    outcome.comments = format!(
+                        "Reviewer {}: {}",
+                        (b'A' + seat as u8) as char,
+                        outcome.comments
+                    );
+                }
+                let event = match outcome.verdict {
+                    ReviewVerdict::Approve => ReviewEvent::Approve,
+                    ReviewVerdict::Revise => ReviewEvent::RequestChanges,
+                };
+                let submitted = deps
+                    .scm
+                    .submit_review(SubmitReviewRequest {
+                        repo_slug: req.repo_slug.clone(),
+                        pr_number: pr.number,
+                        reviewed_sha: current_head.clone(),
+                        vendor: vendor_slug(spec.vendor).to_owned(),
+                        model: spec.model.clone(),
+                        event,
+                        body: outcome.comments.clone(),
+                    })
+                    .await
+                    .map_err(map_scm_err)?;
+
+                gate = deps
+                    .store
+                    .record_pr_review(
+                        &gate.id,
+                        NewPrReview {
+                            reviewer_vendor: spec.vendor,
+                            reviewer_model: spec.model.clone(),
+                            reviewed_sha: current_head.clone(),
+                            verdict: outcome.verdict,
+                            comments: outcome.comments.clone(),
+                            github_review_id: Some(submitted.id as i64),
+                        },
+                    )
+                    .map_err(map_store_err)?;
+
+                if outcome.verdict == ReviewVerdict::Revise {
+                    revise_comments.push(outcome.comments);
+                }
             }
         }
-
         if revise_comments.is_empty() {
             break;
         }
@@ -2147,6 +2240,7 @@ mod tests {
         let err = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -2160,6 +2254,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Codex,
                     model: "gpt-5.3-codex".into(),
                 }],
@@ -2175,6 +2270,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -2188,6 +2284,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-sonnet-4-6".into(),
                 }],
@@ -2240,6 +2337,7 @@ mod tests {
         let blocked = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
                 mirror_path: fix.mirror.clone(),
@@ -2253,6 +2351,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-sonnet-4-6".into(),
                 }],
@@ -2300,6 +2399,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -2313,6 +2413,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-sonnet-4-6".into(),
                 }],
@@ -3389,6 +3490,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
                 mirror_path: fix.mirror.clone(),
@@ -3402,6 +3504,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-sonnet-4-6".into(),
                 }],
@@ -3479,6 +3582,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -3492,6 +3596,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-sonnet-4-6".into(),
                 }],
@@ -3606,6 +3711,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -3619,6 +3725,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-sonnet-4-6".into(),
                 }],
@@ -3677,6 +3784,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                review_mode: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
                 mirror_path: fix.mirror.clone(),
@@ -3690,6 +3798,7 @@ mod tests {
                 touched_paths: vec!["src/**".into()],
                 is_high_risk: false,
                 reviewers: vec![ReviewerSpec {
+                    reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-sonnet-4-6".into(),
                 }],
@@ -3742,6 +3851,7 @@ mod tests {
 
     fn range_request(fix: &GitFixture, head: &str, branch: &str) -> RunPrGateRequest {
         RunPrGateRequest {
+            review_mode: None,
             run_id: "run1".into(),
             hub_session_id: None,
             mirror_path: fix.mirror.clone(),
@@ -3755,6 +3865,7 @@ mod tests {
             touched_paths: vec!["src/**".into()],
             is_high_risk: false,
             reviewers: vec![ReviewerSpec {
+                reasoning_effort: None,
                 vendor: Vendor::Claude,
                 model: "claude-sonnet-4-6".into(),
             }],
@@ -3968,10 +4079,12 @@ mod tests {
         request.is_high_risk = true;
         request.reviewers = vec![
             ReviewerSpec {
+                reasoning_effort: None,
                 vendor: Vendor::Claude,
                 model: "claude-sonnet-4-6".into(),
             },
             ReviewerSpec {
+                reasoning_effort: None,
                 vendor: Vendor::Agy,
                 model: "gemini-3-pro".into(),
             },
@@ -4587,5 +4700,143 @@ mod tests {
             .unwrap();
         assert_eq!(merged.status, PrGateStatus::Merged);
         assert_eq!(scm.merge_calls.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn review_modes_use_expected_rounds_and_hide_identity() {
+        for (mode, count) in [
+            (ReviewMode::DailyHeterogeneous, 1),
+            (ReviewMode::TokenSaverBlind, 2),
+            (ReviewMode::MilestoneCrossReview, 4),
+        ] {
+            let fix = setup_git_and_store();
+            let (base_url, _gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
+            let scm = Arc::new(
+                GitHubScmClient::new(
+                    GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                        .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                )
+                .unwrap(),
+            );
+            let reviewer = Arc::new(RangeReviewer {
+                seen: Mutex::new(Vec::new()),
+            });
+            let deps = PrGateDeps {
+                store: fix.store.clone(),
+                scm,
+                reviewer: reviewer.clone(),
+                worker_revise: None,
+                pusher: Arc::new(MockPusher {
+                    pushed: Mutex::new(Vec::new()),
+                }),
+            };
+            let mut request = range_request(&fix, &fix.good_head_sha, "feat/modes");
+            request.review_mode = Some(mode);
+            request.reviewers.push(ReviewerSpec {
+                vendor: Vendor::Agy,
+                model: "gemini-private".into(),
+                reasoning_effort: None,
+            });
+            let gate = run_pr_gate(&deps, request).await.unwrap();
+            assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+            let seen = reviewer.seen.lock().unwrap();
+            assert_eq!(seen.len(), count);
+            if mode == ReviewMode::MilestoneCrossReview {
+                for (request, _) in seen.iter().skip(2) {
+                    let summary = request
+                        .cross_review_summary
+                        .as_ref()
+                        .unwrap()
+                        .to_lowercase();
+                    assert!(summary.contains("reviewer a"));
+                    assert!(!summary.contains("claude"));
+                    assert!(!summary.contains("gemini-private"));
+                }
+            }
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn same_vendor_is_rejected_for_all_modes() {
+        for mode in [
+            ReviewMode::DailyHeterogeneous,
+            ReviewMode::TokenSaverBlind,
+            ReviewMode::MilestoneCrossReview,
+        ] {
+            let fix = setup_git_and_store();
+            let mut request = range_request(&fix, &fix.good_head_sha, "feat/same");
+            request.review_mode = Some(mode);
+            request.reviewers = vec![
+                ReviewerSpec {
+                    vendor: Vendor::Codex,
+                    model: "other".into(),
+                    reasoning_effort: None
+                };
+                2
+            ];
+            assert!(matches!(
+                admit_pr_gate(&fix.store, &request),
+                Err(Error::Policy)
+            ));
+        }
+    }
+    struct RevisionSeatReviewer {
+        calls: AtomicUsize,
+    }
+    impl ReviewerExecutor for RevisionSeatReviewer {
+        fn check_available(&self, _: &ReviewerSpec) -> Result<()> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            _: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            Box::pin(async move {
+                let seat = self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ReviewOutcome {
+                    verdict: if seat == 0 {
+                        ReviewVerdict::Revise
+                    } else {
+                        ReviewVerdict::Approve
+                    },
+                    comments: "fix this".into(),
+                })
+            })
+        }
+    }
+    #[tokio::test]
+    async fn token_saver_requests_revision_without_cross_review() {
+        let fix = setup_git_and_store();
+        let (base_url, _gh, _state, server) = spawn_fake_github(fix.store.clone()).await;
+        let scm = Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            )
+            .unwrap(),
+        );
+        let reviewer = Arc::new(RevisionSeatReviewer {
+            calls: AtomicUsize::new(0),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm,
+            reviewer: reviewer.clone(),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        let mut request = range_request(&fix, &fix.good_head_sha, "feat/token-saver");
+        request.review_mode = Some(ReviewMode::TokenSaverBlind);
+        request.reviewers.push(ReviewerSpec {
+            vendor: Vendor::Agy,
+            model: "other".into(),
+            reasoning_effort: None,
+        });
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::ReviseRequested);
+        assert_eq!(reviewer.calls.load(Ordering::SeqCst), 2);
+        server.abort();
     }
 }

@@ -791,6 +791,7 @@ async fn pr_gate_refuses_a_run_with_only_an_observed_sha() {
     hub.set_reviewer(Arc::new(MockReviewer));
     hub.set_pusher(pusher.clone());
     hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
         vendor: Vendor::Claude,
         model: "claude-sonnet-4-6".into(),
     }]);
@@ -1339,6 +1340,7 @@ async fn pr_gate_refuses_a_caller_that_tries_to_widen_the_reviewed_scope() {
     hub.set_reviewer(Arc::new(MockReviewer));
     hub.set_pusher(pusher.clone());
     hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
         vendor: Vendor::Claude,
         model: "claude-sonnet-4-6".into(),
     }]);
@@ -1459,6 +1461,7 @@ async fn pr_gate_refuses_a_hand_accepted_tip_that_r1_never_receipted() {
     hub.set_reviewer(Arc::new(MockReviewer));
     hub.set_pusher(pusher.clone());
     hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
         vendor: Vendor::Claude,
         model: "claude-sonnet-4-6".into(),
     }]);
@@ -1490,6 +1493,7 @@ async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
         state: dir.path().to_path_buf(),
     };
     let spec = |vendor| ReviewerSpec {
+        reasoning_effort: None,
         vendor,
         model: "m1".into(),
     };
@@ -1521,6 +1525,7 @@ async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
     let (_dir, hub, _rx) = test_hub().await;
     hub.set_council_participants(vec![
         CouncilParticipant {
+            reasoning_effort: None,
             vendor: Vendor::Codex,
             model: "gpt-5.3-codex".into(),
             provider: Arc::new(MockCouncilProvider {
@@ -1529,6 +1534,7 @@ async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
             }),
         },
         CouncilParticipant {
+            reasoning_effort: None,
             vendor: Vendor::Claude,
             model: "claude-sonnet-4-6".into(),
             provider: Arc::new(MockCouncilProvider {
@@ -1634,6 +1640,7 @@ async fn pr_gate_routes_run_gate_and_expose_reviews_scope_and_auto_merge() {
     hub.set_reviewer(Arc::new(MockReviewer));
     hub.set_pusher(pusher.clone());
     hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
         vendor: Vendor::Claude,
         model: "claude-sonnet-4-6".into(),
     }]);
@@ -1896,6 +1903,7 @@ async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direct
 
     let (run_id, _base, head_sha) = setup_git_run_fixture(dir.path(), &hub);
     hub.set_council_participants(vec![CouncilParticipant {
+        reasoning_effort: None,
         vendor: Vendor::Codex,
         model: "gpt-5".into(),
         provider: Arc::new(MockCouncilProvider {
@@ -1911,6 +1919,7 @@ async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direct
     hub.set_reviewer(Arc::new(MockReviewer));
     hub.set_pusher(Arc::new(MockPusher::new()));
     hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
         vendor: Vendor::Claude,
         model: "claude-sonnet-4-6".into(),
     }]);
@@ -4361,6 +4370,7 @@ async fn pr_gate_is_async_enforces_i1_recovers_stalled_and_merges_clean_pr() {
     }));
     hub.set_pusher(Arc::new(MockPusher::new()));
     hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
         vendor: Vendor::Claude,
         model: "claude-sonnet-4-6".into(),
     }]);
