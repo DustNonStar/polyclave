@@ -61,6 +61,16 @@ PR #1 is approved by both reviewer rounds but stays open: its last CI run was ca
 
 Observation: a cancelled GitHub check is reported as `check 'check' (pending->failed)` and shown as `failed` evidence.
 
-## Not run
+## V5 — Tailscale Serve, real phone, revoke
 
-V5 (Tailscale Serve not configured, needs the phone).
+| Step | Evidence |
+|---|---|
+| Serve | `tailscale serve --bg 4310` → `https://<tailnet-host>.ts.net (tailnet only)`, proxy to `127.0.0.1:4310`; daemon restarted with `POLYCLAVE_TAILSCALE_ORIGIN` |
+| Pairing | QR link `https://<tailnet-host>.ts.net/#pair=…`; device `d80994e53` (`ios`) with `peer_identity` set to the Tailscale login; the person reloaded the phone page without re-scanning (`last_seen_at` kept advancing) |
+| Needs you on the phone | **failed first**: it opened an older failed Run (`r224db87a`), not the approval card, because Runs came before gates. Fixed in `8c6e997`; after reload the approval was reached and approved on the phone |
+| Phone approval | gate `g8da71fd1` → `merged`; PR #1 `MERGED` by the bot account (merge commit `048eb09`); PR #1 was `CLEAN` (`check: SUCCESS`) before the approval |
+| Revoke | desktop `Revoke` at 02:42:56Z → `revoked_at` set; the person reported the phone page showed the reconnect prompt at once; `last_seen_at` stayed at 02:42:44Z (before the revoke) |
+
+No phone screenshots: the person did not send any. The desktop device list shows the Tailscale login, so it is not committed.
+
+Observation: the daemon serves `ui/dist` without cache headers, so a browser kept running the previous JS after a rebuild until a forced refetch.

@@ -1711,3 +1711,30 @@ Privacy scan: see the last line of the pre-push run.
 Not done:
 - V5 (needs `tailscale serve --bg 4310`, `POLYCLAVE_TAILSCALE_ORIGIN` and the phone).
 - PR #1 on the test repository stays open (its last CI run was cancelled on purpose).
+
+## Stage 2 real-environment acceptance — V5 and Needs you fix
+
+Commits:
+- `8c6e997 fix: open the waiting pr gate approval first from needs you`
+
+Tests:
+- On `8c6e997`: `cargo fmt --all -- --check` clean; `cargo clippy --locked --workspace --all-targets -- -D warnings` clean; `cargo test --locked --workspace` 225 passed, 0 failed. `tsc --noEmit` clean, `npm run build` ok, `test:browser` (system Chrome) passed, `proto.ts` no diff.
+- New browser test `tests/needs-you-approval-first.mjs` (older failed and needs-review Runs plus a gate awaiting approval, 1440 and 375): fails on the old code (timeout), passes with the fix. No existing test changed.
+
+Hand check (real phone over Tailscale; numbers in `handcheck/stage2-acceptance/measurements.md`):
+- Pairing: the QR pointed at the `https://<tailnet-host>.ts.net` origin, the device row carries the Tailscale login as `peer_identity`, and a reload of the phone page needed no new scan.
+- Needs you: **real defect found and fixed.** With several older failed Runs waiting, Needs you on the phone opened a failed Run instead of the approval card. After `8c6e997` the gate awaiting approval comes first.
+- Phone approval: the person approved gate `g8da71fd1` on the phone; PR #1 on the test repository merged at once (it was `CLEAN`), gate `merged`.
+- Revoke: revoking the device on the desktop made the open phone page show the reconnect prompt at once (reported by the person); the device's `last_seen_at` stays before `revoked_at`.
+- Not verified by a screenshot: the phone screens (none were sent). Overflow at 375 for the approval card is covered by the new browser test and the earlier `v4b-phone-375-paused-gate.jpg`.
+- Observation (not fixed): `ui/dist` is served without cache headers, so a browser can keep stale JS after an upgrade until it refetches.
+
+Stage 2 acceptance V1–V5: all passed after three fixes (`245f133`, `376a14a`, `8c6e997`); the first V3 gate failure was a missing fixture branch rule, caught correctly by preflight.
+
+Issues: none opened in `PLAN-ISSUES.md`.
+
+Cleanup: acceptance daemon stopped, port 4310 closed, `tailscale serve` turned off; fixtures kept under `/tmp/polyclave-hc/`; test repository and its two Keychain tokens kept for future runs.
+
+Privacy scan: see the last line of the pre-push run.
+
+Not done: nothing from the runbook.
