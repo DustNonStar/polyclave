@@ -47,6 +47,7 @@ pub fn agy_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
         "mcpServers": {
             "host": {
                 "type": "http",
+                "serverUrl": ctx.mcp_url,
                 "url": ctx.mcp_url,
                 "headers": {
                     "Authorization": format!("Bearer {}", ctx.token)
@@ -54,8 +55,11 @@ pub fn agy_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
             }
         }
     });
+    write_private_file(&config, b"{}")?;
+    let mcp_config = isolated_home.join("mcp_config.json");
+    let _ = std::fs::remove_file(&mcp_config);
     write_private_file(
-        &config,
+        &mcp_config,
         &serde_json::to_vec(&payload).map_err(|_| Error::Invalid)?,
     )?;
     let mut env = base_environment();
