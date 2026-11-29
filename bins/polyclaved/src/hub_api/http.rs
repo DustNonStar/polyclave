@@ -12,7 +12,7 @@ use polyclave_hub::{
 };
 use polyclave_proto::{
     ClientKind, CouncilLevel, EvolutionStatus, MeshNodeStatus, NotificationChannelKind,
-    PlanningPreference, Vendor,
+    PlanningPreference, ReasoningEffort, ReviewMode, RolePresetDto, Vendor,
 };
 use polyclave_store::stage3::{NewMeshNode, NewNotificationChannel};
 use polyclave_store::stage4::NewLocalSkill;
@@ -76,6 +76,14 @@ pub(super) async fn mcp(
 
 pub fn router(hub: Hub) -> Router {
     Router::new()
+        .route(
+            "/settings/role-presets",
+            axum::routing::get(role_presets).put(save_role_preset),
+        )
+        .route(
+            "/settings/review-policy",
+            axum::routing::get(review_policy).put(save_review_policy),
+        )
         .route(
             "/profiles/{id}/credential-binding",
             axum::routing::get(binding),
@@ -148,6 +156,67 @@ pub fn router(hub: Hub) -> Router {
         .route("/community/opt-in", post(community_opt_in))
         .route("/community/submit", post(community_submit))
         .with_state(hub)
+}
+
+async fn role_presets(State(hub): State<Hub>) -> Reply {
+    let presets =
+        run_blocking(move || hub.store.get_role_presets().map_err(HttpError::from)).await?;
+    Ok(Json(json!(presets)))
+}
+
+async fn save_role_preset(State(hub): State<Hub>, Json(preset): Json<RolePresetDto>) -> Reply {
+    if preset
+        .model
+        .as_ref()
+        .is_some_and(|model| model.trim().is_empty())
+    {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Model must not be empty",
+        ));
+    }
+    let saved = run_blocking(move || {
+        hub.store
+            .upsert_role_preset(preset)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(saved)))
+}
+
+async fn review_policy(State(hub): State<Hub>) -> Reply {
+    let policy =
+        run_blocking(move || hub.store.get_review_policy().map_err(HttpError::from)).await?;
+    Ok(Json(json!(policy)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewPolicyBody {
+    mode: ReviewMode,
+    blind_seats: Vec<RolePresetDto>,
+}
+
+async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolicyBody>) -> Reply {
+    if body.blind_seats.iter().any(|seat| {
+        seat.model
+            .as_ref()
+            .is_some_and(|model| model.trim().is_empty())
+    }) {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Model must not be empty",
+        ));
+    }
+    let policy = run_blocking(move || {
+        hub.store
+            .set_review_policy(body.mode, body.blind_seats)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(policy)))
 }
 
 async fn run_blocking<T: Send + 'static>(
@@ -466,9 +535,18 @@ struct StartCouncilBody {
     level: Option<CouncilLevel>,
     preference: Option<PlanningPreference>,
     prompt: String,
+    seats: Option<Vec<RolePresetDto>>,
+    review_mode: Option<ReviewMode>,
 }
 
 async fn start_council(State(hub): State<Hub>, Json(body): Json<StartCouncilBody>) -> Reply {
+    if body.seats.as_ref().is_some_and(Vec::is_empty) {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Seats must not be empty",
+        ));
+    }
     if body.prompt.trim().is_empty() || body.prompt.len() > 256 * 1024 {
         return Err(HttpError(
             StatusCode::BAD_REQUEST,
@@ -515,8 +593,15 @@ async fn start_council(State(hub): State<Hub>, Json(body): Json<StartCouncilBody
                 ));
             }
         };
+        let policy = hub_for_prep
+            .store
+            .get_review_policy()
+            .map_err(HttpError::from)?;
         let participants = hub_for_prep
-            .resolve_council_participants(&repo_cwd)
+            .resolve_policy_council_participants(
+                &repo_cwd,
+                body.seats.unwrap_or(policy.blind_seats),
+            )
             .map_err(map_hub_err)?;
         if participants.is_empty() {
             return Err(HttpError(
@@ -526,7 +611,7 @@ async fn start_council(State(hub): State<Hub>, Json(body): Json<StartCouncilBody
             ));
         }
         Ok(StartCouncilRequest {
-            review_mode: None,
+            review_mode: Some(body.review_mode.unwrap_or(policy.mode)),
             council_id: body.council_id,
             hub_session_id: body.hub_session_id,
             ticket_id: body.ticket_id,
@@ -697,6 +782,7 @@ async fn pr_gate(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
 pub(super) struct ReviewerInput {
     pub vendor: Vendor,
     pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Deserialize, Default)]
@@ -710,6 +796,7 @@ struct RunPrGateBody {
     is_high_risk: Option<bool>,
     reviewers: Option<Vec<ReviewerInput>>,
     hub_session_id: Option<String>,
+    review_mode: Option<ReviewMode>,
 }
 
 async fn run_pr_gate(
@@ -722,7 +809,7 @@ async fn run_pr_gate(
         items
             .into_iter()
             .map(|r| ReviewerSpec {
-                reasoning_effort: None,
+                reasoning_effort: r.reasoning_effort,
                 vendor: r.vendor,
                 model: r.model,
             })
@@ -741,6 +828,7 @@ async fn run_pr_gate(
                 pr_body: body.pr_body,
                 is_high_risk: body.is_high_risk,
                 reviewers,
+                review_mode: body.review_mode,
             })
             .map_err(|err| match err {
                 PrGatePrepError::Paused => {

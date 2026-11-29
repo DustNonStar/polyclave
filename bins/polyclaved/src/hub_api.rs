@@ -35,7 +35,8 @@ use polyclave_hub::{
     Error, Result as HubResult,
 };
 use polyclave_proto::{
-    AgentEvent, ChangeTopic, MemoryKind, PauseStateDto, PrGateDto, ReviewVerdict, TurnMode, Vendor,
+    AgentEvent, AgentRole, ChangeTopic, MemoryKind, PauseStateDto, PrGateDto, ReviewMode,
+    ReviewVerdict, RolePresetDto, TurnMode, Vendor,
 };
 use polyclave_store::{now, Curator, HubCompletion, HubTurn, MemoryFilter, Store};
 use rusqlite::{params, OptionalExtension};
@@ -980,6 +981,38 @@ impl Hub {
         }
         Ok(out)
     }
+    fn resolve_policy_council_participants(
+        &self,
+        repo: &str,
+        seats: Vec<RolePresetDto>,
+    ) -> HubResult<Vec<CouncilParticipant>> {
+        let available = self.resolve_council_participants(repo)?;
+        if seats.is_empty() {
+            return Ok(available);
+        }
+        seats
+            .into_iter()
+            .map(|seat| {
+                let provider = if let Some(p) = available.iter().find(|p| p.vendor == seat.vendor) {
+                    p.provider.clone()
+                } else if matches!(seat.vendor, Vendor::Codex | Vendor::Claude) {
+                    Arc::new(OneShotCliModelProvider::from_vendor(
+                        seat.vendor,
+                        &self.state,
+                        FsPath::new(repo),
+                    )?) as Arc<dyn HubModelProvider>
+                } else {
+                    return Err(Error::Profile);
+                };
+                Ok(CouncilParticipant {
+                    vendor: seat.vendor,
+                    model: seat.model.unwrap_or_else(|| "default".into()),
+                    reasoning_effort: seat.reasoning_effort,
+                    provider,
+                })
+            })
+            .collect()
+    }
     pub(crate) fn resolve_default_reviewers(&self, repo_cwd: &str) -> Vec<ReviewerSpec> {
         if let Some(injected) = self.stage2.default_reviewers.lock().unwrap().clone() {
             return injected;
@@ -1239,9 +1272,45 @@ impl Hub {
         // Path scope is the Ticket's mandate, never the caller's list.
         let touched_paths = mandate_paths;
         let is_high_risk = inputs.is_high_risk.unwrap_or(false);
-        let reviewers = inputs
-            .reviewers
-            .unwrap_or_else(|| self.resolve_default_reviewers(&run.repo_cwd));
+        let policy = self
+            .store
+            .get_review_policy()
+            .map_err(|_| PrGatePrepError::Internal)?;
+        let mode = inputs.review_mode.unwrap_or(policy.mode);
+        let reviewers = match inputs.reviewers {
+            Some(reviewers) if reviewers.is_empty() => {
+                return Err(PrGatePrepError::Invalid("reviewers must not be empty"))
+            }
+            Some(reviewers) => reviewers,
+            None if mode != ReviewMode::DailyHeterogeneous && !policy.blind_seats.is_empty() => {
+                policy
+                    .blind_seats
+                    .into_iter()
+                    .map(|p| ReviewerSpec {
+                        vendor: p.vendor,
+                        model: p.model.unwrap_or_default(),
+                        reasoning_effort: p.reasoning_effort,
+                    })
+                    .collect()
+            }
+            None => {
+                let preset = self
+                    .store
+                    .get_role_presets()
+                    .map_err(|_| PrGatePrepError::Internal)?
+                    .into_iter()
+                    .find(|p| p.role == AgentRole::Reviewer);
+                preset
+                    .map(|p| {
+                        vec![ReviewerSpec {
+                            vendor: p.vendor,
+                            model: p.model.unwrap_or_default(),
+                            reasoning_effort: p.reasoning_effort,
+                        }]
+                    })
+                    .unwrap_or_else(|| self.resolve_default_reviewers(&run.repo_cwd))
+            }
+        };
         let hub_session_id = inputs
             .hub_session_id
             .or_else(|| Some(run.hub_session_id.clone()));
@@ -1250,7 +1319,7 @@ impl Hub {
             _ => PrGatePrepError::Internal,
         })?;
         let req = RunPrGateRequest {
-            review_mode: None,
+            review_mode: Some(mode),
             run_id: run.id.clone(),
             hub_session_id,
             mirror_path: PathBuf::from(mirror_remote),
@@ -1682,6 +1751,7 @@ pub(crate) struct PrGateRunInputs {
     pub pr_body: Option<String>,
     pub is_high_risk: Option<bool>,
     pub reviewers: Option<Vec<ReviewerSpec>>,
+    pub review_mode: Option<ReviewMode>,
 }
 
 pub(crate) enum PrGatePrepError {

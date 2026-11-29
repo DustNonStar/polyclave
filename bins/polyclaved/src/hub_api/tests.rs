@@ -9,6 +9,145 @@ use polyclave_hub::provider::{FunctionCall, HubReply, ToolCall};
 use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn role_settings_http_auth_roundtrip_and_validation() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let path = "/api/settings/role-presets";
+    let request = |method: &str, uri: &str, body: Value, auth: bool| {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:4310")
+            .header("content-type", "application/json");
+        if auth {
+            builder = builder.header("authorization", "Bearer test-only");
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request("GET", path, json!({}), false))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let preset = json!({"role":"worker", "vendor":"codex", "model":"fixture", "reasoning_effort":"high", "updated_at":""});
+    assert_eq!(
+        app.clone()
+            .oneshot(request("PUT", path, preset.clone(), true))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let response = app.clone().oneshot(authed_get(path)).await.unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value[0]["model"], "fixture");
+    let policy = "/api/settings/review-policy";
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "PUT",
+                policy,
+                json!({"mode":"token_saver_blind", "blind_seats":[preset]}),
+                true
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "PUT",
+                policy,
+                json!({"mode":"milestone_cross_review", "blind_seats":[]}),
+                true
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let response = app.oneshot(authed_get(policy)).await.unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["mode"], "milestone_cross_review");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_council() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_council_participants(vec![CouncilParticipant {
+        vendor: Vendor::Claude,
+        model: "configured".into(),
+        reasoning_effort: None,
+        provider: Arc::new(MockCouncilProvider {
+            summary: "plan".into(),
+            vendor_leak_check: "never".into(),
+        }),
+    }]);
+    let preset = RolePresetDto {
+        role: AgentRole::Reviewer,
+        vendor: Vendor::Claude,
+        model: Some("preset".into()),
+        reasoning_effort: Some(polyclave_proto::ReasoningEffort::High),
+        updated_at: String::new(),
+    };
+    hub.store.upsert_role_preset(preset.clone()).unwrap();
+    let inputs = |reviewers, review_mode| PrGateRunInputs {
+        target_id: run_id.clone(),
+        hub_session_id: None,
+        repo_slug: Some("org/repo".into()),
+        branch: None,
+        head_sha: None,
+        pr_title: None,
+        pr_body: None,
+        is_high_risk: None,
+        reviewers,
+        review_mode,
+    };
+    let (req, _, _) = hub.prepare_pr_gate_run(inputs(None, None)).ok().unwrap();
+    assert_eq!(req.reviewers[0].model, "preset");
+    assert_eq!(req.reviewers[0].reasoning_effort, preset.reasoning_effort);
+    let explicit = ReviewerSpec {
+        vendor: Vendor::Codex,
+        model: "override".into(),
+        reasoning_effort: None,
+    };
+    let (req, _, _) = hub
+        .prepare_pr_gate_run(inputs(
+            Some(vec![explicit]),
+            Some(ReviewMode::TokenSaverBlind),
+        ))
+        .ok()
+        .unwrap();
+    assert_eq!(req.reviewers[0].model, "override");
+    assert_eq!(req.review_mode, Some(ReviewMode::TokenSaverBlind));
+    let participants = hub
+        .resolve_policy_council_participants(
+            dir.path().join("repo").to_str().unwrap(),
+            vec![preset],
+        )
+        .unwrap();
+    assert_eq!(participants[0].model, "preset");
+    assert_eq!(
+        participants[0].reasoning_effort,
+        Some(polyclave_proto::ReasoningEffort::High)
+    );
+    hub.close().await;
+}
+
 async fn test_hub() -> (
     tempfile::TempDir,
     Hub,

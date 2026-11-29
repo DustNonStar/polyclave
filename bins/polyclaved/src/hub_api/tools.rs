@@ -3,7 +3,7 @@ use polyclave_hub::{
     council::{start_council as run_start_council, StartCouncilRequest},
     pr_gate::ReviewerSpec,
 };
-use polyclave_proto::{CouncilLevel, PlanningPreference};
+use polyclave_proto::{CouncilLevel, PlanningPreference, ReasoningEffort};
 use polyclave_store::{new_id, remote_dispatch::RemoteOutcome, Error as StoreError};
 use rusqlite::OptionalExtension;
 
@@ -64,6 +64,9 @@ impl Hub {
                 }
                 let req_input: StartCouncilTool =
                     serde_json::from_value(args).map_err(|_| Error::Policy)?;
+                if req_input.seats.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(Error::Policy);
+                }
                 let hub = self.clone();
                 let caller_clone = caller.clone();
                 let req = blocking(move || {
@@ -91,12 +94,13 @@ impl Hub {
                             return Err(Error::Policy);
                         }
                     }
-                    let participants = hub.resolve_council_participants(&caller_clone.repo)?;
+                    let policy = hub.store.get_review_policy().map_err(|_| Error::Store)?;
+                    let participants = hub.resolve_policy_council_participants(&caller_clone.repo, req_input.seats.unwrap_or(policy.blind_seats))?;
                     if participants.is_empty() {
                         return Err(Error::Profile);
                     }
                     Ok(StartCouncilRequest {
-    review_mode: None,
+                        review_mode: Some(req_input.review_mode.unwrap_or(policy.mode)),
                         council_id: req_input.council_id,
                         hub_session_id: Some(caller_clone.session),
                         ticket_id: req_input.ticket_id,
@@ -125,7 +129,7 @@ impl Hub {
                 let reviewers = req_input.reviewers.map(|list| {
                     list.into_iter()
                         .map(|r| ReviewerSpec {
-                            reasoning_effort: None,
+                            reasoning_effort: r.reasoning_effort,
                             vendor: r.vendor,
                             model: r.model,
                         })
@@ -145,6 +149,7 @@ impl Hub {
                             pr_body: req_input.pr_body,
                             is_high_risk: req_input.is_high_risk,
                             reviewers,
+                            review_mode: req_input.review_mode,
                         })
                         .map_err(|err| match err {
                             PrGatePrepError::ScmUnconfigured => Error::Credential,
@@ -411,6 +416,31 @@ impl Hub {
                     return Err(Error::Policy);
                 }
                 args["repo_cwd"] = json!(repo);
+                let preset = self
+                    .store
+                    .get_role_presets()
+                    .map_err(|_| Error::Store)?
+                    .into_iter()
+                    .find(|p| p.role == AgentRole::Worker);
+                if let Some(preset) = preset {
+                    for (key, value) in [
+                        ("vendor", json!(preset.vendor)),
+                        ("model", json!(preset.model)),
+                        ("reasoning_effort", json!(preset.reasoning_effort)),
+                    ] {
+                        if args.get(key).is_none_or(Value::is_null) && !value.is_null() {
+                            args[key] = value;
+                        }
+                    }
+                }
+                if args.get("reasoning_effort").is_none_or(Value::is_null)
+                    && matches!(
+                        args.get("vendor").and_then(Value::as_str),
+                        Some("codex" | "claude")
+                    )
+                {
+                    args["reasoning_effort"] = json!(ReasoningEffort::Medium);
+                }
                 let request: RunRequest =
                     serde_json::from_value(args).map_err(|_| Error::Policy)?;
                 if request.hub_session_id != session {
@@ -504,6 +534,8 @@ struct StartCouncilTool {
     level: Option<CouncilLevel>,
     preference: Option<PlanningPreference>,
     prompt: String,
+    seats: Option<Vec<RolePresetDto>>,
+    review_mode: Option<ReviewMode>,
 }
 
 #[derive(Deserialize)]
@@ -517,6 +549,7 @@ struct RunPrGateTool {
     pr_body: Option<String>,
     is_high_risk: Option<bool>,
     reviewers: Option<Vec<super::http::ReviewerInput>>,
+    review_mode: Option<ReviewMode>,
 }
 
 #[derive(Deserialize)]
@@ -625,7 +658,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                 json!({"ticket_id":string,"message_id":line,"title":string,"mandate":mandate,"max_runs":{"type":"integer","minimum":1,"maximum":20},
                     "status":{"enum":["active","blocked_on_user","done","cancelled"]}}),&[]),
             tool("dispatch_task","Dispatch only under an approved Ticket",json!({"ticket_id":string,"hub_session_id":string,"request_id":string,"vendor":string,
-                "model":string,"repo_cwd":string,"base_branch":string,"instructions":string}),&["ticket_id","hub_session_id","request_id","vendor","repo_cwd","base_branch","instructions"]),
+                "model":string,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"repo_cwd":string,"base_branch":string,"instructions":string}),&["ticket_id","hub_session_id","request_id","repo_cwd","base_branch","instructions"]),
             tool("memory_commit","Promote an eligible candidate",json!({"id":string}),&["id"]),
             tool("memory_supersede","Version a verified project rule",json!({"id":string,"prior":string}),&["id","prior"]),
             tool("memory_archive","Archive an eligible rule",json!({"id":string}),&["id"]),
@@ -637,6 +670,8 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                     "ticket_id": string,
                     "level": {"enum": ["direction", "detail"]},
                     "preference": {"enum": ["thorough", "balanced", "conservative"]},
+                    "review_mode": {"enum": ["daily_heterogeneous", "token_saver_blind", "milestone_cross_review"]},
+                    "seats": {"type":"array", "items":{"type":"object", "properties":{"role":string,"vendor":string,"model":string,"reasoning_effort":string,"updated_at":string},"required":["role","vendor","updated_at"],"additionalProperties":false}},
                     "prompt": string,
                     "repo_cwd": string
                 }),
@@ -653,7 +688,8 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                     "pr_title": string,
                     "pr_body": string,
                     "is_high_risk": {"type": "boolean"},
-                    "reviewers": {"type": "array", "items": {"type": "object", "properties": {"vendor": string, "model": string}, "required": ["vendor", "model"], "additionalProperties": false}},
+                    "review_mode": {"enum": ["daily_heterogeneous", "token_saver_blind", "milestone_cross_review"]},
+                    "reviewers": {"type": "array", "items": {"type": "object", "properties": {"vendor": string, "model": string, "reasoning_effort":string}, "required": ["vendor", "model"], "additionalProperties": false}},
                     "repo_cwd": string
                 }),
                 &["run_id", "repo_slug", "branch", "pr_title"],
