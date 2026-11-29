@@ -376,9 +376,8 @@ fn agy_and_dsh_args_match_expected_flags() {
     );
     let agy_strs: Vec<_> = agy.iter().map(|s| s.to_str().unwrap()).collect();
     assert_eq!(
-        &agy_strs[..6],
+        &agy_strs[..5],
         [
-            "-p",
             "--output-format",
             "stream-json",
             "--sandbox",
@@ -386,6 +385,7 @@ fn agy_and_dsh_args_match_expected_flags() {
             "auto"
         ]
     );
+    assert_eq!(&agy_strs[agy_strs.len() - 2..], ["-p", ""]);
     assert!(agy_strs.windows(2).any(|w| w == ["--add-dir", "worktree"]));
     assert!(agy_strs.windows(2).any(|w| w == ["--add-dir", "staging"]));
     assert!(agy_strs

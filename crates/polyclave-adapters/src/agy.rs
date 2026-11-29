@@ -17,7 +17,6 @@ pub fn agy_args(
     thread: Option<&str>,
 ) -> Vec<OsString> {
     let mut args = [
-        "-p",
         "--output-format",
         "stream-json",
         "--sandbox",
@@ -36,6 +35,7 @@ pub fn agy_args(
     if let Some(model) = model {
         push_option(&mut args, "--model", model);
     }
+    push_option(&mut args, "-p", "");
     args
 }
 
@@ -72,6 +72,38 @@ pub fn agy_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
 
 pub fn parse_agy(line: &str) -> Option<AgentEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
+    if let Some(event) = v["event"].as_str() {
+        return match event {
+            "init" => v["conversation_id"]
+                .as_str()
+                .or_else(|| v["session_id"].as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| AgentEvent::Session { id: id.into() }),
+            "result" => {
+                let res = &v["result"];
+                let is_error = res["status"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+                    || res["error"].as_str().is_some_and(|e| !e.is_empty());
+                Some(AgentEvent::Finished { success: !is_error })
+            }
+            "thought" | "thinking" => {
+                let text = v["text"]
+                    .as_str()
+                    .or_else(|| v["content"].as_str())?
+                    .to_owned();
+                (!text.is_empty()).then_some(AgentEvent::ReasoningDelta { text })
+            }
+            "text" | "content" | "delta" => {
+                let text = v["text"]
+                    .as_str()
+                    .or_else(|| v["content"].as_str())?
+                    .to_owned();
+                (!text.is_empty()).then_some(AgentEvent::TextDelta { text })
+            }
+            _ => None,
+        };
+    }
     match v["type"].as_str()? {
         "init" => Some(AgentEvent::Session {
             id: v["session_id"].as_str()?.into(),
