@@ -1,10 +1,10 @@
-# Next job: Real-environment end-to-end acceptance (single-story milestone)
+# Next job: Stage 3 planning (post-acceptance)
 
-All three batches of `docs/superpowers/plans/2026-11-27-polyclave-v5-audit-hardening.md` (closing all 14 Codex audit findings) are reviewed and merged into `main`.
+Stage 2 real-environment end-to-end acceptance (`V1`–`V5`) passed on `main@f0021e8` (see `HANDOFF.md` and `handcheck/stage2-acceptance/`), and dual-platform CI (`macos-latest` and `windows-latest`) is green.
 
-No local-implementer coding job is assigned right now. Next step:
+The new-feature pause gate is lifted. Next step:
 
-1. Confirm green `macos-latest` and `windows-latest` CI on `main`.
-2. Run the single end-to-end user story on a real Mac with real vendor CLIs (`codex` / `claude`), real GitHub, and a real phone over Tailscale Serve (see `PLAN-ISSUES.md`, "Narrow the next milestone to one end-to-end user story"), and record the evidence in `HANDOFF.md`.
-
-New feature work on mesh dispatch, desktop control/CUA, and self-evolution/community distillation remains paused until this acceptance passes.
+1. Choose and plan the next Stage 3 track from `docs/superpowers/plans/2026-11-28-polyclave-v5-pre-acceptance-fixes.md` Section 3:
+   - Role-level model/reasoning-effort presets + 3-tier review modes
+   - `SETUP.md` guided setup, numbered reader docs (`000`–`005`), Setup Problems preflight, PR Gate `dry-run` / `Observe`, and attention noise reduction
+   - Spec Decision 15 (`raise_plan_issue`, 2-round revise circuit breaker) or resuming Mesh / `host_run` / CUA / self-evolution.
