@@ -172,6 +172,10 @@ byId('theme').addEventListener('click', () => setTheme(document.documentElement.
 byId('register').addEventListener('click', () => registerProject(api, act));
 byId('global-hub').addEventListener('click', () => act.selectGlobal());
 byId('needs-you').addEventListener('click', () => {
+  // An exact-SHA approval comes first: it is the one decision that goes stale
+  // while it waits, and older failed Runs must not bury it.
+  const approval = attentionPrGates().find(g => g.status === 'awaiting_human_approval');
+  if (approval) { S.activePrGate = approval.id; S.reviewView = 'pr_gates'; act.setPanel('Review'); return; }
   const firstRun = needsReview()[0];
   if (firstRun) { S.reviewView = 'runs'; act.openRun(firstRun.id, true); return; }
   const firstCouncil = awaitingCouncils()[0];
