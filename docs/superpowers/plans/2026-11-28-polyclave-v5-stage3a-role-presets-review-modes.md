@@ -45,7 +45,7 @@
   2. 在 `crates/polyclave-store/src/role_presets.rs` 实现：
      - 表 `role_presets(role TEXT PRIMARY KEY, vendor TEXT NOT NULL, model TEXT, reasoning_effort TEXT, updated_at TEXT NOT NULL)`；
      - 表 `review_policy(id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, blind_seats_json TEXT NOT NULL, updated_at TEXT NOT NULL)`；
-     - 提供默认读取（未配置时返回安全默认：`ReviewMode::DailyHeterogeneous`、`blind_seats: []`）、按角色读写预设（`get_role_presets`、`upsert_role_preset`、`delete_role_preset`）、以及读写审查策略（`get_review_policy`、`set_review_policy`）；
+     - 提供默认读取（未配置时返回安全默认：`ReviewMode::DailyHeterogeneous`、`blind_seats: []`；且 `AgentRole::Worker` 默认 `reasoning_effort: Some(ReasoningEffort::Medium)`）、按角色读写预设（`get_role_presets`、`upsert_role_preset`、`delete_role_preset`）、以及读写审查策略（`get_review_policy`、`set_review_policy`）；
      - `set_review_policy` 校验：当 `mode` 为 `TokenSaverBlind` 或 `MilestoneCrossReview` 且传入 `blind_seats` 时，若存在非法/空列表需按约定校验（允许空列表时回退默认异构席位，或显式拒绝无效厂商）。
 - **必跑单测**：
   - 在已有数据库上 `Store::open` 幂等升级（不改变 `user_version == 10`）；
@@ -67,7 +67,7 @@
   3. `claude_worker`：当 `reasoning_effort` 为 `Some(effort)` 时，附加 `--effort` + `<low|medium|high|xhigh|max>`。
   4. `dsh_worker` 与 `agy_worker`：忽略/不传不被支持的 `--effort` 参数；`dsh_worker` 保持对非默认 `model` 的拒绝逻辑不变。
   5. `crates/polyclave-hub/src/cli_provider.rs`（CLI Hub 路径）同步支持可选 `reasoning_effort` 透传给 Codex/Claude CLI 参数构造器。
-  6. `RunRequest`（`crates/polyclave-core/src/runs.rs`）与 `TurnRunner`（`crates/polyclave-core/src/runner.rs`）支持携带并在构造 `WorkerContext` 时传入 `reasoning_effort`。
+  6. `RunRequest`（`crates/polyclave-core/src/runs.rs`）与 `TurnRunner`（`crates/polyclave-core/src/runner.rs`）支持携带并在构造 `WorkerContext` 时传入 `reasoning_effort`；当 `RunRequest.reasoning_effort` 为 `None` 时，对支持 `--effort` / `model_reasoning_effort` 的 Worker（`codex` / `claude`）默认回退为 `ReasoningEffort::Medium`（若显式传入则优先用显式值）。
 - **必跑单测**：
   - 在 `crates/polyclave-adapters/tests/worker.rs` 新增参数断言测试：验证 Codex 生成 `-c model_reasoning_effort="xhigh"`（`Max -> xhigh`）、Claude 生成 `--effort max`、`dsh`/`agy` 不生成未知 flag，且均保留既有 MCP 与沙箱参数。
 
@@ -109,7 +109,7 @@
      - `GET /api/settings/review-policy` -> 返回当前 `ReviewPolicyDto`；
      - `PUT /api/settings/review-policy` -> 更新 `ReviewMode` 与 `blind_seats`（校验模式与席位合法性）。
   2. Hub 派工与门禁默认回退（显式参数优先，未指定时自动读预设）：
-     - `dispatch_task`（`tools.rs`）：若未显式指定 `vendor`/`model`/`reasoning_effort`，回退读取 `AgentRole::Worker` 预设；
+     - `dispatch_task`（`tools.rs`）：若未显式指定 `vendor`/`model`/`reasoning_effort`，回退读取 `AgentRole::Worker` 预设（其中 `reasoning_effort` 未配置时再回退 `ReasoningEffort::Medium`）；
      - `run_pr_gate`（`tools.rs` 与 `http.rs`）：若未显式指定 `reviewers` / `review_mode`，按当前 `review_policy` 与 `AgentRole::Reviewer` / `blind_seats` 组装（仍保持对暂停 Gate / 无有效异构 Reviewer 的 409/400 明确拒绝）；
      - `start_council`（`tools.rs` 与 `http.rs`）：未显式指定席位时从 `review_policy.blind_seats` 组装。
   3. 同步检查 `model_surface` 测试，确保 `tools.rs` 声明的 Hub 工具与 CLI Hub 白名单保持一致。
