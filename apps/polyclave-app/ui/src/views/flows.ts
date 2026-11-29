@@ -176,17 +176,18 @@ export function tokenDialog(act: Actions): void {
 // to repository defaults that rarely hold a heterogeneous reviewer.
 export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto): void {
   const defaultReviewer: Vendor = run.vendor === 'claude' ? 'codex' : 'claude';
-  let reviewerVendor: Vendor = defaultReviewer;
+  const preset = S.rolePresets.find(p => p.role === 'reviewer' && p.vendor !== run.vendor);
+  let reviewerVendor: Vendor = preset?.vendor ?? defaultReviewer;
   let modelEdited = false;
   const [slugL, slug] = textField('GitHub repository (owner/repo)', { placeholder: 'owner/repo', value: rerun?.repo_slug, mono: true });
   const [branchL, branch] = textField('PR branch', { value: rerun?.branch ?? 'polyclave/' + run.id, mono: true });
   const [titleL, title] = textField('PR title', { value: (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
-  const [modelL, model] = textField('Reviewer model', { value: reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default', mono: true });
+  const [modelL, model] = textField('Reviewer model', { value: preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
   model.addEventListener('input', () => { modelEdited = true; });
   const revSeg = segmented(
     'Heterogeneous reviewer',
     (['codex', 'claude', 'agy', 'dsh'] as const).filter(v => v !== run.vendor),
-    defaultReviewer,
+    reviewerVendor,
     v => {
       reviewerVendor = v;
       if (!modelEdited) model.value = v === 'claude' ? 'claude-sonnet-4-6' : 'default';
@@ -202,7 +203,7 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
       repo_slug: repoSlug,
       branch: branch.value.trim() || undefined,
       pr_title: title.value.trim() || undefined,
-      reviewers: [{ vendor: reviewerVendor, model: model.value.trim() || 'default' }],
+      reviewers: [{ vendor: reviewerVendor, model: model.value.trim() || 'default', ...(preset?.reasoning_effort && reviewerVendor === preset.vendor ? { reasoning_effort: preset.reasoning_effort } : {}) }],
       hub_session_id: run.hub_session_id,
     }).then(async gate => {
       closeDialog();
@@ -215,6 +216,7 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
   }, 'btn-primary');
   openDialog(rerun ? 'Run PR Gate · ' + rerun.id : 'Open PR Gate · ' + run.id, [
     h('p', { text: 'Pushes R1-verified commit ' + run.result_sha?.slice(0, 7) + ' and runs heterogeneous review before asking for your approval.' }),
+    h('p', { class: 'field-hint', text: 'Review mode: ' + ({ daily_heterogeneous: 'Daily heterogeneous', token_saver_blind: 'Token-saver blind', milestone_cross_review: 'Milestone cross-review' }[S.reviewPolicy.mode] ?? 'Daily heterogeneous') }),
     slugL, h('div', { class: 'grid-2' }, branchL, titleL),
     h('div', { class: 'field-label' }, h('span', { text: 'Reviewer vendor' }), revSeg),
     modelL, err,

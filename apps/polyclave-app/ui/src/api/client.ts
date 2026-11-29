@@ -6,7 +6,7 @@ import type {
   ClientKind, CommunityDraftDto, CouncilDto, CouncilLevel, CuaLockDto, EvolutionSuggestionDto,
   JsonValue, LocalSkillDto, MemoryItemDto, MemoryKind, MeshNodeDto, MeshNodeLimitDto, NotificationChannelDto,
   NotificationChannelKind, PairedDeviceDto, PairingTicketDto, PauseStateDto, PlanningPreference,
-  PrGateDto, RunDto, RunEvidenceDto, SessionDto, Vendor,
+  PrGateDto, RunDto, RunEvidenceDto, SessionDto, Vendor, RolePresetDto, ReviewPolicyDto, ReviewMode,
 } from '../generated/proto.js';
 
 export interface Profile { id: string; display_name: string; kind: string; models: string[] }
@@ -41,6 +41,10 @@ export function api(connection: () => Connection | null) {
   const s = (id: string) => '/api/sessions/' + enc(id);
   const r = (id: string) => '/api/runs/' + enc(id);
   return {
+    rolePresets: () => call<RolePresetDto[]>('/api/settings/role-presets'),
+    reviewPolicy: () => call<ReviewPolicyDto>('/api/settings/review-policy'),
+    saveRolePreset: (preset: RolePresetDto) => { const c = connection(); return c ? request<RolePresetDto>(c, '/api/settings/role-presets', preset, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
+    saveReviewPolicy: (body: { mode: ReviewMode; blind_seats: RolePresetDto[] }) => { const c = connection(); return c ? request<ReviewPolicyDto>(c, '/api/settings/review-policy', body, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
     sessions: () => call<SessionDto[]>('/api/sessions'),
     register: (name: string, repo_cwd: string) => call<SessionDto>('/api/sessions', { name, repo_cwd }),
     profiles: () => call<Profile[]>('/api/profiles'),

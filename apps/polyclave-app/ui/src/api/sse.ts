@@ -65,12 +65,12 @@ export async function reconnect():Promise<Connection|null>{
   if(runtime){try{const value=await runtime.core.invoke<Connection>('local_connection');return value.origin==='http://127.0.0.1:4310'?value:null;}catch{return null;}}
   return bootstrap();
 }
-export async function request<T>(c:Connection,path:string,body?:unknown):Promise<T>{
+export async function request<T>(c:Connection,path:string,body?:unknown,method?: 'PUT'):Promise<T>{
   if(!path.startsWith('/api/') || !trustedOrigin(c.origin))throw Error('Untrusted local endpoint');
   const res=await fetch(c.origin+path,{
     redirect:'error',
     headers:{Authorization:'Bearer '+c.bearer,...(body===undefined?{}:{'Content-Type':'application/json'})},
-    method:body===undefined?'GET':'POST',body:body===undefined?undefined:JSON.stringify(body),
+    method:method ?? (body===undefined?'GET':'POST'),body:body===undefined?undefined:JSON.stringify(body),
   });
   if(res.status===401)throw new Unauthorized();
   if(!res.ok){

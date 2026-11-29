@@ -4,7 +4,7 @@ import type { HubMessage, Profile, ProviderUsage, RunDetail, TicketIntent } from
 import type {
   CouncilDto, CuaLockDto, EvolutionSuggestionDto, LocalSkillDto, MemoryItemDto, MeshNodeDto, MeshNodeLimitDto,
   NotificationChannelDto, PairedDeviceDto, PairingTicketDto, PauseStateDto, PrGateDiffDto, PrGateDto, RunDto,
-  SessionDto, Vendor,
+  SessionDto, Vendor, RolePresetDto, ReviewPolicyDto,
 } from '../generated/proto.js';
 
 export type Panel = 'Topology' | 'Review' | 'Files' | 'Memory';
@@ -20,6 +20,8 @@ export const S = {
   runs: [] as RunDto[],
   tickets: [] as TicketIntent[],
   profiles: [] as Profile[],
+  rolePresets: [] as RolePresetDto[],
+  reviewPolicy: { mode: 'daily_heterogeneous', blind_seats: [], updated_at: '' } as ReviewPolicyDto,
   usage: [] as ProviderUsage[],
   memory: [] as MemoryItemDto[],
   messages: [] as HubMessage[],

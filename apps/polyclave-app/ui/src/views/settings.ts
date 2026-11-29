@@ -1,11 +1,11 @@
 // Settings · Usage & limits: provider quotas, local usage, context vial, motion, theme and native keychain.
 import { native } from '../api/sse.js';
 import type { Api, Profile } from '../api/client.js';
-import type { ClientKind, NotificationChannelKind } from '../generated/proto.js';
+import type { ClientKind, NotificationChannelKind, RolePresetDto, Vendor, ReasoningEffort, ReviewMode } from '../generated/proto.js';
 import { S } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, compact, h } from './elements.js';
-import { openDialog, segmented, textField } from './dialog.js';
+import { openDialog, segmented, textField, selectField } from './dialog.js';
 import { icon } from './icons.js';
 import { renderPairingMatrix } from './qr.js';
 import { VENDORS, usageFor } from './statusbar.js';
@@ -302,8 +302,57 @@ function communitySection(api: Api, act: Actions): HTMLElement {
   return wrap;
 }
 
+const vendors = ['codex', 'claude', 'agy', 'dsh'] as const;
+const efforts = ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+function presetFields(preset: RolePresetDto, prefix: string): { element: HTMLElement; read: () => RolePresetDto } {
+  const [vendorL, vendor] = selectField(prefix + ' Vendor', vendors, preset.vendor);
+  const [modelL, model] = textField(prefix + ' Model', { value: preset.model ?? '', placeholder: 'Default' });
+  const [effortL, effort] = selectField(prefix + ' Reasoning effort', efforts, preset.reasoning_effort ?? 'default');
+  return { element: h('div', { style: 'display:grid;gap:10px;min-width:0' }, vendorL, modelL, effortL), read: () => ({ ...preset, vendor: vendor.value as Vendor, model: model.value.trim() || null, reasoning_effort: effort.value === 'default' ? null : effort.value as ReasoningEffort }) };
+}
+
+function rolePresetsSection(api: Api, act: Actions): HTMLElement {
+  const wrap = h('div', { style: 'display:grid;gap:10px;min-width:0' });
+  for (const role of ['hub', 'worker', 'reviewer'] as const) {
+    const label = role.charAt(0).toUpperCase() + role.slice(1);
+    const preset = S.rolePresets.find(p => p.role === role) ?? { role, vendor: 'codex' as const, model: null, reasoning_effort: null, updated_at: '' };
+    const fields = presetFields(preset, label);
+    const save = button('Save ' + label, () => {
+      save.disabled = true;
+      void api.saveRolePreset(fields.read()).then(saved => { S.rolePresets = S.rolePresets.filter(p => p.role !== role).concat(saved); act.tell(label + ' preset saved', 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
+    }, 'btn-primary');
+    wrap.append(h('div', { class: 'card', style: 'display:grid;gap:10px;min-width:0' }, h('div', { class: 'card-title', text: label }), fields.element, h('div', { class: 'actions' }, save)));
+  }
+  return wrap;
+}
+
+function reviewPolicySection(api: Api, act: Actions): HTMLElement {
+  const [modeL, mode] = selectField('Review mode', ['daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const, S.reviewPolicy.mode);
+  const list = h('div', { style: 'display:grid;gap:10px;min-width:0' });
+  let seats = S.reviewPolicy.blind_seats.map(p => ({ ...p }));
+  const draw = () => {
+    list.replaceChildren();
+    seats.forEach((seat, index) => {
+      const fields = presetFields(seat, 'Seat ' + (index + 1));
+      list.append(h('div', { class: 'card', style: 'display:grid;gap:10px;min-width:0' }, fields.element, button('Remove seat ' + (index + 1), () => { seats = seats.map((s, i) => i === index ? fields.read() : s); seats.splice(index, 1); draw(); }, 'btn-ghost')));
+      for (const el of fields.element.querySelectorAll('input, select')) el.addEventListener('change', () => { seats[index] = fields.read(); });
+    });
+  };
+  draw();
+  const add = button('Add blind seats', () => { const count = seats.length === 0 ? 2 : 1; for (let i = 0; i < count; i++) seats.push({ role: 'reviewer', vendor: seats.length % 2 ? 'claude' : 'codex', model: null, reasoning_effort: null, updated_at: '' }); draw(); }, 'btn-ghost');
+  const save = button('Save review mode', () => {
+    if (seats.length === 1) { act.tell('Use zero or at least two blind seats'); return; }
+    save.disabled = true;
+    void api.saveReviewPolicy({ mode: mode.value as ReviewMode, blind_seats: seats }).then(saved => { S.reviewPolicy = saved; act.tell('Review mode saved', 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
+  }, 'btn-primary');
+  return h('div', { style: 'display:grid;gap:10px;min-width:0' }, modeL, h('p', { class: 'field-hint', text: 'Leave seats empty to use the default fallback, or configure at least two.' }), list, h('div', { class: 'actions' }, add, save));
+}
+
 export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) => void): void {
   const sections: [string, string, () => Node[]][] = [
+    ['role-presets', 'Role presets', () => [rolePresetsSection(api, act)]],
+    ['review-mode', 'Review mode', () => [reviewPolicySection(api, act)]],
     ['usage', 'Usage & limits', () => [vendorCards()]],
     ['devices', 'Devices & pairing', () => [remoteDevicesSection(api, act)]],
     ['mesh', 'AgentMesh nodes', () => [meshSection(api, act)]],
