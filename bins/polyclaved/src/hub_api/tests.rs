@@ -52,7 +52,20 @@ async fn role_settings_http_auth_roundtrip_and_validation() {
             .oneshot(request(
                 "PUT",
                 policy,
-                json!({"mode":"token_saver_blind", "blind_seats":[preset]}),
+                json!({"mode":"token_saver_blind", "blind_seats":[preset.clone()]}),
+                true
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "PUT",
+                policy,
+                json!({"mode":"token_saver_blind", "blind_seats": vec![preset; 6]}),
                 true
             ))
             .await
@@ -293,7 +306,7 @@ async fn api_turn_recovers_from_invalid_tool_json_forwards_tool_deltas_and_finis
     let provider = MultiStepProvider {
         step: AtomicUsize::new(0),
     };
-    hub.api_turn(&provider, false, claim, "hub", messages, &stop, ev_tx)
+    hub.api_turn(&provider, false, claim, "hub", messages, None, &stop, ev_tx)
         .await
         .unwrap();
     let _ = relay.await;
@@ -4765,4 +4778,202 @@ async fn hub_close_cancels_active_workers_and_waits_for_settlement() {
         .unwrap();
     assert_eq!(running_turns, 0);
     server.abort();
+}
+
+#[test]
+fn one_shot_cli_args_passes_reasoning_effort_for_codex_and_claude() {
+    let codex_args = one_shot_cli_args(
+        Vendor::Codex,
+        "gpt-6.2-sol",
+        Some(polyclave_proto::ReasoningEffort::Max),
+    )
+    .unwrap();
+    let codex_strs: Vec<String> = codex_args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        codex_strs,
+        vec![
+            "exec",
+            "--json",
+            "--sandbox",
+            "read-only",
+            "--color",
+            "never",
+            "-m",
+            "gpt-6.2-sol",
+            "-c",
+            "model_reasoning_effort=\"xhigh\"",
+            "-",
+        ]
+    );
+
+    let claude_args = one_shot_cli_args(
+        Vendor::Claude,
+        "opus",
+        Some(polyclave_proto::ReasoningEffort::Medium),
+    )
+    .unwrap();
+    let claude_strs: Vec<String> = claude_args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        claude_strs,
+        vec![
+            "-p",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "--tools",
+            "",
+            "--setting-sources",
+            "",
+            "--model",
+            "opus",
+            "--effort",
+            "medium",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn review_policy_http_and_dispatch_cross_vendor_preset_guard() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+
+    // PUT /api/settings/review-policy supports mode: "off", 1 seat, and max_revise_rounds: 5.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings/review-policy")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", "Bearer test-only")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "mode": "off",
+                        "max_revise_rounds": 5,
+                        "blind_seats": [{
+                            "role": "council_seat",
+                            "vendor": "claude",
+                            "model": "opus",
+                            "reasoning_effort": "medium",
+                            "updated_at": ""
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["mode"], "off");
+    assert_eq!(body["max_revise_rounds"], 5);
+    assert_eq!(body["blind_seats"].as_array().unwrap().len(), 1);
+
+    // H4: Worker preset is codex/gpt-6.1-terra/xhigh; explicit vendor="claude" must NOT inherit codex model.
+    hub.store
+        .upsert_role_preset(polyclave_proto::RolePresetDto {
+            role: polyclave_proto::AgentRole::Worker,
+            vendor: Vendor::Codex,
+            model: Some("gpt-6.1-terra".into()),
+            reasoning_effort: Some(polyclave_proto::ReasoningEffort::Xhigh),
+            updated_at: String::new(),
+        })
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-b", "main"])
+        .current_dir(repo_dir.path())
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(repo_dir.path())
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(repo_dir.path())
+        .status()
+        .unwrap();
+    std::fs::write(repo_dir.path().join("README.md"), "hi\n").unwrap();
+    std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(repo_dir.path())
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(repo_dir.path())
+        .status()
+        .unwrap();
+    let repo_str = polyclave_os::canonical_real_path(repo_dir.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    hub.store
+        .write({
+            let repo_str = repo_str.clone();
+            move |db| {
+                db.execute(
+                    "INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('builtin-hub','Hub','codex_cli','[]','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('s-h4','Hub','hub',?1,'builtin-hub','default','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let msg = hub.store.hub_enqueue("s-h4", "req-h4", "work").unwrap();
+    let ticket = hub
+        .triage
+        .explicit(
+            "s-h4",
+            msg.id,
+            "Cross-vendor dispatch",
+            polyclave_hub::triage::Mandate {
+                goal: "check".into(),
+                allowed_paths: vec!["README.md".into()],
+                forbidden_actions: vec![],
+                acceptance_criteria: vec!["ok".into()],
+            },
+            4,
+        )
+        .unwrap();
+    let caller = ToolScope::new(1, "s-h4", "hub", &repo_str);
+    let out = hub
+        .call_tool(
+            &caller,
+            "dispatch_task",
+            json!({
+                "hub_session_id": "s-h4",
+                "ticket_id": ticket.id,
+                "request_id": "dispatch-h4-1",
+                "vendor": "claude",
+                "instructions": "implement",
+                "base_branch": "main"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["vendor"], "claude");
+    assert!(
+        out["model"].is_null(),
+        "must not inherit codex model: {out}"
+    );
+    hub.close().await;
 }

@@ -423,13 +423,21 @@ impl Hub {
                     .into_iter()
                     .find(|p| p.role == AgentRole::Worker);
                 if let Some(preset) = preset {
-                    for (key, value) in [
-                        ("vendor", json!(preset.vendor)),
-                        ("model", json!(preset.model)),
-                        ("reasoning_effort", json!(preset.reasoning_effort)),
-                    ] {
-                        if args.get(key).is_none_or(Value::is_null) && !value.is_null() {
-                            args[key] = value;
+                    if args.get("vendor").is_none_or(Value::is_null) {
+                        args["vendor"] = json!(preset.vendor);
+                    }
+                    let effective_vendor: Option<Vendor> = args
+                        .get("vendor")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok());
+                    if effective_vendor == Some(preset.vendor) {
+                        for (key, value) in [
+                            ("model", json!(preset.model)),
+                            ("reasoning_effort", json!(preset.reasoning_effort)),
+                        ] {
+                            if args.get(key).is_none_or(Value::is_null) && !value.is_null() {
+                                args[key] = value;
+                            }
                         }
                     }
                 }

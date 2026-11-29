@@ -35,8 +35,8 @@ use polyclave_hub::{
     Error, Result as HubResult,
 };
 use polyclave_proto::{
-    AgentEvent, AgentRole, ChangeTopic, MemoryKind, PauseStateDto, PrGateDto, ReviewMode,
-    ReviewVerdict, RolePresetDto, TurnMode, Vendor,
+    AgentEvent, AgentRole, ChangeTopic, MemoryKind, PauseStateDto, PrGateDto, ReasoningEffort,
+    ReviewMode, ReviewVerdict, RolePresetDto, TurnMode, Vendor,
 };
 use polyclave_store::{now, Curator, HubCompletion, HubTurn, MemoryFilter, Store};
 use rusqlite::{params, OptionalExtension};
@@ -182,12 +182,14 @@ impl HubModelProvider for OneShotCliModelProvider {
                 }
             }
             let model = request.model.clone();
+            let reasoning_effort = request.reasoning_effort;
             let (text, reasoning, success) = spawn_blocking(move || {
                 use std::io::{BufRead, BufReader, Write};
                 use std::process::{Command, Stdio};
 
                 let resolved =
                     polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
+                let args = one_shot_cli_args(vendor, &model, reasoning_effort)?;
                 let mut cmd = Command::new(&resolved);
                 cmd.current_dir(&workdir)
                     .stdin(Stdio::piped())
@@ -195,41 +197,17 @@ impl HubModelProvider for OneShotCliModelProvider {
                     .stderr(Stdio::null());
                 match vendor {
                     Vendor::Codex => {
-                        cmd.env("CODEX_HOME", &isolated_home).args([
-                            "exec",
-                            "--json",
-                            "--sandbox",
-                            "read-only",
-                            "--color",
-                            "never",
-                        ]);
-                        if !model.trim().is_empty() && model.trim() != "default" {
-                            cmd.args(["-m", model.trim()]);
-                        }
-                        cmd.arg("-");
+                        cmd.env("CODEX_HOME", &isolated_home);
                     }
                     Vendor::Claude => {
-                        cmd.env("CLAUDE_CONFIG_DIR", &isolated_home)
-                            .env(
-                                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                                polyclave_adapters::claude_secure_storage_dir(),
-                            )
-                            .args([
-                                "-p",
-                                "--verbose",
-                                "--output-format",
-                                "stream-json",
-                                "--tools",
-                                "",
-                                "--setting-sources",
-                                "",
-                            ]);
-                        if !model.trim().is_empty() && model.trim() != "default" {
-                            cmd.args(["--model", model.trim()]);
-                        }
+                        cmd.env("CLAUDE_CONFIG_DIR", &isolated_home).env(
+                            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                            polyclave_adapters::claude_secure_storage_dir(),
+                        );
                     }
                     _ => return Err(Error::Profile),
                 }
+                cmd.args(args);
                 let mut child = cmd.spawn().map_err(|_| Error::NotStarted)?;
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(prompt.as_bytes());
@@ -275,6 +253,63 @@ impl HubModelProvider for OneShotCliModelProvider {
             })
         })
     }
+}
+
+fn one_shot_cli_args(
+    vendor: Vendor,
+    model: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> HubResult<Vec<std::ffi::OsString>> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    match vendor {
+        Vendor::Codex => {
+            args.extend(
+                [
+                    "exec",
+                    "--json",
+                    "--sandbox",
+                    "read-only",
+                    "--color",
+                    "never",
+                ]
+                .into_iter()
+                .map(Into::into),
+            );
+            if !model.trim().is_empty() && model.trim() != "default" {
+                args.push("-m".into());
+                args.push(model.trim().into());
+            }
+            if let Some(effort) = reasoning_effort {
+                args.extend(polyclave_adapters::codex_effort_args(effort));
+            }
+            args.push("-".into());
+        }
+        Vendor::Claude => {
+            args.extend(
+                [
+                    "-p",
+                    "--verbose",
+                    "--output-format",
+                    "stream-json",
+                    "--tools",
+                    "",
+                    "--setting-sources",
+                    "",
+                ]
+                .into_iter()
+                .map(Into::into),
+            );
+            if !model.trim().is_empty() && model.trim() != "default" {
+                args.push("--model".into());
+                args.push(model.trim().into());
+            }
+            if let Some(effort) = reasoning_effort {
+                args.extend(polyclave_adapters::claude_effort_args(effort));
+            }
+        }
+        _ => return Err(Error::Profile),
+    }
+    Ok(args)
 }
 
 fn parse_review_outcome(raw: &str) -> HubResult<ReviewOutcome> {
@@ -1278,17 +1313,25 @@ impl Hub {
             .map_err(|_| PrGatePrepError::Internal)?;
         let mode = inputs.review_mode.unwrap_or(policy.mode);
         let reviewers = match inputs.reviewers {
-            Some(reviewers) if reviewers.is_empty() => {
+            Some(reviewers) if reviewers.is_empty() && mode != ReviewMode::Off => {
                 return Err(PrGatePrepError::Invalid("reviewers must not be empty"))
             }
+            Some(reviewers) if mode == ReviewMode::Off => {
+                let _ = reviewers;
+                Vec::new()
+            }
             Some(reviewers) => reviewers,
+            None if mode == ReviewMode::Off => Vec::new(),
             None if mode != ReviewMode::DailyHeterogeneous && !policy.blind_seats.is_empty() => {
                 policy
                     .blind_seats
                     .into_iter()
                     .map(|p| ReviewerSpec {
                         vendor: p.vendor,
-                        model: p.model.unwrap_or_default(),
+                        model: p
+                            .model
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or_else(|| "default".to_owned()),
                         reasoning_effort: p.reasoning_effort,
                     })
                     .collect()
@@ -1304,7 +1347,10 @@ impl Hub {
                     .map(|p| {
                         vec![ReviewerSpec {
                             vendor: p.vendor,
-                            model: p.model.unwrap_or_default(),
+                            model: p
+                                .model
+                                .filter(|m| !m.trim().is_empty())
+                                .unwrap_or_else(|| "default".to_owned()),
                             reasoning_effort: p.reasoning_effort,
                         }]
                     })
@@ -1512,7 +1558,7 @@ impl Hub {
         events: broadcast::Sender<ProviderEvent>,
     ) -> HubResult<()> {
         let store = self.store.clone();
-        let (claim, role, kind, memory) = blocking(move || {
+        let (claim, role, kind, memory, hub_preset) = blocking(move || {
             let (role, _, kind) = store.hub_scope(&claim.session).map_err(|_| Error::Store)?;
             let memory = store
                 .find_memory(MemoryFilter {
@@ -1521,7 +1567,16 @@ impl Hub {
                     ..Default::default()
                 })
                 .map_err(|_| Error::Store)?;
-            Ok((claim, role, kind, memory))
+            let hub_preset = if role == "hub" {
+                store
+                    .get_role_presets()
+                    .map_err(|_| Error::Store)?
+                    .into_iter()
+                    .find(|p| p.role == AgentRole::Hub)
+            } else {
+                None
+            };
+            Ok((claim, role, kind, memory, hub_preset))
         })
         .await?;
         if matches!(kind.as_str(), "codex_cli" | "claude_cli") {
@@ -1533,6 +1588,10 @@ impl Hub {
                 } else {
                     (Vendor::Claude, "claude")
                 };
+                let effort = hub_preset
+                    .as_ref()
+                    .filter(|p| p.vendor == vendor)
+                    .and_then(|p| p.reasoning_effort);
                 let home = polyclave_adapters::prepare_isolated_home(&hub.state, vendor)
                     .map_err(|_| Error::NotStarted)?;
                 let scratch = hub.state.join("hub-read-only");
@@ -1550,11 +1609,12 @@ impl Hub {
                     stop: flag,
                 };
                 let system_prompt = build_system_prompt(&hub.store);
-                CliHubProvider::new(hub.store, Arc::new(transport)).reply(
+                CliHubProvider::new(hub.store, Arc::new(transport)).reply_with_effort(
                     claim,
                     &system_prompt,
                     &memory,
                     events,
+                    effort,
                 )?;
                 Ok(())
             })
@@ -1574,8 +1634,11 @@ impl Hub {
             Ok((claim,provider,messages))
         }).await?;
         let deepseek = provider.is_official_deepseek();
-        self.api_turn(&provider, deepseek, claim, &role, messages, stop, events)
-            .await
+        let hub_effort = hub_preset.and_then(|p| p.reasoning_effort);
+        self.api_turn(
+            &provider, deepseek, claim, &role, messages, hub_effort, stop, events,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1586,6 +1649,7 @@ impl Hub {
         claim: HubTurn,
         role: &str,
         mut messages: Vec<ChatMessage>,
+        reasoning_effort: Option<ReasoningEffort>,
         stop: &Stop,
         events: broadcast::Sender<ProviderEvent>,
     ) -> HubResult<()> {
@@ -1601,7 +1665,7 @@ impl Hub {
         for _ in 0..8 {
             let request = HubRequest {
                 model: claim.model.clone(),
-                reasoning_effort: None,
+                reasoning_effort,
                 messages: messages.clone(),
                 tools: tools.clone(),
             };
