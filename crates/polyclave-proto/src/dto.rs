@@ -41,9 +41,14 @@ pub enum ReasoningEffort {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewMode {
+    Off,
     DailyHeterogeneous,
     TokenSaverBlind,
     MilestoneCrossReview,
+}
+
+fn default_max_revise_rounds() -> u32 {
+    3
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -61,6 +66,8 @@ pub struct RolePresetDto {
 pub struct ReviewPolicyDto {
     pub mode: ReviewMode,
     pub blind_seats: Vec<RolePresetDto>,
+    #[serde(default = "default_max_revise_rounds")]
+    pub max_revise_rounds: u32,
     pub updated_at: String,
 }
 

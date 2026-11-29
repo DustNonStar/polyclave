@@ -9,11 +9,11 @@ export type AgentRole = "hub" | "worker" | "reviewer" | "council_seat";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
-export type ReviewMode = "daily_heterogeneous" | "token_saver_blind" | "milestone_cross_review";
+export type ReviewMode = "off" | "daily_heterogeneous" | "token_saver_blind" | "milestone_cross_review";
 
 export type RolePresetDto = { role: AgentRole, vendor: Vendor, model: string | null, reasoning_effort: ReasoningEffort | null, updated_at: string, };
 
-export type ReviewPolicyDto = { mode: ReviewMode, blind_seats: Array<RolePresetDto>, updated_at: string, };
+export type ReviewPolicyDto = { mode: ReviewMode, blind_seats: Array<RolePresetDto>, max_revise_rounds: number, updated_at: string, };
 
 export type MessageSource = "user" | "agent" | "host";
 

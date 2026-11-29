@@ -196,6 +196,8 @@ async fn review_policy(State(hub): State<Hub>) -> Reply {
 struct ReviewPolicyBody {
     mode: ReviewMode,
     blind_seats: Vec<RolePresetDto>,
+    #[serde(default)]
+    max_revise_rounds: Option<u32>,
 }
 
 async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolicyBody>) -> Reply {
@@ -212,7 +214,11 @@ async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolic
     }
     let policy = run_blocking(move || {
         hub.store
-            .set_review_policy(body.mode, body.blind_seats)
+            .set_review_policy(
+                body.mode,
+                body.blind_seats,
+                body.max_revise_rounds.unwrap_or(3),
+            )
             .map_err(HttpError::from)
     })
     .await?;

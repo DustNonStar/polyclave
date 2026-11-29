@@ -2,7 +2,7 @@ use crate::{decode_enum, enum_value, now, parse_json, Error, Result, Store};
 use polyclave_proto::{AgentRole, ReviewMode, ReviewPolicyDto, RolePresetDto};
 use rusqlite::{params, Connection, OptionalExtension};
 
-/// Adds settings tables to both new and existing v10 ledgers.
+/// Adds settings tables and columns to both new and existing v10 ledgers.
 pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS role_presets(
@@ -16,9 +16,33 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             mode TEXT NOT NULL,
             blind_seats_json TEXT NOT NULL,
+            max_revise_rounds INTEGER NOT NULL DEFAULT 3,
             updated_at TEXT NOT NULL
          );",
     )?;
+    ensure_column(
+        db,
+        "review_policy",
+        "max_revise_rounds",
+        "INTEGER NOT NULL DEFAULT 3",
+    )?;
+    ensure_column(db, "runs", "reasoning_effort", "TEXT")?;
+    Ok(())
+}
+
+fn ensure_column(db: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .any(|name| name == column);
+    if !exists {
+        db.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -78,13 +102,14 @@ impl Store {
         self.read(|db| {
             let policy = db
                 .query_row(
-                    "SELECT mode, blind_seats_json, updated_at FROM review_policy WHERE id=1",
+                    "SELECT mode, blind_seats_json, max_revise_rounds, updated_at FROM review_policy WHERE id=1",
                     [],
                     |row| {
                         Ok(ReviewPolicyDto {
                             mode: decode_enum(&row.get::<_, String>(0)?)?,
                             blind_seats: parse_json(row.get(1)?, 1)?,
-                            updated_at: row.get(2)?,
+                            max_revise_rounds: row.get(2)?,
+                            updated_at: row.get(3)?,
                         })
                     },
                 )
@@ -92,40 +117,45 @@ impl Store {
             Ok(policy.unwrap_or_else(|| ReviewPolicyDto {
                 mode: ReviewMode::DailyHeterogeneous,
                 blind_seats: Vec::new(),
+                max_revise_rounds: 3,
                 updated_at: String::new(),
             }))
         })
     }
 
-    /// An empty seat list leaves heterogeneous fallback to the caller.
-    /// Explicit blind review requires at least two seats. The caller checks
-    /// heterogeneity against the Worker when applying the policy to a Run.
+    /// Saves the review policy. Allows 0, 1, or up to 5 seats and 1..=10 revise rounds.
     pub fn set_review_policy(
         &self,
         mode: ReviewMode,
         blind_seats: Vec<RolePresetDto>,
+        max_revise_rounds: u32,
     ) -> Result<ReviewPolicyDto> {
-        if mode != ReviewMode::DailyHeterogeneous && blind_seats.len() == 1 {
-            return Err(Error::Invalid(
-                "blind review requires at least two explicit seats",
-            ));
+        if !(1..=10).contains(&max_revise_rounds) {
+            return Err(Error::Invalid("max_revise_rounds must be between 1 and 10"));
+        }
+        if blind_seats.len() > 5 {
+            return Err(Error::Invalid("at most 5 review seats are supported"));
         }
         self.write(move |db| {
             let updated_at = now(db)?;
             db.execute(
-                "INSERT INTO review_policy(id, mode, blind_seats_json, updated_at)
-                 VALUES (1, ?1, ?2, ?3)
+                "INSERT INTO review_policy(id, mode, blind_seats_json, max_revise_rounds, updated_at)
+                 VALUES (1, ?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET mode=excluded.mode,
-                    blind_seats_json=excluded.blind_seats_json, updated_at=excluded.updated_at",
+                    blind_seats_json=excluded.blind_seats_json,
+                    max_revise_rounds=excluded.max_revise_rounds,
+                    updated_at=excluded.updated_at",
                 params![
                     enum_value(mode)?,
                     serde_json::to_string(&blind_seats)?,
+                    max_revise_rounds,
                     updated_at
                 ],
             )?;
             Ok(ReviewPolicyDto {
                 mode,
                 blind_seats,
+                max_revise_rounds,
                 updated_at,
             })
         })
@@ -170,7 +200,7 @@ mod tests {
             .upsert_role_preset(preset(AgentRole::Hub, Vendor::Codex))
             .unwrap();
         let policy = store
-            .set_review_policy(ReviewMode::MilestoneCrossReview, Vec::new())
+            .set_review_policy(ReviewMode::MilestoneCrossReview, Vec::new(), 4)
             .unwrap();
         drop(store);
 
@@ -218,11 +248,12 @@ mod tests {
         let policy = store.get_review_policy().unwrap();
         assert_eq!(policy.mode, ReviewMode::DailyHeterogeneous);
         assert!(policy.blind_seats.is_empty());
+        assert_eq!(policy.max_revise_rounds, 3);
         assert!(policy.updated_at.is_empty());
     }
 
     #[test]
-    fn review_policy_replaces_its_mode_and_seats_and_rejects_a_single_blind_seat() {
+    fn review_policy_supports_off_single_seat_and_custom_max_revise_rounds() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger.db")).unwrap();
         let seats = vec![
@@ -231,24 +262,42 @@ mod tests {
         ];
 
         let saved = store
-            .set_review_policy(ReviewMode::TokenSaverBlind, seats.clone())
+            .set_review_policy(ReviewMode::TokenSaverBlind, seats.clone(), 5)
             .unwrap();
         assert_eq!(saved.mode, ReviewMode::TokenSaverBlind);
         assert_eq!(saved.blind_seats, seats);
+        assert_eq!(saved.max_revise_rounds, 5);
         assert!(!saved.updated_at.is_empty());
         assert_eq!(store.get_review_policy().unwrap(), saved);
 
+        // 1 seat is allowed for user-configured custom review.
+        let single = store
+            .set_review_policy(ReviewMode::MilestoneCrossReview, vec![seats[0].clone()], 2)
+            .unwrap();
+        assert_eq!(single.blind_seats.len(), 1);
+        assert_eq!(single.max_revise_rounds, 2);
+
+        // Bounds checks: 0 or >10 rounds, or >5 seats are rejected.
         assert!(matches!(
-            store.set_review_policy(ReviewMode::MilestoneCrossReview, vec![seats[0].clone()]),
+            store.set_review_policy(ReviewMode::Off, Vec::new(), 0),
             Err(Error::Invalid(_))
         ));
-        assert_eq!(store.get_review_policy().unwrap(), saved);
+        assert!(matches!(
+            store.set_review_policy(ReviewMode::Off, Vec::new(), 11),
+            Err(Error::Invalid(_))
+        ));
+        let six_seats = vec![seats[0].clone(); 6];
+        assert!(matches!(
+            store.set_review_policy(ReviewMode::TokenSaverBlind, six_seats, 3),
+            Err(Error::Invalid(_))
+        ));
 
-        let updated = store
-            .set_review_policy(ReviewMode::MilestoneCrossReview, Vec::new())
+        let off = store
+            .set_review_policy(ReviewMode::Off, Vec::new(), 1)
             .unwrap();
-        assert_eq!(updated.mode, ReviewMode::MilestoneCrossReview);
-        assert!(updated.blind_seats.is_empty());
-        assert_eq!(store.get_review_policy().unwrap(), updated);
+        assert_eq!(off.mode, ReviewMode::Off);
+        assert!(off.blind_seats.is_empty());
+        assert_eq!(off.max_revise_rounds, 1);
+        assert_eq!(store.get_review_policy().unwrap(), off);
     }
 }
