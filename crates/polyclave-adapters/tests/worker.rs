@@ -1035,3 +1035,86 @@ fn seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile() {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_worker_seatbelt_allows_claude_uid_tmp_and_blocks_sibling_tmp() {
+    use polyclave_adapters::MacosSeatbeltIsolation;
+    use std::{ffi::OsStr, os::unix::fs::MetadataExt, process::Command};
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let worktree = state.join("worktrees/current");
+    let staging = state.join("staging/current.git");
+    let mirror = state.join("mirror");
+    let primary = root.join("primary");
+    for path in [&worktree, &staging, &mirror, &primary, &state.join("tmp")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mcp_url = format!("http://{}/mcp", mcp.local_addr().unwrap());
+    let ctx = WorkerContext {
+        executable: Path::new("/bin/sh"),
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: &mcp_url,
+        turn_id: 19,
+        token: "fixture-turn-19",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+    let iso = MacosSeatbeltIsolation::detect(&state).unwrap();
+    let worker = claude_worker(&ctx, Uuid::nil(), Some(&iso)).unwrap();
+    let uid = std::fs::metadata(&state).unwrap().uid();
+    let allowed_tmp_dir = PathBuf::from(format!("/private/tmp/claude-{uid}"));
+    let profile = worker.args[1].to_str().unwrap();
+    assert!(
+        profile.contains(&format!("(subpath \"{}\")", allowed_tmp_dir.display())),
+        "Seatbelt profile missing /private/tmp/claude-{uid}: {profile}"
+    );
+
+    let probe_id = Uuid::new_v4();
+    let allowed_file = allowed_tmp_dir.join(format!("polyclave-test-{probe_id}"));
+    let denied_file = PathBuf::from(format!("/private/tmp/polyclave-denied-{probe_id}"));
+    let _ = std::fs::remove_file(&allowed_file);
+    let _ = std::fs::remove_file(&denied_file);
+
+    let run_write = |target: &Path| {
+        Command::new(&worker.executable)
+            .args(&worker.args[..2])
+            .arg("/bin/sh")
+            .args([
+                OsStr::new("-c"),
+                OsStr::new("mkdir -p \"$(dirname \"$1\")\" && printf ok > \"$1\""),
+                OsStr::new("fixture"),
+                target.as_os_str(),
+            ])
+            .env_clear()
+            .envs(worker.env.iter().cloned())
+            .current_dir(&worker.cwd)
+            .output()
+            .unwrap()
+    };
+
+    let ok_out = run_write(&allowed_file);
+    let _ = std::fs::remove_file(&allowed_file);
+    assert!(
+        ok_out.status.success(),
+        "expected write under {} to succeed, stderr: {}",
+        allowed_tmp_dir.display(),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    let denied_out = run_write(&denied_file);
+    let _ = std::fs::remove_file(&denied_file);
+    assert!(
+        !denied_out.status.success(),
+        "expected sibling /private/tmp write to be blocked"
+    );
+}

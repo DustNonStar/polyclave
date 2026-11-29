@@ -7,9 +7,9 @@ use polyclave_os::{
 };
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::{json, Value};
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
 use std::{ffi::OsString, path::Path, sync::Arc};
+#[cfg(target_os = "macos")]
+use std::{os::unix::fs::MetadataExt, path::PathBuf};
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
@@ -253,7 +253,18 @@ impl ClaudeIsolation for MacosSeatbeltIsolation {
         let [worktree, staging] = roots else {
             return Err(Error::Invalid);
         };
-        let write_roots = [worktree.clone(), staging.join("polyclave-tmp")];
+        let uid = std::fs::metadata(&self.isolated_claude_home)
+            .or_else(|_| std::fs::metadata(&self.state_dir))
+            .map_err(|_| Error::Invalid)?
+            .uid();
+        // Claude Code's Bash tool writes shell state under /private/tmp/claude-<uid>/
+        // regardless of TMPDIR; allow only that per-UID directory so Bash works inside Seatbelt.
+        let claude_uid_tmp = PathBuf::from(format!("/private/tmp/claude-{uid}"));
+        let write_roots = [
+            worktree.clone(),
+            staging.join("polyclave-tmp"),
+            claude_uid_tmp,
+        ];
         let mut profile = self.profile(&write_roots, Some(config), Some(port))?;
         let git = Self::escape_sbpl_path(&worktree.join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
