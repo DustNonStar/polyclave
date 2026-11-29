@@ -572,6 +572,23 @@ impl Store {
         })
     }
 
+    pub fn update_council_proposal_payloads(
+        &self,
+        council_id: &str,
+        updates: Vec<(String, String)>,
+    ) -> Result<()> {
+        let council_id = council_id.to_owned();
+        self.write(move |db| {
+            for (label, payload_json) in updates {
+                db.execute(
+                    "UPDATE council_proposals SET payload_json=?3 WHERE council_id=?1 AND label=?2",
+                    params![council_id, label, payload_json],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Records the chosen label and reveals proposal attribution.
     pub fn resolve_council(
         &self,

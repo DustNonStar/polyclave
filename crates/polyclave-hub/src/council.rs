@@ -418,7 +418,7 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
             .map_err(map_store_err);
     }
 
-    let current = store.council(&council.id).map_err(map_store_err)?;
+    let mut current = store.council(&council.id).map_err(map_store_err)?;
     if req.review_mode == Some(ReviewMode::MilestoneCrossReview) {
         let mut summary = current
             .proposals
@@ -439,7 +439,10 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
                 }
             }
         }
-        let prompt = format!("Cross-critique these anonymized proposals and return your revised proposal.\n{summary}");
+        let prompt = format!(
+            "Original task:\n{}\n\nCross-critique these anonymized proposals and return your revised proposal.\n{summary}",
+            req.prompt
+        );
         let results = join_all(req.participants.iter().zip(labels.iter()).enumerate().map(
             |(idx, (participant, label))| {
                 let prompt = prompt.clone();
@@ -447,7 +450,11 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
                 let label = label.clone();
                 let repo_cwd = req.repo_cwd.clone();
                 async move {
-                    let step = format!("cross_review:{idx}");
+                    let step = format!(
+                        "cross_review:{idx}:{}:{}",
+                        vendor_slug(participant.vendor),
+                        participant.model
+                    );
                     let hash = compute_input_hash(
                         &council_id,
                         level,
@@ -501,6 +508,20 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
                 .into_iter()
                 .map(|reason| format!("cross-review: {reason}")),
         );
+        if !critiques.is_empty() {
+            let updates: Vec<(String, String)> = critiques
+                .iter()
+                .filter_map(|c| {
+                    serde_json::to_string(&c.payload)
+                        .ok()
+                        .map(|json| (c.label.clone(), json))
+                })
+                .collect();
+            store
+                .update_council_proposal_payloads(&council.id, updates)
+                .map_err(map_store_err)?;
+            current = store.council(&council.id).map_err(map_store_err)?;
+        }
     }
     let mut escalation_reasons = evaluate_escalations(level, &current.proposals);
     escalation_reasons.extend(failure_reasons);
@@ -870,8 +891,9 @@ mod tests {
     async fn milestone_cross_critique_is_anonymous_and_once_per_seat() {
         let (_dir, store) = setup_store();
         let first = valid_payload_json("Codex model-alpha proposes a change", &["src/a.rs"]);
+        let first_r2 = valid_payload_json("revised alpha", &["src/a.rs"]);
         let second = valid_payload_json("Claude model-beta proposes another", &["src/b.rs"]);
-        let p1 = ScriptedProvider::new(vec![&first, &first]);
+        let p1 = ScriptedProvider::new(vec![&first, &first_r2]);
         let p2 = ScriptedProvider::new(vec![&second, &second]);
         let result = start_council(
             &store,
@@ -906,11 +928,13 @@ mod tests {
         for p in [p1, p2] {
             assert_eq!(p.call_count(), 2);
             let prompts = p.seen_prompts.lock().unwrap();
+            assert!(prompts[1].contains("Original task:\nDesign"));
             let prompt = prompts[1].to_lowercase();
             for name in ["codex", "claude", "model-alpha", "model-beta"] {
                 assert!(!prompt.contains(name), "{prompt}");
             }
         }
+        assert_eq!(result.proposals[0].payload.summary, "revised alpha");
         assert!(result
             .proposals
             .iter()

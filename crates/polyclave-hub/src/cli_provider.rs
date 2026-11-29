@@ -281,7 +281,7 @@ impl CliHubProvider {
         self.reply_with_effort(claim, system, memory, events, None)
     }
 
-    fn reply_with_effort(
+    pub fn reply_with_effort(
         &self,
         mut claim: HubTurn,
         system: &str,

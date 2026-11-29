@@ -1320,6 +1320,7 @@ impl Hub {
         })?;
         let req = RunPrGateRequest {
             review_mode: Some(mode),
+            max_revise_rounds: Some(policy.max_revise_rounds),
             run_id: run.id.clone(),
             hub_session_id,
             mirror_path: PathBuf::from(mirror_remote),

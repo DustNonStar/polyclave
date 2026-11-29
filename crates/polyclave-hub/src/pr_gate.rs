@@ -537,6 +537,7 @@ impl MirrorPusher for GitMirrorPusher {
 #[derive(Clone)]
 pub struct RunPrGateRequest {
     pub review_mode: Option<ReviewMode>,
+    pub max_revise_rounds: Option<u32>,
     pub run_id: String,
     pub hub_session_id: Option<String>,
     pub mirror_path: PathBuf,
@@ -614,26 +615,69 @@ fn parse_vendor(raw: &str) -> Result<Vendor> {
     }
 }
 
-fn lookup_author_launch(store: &Store, run_id: &str) -> Result<(Vendor, Option<String>)> {
+fn lookup_author_launch(
+    store: &Store,
+    run_id: &str,
+) -> Result<(Vendor, Option<String>, Option<ReasoningEffort>)> {
     let run_id = run_id.to_owned();
     let row = store
         .read(|db| {
-            let mut stmt = db.prepare("SELECT vendor, model FROM runs WHERE id=?1")?;
+            let mut stmt =
+                db.prepare("SELECT vendor, model, reasoning_effort FROM runs WHERE id=?1")?;
             let mut rows = stmt.query([run_id])?;
             if let Some(r) = rows.next()? {
                 Ok(Some((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
                 )))
             } else {
                 Ok(None)
             }
         })
         .map_err(map_store_err)?;
-    let Some((vendor_str, model)) = row else {
+    let Some((vendor_str, model, effort_str)) = row else {
         return Err(Error::Policy);
     };
-    Ok((parse_vendor(&vendor_str)?, model))
+    let effort = match effort_str.as_deref() {
+        Some("low") => Some(ReasoningEffort::Low),
+        Some("medium") => Some(ReasoningEffort::Medium),
+        Some("high") => Some(ReasoningEffort::High),
+        Some("xhigh") => Some(ReasoningEffort::Xhigh),
+        Some("max") => Some(ReasoningEffort::Max),
+        Some(_) => return Err(Error::Policy),
+        None => None,
+    };
+    Ok((parse_vendor(&vendor_str)?, model, effort))
+}
+
+fn normalize_reviewer_model(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_distinct_reviewer(
+    spec: &ReviewerSpec,
+    author_vendor: Vendor,
+    author_model: Option<&str>,
+    author_effort: Option<ReasoningEffort>,
+) -> bool {
+    if spec.vendor != author_vendor {
+        return true;
+    }
+    let spec_model = spec.model.trim();
+    let distinct_model = !spec_model.is_empty()
+        && spec_model != "default"
+        && author_model.is_some_and(|am| {
+            let am = am.trim();
+            !am.is_empty() && am != "default" && am != spec_model
+        });
+    let distinct_effort = spec.reasoning_effort.is_some() && spec.reasoning_effort != author_effort;
+    distinct_model || distinct_effort
 }
 
 pub(crate) fn redact_case_insensitive(text: &str, needle: &str) -> String {
@@ -770,42 +814,69 @@ pub fn admit_pr_gate(
         return Err(Error::Policy);
     }
 
-    let (author_vendor, _) = lookup_author_launch(store, &req.run_id)?;
+    let (author_vendor, author_model, author_effort) = lookup_author_launch(store, &req.run_id)?;
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
-    let mut configured = req.reviewers.clone();
-    if configured.is_empty() {
-        if let Some(preset) = store
-            .get_role_presets()
-            .map_err(map_store_err)?
-            .into_iter()
-            .find(|p| p.role == AgentRole::Reviewer)
-        {
-            configured.push(ReviewerSpec {
-                vendor: preset.vendor,
-                model: preset.model.unwrap_or_default(),
-                reasoning_effort: preset.reasoning_effort,
-            });
-        }
-    }
-    let selected_reviewers: Vec<ReviewerSpec> = match mode {
-        ReviewMode::DailyHeterogeneous => configured
-            .iter()
-            .filter(|r| r.vendor != author_vendor)
-            .take(if req.is_high_risk { 2 } else { 1 })
-            .cloned()
-            .collect(),
-        _ => configured,
-    };
-    let minimum = if mode == ReviewMode::DailyHeterogeneous && !req.is_high_risk {
-        1
+    let selected_reviewers: Vec<ReviewerSpec> = if mode == ReviewMode::Off {
+        Vec::new()
     } else {
-        2
+        let mut configured: Vec<ReviewerSpec> = req
+            .reviewers
+            .iter()
+            .cloned()
+            .map(|mut spec| {
+                spec.model = normalize_reviewer_model(&spec.model);
+                spec
+            })
+            .collect();
+        if configured.is_empty() {
+            if let Some(preset) = store
+                .get_role_presets()
+                .map_err(map_store_err)?
+                .into_iter()
+                .find(|p| p.role == AgentRole::Reviewer)
+            {
+                configured.push(ReviewerSpec {
+                    vendor: preset.vendor,
+                    model: normalize_reviewer_model(preset.model.as_deref().unwrap_or("default")),
+                    reasoning_effort: preset.reasoning_effort,
+                });
+            }
+        }
+        let selected: Vec<ReviewerSpec> = match mode {
+            ReviewMode::DailyHeterogeneous => {
+                let mut distinct: Vec<ReviewerSpec> = configured
+                    .iter()
+                    .filter(|r| {
+                        is_distinct_reviewer(
+                            r,
+                            author_vendor,
+                            author_model.as_deref(),
+                            author_effort,
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                distinct.sort_by_key(|r| u8::from(r.vendor == author_vendor));
+                distinct
+                    .into_iter()
+                    .take(if req.is_high_risk { 2 } else { 1 })
+                    .collect()
+            }
+            _ => configured,
+        };
+        if req.is_high_risk {
+            if selected.len() < 2 || !selected.iter().any(|r| r.vendor != author_vendor) {
+                return Err(Error::Policy);
+            }
+        } else if selected.is_empty()
+            || !selected.iter().any(|r| {
+                is_distinct_reviewer(r, author_vendor, author_model.as_deref(), author_effort)
+            })
+        {
+            return Err(Error::Policy);
+        }
+        selected
     };
-    if selected_reviewers.len() < minimum
-        || !selected_reviewers.iter().any(|r| r.vendor != author_vendor)
-    {
-        return Err(Error::Policy);
-    }
 
     // The reviewed range must exist: a Run whose verified head is its own base
     // has nothing for a reviewer to read, and a PR for it would still show
@@ -1116,7 +1187,31 @@ pub async fn execute_admitted_pr_gate(
         .record_pr_opened(&gate.id, pr.number as u32, &pr.html_url)
         .map_err(map_store_err)?;
 
-    // Heterogeneous disposable worktree review loop (up to MAX_REVISE_ROUNDS)
+    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    if mode == ReviewMode::Off {
+        // Review disabled: push & open PR, never arm auto-merge, require human approval.
+        let awaiting = deps
+            .store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+            .map_err(map_store_err)?;
+        enqueue_hub_notice(
+            &deps.store,
+            req.hub_session_id.as_deref(),
+            &format!("pr_gate:{}:awaiting_human", awaiting.id),
+            &format!(
+                "PR gate {} opened PR with AI review off; awaiting human approval",
+                awaiting.id
+            ),
+        );
+        return Ok(awaiting);
+    }
+
+    let max_revise_rounds = req
+        .max_revise_rounds
+        .unwrap_or(MAX_REVISE_ROUNDS)
+        .clamp(1, 10);
+
+    // Heterogeneous disposable worktree review loop (up to max_revise_rounds)
     loop {
         if deps.store.pause_state().map_err(map_store_err)?.paused {
             return deps
@@ -1259,7 +1354,7 @@ pub async fn execute_admitted_pr_gate(
             break;
         }
 
-        if gate.revise_rounds >= MAX_REVISE_ROUNDS {
+        if gate.revise_rounds >= max_revise_rounds {
             let escalated = deps
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
@@ -2241,6 +2336,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -2271,6 +2367,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -2338,6 +2435,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
                 mirror_path: fix.mirror.clone(),
@@ -2400,6 +2498,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -3491,6 +3590,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
                 mirror_path: fix.mirror.clone(),
@@ -3583,6 +3683,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -3712,6 +3813,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 mirror_path: fix.mirror.clone(),
@@ -3785,6 +3887,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 review_mode: None,
+                max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
                 mirror_path: fix.mirror.clone(),
@@ -3852,6 +3955,7 @@ mod tests {
     fn range_request(fix: &GitFixture, head: &str, branch: &str) -> RunPrGateRequest {
         RunPrGateRequest {
             review_mode: None,
+            max_revise_rounds: None,
             run_id: "run1".into(),
             hub_session_id: None,
             mirror_path: fix.mirror.clone(),
@@ -4757,28 +4861,60 @@ mod tests {
     }
 
     #[test]
-    fn same_vendor_is_rejected_for_all_modes() {
+    fn identical_vendor_model_effort_is_rejected_but_distinct_effort_is_admitted_for_non_high_risk()
+    {
         for mode in [
             ReviewMode::DailyHeterogeneous,
             ReviewMode::TokenSaverBlind,
             ReviewMode::MilestoneCrossReview,
         ] {
             let fix = setup_git_and_store();
-            let mut request = range_request(&fix, &fix.good_head_sha, "feat/same");
-            request.review_mode = Some(mode);
-            request.reviewers = vec![
-                ReviewerSpec {
-                    vendor: Vendor::Codex,
-                    model: "other".into(),
-                    reasoning_effort: None
-                };
-                2
-            ];
+            let mut identical = range_request(&fix, &fix.good_head_sha, "feat/same-identical");
+            identical.review_mode = Some(mode);
+            identical.reviewers = vec![ReviewerSpec {
+                vendor: Vendor::Codex,
+                model: "default".into(),
+                reasoning_effort: None,
+            }];
             assert!(matches!(
-                admit_pr_gate(&fix.store, &request),
+                admit_pr_gate(&fix.store, &identical),
                 Err(Error::Policy)
             ));
+
+            // Different reasoning_effort on the same vendor is admitted as a single seat for non-high-risk.
+            let mut distinct_effort = range_request(&fix, &fix.good_head_sha, "feat/same-effort");
+            distinct_effort.review_mode = Some(mode);
+            distinct_effort.reviewers = vec![ReviewerSpec {
+                vendor: Vendor::Codex,
+                model: "default".into(),
+                reasoning_effort: Some(ReasoningEffort::Xhigh),
+            }];
+            let (_gate, selected) = admit_pr_gate(&fix.store, &distinct_effort).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].reasoning_effort, Some(ReasoningEffort::Xhigh));
         }
+
+        // High-risk still requires >= 2 reviewers with at least one heterogeneous vendor.
+        let fix = setup_git_and_store();
+        let mut high_risk = range_request(&fix, &fix.good_head_sha, "feat/high-risk-same");
+        high_risk.is_high_risk = true;
+        high_risk.review_mode = Some(ReviewMode::DailyHeterogeneous);
+        high_risk.reviewers = vec![
+            ReviewerSpec {
+                vendor: Vendor::Codex,
+                model: "default".into(),
+                reasoning_effort: Some(ReasoningEffort::Xhigh),
+            },
+            ReviewerSpec {
+                vendor: Vendor::Codex,
+                model: "gpt-6.2-sol".into(),
+                reasoning_effort: Some(ReasoningEffort::Max),
+            },
+        ];
+        assert!(matches!(
+            admit_pr_gate(&fix.store, &high_risk),
+            Err(Error::Policy)
+        ));
     }
     struct RevisionSeatReviewer {
         calls: AtomicUsize,
@@ -4837,6 +4973,90 @@ mod tests {
         let gate = run_pr_gate(&deps, request).await.unwrap();
         assert_eq!(gate.status, PrGateStatus::ReviseRequested);
         assert_eq!(reviewer.calls.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    struct AlwaysReviseReviewer;
+    impl ReviewerExecutor for AlwaysReviseReviewer {
+        fn check_available(&self, _: &ReviewerSpec) -> Result<()> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            _: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            Box::pin(async {
+                Ok(ReviewOutcome {
+                    verdict: ReviewVerdict::Revise,
+                    comments: "needs another round".into(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn review_mode_off_skips_reviewers_and_awaits_human_approval_without_auto_merge() {
+        let fix = setup_git_and_store();
+        let (base_url, _gh, _state, server) = spawn_fake_github(fix.store.clone()).await;
+        let scm = Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            )
+            .unwrap(),
+        );
+        let reviewer = Arc::new(RevisionSeatReviewer {
+            calls: AtomicUsize::new(0),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm,
+            reviewer: reviewer.clone(),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        let mut request = range_request(&fix, &fix.good_head_sha, "feat/review-off");
+        request.review_mode = Some(ReviewMode::Off);
+        request.reviewers.clear();
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(!gate.auto_merge_armed);
+        assert!(gate.reviews.is_empty());
+        assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn custom_max_revise_rounds_escalates_at_configured_limit() {
+        let fix = setup_git_and_store();
+        let (base_url, _gh, _state, server) = spawn_fake_github(fix.store.clone()).await;
+        let scm = Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            )
+            .unwrap(),
+        );
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm,
+            reviewer: Arc::new(AlwaysReviseReviewer),
+            worker_revise: Some(Arc::new(MockRevise {
+                next_sha: fix.good_head_sha.clone(),
+                bounces: AtomicUsize::new(0),
+            })),
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        let mut request = range_request(&fix, &fix.good_head_sha, "feat/max-revise-1");
+        request.review_mode = Some(ReviewMode::DailyHeterogeneous);
+        request.max_revise_rounds = Some(1);
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        assert_eq!(gate.revise_rounds, 1);
+        assert_eq!(gate.status, PrGateStatus::Escalated);
         server.abort();
     }
 }

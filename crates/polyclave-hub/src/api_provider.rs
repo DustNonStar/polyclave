@@ -139,7 +139,12 @@ impl ApiHubProvider {
         req: HubRequest,
         events: broadcast::Sender<ProviderEvent>,
     ) -> Result<HubReply> {
-        if !self.models.contains(&req.model) || req.messages.is_empty() {
+        let model = if req.model.trim().is_empty() || req.model.trim() == "default" {
+            self.models.iter().next().cloned().ok_or(Error::Profile)?
+        } else {
+            req.model
+        };
+        if !self.models.contains(&model) || req.messages.is_empty() {
             return Err(Error::Profile);
         }
         let credentials = self.credentials.clone();
@@ -151,7 +156,7 @@ impl ApiHubProvider {
             return Err(Error::Credential);
         }
         let mut body = json!({
-            "model": req.model,
+            "model": model,
             "messages": req.messages,
             "stream": true,
             "stream_options": { "include_usage": true }
