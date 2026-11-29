@@ -1770,3 +1770,53 @@ Privacy scan: `privacy-scan: clean (origin/main..HEAD)`
 
 Not done:
 - Independent review by Opus 5.5 (`medium`) before merging `codex/stage3a-role-presets` into `main` and running dual-platform CI.
+
+## 2026-11-29 — Licensing, bilingual README, reviewer hardening, and Claude handover
+
+Commits:
+- `9f94365` `docs: add MIT license and update README overview`
+- `d8f588d` `docs: make README.md Chinese-first and add README.en.md`
+- `9537db6` `fix(adapters,daemon): allow claude-uid tmp in macOS Seatbelt and harden reviewer prompt`
+
+Tests:
+- On `9537db6`: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, and `bash scripts/privacy-scan.sh` (`privacy-scan: clean`) all passed on host.
+- Real-environment verification pending: live Claude `Bash` tool run inside macOS Seatbelt (post-`9537db6`), real `agy` MCP end-to-end verification, and `dsh` model/R1 support.
+
+Issues: none opened in `PLAN-ISSUES.md`.
+
+Cleanup: isolated review daemon stopped, no background processes running.
+
+Working tree status at handover (uncommitted, ready for review/commit):
+- `HANDOFF.md` (this handover section), `README.md`, and `README.en.md` (restructured layout, oversized shields.io badges removed).
+
+Not done (queued next for Claude + Codex handover):
+
+### Confirmed product boundaries (owner decisions, 2026-11-29)
+- **Positioning**: personal-first, local-private, lightweight multi-vendor orchestration & verification hub (**not an IDE** — no built-in editor, terminal, or browser).
+- **Core differentiator (two-layer distrust)**: (1) R1 host-verified Git delivery + Attempt isolation; (2) host-enforced cross-vendor review + `expectedHeadOid` human merge approval.
+- **All 4 agents required**: `codex`, `claude`, `agy`, `dsh` must all be supported (`codex` and `claude` already run live on macOS; `agy` and `dsh` follow after P0 PR Gate work).
+- **Keep UI frozen** until core workflow runs smoothly.
+- **Drop host-level CUA lock**: delegate UI testing to CUA-capable CLI agents instead.
+- **Keep `Evolution`**: change schedule from 6 hours to **weekly (7 days)** with a minimum real-run threshold (no fake template suggestions on an empty DB).
+- **Keep cross-device `Mesh`** as the **final phase** (after single-host PR Gate & 4-agent R1 loops are solid).
+
+### Priority queue
+1. **P0 — Immediate cleanup & PR Gate de-frictioning (Claude + Codex)**:
+   - **Host-enforced cross-vendor review**: enforce `reviewer vendor != worker vendor` in host code (disallow same-vendor effort-only substitution in `crates/polyclave-hub/src/pr_gate.rs:679,862`); do not let Hub LLM lower `is_high_risk`; wire default gate entry after `done`.
+   - **Remove `MAX_REVIEW_DIFF_BYTES = 24_576` hard cap** (`crates/polyclave-hub/src/pr_gate.rs:32`): exclude lockfiles/generated noise and support chunked or disposable-worktree full-range review with host-verified file coverage receipt; ensure `ReviewMode::Off` is never blocked by diff size.
+   - **Single-account GitHub & local-branch PR Gate mode**: decouple cross-vendor review from GitHub's 5-item strict preflight (`crates/polyclave-hub/src/scm.rs:463-509` — dual distinct accounts, branch protection, `>=1` approving review, squash, auto-merge). In single-account mode, cross-vendor review still runs locally in a disposable read-only worktree, posts review output as a PR `COMMENT` (with host evidence stored locally and `self_review` visibility in UI), and merges via the single token locked to `expectedHeadOid` upon human approval. Keep dual-account + branch protection as an optional `strict` policy.
+   - **Align `ReviewMode::Off` semantics**: persist `review_mode` on `pr_gates` so `approve_pr_gate` (`crates/polyclave-hub/src/pr_gate.rs:1510`) never arms `auto_merge` in `Off` mode, and fix misleading approval card copy (`apps/polyclave-app/ui/src/views/inspector.ts:426`).
+   - **Cleanup & stabilization**:
+     - Strip empty CUA shell (`/api/cua*`, Settings card, statusbar, proto, and CUA methods/tables inside `crates/polyclave-store/src/stage4.rs` — **do NOT delete `stage4.rs`**, which also holds evolution & `local_embedding`; explicitly list removed CUA tests in work plan per `AGENTS.md`).
+     - Change `Evolution` scheduler (`bins/polyclaved/src/hub_api.rs:925` / `crates/polyclave-hub/src/evolution.rs:26`) from 6 hours to **weekly (7 days)** and require minimum real run history before generating suggestions.
+     - Live-verify Claude Worker `Bash` tool inside macOS Seatbelt after `9537db6`.
+2. **P1 — Fix README inaccuracies before next release/push**:
+   - Remove stale `x-agentmesh-node` reference (`bins/polyclaved/src/auth.rs:73-75` already deleted it).
+   - State accurately: Windows lacks Claude Seatbelt confinement (`crates/polyclave-adapters/src/claude.rs:275`), `agy` R1 MCP pending ACP migration, `dsh` model flag pending.
+   - Clarify `allowed_paths` enforcement boundary (`stage.rs` & PR Gate vs `mirror.rs`), dual `done` sources (host-verified vs hand `accept`), and GitHub preflight requirements.
+   - Add failure path (`R1 失败 -> needs_review`) to the Mermaid diagram and trim internal jargon on the first screen.
+3. **P2 — Complete 4-agent R1 & Reviewer symmetry**:
+   - Migrate `agy` adapter from `agy -p` to `agy acp` (prefer generic ACP Worker adapter with per-session `mcpServers` via `session/new`, sink `allowed_paths` check into `mirror.rs`, add `agy` Reviewer support).
+   - Complete `dsh` real-environment model selection (`DshModelUnsupported`) + MCP/R1 integration.
+4. **P3 (Final phase) — Cross-device Mesh**:
+   - Add key-exchange and primary-host Git object re-verification for R1, then run real two-machine Mesh verification.

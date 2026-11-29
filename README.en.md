@@ -1,50 +1,60 @@
-# Polyclave
+<p align="center">
+  <img src="apps/polyclave-app/src-tauri/icons/icon.png" width="72" height="72" alt="Polyclave logo">
+</p>
 
-**English** | [简体中文](README.md)
+<h1 align="center">Polyclave</h1>
 
-Polyclave is a lightweight, local-first multi-vendor coding-agent orchestration hub with host-verified Git delivery and human-approved PR gating.
+<p align="center">
+  <strong>A lightweight, local-first multi-vendor coding-agent orchestration and verification hub</strong><br>
+  <sub>Not an IDE — it plugs into your own editor and terminal, never trusts a single agent's self-report, and gates merges with host verification and cross-vendor review.</sub>
+</p>
 
-It is **not an IDE** — there is no built-in code editor, terminal emulator, or embedded browser. Polyclave plugs into your existing machine, editor, repositories, and vendor CLIs (`codex`, `claude`, `agy`, `dsh`) as an external control and verification layer: a Hub session plans and delegates work, isolated Worker Runs execute in per-Attempt worktrees, and the host verifies every delivery against its own Git mirror before anything is accepted, pushed, or merged.
+<p align="center">
+  <strong>English</strong> · <a href="README.md">简体中文</a> · <a href="LICENSE">MIT License</a>
+</p>
 
-This is v5: a Rust daemon (`polyclaved`), a Tauri v2 desktop shell, and a TypeScript UI. The Node v4 prototype was removed from the tree in `01c8645`; see the last entry of `HANDOFF.md` for what that removal does and does not prove.
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#workflow-overview">Workflow</a> ·
+  <a href="#core-capabilities">Capabilities</a> ·
+  <a href="#supported-agents--platforms">Support</a> ·
+  <a href="#advanced-configuration">Configuration</a> ·
+  <a href="#documents">Documents</a>
+</p>
 
-The governing design is `docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`.
+---
 
-## Core Principles
+Polyclave acts as an external control and verification layer over your machine, editor, Git repositories, and coding CLIs (`codex`, `claude`, `agy`, `dsh`): a **Hub** session plans and delegates, **Workers** execute in isolated per-Attempt worktrees, and the **host** verifies every delivery against its own bare Git mirror (R1) before cross-vendor read-only review and exact-SHA human merge approval.
 
-- **Zero trust in agent self-reports (R1):** A Run is never marked `done` just because an agent says it finished. The host checks the agent's one-shot MCP receipt against the host-owned append-only Git mirror (`receive.denyDeletes`, `receive.denyNonFastForwards`), verifying the exact SHA, base ancestry, `Run-Id` commit trailers, and `allowed_paths` scope. Unknown states never upgrade to `done`.
-- **Attempt isolation over dirty retries:** Each Attempt gets its own worktree and bare staging repository. If a Worker is cancelled or crashes while writes may still be in flight, that Attempt is marked `cancelled` or `superseded` and the next retry starts fresh from a clean base.
-- **Separation of execution, review, and merge:** Cross-vendor reviewers inspect full-range diffs in disposable read-only worktrees, while human approval on desktop or phone is bound to the exact verified SHA (`expectedHeadOid`).
-- **Local-first privacy:** The daemon binds to `127.0.0.1` only, isolates vendor homes, blocks public push/mesh endpoints by default, and treats external GitHub/CI events as untrusted host observations rather than user instructions.
+> This is **v5** (Rust daemon `polyclaved` + Tauri v2 desktop shell + TypeScript UI). The Node v4 prototype was removed in `01c8645`; see [the v5 design spec](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md).
 
-## Core Features
+## Core Capabilities
 
-- **Lightweight multi-vendor orchestration:** Hub sessions (API or CLI) coordinate coding tasks across Codex, Claude Code, Antigravity (`agy`), and DeepSeek Harness (`dsh`) without replacing your local editor or shell.
-- **Host-verified Git delivery & brokered staging:** Host-owned bare mirrors, per-Attempt worktrees/staging repos, host-signed `commit_and_stage` with path enforcement, and one-shot `submit_result` MCP receipts.
-- **Cross-vendor PR Gate & Council:** Automated preflight checks, disposable read-only review worktrees, configurable review modes (`Off`, `DailyHeterogeneous`, `TokenSaverBlind`, `MilestoneCrossReview`), three-tier evidence separation (R1 delivery vs. same-SHA CI vs. human judgment), `expectedHeadOid` merge locking, and instant global Pause auto-merge revocation.
-- **Private remote approval & cross-machine Mesh:** Tailscale Serve QR pairing with device revocation, private `ntfy`/UnifiedPush metadata alerts, and deny-by-default cross-machine Agent Mesh dispatch using attenuated capability tokens inspired by `google/agentmesh`.
-- **Durable local memory & log-driven workflow review:** SQLite (WAL) + FTS5 local memory and scheduled workflow evolution once real run logs accumulate.
+- **Not an IDE — plugs into your existing setup:** No built-in code editor, terminal emulator, or browser. It drives the vendor CLIs and APIs you already use without replacing your local workflow.
+- **Zero trust in agent self-reports (R1):** A Run is never marked `done` just because an agent claims completion. The host checks the one-shot MCP receipt (`submit_result`) against its append-only bare mirror (`receive.denyDeletes`, `receive.denyNonFastForwards`), verifying exact SHA, base ancestry, `Run-Id` trailers on every commit, and `allowed_paths` scope. Unknown states never upgrade to `done`.
+- **Cross-vendor review & exact-SHA merge lock:** Automated preflight, disposable read-only review worktrees inspecting full-range diffs, configurable review modes (`Off`, `DailyHeterogeneous`, `TokenSaverBlind`, `MilestoneCrossReview`), three-tier evidence separation (R1 delivery vs. same-SHA CI vs. human judgment), `expectedHeadOid` merge locking, and instant global Pause auto-merge revocation.
+- **Attempt isolation over dirty retries:** Each Attempt gets its own worktree and bare staging repo. If a Worker is cancelled or crashes while writes may still be in flight, that Attempt is marked `cancelled` or `superseded` and the next retry starts fresh from a clean base; only the affected Run is held.
+- **Local-first privacy, mobile approval & cross-machine Mesh:** The daemon binds to `127.0.0.1` only, isolates vendor homes, and marks external GitHub/CI events as untrusted host observations. Supports Tailscale Serve QR pairing with instant device revocation, plus deny-by-default cross-machine Mesh dispatch using attenuated capability tokens inspired by `google/agentmesh`.
+- **Durable local memory & log-driven evolution:** SQLite (WAL) + FTS5 local memory and session ledger, with workflow review and evolution triggered once real run logs accumulate.
 
-## Layout
+## Workflow Overview
 
-| Path | What it is |
-|---|---|
-| `bins/polyclaved` | The daemon: HTTP and SSE API on `127.0.0.1`, host MCP server, Hub, PR gate, mesh routes |
-| `crates/polyclave-proto` | Shared data types; exports `apps/polyclave-app/ui/src/generated/proto.ts` |
-| `crates/polyclave-os` | Process supervision, locks and private files on macOS and Windows |
-| `crates/polyclave-store` | The SQLite (WAL) store, FTS5 memory, change log |
-| `crates/polyclave-adapters` | Worker adapters for `codex`, `claude`, `agy`, `dsh`, and the host MCP server |
-| `crates/polyclave-core` | Mirrors, Attempt worktrees, Run classification, turn runner, recovery |
-| `crates/polyclave-hub` | Hub providers (API and CLI), council, PR gate, SCM observer, triage, memory curation, evolution |
-| `crates/polyclave-mesh` | Deny-by-default mesh dispatch between machines |
-| `apps/polyclave-app/src-tauri` | Tauri v2 desktop shell (tray, keychain, starts the daemon) |
-| `apps/polyclave-app/ui` | The page, in TypeScript, served by the daemon from `ui/dist` |
+```mermaid
+flowchart LR
+  Hub["Hub Planning & Dispatch<br/>(API / CLI)"] --> Attempt["Isolated Attempt Worktree<br/>+ Brokered Staging"]
+  Attempt --> R1["Host Bare-Mirror R1<br/>(SHA / Ancestry / Run-Id / Paths)"]
+  R1 --> Review["Cross-Vendor Read-Only Review<br/>(Full Diff + Same-SHA CI)"]
+  Review --> Gate["Desktop / Phone Approval<br/>(Locked to expectedHeadOid)"]
+```
 
-## Build and run
+## Quick Start
 
-You need Rust stable, Node.js 26 (for the UI build, as in CI), and `git`. Worker and CLI Hub runs also need the vendor CLI on `PATH` and signed in: `codex`, `claude`, `agy` or `dsh`.
+### Prerequisites
 
-Build the UI first:
+- **Rust stable**, **Node.js 26** (for the UI build, matching CI), and **git**
+- At least one supported vendor CLI installed and signed in on `PATH`: `codex`, `claude`, `agy`, or `dsh`
+
+### 1. Build the UI
 
 ```sh
 cd apps/polyclave-app/ui
@@ -52,124 +62,147 @@ npm ci --ignore-scripts
 npm run build
 ```
 
-Then build the daemon and the desktop shell from the repository root:
+### 2. Build the daemon and desktop shell
+
+From the repository root:
 
 ```sh
 cargo build --locked -p polyclaved -p polyclave-app
 ```
 
-Run the daemon on its own:
+### 3. Run the daemon or desktop shell
+
+- **Daemon only** (prints `http://127.0.0.1:<port>/#token=<token>`; open it in a browser):
+  ```sh
+  cargo run --locked -p polyclaved
+  ```
+- **Or desktop shell**: run `target/debug/polyclave-app`. It probes port `4310` and spawns the sibling `polyclaved` binary if none is running (closing the window keeps the daemon alive).
+
+## Supported Agents & Platforms
+
+| Dimension | Support | Notes |
+|---|---|---|
+| **Worker / CLI Hub** | `codex`, `claude`, `agy`, `dsh` | Reads auth from `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `AGY_HOME` (or `GEMINI_HOME`), `DSH_HOME`, falling back to `~/.codex`, etc. |
+| **API Hub** | DeepSeek & OpenAI-compatible endpoints | Supports streaming tool calls and durable reasoning replay |
+| **Host Platforms** | **macOS**, **Windows** | Dual-platform native CI (`.github/workflows/check.yml`); Linux is unsupported (Claude Workers require verified write confinement such as Seatbelt) |
+
+---
+
+## Advanced Configuration
+
+<details>
+<summary><strong>Environment variables, Keychain credentials, and Tailscale mobile access</strong></summary>
+
+### Environment Variables
+
+`polyclaved` takes no CLI flags and is configured via environment variables (only one daemon may own a state directory at a time):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `POLYCLAVE_STATE_DIR` | macOS: `~/Library/Application Support/polyclave`<br>Windows: `%LOCALAPPDATA%\polyclave` | State directory path |
+| `POLYCLAVE_PORT` | `4310` | Loopback port (`0` picks an ephemeral free port; desktop shell always uses `4310`) |
+| `POLYCLAVE_TAILSCALE_ORIGIN` | None | Optional `https://<host>` (e.g. `https://macmini.tailnet.ts.net`) so phone pairing QR codes point to Tailscale HTTPS |
+
+### Keychain Credentials
+
+1. **GitHub PR Gate (OS Keychain service `Polyclave.GitHub`)**:
+   - `bot_token`: bot/author account used to push branches, open PRs, and enable/execute merges.
+   - `reviewer_token`: distinct reviewer account used to submit independent PR reviews.
+2. **Claude Worker (macOS Seatbelt)**: Claude Workers run in a Seatbelt sandbox that denies Keychain reads. Generate a long-lived token via `claude setup-token` and store it under service `Polyclave.Claude`, account `oauth_token` (or pass `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` in the daemon environment):
+   ```sh
+   security add-generic-password -s Polyclave.Claude -a oauth_token -w
+   ```
+
+### Mobile Access via Tailscale Serve
+
+The daemon binds to `127.0.0.1` only. Phones connect through Tailscale Serve on the same host, which terminates TLS and injects the trusted `Tailscale-User-Login` header:
 
 ```sh
-cargo run --locked -p polyclaved
-```
-
-It prints one line, `http://127.0.0.1:<port>/#token=<token>`. Open that URL in a browser. The token in the fragment is the local client key.
-
-Or run the desktop shell (`target/debug/polyclave-app`). It looks for a running daemon. If none answers on port 4310, it starts the `polyclaved` binary that sits next to its own executable. Closing the window does not stop the daemon.
-
-### Settings
-
-`polyclaved` takes no command-line flags. It reads two environment variables:
-
-- `POLYCLAVE_STATE_DIR`: the state directory. Default: the platform local data directory plus `polyclave`, which is `~/Library/Application Support/polyclave` on macOS and `%LOCALAPPDATA%\polyclave` on Windows.
-- `POLYCLAVE_PORT`: the loopback port. Default `4310`; `0` picks a free port. The desktop shell always uses `4310`.
-- `POLYCLAVE_TAILSCALE_ORIGIN`: optional `https://<host>` origin used when pairing a phone over Tailscale Serve (for example `https://macmini.tailnet.ts.net`), so pairing QR codes point at the tailnet HTTPS origin instead of loopback.
-
-For PR Gate and GitHub SCM automation, store two distinct GitHub tokens in the OS Keychain under service `Polyclave.GitHub`:
-- `bot_token`: bot/author account used to push branches, open PRs, and enable/execute merges.
-- `reviewer_token`: distinct reviewer account used to submit independent PR reviews.
-
-Claude Workers run inside a macOS Seatbelt profile that denies Keychain reads, so the Claude CLI cannot reach the login it keeps there. Give the host a long-lived token instead: run `claude setup-token`, then store the printed token under service `Polyclave.Claude`, account `oauth_token` (or set `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` in the daemon's environment):
-
-```sh
-security add-generic-password -s Polyclave.Claude -a oauth_token -w
-```
-
-Only one daemon can own a state directory at a time.
-
-### Reaching the daemon from a phone
-
-The daemon listens on loopback only. A phone reaches it through Tailscale Serve on the same machine, which terminates TLS and adds the identity header (`Tailscale-User-Login`) the daemon trusts:
-
-```sh
-# Serve the daemon's loopback port on the tailnet (Tailscale adds TLS and the
-# identity header); the exact flags depend on your Tailscale version.
 tailscale serve --bg 4310
 ```
 
-Three rules follow from that setup, and all three are enforced by the daemon, not by the page:
+Three server-side rules are enforced regardless of frontend code:
+1. Any non-loopback `Host` request must carry a trusted identity header and a device token matching that identity (`x-agentmesh-node` for Mesh routes).
+2. Browser `Origin` is accepted only for the daemon's own loopback page, the Tauri shell, or — with a trusted identity header — the exact `https://<host>` target.
+3. `POST /api/pairing/exchange` accepts only loopback `Host` or proxy-tagged requests and never reads an identity from the request body.
 
-- A request without the loopback `Host` must carry a trusted identity header, and a device token for that same identity (the mesh routes use `x-agentmesh-node` instead).
-- A browser `Origin` is accepted only when it is this daemon's own page (`http://127.0.0.1:<port>`), the Tauri shell, or — with a trusted identity header — the very same `https://<host>` the request addresses. A cross-site page is refused even with a valid token.
-- `POST /api/pairing/exchange` needs no token — the phone has none yet — so it accepts only a loopback `Host` or a proxy-tagged request, and it never reads an identity from the request body. The paired device records the identity the proxy asserted.
+</details>
 
-Vendor CLIs keep their normal login. The adapters read it from `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `AGY_HOME` (or `GEMINI_HOME`) and `DSH_HOME`, falling back to `~/.codex`, `~/.claude`, `~/.gemini` and `~/.dsh`.
+<details>
+<summary><strong>Repository layout and state directory</strong></summary>
 
-### State directory
+### Repository Layout
 
-| Entry | What it holds |
+| Path | What it is |
 |---|---|
-| `polyclave.sqlite` | The only durable state: sessions, Runs, Attempts, turns, messages, memory, Hub ledger, pairing, mesh |
-| `host.lock` | Empty file; the daemon holds an OS lock on it while it runs |
-| `local-auth.token` | The local client key for this daemon instance; removed on a clean exit |
-| `mirrors/<hash>.git` | The host-owned bare mirror for each repository (`receive.denyDeletes`, `receive.denyNonFastForwards`) |
-| `staging/<runId>-a<n>.git` | The bare repository each Attempt pushes to; never an R1 target |
-| `worktrees/<runId>-a<n>/` | The checkout each Attempt works in |
-| `isolated-homes/<vendor>/` | Private vendor homes. They link only the login files and `skills` from your own home, and keep vendor history across Runs |
-| `tmp/` | Per-turn MCP config files (`mcp-turn-<id>.json`) and release markers; cleared when a turn ends, is cancelled, or is recovered |
-| `hub-read-only/` | Scratch space for the Hub's read-only repository tools |
-| `mesh-root.key` | This node's mesh signing key |
-| `empty-hooks/` | An empty hooks directory used for host Git commands |
+| `bins/polyclaved` | Daemon: `127.0.0.1` HTTP/SSE API, host MCP server, Hub, PR Gate, Mesh routes |
+| `crates/polyclave-proto` | Shared data types; exports `apps/polyclave-app/ui/src/generated/proto.ts` |
+| `crates/polyclave-os` | Process supervision, file locks, and private file permissions on macOS & Windows |
+| `crates/polyclave-store` | SQLite (WAL) store, FTS5 memory search, change log |
+| `crates/polyclave-adapters` | Worker adapters for `codex`, `claude`, `agy`, `dsh`, and host MCP server |
+| `crates/polyclave-core` | Git mirrors, Attempt worktrees, Run classification, turn runner, crash recovery |
+| `crates/polyclave-hub` | Hub providers (API & CLI), Council, PR Gate, SCM observer, triage, memory & evolution |
+| `crates/polyclave-mesh` | Deny-by-default cross-machine Mesh dispatch |
+| `apps/polyclave-app/src-tauri` | Tauri v2 desktop shell (tray, keychain, daemon launcher) |
+| `apps/polyclave-app/ui` | TypeScript frontend served from `ui/dist` by the daemon |
 
-## Platforms
+### State Directory
 
-macOS and Windows are the supported hosts. CI (`.github/workflows/check.yml`) runs on `macos-latest` and `windows-latest`: UI typecheck, build and offline browser checks, `cargo fmt`, Clippy with warnings denied, `cargo test --locked --workspace`, the generated `proto.ts` check, and the privacy scan.
+| Entry | Purpose |
+|---|---|
+| `polyclave.sqlite` | Single durable store: sessions, Runs, Attempts, turns, messages, memory, Hub ledger, pairing, Mesh |
+| `host.lock` | OS file lock held while the daemon runs |
+| `local-auth.token` | Local client key for this daemon instance (cleaned up on normal exit) |
+| `mirrors/<hash>.git` | Host-owned bare mirror per repository (`receive.denyDeletes`, `receive.denyNonFastForwards`) |
+| `staging/<runId>-a<n>.git` | Per-Attempt bare staging push target (never an R1 verification target) |
+| `worktrees/<runId>-a<n>/` | Isolated per-Attempt working checkout |
+| `isolated-homes/<vendor>/` | Isolated vendor homes linking only auth files and `skills`, preserving vendor history across Runs |
+| `tmp/` | Per-turn MCP configs (`mcp-turn-<id>.json`) and release markers; cleaned on turn end/cancel/recovery |
+| `hub-read-only/` | Scratch space for read-only Hub repository tools |
+| `mesh-root.key` | Node Mesh signing root key |
+| `empty-hooks/` | Empty hooks directory used when the host invokes Git |
 
-Linux is not in CI. The desktop shell prints a message and exits on Linux. A Claude Worker needs verified write confinement: on macOS this is Seatbelt; on every other platform the Claude Worker refuses to start.
+</details>
 
-## Runs and Attempts
+<details>
+<summary><strong>Run lifecycle and Attempt isolation</strong></summary>
 
-A Run is one coding task on one repository. Its status is one of:
+A Run represents one coding task on one repository:
 
 - `pending`: admitted, not started yet.
-- `running`: an Attempt is working.
-- `interrupted`: stopped, and safe to retry (nothing was pushed, or the mirror could not be read).
-- `needs_review`: the host cannot decide by itself. It waits for you to `accept` (with the SHA you saw), `fail`, or `allow_retry`.
-- `done`: verified. The agent's signed receipt names a SHA, the Attempt branch tip in the host mirror equals that SHA, the Run base is its ancestor, and every commit in the range carries a `Run-Id: <runId>` trailer.
-- `failed`: closed without a result.
+- `running`: an Attempt is active.
+- `interrupted`: stopped and safe to retry (nothing pushed, or mirror unreadable).
+- `needs_review`: host cannot decide automatically; awaits `accept` (confirming the SHA you saw), `fail`, or `allow_retry`.
+- `done`: verified. The agent's signed receipt SHA matches the Attempt branch tip in the host mirror, the Run base is an ancestor, and every commit in the range carries a `Run-Id: <runId>` trailer (`done` verifies branch integrity, not business correctness).
+- `failed`: closed without a valid result.
 
-`done` means the branch matches the accepted receipt. It does not mean the work meets the request.
+Each Run advances through numbered Attempts (`agent/<runId>/a<n>`). On cancel or crash:
+- If the host can prove the Worker can no longer write (Windows Job Objects, or Worker never started), the Attempt can resume in place;
+- Otherwise (e.g., an already-running macOS Worker), the Attempt is marked `cancelled` or `superseded` and the next retry starts fresh at Attempt `n+1` from Run base.
 
-Each Run works through numbered Attempts. Attempt `n` has its own worktree, its own staging repository, and the branch `agent/<runId>/a<n>`. When a turn is cancelled or the host crashes:
+Once `done`, the host fetches the verified SHA into `refs/heads/polyclave/<runId>`.
 
-- If the host can prove the Worker can no longer write (Windows Job Objects; a Worker that never got the start signal), the Attempt can continue or retry in place.
-- If it cannot (a macOS Worker that was already running), that Attempt is marked `cancelled` or `superseded`. The next try starts a new Attempt `n+1` from a clean checkout of the Run base. Nothing from the old worktree is reused.
+</details>
 
-Only the affected Run is held. Other Runs and sessions keep going. Hub and manager sessions are read-only, so stopping one of their turns never holds anything. This replaces v4's whole-session freeze (v5 §4.3).
+<details>
+<summary><strong>Verification status (offline CI vs. real-environment acceptance)</strong></summary>
 
-Once a Run is `done`, the host fetches the verified SHA into your repository as `refs/heads/polyclave/<runId>`.
+> "Offline" refers to automated tests using fake CLIs, fake HTTP servers, and local bare repos. See [HANDOFF.md](HANDOFF.md) for the latest run records.
 
-## Verification status
-
-What the records show today. "Offline" means tests with fake CLIs, fake HTTP servers and local bare repositories. Native CI last passed on `3dec8e4` (the current `origin/main`). The commits merged locally after it (PR gate fixes, pairing QR, publish target, mesh `request_id`, mesh budget A + C, the `dsh` model fix, the approval evidence card, and the 2026-11-27 audit fixes on `fix/audit-2026-11-27`) were checked on macOS only; Windows CI has not run on them.
-
-Nothing below has passed a real-environment acceptance. The pending list is in `HANDOFF.md` under "v5 Phase 1B Hub and optical desktop review handoff" (hand checks 1 to 5) and "v5 Phase 1B review: passed, merged".
-
-| Capability | Offline tests and CI | Pending real-environment acceptance |
+| Capability | Offline Tests & CI | Real-Environment Acceptance |
 |---|---|---|
-| Worker Run, Codex | Adapter, handshake, staging import, R1 and recovery tests; native CI on macOS and Windows ("v5 Phase 1A Rust host and native checks") | Real `codex` Worker probe (Phase 1B hand check 4) |
-| Worker Run, Claude Code | Adapter and stream tests; refusal without confinement; macOS Seatbelt isolation (`78b9a13`), which has no HANDOFF report | Real `claude` Worker probe on macOS (hand check 4); the refusal elsewhere is not a passed probe |
-| Worker Run, Antigravity and DeepSeek Harness | Adapter tests with fake scripts only (`69ca86d`); no HANDOFF report | No real run recorded. The real `dsh headless` has no `--model` flag, so a `dsh` Worker with a model set is refused (`2aec8e4`); how to choose a `dsh` model is an open `detail` item in `PLAN-ISSUES.md` |
-| CLI Hub (Codex, Claude) | Thread resume, delta continuation and dual-write tests ("v5 Phase 1B review") | Real CLI Hub probe (hand check 5) |
-| API Hub (DeepSeek) | Stream and tool-call parsing, durable reasoning replay against a local fake endpoint ("Final DeepSeek follow-up") | Live `deepseek-flash` and `deepseek-v4-pro` calls (hand check 5, "Local addendum") |
-| Desktop app and page | Offline Chrome checks at 1440×900 and 375×812 in CI, including the approval card: only a CI result for the verified SHA turns the tests row green, a Worker's claim never does ("per-SHA tests") | Installed WKWebView and WebView2, tray, notifications, keychain (hand checks 1 to 3) |
-| PR gate | Pushes the exact R1-verified SHA, full-range review, reviewer preflight, origin-based target, one-shot token helper; a first push may not overwrite a branch the gate did not create, the 24 KB range limit is decided before any push, and a revise that leaves the Run's paths or loses the branch to someone else escalates with a Hub notice; tested against local bare remotes ("PR gate fixes review", "PR push target from origin review", "2026-11-27 审计修复") | Has never pushed to real GitHub. No real PR, auto-merge, or bot-token login over HTTPS |
-| Phone pairing | The pairing QR decodes back to the exact URI in Chrome (`tests/qr-roundtrip.mjs`); the phone's own `https://<host>` origin is accepted for approvals and cross-site origins are refused; the exchange trusts only the proxy identity header ("2026-11-27 审计修复") | Never scanned by a phone. Pairing approval and revocation on a real device not checked |
-| SCM observer | External PR comments and reviews enter the Hub as `source='host'` (never as the user, never as a Ticket basis), bot actors are dropped, reviews and comments use separate cursors, an observed CI failure, merge conflict or human review wakes the phone, and every check run for the SHA a Run is about is recorded as a test result for that exact SHA ("2026-11-27 审计修复", "per-SHA tests") | Never polled against real GitHub |
-| Mesh dispatch | `worker_run` and `run_status` end to end in daemon tests, with token scope checks; `request_id` idempotency, namespaced by the calling Hub session so two sessions cannot collide ("Mesh worker_run idempotency review", "2026-11-27 审计修复") | No two-machine run. Remote Runs are charged to the primary Ticket, and each receiver caps concurrent Runs per sending node (default 3); tested in one process over loopback only. A dispatch the receiver refuses with 429 still spends its run: see `PLAN-ISSUES.md` |
-| Prompt history | A Hub input the host observed (an external PR comment, review or CI result) is prepended with `[host observation, not from the user]` in both providers, so it never reads as the person speaking ("per-SHA tests") | Not observed against a real GitHub event |
-| Memory | FTS5 search, candidate and verified states, fused with a local vector score (store tests) | No real-use record. The vector is a 128-dimension hashed byte-trigram count, not a learned embedding |
+| Worker Run (`codex`) | Adapter, handshake, staging import, R1 & recovery tests; macOS & Windows native CI | Verified in Stage 2 / Stage 3A with real `codex` Workers |
+| Worker Run (`claude`) | Adapter & stream tests; refusal without confinement; macOS Seatbelt allows `/private/tmp/claude-<uid>` (`9537db6`) with `sandbox-exec` regression test | Verified in Stage 2 / Stage 3A with real `claude` Workers; live `Bash` tool probe post-`9537db6` pending |
+| Worker Run (`agy`, `dsh`) | Fake-script adapter & protocol tests | `agy` pushed to Mirror in live run, but `agy -p` misses `host` MCP (queued for `agy acp` migration); `dsh headless` lacks `--model` |
+| CLI Hub (`codex`, `claude`) | Thread resume, delta continuation, dual-write tests | Verified in real CLI Hub runs |
+| API Hub (DeepSeek) | Streaming, tool-call parsing & reasoning replay against fake endpoint | Live calls with `deepseek-flash` and `deepseek-v4-pro` |
+| Desktop & Web UI | Offline Chrome checks at `1440×900` and `375×812` (only same-SHA CI turns test row green) | Covered in Stage 2 real-device acceptance |
+| PR Gate & Cross-Review | Exact-SHA push, full-range review, `REVIEWER_SYSTEM_PROMPT` untrusted-data boundary (`9537db6`), one-shot token helper | Stage 2 (V3/V4) verified on a real dual-account GitHub repo |
+| Phone Pairing & SCM Observer | QR roundtrip, same-origin `https://<host>` check, `source='host'` isolation for external reviews/comments | Stage 2 (V5) verified on real Tailscale + GitHub repo |
+| Mesh Dispatch | Daemon tests for `worker_run` / `run_status`, token scoping, session-scoped `request_id` idempotency & concurrency cap | Single-process loopback only; two-machine run pending |
+| Local Memory | FTS5 search, candidate/verified states, 128-dim hashed byte-trigram vector fusion | No long-term real usage record yet |
+
+</details>
 
 ## Checks
 
@@ -180,21 +213,20 @@ cargo test --locked --workspace
 scripts/privacy-scan.sh
 ```
 
-UI checks, from `apps/polyclave-app/ui`: `npm run typecheck`, `npm run build`, and `POLYCLAVE_BROWSER_CHANNEL=chrome npm run test:browser`.
+UI checks (from `apps/polyclave-app/ui`):
+
+```sh
+npm run typecheck && npm run build && POLYCLAVE_BROWSER_CHANNEL=chrome npm run test:browser
+```
 
 ## Documents
 
-| What | Where |
+| Topic | Path |
 |---|---|
-| Design (v5) | `docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md` |
-| Work lists | `docs/superpowers/plans/2026-11-26-polyclave-v5-phase1a.md`, `...-phase1b.md`, `2026-11-27-polyclave-v5-stage2.md`, `...-stage3.md` |
-| Test migration from v4 | `docs/superpowers/plans/2026-11-27-polyclave-v5-test-migration.md` |
-| How agents work here | `AGENTS.md`, `REVIEWER.md` |
-| Progress and verdicts | `HANDOFF.md` |
-| Open questions | `PLAN-ISSUES.md` |
-| Lessons | `docs/LESSONS.md` |
-| Product and design system | `PRODUCT.md`, `DESIGN.md` |
-| v4 design (history) | `docs/superpowers/specs/2026-11-25-agent-console-design-v4.md` |
+| v5 Design Spec | [2026-11-26-polyclave-v5-rust-design.md](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md) |
+| Work Plans | [phase1a](docs/superpowers/plans/2026-11-26-polyclave-v5-phase1a.md) · [phase1b](docs/superpowers/plans/2026-11-26-polyclave-v5-phase1b.md) · [stage2](docs/superpowers/plans/2026-11-27-polyclave-v5-stage2.md) · [stage3](docs/superpowers/plans/2026-11-27-polyclave-v5-stage3.md) |
+| Collaboration & Handoff | [AGENTS.md](AGENTS.md) · [REVIEWER.md](REVIEWER.md) · [HANDOFF.md](HANDOFF.md) · [PLAN-ISSUES.md](PLAN-ISSUES.md) |
+| Product, Design & Lessons | [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md) · [docs/LESSONS.md](docs/LESSONS.md) |
 
 ## License
 
