@@ -93,7 +93,11 @@ fn worker(args: &[OsString]) -> i32 {
         .find_map(|s| s.strip_prefix("mcp_servers.host.url="))
         .unwrap();
     let url: String = serde_json::from_str(raw).unwrap();
-    let response = rpc(&url, &key, json!({"run_id":run,"branch":branch,"sha":sha}));
+    let mut receipt = json!({"run_id":run,"branch":branch,"sha":sha});
+    if let Some(complete) = field(&input, "Fixture complete: ") {
+        receipt["complete"] = json!(complete.parse::<bool>().unwrap());
+    }
+    let response = rpc(&url, &key, receipt);
     assert!(matches!(
         response["result"]["isError"].as_bool(),
         Some(false)

@@ -507,18 +507,8 @@ struct Submit {
     /// What the Worker did not finish or could not verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     not_done: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "optional_bool"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     complete: Option<bool>,
-}
-
-fn optional_bool<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<bool>, D::Error> {
-    bool::deserialize(deserializer).map(Some)
 }
 
 impl Submit {

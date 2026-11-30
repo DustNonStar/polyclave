@@ -123,6 +123,48 @@ fn run_reasoning_effort_is_shared_by_cloned_managers_and_rejects_conflicting_rep
 }
 
 #[tokio::test]
+async fn live_settle_respects_worker_completion_receipt() {
+    for (prompt, complete) in [
+        ("Fixture complete: false", false),
+        ("Fixture: completion omitted", true),
+        ("Fixture complete: true", true),
+    ] {
+        let f = fixture().await;
+        let result = run(&f, prompt).await;
+        let mirror: String = f
+            .manager
+            .store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT mirror_remote FROM runs WHERE id=?1",
+                    [&result.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        let tip = git(
+            std::path::Path::new(&mirror),
+            &["rev-parse", &format!("refs/heads/agent/{}/a1", result.id)],
+        );
+        assert_eq!(result.observed_sha.as_deref(), Some(tip.as_str()));
+        if complete {
+            assert_eq!(result.status, RunStatus::Done, "{result:?}");
+            assert_eq!(result.result_sha.as_deref(), Some(tip.as_str()));
+            assert!(result.accepted_attempt_id.is_some());
+        } else {
+            assert_eq!(result.status, RunStatus::NeedsReview, "{result:?}");
+            assert_eq!(
+                result.detail.as_deref(),
+                Some("worker reported the work incomplete")
+            );
+            assert!(result.result_sha.is_none());
+            assert!(result.accepted_attempt_id.is_none());
+        }
+        assert_cleanup(&f);
+    }
+}
+
+#[tokio::test]
 async fn verified_receipt_wins_even_if_the_worker_exits_nonzero() {
     let f = fixture().await;
     let done = run(&f, "Fixture: nonzero after receipt").await;

@@ -89,9 +89,21 @@ fn submit(sha: &str) -> Value {
     json!({"run_id":"run","branch":"agent/run/a1","sha":sha.repeat(40)})
 }
 
+fn accepted(store: &Store) -> i64 {
+    store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT count(*) FROM results WHERE accepted=1", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap()
+}
+
 #[tokio::test]
 async fn submit_result_validates_and_stores_completion() {
-    for value in [json!("false"), json!(0), json!([])] {
+    for value in [json!("false"), json!(0), json!([]), json!({})] {
         let (_dir, store, app) = fixture(None);
         let mut request = submit("a");
         request["complete"] = value;
@@ -117,17 +129,25 @@ async fn submit_result_validates_and_stores_completion() {
         serde_json::from_str::<Value>(&payload).unwrap()["complete"],
         false
     );
-}
-fn accepted(store: &Store) -> i64 {
-    store
+    let (_dir, store, app) = fixture(None);
+    let mut request = submit("a");
+    request["complete"] = Value::Null;
+    let (_, body) = call(app, WORKER, "submit_result", request).await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    assert_eq!(accepted(&store), 1);
+    let payload: String = store
         .read(|db| {
-            Ok(
-                db.query_row("SELECT count(*) FROM results WHERE accepted=1", [], |r| {
-                    r.get(0)
-                })?,
-            )
+            Ok(db.query_row(
+                "SELECT payload_json FROM results WHERE accepted=1",
+                [],
+                |r| r.get(0),
+            )?)
         })
+        .unwrap();
+    assert!(serde_json::from_str::<Value>(&payload)
         .unwrap()
+        .get("complete")
+        .is_none());
 }
 
 #[tokio::test]
