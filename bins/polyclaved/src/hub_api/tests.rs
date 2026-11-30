@@ -307,6 +307,100 @@ async fn role_settings_http_auth_roundtrip_and_validation() {
 }
 
 #[tokio::test]
+async fn review_policy_http_defaults_scm_policy_and_rejects_unknown_values() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let put = |body: Value| {
+        Request::builder()
+            .method("PUT")
+            .uri("/api/settings/review-policy")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = app
+        .clone()
+        .oneshot(put(json!({"mode":"off", "blind_seats":[]})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["scm_policy"], "single_account");
+    let response = app
+        .oneshot(put(
+            json!({"mode":"off", "blind_seats":[], "scm_policy":"unknown"}),
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_client_error());
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::Strict,
+        )
+        .unwrap();
+    let inputs = |target_id: String| PrGateRunInputs {
+        target_id,
+        hub_session_id: None,
+        repo_slug: Some("org/repo".into()),
+        branch: None,
+        head_sha: None,
+        pr_title: None,
+        pr_body: None,
+        is_high_risk: None,
+        reviewers: None,
+        review_mode: None,
+    };
+    let (req, _, _) = hub
+        .prepare_pr_gate_run(inputs(run_id.clone()))
+        .ok()
+        .unwrap();
+    assert_eq!(req.scm_policy, polyclave_proto::ScmPolicy::Strict);
+    let gate = hub
+        .store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id,
+                repo_slug: req.repo_slug,
+                branch: req.branch,
+                base_sha: req.base_sha,
+                head_sha: req.head_sha,
+                touched_paths: req.touched_paths,
+            },
+            Some("off".into()),
+            Some(req.scm_policy),
+        )
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    let (rerun, _, _) = hub.prepare_pr_gate_run(inputs(gate.id)).ok().unwrap();
+    assert_eq!(rerun.scm_policy, polyclave_proto::ScmPolicy::Strict);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_council() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
@@ -726,6 +820,7 @@ impl ScmClient for MockScmClient {
         &'a self,
         _repo_slug: &'a str,
         base_branch: &'a str,
+        _policy: polyclave_proto::ScmPolicy,
     ) -> BoxFuture<'a, std::result::Result<PreflightReport, ScmError>> {
         let base_branch = base_branch.to_owned();
         Box::pin(async move {
@@ -737,6 +832,8 @@ impl ScmClient for MockScmClient {
                 approval_required: true,
                 required_approving_review_count: 1,
                 squash_merge_allowed: true,
+                merge_commit_allowed: false,
+                rebase_merge_allowed: false,
                 auto_merge_allowed: true,
                 passed: true,
                 issues: Vec::new(),

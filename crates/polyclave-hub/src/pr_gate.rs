@@ -1317,7 +1317,7 @@ pub async fn execute_admitted_pr_gate(
 
     let preflight = match deps
         .scm
-        .preflight_repo(&req.repo_slug, &req.base_branch)
+        .preflight_repo(&req.repo_slug, &req.base_branch, req.scm_policy)
         .await
     {
         Ok(report) => report,
@@ -1699,20 +1699,37 @@ pub async fn execute_admitted_pr_gate(
                         outcome.comments
                     );
                 }
-                let event = match outcome.verdict {
-                    ReviewVerdict::Approve => ReviewEvent::Approve,
-                    ReviewVerdict::Revise => ReviewEvent::RequestChanges,
+                let event = if req.scm_policy == ScmPolicy::SingleAccount {
+                    ReviewEvent::Comment
+                } else {
+                    match outcome.verdict {
+                        ReviewVerdict::Approve => ReviewEvent::Approve,
+                        ReviewVerdict::Revise => ReviewEvent::RequestChanges,
+                    }
                 };
                 let submitted = deps
                     .scm
                     .submit_review(SubmitReviewRequest {
+                        scm_policy: req.scm_policy,
                         repo_slug: req.repo_slug.clone(),
                         pr_number: pr.number,
                         reviewed_sha: current_head.clone(),
                         vendor: vendor_slug(spec.vendor).to_owned(),
                         model: spec.model.clone(),
                         event,
-                        body: outcome.comments.clone(),
+                        body: if req.scm_policy == ScmPolicy::SingleAccount {
+                            format!(
+                                "Polyclave review verdict: {}\n{}",
+                                if outcome.verdict == ReviewVerdict::Approve {
+                                    "approve"
+                                } else {
+                                    "revise"
+                                },
+                                outcome.comments
+                            )
+                        } else {
+                            outcome.comments.clone()
+                        },
                     })
                     .await
                     .map_err(map_scm_err)?;
@@ -2019,6 +2036,18 @@ pub async fn approve_pr_gate(
         )
         .await;
     }
+    if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
+        let _ = deps
+            .store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
+        return Err(Error::Http {
+            status: 409,
+            detail: format!(
+                "GitHub reports this PR is not mergeable yet ({}); approve again when it is",
+                merge_state.as_deref().unwrap_or("unknown")
+            ),
+        });
+    }
     arm_and_enable(
         deps,
         guard,
@@ -2060,11 +2089,15 @@ async fn merge_immediately(
     pr_node_id: String,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
-    match deps
-        .scm
-        .merge_pull_request(&pr_node_id, &expected_head_sha)
-        .await
-    {
+    match if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
+        deps.scm
+            .merge_single_account(&gate.repo_slug, &pr_node_id, &expected_head_sha)
+            .await
+    } else {
+        deps.scm
+            .merge_pull_request(&pr_node_id, &expected_head_sha)
+            .await
+    } {
         Ok(()) => {
             let merged = deps
                 .store
@@ -3162,6 +3195,7 @@ mod tests {
         /// The head this stand-in reports for the PR.
         head: Mutex<String>,
         merge_status: Mutex<Option<String>>,
+        reviews: Mutex<Vec<SubmitReviewRequest>>,
         fail_merge_status: AtomicBool,
     }
 
@@ -3188,6 +3222,7 @@ mod tests {
             &'a self,
             _repo_slug: &'a str,
             _base_branch: &'a str,
+            _policy: polyclave_proto::ScmPolicy,
         ) -> BoxFuture<'a, std::result::Result<PreflightReport, ScmError>> {
             Box::pin(async {
                 Ok(PreflightReport {
@@ -3198,6 +3233,8 @@ mod tests {
                     approval_required: true,
                     required_approving_review_count: 1,
                     squash_merge_allowed: true,
+                    merge_commit_allowed: false,
+                    rebase_merge_allowed: false,
                     auto_merge_allowed: true,
                     passed: true,
                     issues: Vec::new(),
@@ -3223,6 +3260,7 @@ mod tests {
             &'a self,
             req: SubmitReviewRequest,
         ) -> BoxFuture<'a, std::result::Result<SubmittedReview, ScmError>> {
+            self.state.reviews.lock().unwrap().push(req.clone());
             Box::pin(async move {
                 Ok(SubmittedReview {
                     id: 9001,
@@ -3683,8 +3721,9 @@ mod tests {
             &'a self,
             repo: &'a str,
             base: &'a str,
+            _policy: polyclave_proto::ScmPolicy,
         ) -> BoxFuture<'a, std::result::Result<PreflightReport, ScmError>> {
-            self.inner.preflight_repo(repo, base)
+            self.inner.preflight_repo(repo, base, _policy)
         }
         fn open_or_find_pr<'a>(
             &'a self,
@@ -5179,11 +5218,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_account_gate_posts_comment_and_merges_only_after_approval() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/single.rs", "single account");
+        let mut req = range_request(&fix, &head, "polyclave/single");
+        req.scm_policy = ScmPolicy::SingleAccount;
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&head);
+        *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(!gate.auto_merge_armed);
+        let reviews = scm.state.reviews.lock().unwrap().clone();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].event, ReviewEvent::Comment);
+        assert!(reviews[0]
+            .body
+            .starts_with("Polyclave review verdict: approve\n"));
+        assert!(!scm.ops().contains(&"enable"));
+        let merged = approve_pr_gate(&deps, &gate.id, &head, None).await.unwrap();
+        assert_eq!(merged.status, PrGateStatus::Merged);
+        assert_eq!(scm.ops(), vec!["merge"]);
+    }
+
+    #[tokio::test]
+    async fn single_account_approval_refuses_a_moved_head() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/single-moved.rs", "single account");
+        let mut req = range_request(&fix, &head, "polyclave/single-moved");
+        req.scm_policy = ScmPolicy::SingleAccount;
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&head);
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        scm.set_head("another-head");
+        assert!(approve_pr_gate(&deps, &gate.id, &head, None).await.is_err());
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::AwaitingHumanApproval
+        );
+        assert!(!scm.ops().contains(&"merge"));
+        assert!(!scm.ops().contains(&"enable"));
+    }
+
+    #[tokio::test]
     async fn local_only_gate_is_snapshotted_and_escalates_before_scm() {
         let fix = setup_git_and_store();
         let head = extend_good_head(&fix, "local.txt", "local change");
         let mut req = range_request(&fix, &head, "polyclave/local");
         req.scm_policy = ScmPolicy::LocalOnly;
+        req.hub_session_id = Some("hub".into());
         let scm = RacingScm::new(EnableAnswer::Armed);
         let deps = arming_deps(&fix, scm.clone()).await;
         let gate = run_pr_gate(&deps, req).await.unwrap();
@@ -5191,6 +5276,8 @@ mod tests {
         assert_eq!(gate.scm_policy, Some(ScmPolicy::LocalOnly));
         assert_eq!(gate.status, PrGateStatus::Escalated);
         assert!(gate.pr_number.is_none());
+        let reason: bool = fix.store.read(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM hub_input_requests WHERE session_id = ?1 AND request_id = ?2)", ["hub", &format!("pr_gate:{}:local_only_unavailable", gate.id)], |r| r.get(0))?)).unwrap();
+        assert!(reason);
         assert_eq!(
             fix.store.pr_gate(&gate.id).unwrap().scm_policy,
             Some(ScmPolicy::LocalOnly)
@@ -5957,6 +6044,7 @@ mod tests {
                 &'a self,
                 _repo_slug: &'a str,
                 _base_branch: &'a str,
+                _policy: polyclave_proto::ScmPolicy,
             ) -> BoxFuture<'a, std::result::Result<PreflightReport, ScmError>> {
                 Box::pin(async { unreachable!("not called in approve_pr_gate") })
             }

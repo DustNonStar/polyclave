@@ -1,3 +1,4 @@
+use polyclave_proto::ScmPolicy;
 use reqwest::{header, Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::{fmt, future::Future, pin::Pin};
@@ -95,6 +96,8 @@ pub struct PreflightReport {
     pub approval_required: bool,
     pub required_approving_review_count: u32,
     pub squash_merge_allowed: bool,
+    pub merge_commit_allowed: bool,
+    pub rebase_merge_allowed: bool,
     pub auto_merge_allowed: bool,
     pub passed: bool,
     pub issues: Vec<String>,
@@ -138,6 +141,7 @@ impl ReviewEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SubmitReviewRequest {
+    pub scm_policy: ScmPolicy,
     pub repo_slug: String,
     pub pr_number: u64,
     pub reviewed_sha: String,
@@ -222,6 +226,7 @@ pub trait ScmClient: Send + Sync {
         &'a self,
         repo_slug: &'a str,
         base_branch: &'a str,
+        policy: ScmPolicy,
     ) -> BoxFuture<'a, Result<PreflightReport, ScmError>>;
 
     fn open_or_find_pr<'a>(
@@ -248,6 +253,15 @@ pub trait ScmClient: Send + Sync {
         pr_node_id: &'a str,
         expected_head_oid: &'a str,
     ) -> BoxFuture<'a, Result<(), ScmError>>;
+
+    fn merge_single_account<'a>(
+        &'a self,
+        _repo_slug: &'a str,
+        pr_node_id: &'a str,
+        expected_head_oid: &'a str,
+    ) -> BoxFuture<'a, Result<(), ScmError>> {
+        self.merge_pull_request(pr_node_id, expected_head_oid)
+    }
 
     fn get_pr_merge_state_status<'a>(
         &'a self,
@@ -445,9 +459,57 @@ impl ScmClient for GitHubScmClient {
         &'a self,
         repo_slug: &'a str,
         base_branch: &'a str,
+        policy: ScmPolicy,
     ) -> BoxFuture<'a, Result<PreflightReport, ScmError>> {
         Box::pin(async move {
             let (owner, repo) = parse_repo_slug(repo_slug)?;
+
+            if policy == ScmPolicy::SingleAccount {
+                let bot: GitHubUser = self
+                    .rest_json(
+                        Method::GET,
+                        "/user",
+                        &self.config.bot_token,
+                        Option::<&()>::None,
+                        "get_bot_user",
+                    )
+                    .await?;
+                let repo: GitHubRepo = self
+                    .rest_json(
+                        Method::GET,
+                        &format!("/repos/{owner}/{repo}"),
+                        &self.config.bot_token,
+                        Option::<&()>::None,
+                        "get_repo",
+                    )
+                    .await?;
+                let mut issues = Vec::new();
+                if repo.archived.unwrap_or(false) {
+                    issues.push("repository is archived".to_owned());
+                }
+                if !repo
+                    .permissions
+                    .as_ref()
+                    .and_then(|p| p.push)
+                    .unwrap_or(false)
+                {
+                    issues.push("token cannot push to repository".to_owned());
+                }
+                return Ok(PreflightReport {
+                    bot_login: bot.login,
+                    reviewer_login: String::new(),
+                    default_branch: repo.default_branch,
+                    branch_protected: false,
+                    approval_required: false,
+                    required_approving_review_count: 0,
+                    squash_merge_allowed: repo.allow_squash_merge.unwrap_or(false),
+                    merge_commit_allowed: repo.allow_merge_commit.unwrap_or(false),
+                    rebase_merge_allowed: repo.allow_rebase_merge.unwrap_or(false),
+                    auto_merge_allowed: repo.allow_auto_merge.unwrap_or(false),
+                    passed: issues.is_empty(),
+                    issues,
+                });
+            }
 
             let Some(reviewer_token) = self.config.reviewer_token.as_ref() else {
                 return Ok(PreflightReport {
@@ -458,6 +520,8 @@ impl ScmClient for GitHubScmClient {
                     approval_required: false,
                     required_approving_review_count: 0,
                     squash_merge_allowed: false,
+                    merge_commit_allowed: false,
+                    rebase_merge_allowed: false,
                     auto_merge_allowed: false,
                     passed: false,
                     issues: vec!["strict policy needs a separate reviewer account token".to_owned()],
@@ -538,6 +602,8 @@ impl ScmClient for GitHubScmClient {
                 approval_required,
                 required_approving_review_count,
                 squash_merge_allowed,
+                merge_commit_allowed: repo_info.allow_merge_commit.unwrap_or(false),
+                rebase_merge_allowed: repo_info.allow_rebase_merge.unwrap_or(false),
                 auto_merge_allowed,
                 passed: issues.is_empty(),
                 issues,
@@ -614,7 +680,15 @@ impl ScmClient for GitHubScmClient {
             } else if req.body.trim().is_empty() {
                 marker
             } else {
-                format!("{marker}\n\n{}", req.body)
+                if req.scm_policy == ScmPolicy::SingleAccount {
+                    format!(
+                        "{}\n{marker}\n\n{}",
+                        req.body.lines().next().unwrap_or_default(),
+                        req.body.lines().skip(1).collect::<Vec<_>>().join("\n")
+                    )
+                } else {
+                    format!("{marker}\n\n{}", req.body)
+                }
             };
 
             let path = format!("/repos/{owner}/{repo}/pulls/{}/reviews", req.pr_number);
@@ -627,10 +701,14 @@ impl ScmClient for GitHubScmClient {
                 .rest_json(
                     Method::POST,
                     &path,
-                    self.config
-                        .reviewer_token
-                        .as_ref()
-                        .ok_or(ScmError::EmptyToken("reviewer"))?,
+                    if req.scm_policy == ScmPolicy::SingleAccount {
+                        &self.config.bot_token
+                    } else {
+                        self.config
+                            .reviewer_token
+                            .as_ref()
+                            .ok_or(ScmError::EmptyToken("reviewer"))?
+                    },
                     Some(&payload),
                     "submit_review",
                 )
@@ -738,6 +816,39 @@ impl ScmClient for GitHubScmClient {
                 "merge_pull_request",
             )
             .await?;
+            Ok(())
+        })
+    }
+
+    fn merge_single_account<'a>(
+        &'a self,
+        repo_slug: &'a str,
+        pr_node_id: &'a str,
+        expected_head_oid: &'a str,
+    ) -> BoxFuture<'a, Result<(), ScmError>> {
+        Box::pin(async move {
+            let (owner, repo) = parse_repo_slug(repo_slug)?;
+            let info: GitHubRepo = self
+                .rest_json(
+                    Method::GET,
+                    &format!("/repos/{owner}/{repo}"),
+                    &self.config.bot_token,
+                    Option::<&()>::None,
+                    "get_repo",
+                )
+                .await?;
+            let method = if info.allow_squash_merge.unwrap_or(false) {
+                "SQUASH"
+            } else if info.allow_merge_commit.unwrap_or(false) {
+                "MERGE"
+            } else if info.allow_rebase_merge.unwrap_or(false) {
+                "REBASE"
+            } else {
+                return Err(ScmError::InvalidResponse {
+                    op: "merge_pull_request",
+                });
+            };
+            self.graphql("mutation MergePullRequest($pullRequestId: ID!, $expectedHeadOid: GitObjectID!, $mergeMethod: PullRequestMergeMethod!) { mergePullRequest(input: { pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid, mergeMethod: $mergeMethod }) { pullRequest { id merged } } }", serde_json::json!({"pullRequestId": pr_node_id, "expectedHeadOid": expected_head_oid, "mergeMethod": method}), "merge_pull_request").await?;
             Ok(())
         })
     }
@@ -960,6 +1071,15 @@ struct GitHubRepo {
     default_branch: String,
     allow_squash_merge: Option<bool>,
     allow_auto_merge: Option<bool>,
+    allow_merge_commit: Option<bool>,
+    allow_rebase_merge: Option<bool>,
+    archived: Option<bool>,
+    permissions: Option<GitHubPermissions>,
+}
+
+#[derive(Deserialize)]
+struct GitHubPermissions {
+    push: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -1069,6 +1189,10 @@ mod tests {
         allow_squash_merge: bool,
         branch_protected: bool,
         required_approvals: u32,
+        archived: bool,
+        push: bool,
+        allow_merge_commit: bool,
+        allow_rebase_merge: bool,
         prs: Vec<serde_json::Value>,
         reviews: Vec<serde_json::Value>,
         auto_merge_calls: Vec<(String, serde_json::Value)>,
@@ -1114,6 +1238,10 @@ mod tests {
                         "default_branch": "main",
                         "allow_squash_merge": guard.allow_squash_merge,
                         "allow_auto_merge": guard.allow_auto_merge,
+                        "archived": guard.archived,
+                        "permissions": {"push": guard.push},
+                        "allow_merge_commit": guard.allow_merge_commit,
+                        "allow_rebase_merge": guard.allow_rebase_merge,
                     }))
                 }),
             )
@@ -1207,8 +1335,7 @@ mod tests {
                      Json(body): Json<serde_json::Value>| async move {
                         let tok = bearer(&headers).unwrap_or_default();
                         let mut guard = st.lock().unwrap();
-                        // Must be reviewer token, never bot token
-                        if tok != guard.reviewer_token {
+                        if tok != guard.reviewer_token && !(tok == guard.bot_token && body["event"] == "COMMENT") {
                             return (
                                 StatusCode::FORBIDDEN,
                                 Json(serde_json::json!({ "message": "review must use reviewer_token" })),
@@ -1322,11 +1449,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_account_preflight_requires_push_and_an_unarchived_repository() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "bot".into(),
+            push: true,
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        let report = client
+            .preflight_repo("owner/repo", "main", ScmPolicy::SingleAccount)
+            .await
+            .unwrap();
+        assert!(report.passed, "{:?}", report.issues);
+        state.lock().unwrap().archived = true;
+        assert!(
+            !client
+                .preflight_repo("owner/repo", "main", ScmPolicy::SingleAccount)
+                .await
+                .unwrap()
+                .passed
+        );
+        {
+            let mut state = state.lock().unwrap();
+            state.archived = false;
+            state.push = false;
+        }
+        assert!(
+            !client
+                .preflight_repo("owner/repo", "main", ScmPolicy::SingleAccount)
+                .await
+                .unwrap()
+                .passed
+        );
+    }
+
+    #[tokio::test]
+    async fn single_account_merge_chooses_allowed_method_and_pins_head() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "bot".into(),
+            allow_merge_commit: true,
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        client
+            .merge_single_account("owner/repo", "PR_1", "head-1")
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.auto_merge_calls[0].1["expectedHeadOid"], "head-1");
+        assert_eq!(state.auto_merge_calls[0].1["mergeMethod"], "MERGE");
+    }
+
+    #[tokio::test]
+    async fn single_account_review_uses_bot_token_and_preserves_verdict_first() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "bot".into(),
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        client
+            .submit_review(SubmitReviewRequest {
+                scm_policy: ScmPolicy::SingleAccount,
+                repo_slug: "owner/repo".into(),
+                pr_number: 1,
+                reviewed_sha: "head".into(),
+                vendor: "claude".into(),
+                model: "model".into(),
+                event: ReviewEvent::Comment,
+                body: "Polyclave review verdict: approve\nLooks good".into(),
+            })
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        let body = state.reviews[0]["body"].as_str().unwrap();
+        assert!(body.starts_with("Polyclave review verdict: approve\n"));
+        assert!(body.contains(&format_agent_reviewer_marker("claude", "model", "head")));
+    }
+
+    #[tokio::test]
     async fn strict_preflight_without_reviewer_token_reports_issue() {
         let client =
             GitHubScmClient::new(GitHubConfig::new(SecretToken::new("bot-secret-123"), None))
                 .unwrap();
-        let report = client.preflight_repo("owner/repo", "main").await.unwrap();
+        let report = client
+            .preflight_repo("owner/repo", "main", ScmPolicy::Strict)
+            .await
+            .unwrap();
         assert!(!report.passed);
         assert_eq!(
             report.issues,
@@ -1357,7 +1580,7 @@ mod tests {
         .unwrap();
 
         let err = client
-            .preflight_repo("owner/repo", "main")
+            .preflight_repo("owner/repo", "main", ScmPolicy::Strict)
             .await
             .unwrap_err();
         assert!(matches!(err, ScmError::SameBotAndReviewerAccount { .. }));
@@ -1399,7 +1622,10 @@ mod tests {
         assert!(!cli_dbg.contains(rev_tok));
 
         // 1. Preflight passes
-        let preflight = client.preflight_repo("owner/repo", "main").await.unwrap();
+        let preflight = client
+            .preflight_repo("owner/repo", "main", ScmPolicy::Strict)
+            .await
+            .unwrap();
         assert!(preflight.passed);
         assert_eq!(preflight.bot_login, "polyclave-bot");
         assert_eq!(preflight.reviewer_login, "polyclave-reviewer");
@@ -1435,6 +1661,7 @@ mod tests {
         let head_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let rev = client
             .submit_review(SubmitReviewRequest {
+                scm_policy: ScmPolicy::Strict,
                 repo_slug: "owner/repo".into(),
                 pr_number: pr1.number,
                 reviewed_sha: head_sha.into(),

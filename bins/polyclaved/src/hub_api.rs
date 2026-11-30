@@ -561,6 +561,7 @@ impl ScmClient for UnconfiguredScmClient {
         &'a self,
         _repo_slug: &'a str,
         _base_branch: &'a str,
+        _policy: polyclave_proto::ScmPolicy,
     ) -> BoxFuture<'a, Result<PreflightReport, ScmError>> {
         Box::pin(async { Err(ScmError::EmptyToken("bot")) })
     }

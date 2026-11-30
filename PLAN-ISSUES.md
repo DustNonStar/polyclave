@@ -587,3 +587,9 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 - `crates/polyclave-hub/src/scm_observer.rs`: fixture `observer_for` (673), `observer_filters_agent_self_reviews_updates_cursors_and_tracks_merge` (1095).
 - `crates/polyclave-proto/src/lib.rs`: `pr_gate_review_mode_round_trips` (113).
 - `crates/polyclave-store/src/role_presets.rs`: `existing_v10_database_upgrades_and_reopens_with_saved_settings` (182), `review_policy_supports_off_single_seat_and_custom_max_revise_rounds` (256).
+
+
+## detail — P0 batch 3 Task 2b: authorized existing test updates
+
+- `strict_preflight_without_reviewer_token_reports_issue` (`crates/polyclave-hub/src/scm.rs:1507`), `preflight_refuses_same_bot_and_reviewer_account` (`scm.rs:1523`), and `full_pr_lifecycle_review_pinning_auto_merge_and_token_redaction` (`scm.rs:1552`) pass the new policy argument as `Strict`; the lifecycle test also supplies `Strict` in its review request. Expectations are unchanged, so they still exercise the original dual-account behavior. The mock SCM implementations accept the new policy parameter.
+- `local_only_gate_is_snapshotted_and_escalates_before_scm` (`crates/polyclave-hub/src/pr_gate.rs`) additionally checks the `local_only_unavailable` notice reason, as explicitly authorized for this dispatch; its existing expectations remain intact.
