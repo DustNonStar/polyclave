@@ -489,6 +489,10 @@ The reviewer authorized updating the R1 worker test to expect that subdirectory 
 
 **Existing test changed:** `full_pr_gate_disposable_worktree_crash_safe_automerge_and_pause_revocation`, `crates/polyclave-hub/src/pr_gate.rs:2334`: the same-vendor reviewer refusal changes from `Error::Policy` to `Error::ReviewerVendor`.
 
+## [detail, resolved] Task 4 old-schema migration fixture
+
+`pr_gates_gains_the_awaiting_state_and_keeps_its_rows_and_reviews` (`crates/polyclave-store/tests/store.rs:1453`) used `INSERT INTO pr_gates_old SELECT * FROM pr_gates`. The new additive column makes the source wider than the old table. The reviewer authorized selecting exactly the old columns explicitly; the fixture still reconstructs the old ledger and verifies that its gate and review survive the upgrade.
+
 ## [detail] Startup reconciliation racing with early approval
 
 An early approval can run concurrently with startup reconciliation (`bins/polyclaved/src/hub_api.rs:804`). This is safe for a given gate: `approve_pr_gate` takes the process-wide per-gate `auto_merge_locks` before changing the ledger or consulting GitHub (`crates/polyclave-hub/src/pr_gate.rs:1519`), and `reconcile_auto_merge` takes the same lock and re-reads the gate before acting (`crates/polyclave-hub/src/pr_gate.rs:1794`). The registry maps each gate ID to one mutex (`crates/polyclave-hub/src/pr_gate.rs:775`). Reconciliation's initial list can omit a newly armed gate; that approval handles its own remote operation and leaves uncertain outcomes for later reconciliation. No change to `pr_gate.rs` is recommended.

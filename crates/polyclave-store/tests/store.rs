@@ -1450,7 +1450,7 @@ fn pr_gates_gains_the_awaiting_state_and_keeps_its_rows_and_reviews() {
                auto_merge_armed INTEGER NOT NULL DEFAULT 0,
                remote_intent TEXT,
                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-             INSERT INTO pr_gates_old SELECT * FROM pr_gates;
+             INSERT INTO pr_gates_old SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,created_at,updated_at FROM pr_gates;
              CREATE TEMP TABLE reviews_parked AS SELECT * FROM pr_reviews;
              DELETE FROM pr_reviews;
              DROP TABLE pr_gates;

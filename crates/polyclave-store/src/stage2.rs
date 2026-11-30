@@ -33,6 +33,14 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !accepts_state {
         rebuild_pr_gates(db)?;
     }
+    let has_review_mode: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='review_mode')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_review_mode {
+        db.execute_batch("ALTER TABLE pr_gates ADD COLUMN review_mode TEXT;")?;
+    }
     Ok(())
 }
 
@@ -637,6 +645,25 @@ impl Store {
     // ---- PR gate ----------------------------------------------------------
 
     pub fn create_pr_gate(&self, input: NewPrGate) -> Result<PrGateDto> {
+        self.create_pr_gate_with_review_mode(input, None)
+    }
+
+    pub fn pr_gate_review_mode(&self, gate_id: &str) -> Result<Option<String>> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT review_mode FROM pr_gates WHERE id=?1",
+                [gate_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn create_pr_gate_with_review_mode(
+        &self,
+        input: NewPrGate,
+        review_mode: Option<String>,
+    ) -> Result<PrGateDto> {
         ensure(
             !input.repo_slug.is_empty()
                 && !input.branch.is_empty()
@@ -670,8 +697,8 @@ impl Store {
             let at = now(db)?;
             db.execute(
                 "INSERT INTO pr_gates(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,status,
-                    touched_paths_json,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?9)",
+                    touched_paths_json,created_at,updated_at,review_mode)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?9,?10)",
                 params![
                     id,
                     input.run_id,
@@ -681,7 +708,8 @@ impl Store {
                     input.base_sha,
                     input.head_sha,
                     serde_json::to_string(&input.touched_paths)?,
-                    at
+                    at,
+                    review_mode
                 ],
             )?;
             publish_pr_gate(db, &id)
