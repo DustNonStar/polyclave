@@ -5150,7 +5150,7 @@ async fn approve_off_blocked_and_unknown_gate_http_status() {
     let missing = app
         .oneshot(authed_post(
             "/api/pr-gates/missing/approve",
-            json!({"expected_sha": "x"}),
+            json!({"expected_sha": "0123456789abcdef0123456789abcdef01234567"}),
         ))
         .await
         .unwrap();
