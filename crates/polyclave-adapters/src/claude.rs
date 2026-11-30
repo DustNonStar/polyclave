@@ -393,8 +393,10 @@ pub fn claude_worker(
         Err(error) => return Err(error.into()),
     }
     let mut env = base_environment();
-    env.retain(|(key, _)| key != "TMPDIR" && key != "TMP" && key != "TEMP");
-    for key in ["TMPDIR", "TMP", "TEMP"] {
+    env.retain(|(key, _)| {
+        key != "TMPDIR" && key != "TMP" && key != "TEMP" && key != "CLAUDE_CODE_TMPDIR"
+    });
+    for key in ["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"] {
         env.push((key.into(), temp.as_os_str().to_owned()));
     }
     env.push((

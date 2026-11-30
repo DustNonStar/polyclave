@@ -371,6 +371,53 @@ fn prepare_isolated_home_links_only_credentials_and_skills() {
 }
 
 #[test]
+fn claude_worker_uses_private_temp_for_claude_code() {
+    polyclave_adapters::set_claude_keychain_disabled(true);
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("work");
+    let stage = dir.path().join("stage");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    for path in [&state.join("tmp"), &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = dir
+        .path()
+        .join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 23,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+    let worker = claude_worker(&ctx, Uuid::nil(), Some(&MockClaudeIsolation)).unwrap();
+    let values: Vec<_> = worker
+        .env
+        .iter()
+        .filter(|(key, _)| key == "CLAUDE_CODE_TMPDIR")
+        .collect();
+    assert_eq!(values.len(), 1);
+    let tmp = worker.env.iter().find(|(key, _)| key == "TMPDIR").unwrap();
+    assert_eq!(values[0].1, tmp.1);
+    assert!(Path::new(&values[0].1).starts_with(polyclave_os::canonical_real_path(&stage).unwrap()));
+}
+
+#[test]
 fn claude_worker_sets_secure_storage_dir_when_isolated() {
     polyclave_adapters::set_claude_keychain_disabled(true);
     let dir = tempfile::tempdir().unwrap();
