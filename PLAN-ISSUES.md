@@ -719,10 +719,10 @@ A merged local gate re-approved returns 200. A merged GitHub gate (`gc7d197e5`) 
 
 **Resolution (user decision, 2026-11-30; recorded as decision 16 in `docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`):**
 - The default stays single-account with no branch protection.
-- A per-repository "protected branch" mode is optional. It is on when the user enables it, or automatically when the preflight finds that GitHub requires an approving review on the base branch.
-- When the mode is on, the gate needs one of these:
+- A per-repository "protected branch" mode is optional. The user turns it on, and must pick (a) or (b) in the same step, or the setting cannot be saved.
+- When the mode is on, the gate uses one of these:
   - (a) a second GitHub account (`strict`) that approves the exact head;
   - (b) a named other person's GitHub account, which gets the review request and approves and merges on GitHub. Polyclave records `merged` only when the merged head equals the reviewed SHA.
-- With neither configured, the preflight refuses before any push.
+- The only remaining refusal is a repository that is still single-account in Polyclave while GitHub requires an approving review on its base branch. The preflight detects this before any push and asks the user to turn the mode on with (a) or (b).
 - Applying protection on GitHub itself is an optional, separately confirmed step, available only where the plan allows it.
 - This supersedes options (a)–(c) above. It goes into the next batch's work list.
