@@ -1267,15 +1267,6 @@ pub async fn execute_admitted_pr_gate(
     req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
-    if req.scm_policy == ScmPolicy::DesignatedMerger {
-        return escalate(
-            deps,
-            &gate.id,
-            req.hub_session_id.as_deref(),
-            "designated_merger_unavailable",
-            "designated merger gates are not available yet; nothing was pushed",
-        );
-    }
     let local = req.scm_policy == ScmPolicy::LocalOnly;
     // Publish target: only the origin snapshotted at admission, and only when
     // it names exactly this GitHub repository. Checked before anything is
@@ -1324,11 +1315,19 @@ pub async fn execute_admitted_pr_gate(
     }
 
     if let Some(target) = target.as_ref() {
-        let preflight = match deps
-            .scm
-            .preflight_repo(&req.repo_slug, &req.base_branch, req.scm_policy)
-            .await
-        {
+        let preflight = match if req.scm_policy == ScmPolicy::DesignatedMerger {
+            deps.scm
+                .preflight_designated_merger(
+                    &req.repo_slug,
+                    &req.base_branch,
+                    req.merger_login.as_deref().ok_or(Error::Policy)?,
+                )
+                .await
+        } else {
+            deps.scm
+                .preflight_repo(&req.repo_slug, &req.base_branch, req.scm_policy)
+                .await
+        } {
             Ok(report) => report,
             Err(err) => {
                 let _ = deps
@@ -1540,6 +1539,7 @@ pub async fn execute_admitted_pr_gate(
 
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
     if mode == ReviewMode::Off {
+        request_designated_review(deps, &req, &gate, pr_number).await?;
         // Review disabled: push & open PR, never arm auto-merge, require human approval.
         let awaiting = deps
             .store
@@ -1718,7 +1718,10 @@ pub async fn execute_admitted_pr_gate(
                         outcome.comments
                     );
                 }
-                let event = if req.scm_policy == ScmPolicy::SingleAccount {
+                let event = if matches!(
+                    req.scm_policy,
+                    ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
+                ) {
                     ReviewEvent::Comment
                 } else {
                     match outcome.verdict {
@@ -1737,7 +1740,10 @@ pub async fn execute_admitted_pr_gate(
                                 vendor: vendor_slug(spec.vendor).to_owned(),
                                 model: spec.model.clone(),
                                 event,
-                                body: if req.scm_policy == ScmPolicy::SingleAccount {
+                                body: if matches!(
+                                    req.scm_policy,
+                                    ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
+                                ) {
                                     format!(
                                         "Polyclave review verdict: {}\n{}\n\n{}",
                                         if outcome.verdict == ReviewVerdict::Approve {
@@ -1919,6 +1925,7 @@ pub async fn execute_admitted_pr_gate(
             .map_err(map_store_err)?;
     }
 
+    request_designated_review(deps, &req, &gate, pr_number).await?;
     // Heterogeneous reviewers approved this exact SHA. That is not a human
     // decision, so the gate stops here: nothing is armed and GitHub is not asked
     // to merge anything until a person approves this same SHA.
@@ -1935,6 +1942,31 @@ pub async fn execute_admitted_pr_gate(
     deps.store
         .await_human_approval(&gate.id, &current_head)
         .map_err(map_store_err)
+}
+
+async fn request_designated_review(
+    deps: &PrGateDeps,
+    req: &RunPrGateRequest,
+    gate: &PrGateDto,
+    pr_number: u64,
+) -> Result<()> {
+    if req.scm_policy == ScmPolicy::DesignatedMerger {
+        let login = req.merger_login.as_ref().ok_or(Error::Policy)?;
+        if deps
+            .scm
+            .request_reviewers(&req.repo_slug, pr_number, std::slice::from_ref(login))
+            .await
+            .is_err()
+        {
+            enqueue_hub_notice(
+                &deps.store,
+                req.hub_session_id.as_deref(),
+                &format!("pr_gate:{}:review_request_failed", gate.id),
+                "Could not request the designated merger's review on GitHub.",
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Arms and enables auto-merge for a gate a person approved.
@@ -1963,6 +1995,42 @@ pub async fn approve_pr_gate(
     }
     let guard = auto_merge_locks().lock(gate_id).await;
     let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
+    if waiting_gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+        if waiting_gate.head_sha != expected_head_sha {
+            return Err(Error::Policy);
+        }
+        if matches!(
+            waiting_gate.status,
+            PrGateStatus::AwaitingMerger | PrGateStatus::Merged
+        ) {
+            return Ok(waiting_gate);
+        }
+        if waiting_gate.status != PrGateStatus::AwaitingHumanApproval {
+            return Err(Error::Policy);
+        }
+        let number = waiting_gate.pr_number.ok_or(Error::Policy)? as u64;
+        let login = waiting_gate.merger_login.as_deref().ok_or(Error::Policy)?;
+        let state = deps
+            .scm
+            .get_pr_state(&waiting_gate.repo_slug, number)
+            .await
+            .map_err(map_scm_err)?;
+        if state.head_sha != expected_head_sha {
+            return Err(Error::Policy);
+        }
+        deps.scm.comment_on_pr(&waiting_gate.repo_slug, number, &format!("Approved in Polyclave for merge at {expected_head_sha}. @{login} please review and merge.")).await.map_err(map_scm_err)?;
+        let gate = deps
+            .store
+            .set_pr_gate_status(gate_id, PrGateStatus::AwaitingMerger)
+            .map_err(map_store_err)?;
+        enqueue_hub_notice(
+            &deps.store,
+            hub_session_id,
+            &format!("pr_gate:{gate_id}:awaiting_merger"),
+            "Waiting for the designated merger on GitHub.",
+        );
+        return Ok(gate);
+    }
     let review_mode = deps
         .store
         .pr_gate_review_mode(gate_id)
@@ -3274,6 +3342,9 @@ mod tests {
         merge_status: Mutex<Option<String>>,
         review_decision: Mutex<Option<String>>,
         reviews: Mutex<Vec<SubmitReviewRequest>>,
+        requests: Mutex<Vec<String>>,
+        comments: Mutex<Vec<String>>,
+        fail_request: AtomicBool,
         fail_merge_status: AtomicBool,
     }
 
@@ -3296,6 +3367,37 @@ mod tests {
     }
 
     impl ScmClient for RacingScm {
+        fn request_reviewers<'a>(
+            &'a self,
+            _repo: &'a str,
+            _number: u64,
+            logins: &'a [String],
+        ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+            self.state
+                .requests
+                .lock()
+                .unwrap()
+                .extend_from_slice(logins);
+            let fail = self.state.fail_request.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(ScmError::Transport {
+                        op: "request_reviewers",
+                    })
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn comment_on_pr<'a>(
+            &'a self,
+            _repo: &'a str,
+            _number: u64,
+            body: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+            self.state.comments.lock().unwrap().push(body.to_owned());
+            Box::pin(async { Ok(()) })
+        }
         fn get_pr_review_decision<'a>(
             &'a self,
             _id: &'a str,
@@ -5421,7 +5523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn designated_merger_escalates_before_push_and_snapshots_login() {
+    async fn designated_merger_requests_review_and_awaits_merge() {
         let fix = setup_git_and_store();
         let head = extend_good_head(&fix, "src/merger.txt", "change");
         let mut req = range_request(&fix, &head, "polyclave/merger");
@@ -5429,24 +5531,70 @@ mod tests {
         req.merger_login = Some("reviewer".into());
         req.hub_session_id = Some("hub".into());
         let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&head);
         let pusher = Arc::new(MockPusher {
             pushed: Mutex::new(Vec::new()),
         });
         let mut deps = arming_deps(&fix, scm.clone()).await;
         deps.pusher = pusher.clone();
         let gate = run_pr_gate(&deps, req).await.unwrap();
-        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
         assert_eq!(gate.scm_policy, Some(ScmPolicy::DesignatedMerger));
         assert_eq!(
             fix.store.pr_gate(&gate.id).unwrap().merger_login.as_deref(),
             Some("reviewer")
         );
-        assert!(pusher.pushed.lock().unwrap().is_empty());
-        assert!(scm.ops().is_empty());
-        let notices = fix.store.hub_messages("hub").unwrap();
-        assert!(notices
+        assert!(!pusher.pushed.lock().unwrap().is_empty());
+        assert_eq!(*scm.state.requests.lock().unwrap(), vec!["reviewer"]);
+        {
+            let reviews = scm.state.reviews.lock().unwrap();
+            assert!(!reviews.is_empty());
+            assert!(reviews.iter().all(|r| r.event == ReviewEvent::Comment
+                && r.body.starts_with("Polyclave review verdict: ")));
+        }
+        let approved = approve_pr_gate(&deps, &gate.id, &head, Some("hub"))
+            .await
+            .unwrap();
+        assert_eq!(approved.status, PrGateStatus::AwaitingMerger);
+        approve_pr_gate(&deps, &gate.id, &head, Some("hub"))
+            .await
+            .unwrap();
+        assert_eq!(
+            *scm.state.comments.lock().unwrap(),
+            vec![format!(
+                "Approved in Polyclave for merge at {head}. @reviewer please review and merge."
+            )]
+        );
+        assert!(!scm.ops().contains(&"merge"));
+        assert!(!scm.ops().contains(&"enable"));
+        fix.store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+            .unwrap();
+        approve_pr_gate(&deps, &gate.id, &head, Some("hub"))
+            .await
+            .unwrap();
+        assert_eq!(scm.state.comments.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn designated_merger_review_request_failure_is_a_notice() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/merger-failure.txt", "change");
+        let mut req = range_request(&fix, &head, "polyclave/merger-failure");
+        req.scm_policy = ScmPolicy::DesignatedMerger;
+        req.merger_login = Some("reviewer".into());
+        req.hub_session_id = Some("hub".into());
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.state.fail_request.store(true, Ordering::SeqCst);
+        let deps = arming_deps(&fix, scm).await;
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(fix
+            .store
+            .hub_messages("hub")
+            .unwrap()
             .iter()
-            .any(|n| n.text.contains("designated merger gates")));
+            .any(|m| m.text.contains("Could not request the designated merger")));
     }
 
     #[tokio::test]

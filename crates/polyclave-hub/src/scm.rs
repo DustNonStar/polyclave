@@ -226,6 +226,33 @@ pub trait ScmClient: Send + Sync {
         false
     }
 
+    fn preflight_designated_merger<'a>(
+        &'a self,
+        repo: &'a str,
+        base: &'a str,
+        _login: &'a str,
+    ) -> BoxFuture<'a, Result<PreflightReport, ScmError>> {
+        self.preflight_repo(repo, base, ScmPolicy::DesignatedMerger)
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        _repo: &'a str,
+        _number: u64,
+        _logins: &'a [String],
+    ) -> BoxFuture<'a, Result<(), ScmError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn comment_on_pr<'a>(
+        &'a self,
+        _repo: &'a str,
+        _number: u64,
+        _body: &'a str,
+    ) -> BoxFuture<'a, Result<(), ScmError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn preflight_repo<'a>(
         &'a self,
         repo_slug: &'a str,
@@ -468,6 +495,122 @@ impl GitHubScmClient {
 }
 
 impl ScmClient for GitHubScmClient {
+    fn preflight_designated_merger<'a>(
+        &'a self,
+        repo: &'a str,
+        _base: &'a str,
+        login: &'a str,
+    ) -> BoxFuture<'a, Result<PreflightReport, ScmError>> {
+        Box::pin(async move {
+            parse_repo_slug(repo)?;
+            let bot: GitHubUser = self
+                .rest_json(
+                    Method::GET,
+                    "/user",
+                    &self.config.bot_token,
+                    Option::<&()>::None,
+                    "get_bot_user",
+                )
+                .await?;
+            let info: GitHubRepo = self
+                .rest_json(
+                    Method::GET,
+                    &format!("/repos/{repo}"),
+                    &self.config.bot_token,
+                    Option::<&()>::None,
+                    "get_repo",
+                )
+                .await?;
+            let permission: Option<serde_json::Value> = self
+                .rest_optional(
+                    &format!("/repos/{repo}/collaborators/{login}/permission"),
+                    &self.config.bot_token,
+                    "get_merger_permission",
+                    true,
+                )
+                .await?;
+            let mut issues = Vec::new();
+            if info.archived.unwrap_or(false) {
+                issues.push("repository is archived".to_owned());
+            }
+            if !info
+                .permissions
+                .as_ref()
+                .and_then(|p| p.push)
+                .unwrap_or(false)
+            {
+                issues.push("token cannot push to repository".to_owned());
+            }
+            if bot.login.eq_ignore_ascii_case(login) {
+                issues.push("the designated merger must be a different account".to_owned());
+            }
+            if !permission
+                .as_ref()
+                .and_then(|v| v.get("permission"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| matches!(p, "admin" | "maintain" | "write"))
+            {
+                issues.push(format!("{login} cannot merge into {repo}"));
+            }
+            Ok(PreflightReport {
+                bot_login: bot.login,
+                reviewer_login: login.to_owned(),
+                default_branch: info.default_branch,
+                branch_protected: false,
+                approval_required: false,
+                required_approving_review_count: 0,
+                squash_merge_allowed: info.allow_squash_merge.unwrap_or(false),
+                merge_commit_allowed: info.allow_merge_commit.unwrap_or(false),
+                rebase_merge_allowed: info.allow_rebase_merge.unwrap_or(false),
+                auto_merge_allowed: info.allow_auto_merge.unwrap_or(false),
+                passed: issues.is_empty(),
+                issues,
+            })
+        })
+    }
+
+    fn request_reviewers<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        logins: &'a [String],
+    ) -> BoxFuture<'a, Result<(), ScmError>> {
+        Box::pin(async move {
+            parse_repo_slug(repo)?;
+            let _: serde_json::Value = self
+                .rest_json(
+                    Method::POST,
+                    &format!("/repos/{repo}/pulls/{number}/requested_reviewers"),
+                    &self.config.bot_token,
+                    Some(&serde_json::json!({"reviewers": logins})),
+                    "request_reviewers",
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn comment_on_pr<'a>(
+        &'a self,
+        repo: &'a str,
+        number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<(), ScmError>> {
+        Box::pin(async move {
+            parse_repo_slug(repo)?;
+            let _: serde_json::Value = self
+                .rest_json(
+                    Method::POST,
+                    &format!("/repos/{repo}/issues/{number}/comments"),
+                    &self.config.bot_token,
+                    Some(&serde_json::json!({"body": body})),
+                    "comment_on_pr",
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
     fn has_reviewer_token(&self) -> bool {
         self.config.reviewer_token.is_some()
     }
@@ -745,8 +888,10 @@ impl ScmClient for GitHubScmClient {
             let marker = format_agent_reviewer_marker(&req.vendor, &req.model, &req.reviewed_sha);
             let formatted_body = if req.body.contains(&marker) {
                 req.body
-            } else if req.scm_policy == ScmPolicy::SingleAccount
-                && req.body.starts_with("Polyclave review verdict: ")
+            } else if matches!(
+                req.scm_policy,
+                ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
+            ) && req.body.starts_with("Polyclave review verdict: ")
             {
                 let (verdict, comments) = req.body.split_once('\n').unwrap_or((&req.body, ""));
                 format!("{verdict}\n{marker}\n\n{comments}")
@@ -766,7 +911,10 @@ impl ScmClient for GitHubScmClient {
                 .rest_json(
                     Method::POST,
                     &path,
-                    if req.scm_policy == ScmPolicy::SingleAccount {
+                    if matches!(
+                        req.scm_policy,
+                        ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
+                    ) {
                         &self.config.bot_token
                     } else {
                         self.config
@@ -1296,6 +1444,7 @@ mod tests {
         rules_forbidden: bool,
         archived: bool,
         push: bool,
+        merger_permission: Option<String>,
         allow_merge_commit: bool,
         allow_rebase_merge: bool,
         prs: Vec<serde_json::Value>,
@@ -1348,6 +1497,15 @@ mod tests {
                         "allow_merge_commit": guard.allow_merge_commit,
                         "allow_rebase_merge": guard.allow_rebase_merge,
                     }))
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/collaborators/{login}/permission",
+                get(|State(st): State<Arc<Mutex<MockGitHubState>>>| async move {
+                    match &st.lock().unwrap().merger_permission {
+                        Some(permission) => (StatusCode::OK, Json(serde_json::json!({"permission": permission}))),
+                        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({}))),
+                    }
                 }),
             )
             .route(
@@ -1565,6 +1723,62 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn designated_merger_preflight_checks_permissions_and_identity() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "bot".into(),
+            push: true,
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        for permission in ["write", "maintain", "admin"] {
+            state.lock().unwrap().merger_permission = Some(permission.into());
+            assert!(
+                client
+                    .preflight_designated_merger("owner/repo", "main", "person")
+                    .await
+                    .unwrap()
+                    .passed
+            );
+        }
+        for permission in [None, Some("read")] {
+            state.lock().unwrap().merger_permission = permission.map(str::to_owned);
+            let report = client
+                .preflight_designated_merger("owner/repo", "main", "person")
+                .await
+                .unwrap();
+            assert!(report
+                .issues
+                .contains(&"person cannot merge into owner/repo".to_owned()));
+        }
+        state.lock().unwrap().merger_permission = Some("write".into());
+        let report = client
+            .preflight_designated_merger("owner/repo", "main", "POLYCLAVE-BOT")
+            .await
+            .unwrap();
+        assert!(report
+            .issues
+            .contains(&"the designated merger must be a different account".to_owned()));
+        {
+            let mut s = state.lock().unwrap();
+            s.push = false;
+            s.archived = true;
+        }
+        let report = client
+            .preflight_designated_merger("owner/repo", "main", "person")
+            .await
+            .unwrap();
+        assert!(report.issues.contains(&"repository is archived".to_owned()));
+        assert!(report
+            .issues
+            .contains(&"token cannot push to repository".to_owned()));
     }
 
     #[tokio::test]

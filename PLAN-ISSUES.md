@@ -1,5 +1,11 @@
 # Plan issues
 
+## [detail, resolved] P0 batch 4 Part 3a — retired temporary escalation test
+
+- The lead explicitly authorized replacement of `designated_merger_escalates_before_push_and_snapshots_login` in `crates/polyclave-hub/src/pr_gate.rs`: it asserted the temporary `designated_merger_unavailable` behavior from Task 1.
+- Task 3 now opens the gate and waits for the merger, so that assertion no longer describes the intended behavior; this is a planned transition, not a new design assumption.
+- The replacement verifies the reviewer request, approval comment, idempotence, and absence of merge and auto-merge calls.
+
 ## [detail, resolved] 2026-11-30 batch 3 Part 1a — authorized review plan test changes
 
 - `reviewer_sees_the_whole_two_commit_pr_range` (`crates/polyclave-hub/src/pr_gate.rs:4641`): the old complete-diff commit count and SHA assertions now read `ReviewPlan.commits`, and the patch assertions read the chunk text; the same two commits and both patches remain required.

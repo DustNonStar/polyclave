@@ -1777,7 +1777,6 @@ impl Hub {
             .pr_gate_deps(matches!(
                 effective_policy,
                 polyclave_proto::ScmPolicy::LocalOnly
-                    | polyclave_proto::ScmPolicy::DesignatedMerger
             ))
             .map_err(|err| match err {
                 Error::Credential => PrGatePrepError::ScmUnconfigured,
