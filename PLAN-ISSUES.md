@@ -619,3 +619,6 @@ The standing authorization adds neutral values only: reviewer credentials are wr
    - **Fix round 1b:** a reviewed range in which every file is excluded, or that has no changed file at all, escalates `review_coverage` before any push. An empty set of seat outcomes is `Error::ReviewCoverage` and never an approval.
    - **Lead merge commit `test(hub): pass the optional reviewer token in the chunked review tests`:** wraps the reviewer token in `Some` in the gate tests Task 1 added. It falls under the standing authorization.
 4. **Status.** Resolved. Reviews and round-2 reviews are in `docs/superpowers/reviews/2026-11-30-p0-batch3/`.
+# Task 3a — authorized local-only test change (detail)
+
+`local_only_gate_is_snapshotted_and_escalates_before_scm` (`crates/polyclave-hub/src/pr_gate.rs`) previously expected the interim `local_only_unavailable` escalation. It now expects a locally reviewed gate awaiting human approval with no SCM calls or PR, and uses `src/local.txt` to satisfy the unchanged scope mandate. The test still verifies the snapshotted local-only policy and that no SCM operation occurs; the new expectation covers its replacement local flow. The user explicitly authorized this change for Part 3a.

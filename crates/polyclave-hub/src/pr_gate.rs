@@ -1125,7 +1125,8 @@ pub fn admit_pr_gate(
     store: &Store,
     req: &RunPrGateRequest,
 ) -> Result<(PrGateDto, Vec<ReviewerSpec>)> {
-    if store.pause_state().map_err(map_store_err)?.paused {
+    if req.scm_policy != ScmPolicy::LocalOnly && store.pause_state().map_err(map_store_err)?.paused
+    {
         return Err(Error::Policy);
     }
 
@@ -1264,15 +1265,7 @@ pub async fn execute_admitted_pr_gate(
     req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
-    if req.scm_policy == ScmPolicy::LocalOnly {
-        return escalate(
-            deps,
-            &gate.id,
-            req.hub_session_id.as_deref(),
-            "local_only_unavailable",
-            "local-only PR gates are not yet available; nothing was pushed",
-        );
-    }
+    let local = req.scm_policy == ScmPolicy::LocalOnly;
     // Publish target: only the origin snapshotted at admission, and only when
     // it names exactly this GitHub repository. Checked before anything is
     // pushed or a PR is opened.
@@ -1280,9 +1273,13 @@ pub async fn execute_admitted_pr_gate(
         .store
         .run_origin_snapshot(&req.run_id)
         .map_err(map_store_err)?;
-    let target = match resolve_publish_target(snapshot.as_ref(), &req.repo_slug) {
-        Ok(target) => target,
-        Err(rejection) => {
+    let target = match (
+        local,
+        resolve_publish_target(snapshot.as_ref(), &req.repo_slug),
+    ) {
+        (true, _) => None,
+        (false, Ok(target)) => Some(target),
+        (false, Err(rejection)) => {
             return escalate(
                 deps,
                 &gate.id,
@@ -1315,50 +1312,51 @@ pub async fn execute_admitted_pr_gate(
         );
     }
 
-    let preflight = match deps
-        .scm
-        .preflight_repo(&req.repo_slug, &req.base_branch, req.scm_policy)
-        .await
-    {
-        Ok(report) => report,
-        Err(err) => {
+    if let Some(target) = target.as_ref() {
+        let preflight = match deps
+            .scm
+            .preflight_repo(&req.repo_slug, &req.base_branch, req.scm_policy)
+            .await
+        {
+            Ok(report) => report,
+            Err(err) => {
+                let _ = deps
+                    .store
+                    .set_pr_gate_status(&gate.id, PrGateStatus::Failed);
+                return Err(map_scm_err(err));
+            }
+        };
+        if !preflight.passed {
             let _ = deps
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::Failed);
-            return Err(map_scm_err(err));
+            let summary = if preflight.issues.is_empty() {
+                "PR preflight failed".to_owned()
+            } else {
+                format!("PR preflight failed: {}", preflight.issues.join("; "))
+            };
+            enqueue_hub_notice(
+                &deps.store,
+                req.hub_session_id.as_deref(),
+                &format!("pr_gate:{}:preflight_failed", gate.id),
+                &summary,
+            );
+            return Err(Error::Http {
+                status: 422,
+                detail: summary,
+            });
         }
-    };
-    if !preflight.passed {
-        let _ = deps
-            .store
-            .set_pr_gate_status(&gate.id, PrGateStatus::Failed);
-        let summary = if preflight.issues.is_empty() {
-            "PR preflight failed".to_owned()
-        } else {
-            format!("PR preflight failed: {}", preflight.issues.join("; "))
-        };
-        enqueue_hub_notice(
-            &deps.store,
-            req.hub_session_id.as_deref(),
-            &format!("pr_gate:{}:preflight_failed", gate.id),
-            &summary,
-        );
-        return Err(Error::Http {
-            status: 422,
-            detail: summary,
-        });
-    }
 
-    // GitHub computes the PR's diff from the remote base branch, so the branch
-    // the PR merges into must still contain the Run's reviewed baseline. Checked
-    // here, before the scope check and before the first push.
-    if deps
-        .pusher
-        .confirm_review_base(&target, &req.mirror_path, &req.base_branch, &req.base_sha)
-        .await
-        .is_err()
-    {
-        return escalate(
+        // GitHub computes the PR's diff from the remote base branch, so the branch
+        // the PR merges into must still contain the Run's reviewed baseline. Checked
+        // here, before the scope check and before the first push.
+        if deps
+            .pusher
+            .confirm_review_base(target, &req.mirror_path, &req.base_branch, &req.base_sha)
+            .await
+            .is_err()
+        {
+            return escalate(
             deps,
             &gate.id,
             req.hub_session_id.as_deref(),
@@ -1368,6 +1366,7 @@ pub async fn execute_admitted_pr_gate(
                 req.base_branch, req.repo_slug, req.base_sha
             ),
         );
+        }
     }
 
     // 3-layer touched_paths scope check (1 worker bounce, escalate on 2nd violation)
@@ -1475,9 +1474,10 @@ pub async fn execute_admitted_pr_gate(
     // A publish refusal means the destination branch is not this gate's to
     // overwrite: nothing was pushed, and a human decides rather than the gate
     // forcing the branch.
-    match deps
+    let pr_number = if let Some(target) = target.as_ref() {
+        match deps
         .pusher
-        .push_verified_sha(&target, &req.mirror_path, &current_head, &req.branch, None)
+        .push_verified_sha(target, &req.mirror_path, &current_head, &req.branch, None)
         .await
     {
         Ok(()) => {}
@@ -1506,22 +1506,26 @@ pub async fn execute_admitted_pr_gate(
         Err(err) => return Err(err),
     }
 
-    let pr = deps
-        .scm
-        .open_or_find_pr(OpenPrRequest {
-            repo_slug: req.repo_slug.clone(),
-            head_branch: req.branch.clone(),
-            base_branch: req.base_branch.clone(),
-            title: req.pr_title.clone(),
-            body: req.pr_body.clone(),
-        })
-        .await
-        .map_err(map_scm_err)?;
+        let pr = deps
+            .scm
+            .open_or_find_pr(OpenPrRequest {
+                repo_slug: req.repo_slug.clone(),
+                head_branch: req.branch.clone(),
+                base_branch: req.base_branch.clone(),
+                title: req.pr_title.clone(),
+                body: req.pr_body.clone(),
+            })
+            .await
+            .map_err(map_scm_err)?;
 
-    gate = deps
-        .store
-        .record_pr_opened(&gate.id, pr.number as u32, &pr.html_url)
-        .map_err(map_store_err)?;
+        gate = deps
+            .store
+            .record_pr_opened(&gate.id, pr.number as u32, &pr.html_url)
+            .map_err(map_store_err)?;
+        pr.number
+    } else {
+        0
+    };
 
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
     if mode == ReviewMode::Off {
@@ -1535,8 +1539,13 @@ pub async fn execute_admitted_pr_gate(
             req.hub_session_id.as_deref(),
             &format!("pr_gate:{}:awaiting_human", awaiting.id),
             &format!(
-                "PR gate {} opened PR with AI review off; awaiting human approval",
-                awaiting.id
+                "PR gate {} {} with AI review off; awaiting human approval",
+                awaiting.id,
+                if local {
+                    "completed locally"
+                } else {
+                    "opened PR"
+                }
             ),
         );
         return Ok(awaiting);
@@ -1549,7 +1558,7 @@ pub async fn execute_admitted_pr_gate(
 
     // Heterogeneous disposable worktree review loop (up to max_revise_rounds)
     loop {
-        if deps.store.pause_state().map_err(map_store_err)?.paused {
+        if !local && deps.store.pause_state().map_err(map_store_err)?.paused {
             return deps
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::Paused)
@@ -1623,7 +1632,6 @@ pub async fn execute_admitted_pr_gate(
                 let sha = current_head.clone();
                 let gate_id = gate.id.clone();
                 let repo_slug = req.repo_slug.clone();
-                let pr_number = pr.number;
                 let base_sha = req.base_sha.clone();
                 let reviewer = deps.reviewer.clone();
                 let spec_clone = spec.clone();
@@ -1707,37 +1715,42 @@ pub async fn execute_admitted_pr_gate(
                         ReviewVerdict::Revise => ReviewEvent::RequestChanges,
                     }
                 };
-                let submitted = deps
-                    .scm
-                    .submit_review(SubmitReviewRequest {
-                        scm_policy: req.scm_policy,
-                        repo_slug: req.repo_slug.clone(),
-                        pr_number: pr.number,
-                        reviewed_sha: current_head.clone(),
-                        vendor: vendor_slug(spec.vendor).to_owned(),
-                        model: spec.model.clone(),
-                        event,
-                        body: if req.scm_policy == ScmPolicy::SingleAccount {
-                            format!(
-                                "Polyclave review verdict: {}\n{}\n\n{}",
-                                if outcome.verdict == ReviewVerdict::Approve {
-                                    "approve"
+                let submitted = if !local {
+                    Some(
+                        deps.scm
+                            .submit_review(SubmitReviewRequest {
+                                scm_policy: req.scm_policy,
+                                repo_slug: req.repo_slug.clone(),
+                                pr_number,
+                                reviewed_sha: current_head.clone(),
+                                vendor: vendor_slug(spec.vendor).to_owned(),
+                                model: spec.model.clone(),
+                                event,
+                                body: if req.scm_policy == ScmPolicy::SingleAccount {
+                                    format!(
+                                        "Polyclave review verdict: {}\n{}\n\n{}",
+                                        if outcome.verdict == ReviewVerdict::Approve {
+                                            "approve"
+                                        } else {
+                                            "revise"
+                                        },
+                                        crate::scm::format_agent_reviewer_marker(
+                                            vendor_slug(spec.vendor),
+                                            &spec.model,
+                                            &current_head
+                                        ),
+                                        outcome.comments
+                                    )
                                 } else {
-                                    "revise"
+                                    outcome.comments.clone()
                                 },
-                                crate::scm::format_agent_reviewer_marker(
-                                    vendor_slug(spec.vendor),
-                                    &spec.model,
-                                    &current_head
-                                ),
-                                outcome.comments
-                            )
-                        } else {
-                            outcome.comments.clone()
-                        },
-                    })
-                    .await
-                    .map_err(map_scm_err)?;
+                            })
+                            .await
+                            .map_err(map_scm_err)?,
+                    )
+                } else {
+                    None
+                };
 
                 gate = deps
                     .store
@@ -1750,7 +1763,7 @@ pub async fn execute_admitted_pr_gate(
                             reviewed_sha: current_head.clone(),
                             verdict: outcome.verdict,
                             comments: outcome.comments.clone(),
-                            github_review_id: Some(submitted.id as i64),
+                            github_review_id: submitted.map(|review| review.id as i64),
                         },
                     )
                     .map_err(map_store_err)?;
@@ -1847,33 +1860,34 @@ pub async fn execute_admitted_pr_gate(
 
         // Any path allowed to change the remote PR head must confirm remote
         // auto-merge is disarmed before pushing.
-        let pr_state = deps
-            .scm
-            .get_pr_state(&req.repo_slug, pr.number)
-            .await
-            .map_err(map_scm_err)?;
-        if pr_state.auto_merge_enabled {
-            deps.scm
-                .disable_auto_merge(&pr_state.node_id)
+        if let Some(target) = target.as_ref() {
+            let pr_state = deps
+                .scm
+                .get_pr_state(&req.repo_slug, pr_number)
                 .await
                 .map_err(map_scm_err)?;
-        }
+            if pr_state.auto_merge_enabled {
+                deps.scm
+                    .disable_auto_merge(&pr_state.node_id)
+                    .await
+                    .map_err(map_scm_err)?;
+            }
 
-        // The revise head may only replace the tip this gate pushed last.
-        match deps
-            .pusher
-            .push_verified_sha(
-                &target,
-                &req.mirror_path,
-                &new_head,
-                &req.branch,
-                Some(current_head.as_str()),
-            )
-            .await
-        {
-            Ok(()) => {}
-            Err(Error::Publish) => {
-                return escalate(
+            // The revise head may only replace the tip this gate pushed last.
+            match deps
+                .pusher
+                .push_verified_sha(
+                    target,
+                    &req.mirror_path,
+                    &new_head,
+                    &req.branch,
+                    Some(current_head.as_str()),
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(Error::Publish) => {
+                    return escalate(
                     deps,
                     &gate.id,
                     req.hub_session_id.as_deref(),
@@ -1883,8 +1897,9 @@ pub async fn execute_admitted_pr_gate(
                         req.branch
                     ),
                 );
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) => return Err(err),
         }
         current_head = new_head;
         gate = deps
@@ -1900,7 +1915,7 @@ pub async fn execute_admitted_pr_gate(
         .store
         .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
         .map_err(map_store_err)?;
-    if deps.store.pause_state().map_err(map_store_err)?.paused {
+    if !local && deps.store.pause_state().map_err(map_store_err)?.paused {
         return deps
             .store
             .set_pr_gate_status(&gate.id, PrGateStatus::Paused)
@@ -1923,6 +1938,13 @@ pub async fn approve_pr_gate(
     expected_head_sha: &str,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
+    let waiting = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
+    if waiting.scm_policy == Some(ScmPolicy::LocalOnly) {
+        return Err(Error::Http {
+            status: 409,
+            detail: "local gate approval is not available yet".into(),
+        });
+    }
     if deps.store.pause_state().map_err(map_store_err)?.paused {
         return Err(Error::Policy);
     }
@@ -2222,6 +2244,9 @@ pub async fn pause_all(
     let armed_gates = store.armed_pr_gates().map_err(map_store_err)?;
     let mut unconfirmed = Vec::new();
     for gate in armed_gates {
+        if gate.scm_policy == Some(ScmPolicy::LocalOnly) {
+            continue;
+        }
         let Some(pr_number) = gate.pr_number else {
             continue;
         };
@@ -2284,6 +2309,9 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
     let paused = store.pause_state().map_err(map_store_err)?.paused;
     let mut settled = 0;
     for gate in store.armed_pr_gates().map_err(map_store_err)? {
+        if gate.scm_policy == Some(ScmPolicy::LocalOnly) {
+            continue;
+        }
         let Some(pr_number) = gate.pr_number else {
             continue;
         };
@@ -5307,7 +5335,7 @@ mod tests {
     #[tokio::test]
     async fn local_only_gate_is_snapshotted_and_escalates_before_scm() {
         let fix = setup_git_and_store();
-        let head = extend_good_head(&fix, "local.txt", "local change");
+        let head = extend_good_head(&fix, "src/local.txt", "local change");
         let mut req = range_request(&fix, &head, "polyclave/local");
         req.scm_policy = ScmPolicy::LocalOnly;
         req.hub_session_id = Some("hub".into());
@@ -5316,14 +5344,71 @@ mod tests {
         let gate = run_pr_gate(&deps, req).await.unwrap();
         assert!(scm.ops().is_empty());
         assert_eq!(gate.scm_policy, Some(ScmPolicy::LocalOnly));
-        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
         assert!(gate.pr_number.is_none());
-        let reason: bool = fix.store.read(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM hub_input_requests WHERE session_id = ?1 AND request_id = ?2)", ["hub", &format!("pr_gate:{}:local_only_unavailable", gate.id)], |r| r.get(0))?)).unwrap();
-        assert!(reason);
+        assert!(gate.pr_url.is_none());
         assert_eq!(
             fix.store.pr_gate(&gate.id).unwrap().scm_policy,
             Some(ScmPolicy::LocalOnly)
         );
+        assert_eq!(gate.reviews.len(), 1);
+        assert!(gate.reviews[0].github_review_id.is_none());
+        let err = approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Http { status: 409, detail } if detail == "local gate approval is not available yet")
+        );
+        assert!(scm.ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_gate_review_off_awaits_approval_without_scm_even_when_paused() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/local.txt", "local change");
+        let mut req = range_request(&fix, &head, "polyclave/local");
+        req.scm_policy = ScmPolicy::LocalOnly;
+        req.review_mode = Some(ReviewMode::Off);
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let deps = arming_deps(&fix, scm.clone()).await;
+        fix.store.set_pause(true, None).unwrap();
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(gate.pr_number.is_none());
+        assert!(gate.pr_url.is_none());
+        assert!(scm.ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_gate_reviews_the_revised_head_without_publishing() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/local.txt", "revision");
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let pusher = Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: scm.clone(),
+            reviewer: Arc::new(MockReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Revise, ReviewVerdict::Approve]),
+                seen_worktrees: Mutex::new(Vec::new()),
+            }),
+            worker_revise: Some(Arc::new(MockRevise {
+                next_sha: head.clone(),
+                bounces: AtomicUsize::new(0),
+            })),
+            pusher: pusher.clone(),
+        };
+        let mut req = range_request(&fix, &fix.good_head_sha, "polyclave/local");
+        req.scm_policy = ScmPolicy::LocalOnly;
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(gate.head_sha, head);
+        assert_eq!(gate.reviews.len(), 2);
+        assert!(gate.reviews.iter().all(|r| r.github_review_id.is_none()));
+        assert!(scm.ops().is_empty());
+        assert!(pusher.pushed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

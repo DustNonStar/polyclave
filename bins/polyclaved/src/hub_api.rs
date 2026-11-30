@@ -555,8 +555,8 @@ impl WorkerReviseExecutor for HostWorkerReviseExecutor {
     }
 }
 
-struct UnconfiguredScmClient;
-impl ScmClient for UnconfiguredScmClient {
+struct LocalOnlyScm;
+impl ScmClient for LocalOnlyScm {
     fn preflight_repo<'a>(
         &'a self,
         _repo_slug: &'a str,
@@ -974,8 +974,12 @@ impl Hub {
         });
         *slot = Some((tx, handle));
     }
-    pub(crate) fn pr_gate_deps(&self) -> HubResult<PrGateDeps> {
-        let scm = self.scm().ok_or(Error::Credential)?;
+    pub(crate) fn pr_gate_deps(&self, local: bool) -> HubResult<PrGateDeps> {
+        let scm = if local {
+            Arc::new(LocalOnlyScm) as Arc<dyn ScmClient>
+        } else {
+            self.scm().ok_or(Error::Credential)?
+        };
         let reviewer = self.stage2.reviewer.lock().unwrap().clone();
         let pusher = self.stage2.pusher.lock().unwrap().clone();
         let worker_revise = self.stage2.worker_revise.lock().unwrap().clone();
@@ -1170,7 +1174,12 @@ impl Hub {
         expected_sha: &str,
         hub_session_id: Option<String>,
     ) -> HubResult<polyclave_proto::PrGateDto> {
-        let deps = self.pr_gate_deps().map_err(|err| match err {
+        let local = self
+            .store
+            .pr_gate(gate_id)
+            .map(|g| g.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly))
+            .unwrap_or(false);
+        let deps = self.pr_gate_deps(local).map_err(|err| match err {
             Error::Credential => Error::Credential,
             _ => Error::Store,
         })?;
@@ -1252,21 +1261,13 @@ impl Hub {
     pub(crate) async fn pause_all(&self, reason: Option<String>) -> HubResult<PauseStateDto> {
         match self.scm() {
             Some(scm) => pr_gate_pause_all(&self.store, scm.as_ref(), reason).await,
-            None => pr_gate_pause_all(&self.store, &UnconfiguredScmClient, reason).await,
+            None => pr_gate_pause_all(&self.store, &LocalOnlyScm, reason).await,
         }
     }
     pub(crate) fn prepare_pr_gate_run(
         &self,
         inputs: PrGateRunInputs,
     ) -> Result<(RunPrGateRequest, PrGateDeps, polyclave_proto::RunDto), PrGatePrepError> {
-        if self
-            .store
-            .pause_state()
-            .map_err(|_| PrGatePrepError::Internal)?
-            .paused
-        {
-            return Err(PrGatePrepError::Paused);
-        }
         let existing_gate = match self.store.pr_gate(&inputs.target_id) {
             Ok(gate) => Some(gate),
             Err(polyclave_store::Error::NotFound) => None,
@@ -1299,11 +1300,62 @@ impl Hub {
             .and_then(|v| v.get("allowed_paths").cloned())
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        let repo_slug = inputs
-            .repo_slug
-            .or_else(|| existing_gate.as_ref().map(|g| g.repo_slug.clone()))
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(PrGatePrepError::Invalid("repo_slug is required"))?;
+        let policy = self
+            .store
+            .get_review_policy()
+            .map_err(|_| PrGatePrepError::Internal)?;
+        let snapshot = self
+            .store
+            .run_origin_snapshot(&run_id)
+            .map_err(|_| PrGatePrepError::Internal)?;
+        let stored_policy = existing_gate
+            .as_ref()
+            .and_then(|g| g.scm_policy)
+            .unwrap_or(policy.scm_policy);
+        let effective_policy = if stored_policy == polyclave_proto::ScmPolicy::SingleAccount
+            && matches!(
+                polyclave_hub::publish_origin::resolve_publish_target(
+                    snapshot.as_ref(),
+                    "local/repo"
+                ),
+                Err(polyclave_hub::publish_origin::OriginRejection::Missing
+                    | polyclave_hub::publish_origin::OriginRejection::NotGitHub)
+            ) {
+            polyclave_proto::ScmPolicy::LocalOnly
+        } else {
+            stored_policy
+        };
+        if effective_policy != polyclave_proto::ScmPolicy::LocalOnly
+            && self
+                .store
+                .pause_state()
+                .map_err(|_| PrGatePrepError::Internal)?
+                .paused
+        {
+            return Err(PrGatePrepError::Paused);
+        }
+        let local_name = std::path::Path::new(&run.repo_cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repository")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let repo_slug = if effective_policy == polyclave_proto::ScmPolicy::LocalOnly {
+            format!("local/{local_name}")
+        } else {
+            inputs
+                .repo_slug
+                .or_else(|| existing_gate.as_ref().map(|g| g.repo_slug.clone()))
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(PrGatePrepError::Invalid("repo_slug is required"))?
+        };
         let branch = inputs
             .branch
             .or_else(|| existing_gate.as_ref().map(|g| g.branch.clone()))
@@ -1343,10 +1395,6 @@ impl Hub {
         // Path scope is the Ticket's mandate, never the caller's list.
         let touched_paths = mandate_paths;
         let is_high_risk = inputs.is_high_risk.unwrap_or(false);
-        let policy = self
-            .store
-            .get_review_policy()
-            .map_err(|_| PrGatePrepError::Internal)?;
         let mode = inputs.review_mode.unwrap_or(policy.mode);
         let reviewers = match inputs.reviewers {
             Some(reviewers) if reviewers.is_empty() && mode != ReviewMode::Off => {
@@ -1396,15 +1444,14 @@ impl Hub {
         let hub_session_id = inputs
             .hub_session_id
             .or_else(|| Some(run.hub_session_id.clone()));
-        let deps = self.pr_gate_deps().map_err(|err| match err {
-            Error::Credential => PrGatePrepError::ScmUnconfigured,
-            _ => PrGatePrepError::Internal,
-        })?;
+        let deps = self
+            .pr_gate_deps(effective_policy == polyclave_proto::ScmPolicy::LocalOnly)
+            .map_err(|err| match err {
+                Error::Credential => PrGatePrepError::ScmUnconfigured,
+                _ => PrGatePrepError::Internal,
+            })?;
         let req = RunPrGateRequest {
-            scm_policy: existing_gate
-                .as_ref()
-                .and_then(|g| g.scm_policy)
-                .unwrap_or(policy.scm_policy),
+            scm_policy: effective_policy,
             review_mode: Some(mode),
             max_revise_rounds: Some(policy.max_revise_rounds),
             run_id: run.id.clone(),

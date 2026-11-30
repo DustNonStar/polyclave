@@ -340,6 +340,62 @@ async fn review_policy_http_defaults_scm_policy_and_rejects_unknown_values() {
 }
 
 #[tokio::test]
+async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fallback() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let snapshot_run_id = run_id.clone();
+    hub.store.write(move |db| {
+        db.execute("UPDATE run_publish_origins SET urls_json = '[]', push_urls_json = '[]' WHERE run_id = ?1", [&snapshot_run_id])?;
+        Ok(())
+    }).unwrap();
+    let inputs = || PrGateRunInputs {
+        target_id: run_id.clone(),
+        hub_session_id: None,
+        repo_slug: None,
+        branch: None,
+        head_sha: None,
+        pr_title: None,
+        pr_body: None,
+        is_high_risk: None,
+        reviewers: None,
+        review_mode: Some(ReviewMode::Off),
+    };
+    let (req, _, run) = hub.prepare_pr_gate_run(inputs()).ok().unwrap();
+    assert_eq!(req.scm_policy, polyclave_proto::ScmPolicy::LocalOnly);
+    assert_eq!(req.repo_slug, "local/repo");
+    assert_eq!(req.branch, format!("polyclave/{}", run.id));
+    let snapshot_run_id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE run_publish_origins SET urls_json = ?1 WHERE run_id = ?2",
+                rusqlite::params!["[\"https://example.org/repo.git\"]", snapshot_run_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (req, _, _) = hub.prepare_pr_gate_run(inputs()).ok().unwrap();
+    assert_eq!(req.scm_policy, polyclave_proto::ScmPolicy::LocalOnly);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::Strict,
+        )
+        .unwrap();
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    let mut strict = inputs();
+    strict.repo_slug = Some("org/repo".into());
+    let (req, _, _) = hub.prepare_pr_gate_run(strict).ok().unwrap();
+    assert_eq!(req.scm_policy, polyclave_proto::ScmPolicy::Strict);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
