@@ -57,7 +57,7 @@ export type RunDto = { id: string, ticket_id: string, hub_session_id: string, wo
 
 export type AttemptDto = { id: number, run_id: string, attempt_no: number, branch: string, worktree_path: string, agent_thread_id: string | null, corrections: number, status: AttemptStatus, created_at: string, ended_at: string | null, };
 
-export type RunEvidenceDto = { attempt_no: number, receipt_sha: string | null, worker_claim: string | null, test_sha: string | null, receipt_tests: string | null, receipt_tests_status: TestStatus | null, receipt_not_done: string | null, test_results: Array<TestResultDto>, };
+export type RunEvidenceDto = { attempt_no: number, receipt_sha: string | null, worker_claim: string | null, test_sha: string | null, receipt_tests: string | null, receipt_tests_status: TestStatus | null, receipt_not_done: string | null, blocked_reason: string | null, test_results: Array<TestResultDto>, };
 
 export type TestResultDto = { sha: string, source: TestResultSource, status: TestStatus, 
 /**

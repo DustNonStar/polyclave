@@ -594,6 +594,7 @@ impl RunManager {
                     receipt_tests: None,
                     receipt_tests_status: None,
                     receipt_not_done: None,
+                    blocked_reason: None,
                     test_results,
                 });
             };
@@ -630,6 +631,7 @@ impl RunManager {
                 )
                 .optional()?
                 .flatten();
+            let blocked_reason = db.query_row("SELECT json_extract(payload_json,'$.reason') FROM results WHERE attempt_id=?1 AND error='blocked' ORDER BY id DESC LIMIT 1", [attempt], |r| r.get::<_, String>(0)).optional()?;
             Ok(RunEvidenceDto {
                 attempt_no: number,
                 receipt_sha,
@@ -638,6 +640,7 @@ impl RunManager {
                 receipt_tests,
                 receipt_tests_status,
                 receipt_not_done,
+                blocked_reason,
                 test_results,
             })
         })
@@ -765,6 +768,19 @@ impl RunManager {
             current.as_ref().map(|(sha, _)| sha.as_str()),
             self.git.reconcile(&work.id),
         );
+        if current.is_none() {
+            let reason: Option<String> = self.store.read(|db| Ok(db.query_row(
+                "SELECT json_extract(payload_json,'$.reason') FROM results WHERE attempt_id=?1 AND error='blocked' ORDER BY id DESC LIMIT 1",
+                [work.attempt.id], |r| r.get(0)).optional()?))?;
+            if let Some(reason) = reason {
+                verdict.status = RunStatus::NeedsReview;
+                verdict.result_sha = None;
+                verdict.detail = Some(format!(
+                    "worker blocked: {}",
+                    reason.chars().take(500).collect::<String>()
+                ));
+            }
+        }
         if verdict.status == RunStatus::Done
             && current
                 .as_ref()

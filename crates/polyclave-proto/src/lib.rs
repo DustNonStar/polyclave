@@ -143,6 +143,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
             receipt_tests: None,
             receipt_tests_status: None,
             receipt_not_done: None,
+            blocked_reason: None,
             test_results: Vec::new(),
         };
         let value = serde_json::to_value(&evidence).unwrap();
@@ -158,6 +159,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
                 "receipt_tests": null,
                 "receipt_tests_status": null,
                 "receipt_not_done": null,
+                "blocked_reason": null,
                 "test_results": []
             })
         );

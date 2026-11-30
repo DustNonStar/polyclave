@@ -282,6 +282,34 @@ impl Mcp {
                     None => Err(CallError::Expired),
                 }
             }
+            "report_blocked" => {
+                let Blocked { reason } = decode(args)?;
+                let reason = reason.trim().to_owned();
+                if reason.is_empty() || reason.chars().count() > 4000 || reason.contains(token) {
+                    return Err(CallError::Invalid);
+                }
+                let (token, host, id, run) = (
+                    token.to_owned(),
+                    self.host_id.clone(),
+                    attempt.id,
+                    attempt.run.clone(),
+                );
+                let outcome = self.store.write(move |db| {
+                    if active(db, &token, &host)? != Some(turn.clone()) { return Ok(None); }
+                    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM results WHERE turn_id=?1 AND error='blocked')", [turn.id], |r| r.get(0))?;
+                    if exists { return Ok(Some(false)); }
+                    db.execute("INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,error,created_at) VALUES(?1,?2,?3,0,?4,'blocked',?5)", params![run,id,turn.id,json!({"reason":reason}).to_string(),now(db)?])?;
+                    Ok(Some(true))
+                })?;
+                match outcome {
+                    Some(true) => Ok(tool_text("Blocked report recorded.", false)),
+                    Some(false) => Ok(tool_text(
+                        "Rejected: blocked report already recorded for this turn",
+                        true,
+                    )),
+                    None => Err(CallError::Expired),
+                }
+            }
             "report_progress" => {
                 let Progress { text } = decode(args)?;
                 let text = safe_text(text, token, 8192)?;
@@ -493,6 +521,12 @@ struct StageCommit {
     paths: Option<Vec<String>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Blocked {
+    reason: String,
+}
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Submit {
@@ -610,6 +644,12 @@ fn definitions(read_only: bool, can_stage: bool) -> Vec<Value> {
                 "tests":str_type,"tests_status":str_type,"not_done":str_type,
                 "complete":{"type":"boolean","description":"false if the requested work is not finished; omit or true when it is"}}),
             json!(["run_id", "branch", "sha"]),
+        );
+        tool(
+            "report_blocked",
+            "Call this instead of submit_result when you cannot finish because the request conflicts with the code, a test or a rule, or you need a decision. Explain the conflict and what you need.",
+            json!({"reason":str_type}),
+            json!(["reason"]),
         );
         tool(
             "report_progress",

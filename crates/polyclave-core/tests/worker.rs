@@ -104,6 +104,30 @@ fn assert_cleanup(f: &Fixture) {
     assert!(f._temp.path().join("state/isolated-homes/codex").is_dir());
 }
 
+#[tokio::test]
+async fn blocked_worker_stops_without_corrections_and_result_can_win() {
+    let f = fixture().await;
+    let blocked = run(&f, "Fixture: report blocked").await;
+    assert_eq!(blocked.status, RunStatus::NeedsReview);
+    assert_eq!(
+        blocked.detail.as_deref(),
+        Some("worker blocked: fixture conflict")
+    );
+    assert_eq!(facts(&f, &blocked.id).0, 0);
+    assert_eq!(
+        f.manager
+            .evidence_for_run(&blocked)
+            .unwrap()
+            .blocked_reason
+            .as_deref(),
+        Some("fixture conflict")
+    );
+    let f = fixture().await;
+    let done = run(&f, "Fixture: report blocked\nFixture: submit after blocked").await;
+    assert_eq!(done.status, RunStatus::Done);
+    assert_eq!(facts(&f, &done.id).0, 0);
+}
+
 #[test]
 fn run_reasoning_effort_is_shared_by_cloned_managers_and_rejects_conflicting_replays() {
     use polyclave_proto::ReasoningEffort;

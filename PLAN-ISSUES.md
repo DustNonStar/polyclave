@@ -11,12 +11,16 @@
 3. The lead authorized a Task 2 exception: add `blocked_reason: Option<String>` to `RunEvidenceDto`, populate it in `crates/polyclave-core/src/runs.rs`, and regenerate `proto.ts`; existing evidence fields retain their meaning.
 4. This resolution preserves the full stored reason and the other evidence semantics.
 
-## [detail] Task 2 evidence field conflicts with existing test restrictions
+## [detail, resolved] Task 2 evidence field conflicts with existing test restrictions
 
 1. The lead-authorized `blocked_reason: Option<String>` field must be added to `RunEvidenceDto`, but `crates/polyclave-proto/src/lib.rs:137` test `run_evidence_serializes_absent_evidence_as_null_and_empty_results` constructs the struct without that field and asserts exact JSON without it. `crates/polyclave-core/tests/recovery.rs:512,533` also constructs the struct without the field. Adding the field makes these existing test struct literals fail to compile; including the field in serialized evidence also contradicts the exact JSON assertion. Task 2 names no existing tests for changes, and hard rule 1 forbids changing them otherwise.
 2. The DTO extension necessarily changes construction and the serialized shape checked by these tests. The lead's field authorization did not name or authorize changes to the existing tests, exposing an overlooked test-contract dependency.
 3. Recommend authorizing the three existing struct literals to add `blocked_reason: None`, and the proto test's exact JSON expectation to add `"blocked_reason": null`. The test would still prove absent evidence serializes as null and results as an empty list.
-4. Stopped before implementation as required by hard rule 5. Task 2 implementation and its new tests remain undone pending that authorization.
+4. Lead decision: the three literals may add `blocked_reason: None` and the exact JSON expectation may add `"blocked_reason": null`, without other changes. The test retains its absent-evidence and empty-results assertions.
+
+Existing tests changed under that decision:
+- `run_evidence_serializes_absent_evidence_as_null_and_empty_results`, `crates/polyclave-proto/src/lib.rs:137`: the literal gains `blocked_reason: None` and the exact JSON gains `"blocked_reason": null`; it still checks absent values and an empty results list.
+- `approval_evidence_reads_only_the_current_attempt_and_never_an_older_receipt`, `crates/polyclave-core/tests/recovery.rs:548` and `crates/polyclave-core/tests/recovery.rs:570`: both evidence literals gain `blocked_reason: None`; the attempt-isolation assertions remain intact.
 
 ## [detail, resolved] 2026-11-26 page review fixes, item 2 — a third existing test resolves a run of a frozen session
 

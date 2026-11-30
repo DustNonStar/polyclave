@@ -50,6 +50,34 @@ fn end(rm: &RunManager, turn: i64) -> (String, String) {
 }
 
 #[test]
+fn recovery_preserves_blocked_report_and_full_evidence() {
+    let (_tmp, rm, runner, req) = fixture();
+    let (run, _) = rm.accept(req).unwrap();
+    let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &work, "previous-boot".into());
+    std::fs::write(runner.marker(turn), b"released").unwrap();
+    let reason = "x".repeat(600);
+    let id = run.id.clone();
+    let attempt = work.attempt.id;
+    let payload = serde_json::json!({"reason":reason}).to_string();
+    rm.store.write(move |db| {
+        db.execute("INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,error,created_at) VALUES(?1,?2,?3,0,?4,'blocked','now')", params![id,attempt,turn,payload])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(runner.recover().unwrap(), 1);
+    let result = rm.get(&run.id).unwrap();
+    assert_eq!(result.status, RunStatus::NeedsReview);
+    assert_eq!(
+        result.detail,
+        Some(format!("worker blocked: {}", "x".repeat(500)))
+    );
+    assert_eq!(
+        rm.evidence_for_run(&result).unwrap().blocked_reason,
+        Some(reason)
+    );
+}
+
+#[test]
 fn recovery_respects_worker_completion_and_allows_manual_accept() {
     for complete in [None, Some(true), Some(false)] {
         let (_tmp, rm, runner, req) = fixture();
@@ -517,6 +545,7 @@ fn approval_evidence_reads_only_the_current_attempt_and_never_an_older_receipt()
             receipt_tests: None,
             receipt_tests_status: None,
             receipt_not_done: None,
+            blocked_reason: None,
             test_results: Vec::new(),
         }
     );
@@ -538,6 +567,7 @@ fn approval_evidence_reads_only_the_current_attempt_and_never_an_older_receipt()
             receipt_tests: None,
             receipt_tests_status: None,
             receipt_not_done: None,
+            blocked_reason: None,
             test_results: Vec::new(),
         }
     );

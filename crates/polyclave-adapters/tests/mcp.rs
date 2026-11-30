@@ -102,6 +102,44 @@ fn accepted(store: &Store) -> i64 {
 }
 
 #[tokio::test]
+async fn blocked_report_validates_reason_and_allows_only_one_per_turn() {
+    let (_dir, store, app) = fixture(None);
+    for reason in [" ".to_string(), "x".repeat(4001)] {
+        let (_, body) = call(
+            app.clone(),
+            WORKER,
+            "report_blocked",
+            json!({"reason":reason}),
+        )
+        .await;
+        assert!(
+            body.get("error").is_some() || body["result"]["isError"] == true,
+            "{body}"
+        );
+    }
+    let (_, body) = call(
+        app.clone(),
+        WORKER,
+        "report_blocked",
+        json!({"reason":"  conflict  "}),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], false);
+    let (_, body) = call(app, WORKER, "report_blocked", json!({"reason":"another"})).await;
+    assert_eq!(body["result"]["isError"], true);
+    let reason: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT json_extract(payload_json,'$.reason') FROM results WHERE error='blocked'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reason, "conflict");
+}
+
+#[tokio::test]
 async fn submit_result_validates_and_stores_completion() {
     for value in [json!("false"), json!(0), json!([]), json!({})] {
         let (_dir, store, app) = fixture(None);

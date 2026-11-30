@@ -407,6 +407,7 @@ pub struct RunEvidenceDto {
     pub receipt_tests_status: Option<TestStatus>,
     // What the Worker said it did not finish.
     pub receipt_not_done: Option<String>,
+    pub blocked_reason: Option<String>,
     // One row per recorded result for exactly `test_sha`; never another SHA.
     pub test_results: Vec<TestResultDto>,
 }

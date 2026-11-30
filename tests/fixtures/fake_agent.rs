@@ -82,22 +82,34 @@ fn worker(args: &[OsString]) -> i32 {
     {
         return 0;
     }
-    let sha = commit(run, n);
-    push(branch);
-    if input.contains("Fixture: no receipt") {
-        return 0;
-    }
     let raw = args
         .iter()
         .filter_map(|s| s.to_str())
         .find_map(|s| s.strip_prefix("mcp_servers.host.url="))
         .unwrap();
     let url: String = serde_json::from_str(raw).unwrap();
+    if input.contains("Fixture: report blocked") {
+        let response = rpc(
+            &url,
+            &key,
+            "report_blocked",
+            json!({"reason":"fixture conflict"}),
+        );
+        assert_eq!(response["result"]["isError"], false);
+        if !input.contains("Fixture: submit after blocked") {
+            return 0;
+        }
+    }
+    let sha = commit(run, n);
+    push(branch);
+    if input.contains("Fixture: no receipt") {
+        return 0;
+    }
     let mut receipt = json!({"run_id":run,"branch":branch,"sha":sha});
     if let Some(complete) = field(&input, "Fixture complete: ") {
         receipt["complete"] = json!(complete.parse::<bool>().unwrap());
     }
-    let response = rpc(&url, &key, receipt);
+    let response = rpc(&url, &key, "submit_result", receipt);
     assert!(matches!(
         response["result"]["isError"].as_bool(),
         Some(false)
@@ -155,7 +167,7 @@ fn push(branch: &str) {
     let r = format!("refs/heads/{branch}");
     git(&["push", "polyclave-staging", &format!("{r}:{r}")]);
 }
-fn rpc(url: &str, key: &str, data: Value) -> Value {
+fn rpc(url: &str, key: &str, name: &str, data: Value) -> Value {
     let (address, path) = url
         .strip_prefix("http://")
         .unwrap()
@@ -164,7 +176,7 @@ fn rpc(url: &str, key: &str, data: Value) -> Value {
     let addr: SocketAddr = address.parse().unwrap();
     assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
     let mut s = TcpStream::connect(addr).unwrap();
-    let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"submit_result","arguments":data}}).to_string();
+    let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":data}}).to_string();
     write!(s,"POST /{path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     s.read_to_string(&mut response).unwrap();
