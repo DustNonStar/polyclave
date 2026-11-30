@@ -1,3 +1,5 @@
+const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
+
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -923,7 +925,7 @@ impl Hub {
         let store = self.store.clone();
         let (tx, mut rx) = watch::channel(false);
         let handle = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
+            let mut tick = tokio::time::interval(Duration::from_secs(EVOLUTION_INTERVAL_SECS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await;
             loop {

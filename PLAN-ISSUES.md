@@ -525,3 +525,7 @@ An early approval can run concurrently with startup reconciliation (`bins/polycl
 # Resolved detail — ticket budget extension
 
 The Task 3 live-schema change widens the tickets `max_runs` CHECK from 20 to 100 without a schema version bump. The upgrade rebuilds the table while preserving child references and restores the prior foreign-keys setting. A `blocked_on_user` ticket returns to `active` only when its old budget was exhausted (`runs_used >= max_runs`); other blocks remain in place. This resolves the review's schema and status details and preserves the owner's intended budget extension behavior.
+
+## [detail] Task 4 distillation fixture updates
+
+Task 4 authorizes seeding settled Runs in existing tests without changing assertions. `redacts_paths_emails_secrets_and_respects_opt_in` and `applied_evolution_guidance_reflects_apply_and_rollback` in `crates/polyclave-hub/src/evolution.rs`, and `community_submit_route_and_applied_evolution_system_prompt_work` in `bins/polyclaved/src/hub_api/tests.rs`, now seed ten failed Runs. Their prior expectation of a nonempty suggestion is unchanged; each still tests its original redaction or guidance behavior with sufficient history.

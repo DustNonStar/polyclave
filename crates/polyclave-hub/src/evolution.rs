@@ -21,38 +21,38 @@ pub fn local_embedding(text: &str) -> Vec<f32> {
     polyclave_store::local_embedding(text)
 }
 
+pub const EVOLUTION_MIN_SETTLED_RUNS: i64 = 10;
+
 /// Distills versioned evolution suggestions from local SQLite history without
 /// touching host gate code or user global skills.
 pub fn distill_local_suggestions(store: &Store) -> Result<Vec<EvolutionSuggestionDto>> {
-    let (failed_runs, review_runs, verified_memories) = store
+    let (settled, failed_runs, review_runs, verified_memories) = store
         .read(|db| {
-            let failed: i64 =
-                db.query_row("SELECT COUNT(*) FROM runs WHERE status='failed'", [], |r| {
-                    r.get(0)
-                })?;
-            let review: i64 = db.query_row(
-                "SELECT COUNT(*) FROM runs WHERE status='needs_review'",
-                [],
-                |r| r.get(0),
+            let (settled, failed, review): (i64, i64, i64) = db.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(status='failed'), 0), COALESCE(SUM(status='needs_review'), 0)
+                 FROM runs WHERE status IN ('done','failed','needs_review')
+                 AND (NOT EXISTS (SELECT 1 FROM evolution_suggestions)
+                      OR created_at > (SELECT MAX(created_at) FROM evolution_suggestions))",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
             let mems: i64 = db.query_row(
                 "SELECT COUNT(*) FROM memory_items WHERE status='verified'",
                 [],
                 |r| r.get(0),
             )?;
-            Ok((failed, review, mems))
+            Ok((settled, failed, review, mems))
         })
         .map_err(|_| Error::Store)?;
+    if settled < EVOLUTION_MIN_SETTLED_RUNS {
+        return Ok(Vec::new());
+    }
     let mut created = Vec::new();
-    created.push(
+    if failed_runs > 0 || review_runs > 0 {
+        created.push(
         store
             .create_evolution_suggestion(NewEvolutionSuggestion {
                 kind: EvolutionKind::Routing,
-                title: if failed_runs > 0 {
-                    "Prefer conservative vendor fallback after failed runs".into()
-                } else {
-                    "Keep Flash-first routing for low-latency Hub turns".into()
-                },
+                title: "Prefer conservative vendor fallback after failed or reviewed runs".into(),
                 rationale: format!(
                     "Observed {failed_runs} failed runs and {review_runs} runs awaiting review in local SQLite."
                 ),
@@ -65,7 +65,8 @@ pub fn distill_local_suggestions(store: &Store) -> Result<Vec<EvolutionSuggestio
                 supersedes_id: None,
             })
             .map_err(|_| Error::Store)?,
-    );
+      );
+    }
     if verified_memories > 0 {
         created.push(
             store
@@ -420,6 +421,24 @@ mod tests {
     use polyclave_proto::MemoryScope;
     use polyclave_store::stage4::NewLocalSkill;
 
+    fn seed_runs(
+        store: &Store,
+        start: usize,
+        count: usize,
+        status: &'static str,
+        time: &'static str,
+    ) {
+        store.write(move |db| {
+            db.execute_batch("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('evo-profile','Evo','codex_cli','[]','2000'); INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('evo-hub','Hub','hub','/repo','evo-profile','default','2000'); INSERT OR IGNORE INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('evo-ticket','evo-hub','/repo','T','{}','explicit_user','active','2000','2000');")?;
+            for i in start..start + count {
+                let id = format!("evo-{i}");
+                db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES(?1,'Worker','worker','/repo','evo-profile','default',?2)", [&id, time])?;
+                db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES(?1,'evo-ticket','evo-hub',?1,?1,'/repo','codex','do','/mirror','main','sha',?2,?3,?3)", [&id, status, time])?;
+            }
+            Ok(())
+        }).unwrap();
+    }
+
     #[test]
     fn redacts_paths_emails_secrets_and_respects_opt_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -444,6 +463,7 @@ mod tests {
         let draft = build_redacted_community_draft(&store).unwrap();
         assert!(draft.opt_in);
 
+        seed_runs(&store, 0, 10, "failed", "2000");
         let suggestions = distill_local_suggestions(&store).unwrap();
         assert!(!suggestions.is_empty());
 
@@ -485,6 +505,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
+        seed_runs(&store, 0, 10, "failed", "2000");
         let first = distill_if_due(&store).unwrap();
         assert!(!first.is_empty());
         // Does not flood while a Proposed suggestion is pending.
@@ -504,6 +525,34 @@ mod tests {
         assert!(format_applied_evolution_guidance(&store)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn distillation_requires_recent_settled_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("history.sqlite")).unwrap();
+        assert!(distill_local_suggestions(&store).unwrap().is_empty());
+        seed_runs(&store, 0, 9, "done", "2000");
+        assert!(distill_local_suggestions(&store).unwrap().is_empty());
+        seed_runs(&store, 9, 1, "failed", "2000");
+        assert_eq!(
+            distill_local_suggestions(&store).unwrap()[0].kind,
+            EvolutionKind::Routing
+        );
+        seed_runs(&store, 10, 9, "failed", "9999");
+        assert!(distill_local_suggestions(&store).unwrap().is_empty());
+        seed_runs(&store, 19, 1, "needs_review", "9999");
+        assert_eq!(
+            distill_local_suggestions(&store).unwrap()[0].kind,
+            EvolutionKind::Routing
+        );
+
+        let other = Store::open(dir.path().join("done.sqlite")).unwrap();
+        seed_runs(&other, 0, 10, "done", "2000");
+        assert!(distill_local_suggestions(&other)
+            .unwrap()
+            .iter()
+            .all(|s| s.kind != EvolutionKind::Routing));
     }
 
     #[tokio::test]

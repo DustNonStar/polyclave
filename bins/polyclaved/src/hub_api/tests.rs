@@ -3013,6 +3013,15 @@ async fn community_submit_route_and_applied_evolution_system_prompt_work() {
 
     let (_dir, hub, _rx) = test_hub().await;
     let store = hub.store.clone();
+    store.write(|db| {
+        db.execute_batch("INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('evo-profile','Evo','codex_cli','[]','2000'); INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('evo-hub','Hub','hub','/repo','evo-profile','default','2000'); INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('evo-ticket','evo-hub','/repo','T','{}','explicit_user','active','2000','2000');")?;
+        for i in 0..10 {
+            let id = format!("evo-{i}");
+            db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES(?1,'Worker','worker','/repo','evo-profile','default','2000')", [&id])?;
+            db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES(?1,'evo-ticket','evo-hub',?1,?1,'/repo','codex','do','/mirror','main','sha','failed','2000','2000')", [&id])?;
+        }
+        Ok(())
+    }).unwrap();
     let app = crate::routes::router(
         crate::routes::App {
             store: store.clone(),
@@ -5368,4 +5377,8 @@ async fn approve_off_blocked_and_unknown_gate_http_status() {
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::CONFLICT);
+}
+#[test]
+fn evolution_scheduler_interval_is_one_week() {
+    assert_eq!(super::EVOLUTION_INTERVAL_SECS, 604_800);
 }
