@@ -10,7 +10,7 @@ export interface DialogOptions { wide?: boolean; footer?: Node[]; onClose?: () =
 export function openDialog(title: string, body: Node[], opts: DialogOptions = {}): HTMLDialogElement {
   const d = dialog();
   const content = byId('dialog-content');
-  const close = button([icon('close')], () => closeDialog(), 'icon-btn', { 'aria-label': t('dialog.s0') });
+  const close = button([icon('close')], () => closeDialog(), 'icon-btn', { 'aria-label': t('dialog.close') });
   const head = h('header', { class: 'dlg-head' }, h('h2', { text: title, id: 'dialog-title' }), close);
   const nodes: Node[] = [head];
   if (opts.wide) nodes.push(...body);

@@ -21,7 +21,7 @@ export function renderPairingMatrix(payload: string): SVGSVGElement {
     viewBox: `0 0 ${size} ${size}`,
     class: 'qr-svg',
     role: 'img',
-    'aria-label': t('qr.s0'),
+    'aria-label': t('pairing.qrCode'),
     'shape-rendering': 'crispEdges',
   });
   for (let row = 0; row < count; row++) {

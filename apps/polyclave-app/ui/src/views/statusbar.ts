@@ -40,10 +40,10 @@ export function renderStatus(): void {
   if (pauseBtn) {
     pauseBtn.setAttribute('aria-pressed', String(S.pause.paused));
     pauseBtn.dataset.paused = String(S.pause.paused);
-    pauseBtn.textContent = S.pause.paused ? t('statusbar.s0') : t('statusbar.s1');
+    pauseBtn.textContent = S.pause.paused ? t('status.pausedResume') : t('status.pause');
     pauseBtn.title = S.pause.paused
-      ? (S.pause.reason ? t('status.reason', { reason: S.pause.reason }) : t('statusbar.s2'))
-      : t('statusbar.s3');
+      ? (S.pause.reason ? t('status.reason', { reason: S.pause.reason }) : t('status.resumeTitle'))
+      : t('status.pauseTitle');
   }
   const count = (status: string) => S.runs.filter(r => r.status === status).length;
   const thinking = [...S.live.keys()].filter(k => S.sessions.some(s => s.id === k)).length;
@@ -53,10 +53,10 @@ export function renderStatus(): void {
   const countNodes: Node[] = items.map(([tone, n, label]) =>
     h('span', { class: 'count', title: t('status.count', { count: n, label }) }, h('span', { class: 'dot dot--' + tone }), h('b', { text: String(n) }), h('span', { class: 'count-label', text: label })));
   if (S.pause.paused) {
-    countNodes.unshift(h('span', { class: 'pill-tag status-paused', 'data-tone': 'review', text: t('statusbar.s4') }));
+    countNodes.unshift(h('span', { class: 'pill-tag status-paused', 'data-tone': 'review', text: t('status.paused') }));
   }
   if (S.cua.locked) {
-    countNodes.unshift(h('span', { class: 'pill-tag status-cua', 'data-tone': 'review', text: t('statusbar.s5') }));
+    countNodes.unshift(h('span', { class: 'pill-tag status-cua', 'data-tone': 'review', text: t('status.cuaLocked') }));
   }
   byId('counts').replaceChildren(...countNodes);
 

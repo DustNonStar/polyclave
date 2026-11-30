@@ -21,42 +21,42 @@
   <canvas id="aurora" aria-hidden="true"></canvas>
 
   <div id="app" class="workspace" data-pane="chat">
-    <nav class="mobile-nav" aria-label="Workspace areas" data-i18n-aria-label="static.s0">
-      <button type="button" data-pane="work" data-i18n="static.s1">Workspace</button>
-      <button type="button" data-pane="chat" aria-pressed="true" data-i18n="static.s2">Hub</button>
-      <button type="button" data-pane="inspect" data-i18n="static.s3">Inspect</button>
+    <nav class="mobile-nav" aria-label="Workspace areas" data-i18n-aria-label="nav.workspaceAreas">
+      <button type="button" data-pane="work" data-i18n="nav.workspace">Workspace</button>
+      <button type="button" data-pane="chat" aria-pressed="true" data-i18n="nav.hub">Hub</button>
+      <button type="button" data-pane="inspect" data-i18n="nav.inspect">Inspect</button>
     </nav>
 
-    <aside class="navigation" aria-label="Projects and agents" data-i18n-aria-label="static.s4">
+    <aside class="navigation" aria-label="Projects and agents" data-i18n-aria-label="nav.projectsAndAgents">
       <header class="brand">
         <span class="brand-mark" id="brand-mark" aria-hidden="true"></span>
-        <span class="brand-name">Polyclave<small data-i18n="static.s5">Local workspace</small></span>
+        <span class="brand-name">Polyclave<small data-i18n="nav.localWorkspace">Local workspace</small></span>
         <span class="brand-actions">
           <button type="button" id="theme" class="icon-btn" aria-label="Light theme" title="Switch to light theme"></button>
-          <button type="button" id="register" class="icon-btn" aria-label="Register a project" title="Register a project" data-i18n-aria-label="static.s6" data-i18n-title="static.s6"></button>
+          <button type="button" id="register" class="icon-btn" aria-label="Register a project" title="Register a project" data-i18n-aria-label="nav.registerProject" data-i18n-title="nav.registerProject"></button>
         </span>
       </header>
       <div class="nav-primary">
         <button type="button" id="global-hub" class="nav-row nav-row--global">
-          <span class="dot dot--think" aria-hidden="true"></span><span class="nav-row-label" data-i18n="static.s7">Global Hub</span><span class="nav-row-meta" id="global-meta"></span>
+          <span class="dot dot--think" aria-hidden="true"></span><span class="nav-row-label" data-i18n="nav.globalHub">Global Hub</span><span class="nav-row-meta" id="global-meta"></span>
         </button>
         <button type="button" id="needs-you" class="nav-row nav-row--needs">
-          <span class="dot dot--review" aria-hidden="true"></span><span class="nav-row-label" data-i18n="static.s8">Needs you</span><span class="badge" id="needs-count" hidden>0</span>
+          <span class="dot dot--review" aria-hidden="true"></span><span class="nav-row-label" data-i18n="nav.needsYou">Needs you</span><span class="badge" id="needs-count" hidden>0</span>
         </button>
       </div>
-      <div class="nav-section-head"><span data-i18n="static.s9">Projects</span><span id="project-count" class="mono"></span></div>
+      <div class="nav-section-head"><span data-i18n="nav.projects">Projects</span><span id="project-count" class="mono"></span></div>
       <div id="projects" class="project-tree"></div>
       <footer class="nav-footer">
         <button type="button" id="usage" class="nav-row nav-row--settings">Settings · Usage &amp; limits</button>
       </footer>
     </aside>
 
-    <main class="conversation" aria-label="Conversation" data-i18n-aria-label="static.s11">
+    <main class="conversation" aria-label="Conversation" data-i18n-aria-label="conversation.title">
       <header class="conversation-head">
         <div class="crumbs">
           <span class="crumb-project" id="crumb-project">Polyclave</span>
           <span class="crumb-sep" aria-hidden="true">/</span>
-          <h1 id="title" data-i18n="static.s12">Workspace Hub</h1>
+          <h1 id="title" data-i18n="conversation.workspaceHub">Workspace Hub</h1>
           <button type="button" id="ticket-chip" class="ticket-chip" hidden></button>
         </div>
         <div class="head-controls">
@@ -66,10 +66,10 @@
       </header>
 
       <div class="history-scroll" id="history-scroll">
-        <div class="history" id="history" role="log" aria-label="Conversation messages" data-i18n-aria-label="static.s13"></div>
+        <div class="history" id="history" role="log" aria-label="Conversation messages" data-i18n-aria-label="conversation.messages"></div>
         <article class="msg msg--agent msg--live" id="live" hidden>
-          <header class="msg-head"><span class="msg-who" id="live-who" data-i18n="static.s2">Hub</span><span class="msg-state" id="live-state" data-i18n="static.s14">Thinking</span></header>
-          <details class="think-card" id="live-think" hidden open><summary><span class="dot dot--think pulse" aria-hidden="true"></span><span data-i18n="static.s14">Thinking</span></summary><div class="think-body" id="live-reasoning"></div></details>
+          <header class="msg-head"><span class="msg-who" id="live-who" data-i18n="nav.hub">Hub</span><span class="msg-state" id="live-state" data-i18n="conversation.thinking">Thinking</span></header>
+          <details class="think-card" id="live-think" hidden open><summary><span class="dot dot--think pulse" aria-hidden="true"></span><span data-i18n="conversation.thinking">Thinking</span></summary><div class="think-body" id="live-reasoning"></div></details>
           <div id="stream" class="msg-body" aria-live="off"></div>
         </article>
       </div>
@@ -78,48 +78,48 @@
         <div id="notice" class="notice" role="alert" hidden></div>
         <div class="pet-dock">
           <canvas id="pet-stage" aria-hidden="true"></canvas>
-          <span class="pet-caption" id="pet-caption" data-i18n="static.s15">Partners resting</span>
+          <span class="pet-caption" id="pet-caption" data-i18n="conversation.partnersResting">Partners resting</span>
         </div>
         <details id="queued-tray" class="queued-tray" open hidden>
           <summary class="queued-head">
-            <span class="queued-title" data-i18n="static.s16">Queued messages</span>
+            <span class="queued-title" data-i18n="conversation.queuedMessages">Queued messages</span>
             <span class="badge" id="queued-count">0</span>
-            <span class="queued-sub" data-i18n="static.s17">Sends after the current turn finishes</span>
+            <span class="queued-sub" data-i18n="conversation.sendsAfterTurn">Sends after the current turn finishes</span>
           </summary>
           <ul id="queued-list" class="queued-list"></ul>
         </details>
         <form id="compose" class="composer">
           <span class="composer-prism" id="composer-prism" aria-hidden="true"></span>
-          <label class="sr" for="prompt" data-i18n="static.s18">Message</label>
-          <textarea id="prompt" maxlength="16384" rows="2" placeholder="Message the Hub — Enter to send, Shift+Enter for a new line" data-i18n-placeholder="static.s19"></textarea>
+          <label class="sr" for="prompt" data-i18n="conversation.message">Message</label>
+          <textarea id="prompt" maxlength="16384" rows="2" placeholder="Message the Hub — Enter to send, Shift+Enter for a new line" data-i18n-placeholder="conversation.messagePlaceholder"></textarea>
           <div class="toolbar">
             <div class="toolbar-left">
               <button type="button" id="model-pill" class="pill pill--model" aria-haspopup="listbox"></button>
-              <button type="button" id="auto" class="pill pill--auto" aria-pressed="true" data-i18n="static.s20">Auto</button>
-              <button type="button" id="memory-chip" class="pill pill--memory" data-i18n="static.s21">Memory</button>
+              <button type="button" id="auto" class="pill pill--auto" aria-pressed="true" data-i18n="composer.auto">Auto</button>
+              <button type="button" id="memory-chip" class="pill pill--memory" data-i18n="composer.memory">Memory</button>
             </div>
             <div class="toolbar-right">
-              <span class="vial-wrap" id="vial-wrap" title="Context window" data-i18n-title="static.s22"><canvas id="composer-vial" aria-hidden="true"></canvas><small id="vial-label">— / 512K</small></span>
-              <button type="button" id="cancel" class="stop" aria-label="Stop turn" data-i18n-aria-label="static.s23" hidden></button>
-              <button type="submit" class="send" id="send" aria-label="Send message" data-i18n-aria-label="static.s24"></button>
+              <span class="vial-wrap" id="vial-wrap" title="Context window" data-i18n-title="composer.contextWindow"><canvas id="composer-vial" aria-hidden="true"></canvas><small id="vial-label">— / 512K</small></span>
+              <button type="button" id="cancel" class="stop" aria-label="Stop turn" data-i18n-aria-label="composer.stopTurn" hidden></button>
+              <button type="submit" class="send" id="send" aria-label="Send message" data-i18n-aria-label="composer.sendMessage"></button>
             </div>
           </div>
         </form>
       </footer>
     </main>
 
-    <aside class="inspector" aria-label="Inspector" data-i18n-aria-label="static.s25">
-      <div id="inspect-tabs" class="tabs" role="tablist" aria-label="Inspector tabs" data-i18n-aria-label="static.s26"></div>
+    <aside class="inspector" aria-label="Inspector" data-i18n-aria-label="inspector.title">
+      <div id="inspect-tabs" class="tabs" role="tablist" aria-label="Inspector tabs" data-i18n-aria-label="inspector.tabs"></div>
       <div id="inspect" class="inspect-panel" role="tabpanel" tabindex="0"></div>
     </aside>
 
     <footer class="statusbar">
       <div class="status-left">
         <span class="conn" id="conn-dot" data-state="connecting" aria-hidden="true"></span>
-        <span id="connection" role="status" data-i18n="static.s27">Connecting to local daemon</span>
+        <span id="connection" role="status" data-i18n="connection.connecting">Connecting to local daemon</span>
         <span class="counts" id="counts"></span>
       </div>
-      <div id="quota" class="quota" aria-label="Provider quotas" data-i18n-aria-label="static.s28"></div>
+      <div id="quota" class="quota" aria-label="Provider quotas" data-i18n-aria-label="status.providerQuotas"></div>
     </footer>
   </div>
 

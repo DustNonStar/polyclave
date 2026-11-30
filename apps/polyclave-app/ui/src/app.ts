@@ -27,8 +27,8 @@ function setTheme(light: boolean): void {
   try { localStorage.setItem('pc-theme', light ? 'light' : 'dark'); } catch { /* storage unavailable */ }
   const b = byId('theme');
   setIcon(b, light ? 'moon' : 'sun');
-  b.setAttribute('aria-label', light ? t('app.s0') : t('app.s1'));
-  b.title = light ? t('app.s2') : t('app.s3');
+  b.setAttribute('aria-label', light ? t('theme.dark') : t('theme.light'));
+  b.title = light ? t('theme.switchToDark') : t('theme.switchToLight');
 }
 let storedTheme: string | null = null;
 try { storedTheme = localStorage.getItem('pc-theme'); } catch { /* ignore */ }
@@ -74,7 +74,7 @@ const act: Actions = {
     clearTimeout(noticeTimer);
     noticeTimer = window.setTimeout(() => { n.hidden = true; }, tone === 'error' ? 8000 : 3200);
   },
-  problem(e) { act.tell(e instanceof Error ? e.message : t('app.s4')); },
+  problem(e) { act.tell(e instanceof Error ? e.message : t('app.operationIncomplete')); },
   refresh: () => sync(),
 };
 
@@ -158,14 +158,14 @@ async function frame(f: Frame): Promise<void> {
     if (id === S.selected) renderLive();
     if (!S.live.size) document.dispatchEvent(new Event(reviewing ? 'pc-review' : 'pc-idle'));
     renderSidebar(act); renderStatus();
-    if (e.message.success === false && id === S.selected) act.tell(t('app.s5'));
+    if (e.message.success === false && id === S.selected) act.tell(t('app.turnIncomplete'));
     queueSync();
   }
 }
 
 /* ---------- static controls ---------- */
 setIcon(byId('register'), 'plus');
-setIcon(byId('usage'), 'gear', t('app.settings'));
+setIcon(byId('usage'), 'gear', t('settings.usageAndLimits'));
 byId('global-hub').prepend(icon('globe', 'ic--sm'));
 byId('global-hub').querySelector('.dot')?.remove();
 setIcon(byId('send'), 'send');
@@ -186,7 +186,7 @@ byId('needs-you').addEventListener('click', () => {
   if (firstCouncil) { S.activeCouncil = firstCouncil.id; S.reviewView = 'council'; act.setPanel('Review'); return; }
   const firstGate = attentionPrGates()[0];
   if (firstGate) { S.activePrGate = firstGate.id; S.reviewView = 'pr_gates'; act.setPanel('Review'); return; }
-  act.tell(t('app.s6'), 'info');
+  act.tell(t('app.nothingToReview'), 'info');
 });
 byId('pause-toggle').addEventListener('click', () => {
   const b = byId<HTMLButtonElement>('pause-toggle');
@@ -194,7 +194,7 @@ byId('pause-toggle').addEventListener('click', () => {
   const op = S.pause.paused ? api.resume() : api.pause('Paused from Polyclave UI');
   void op.then(state => {
     S.pause = state;
-    act.tell(state.paused ? t('app.s7') : t('app.s8'), 'info');
+    act.tell(state.paused ? t('app.hostPaused') : t('app.hostResumed'), 'info');
     return sync();
   }).catch(act.problem).finally(() => { b.disabled = false; });
 });
@@ -208,8 +208,8 @@ byId('auto').addEventListener('click', () => {
   const b = byId('auto');
   const on = b.getAttribute('aria-pressed') !== 'true';
   b.setAttribute('aria-pressed', String(on));
-  b.textContent = on ? t('app.auto') : t('app.s9');
-  b.title = on ? t('app.s10') : t('app.s11');
+  b.textContent = on ? t('composer.auto') : t('composer.manual');
+  b.title = on ? t('composer.autoTitle') : t('composer.manualTitle');
 });
 
 const prompt = byId<HTMLTextAreaElement>('prompt');
@@ -223,7 +223,7 @@ byId('compose').addEventListener('submit', e => {
   const text = prompt.value.trim();
   const s = selectedSession();
   if (!text || !s || S.global) return;
-  if (!S.connection) { act.tell(t('app.s12')); return; }
+  if (!S.connection) { act.tell(t('connection.connectFirst')); return; }
   void api.send(s.id, text).then(() => {
     if (prompt.value.trim() === text) { prompt.value = ''; grow(); }
     if (!S.live.has(s.id)) { S.live.set(s.id, { text: '', reasoning: '' }); renderLive(); }
@@ -232,7 +232,7 @@ byId('compose').addEventListener('submit', e => {
   }).catch(act.problem);
 });
 byId('cancel').addEventListener('click', () => {
-  if (S.selected) void api.cancelTurn(S.selected).then(() => act.tell(t('app.s13'), 'info')).catch(act.problem);
+  if (S.selected) void api.cancelTurn(S.selected).then(() => act.tell(t('conversation.stoppingTurn'), 'info')).catch(act.problem);
 });
 
 mountModelSelect(o => {
@@ -241,7 +241,7 @@ mountModelSelect(o => {
   void api.switchProfile(s.id, o.profile.id, o.model).then(() => { act.tell(t('app.model', { model: o.label }), 'info'); return sync(); }).catch(act.problem);
 });
 
-function setConnectionText(key: 'app.s14' | 'app.s15' | 'app.s16' | 'app.s17'): void {
+function setConnectionText(key: 'connection.credentialRejected' | 'connection.unreachable' | 'connection.connected' | 'connection.disconnected'): void {
   const connection = byId('connection');
   connection.dataset.i18n = key;
   connection.textContent = t(key);
@@ -252,11 +252,11 @@ applyStaticI18n();
 onLangChange(() => {
   applyStaticI18n();
   setTheme(document.documentElement.dataset.theme === 'light');
-  setIcon(byId('usage'), 'gear', t('app.settings'));
+  setIcon(byId('usage'), 'gear', t('settings.usageAndLimits'));
   const auto = byId('auto');
   const on = auto.getAttribute('aria-pressed') === 'true';
-  auto.textContent = on ? t('app.auto') : t('app.s9');
-  auto.title = on ? t('app.s10') : t('app.s11');
+  auto.textContent = on ? t('composer.auto') : t('composer.manual');
+  auto.title = on ? t('composer.autoTitle') : t('composer.manualTitle');
   act.rerender();
   if (byId<HTMLDialogElement>('modal').open && document.getElementById('set-language')) {
     const main = document.querySelector<HTMLElement>('.settings-main');
@@ -282,14 +282,14 @@ async function recoverAuth(): Promise<boolean> {
   const next = await reconnect().catch(() => null);
   const changed = next !== null && (S.connection === null || next.bearer !== S.connection.bearer || next.origin !== S.connection.origin);
   if (!next || !changed) {
-    setConnectionText('app.s14');
+    setConnectionText('connection.credentialRejected');
     renderStatus(); tokenDialog(act);
     return false;
   }
   S.connection = next;
-  try { await sync(); } catch { setConnectionText('app.s15'); renderStatus(); return false; }
+  try { await sync(); } catch { setConnectionText('connection.unreachable'); renderStatus(); return false; }
   S.online = true;
-  setConnectionText('app.s16');
+  setConnectionText('connection.connected');
   renderStatus(); renderSidebar(act);
   return true;
 }
@@ -308,15 +308,15 @@ function startFollow(): void {
 void (async () => {
   try { S.connection = await bootstrap(); } catch (e) { act.problem(e); }
   if (!S.connection) {
-    setConnectionText('app.s17');
+    setConnectionText('connection.disconnected');
     renderStatus(); tokenDialog(act); return;
   }
   try { await sync(); } catch (e) {
     if (e instanceof Unauthorized && await recoverAuth()) { startFollow(); return; }
-    setConnectionText('app.s15'); act.problem(e); renderStatus(); return;
+    setConnectionText('connection.unreachable'); act.problem(e); renderStatus(); return;
   }
   S.online = true;
-  setConnectionText('app.s16');
+  setConnectionText('connection.connected');
   renderStatus(); renderSidebar(act);
   startFollow();
 })();

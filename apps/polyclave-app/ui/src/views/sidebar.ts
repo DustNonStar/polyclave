@@ -18,10 +18,10 @@ export function renderSidebar(act: Actions): void {
   const count = byId('needs-count');
   count.hidden = waitingTotal === 0;
   count.textContent = String(waitingTotal);
-  byId('needs-you').setAttribute('aria-label', waitingTotal ? t('sidebar.needs', { count: waitingTotal }) : t('static.s8'));
+  byId('needs-you').setAttribute('aria-label', waitingTotal ? t('sidebar.needs', { count: waitingTotal }) : t('nav.needsYou'));
   byId('global-hub').setAttribute('aria-pressed', String(S.global));
   const running = S.runs.filter(r => r.status === 'running').length;
-  byId('global-meta').textContent = running ? t('sidebar.running', { count: running }) : hubSessions().length ? t('sidebar.s0') : '';
+  byId('global-meta').textContent = running ? t('sidebar.running', { count: running }) : hubSessions().length ? t('sidebar.allProjects') : '';
 
   const tree = byId('projects');
   const projects = new Map<string, typeof S.sessions>();
@@ -34,7 +34,7 @@ export function renderSidebar(act: Actions): void {
   withFocusPreserved(tree, () => {
     tree.replaceChildren();
     if (!projects.size) {
-      tree.append(h('p', { class: 'tree-empty', text: S.online ? t('sidebar.s1') : t('sidebar.s2') }));
+      tree.append(h('p', { class: 'tree-empty', text: S.online ? t('sidebar.noProjects') : t('sidebar.projectsDisconnected') }));
       return;
     }
     for (const [repo, sessions] of projects) {
@@ -60,8 +60,8 @@ export function renderSidebar(act: Actions): void {
         },
         h('span', { class: 'dot ' + (streaming ? 'dot--think pulse' : 'dot--idle') }),
         h('span', { class: 't-title', text: s.name }),
-        h('span', { class: 't-meta', text: streaming ? t('sidebar.s3') : s.role === 'manager' ? t('sidebar.s4') : 'Hub' }),
-        h('span', { class: 't-sub', text: s.profile_id === 'builtin-hub' ? t('sidebar.s5') : s.provider_model }));
+        h('span', { class: 't-meta', text: streaming ? t('conversation.thinking') : s.role === 'manager' ? t('sidebar.advisor') : 'Hub' }),
+        h('span', { class: 't-sub', text: s.profile_id === 'builtin-hub' ? t('model.localHub') : s.provider_model }));
         body.append(b);
         for (const r of runs.filter(x => x.hub_session_id === s.id).slice(-8).reverse()) {
           const tone = runTone(r.status);
