@@ -503,3 +503,15 @@ The reviewer authorized updating the R1 worker test to expect that subdirectory 
 ## [detail] Startup reconciliation racing with early approval
 
 An early approval can run concurrently with startup reconciliation (`bins/polyclaved/src/hub_api.rs:804`). This is safe for a given gate: `approve_pr_gate` takes the process-wide per-gate `auto_merge_locks` before changing the ledger or consulting GitHub (`crates/polyclave-hub/src/pr_gate.rs:1519`), and `reconcile_auto_merge` takes the same lock and re-reads the gate before acting (`crates/polyclave-hub/src/pr_gate.rs:1794`). The registry maps each gate ID to one mutex (`crates/polyclave-hub/src/pr_gate.rs:775`). Reconciliation's initial list can omit a newly armed gate; that approval handles its own remote operation and leaves uncertain outcomes for later reconciliation. No change to `pr_gate.rs` is recommended.
+
+## [detail, resolved] Task 1 risk input is the mandate, not the changed files
+
+1. Task 1 applies the risk rule to req.touched_paths, but bins/polyclaved/src/hub_api.rs:1312 sets that field to mandate_paths.
+2. The field contains authorized globs rather than actual changes, so a ** mandate hides sensitive and large diffs. This was an overlooked assumption.
+3. The lead chose the actual base-to-head mirror diff, failing closed if it cannot be read.
+
+## [detail, open] Task 1 existing admission test contradicts the corrected risk input
+
+1. crates/polyclave-hub/src/pr_gate.rs:2013 test host_and_caller_high_risk_require_two_different_vendor_reviewers sets req.touched_paths to .github/workflows/check.yml and expects ReviewerVendor with one reviewer. Its good_head_sha fixture changes only src/lib.rs from the base (pr_gate.rs:2254-2258). The requested rule admits one reviewer for that ordinary real diff, contradicting the assertion.
+2. The test encoded the same mistaken assumption about the mandate. The Task 1 hard rules forbid changing an existing test unless the work list authorizes it by name; the fix request does not authorize changing this admission test.
+3. Recommended: authorize updating this named admission test to make a real .github/workflows/check.yml commit, preserving its reviewer assertions and caller-high-risk case. Implementation and new tests remain undone pending authorization.
