@@ -56,11 +56,11 @@
         <div class="crumbs">
           <span class="crumb-project" id="crumb-project">Polyclave</span>
           <span class="crumb-sep" aria-hidden="true">/</span>
-          <h1 id="title" data-i18n="conversation.workspaceHub">Workspace Hub</h1>
+          <h1 id="title">Workspace Hub</h1>
           <button type="button" id="ticket-chip" class="ticket-chip" hidden></button>
         </div>
         <div class="head-controls">
-          <button type="button" id="pause-toggle" class="pill pill--pause" aria-pressed="false" title="Pause all dispatches and auto-merges">Pause</button>
+          <button type="button" id="pause-toggle" class="pill pill--pause" aria-pressed="false" title="Pause all dispatches and auto-merges" data-i18n="status.pause" data-i18n-title="status.pauseTitle">Pause</button>
           <div id="provider" class="model-select"></div>
         </div>
       </header>
@@ -68,7 +68,7 @@
       <div class="history-scroll" id="history-scroll">
         <div class="history" id="history" role="log" aria-label="Conversation messages" data-i18n-aria-label="conversation.messages"></div>
         <article class="msg msg--agent msg--live" id="live" hidden>
-          <header class="msg-head"><span class="msg-who" id="live-who" data-i18n="nav.hub">Hub</span><span class="msg-state" id="live-state" data-i18n="conversation.thinking">Thinking</span></header>
+          <header class="msg-head"><span class="msg-who" id="live-who" data-i18n="nav.hub">Hub</span><span class="msg-state" id="live-state">Thinking</span></header>
           <details class="think-card" id="live-think" hidden open><summary><span class="dot dot--think pulse" aria-hidden="true"></span><span data-i18n="conversation.thinking">Thinking</span></summary><div class="think-body" id="live-reasoning"></div></details>
           <div id="stream" class="msg-body" aria-live="off"></div>
         </article>
@@ -78,7 +78,7 @@
         <div id="notice" class="notice" role="alert" hidden></div>
         <div class="pet-dock">
           <canvas id="pet-stage" aria-hidden="true"></canvas>
-          <span class="pet-caption" id="pet-caption" data-i18n="conversation.partnersResting">Partners resting</span>
+          <span class="pet-caption" id="pet-caption">Partners resting</span>
         </div>
         <details id="queued-tray" class="queued-tray" open hidden>
           <summary class="queued-head">
@@ -90,13 +90,12 @@
         </details>
         <form id="compose" class="composer">
           <span class="composer-prism" id="composer-prism" aria-hidden="true"></span>
-          <label class="sr" for="prompt" data-i18n="conversation.message">Message</label>
           <textarea id="prompt" maxlength="16384" rows="2" placeholder="Message the Hub — Enter to send, Shift+Enter for a new line" data-i18n-placeholder="conversation.messagePlaceholder"></textarea>
           <div class="toolbar">
             <div class="toolbar-left">
               <button type="button" id="model-pill" class="pill pill--model" aria-haspopup="listbox"></button>
-              <button type="button" id="auto" class="pill pill--auto" aria-pressed="true" data-i18n="composer.auto">Auto</button>
-              <button type="button" id="memory-chip" class="pill pill--memory" data-i18n="composer.memory">Memory</button>
+              <button type="button" id="auto" class="pill pill--auto" aria-pressed="true">Auto</button>
+              <button type="button" id="memory-chip" class="pill pill--memory">Memory</button>
             </div>
             <div class="toolbar-right">
               <span class="vial-wrap" id="vial-wrap" title="Context window" data-i18n-title="composer.contextWindow"><canvas id="composer-vial" aria-hidden="true"></canvas><small id="vial-label">— / 512K</small></span>

@@ -249,6 +249,7 @@ function setConnectionText(key: 'connection.credentialRejected' | 'connection.un
 
 /* ---------- start ---------- */
 applyStaticI18n();
+byId('auto').textContent = t('composer.auto');
 onLangChange(() => {
   applyStaticI18n();
   setTheme(document.documentElement.dataset.theme === 'light');

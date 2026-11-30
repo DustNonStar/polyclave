@@ -60,7 +60,7 @@ export function renderSidebar(act: Actions): void {
         },
         h('span', { class: 'dot ' + (streaming ? 'dot--think pulse' : 'dot--idle') }),
         h('span', { class: 't-title', text: s.name }),
-        h('span', { class: 't-meta', text: streaming ? t('conversation.thinking') : s.role === 'manager' ? t('sidebar.advisor') : 'Hub' }),
+        h('span', { class: 't-meta', text: streaming ? t('conversation.thinking') : s.role === 'manager' ? t('sidebar.advisor') : t('nav.hub') }),
         h('span', { class: 't-sub', text: s.profile_id === 'builtin-hub' ? t('model.localHub') : s.provider_model }));
         body.append(b);
         for (const r of runs.filter(x => x.hub_session_id === s.id).slice(-8).reverse()) {
@@ -71,7 +71,8 @@ export function renderSidebar(act: Actions): void {
           },
           h('span', { class: 'dot dot--' + (tone === 'run' ? 'run' : tone === 'review' ? 'review' : tone === 'done' ? 'done' : tone === 'fail' ? 'fail' : 'idle') }),
           h('span', { class: 't-title', text: r.instructions.split('\n')[0]?.slice(0, 80) || r.id }),
-          h('span', { class: 't-meta', 'data-tone': tone, text: ({ pending: t('sidebar.queued'), running: t('sidebar.run'), needs_review: t('sidebar.review'), interrupted: t('sidebar.interrupted'), done: t('sidebar.verified'), failed: t('sidebar.failed') } as Record<string, string>)[r.status] ?? runLabel(r.status) }),
+          // Keep these status labels aligned with runLabel in state/store.ts.
+          h('span', { class: 't-meta', 'data-tone': tone, text: ({ pending: t('sidebar.runStatus.pending'), running: t('sidebar.runStatus.running'), needs_review: t('sidebar.runStatus.needs_review'), interrupted: t('sidebar.runStatus.interrupted'), done: t('sidebar.runStatus.done'), failed: t('sidebar.runStatus.failed') } as Record<string, string>)[r.status] ?? runLabel(r.status) }),
           h('span', { class: 't-sub', text: r.id + ' · ' + r.vendor + (r.model ? ' · ' + r.model : '') })));
         }
       }
