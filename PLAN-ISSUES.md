@@ -1,11 +1,5 @@
 # Plan issues
 
-## [detail, resolved] P0 batch 4 Part 3a — retired temporary escalation test
-
-- The lead explicitly authorized replacement of `designated_merger_escalates_before_push_and_snapshots_login` in `crates/polyclave-hub/src/pr_gate.rs`: it asserted the temporary `designated_merger_unavailable` behavior from Task 1.
-- Task 3 now opens the gate and waits for the merger, so that assertion no longer describes the intended behavior; this is a planned transition, not a new design assumption.
-- The replacement verifies the reviewer request, approval comment, idempotence, and absence of merge and auto-merge calls.
-
 ## [detail, resolved] 2026-11-30 batch 3 Part 1a — authorized review plan test changes
 
 - `reviewer_sees_the_whole_two_commit_pr_range` (`crates/polyclave-hub/src/pr_gate.rs:4641`): the old complete-diff commit count and SHA assertions now read `ReviewPlan.commits`, and the patch assertions read the chunk text; the same two commits and both patches remain required.
@@ -740,3 +734,20 @@ Batch 3 Hard rule 1 standing authorization: added `merger_login: None` to existi
 - `pr_gate_review_mode_round_trips` (`crates/polyclave-proto/src/lib.rs:121`).
 - `gate_preparation_uses_stored_policy_and_preserves_existing_snapshot` (`bins/polyclaved/src/hub_api/tests.rs:610`).
 - `full_pr_gate_disposable_worktree_crash_safe_automerge_and_pause_revocation`, `scope_violation_bounces_once_then_escalates_on_second_violation`, `gate_pushes_the_verified_head_sha_not_a_side_ref`, `unverified_revise_result_escalates_instead_of_reaching_review`, `out_of_scope_revise_escalates_with_a_hub_notice_and_pushes_nothing`, and `unverified_scope_bounce_result_escalates_without_push` (`crates/polyclave-hub/src/pr_gate.rs:3012` and following). The shared `range_request` test fixture also supplies `None` (`crates/polyclave-hub/src/pr_gate.rs:4866`).
+
+## [detail, resolved] P0 batch 4 Part 3a — retired temporary escalation test
+
+- The lead explicitly authorized replacement of `designated_merger_escalates_before_push_and_snapshots_login` in `crates/polyclave-hub/src/pr_gate.rs`: it asserted the temporary `designated_merger_unavailable` behavior from Task 1.
+- Task 3 now opens the gate and waits for the merger, so that assertion no longer describes the intended behavior; this is a planned transition, not a new design assumption.
+- The replacement verifies the reviewer request, approval comment, idempotence, and absence of merge and auto-merge calls.
+
+## [detail, resolved] P0 batch 4 — schema for the awaiting-merger state, and one batch-internal test setup
+
+1. **What happened.** The first Part 3a Run stopped with a correct blocked report. The `pr_gates` status CHECK (`crates/polyclave-store/src/stage2.rs`) rejected `awaiting_merger`. The existing in-place rebuild predates `review_mode`, `scm_policy` and `merger_login`, so it would have dropped them.
+2. **Decision.** The lead commit `fix(store): rebuild pr_gates for the awaiting-merger state and keep every column`:
+   - the column additions run first, then the rebuild, which runs when the live CHECK lacks `awaiting_merger`;
+   - the rebuild copies every column by name;
+   - new test: `pr_gates_gains_the_awaiting_merger_state_and_keeps_every_column`.
+
+   The older rebuild test still passes, and `user_version` is unchanged. The same commit percent-encodes branch names in the GitHub protection and rules paths (Task 2 review F1).
+3. **Test setup.** Part 3a correctly made designated-merger gates use the bot account, so `prepare_pr_gate_run` now needs a configured SCM client. `repository_override_defaults_and_local_fallback` (`bins/polyclaved/src/hub_api/tests.rs`, added in Part 1b of this batch) installs the mock SCM client before calling it. No assertion changed.

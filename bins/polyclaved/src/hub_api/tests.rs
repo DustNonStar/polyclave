@@ -481,6 +481,12 @@ async fn repository_override_defaults_and_local_fallback() {
         reviewers: None,
         review_mode: Some(ReviewMode::Off),
     };
+    // A designated merger works through the bot account, so the gate needs a
+    // configured SCM client (Part 3a); before it, this path needed none.
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
     let (request, _, _) = hub.prepare_pr_gate_run(inputs).ok().unwrap();
     assert_eq!(request.scm_policy, ScmPolicy::DesignatedMerger);
     assert_eq!(request.merger_login.as_deref(), Some("reviewer"));
