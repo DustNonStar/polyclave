@@ -77,6 +77,7 @@ cargo build --locked -p polyclaved -p polyclave-app
   cargo run --locked -p polyclaved
   ```
 - **Or desktop shell**: run `target/debug/polyclave-app`. It probes port `4310` and spawns the sibling `polyclaved` binary if none is running (closing the window keeps the daemon alive).
+- **macOS, after every build**: run `scripts/dev-sign-macos.sh` before starting the daemon. It signs `target/debug/polyclaved` with a stable local certificate, so a Keychain "Always Allow" (Claude and GitHub tokens) survives rebuilds instead of prompting again.
 
 ## Supported Agents & Platforms
 

@@ -77,6 +77,7 @@ cargo build --locked -p polyclaved -p polyclave-app
   cargo run --locked -p polyclaved
   ```
 - **或启动桌面壳**：运行 `target/debug/polyclave-app`。它会自动探测 `4310` 端口；若未运行，则拉起同目录下的 `polyclaved`（关闭窗口不会停止后台守护进程）。
+- **macOS 每次构建后**：启动守护进程前先运行 `scripts/dev-sign-macos.sh`。它用一张固定的本地证书给 `target/debug/polyclaved` 签名，钥匙串里点过的“始终允许”（Claude、GitHub token）在重新编译后依然有效，不会反复弹窗。
 
 ## 支持的 Agent 与平台
 
