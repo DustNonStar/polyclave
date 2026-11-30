@@ -39,6 +39,8 @@ pub enum Error {
     Store,
     #[error("requested action is outside the registered scope")]
     Policy,
+    #[error("reviewer vendor must differ from the author vendor")]
+    ReviewerVendor,
     #[error("the destination branch is not this gate's to publish")]
     Publish,
 }

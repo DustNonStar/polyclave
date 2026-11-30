@@ -660,24 +660,8 @@ fn normalize_reviewer_model(model: &str) -> String {
     }
 }
 
-fn is_distinct_reviewer(
-    spec: &ReviewerSpec,
-    author_vendor: Vendor,
-    author_model: Option<&str>,
-    author_effort: Option<ReasoningEffort>,
-) -> bool {
-    if spec.vendor != author_vendor {
-        return true;
-    }
-    let spec_model = spec.model.trim();
-    let distinct_model = !spec_model.is_empty()
-        && spec_model != "default"
-        && author_model.is_some_and(|am| {
-            let am = am.trim();
-            !am.is_empty() && am != "default" && am != spec_model
-        });
-    let distinct_effort = spec.reasoning_effort.is_some() && spec.reasoning_effort != author_effort;
-    distinct_model || distinct_effort
+fn is_distinct_reviewer(spec: &ReviewerSpec, author_vendor: Vendor) -> bool {
+    spec.vendor != author_vendor
 }
 
 pub(crate) fn redact_case_insensitive(text: &str, needle: &str) -> String {
@@ -814,7 +798,7 @@ pub fn admit_pr_gate(
         return Err(Error::Policy);
     }
 
-    let (author_vendor, author_model, author_effort) = lookup_author_launch(store, &req.run_id)?;
+    let (author_vendor, _, _) = lookup_author_launch(store, &req.run_id)?;
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
     let selected_reviewers: Vec<ReviewerSpec> = if mode == ReviewMode::Off {
         Vec::new()
@@ -844,19 +828,11 @@ pub fn admit_pr_gate(
         }
         let selected: Vec<ReviewerSpec> = match mode {
             ReviewMode::DailyHeterogeneous => {
-                let mut distinct: Vec<ReviewerSpec> = configured
+                let distinct: Vec<ReviewerSpec> = configured
                     .iter()
-                    .filter(|r| {
-                        is_distinct_reviewer(
-                            r,
-                            author_vendor,
-                            author_model.as_deref(),
-                            author_effort,
-                        )
-                    })
+                    .filter(|r| is_distinct_reviewer(r, author_vendor))
                     .cloned()
                     .collect();
-                distinct.sort_by_key(|r| u8::from(r.vendor == author_vendor));
                 distinct
                     .into_iter()
                     .take(if req.is_high_risk { 2 } else { 1 })
@@ -864,16 +840,13 @@ pub fn admit_pr_gate(
             }
             _ => configured,
         };
-        if req.is_high_risk {
-            if selected.len() < 2 || !selected.iter().any(|r| r.vendor != author_vendor) {
-                return Err(Error::Policy);
-            }
-        } else if selected.is_empty()
-            || !selected.iter().any(|r| {
-                is_distinct_reviewer(r, author_vendor, author_model.as_deref(), author_effort)
-            })
+        if selected
+            .iter()
+            .filter(|r| is_distinct_reviewer(r, author_vendor))
+            .count()
+            < if req.is_high_risk { 2 } else { 1 }
         {
-            return Err(Error::Policy);
+            return Err(Error::ReviewerVendor);
         }
         selected
     };
@@ -4878,10 +4851,10 @@ mod tests {
             }];
             assert!(matches!(
                 admit_pr_gate(&fix.store, &identical),
-                Err(Error::Policy)
+                Err(Error::ReviewerVendor)
             ));
 
-            // Different reasoning_effort on the same vendor is admitted as a single seat for non-high-risk.
+            // Different reasoning effort does not make a same-vendor reviewer distinct.
             let mut distinct_effort = range_request(&fix, &fix.good_head_sha, "feat/same-effort");
             distinct_effort.review_mode = Some(mode);
             distinct_effort.reviewers = vec![ReviewerSpec {
@@ -4889,12 +4862,13 @@ mod tests {
                 model: "default".into(),
                 reasoning_effort: Some(ReasoningEffort::Xhigh),
             }];
-            let (_gate, selected) = admit_pr_gate(&fix.store, &distinct_effort).unwrap();
-            assert_eq!(selected.len(), 1);
-            assert_eq!(selected[0].reasoning_effort, Some(ReasoningEffort::Xhigh));
+            assert!(matches!(
+                admit_pr_gate(&fix.store, &distinct_effort),
+                Err(Error::ReviewerVendor)
+            ));
         }
 
-        // High-risk still requires >= 2 reviewers with at least one heterogeneous vendor.
+        // High-risk requires two different-vendor reviewers.
         let fix = setup_git_and_store();
         let mut high_risk = range_request(&fix, &fix.good_head_sha, "feat/high-risk-same");
         high_risk.is_high_risk = true;
@@ -4913,8 +4887,62 @@ mod tests {
         ];
         assert!(matches!(
             admit_pr_gate(&fix.store, &high_risk),
-            Err(Error::Policy)
+            Err(Error::ReviewerVendor)
         ));
+    }
+    #[test]
+    fn cross_vendor_admission_requires_enough_different_vendor_seats() {
+        for mode in [
+            ReviewMode::DailyHeterogeneous,
+            ReviewMode::TokenSaverBlind,
+            ReviewMode::MilestoneCrossReview,
+        ] {
+            for (vendors, high_risk, admitted) in [
+                (vec![Vendor::Codex], false, false),
+                (vec![Vendor::Claude], false, true),
+                (vec![Vendor::Codex, Vendor::Codex], false, false),
+                (vec![Vendor::Codex, Vendor::Claude], false, true),
+                (vec![Vendor::Codex, Vendor::Claude], true, false),
+                (vec![Vendor::Claude, Vendor::Agy], true, true),
+            ] {
+                let fix = setup_git_and_store();
+                let mut req = range_request(&fix, &fix.good_head_sha, "feat/vendor-test");
+                req.review_mode = Some(mode);
+                req.is_high_risk = high_risk;
+                req.reviewers = vendors
+                    .into_iter()
+                    .map(|vendor| ReviewerSpec {
+                        vendor,
+                        model: "different-model".into(),
+                        reasoning_effort: Some(ReasoningEffort::Xhigh),
+                    })
+                    .collect();
+                let result = admit_pr_gate(&fix.store, &req);
+                if admitted {
+                    let (_, selected) = result.unwrap();
+                    if mode == ReviewMode::DailyHeterogeneous {
+                        assert!(selected.iter().all(|r| r.vendor != Vendor::Codex));
+                    }
+                } else {
+                    assert!(
+                        matches!(result, Err(Error::ReviewerVendor)),
+                        "mode {mode:?}, high risk {high_risk}"
+                    );
+                }
+            }
+            let fix = setup_git_and_store();
+            let mut req = range_request(&fix, &fix.good_head_sha, "feat/model-only");
+            req.review_mode = Some(mode);
+            req.reviewers = vec![ReviewerSpec {
+                vendor: Vendor::Codex,
+                model: "different-model".into(),
+                reasoning_effort: None,
+            }];
+            assert!(matches!(
+                admit_pr_gate(&fix.store, &req),
+                Err(Error::ReviewerVendor)
+            ));
+        }
     }
     struct RevisionSeatReviewer {
         calls: AtomicUsize,

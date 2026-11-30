@@ -712,6 +712,11 @@ const MAX_PAGE_DIFF_BYTES: usize = 65_536;
 /// rather than an opaque 500.
 fn map_page_err(err: super::Error) -> HttpError {
     match err {
+        super::Error::ReviewerVendor => HttpError(
+            StatusCode::CONFLICT,
+            "policy",
+            "reviewer vendor must differ from the author vendor",
+        ),
         super::Error::Policy => HttpError(
             StatusCode::CONFLICT,
             "policy",

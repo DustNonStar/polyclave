@@ -476,13 +476,17 @@ Codex's sandbox excluded `/tmp` and `$TMPDIR` and set no `TMPDIR`, so heredocs, 
 
 The reviewer authorized updating the R1 worker test to expect that subdirectory and assert that the staging root itself is not writable. The test still asserts the exact writable-roots list and that it excludes the staging root, so the bare staging repository's refs, objects, config and hooks are not granted; it checks the arguments only and does not run a real sandbox. Follow-up (defence in depth, from the Sonnet review): share one temp-dir helper between the Codex and Claude adapters and reject a pre-existing `polyclave-tmp` whose mode or owner is not private.
 
-## [detail] Startup reconciliation racing with early approval
-
-An early approval can run concurrently with startup reconciliation (`bins/polyclaved/src/hub_api.rs:804`). This is safe for a given gate: `approve_pr_gate` takes the process-wide per-gate `auto_merge_locks` before changing the ledger or consulting GitHub (`crates/polyclave-hub/src/pr_gate.rs:1519`), and `reconcile_auto_merge` takes the same lock and re-reads the gate before acting (`crates/polyclave-hub/src/pr_gate.rs:1794`). The registry maps each gate ID to one mutex (`crates/polyclave-hub/src/pr_gate.rs:775`). Reconciliation's initial list can omit a newly armed gate; that approval handles its own remote operation and leaves uncertain outcomes for later reconciliation. No change to `pr_gate.rs` is recommended.
-
-## [detail] P0 batch 1 Task 3: policy refusal cannot carry the required specific reason
+## [detail, resolved] P0 batch 1 Task 3: policy refusal cannot carry the required specific reason
 
 1. Task 3 requires a reviewer-vendor refusal to be `Error::Policy` and to name the reason `reviewer vendor must differ from the author vendor`. `crates/polyclave-hub/src/lib.rs:41` defines `Policy` as a unit variant shared by unrelated failures. `bins/polyclaved/src/hub_api/http.rs:715` maps every such error to `The host refused this operation`. The named existing test must match `Err(Error::Policy)`.
 2. A unit variant carries no information distinguishing this refusal from other policy refusals. Giving every policy refusal the vendor message would misreport unrelated errors; changing the variant would break the required pattern and other existing tests. This exposes an overlooked error-interface assumption.
 3. Recommended: authorize a dedicated policy error variant with the required message and authorize the named test to match it; alternatively specify contextual error mapping that preserves `Error::Policy` without mislabeling unrelated failures.
 4. Stopped before implementation as the work list requires for a code conflict. Task 3 and its tests remain undone.
+
+**Reviewer resolution:** Add `Error::ReviewerVendor` for insufficient different-vendor reviewers or seats, leaving other policy refusals unchanged. Map it to the same HTTP status as `Error::Policy` and surface `reviewer vendor must differ from the author vendor` through HTTP and Hub tools. The named test may change both same-vendor expectations to the new variant; other affected tests may change only the matched variant or, where the sole reviewer fixture is same-vendor, that reviewer vendor.
+
+**Existing test changed:** `identical_vendor_model_effort_is_rejected_but_distinct_effort_is_admitted_for_non_high_risk`, `crates/polyclave-hub/src/pr_gate.rs:4837`: the identical and high-risk same-vendor refusals change from `Error::Policy` to `Error::ReviewerVendor`; the distinct-effort same-vendor request changes from successful admission with one seat to `Error::ReviewerVendor`. The test still checks all three modes and the high-risk refusal; the revised assertion enforces the owner decision.
+
+## [detail] Startup reconciliation racing with early approval
+
+An early approval can run concurrently with startup reconciliation (`bins/polyclaved/src/hub_api.rs:804`). This is safe for a given gate: `approve_pr_gate` takes the process-wide per-gate `auto_merge_locks` before changing the ledger or consulting GitHub (`crates/polyclave-hub/src/pr_gate.rs:1519`), and `reconcile_auto_merge` takes the same lock and re-reads the gate before acting (`crates/polyclave-hub/src/pr_gate.rs:1794`). The registry maps each gate ID to one mutex (`crates/polyclave-hub/src/pr_gate.rs:775`). Reconciliation's initial list can omit a newly armed gate; that approval handles its own remote operation and leaves uncertain outcomes for later reconciliation. No change to `pr_gate.rs` is recommended.
