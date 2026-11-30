@@ -2091,3 +2091,67 @@ Cleanup:
 - The daemon is running from the rebuilt, signed `main` build.
 - The CI watchers were stopped, and the gate worktrees and old local `polyclave/r*` branches were removed with the user's approval.
 - Scratch repositories remain under `/tmp/polyclave-hc/`.
+
+## 2026-11-30 — P0 batch 4: protected-branch mode per repository (lead: Claude, via Polyclave)
+
+Commits: see `git log` for this merge. There are 15 commits:
+- Codex Worker parts 1a, 1b, 2, 3a, 3b, 4, 5, the Task 4 review fix and 6;
+- lead commits:
+  - the Task 1 review fix;
+  - the `pr_gates` rebuild for `awaiting_merger`, which keeps every column, plus branch-path encoding;
+  - the Part 1b test setup;
+  - `DESIGN.md` in the Task 5 commit;
+  - the checkbox layout fix;
+  - the native confirm note;
+  - the phone-width test fix.
+
+Tests:
+- Host gate at the branch head: fmt, clippy, protocol and tsc pass, and the build succeeds. Workspace: 375 passed, 0 failed, including the Seatbelt tests. Browser: 31 passed, plus the new `repo-scm-settings.mjs`, which passes but prints no "ok" line.
+- Existing tests changed only under the standing struct-literal authorization, or as recorded in `PLAN-ISSUES.md`:
+  - the retired temporary escalation test;
+  - the batch-internal Part 1b test setup;
+  - the new Task 6 case at phone width.
+- Native macOS and Windows CI: see the merge.
+
+Reviews (`claude-sonnet-5-5`, `docs/superpowers/reviews/2026-11-30-p0-batch4/`):
+- **Task 1:** approve with nits. F1 is fixed.
+- **Task 2:** approve with nits. The F1 branch encoding is fixed.
+- **Task 3:** approve with nits. No path can merge or arm auto-merge in designated-merger mode. N2 and N3 are fixed in Task 6.
+- **Task 4:** revise. Fixed.
+- **Task 5:** approve with nits.
+- **Task 6:** reviewed by the lead.
+
+What changed:
+- **Per-repository protected-branch mode** (`/api/settings/repo-scm`):
+  - `second_account` runs as `Strict`;
+  - `designated_merger` takes a login and runs as the new `ScmPolicy::DesignatedMerger`.
+  - It cannot be saved on without a choice, and the global policy cannot be `designated_merger`.
+  - Slug lookups are case-insensitive.
+  - One `effective_scm_policy` feeds both the defaults route and gate preparation.
+- **Single-account preflight.** It reads classic protection and branch rules; a 403 means unknown. When an approving review is required, it fails before any push with the text naming protected-branch mode. Approval adds a `REVIEW_REQUIRED` backstop.
+- **Designated merger:**
+  - the preflight checks the merger's write permission and that the merger is a different account;
+  - push, PR and `COMMENT` review, then a review request to the merger;
+  - a person's approval posts one comment and sets `awaiting_merger`. A PR that is no longer open is refused;
+  - Polyclave never merges;
+  - the observer records `merged` only at the reviewed head. A merge before host approval escalates as `merged_without_host_approval`, and a close escalates as `closed_by_merger`;
+  - a second gate is refused while one awaits its merger.
+- **Apply protection on GitHub.** A person-confirmed route that is not reachable from MCP. It PATCHes only the review count, keeping a higher one. It refuses protection without reviews, refuses on a free plan with the plan text, and refuses an invalid branch.
+- **Schema.** `pr_gates` is rebuilt in place to accept `awaiting_merger`, keeping every column and every review. `user_version` is unchanged.
+- **UI:**
+  - a Repository merge settings section;
+  - the gate dialog names the merge mode;
+  - the `awaiting_merger` card;
+  - the local result branch label.
+- **Batch 3 follow-ups:**
+  - re-approving a merged GitHub gate returns 200;
+  - a policy PUT keeps `auto_gate_on_done` when the field is omitted;
+  - no `.expect("local slug")`;
+  - the dialog's in-flight marker is per Run, with a 15 s expiry.
+
+Hand check (`handcheck/p0-batch4/`, fake API):
+- **`item5-desktop-settings-repo-merge.jpg` and `item5-phone-settings-repo-merge.jpg`:** a saved designated merger `alice` with the branch field and the protection button, and a new card with the checkbox on its label's row.
+- **`item5-*-awaiting-merger.jpg`:** "awaiting merger" with "Waiting for alice to merge on GitHub" and the PR link, and no approve button.
+- **`measurements.md`:** no overflow at 1440 or 375.
+
+Verified only with fakes: GitHub protection and rules reads, the designated-merger review request, comment and observer cases, and applying protection. The batch-end live check (Task 7) follows the merge.

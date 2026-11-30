@@ -755,3 +755,34 @@ Batch 3 Hard rule 1 standing authorization: added `merger_login: None` to existi
 ## [detail, recorded] P0 batch 4 Part 3b — neutral test literal additions
 
 Under the standing authorization, existing `PrState` literals in `bins/polyclaved/src/hub_api/tests.rs` and `crates/polyclave-hub/src/pr_gate.rs` gain `merged_by: None`. Their assertions and expected behavior are unchanged.
+
+## [detail, resolved] P0 batch 4 — lead decisions while running Tasks 1–6
+
+- **Task 1 review F1 (important).** The global review policy accepted `designated_merger` with no login, which is the "on but unconfigured" state that decision 16 rules out. Lead commit `fix(hub): keep the designated merger per repository and tighten setting checks`:
+  - the global PUT refuses it with 400 "a designated merger is set per repository";
+  - the store refuses an inconsistent mode;
+  - slugs use GitHub's characters only.
+- **Task 4 review (revise).** Codex commit `fix(hub): validate the branch and never overwrite protection without reviews`, as the lead decided:
+  - **Branch names:** checked by `valid_branch_name` in both the route and the client. Traversal, empty or dot segments, a leading `-`, control characters and git-forbidden characters are refused.
+  - **Protection without reviews:** classic protection that has no review section is refused with 409 and is never PATCHed or replaced, because a PUT would reset the existing checks.
+  - **Approval count:** a higher existing count is kept.
+  - **403 handling:** only a message containing "upgrade" counts as the plan case.
+- **Task 5 blocked report.** The implementation Ticket's `allowed_paths` left out `DESIGN.md`. This was the lead's oversight. The lead amended the Worker's commit to include the `DESIGN.md` entry (AGENTS.md's same-commit rule), and fixed a tsc error in the same commit: `null` in the dialog's node list.
+- **Hand check.** The repository-merge checkbox was stretched across the card by the global input style. Fixed in `fix(ui): keep the protected-branch checkbox on its label's row`.
+- **Task 6 test.** The new second-Run case clicked a sidebar run that the 375 px layout keeps behind the Workspace tab. Fixed in `test(ui): open the workspace tab before picking a run at phone width`, which changes only that new case.
+- **Task 6 review.** The lead reviewed Task 6 directly, and the host gates are green. It had no separate reviewer Run.
+
+## [detail, open] P0 batch 4 — review nits left for a later batch
+
+- **Native confirm.** The "apply protection" confirmation uses the native `confirm`. This is recorded as an exception in `DESIGN.md`; replace it with the Second Tap pattern.
+- **`awaiting_merger` attention.** An `awaiting_merger` gate is not in "Needs you". This is consistent with having no approve button; reconsider it with the next UI batch.
+- **Gate dialog text:**
+  - the `local_only` policy line repeats the field label;
+  - there is no policy line on a re-run;
+  - the reduced-opacity read-only field may miss text contrast.
+- **`repo-scm-settings.mjs`.** It prints no "ok" line. It does not assert the error text, the hint, the apply result, or the gate dialog's policy line.
+- **Task 3:**
+  - **N1:** a comment followed by a status failure can post a second comment on retry;
+  - **N5:** an observer escalation can be overwritten by a still-running review;
+  - **N6:** a PR closed while still `Reviewing` is not escalated for any policy.
+- **Hub refusals without a reason.** A Ticket over the 20-Run limit is refused with the generic "Could not create ticket in the current state". So are other Hub and HTTP refusals; give each its reason.
