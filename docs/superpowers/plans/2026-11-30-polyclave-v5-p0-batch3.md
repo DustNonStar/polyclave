@@ -242,6 +242,12 @@ Task 4 is done in two parts from the start, because whole-Task Runs repeatedly s
   - The one-time Hub notice.
   - `auto_gate_on_done` (stored, default `false`, at most one gate per Run, restart-safe). Regenerate `proto.ts`.
   - Only the UI literal changes that the new proto field forces may touch UI files in this part, for example the default `ReviewPolicyDto` in `apps/polyclave-app/ui/src/state/store.ts`.
+  - **Strict policy with a missing or non-GitHub origin** (lead decision of 2026-11-30, the Worker's option 1):
+    - The defaults route returns `repo_slug: null`, so the field is `Option<String>`.
+    - Gate preparation still needs an explicit `repo_slug` in that case and keeps the existing `repo_slug is required` refusal.
+    - `auto_gate_on_done` does not start a gate.
+    - The Hub notice says that the strict policy needs a GitHub origin.
+    - Task 3's `publish_origin` escalation is unchanged.
 - **Part 4b — commit `feat(ui): pre-fill the pr gate dialog from the host defaults`. Base: Part 4a.** Task 4 Do item 5 and the browser test.
 
 ## Task 4 — Default gate entry when a Run is `done`
