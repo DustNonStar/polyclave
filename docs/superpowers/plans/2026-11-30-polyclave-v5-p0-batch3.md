@@ -177,6 +177,26 @@ Parts 1a and 2a run in parallel from `main`. After they are verified, Parts 1b a
     - a head that moved after review is refused.
   - The observer starts with only the bot token.
 
+## Task 3 split (lead decision of 2026-11-30)
+
+Two whole-Task Runs stopped without changing code. Task 3 is therefore done in two parts, and each part implements its items in full with their tests.
+
+**Facts the parts rely on:**
+- When a Run settles `done`, `MirrorManager::sync_done` (`crates/polyclave-core/src/mirror.rs:453`, called from `runs.rs:749`) already fetches the verified tip into `refs/heads/polyclave/<runId>` in the user's repository. That branch exists before any gate runs.
+- `Hub::pr_gate_deps` (`bins/polyclaved/src/hub_api.rs:977`) refuses with `Error::Credential` when no SCM client is configured.
+
+**Part 3a — commit `feat(hub): run the pr gate locally for repositories without github`:** Do items 1, 2, 3 and 5, with their tests.
+- When the effective policy is `LocalOnly` (stored, or the `SingleAccount` fallback on a `Missing` / `NotGitHub` origin), gate preparation and `pr_gate_deps` must not need GitHub credentials.
+- Use a host-internal `ScmClient` stub (`LocalOnlyScm`) that returns an error from every method. The local flow never calls it, and a test asserts it recorded zero calls.
+- Remove the interim `local_only_unavailable` escalation; it is replaced by the local flow.
+- Until Part 3b, approving a local gate returns 409 `local gate approval is not available yet`.
+
+**Part 3b — commit `feat(hub): approve a local pr gate into its result branch`. Base: Part 3a.** Do item 4, with its tests.
+- Approval fast-forwards `refs/heads/polyclave/<runId>` in the user's repository to the gate's verified head with a non-forced fetch from the mirror. Add a `MirrorManager` method beside `sync_done` that uses the same `with_repo` and validation pattern, and the same fetch, without `+`.
+- If the branch already points at the head, approval is idempotent and succeeds.
+- If the branch's current tip is not an ancestor of the head, approval returns 409 and changes nothing.
+- It never touches the base branch, `HEAD`, the index or the working tree.
+
 ## Task 3 — Local-only PR Gate for repositories without a GitHub remote
 
 - **Commit:** `feat(hub): run the pr gate locally for repositories without github`
