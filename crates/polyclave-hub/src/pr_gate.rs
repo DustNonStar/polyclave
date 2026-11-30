@@ -24,23 +24,31 @@ use std::{
 
 const MAX_REVISE_ROUNDS: u32 = 3;
 
-/// Largest full-range review diff (stat, commit list and patch) a reviewer is
-/// given. A larger change is never truncated for review: the gate escalates it
-/// to a human, because an `approve` on a partial diff would approve code no
-/// reviewer read, and a forced `revise` would only spend revise rounds on a
-/// size problem the Worker cannot fix by addressing review comments.
-pub const MAX_REVIEW_DIFF_BYTES: usize = 24_576;
+pub const REVIEW_CHUNK_BYTES: usize = 48_000;
+pub const MAX_REVIEW_CHUNKS: usize = 24;
 
-/// The whole PR range `base..head` prepared for a reviewer.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ReviewDiff {
-    Complete { text: String, commits: usize },
-    TooLarge { bytes: usize },
+pub struct ReviewFile {
+    pub path: String,
+    pub excluded: Option<&'static str>,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewChunk {
+    pub index: usize,
+    pub files: Vec<String>,
+    pub text: String,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewPlan {
+    pub commits: String,
+    pub stat: String,
+    pub files: Vec<ReviewFile>,
+    pub chunks: Vec<ReviewChunk>,
+    pub too_large: bool,
 }
 
-/// Renders the full PR range `base..head` (commit list, stat and patch) from
-/// `repo`, or reports that it exceeds [`MAX_REVIEW_DIFF_BYTES`].
-pub fn review_diff(repo: &Path, base: &str, head: &str) -> Result<ReviewDiff> {
+/// Prepare a complete range, excluding generated, lock, and binary content.
+pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
     if !is_full_oid(base) || !is_full_oid(head) {
         return Err(Error::Policy);
     }
@@ -56,28 +64,174 @@ pub fn review_diff(repo: &Path, base: &str, head: &str) -> Result<ReviewDiff> {
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    let log = run(&["log", "--no-decorate", "--format=%H %s", &range, "--"])?;
-    let commits = log.lines().filter(|l| !l.trim().is_empty()).count();
-    let patch = run(&[
+    let commits = run(&["log", "--no-decorate", "--format=%H %s", &range, "--"])?;
+    let stat = run(&[
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--stat",
-        "--patch",
         base,
         head,
         "--",
     ])?;
-    let text = format!("Commits ({commits}):\n{log}\n{patch}");
-    if text.len() > MAX_REVIEW_DIFF_BYTES {
-        return Ok(ReviewDiff::TooLarge { bytes: text.len() });
+    let names = run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-z",
+        "--name-status",
+        "--no-renames",
+        base,
+        head,
+        "--",
+    ])?;
+    let nums = run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-z",
+        "--numstat",
+        "--no-renames",
+        base,
+        head,
+        "--",
+    ])?;
+    let binary: std::collections::HashSet<&str> = nums
+        .split('\0')
+        .filter_map(|s| s.strip_prefix("-\t-\t"))
+        .collect();
+    let mut fields = names.split('\0');
+    let mut files = Vec::new();
+    let mut chunks: Vec<ReviewChunk> = Vec::new();
+    while let Some(status) = fields.next() {
+        if status.is_empty() {
+            break;
+        }
+        let path = fields.next().ok_or(Error::Policy)?;
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let excluded = if [
+            "Cargo.lock",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "npm-shrinkwrap.json",
+        ]
+        .contains(&name)
+        {
+            Some("lockfile")
+        } else if path.split('/').any(|part| part == "generated") {
+            Some("generated")
+        } else if binary.contains(path) {
+            Some("binary")
+        } else {
+            None
+        };
+        files.push(ReviewFile {
+            path: path.to_owned(),
+            excluded,
+        });
+        if excluded.is_some() {
+            continue;
+        }
+        let literal_path = format!(":(literal){path}");
+        let patch = run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base,
+            head,
+            "--",
+            &literal_path,
+        ])?;
+        let parts = split_review_patch(&patch);
+        let count = parts.len();
+        for (i, part) in parts.into_iter().enumerate() {
+            let label = if count > 1 {
+                format!("{path} (part {}/{count})", i + 1)
+            } else {
+                path.to_owned()
+            };
+            if chunks
+                .last()
+                .is_none_or(|chunk| chunk.text.len() + part.len() > REVIEW_CHUNK_BYTES)
+            {
+                chunks.push(ReviewChunk {
+                    index: chunks.len() + 1,
+                    files: Vec::new(),
+                    text: String::new(),
+                });
+            }
+            let chunk = chunks.last_mut().expect("chunk exists");
+            chunk.files.push(label);
+            chunk.text.push_str(&part);
+        }
     }
-    Ok(ReviewDiff::Complete { text, commits })
+    let too_large = chunks.len() > MAX_REVIEW_CHUNKS;
+    Ok(ReviewPlan {
+        commits,
+        stat,
+        files,
+        chunks,
+        too_large,
+    })
+}
+
+fn split_review_patch(patch: &str) -> Vec<String> {
+    if patch.len() <= REVIEW_CHUNK_BYTES {
+        return vec![patch.to_owned()];
+    }
+    // Group hunks first; split oversized hunks on lines or UTF-8 boundaries.
+    let mut units = Vec::new();
+    let mut unit = String::new();
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("@@") && !unit.is_empty() {
+            units.push(std::mem::take(&mut unit));
+        }
+        unit.push_str(line);
+    }
+    if !unit.is_empty() {
+        units.push(unit);
+    }
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    for unit in units {
+        if unit.len() <= REVIEW_CHUNK_BYTES {
+            if current.len() + unit.len() > REVIEW_CHUNK_BYTES {
+                parts.push(std::mem::take(&mut current));
+            }
+            current.push_str(&unit);
+            continue;
+        }
+        for line in unit.split_inclusive('\n') {
+            let mut rest = line;
+            while !rest.is_empty() {
+                if current.len() + rest.len() <= REVIEW_CHUNK_BYTES {
+                    current.push_str(rest);
+                    break;
+                }
+                if !current.is_empty() {
+                    parts.push(std::mem::take(&mut current));
+                    continue;
+                }
+                let mut end = REVIEW_CHUNK_BYTES;
+                while !rest.is_char_boundary(end) {
+                    end -= 1;
+                }
+                parts.push(rest[..end].to_owned());
+                rest = &rest[end..];
+            }
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
 }
 
 /// The same range, read for a page instead of a reviewer.
 ///
-/// Unlike [`review_diff`] this does not refuse an oversized change: it returns the
+/// Unlike [`review_plan`] this does not refuse an oversized change: it returns the
 /// first `max_bytes` and reports `truncated`, so the approval card can never show a
 /// partial diff as if it were the whole one.
 pub fn diff_capped(
@@ -729,16 +883,17 @@ fn reviewable_diff(
     base_sha: &str,
     head_sha: &str,
 ) -> Result<Option<PrGateDto>> {
-    let ReviewDiff::TooLarge { bytes } = review_diff(mirror, base_sha, head_sha)? else {
+    let plan = review_plan(mirror, base_sha, head_sha)?;
+    if !plan.too_large {
         return Ok(None);
-    };
+    }
     escalate(
         deps,
         &gate.id,
         hub_session_id,
         "diff_too_large",
         &format!(
-            "the PR diff {base_sha}..{head_sha} is {bytes} bytes, over the {MAX_REVIEW_DIFF_BYTES}-byte review limit; a human must review it, so nothing was pushed and no PR was opened"
+            "the PR diff {base_sha}..{head_sha} has {} chunks, over the {MAX_REVIEW_CHUNKS}-chunk review limit; a human must review it, so nothing was pushed and no PR was opened", plan.chunks.len()
         ),
     )
     .map(Some)
@@ -1161,15 +1316,17 @@ pub async fn execute_admitted_pr_gate(
 
     // Before anything leaves this machine, the range must be one a reviewer may
     // read in full.
-    if let Some(escalated) = reviewable_diff(
-        deps,
-        &gate,
-        req.hub_session_id.as_deref(),
-        &req.mirror_path,
-        &req.base_sha,
-        &current_head,
-    )? {
-        return Ok(escalated);
+    if req.review_mode != Some(ReviewMode::Off) {
+        if let Some(escalated) = reviewable_diff(
+            deps,
+            &gate,
+            req.hub_session_id.as_deref(),
+            &req.mirror_path,
+            &req.base_sha,
+            &current_head,
+        )? {
+            return Ok(escalated);
+        }
     }
 
     // Push exactly the R1-verified SHA from the authoritative mirror, then
@@ -4362,7 +4519,7 @@ mod tests {
     }
 
     struct RangeReviewer {
-        seen: Mutex<Vec<(ReviewWorktreeRequest, ReviewDiff)>>,
+        seen: Mutex<Vec<(ReviewWorktreeRequest, ReviewPlan)>>,
     }
     impl ReviewerExecutor for RangeReviewer {
         fn check_available(&self, _spec: &ReviewerSpec) -> Result<()> {
@@ -4373,7 +4530,7 @@ mod tests {
             req: ReviewWorktreeRequest,
         ) -> BoxFuture<'a, Result<ReviewOutcome>> {
             Box::pin(async move {
-                let diff = review_diff(&req.worktree_path, &req.base_sha, &req.head_sha)?;
+                let diff = review_plan(&req.worktree_path, &req.base_sha, &req.head_sha)?;
                 self.seen.lock().unwrap().push((req, diff));
                 Ok(ReviewOutcome {
                     verdict: ReviewVerdict::Approve,
@@ -4407,22 +4564,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn review_plan_chunks_files_and_excludes_generated_lock_and_binary() {
+        let fix = setup_git_and_store();
+        let work = fix._dir.path().join("work");
+        git(&work, &["checkout", "main"]);
+        std::fs::create_dir_all(work.join("src/generated")).unwrap();
+        std::fs::write(work.join("src/a.rs"), "a".repeat(30_000)).unwrap();
+        std::fs::write(work.join("src/b.rs"), "b".repeat(30_000)).unwrap();
+        std::fs::write(work.join("src/Cargo.lock"), "lock secret").unwrap();
+        std::fs::write(work.join("src/generated/out"), "generated secret").unwrap();
+        std::fs::write(work.join("src/binary"), b"\0binary secret").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "review files"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &["push", fix.mirror.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let plan = review_plan(&fix.mirror, &fix.base_sha, &head).unwrap();
+        assert_eq!(plan.chunks.len(), 2);
+        for path in ["src/a.rs", "src/b.rs"] {
+            assert!(plan
+                .chunks
+                .iter()
+                .any(|c| c.files.iter().any(|f| f == path)));
+        }
+        for (path, reason) in [
+            ("src/Cargo.lock", "lockfile"),
+            ("src/generated/out", "generated"),
+            ("src/binary", "binary"),
+        ] {
+            assert!(plan
+                .files
+                .iter()
+                .any(|f| f.path == path && f.excluded == Some(reason)));
+        }
+        let text = plan
+            .chunks
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<String>();
+        assert!(
+            !text.contains("lock secret")
+                && !text.contains("generated secret")
+                && !text.contains("binary secret")
+        );
+    }
+
+    #[test]
+    fn review_plan_splits_long_utf8_line_without_losing_bytes() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/long.rs", &format!("{}\n", "界".repeat(40_000)));
+        let plan = review_plan(&fix.mirror, &fix.base_sha, &head).unwrap();
+        let parts: Vec<_> = plan
+            .chunks
+            .iter()
+            .filter(|c| c.files.iter().any(|f| f.starts_with("src/long.rs (part ")))
+            .collect();
+        assert!(parts.len() >= 3);
+        assert!(parts.iter().all(|c| c.text.len() <= REVIEW_CHUNK_BYTES));
+        let joined = parts.iter().map(|c| c.text.as_str()).collect::<String>();
+        assert!(joined.contains(&"界".repeat(40_000)));
+        for (i, chunk) in parts.iter().enumerate() {
+            assert!(chunk
+                .files
+                .contains(&format!("src/long.rs (part {}/{})", i + 1, parts.len())));
+        }
+        let original = format!("{}\n", "界".repeat(40_000));
+        let split = split_review_patch(&original);
+        assert!(split.iter().all(|part| part.len() <= REVIEW_CHUNK_BYTES));
+        assert_eq!(split.concat(), original);
+    }
+
     #[tokio::test]
     async fn reviewer_sees_the_whole_two_commit_pr_range() {
         let fix = setup_git_and_store();
         let head = extend_good_head(&fix, "src/two.rs", "pub fn two() {}\n");
 
         // The helper covers both commits; `git show <head>` would miss src/lib.rs.
-        let ReviewDiff::Complete { text, commits } =
-            review_diff(&fix.mirror, &fix.base_sha, &head).unwrap()
-        else {
-            panic!("small range must be complete");
-        };
-        assert_eq!(commits, 2);
-        assert!(text.contains(&fix.good_head_sha) && text.contains(&head));
+        let plan = review_plan(&fix.mirror, &fix.base_sha, &head).unwrap();
+        assert_eq!(plan.commits.lines().count(), 2);
+        assert!(plan.commits.contains(&fix.good_head_sha) && plan.commits.contains(&head));
+        let text = &plan.chunks[0].text;
         assert!(text.contains("src/lib.rs") && text.contains("src/two.rs"));
         assert!(text.contains("pub fn base() -> i32 { 1 }") && text.contains("pub fn two()"));
-        assert!(review_diff(&fix.mirror, &fix.base_sha[..12], &head).is_err());
+        assert!(review_plan(&fix.mirror, &fix.base_sha[..12], &head).is_err());
 
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
@@ -4454,13 +4681,7 @@ mod tests {
         assert_eq!(seen[0].0.base_sha, fix.base_sha);
         assert_eq!(seen[0].0.head_sha, head);
         // Inside the disposable worktree the reviewer got the same full range.
-        assert_eq!(
-            seen[0].1,
-            ReviewDiff::Complete {
-                text: text.clone(),
-                commits: 2
-            }
-        );
+        assert_eq!(seen[0].1, plan);
         assert_eq!(gh.enable_auto_merge_calls.lock().unwrap()[0].1, head);
         server.abort();
     }
@@ -4468,13 +4689,16 @@ mod tests {
     #[tokio::test]
     async fn oversized_pr_range_escalates_instead_of_a_truncated_review() {
         let fix = setup_git_and_store();
-        let big: String = (0..MAX_REVIEW_DIFF_BYTES / 16)
+        let big: String = (0..(MAX_REVIEW_CHUNKS + 2) * REVIEW_CHUNK_BYTES / 16)
             .map(|i| format!("// line {i:08}\n"))
             .collect();
         let head = extend_good_head(&fix, "src/big.rs", &big);
         assert!(matches!(
-            review_diff(&fix.mirror, &fix.base_sha, &head).unwrap(),
-            ReviewDiff::TooLarge { bytes } if bytes > MAX_REVIEW_DIFF_BYTES
+            review_plan(&fix.mirror, &fix.base_sha, &head).unwrap(),
+            ReviewPlan {
+                too_large: true,
+                ..
+            }
         ));
 
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
@@ -4540,13 +4764,16 @@ mod tests {
     #[tokio::test]
     async fn oversized_pr_range_escalates_before_the_push_and_opens_no_pr() {
         let fix = setup_git_and_store();
-        let big: String = (0..MAX_REVIEW_DIFF_BYTES / 16)
+        let big: String = (0..(MAX_REVIEW_CHUNKS + 2) * REVIEW_CHUNK_BYTES / 16)
             .map(|i| format!("// line {i:08}\n"))
             .collect();
         let head = extend_good_head(&fix, "src/big.rs", &big);
         assert!(matches!(
-            review_diff(&fix.mirror, &fix.base_sha, &head).unwrap(),
-            ReviewDiff::TooLarge { bytes } if bytes > MAX_REVIEW_DIFF_BYTES
+            review_plan(&fix.mirror, &fix.base_sha, &head).unwrap(),
+            ReviewPlan {
+                too_large: true,
+                ..
+            }
         ));
 
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
@@ -4579,6 +4806,48 @@ mod tests {
         assert_eq!(gate.pr_number, None);
         assert!(gh.submitted_reviews.lock().unwrap().is_empty());
         assert!(gh.enable_auto_merge_calls.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn review_off_pushes_even_when_range_exceeds_chunk_limit() {
+        let fix = setup_git_and_store();
+        let big: String = (0..(MAX_REVIEW_CHUNKS + 2) * REVIEW_CHUNK_BYTES / 16)
+            .map(|i| format!("// line {i:08}\n"))
+            .collect();
+        let head = extend_good_head(&fix, "src/big.rs", &big);
+        assert!(
+            review_plan(&fix.mirror, &fix.base_sha, &head)
+                .unwrap()
+                .too_large
+        );
+        let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
+        let scm = Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            )
+            .unwrap(),
+        );
+        let pusher = Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm,
+            reviewer: Arc::new(RangeReviewer {
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: pusher.clone(),
+        };
+        let mut request = range_request(&fix, &head, "feat/off-big");
+        request.review_mode = Some(ReviewMode::Off);
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(!pusher.pushed.lock().unwrap().is_empty());
+        assert!(gate.pr_number.is_some());
+        assert!(gh.submitted_reviews.lock().unwrap().is_empty());
         server.abort();
     }
 

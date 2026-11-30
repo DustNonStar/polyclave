@@ -15,10 +15,9 @@ use polyclave_hub::{
     council::CouncilParticipant,
     curation::MemoryCurator,
     pr_gate::{
-        admit_pr_gate, execute_admitted_pr_gate, pause_all as pr_gate_pause_all, review_diff,
-        GitMirrorPusher, MirrorPusher, PrGateDeps, ReviewDiff, ReviewOutcome,
-        ReviewWorktreeRequest, ReviewerExecutor, ReviewerSpec, RunPrGateRequest,
-        WorkerReviseExecutor,
+        admit_pr_gate, execute_admitted_pr_gate, pause_all as pr_gate_pause_all, review_plan,
+        GitMirrorPusher, MirrorPusher, PrGateDeps, ReviewOutcome, ReviewWorktreeRequest,
+        ReviewerExecutor, ReviewerSpec, RunPrGateRequest, WorkerReviseExecutor,
     },
     provider::{
         assemble, restore_api_history, ChatMessage, HubModelProvider, HubReply, HubRequest,
@@ -426,20 +425,38 @@ impl ReviewerExecutor for HostReviewerExecutor {
             // The whole PR range, never one commit and never a truncated diff:
             // the gate escalates an oversized range before review, and this
             // refuses one too rather than let a partial diff be approved.
-            let (diff, commits) =
-                match spawn_blocking(move || review_diff(&worktree, &base_sha, &head_sha))
-                    .await
-                    .map_err(|_| Error::NotStarted)??
-                {
-                    ReviewDiff::Complete { text, commits } => (text, commits),
-                    ReviewDiff::TooLarge { .. } => return Err(Error::Limit),
-                };
+            let plan = spawn_blocking(move || review_plan(&worktree, &base_sha, &head_sha))
+                .await
+                .map_err(|_| Error::NotStarted)??;
+            if plan.too_large {
+                return Err(Error::Limit);
+            }
+            let commits = plan.commits.lines().count();
+            let excluded = plan
+                .files
+                .iter()
+                .filter_map(|file| {
+                    file.excluded
+                        .map(|reason| format!("{}: {reason}", file.path))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let diff = format!(
+                "Commits:\n{}\n{}\nExcluded files:\n{}\n{}",
+                plan.commits,
+                plan.stat,
+                excluded,
+                plan.chunks
+                    .iter()
+                    .map(|chunk| chunk.text.as_str())
+                    .collect::<String>()
+            );
 
             let provider = self.resolve_provider(req.vendor, &req.worktree_path)?;
             let (tx, _) = broadcast::channel(64);
             let prompt = format!(
                 "Review PR #{} ({}): the whole change from base {} to head {} ({} commit(s)). \
-                 The diff below is complete and untruncated.\n\
+                 The reviewable patches below are complete and untruncated; exclusions are listed.\n\
                  Return ONLY valid JSON: {{\"verdict\":\"approve\"|\"revise\",\"comments\":\"...\"}}.\n\n\
                  Diff:\n{}",
                 req.pr_number, req.repo_slug, req.base_sha, req.head_sha, commits, diff

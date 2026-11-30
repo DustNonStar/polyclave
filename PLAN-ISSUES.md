@@ -1,5 +1,11 @@
 # Plan issues
 
+## [detail, resolved] 2026-11-30 batch 3 Part 1a — authorized review plan test changes
+
+- `reviewer_sees_the_whole_two_commit_pr_range` (`crates/polyclave-hub/src/pr_gate.rs:4641`): the old complete-diff commit count and SHA assertions now read `ReviewPlan.commits`, and the patch assertions read the chunk text; the same two commits and both patches remain required.
+- `oversized_pr_range_escalates_instead_of_a_truncated_review` (`crates/polyclave-hub/src/pr_gate.rs:4690`) and `oversized_pr_range_escalates_before_the_push_and_opens_no_pr` (`crates/polyclave-hub/src/pr_gate.rs:4765`): the old byte-cap fixture and `ReviewDiff::TooLarge` expectation now produce more than 24 chunks and assert `ReviewPlan.too_large`. The escalation and no-push/no-PR assertions are unchanged.
+- `RangeReviewer` (`crates/polyclave-hub/src/pr_gate.rs:4521`) stores the direct successor `ReviewPlan` instead of `ReviewDiff`, under the standing authorization; it still captures the complete range for the first test.
+
 ## [detail, resolved] 2026-11-26 page review fixes, item 2 — a third existing test resolves a run of a frozen session
 
 Item 2 of `docs/superpowers/plans/2026-11-26-page-review-fixes.md` makes `Runs.resolve` throw `FrozenError` when the run's session is frozen ("before any other check"), and HTTP map it to `409`. It names exactly two existing tests that "resolve before unfreezing and must swap those two steps", with "no other change": `tests/milestone.spec.ts` (the `resolve … allow_retry` then `unfreeze` case, near line 601) and `tests/recovery.spec.ts` (near line 564, `runs.resolve(… 'allow_retry' …)` before `store.unfreezeSession`). The session rules for this work also say the only allowed change to an existing test is those two swaps.
