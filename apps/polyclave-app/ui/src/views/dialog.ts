@@ -72,9 +72,9 @@ export function segmented<T extends string>(label: string, values: readonly T[],
   return group;
 }
 
-export function selectField<T extends string>(label: string, values: readonly T[], current: T): [HTMLLabelElement, HTMLSelectElement] {
+export function selectField<T extends string>(label: string, values: readonly T[], current: T, names?: Partial<Record<T, string>>): [HTMLLabelElement, HTMLSelectElement] {
   const select = h('select', { class: 'field' });
-  for (const v of values) select.add(new Option(v.replaceAll('_', ' '), v));
+  for (const v of values) select.add(new Option(names?.[v] ?? v.replaceAll('_', ' '), v));
   select.value = current;
   return [h('label', { class: 'field-label' }, h('span', { text: label }), select), select];
 }

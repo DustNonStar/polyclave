@@ -77,6 +77,7 @@ function keyRows(act: Actions): HTMLElement {
     const show = (s: KeyStatus) => { status.textContent = s.configured ? t('settings.configured', { tail: s.masked_tail ?? '' }) : t('settings.notConfigured'); status.dataset.ok = String(s.configured); };
     void rt.core.invoke<KeyStatus>('key_status', { profile: p.id }).then(show).catch(() => { status.textContent = t('settings.keychainUnavailable'); });
     const [fieldL, field] = textField(t('settings.replaceKey', { name: p.display_name }), { type: 'password', autocomplete: 'off', mono: true, placeholder: t('settings.pasteKey') });
+    field.dataset.field = 'keys.' + p.id;
     const save = button([icon('key', 'ic--sm'), t('settings.saveKey')], () => {
       const value = field.value.trim();
       field.value = '';
@@ -99,6 +100,7 @@ function keyRows(act: Actions): HTMLElement {
 function remoteDevicesSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:12px' });
   const [labelL, labelInput] = textField(t('settings.deviceLabel'), { placeholder: t('settings.myIphone'), value: 'Mobile client' });
+  labelInput.dataset.field = 'devices.label';
   let kind: ClientKind = 'ios';
   const kindSeg = segmented(t('settings.devicePlatform'), ['ios', 'android'] as const, kind, v => { kind = v; }, { ios: 'iOS', android: 'Android' });
   const qrSlot = h('div', { class: 'qr-slot' });
@@ -215,6 +217,8 @@ function notifySection(api: Api, act: Actions): HTMLElement {
   const kindSeg = segmented(t('settings.channelType'), ['ntfy', 'unified_push'] as const, kind, v => { kind = v; }, { ntfy: t('settings.selfHostedNtfy'), unified_push: 'UnifiedPush' });
   const [epL, ep] = textField(t('settings.endpoint'), { placeholder: 'http://127.0.0.1:8090', mono: true });
   const [topL, top] = textField(t('settings.topic'), { placeholder: 'polyclave', value: 'polyclave', mono: true });
+  ep.dataset.field = 'notify.endpoint';
+  top.dataset.field = 'notify.topic';
   const addBtn = button(t('settings.saveChannel'), () => {
     const endpoint = ep.value.trim();
     if (!endpoint) { act.tell(t('settings.endpointRequired')); return; }
@@ -271,6 +275,8 @@ function evolutionAndSkillsSection(api: Api, act: Actions): HTMLElement {
   }
   const [nameL, nameIn] = textField(t('settings.skillName'), { placeholder: 'fast-verify', mono: true });
   const [bodyL, bodyIn] = textField(t('settings.skillInstructions'), { placeholder: t('settings.skillPlaceholder') });
+  nameIn.dataset.field = 'evolution.name';
+  bodyIn.dataset.field = 'evolution.body';
   wrap.append(h('div', { class: 'card', style: 'display:grid;gap:8px' },
     nameL, bodyL,
     h('div', { class: 'actions' },
@@ -306,12 +312,13 @@ function communitySection(api: Api, act: Actions): HTMLElement {
 const vendors = ['codex', 'claude', 'agy', 'dsh'] as const;
 const efforts = ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
-function presetFields(preset: RolePresetDto, prefix: string): { element: HTMLElement; read: () => RolePresetDto } {
+function presetFields(preset: RolePresetDto, prefix: string, key: string): { element: HTMLElement; read: () => RolePresetDto } {
   const [vendorL, vendor] = selectField(t('settings.fieldVendor', { role: prefix }), vendors, preset.vendor);
   const [modelL, model] = textField(t('settings.fieldModel', { role: prefix }), { value: preset.model ?? '', placeholder: t('settings.default') });
-  const [effortL, effort] = selectField(t('settings.fieldEffort', { role: prefix }), efforts, preset.reasoning_effort ?? 'default');
-  const effortLabels = [t('settings.effortDefault'), t('settings.effortLow'), t('settings.effortMedium'), t('settings.effortHigh'), t('settings.effortXhigh'), t('settings.effortMax')];
-  Array.from(effort.options).forEach((option, index) => { option.textContent = effortLabels[index] ?? option.textContent; });
+  const [effortL, effort] = selectField(t('settings.fieldEffort', { role: prefix }), efforts, preset.reasoning_effort ?? 'default', { default: t('settings.effortDefault'), low: t('settings.effortLow'), medium: t('settings.effortMedium'), high: t('settings.effortHigh'), xhigh: t('settings.effortXhigh'), max: t('settings.effortMax') });
+  vendor.dataset.field = key + '.vendor';
+  model.dataset.field = key + '.model';
+  effort.dataset.field = key + '.effort';
   return { element: h('div', { style: 'display:grid;gap:10px;min-width:0' }, vendorL, modelL, effortL), read: () => ({ ...preset, vendor: vendor.value as Vendor, model: model.value.trim() || null, reasoning_effort: effort.value === 'default' ? null : effort.value as ReasoningEffort }) };
 }
 
@@ -320,7 +327,7 @@ function rolePresetsSection(api: Api, act: Actions): HTMLElement {
   for (const role of ['hub', 'worker', 'reviewer'] as const) {
     const label = role === 'hub' ? t('settings.roleHub') : role === 'worker' ? t('settings.roleWorker') : t('settings.roleReviewer');
     const preset = S.rolePresets.find(p => p.role === role) ?? { role, vendor: 'codex' as const, model: null, reasoning_effort: null, updated_at: '' };
-    const fields = presetFields(preset, label);
+    const fields = presetFields(preset, label, 'role-presets.' + role);
     const save = button(t('settings.saveRole', { role: label }), () => {
       save.disabled = true;
       void api.saveRolePreset(fields.read()).then(saved => { S.rolePresets = S.rolePresets.filter(p => p.role !== role).concat(saved); act.tell(t('settings.roleSaved', { role: label }), 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
@@ -330,28 +337,36 @@ function rolePresetsSection(api: Api, act: Actions): HTMLElement {
   return wrap;
 }
 
-function reviewPolicySection(api: Api, act: Actions): HTMLElement {
-  const [modeL, mode] = selectField(t('settings.reviewMode'), ['off', 'daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const, S.reviewPolicy.mode);
-  const modeLabels = [t('settings.modeOff'), t('settings.modeDaily'), t('settings.modeBlind'), t('settings.modeMilestone')];
-  Array.from(mode.options).forEach((option, index) => { option.textContent = modeLabels[index] ?? option.textContent; });
+type SeatState = { id: string; preset: RolePresetDto };
+
+function reviewPolicySection(api: Api, act: Actions, previousSeats?: SeatState[]): HTMLElement {
+  const [modeL, mode] = selectField(t('settings.reviewMode'), ['off', 'daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const, S.reviewPolicy.mode, { off: t('settings.modeOff'), daily_heterogeneous: t('settings.modeDaily'), token_saver_blind: t('settings.modeBlind'), milestone_cross_review: t('settings.modeMilestone') });
   const [roundsL, rounds] = textField(t('settings.maxRounds'), { value: String(S.reviewPolicy.max_revise_rounds || 3), placeholder: '3' });
+  mode.dataset.field = 'review-mode.mode';
+  rounds.dataset.field = 'review-mode.rounds';
   rounds.type = 'number';
   rounds.min = '1';
   rounds.max = '10';
   const list = h('div', { style: 'display:grid;gap:10px;min-width:0' });
-  let seats = S.reviewPolicy.blind_seats.map(p => ({ ...p }));
+  let seats = previousSeats ?? S.reviewPolicy.blind_seats.map(preset => ({ id: crypto.randomUUID(), preset: { ...preset } }));
   const draw = () => {
     list.replaceChildren();
     seats.forEach((seat, index) => {
-      const fields = presetFields(seat, t('settings.seat', { number: index + 1 }));
-      list.append(h('div', { class: 'card', 'data-seat': String(index), style: 'display:grid;gap:10px;min-width:0' }, fields.element, button(t('settings.removeSeat', { number: index + 1 }), () => { seats = seats.map((s, i) => i === index ? fields.read() : s); seats.splice(index, 1); draw(); }, 'btn-ghost', { 'data-remove-seat': '' })));
-      for (const el of fields.element.querySelectorAll('input, select')) el.addEventListener('change', () => { seats[index] = fields.read(); });
+      const fields = presetFields(seat.preset, t('settings.seat', { number: index + 1 }), 'review-mode.' + seat.id);
+      const card = h('div', { class: 'card', 'data-seat': String(index), style: 'display:grid;gap:10px;min-width:0' }, fields.element, button(t('settings.removeSeat', { number: index + 1 }), () => { seats.splice(index, 1); draw(); }, 'btn-ghost', { 'data-remove-seat': '' }));
+      card.dataset.seatState = JSON.stringify(seat);
+      list.append(card);
+      for (const el of fields.element.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input, select, textarea')) {
+        el.dataset.pcInit = el.value;
+        el.dataset.pcChange = 'true';
+        el.addEventListener('change', () => { seat.preset = fields.read(); });
+      }
     });
   };
   draw();
   const add = button(t('settings.addSeat'), () => {
     if (seats.length >= 5) { act.tell(t('settings.maxSeats')); return; }
-    seats.push({ role: 'council_seat', vendor: seats.length % 2 ? 'claude' : 'codex', model: null, reasoning_effort: null, updated_at: '' });
+    seats.push({ id: crypto.randomUUID(), preset: { role: 'council_seat', vendor: seats.length % 2 ? 'claude' : 'codex', model: null, reasoning_effort: null, updated_at: '' } });
     draw();
   }, 'btn-ghost', { 'data-add-seat': '' });
   const save = button(t('settings.saveReview'), () => {
@@ -361,7 +376,7 @@ function reviewPolicySection(api: Api, act: Actions): HTMLElement {
       return;
     }
     save.disabled = true;
-    void api.saveReviewPolicy({ mode: mode.value as ReviewMode, blind_seats: seats, max_revise_rounds: maxRounds }).then(saved => { S.reviewPolicy = saved; act.tell(t('settings.reviewSaved'), 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
+    void api.saveReviewPolicy({ mode: mode.value as ReviewMode, blind_seats: seats.map(seat => seat.preset), max_revise_rounds: maxRounds }).then(saved => { S.reviewPolicy = saved; act.tell(t('settings.reviewSaved'), 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
   }, 'btn-primary');
   return h('div', { style: 'display:grid;gap:10px;min-width:0' }, modeL, roundsL, h('p', { class: 'field-hint', text: t('settings.reviewHint') }), list, h('div', { class: 'actions' }, add, save));
 }
@@ -370,14 +385,16 @@ export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) 
   const old = document.querySelector<HTMLElement>('.settings-main');
   const previous = old ? Array.from(old.querySelectorAll<HTMLElement>('section')).map(section => ({
     id: section.id,
-    values: Array.from(section.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select')).map(input => input.value),
+    values: new Map<string, { value: string; change: boolean }>(Array.from(section.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input, select, textarea'))
+      .filter(input => input.dataset.field && input.value !== input.dataset.pcInit)
+      .map(input => [input.dataset.field!, { value: input.value, change: input.dataset.pcChange === 'true' }] as const)),
     radios: Array.from(section.querySelectorAll<HTMLButtonElement>('[role="radio"][aria-checked="true"]')).map(input => input.dataset.value ?? ''),
-    seats: section.querySelectorAll('[data-seat]').length,
+    seats: Array.from(section.querySelectorAll<HTMLElement>('[data-seat-state]')).map(seat => JSON.parse(seat.dataset.seatState!) as SeatState),
   })) : [];
   const sections: [string, string, () => Node[]][] = [
     ['language', t('settings.language.title'), () => [segmented(t('settings.language.title'), ['en', 'zh-CN', 'auto'] as const, getLangPref(), setLangPref, { auto: t('settings.language.followSystem'), en: t('settings.language.english'), 'zh-CN': t('settings.language.chinese') })]],
     ['role-presets', t('settings.rolePresets'), () => [rolePresetsSection(api, act)]],
-    ['review-mode', t('settings.reviewMode'), () => [reviewPolicySection(api, act)]],
+    ['review-mode', t('settings.reviewMode'), () => [reviewPolicySection(api, act, previous.find(state => state.id === 'set-review-mode')?.seats)]],
     ['usage', t('settings.usage'), () => [vendorCards()]],
     ['devices', t('settings.devices'), () => [remoteDevicesSection(api, act)]],
     ['mesh', t('settings.mesh'), () => [meshSection(api, act)]],
@@ -416,18 +433,15 @@ export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) 
       document.getElementById('set-' + id)?.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
     }, undefined, { 'data-target': id }));
   }
+  for (const input of main.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input, select, textarea')) input.dataset.pcInit = input.value;
   nav.querySelector('button')?.setAttribute('aria-current', 'true');
   openDialog(t('settings.usageAndLimits'), [h('div', { class: 'settings' }, nav, main)], { wide: true });
   for (const state of previous) {
     const section = main.querySelector<HTMLElement>('#' + state.id);
     if (!section || state.id === 'set-language') continue;
-    if (state.id === 'set-review-mode') {
-      const difference = state.seats - section.querySelectorAll('[data-seat]').length;
-      for (let i = 0; i < Math.abs(difference); i++) section.querySelector<HTMLButtonElement>(difference > 0 ? '[data-add-seat]' : '[data-remove-seat]')?.click();
-    }
-    section.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select').forEach((input, index) => {
-      const value = state.values[index];
-      if (value !== undefined) { input.value = value; input.dispatchEvent(new Event('change')); }
+    section.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input, select, textarea').forEach(input => {
+      const saved = input.dataset.field ? state.values.get(input.dataset.field) : undefined;
+      if (saved) { input.value = saved.value; if (saved.change) input.dispatchEvent(new Event('change')); }
     });
     if (state.id === 'set-devices' || state.id === 'set-notify') {
       section.querySelectorAll<HTMLElement>('[role="radiogroup"]').forEach((group, index) => {

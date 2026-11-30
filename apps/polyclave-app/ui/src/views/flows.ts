@@ -16,11 +16,9 @@ function errorLine(): HTMLElement { const p = h('p', { class: 'field-hint', role
 export function rememberRule(api: Api, act: Actions, text: string, source: { message_id: number } | { run_id: string }): void {
   const session = S.selected;
   if (!session) return;
-  const [titleL, title] = textField(t('flows.ruleTitle'), { value: text.split('\n')[0]?.slice(0, 64) || t('flows.projectRule') });
+  const [titleL, title] = textField(t('flows.ruleTitle'), { value: text.split('\n')[0]?.slice(0, 64) || 'Project rule' });
   const [ruleL, rule] = areaField(t('flows.ruleText'), { value: text, rows: 5 });
-  const [kindL, kind] = selectField(t('flows.kind'), KINDS, 'constraint');
-  const kindLabels = [t('flows.kindConstraint'), t('flows.kindPreference'), t('flows.kindPitfall'), t('flows.kindDecision'), t('flows.kindCodebaseFact')];
-  Array.from(kind.options).forEach((option, i) => { option.text = kindLabels[i] ?? option.text; });
+  const [kindL, kind] = selectField(t('flows.kind'), KINDS, 'constraint', { constraint: t('flows.kindConstraint'), preference: t('flows.kindPreference'), pitfall: t('flows.kindPitfall'), decision: t('flows.kindDecision'), codebase_fact: t('flows.kindCodebaseFact') });
   const err = errorLine();
   const save = button([icon('check'), t('flows.confirmAndSave')], () => {
     const ruleTitle = title.value.trim(), c = rule.value.trim();
@@ -168,7 +166,7 @@ export function tokenDialog(act: Actions): void {
   }, 'btn-primary');
   openDialog(https ? t('flows.reconnectThisDevice') : t('flows.connectToTheLocalDaemon'), [
     h('p', { text: https
-      ? t('flows.deviceHint', {})
+      ? t('flows.deviceHint')
       : t('flows.openTheAddressPolyclavedPrintedOrPaste') }),
     tokL, err,
   ], { footer: [go] });
