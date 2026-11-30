@@ -1221,6 +1221,7 @@ impl ScmClient for MockScmClient {
                 node_id: format!("PR_node_{pr_number}"),
                 state: "open".into(),
                 merged: false,
+                merged_by: None,
                 mergeable: Some(true),
                 mergeable_state: Some("clean".into()),
                 merge_state_status: self.state.merge_state_status.lock().unwrap().clone(),

@@ -738,7 +738,7 @@ impl Store {
                     SELECT 1 FROM pr_gates
                     WHERE run_id = ?1
                       AND (auto_merge_armed = 1
-                           OR status IN ('pending', 'reviewing', 'revise_requested', 'awaiting_human_approval', 'approved', 'auto_merge_armed'))
+                           OR status IN ('pending', 'reviewing', 'revise_requested', 'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed'))
                 )",
                 [&input.run_id],
                 |r| r.get(0),

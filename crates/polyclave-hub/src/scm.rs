@@ -165,6 +165,8 @@ pub struct PrState {
     pub node_id: String,
     pub state: String,
     pub merged: bool,
+    #[serde(default)]
+    pub merged_by: Option<String>,
     pub mergeable: Option<bool>,
     pub mergeable_state: Option<String>,
     #[serde(default)]
@@ -1133,6 +1135,7 @@ impl ScmClient for GitHubScmClient {
                 node_id: pr.node_id,
                 state: pr.state,
                 merged: pr.merged.unwrap_or(false),
+                merged_by: pr.merged_by.map(|user| user.login),
                 mergeable: pr.mergeable,
                 mergeable_state: pr.mergeable_state,
                 merge_state_status: None,
@@ -1359,6 +1362,7 @@ struct GitHubPull {
     html_url: String,
     head: GitHubPullHead,
     merged: Option<bool>,
+    merged_by: Option<GitHubUser>,
     mergeable: Option<bool>,
     mergeable_state: Option<String>,
     auto_merge: Option<serde_json::Value>,

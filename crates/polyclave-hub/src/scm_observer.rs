@@ -7,7 +7,9 @@ use crate::{
     },
     Error, Result,
 };
-use polyclave_proto::{ChangeTopic, PrGateDto, PrGateStatus, TestResultSource, TestStatus};
+use polyclave_proto::{
+    ChangeTopic, PrGateDto, PrGateStatus, ScmPolicy, TestResultSource, TestStatus,
+};
 use polyclave_store::{NewTestResult, ScmCursor, Store, TestResultChange};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
@@ -321,6 +323,40 @@ impl ScmObserver {
                     self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
                     continue;
                 }
+                if gate.scm_policy == Some(ScmPolicy::DesignatedMerger)
+                    && matches!(
+                        gate.status,
+                        PrGateStatus::AwaitingHumanApproval
+                            | PrGateStatus::Reviewing
+                            | PrGateStatus::ReviseRequested
+                    )
+                {
+                    let _ = self
+                        .store
+                        .set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
+                    let ev = ObservedEvent {
+                        gate_id: gate.id.clone(),
+                        run_id: gate.run_id.clone(),
+                        repo_slug: gate.repo_slug.clone(),
+                        pr_number,
+                        kind: ObservedEventKind::HumanReview,
+                        summary: format!(
+                            "PR #{pr_number} ({}) merged_without_host_approval; escalating",
+                            gate.repo_slug
+                        ),
+                    };
+                    if self.emit_event(policy.as_ref(), &ev, "merged_without_host_approval", None) {
+                        events.push(ev);
+                    }
+                    self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
+                    continue;
+                }
+                if gate.scm_policy == Some(ScmPolicy::DesignatedMerger)
+                    && gate.status != PrGateStatus::AwaitingMerger
+                {
+                    self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
+                    continue;
+                }
                 let _ = self
                     .store
                     .set_pr_gate_status(&gate.id, PrGateStatus::Merged);
@@ -330,9 +366,48 @@ impl ScmObserver {
                     repo_slug: gate.repo_slug.clone(),
                     pr_number,
                     kind: ObservedEventKind::Merged,
-                    summary: format!("PR #{pr_number} ({}) merged", gate.repo_slug),
+                    summary: if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+                        format!(
+                            "PR #{pr_number} ({}) merged by {}",
+                            gate.repo_slug,
+                            pr_state
+                                .merged_by
+                                .as_deref()
+                                .unwrap_or("the designated merger")
+                        )
+                    } else {
+                        format!("PR #{pr_number} ({}) merged", gate.repo_slug)
+                    },
                 };
                 if self.emit_event(policy.as_ref(), &ev, "merged", None) {
+                    events.push(ev);
+                }
+                self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
+                continue;
+            }
+
+            if gate.scm_policy == Some(ScmPolicy::DesignatedMerger)
+                && matches!(
+                    gate.status,
+                    PrGateStatus::AwaitingMerger | PrGateStatus::AwaitingHumanApproval
+                )
+                && pr_state.state == "closed"
+            {
+                let _ = self
+                    .store
+                    .set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
+                let ev = ObservedEvent {
+                    gate_id: gate.id.clone(),
+                    run_id: gate.run_id.clone(),
+                    repo_slug: gate.repo_slug.clone(),
+                    pr_number,
+                    kind: ObservedEventKind::HumanReview,
+                    summary: format!(
+                        "PR #{pr_number} ({}) closed_by_merger; escalating",
+                        gate.repo_slug
+                    ),
+                };
+                if self.emit_event(policy.as_ref(), &ev, "closed_by_merger", None) {
                     events.push(ev);
                 }
                 self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
@@ -552,6 +627,174 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
+
+    struct ScriptedScm(PrState);
+    impl ScmClient for ScriptedScm {
+        fn preflight_repo<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ScmPolicy,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::PreflightReport, ScmError>>
+        {
+            unreachable!()
+        }
+        fn open_or_find_pr<'a>(
+            &'a self,
+            _: crate::scm::OpenPrRequest,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::PullRequestInfo, ScmError>>
+        {
+            unreachable!()
+        }
+        fn submit_review<'a>(
+            &'a self,
+            _: crate::scm::SubmitReviewRequest,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::SubmittedReview, ScmError>>
+        {
+            unreachable!()
+        }
+        fn enable_auto_merge<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+            unreachable!()
+        }
+        fn disable_auto_merge<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+            unreachable!()
+        }
+        fn merge_pull_request<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+            unreachable!()
+        }
+        fn get_pr_state<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<PrState, ScmError>> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+        fn list_pr_checks_and_comments<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<PrChecksAndComments, ScmError>> {
+            Box::pin(async {
+                Ok(PrChecksAndComments {
+                    check_runs: vec![],
+                    checks_complete: true,
+                    comments: vec![],
+                    reviews: vec![],
+                })
+            })
+        }
+    }
+
+    async fn observe_script(
+        policy: &str,
+        status: &str,
+        merged: bool,
+        head: &str,
+        login: Option<&str>,
+    ) -> (PrGateStatus, Vec<ObservedEvent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let id = create_gate(&store);
+        let gate_id = id.clone();
+        let policy = policy.to_owned();
+        let status = status.to_owned();
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE pr_gates SET scm_policy=?1, status=?2 WHERE id=?3",
+                    [policy.as_str(), status.as_str(), gate_id.as_str()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let scm = ScriptedScm(PrState {
+            number: 42,
+            node_id: "node".into(),
+            state: "closed".into(),
+            merged,
+            merged_by: login.map(str::to_owned),
+            mergeable: Some(true),
+            mergeable_state: None,
+            merge_state_status: None,
+            head_sha: head.into(),
+            auto_merge_enabled: false,
+            html_url: "url".into(),
+        });
+        let events = ScmObserver::new(store.clone(), Arc::new(scm))
+            .poll_once()
+            .await
+            .unwrap();
+        (store.pr_gate(&id).unwrap().status, events)
+    }
+
+    #[tokio::test]
+    async fn designated_merger_records_approved_merge_and_login() {
+        for (login, expected) in [(Some("alice"), "alice"), (None, "the designated merger")] {
+            let (status, events) = observe_script(
+                "designated_merger",
+                "awaiting_merger",
+                true,
+                "sha_abc",
+                login,
+            )
+            .await;
+            assert_eq!(status, PrGateStatus::Merged);
+            assert_eq!(
+                events[0].summary,
+                format!("PR #42 (org/repo) merged by {expected}")
+            );
+        }
+    }
+    #[tokio::test]
+    async fn designated_merger_escalates_merge_without_host_approval() {
+        for initial in ["awaiting_human_approval", "reviewing", "revise_requested"] {
+            let (status, events) =
+                observe_script("designated_merger", initial, true, "sha_abc", None).await;
+            assert_eq!(status, PrGateStatus::Escalated);
+            assert!(events[0].summary.contains("merged_without_host_approval"));
+        }
+    }
+    #[tokio::test]
+    async fn designated_merger_escalates_mismatched_merged_head() {
+        let (status, events) =
+            observe_script("designated_merger", "awaiting_merger", true, "other", None).await;
+        assert_eq!(status, PrGateStatus::Escalated);
+        assert!(events[0].summary.contains("instead of approved head"));
+    }
+    #[tokio::test]
+    async fn designated_merger_escalates_closed_pr() {
+        for initial in ["awaiting_merger", "awaiting_human_approval"] {
+            let (status, events) =
+                observe_script("designated_merger", initial, false, "sha_abc", None).await;
+            assert_eq!(status, PrGateStatus::Escalated);
+            assert!(events[0].summary.contains("closed_by_merger"));
+        }
+    }
+    #[tokio::test]
+    async fn single_account_merge_before_approval_is_unchanged() {
+        let (status, events) = observe_script(
+            "single_account",
+            "awaiting_human_approval",
+            true,
+            "sha_abc",
+            None,
+        )
+        .await;
+        assert_eq!(status, PrGateStatus::Merged);
+        assert_eq!(events[0].summary, "PR #42 (org/repo) merged");
+    }
 
     struct ObserverGhState {
         merged: AtomicBool,

@@ -11,6 +11,27 @@ use serde_json::json;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn awaiting_merger_blocks_a_second_gate_for_the_run() {
+    let (_dir, store) = fixture();
+    let input = || NewPrGate {
+        run_id: "run".into(),
+        repo_slug: "org/repo".into(),
+        branch: "feature".into(),
+        base_sha: "base".into(),
+        head_sha: "head".into(),
+        touched_paths: vec![],
+    };
+    let gate = store.create_pr_gate(input()).unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
+        .unwrap();
+    assert!(matches!(
+        store.create_pr_gate(input()),
+        Err(Error::ConflictError)
+    ));
+}
+
+#[test]
 fn ticket_budget_upgrade_preserves_references_and_is_idempotent() {
     let (dir, store) = fixture();
     let gate = store

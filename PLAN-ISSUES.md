@@ -751,3 +751,7 @@ Batch 3 Hard rule 1 standing authorization: added `merger_login: None` to existi
 
    The older rebuild test still passes, and `user_version` is unchanged. The same commit percent-encodes branch names in the GitHub protection and rules paths (Task 2 review F1).
 3. **Test setup.** Part 3a correctly made designated-merger gates use the bot account, so `prepare_pr_gate_run` now needs a configured SCM client. `repository_override_defaults_and_local_fallback` (`bins/polyclaved/src/hub_api/tests.rs`, added in Part 1b of this batch) installs the mock SCM client before calling it. No assertion changed.
+
+## [detail, recorded] P0 batch 4 Part 3b — neutral test literal additions
+
+Under the standing authorization, existing `PrState` literals in `bins/polyclaved/src/hub_api/tests.rs` and `crates/polyclave-hub/src/pr_gate.rs` gain `merged_by: None`. Their assertions and expected behavior are unchanged.
