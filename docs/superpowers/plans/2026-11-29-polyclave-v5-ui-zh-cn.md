@@ -7,7 +7,7 @@
 
 ## Hard rules
 
-1. **Do not change any existing test file.** All existing browser tests run in an `en-US` Playwright context and assert English text. With no stored preference, the UI language follows `navigator.language`, so those tests must keep passing unchanged.
+1. **Do not change any existing test file.** Existing browser tests assert English text and run in Chrome with the machine's own language (which may be `zh`). So with no stored preference the UI is **English**; Chinese and "follow system" are explicit, persisted choices (reviewer decision 2026-11-29 after the Task 1 host gate failed on a zh machine).
 2. **No new dependencies.** Hand-written dictionaries only.
 3. **Display only.** Translate what the page shows (text, `title`, `aria-label`, `placeholder`). Never translate values sent to the host API, enum values, CSS classes, `data-*` values, ids, or anything a test selects by attribute.
 4. **Keep the English dictionary byte-identical to today's strings**, so English output does not change.
@@ -23,7 +23,7 @@
   - `const en = { ... } as const` holding every UI string by key (dotted keys grouped by view, e.g. `status.pause`, `settings.language.title`).
   - `const zhCN: { [K in keyof typeof en]: string } = { ... }` so `tsc` fails if a key is missing.
   - `t(key: keyof typeof en, params?: Record<string, string | number>): string` with `{name}` placeholder substitution.
-  - `getLangPref(): 'auto' | Lang`, `setLangPref(p)`, `currentLang(): Lang`. Storage key `pc-lang`; every `localStorage` access wrapped in try/catch like `app.ts` does for `pc-theme`. `auto` → `zh-CN` when `navigator.language` starts with `zh`, else `en`.
+  - `getLangPref(): 'auto' | Lang`, `setLangPref(p)`, `currentLang(): Lang`. Storage key `pc-lang` (`en` | `zh-CN` | `auto`); every `localStorage` access wrapped in try/catch like `app.ts` does for `pc-theme`. No stored value → `en`. Stored `auto` → `zh-CN` when `navigator.language` starts with `zh`, else `en`. Keys are descriptive dotted names (`status.pause`), never numbered.
   - `applyStaticI18n(root: ParentNode = document)`: sets `document.documentElement.lang`, and for every element with `data-i18n` / `data-i18n-title` / `data-i18n-aria-label` / `data-i18n-placeholder`, sets that text/attribute from `t()`.
   - `onLangChange(cb)` subscriber list; `setLangPref` notifies subscribers.
 - `index.html`: add `data-i18n*` attributes to the static strings (keep the English text in place as the fallback).
@@ -59,7 +59,7 @@ Keep product and vendor names (`Polyclave`, `Claude`, `Codex`, `Gemini`, `DeepSe
 ### Task 1 — i18n core, language switch and shell strings
 - **Commit:** `feat(ui): add zh-CN locale core, language switch and shell strings`
 - **Files:** `apps/polyclave-app/ui/src/i18n.ts` (new), `apps/polyclave-app/ui/index.html`, `apps/polyclave-app/ui/src/app.ts`, `src/views/sidebar.ts`, `src/views/statusbar.ts`, `src/views/dialog.ts`, `src/views/elements.ts`, `src/views/model-select.ts`, `src/views/qr.ts`, and in `src/views/settings.ts` **only** the new Language card.
-- **Do:** build `i18n.ts` as designed; move every user-visible string in the listed files (except settings.ts) to keys; add a Settings card "Language" / "语言" with a segmented control `Auto` / `English` / `简体中文` (same control style as the existing motion setting), which calls `setLangPref` and updates the page without a reload.
+- **Do:** build `i18n.ts` as designed; move every user-visible string in the listed files (except settings.ts) to keys; add a Settings card "Language" / "语言" with a segmented control `English` / `简体中文` / `Follow system`（跟随系统）, `English` selected when nothing is stored (same control style as the existing motion setting), which calls `setLangPref` and updates the page without a reload.
 
 ### Task 2 — Hub chat, flows and settings
 - **Commit:** `feat(ui): translate hub chat, flows and settings to zh-CN`
@@ -70,9 +70,10 @@ Keep product and vendor names (`Polyclave`, `Claude`, `Codex`, `Gemini`, `DeepSe
 - **Commit:** `feat(ui): translate inspector and evidence, add zh-CN browser test`
 - **Files:** `src/i18n.ts`, `src/views/inspector.ts`, `src/views/evidence.ts`, `apps/polyclave-app/ui/tests/i18n-zh-cn.mjs` (new), `apps/polyclave-app/ui/package.json` (append `&& node tests/i18n-zh-cn.mjs` to `test:browser` only).
 - **Do:** translate the two views. Write the new test in the style of `tests/role-presets-review-modes.mjs` (same fixture host approach). It must check, at 1440×900 and 375×812:
-  1. With Playwright `locale: 'zh-CN'` and no stored preference: `<html lang="zh-CN">`, the status bar shows `暂停`, and the Settings dialog shows `语言`.
-  2. Choosing `English` in the Language card switches the same strings to English without a reload, and the choice survives a reload (`pc-lang`).
-  3. At 375 px with zh-CN, no element in the status bar, mobile nav, Settings dialog or approval card has `scrollWidth > clientWidth` with visible overflow.
+  1. With no stored preference the page is English (`<html lang="en">`, status bar `Pause`).
+  2. Choosing `简体中文` in the Settings Language card switches to Chinese without a reload (`<html lang="zh-CN">`, status bar `暂停`, Settings shows `语言`), and the choice survives a reload (`pc-lang`).
+  3. With Playwright `locale: 'zh-CN'` and `pc-lang=auto` the page is Chinese; with `locale: 'en-US'` and `pc-lang=auto` it is English.
+  4. At 375 px with zh-CN, no element in the status bar, mobile nav, Settings dialog or approval card has `scrollWidth > clientWidth` with visible overflow.
 
 ## Done means
 
