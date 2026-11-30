@@ -155,7 +155,7 @@ impl Hub {
                             PrGatePrepError::ScmUnconfigured => Error::Credential,
                             PrGatePrepError::Internal => Error::Store,
                             PrGatePrepError::Invalid(msg) => Error::Refused(msg.to_owned()),
-                            PrGatePrepError::Paused => Error::Refused("the host is paused".into()),
+                            PrGatePrepError::Paused => Error::Policy,
                             PrGatePrepError::NotFound => Error::Refused("run not found".into()),
                         })?;
                     let same_repo = match (
