@@ -321,7 +321,11 @@ fn cached_read(
 /// Reads an explicitly bound native credential without caching.
 /// Never falls back to a mock store.
 pub fn read_provider_credential(service: &str, account: &str) -> io::Result<String> {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(target_os = "macos")]
+    {
+        read_macos_keychain(service, account)
+    }
+    #[cfg(windows)]
     {
         keyring::Entry::new(service, account)
             .and_then(|entry| entry.get_password())
@@ -335,6 +339,36 @@ pub fn read_provider_credential(service: &str, account: &str) -> io::Result<Stri
             "native credential store is not configured",
         ))
     }
+}
+
+/// macOS reads go through Apple's `/usr/bin/security` instead of the Keychain
+/// API in this process. A locally signed build has no Team ID, so the Keychain
+/// records each "Always Allow" against the binary's cdhash, which changes on
+/// every rebuild and brings the prompt back. `security` is Apple-signed at a
+/// fixed path, so one grant to it lasts across rebuilds. The secret travels
+/// only over the child's stdout pipe; stderr is discarded.
+#[cfg(target_os = "macos")]
+fn read_macos_keychain(service: &str, account: &str) -> io::Result<String> {
+    let output = Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| io::Error::other("native credential unavailable"))?;
+    parse_security_password(output.status.success(), output.stdout)
+}
+
+/// `security find-generic-password -w` prints the password followed by one
+/// newline. Anything else (failure, non-UTF-8 output) is "unavailable".
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_security_password(success: bool, mut stdout: Vec<u8>) -> io::Result<String> {
+    if !success {
+        return Err(io::Error::other("native credential unavailable"));
+    }
+    if stdout.last() == Some(&b'\n') {
+        stdout.pop();
+    }
+    String::from_utf8(stdout).map_err(|_| io::Error::other("native credential unavailable"))
 }
 
 /// Reads a native credential, caching successful non-empty reads for 60 seconds.
@@ -388,6 +422,30 @@ mod credential_cache_tests {
         )
         .unwrap();
         assert_eq!(slot.unwrap().1, start + CREDENTIAL_CACHE_TTL);
+    }
+
+    #[test]
+    fn security_output_drops_only_the_trailing_newline() {
+        assert_eq!(
+            parse_security_password(true, b"tok en\n".to_vec()).unwrap(),
+            "tok en"
+        );
+        assert_eq!(
+            parse_security_password(true, b"token".to_vec()).unwrap(),
+            "token"
+        );
+        assert_eq!(
+            parse_security_password(true, b"a\n\n".to_vec()).unwrap(),
+            "a\n"
+        );
+        assert_eq!(parse_security_password(true, Vec::new()).unwrap(), "");
+    }
+
+    #[test]
+    fn failed_or_non_utf8_security_output_is_unavailable() {
+        let err = parse_security_password(false, b"token\n".to_vec()).unwrap_err();
+        assert_eq!(err.to_string(), "native credential unavailable");
+        assert!(parse_security_password(true, vec![0xff, b'\n']).is_err());
     }
 
     #[test]
