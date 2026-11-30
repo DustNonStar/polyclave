@@ -2089,6 +2089,14 @@ async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
 #[tokio::test]
 async fn pr_gate_routes_run_gate_and_expose_reviews_scope_and_auto_merge() {
     let (dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::Strict,
+        )
+        .unwrap();
     let (run_id, _base, head_sha) = setup_git_run_fixture(dir.path(), &hub);
     let scm_state = Arc::new(MockScmState::default());
     let scm = Arc::new(MockScmClient {
@@ -2466,6 +2474,14 @@ async fn pr_gate_tool_reports_same_vendor_refusal() {
 #[tokio::test]
 async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direction_invariant() {
     let (dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::Strict,
+        )
+        .unwrap();
     let tools = tool_list(true);
     assert!(tools.iter().any(|t| t["name"] == "start_council"));
     assert!(tools.iter().any(|t| t["name"] == "run_pr_gate"));

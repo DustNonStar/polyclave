@@ -1719,12 +1719,17 @@ pub async fn execute_admitted_pr_gate(
                         event,
                         body: if req.scm_policy == ScmPolicy::SingleAccount {
                             format!(
-                                "Polyclave review verdict: {}\n{}",
+                                "Polyclave review verdict: {}\n{}\n\n{}",
                                 if outcome.verdict == ReviewVerdict::Approve {
                                     "approve"
                                 } else {
                                     "revise"
                                 },
+                                crate::scm::format_agent_reviewer_marker(
+                                    vendor_slug(spec.vendor),
+                                    &spec.model,
+                                    &current_head
+                                ),
                                 outcome.comments
                             )
                         } else {
@@ -3721,9 +3726,9 @@ mod tests {
             &'a self,
             repo: &'a str,
             base: &'a str,
-            _policy: polyclave_proto::ScmPolicy,
+            policy: polyclave_proto::ScmPolicy,
         ) -> BoxFuture<'a, std::result::Result<PreflightReport, ScmError>> {
-            self.inner.preflight_repo(repo, base, _policy)
+            self.inner.preflight_repo(repo, base, policy)
         }
         fn open_or_find_pr<'a>(
             &'a self,
@@ -5240,6 +5245,31 @@ mod tests {
         let merged = approve_pr_gate(&deps, &gate.id, &head, None).await.unwrap();
         assert_eq!(merged.status, PrGateStatus::Merged);
         assert_eq!(scm.ops(), vec!["merge"]);
+    }
+
+    #[tokio::test]
+    async fn single_account_approval_refuses_non_mergeable_pr() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/single-blocked.rs", "single account");
+        let mut req = range_request(&fix, &head, "polyclave/single-blocked");
+        req.scm_policy = ScmPolicy::SingleAccount;
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&head);
+        *scm.state.merge_status.lock().unwrap() = Some("BLOCKED".into());
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        let err = approve_pr_gate(&deps, &gate.id, &head, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Http { status: 409, ref detail } if detail.contains("not mergeable yet (BLOCKED)"))
+        );
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::AwaitingHumanApproval
+        );
+        assert!(!scm.ops().contains(&"merge"));
+        assert!(!scm.ops().contains(&"enable"));
     }
 
     #[tokio::test]

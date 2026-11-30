@@ -593,3 +593,9 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 
 - `strict_preflight_without_reviewer_token_reports_issue` (`crates/polyclave-hub/src/scm.rs:1507`), `preflight_refuses_same_bot_and_reviewer_account` (`scm.rs:1523`), and `full_pr_lifecycle_review_pinning_auto_merge_and_token_redaction` (`scm.rs:1552`) pass the new policy argument as `Strict`; the lifecycle test also supplies `Strict` in its review request. Expectations are unchanged, so they still exercise the original dual-account behavior. The mock SCM implementations accept the new policy parameter.
 - `local_only_gate_is_snapshotted_and_escalates_before_scm` (`crates/polyclave-hub/src/pr_gate.rs`) additionally checks the `local_only_unavailable` notice reason, as explicitly authorized for this dispatch; its existing expectations remain intact.
+
+## [detail] P0 batch 3 Part 2b fix round — authorized test fixtures
+
+- `pr_gate_routes_run_gate_and_expose_reviews_scope_and_auto_merge` (`bins/polyclaved/src/hub_api/tests.rs:2090`) and `hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direction_invariant` (`bins/polyclaved/src/hub_api/tests.rs:2467`) now store strict policy before the gate instead of relying on the former default. Their assertions remain unchanged and still exercise dual-account auto-merge. This is authorized by the lead's fix-round instruction.
+- The shared GitHub review mock in `crates/polyclave-hub/src/scm.rs` also accepts the bot token for a COMMENT event and returns COMMENTED for it; strict reviewer-token behavior remains covered.
+- `local_only_gate_is_snapshotted_and_escalates_before_scm` (`crates/polyclave-hub/src/pr_gate.rs`) gained `hub_session_id` as input so its authorized notice assertion can identify the session; its original expectations remain intact.

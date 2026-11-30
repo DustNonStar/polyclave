@@ -677,18 +677,15 @@ impl ScmClient for GitHubScmClient {
             let marker = format_agent_reviewer_marker(&req.vendor, &req.model, &req.reviewed_sha);
             let formatted_body = if req.body.contains(&marker) {
                 req.body
+            } else if req.scm_policy == ScmPolicy::SingleAccount
+                && req.body.starts_with("Polyclave review verdict: ")
+            {
+                let (verdict, comments) = req.body.split_once('\n').unwrap_or((&req.body, ""));
+                format!("{verdict}\n{marker}\n\n{comments}")
             } else if req.body.trim().is_empty() {
                 marker
             } else {
-                if req.scm_policy == ScmPolicy::SingleAccount {
-                    format!(
-                        "{}\n{marker}\n\n{}",
-                        req.body.lines().next().unwrap_or_default(),
-                        req.body.lines().skip(1).collect::<Vec<_>>().join("\n")
-                    )
-                } else {
-                    format!("{marker}\n\n{}", req.body)
-                }
+                format!("{marker}\n\n{}", req.body)
             };
 
             let path = format!("/repos/{owner}/{repo}/pulls/{}/reviews", req.pr_number);
@@ -844,8 +841,10 @@ impl ScmClient for GitHubScmClient {
             } else if info.allow_rebase_merge.unwrap_or(false) {
                 "REBASE"
             } else {
-                return Err(ScmError::InvalidResponse {
+                return Err(ScmError::Http {
                     op: "merge_pull_request",
+                    status: 409,
+                    message: "the repository allows no merge method; enable squash, merge or rebase merges".into(),
                 });
             };
             self.graphql("mutation MergePullRequest($pullRequestId: ID!, $expectedHeadOid: GitObjectID!, $mergeMethod: PullRequestMergeMethod!) { mergePullRequest(input: { pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid, mergeMethod: $mergeMethod }) { pullRequest { id merged } } }", serde_json::json!({"pullRequestId": pr_node_id, "expectedHeadOid": expected_head_oid, "mergeMethod": method}), "merge_pull_request").await?;
@@ -1344,7 +1343,7 @@ mod tests {
                         let id = (guard.reviews.len() as u64) + 100;
                         let review = serde_json::json!({
                             "id": id,
-                            "state": if body["event"] == "APPROVE" { "APPROVED" } else { "CHANGES_REQUESTED" },
+                            "state": if body["event"] == "APPROVE" { "APPROVED" } else if body["event"] == "COMMENT" { "COMMENTED" } else { "CHANGES_REQUESTED" },
                             "commit_id": body["commit_id"],
                             "body": body["body"],
                             "html_url": format!("https://github.com/o/r/pull/1#pullrequestreview-{id}"),
@@ -1508,6 +1507,70 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.auto_merge_calls[0].1["expectedHeadOid"], "head-1");
         assert_eq!(state.auto_merge_calls[0].1["mergeMethod"], "MERGE");
+    }
+
+    #[tokio::test]
+    async fn single_account_merge_rebase_fallback_and_no_method() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "bot".into(),
+            allow_rebase_merge: true,
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        client
+            .merge_single_account("owner/repo", "PR_1", "head-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().auto_merge_calls[0].1["mergeMethod"],
+            "REBASE"
+        );
+        state.lock().unwrap().allow_rebase_merge = false;
+        let err = client
+            .merge_single_account("owner/repo", "PR_1", "head-1")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ScmError::Http { status: 409, ref message, .. } if message == "the repository allows no merge method; enable squash, merge or rebase merges")
+        );
+    }
+
+    #[tokio::test]
+    async fn single_account_revise_review_is_a_comment() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "bot".into(),
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        client
+            .submit_review(SubmitReviewRequest {
+                scm_policy: ScmPolicy::SingleAccount,
+                repo_slug: "owner/repo".into(),
+                pr_number: 1,
+                reviewed_sha: "head".into(),
+                vendor: "claude".into(),
+                model: "model".into(),
+                event: ReviewEvent::Comment,
+                body: "Polyclave review verdict: revise\nPlease fix".into(),
+            })
+            .await
+            .unwrap();
+        let state = state.lock().unwrap();
+        assert!(state.reviews[0]["body"]
+            .as_str()
+            .unwrap()
+            .starts_with("Polyclave review verdict: revise\n"));
+        assert_eq!(state.reviews[0]["state"], "COMMENTED");
     }
 
     #[tokio::test]
