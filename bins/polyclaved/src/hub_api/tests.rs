@@ -10,6 +10,136 @@ use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn extended_ticket_can_dispatch_a_previously_budget_refused_run() {
+    let p = mesh_pair().await;
+    insert_ticket(&p.primary.store, "t-extend", "hub", &p.repo, 1, "active");
+    let scope = ToolScope::new(1, "hub", "hub", &p.repo);
+    p.primary
+        .call_tool(
+            &scope,
+            "dispatch_remote",
+            remote_worker_run("t-extend", "req-first"),
+        )
+        .await
+        .unwrap();
+    assert!(p
+        .primary
+        .call_tool(
+            &scope,
+            "dispatch_remote",
+            remote_worker_run("t-extend", "req-second")
+        )
+        .await
+        .is_err());
+    let response = daemon_router(&p.primary)
+        .oneshot(authed_post(
+            "/api/tickets/t-extend/extend",
+            json!({"add_runs":1}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    p.primary
+        .call_tool(
+            &scope,
+            "dispatch_remote",
+            remote_worker_run("t-extend", "req-third"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p.remote.runs.list().unwrap().len(), 2);
+    p.srv.abort();
+    p.remote.close().await;
+    p.primary.close().await;
+}
+
+#[tokio::test]
+async fn owner_can_extend_exhausted_ticket_budget() {
+    let (_dir, hub, _rx) = test_hub().await;
+    insert_ticket(&hub.store, "extend-ticket", "hub", "repo", 1, "active");
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE tickets SET runs_used=1 WHERE id='extend-ticket'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(hub
+        .store
+        .hub_ticket_for_dispatch("hub", "extend-ticket", "repo")
+        .is_err());
+    let app = daemon_router(&hub);
+    let path = "/api/tickets/extend-ticket/extend";
+    for n in [0, 21] {
+        assert_eq!(
+            app.clone()
+                .oneshot(authed_post(path, json!({"add_runs":n})))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(authed_post(
+                "/api/tickets/missing/extend",
+                json!({"add_runs":1})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    insert_ticket(&hub.store, "closed-ticket", "hub", "repo", 1, "done");
+    assert_eq!(
+        app.clone()
+            .oneshot(authed_post(
+                "/api/tickets/closed-ticket/extend",
+                json!({"add_runs":1})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(authed_post(path, json!({"add_runs":1})))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(hub
+        .store
+        .hub_ticket_for_dispatch("hub", "extend-ticket", "repo")
+        .is_ok());
+    for _ in 0..4 {
+        assert_eq!(
+            app.clone()
+                .oneshot(authed_post(path, json!({"add_runs":20})))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        app.clone()
+            .oneshot(authed_post(path, json!({"add_runs":19})))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(!json!(tool_list(true)).to_string().contains("extend_ticket"));
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn role_settings_http_auth_roundtrip_and_validation() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);

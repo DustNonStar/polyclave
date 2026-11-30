@@ -481,6 +481,28 @@ pub struct TicketIntent {
     pub status: String,
 }
 impl Store {
+    pub fn extend_ticket_budget(&self, ticket: &str, add: u32) -> Result<TicketIntent> {
+        if !(1..=20).contains(&add) {
+            return Err(Error::Invalid("add_runs must be between 1 and 20"));
+        }
+        let ticket = ticket.to_owned();
+        self.write(move |db| {
+            let t = load_ticket(db, &ticket)?;
+            if matches!(t.status.as_str(), "done" | "cancelled") || t.limit + add > 100 {
+                return Err(Error::ConflictError);
+            }
+            let status = if t.status == "blocked_on_user" && t.used >= t.limit {
+                "active"
+            } else {
+                &t.status
+            };
+            db.execute(
+                "UPDATE tickets SET max_runs=?2,status=?3,updated_at=?4 WHERE id=?1",
+                params![ticket, t.limit + add, status, now(db)?],
+            )?;
+            publish_ticket(db, &ticket)
+        })
+    }
     pub fn hub_ticket(
         &self,
         hub: &str,

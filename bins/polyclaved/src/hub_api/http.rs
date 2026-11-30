@@ -92,6 +92,7 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::get(binding),
         )
         .route("/tickets", axum::routing::get(tickets))
+        .route("/tickets/{id}/extend", post(extend_ticket))
         .route("/profiles", axum::routing::get(profiles))
         .route("/sessions/{id}/profile", post(profile))
         .route("/sessions/{id}/messages", post(enqueue).get(messages))
@@ -272,6 +273,32 @@ async fn messages(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
     let list = run_blocking(move || hub.store.hub_messages(&id).map_err(HttpError::from)).await?;
     Ok(Json(json!(list)))
 }
+#[derive(Deserialize)]
+struct ExtendTicket {
+    add_runs: u32,
+}
+async fn extend_ticket(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    Path(id): Path<String>,
+    Json(req): Json<ExtendTicket>,
+) -> Reply {
+    if device.is_some() {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner token required",
+        ));
+    }
+    let ticket = run_blocking(move || {
+        hub.store
+            .extend_ticket_budget(&id, req.add_runs)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(ticket)))
+}
+
 #[derive(Deserialize)]
 struct Ticket {
     message_id: i64,

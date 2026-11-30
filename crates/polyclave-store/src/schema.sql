@@ -60,7 +60,7 @@ CREATE TABLE tickets (
   mandate_json    TEXT NOT NULL,
   source_kind     TEXT NOT NULL CHECK (source_kind IN ('explicit_user', 'inferred_event')),
   basis_msg_id    INTEGER UNIQUE REFERENCES messages(id),
-  max_runs        INTEGER NOT NULL DEFAULT 4 CHECK (max_runs BETWEEN 1 AND 20),
+  max_runs        INTEGER NOT NULL DEFAULT 4 CHECK (max_runs BETWEEN 1 AND 100),
   runs_used       INTEGER NOT NULL DEFAULT 0 CHECK (runs_used >= 0),
   status          TEXT NOT NULL CHECK (status IN ('proposed', 'active', 'blocked_on_user', 'done', 'cancelled')),
   created_at      TEXT NOT NULL,

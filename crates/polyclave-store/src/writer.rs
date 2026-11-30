@@ -140,6 +140,7 @@ impl Store {
         migration.commit()?;
         upgrade_provider_profiles(&mut db)?;
         upgrade_runs_vendor(&mut db)?;
+        upgrade_ticket_budget(&mut db)?;
         let (tx, rx) = mpsc::sync_channel::<Job>(128);
         let thread = std::thread::Builder::new()
             .name("polyclave-sqlite-writer".into())
@@ -283,6 +284,37 @@ impl Store {
         )?;
         Ok(seq)
     }
+}
+
+fn upgrade_ticket_budget(db: &mut Connection) -> Result<()> {
+    let sql: String = db.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='tickets'",
+        [],
+        |r| r.get(0),
+    )?;
+    if sql.contains("BETWEEN 1 AND 100") {
+        return Ok(());
+    }
+    db.pragma_update(None, "foreign_keys", false)?;
+    let res = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE tickets_rebuilt (
+          id TEXT PRIMARY KEY, hub_session_id TEXT NOT NULL REFERENCES sessions(id),
+          repo_cwd TEXT NOT NULL, title TEXT NOT NULL, mandate_json TEXT NOT NULL,
+          source_kind TEXT NOT NULL CHECK (source_kind IN ('explicit_user', 'inferred_event')),
+          basis_msg_id INTEGER UNIQUE REFERENCES messages(id),
+          max_runs INTEGER NOT NULL DEFAULT 4 CHECK (max_runs BETWEEN 1 AND 100),
+          runs_used INTEGER NOT NULL DEFAULT 0 CHECK (runs_used >= 0),
+          status TEXT NOT NULL CHECK (status IN ('proposed', 'active', 'blocked_on_user', 'done', 'cancelled')),
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+          INSERT INTO tickets_rebuilt SELECT id,hub_session_id,repo_cwd,title,mandate_json,source_kind,basis_msg_id,max_runs,runs_used,status,created_at,updated_at FROM tickets;
+          DROP TABLE tickets;
+          ALTER TABLE tickets_rebuilt RENAME TO tickets;")?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = db.pragma_update(None, "foreign_keys", true);
+    res
 }
 
 fn upgrade_provider_profiles(db: &mut Connection) -> Result<()> {
