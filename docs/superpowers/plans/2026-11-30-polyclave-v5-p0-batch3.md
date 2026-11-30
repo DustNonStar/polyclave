@@ -18,6 +18,26 @@
   - `bash scripts/privacy-scan.sh`
   - Native macOS and Windows CI on the merged branch head.
 
+## Split dispatch (lead decision of 2026-11-30)
+
+Whole-Task Runs for Tasks 1 and 2 stopped early four times because the Task was too large for one Worker turn. Each of the two is therefore done in two parts, one Run and one commit per part. Every part implements its Do items in full, with the new tests that cover them.
+
+- **Part 1a — commit `feat(hub): plan pr review ranges in chunks`:** Task 1 Do items 1–4 and 9.
+  - `review_plan`, the exclusions, the chunking with part labels and the long-line split, `MAX_REVIEW_CHUNKS`, and the Off-mode exemption.
+  - The pre-push check uses the plan. The reviewer still receives text: until Part 1b, each reviewer call gets the plan's chunks joined, which is the full range.
+  - The authorized test changes, and the new tests for exclusion, chunking, labels, the long line, the over-limit escalation and Off mode.
+- **Part 1b — commit `feat(hub): review large pr ranges in chunks with a host coverage receipt`. Base: Part 1a.** Task 1 Do items 5–8.
+  - Per-chunk reviewer calls, the `files` echo with one retry, and `Error::ReviewCoverage`.
+  - The seat verdict aggregation, the coverage receipt with its union check, and the `pr_reviews.coverage_json` column with `PrReviewDto.coverage`.
+  - Their new tests.
+- **Part 2a — commit `feat(hub): store the pr gate scm policy`:** Task 2 Do items 1–3.
+  - The `ScmPolicy` type, its policy storage and route, the gate snapshot and `PrGateDto.scm_policy`, `RunPrGateRequest.scm_policy`, and the optional reviewer token with the observer change.
+  - Until Part 2b, every gate behaves as `Strict` except `LocalOnly`, which escalates `local_only_unavailable`.
+  - Their new tests.
+- **Part 2b — commit `feat(hub): add single-account and strict pr gate policies`. Base: Part 2a.** Task 2 Do items 4–6 and their new tests.
+
+Parts 1a and 2a run in parallel from `main`. After they are verified, Parts 1b and 2b run in parallel, each from its own first part.
+
 ## Hard rules
 
 1. **Tests.** Do not rename, weaken, skip or delete a test. Do not change an existing test unless a Task below authorizes that change by name. Record every such change in `PLAN-ISSUES.md` as a `detail` item with:
@@ -132,7 +152,12 @@
      - Auto-merge is never armed. After the reviews approve, the gate goes to `AwaitingHumanApproval`.
      - On approval (`approve_pr_gate`), the host merges with the single token through `merge_pull_request` with `expectedHeadOid` equal to the gate's head. The merge method is squash if the repository allows it, otherwise merge, otherwise rebase.
      - The existing merge-state checks and error messages in the approval path still apply.
-  6. **Strict is unchanged.** A `Strict` gate behaves exactly as today: approving reviews from the reviewer account, auto-merge armed with `expectedHeadOid`.
+  6. **Strict is unchanged.** A `Strict` gate behaves exactly as today:
+     - approving reviews come from the reviewer account;
+     - on approval, a PR whose merge state is immediately mergeable (`is_immediately_mergeable`) is merged at once with `expectedHeadOid`;
+     - any other PR has auto-merge armed with `expectedHeadOid`.
+
+     Every existing test of those two paths keeps its assertions. Lead decision of 2026-11-30: the Worker's option 1.
 - **Authorized test changes:**
   - Every existing test that builds a `RunPrGateRequest` or a `GitHubConfig` literal gains `scm_policy: ScmPolicy::Strict` or `Some(reviewer_token)`. No other change to those tests.
   - The mock `ScmClient` implementations gain the policy parameter and ignore it.
