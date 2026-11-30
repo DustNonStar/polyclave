@@ -74,7 +74,11 @@
   9. `diff_capped` (the approval card's diff) is unchanged.
 - **Authorized test changes:**
   - `oversized_pr_range_escalates_instead_of_a_truncated_review` and `oversized_pr_range_escalates_before_the_push_and_opens_no_pr` (`pr_gate.rs`, around lines 4469 and 4541): the fixture grows until the plan exceeds `MAX_REVIEW_CHUNKS`, and the assertion matches `ReviewPlan` instead of `ReviewDiff::TooLarge`. The escalation reason (`diff_too_large`) and "nothing was pushed, no PR" stay.
-  - `reviewer_sees_the_whole_two_commit_pr_range` (around line 4410) reads the single chunk's text instead of `ReviewDiff::Complete`. Its content assertions stay.
+  - `reviewer_sees_the_whole_two_commit_pr_range` (around line 4410) asserts against the `ReviewPlan` instead of `ReviewDiff::Complete`. Lead decision of 2026-11-30, after the Worker's blocked report:
+    - the commit-SHA assertions read the plan's commit list (`commits`, which also appears in `range_overview`);
+    - the patch-content assertions read the single chunk's `text`;
+    - the commit count is still 2;
+    - every assertion keeps its meaning.
 - **Tests (new):**
   - Exclusion:
     - a 60 KB change in two files gives two chunks, and both files are covered;
@@ -126,6 +130,9 @@
 - **Authorized test changes:**
   - Every existing test that builds a `RunPrGateRequest` or a `GitHubConfig` literal gains `scm_policy: ScmPolicy::Strict` or `Some(reviewer_token)`. No other change to those tests.
   - The mock `ScmClient` implementations gain the policy parameter and ignore it.
+  - Existing calls to `set_review_policy` gain the new argument `ScmPolicy::SingleAccount`, for example `crates/polyclave-store/src/role_presets.rs` tests and any daemon test. Lead decision of 2026-11-30, after the Worker's blocked report.
+  - Existing calls to `preflight_repo` gain `ScmPolicy::Strict`, for example `crates/polyclave-hub/src/scm.rs` `preflight_refuses_same_bot_and_reviewer_account` and `full_pr_lifecycle_review_pinning_auto_merge_and_token_redaction`, so they keep testing the dual-account checks.
+  - In every such test only the argument is added; no assertion changes.
   - List the tests touched as one `PLAN-ISSUES.md` entry.
 - **Tests (new):**
   - Policy storage and preflight:
