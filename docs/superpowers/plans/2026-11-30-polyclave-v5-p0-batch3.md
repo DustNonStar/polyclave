@@ -24,6 +24,11 @@
    - the test name and `file:line`;
    - the old and the new expectation;
    - why the test still proves its point.
+   **Standing authorization (lead decision of 2026-11-30, after the Workers' blocked reports):**
+   - Scope: an existing test that builds a struct literal, or calls a function, whose fields or parameters this batch changes.
+   - Allowed: add the new field or argument with its neutral value. Use `None` for a new `Option`, the type's default, or `ScmPolicy::Strict` where the test exercises the dual-account flow. Also allowed: replace a removed type with its direct successor where the work list names one, such as `ReviewDiff` with `ReviewPlan`.
+   - Not allowed: changing any assertion, input or expected value.
+   - Record: list each such test in one `PLAN-ISSUES.md` entry per Task. These changes need no blocked report.
 2. **Dependencies and schema.** Add no new dependencies. Do not bump the SQLite `user_version`. Schema changes use the live-schema upgrade pattern: additive nullable columns or a table rebuild, as in `crates/polyclave-store/src/mesh_limits.rs`, `attempts.rs`, and the `review_mode` column in `stage2.rs`.
 3. **Generated types.** Regenerate `proto.ts`; never hand-edit it.
 4. **Commits.** One commit per Task, with the exact message below, made through the host `commit_and_stage` tool.
@@ -51,7 +56,7 @@
      A lockfile change still makes the gate high risk through `host_high_risk_reason`, so it gets two reviewers.
   3. **Chunking.**
      - Each chunk carries whole files while it stays at or under `pub const REVIEW_CHUNK_BYTES: usize = 48_000`.
-     - A file whose patch is larger is split at `@@` hunk boundaries. A single hunk that is still larger is split at line boundaries.
+     - A file whose patch is larger is split at `@@` hunk boundaries. A single hunk that is still larger is split at line boundaries. A single line that is longer than the limit by itself is split at UTF-8 character boundaries; every byte is kept, and that part is labelled the same way. This is a lead decision of 2026-11-30, the Worker's option 1.
      - Each part of a split file is labelled `<path> (part k/n)` and counts that path in its chunk's `files`.
      - Above `pub const MAX_REVIEW_CHUNKS: usize = 24` the plan is `too_large`. Only then does a reviewed gate escalate as `diff_too_large`, with the chunk count in the message. Remove `MAX_REVIEW_DIFF_BYTES`.
   4. **Review mode Off is never refused by size.** The pre-push size check (`reviewable_diff`) runs only when the mode is not `Off`.
@@ -83,7 +88,8 @@
   - Exclusion:
     - a 60 KB change in two files gives two chunks, and both files are covered;
     - a lockfile, a `generated/` file and a binary file are excluded with their reasons, and their content is in no chunk;
-    - a single 120 KB file splits into labelled parts that are all covered.
+    - a single 120 KB file splits into labelled parts that are all covered;
+    - a single line over 48,000 bytes, including multi-byte characters, splits into parts of at most `REVIEW_CHUNK_BYTES`, and the parts joined back give the original bytes.
   - Size limits:
     - more than 24 chunks escalates `diff_too_large` before any push;
     - `ReviewMode::Off` with a range over the chunk limit still pushes and opens the PR.
