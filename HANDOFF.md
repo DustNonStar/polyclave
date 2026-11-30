@@ -2039,3 +2039,55 @@ What changed:
 - The dialog pre-fills from the defaults for a new gate (a re-run keeps the gate's own values) and falls back to the old values when the call fails.
 
 Verified only with fakes: the UI (fake API) and the auto-gate start (fake reviewers). A real defaults-driven gate on the user's repository is part of the batch-end live check.
+
+## 2026-11-30 — P0 batch 3, Task 5 and live checks; batch report (lead: Claude, via Polyclave)
+
+Commits since Task 4:
+- `docs: record the batch 3 live bash check and its fix` (lead)
+- `fix(adapters): point claude code's temp dir at the run's private temp` (Codex Worker)
+- `docs: decide the no-reviewer gate fallback for batch 3` (lead)
+- `fix(daemon): fall back to the suggested reviewer and say why a gate is refused` (Codex Worker)
+- `fix(daemon): keep a paused host's gate refusal as a policy error` (lead)
+
+Tests:
+- Host gate on each fix: fmt, clippy, protocol and tsc pass, and the build succeeds. Workspace: 342, then 344 passed, 0 failed, including the Seatbelt tests on the host. Browser: 31 passed.
+- Native macOS and Windows CI is green for both fix branches.
+- No existing test changed.
+
+Task 5, live check: a Claude Worker's `Bash` tool inside Seatbelt. Scratch repository under `/tmp/polyclave-hc/p0b3-bash/`; Worker `claude-sonnet-5-5`; Claude Code 2.1.332.
+- **First run (`r2e6b1edc`):**
+  - Commands ran and printed real output.
+  - Every call also printed `zsh:1: operation not permitted: /tmp/claude-<id>-cwd` and exited 1.
+  - Cause: Claude Code writes its Bash cwd file to `CLAUDE_CODE_TMPDIR`, else `/tmp`; it ignores `TMPDIR`.
+  - Fixed by setting `CLAUDE_CODE_TMPDIR` to the Run's private temp. The Seatbelt profile was not widened.
+- **Re-run after the fix (`r5a420bf2`):**
+  - `git status`, `python3 --version` and `cargo --version` exit 0 with no denial line.
+  - `ls -la` still cannot read `..`. The worktree's parent is inside the daemon state directory, whose reads are denied by design; cargo prints a matching "could not canonicalize" warning.
+  - **Negative controls hold:** `ls ~/.ssh` gives "Operation not permitted", and `curl http://127.0.0.1:4310/` cannot connect while the daemon was listening on that port.
+
+Live checks of the gates (real daemon built from `main`, signed, on this host):
+- **Local-only gate, scratch repository with no GitHub origin:**
+  - Gates `g72bdb16b` and `g5e02c954` were reviewed by Codex with a coverage receipt and reached `awaiting_human_approval`.
+  - Approval set `merged`. `main`, `HEAD` and the working tree were unchanged, and re-approving returned 200.
+  - In both, the result branch already pointed at the reviewed head (R1 publishes it), so the `AlreadyAtHead` path ran. The fast-forward path is covered only by fixture tests.
+- **Default gate entry:**
+  - When the Run settled, the Hub got exactly one `pr_gate_offer` notice.
+  - The defaults route gave `local_only` with `local/repo` for the scratch repository, and `single_account` with `DustNonStar/polyclave-acceptance-sandbox` (derived from an SSH origin) for the GitHub sandbox.
+  - The Hub's own `run_pr_gate` call without reviewers was refused with no reason. This was fixed in this batch (see `PLAN-ISSUES.md`). After the fix, the same request opened gate `g5e02c954` with the suggested cross-vendor reviewer.
+- **Single-account GitHub gate (`gc7d197e5`, PR #3 on the private acceptance sandbox):**
+  - The branch was pushed and the PR opened. The review was posted as `COMMENTED` with the verdict as its first line, and auto-merge was not armed.
+  - The first approval was refused (409, BLOCKED): the sandbox requires 1 approving review, which a single account can never give (open `direction` item in `PLAN-ISSUES.md`).
+  - With the user's approval, the review requirement was removed for about one minute. Approval then squash-merged `4fe0b33` (one parent, only `notes/p0-batch3.md`) with the reviewed head `6efa43c`, and the setting was restored and verified identical.
+  - Re-approving the merged gate returns a generic 409 (open `detail` item).
+
+Verified only with fakes or fixtures: chunked review across many chunks, strict immediate merge versus auto-merge, the local fast-forward move, the `auto_gate_on_done` start, and every UI item (fake API).
+
+Open items for the next batch:
+- the single-account preflight for required reviews (`direction`);
+- re-approve parity (`detail`);
+- the Part 4a and 4b review nits (`PLAN-ISSUES.md`).
+
+Cleanup:
+- The daemon is running from the rebuilt, signed `main` build.
+- The CI watchers were stopped, and the gate worktrees and old local `polyclave/r*` branches were removed with the user's approval.
+- Scratch repositories remain under `/tmp/polyclave-hc/`.

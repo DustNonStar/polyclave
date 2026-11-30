@@ -691,3 +691,28 @@ The standing authorization adds neutral values only: reviewer credentials are wr
    - For `local_only` the field is read-only but still labelled "GitHub repository (owner/repo)" (`handcheck/p0-batch3-t4/item5-desktop-local.jpg`). A local label and a visual read-only cue belong with the next UI batch.
 3. **Part 4a review items still open:** a non-Ticket Run is not checked against a ticket before an automatic gate; a policy PUT that omits `auto_gate_on_done` turns it off; the completion sink has no direct test; the gate-start mutex is hub-wide; one `.expect("local slug")`.
 4. **Recommendation.** Fold these into the next hardening batch; none changes a decision.
+
+## [detail, resolved] P0 batch 3 — no-reviewer gate fallback: paused stays a policy error
+
+1. **What happened.** The work-list fix "fall back to the suggested reviewer and say why a gate is refused" said that a paused host should become `Refused("the host is paused")`. The existing test `hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direction_invariant` (`bins/polyclaved/src/hub_api/tests.rs:3019`) asserts `Err(Error::Policy)` for a paused host. The Codex commit followed the work list, and that test failed on the host.
+2. **Why.** The lead's work list overlooked a pinned test.
+3. **Decision.** The lead commit `fix(daemon): keep a paused host's gate refusal as a policy error` keeps `Policy` for a paused host. The reason text is for refusals the caller can act on (`Invalid`, `NotFound`). No test changed. That follow-up was reviewed by the lead only, not by a separate reviewer.
+
+## [direction, open] P0 batch 3 — single-account mode cannot merge where GitHub requires an approving review
+
+1. **What happened** (live check, `DustNonStar/polyclave-acceptance-sandbox` PR #3):
+   - The single-account gate pushed the branch, opened the PR and posted a COMMENTED review ("Polyclave review verdict: approve").
+   - Approval then got a 409: "GitHub reports this PR is not mergeable yet (BLOCKED); approve again when it is". GitHub reported `reviewDecision: REVIEW_REQUIRED`, because `main` requires 1 approving review.
+   - The lead removed the review requirement for about one minute (with the user's approval), approved (squash merge `4fe0b33`), and restored the setting exactly.
+2. **Why.**
+   - With one account, the bot is the PR author and cannot approve its own PR, so the gate can never become mergeable.
+   - The preflight checks push access and that the repository is not archived, but not branch protection. The 409 text suggests waiting, which can never help.
+3. **Options.**
+   - **(a) Preflight check.** It reads branch protection and rulesets for the base branch. When an approving review is required, it refuses before pushing, with the text "this branch requires an approving review; use strict mode with a reviewer account". Pros: an early and accurate refusal. Cons: one more GitHub call, and rulesets need a second endpoint.
+   - **(b) Approval-time text only.** When the PR is `BLOCKED` with `REVIEW_REQUIRED`, say that single-account cannot satisfy it. Pros: small. Cons: the PR has already been opened and reviewed for nothing.
+   - **(c) Fall back to strict.** When a reviewer token exists, switch to strict automatically. Cons: changes the policy silently.
+4. **Recommendation:** (a), with (b) as a backstop. Both belong in the next hardening batch.
+
+## [detail, open] P0 batch 3 — re-approving a merged GitHub gate returns a generic 409
+
+A merged local gate re-approved returns 200. A merged GitHub gate (`gc7d197e5`) re-approved returns 409 "The host refused this operation". The two kinds of gate should match: an idempotent 200 when the gate is already merged at that head.
