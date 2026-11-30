@@ -1974,3 +1974,30 @@ What changed:
   - **Strict:** unchanged.
 
 Verified only with fakes: GitHub (single-account preflight, COMMENT reviews, merge methods) and reviewers (scripted replies). A real single-account merge on a scratch repository is still to do before the batch closes.
+
+## 2026-11-30 — P0 batch 3, Task 3: local-only PR Gate (lead: Claude, via Polyclave)
+
+Commits:
+- `feat(hub): run the pr gate locally for repositories without github` (Part 3a, Codex Worker)
+- `feat(hub): approve a local pr gate into its result branch` (Part 3b, lead)
+- `fix(core): tighten local result branch checks` (lead, review follow-up)
+
+Why the lead wrote Part 3b: two whole-Task Runs and one Part 3b Run stopped without code, naming no conflict ("could not complete in this turn"). The decision and both tests are recorded in `PLAN-ISSUES.md`.
+
+Tests:
+- Host gate on Part 3b: fmt, clippy, protocol, tsc and build pass. Workspace: 332 passed, 0 failed. Browser: 29 passed.
+- The review follow-up re-ran clippy and both local-gate tests on the host.
+- Native macOS and Windows CI: see the merge.
+
+Review (`claude-sonnet-5-5`): approve with nits. The medium finding (no real ancestry case) and three low findings are fixed. The missing gate detail field is a recorded deviation.
+
+What changed:
+- A gate uses `local_only` when the stored policy says so, or when the policy is `single_account` and the Run's origin is missing or not GitHub. `strict` never falls back.
+- A local gate needs no GitHub credentials. It reviews from the mirror, never pushes and never opens a PR.
+- Approval fast-forwards `polyclave/<runId>` to the approved head with a non-forced fetch:
+  - a diverged, checked-out or foreign result branch is refused with a 409;
+  - re-approving the same head is a no-op;
+  - the base branch, `HEAD`, the index and the working tree are never touched.
+- Pause and auto-merge reconcile skip local gates.
+
+Verified only with local fixtures: everything here, since the local flow has no remote side. A real local-gate approval in the user's own repository is still to do before the batch closes.
