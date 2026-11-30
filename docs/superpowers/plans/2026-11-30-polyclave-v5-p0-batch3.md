@@ -307,3 +307,15 @@ Task 4 is done in two parts from the start, because whole-Task Runs repeatedly s
 - The live check in Task 5 has been run and recorded.
 - `HANDOFF.md` has the batch report, which keeps what was verified only with fakes apart from what was exercised for real.
 - Real GitHub single-account merges and real local-gate approvals are exercised by the lead on a scratch repository before the batch is called done, and are reported the same way.
+
+## Task 5 result and fix (lead decision, 2026-11-30)
+
+- **Live check (Run on a scratch repository, Claude Worker `claude-sonnet-5-5`, Claude Code 2.1.332).**
+  - `git status`, `ls`, `python3 --version` and `cargo --version` ran inside Seatbelt and printed real output.
+  - Both negative controls failed as required: `ls ~/.ssh` gave "Operation not permitted", and `curl http://127.0.0.1:4310/` could not connect while the daemon was listening.
+- **Defect.** Every Bash call also printed `zsh:1: operation not permitted: /tmp/claude-<id>-cwd` and exited 1, even when the command succeeded. Claude Code writes its Bash cwd file to `CLAUDE_CODE_TMPDIR`, falling back to `/tmp`; it does not read `TMPDIR`. The Seatbelt profile allows only the Run's `polyclave-tmp` and `/private/tmp/claude-<uid>/`, so the write is denied and the Worker sees a false failure on every command.
+- **Fix (P0, Worker Task), commit `fix(adapters): point claude code's temp dir at the run's private temp`.**
+  - The Claude Worker environment sets `CLAUDE_CODE_TMPDIR` to the same `polyclave-tmp` directory as `TMPDIR`, after removing any inherited value.
+  - Do not widen the Seatbelt profile. In particular, do not allow `/private/tmp/claude-*-cwd`: those names are shared with the user's own Claude Code sessions.
+  - New test: the prepared Claude Worker environment has exactly one `CLAUDE_CODE_TMPDIR`, equal to its `TMPDIR` and inside the staging directory. On macOS, extend nothing existing; add the assertion in a new test.
+- After the fix is merged, the lead re-runs the live check and expects every Bash call to exit 0 with no `operation not permitted` line except the two negative controls.
