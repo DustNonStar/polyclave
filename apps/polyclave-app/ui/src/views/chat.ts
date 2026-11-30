@@ -79,18 +79,18 @@ export function runCard(act: Actions, r: RunDto, opts: { compact?: boolean } = {
     live?.text ? h('p', { class: 'run-meta', text: '› ' + live.text.slice(-140) }) : null,
     r.status === 'failed' && r.detail ? h('p', { class: 'card-sub', text: r.detail }) : null,
     h('div', { class: 'run-meta' },
-      h('span', { text: 'Attempt ' + r.current_attempt + '/' + r.max_attempts }),
+      h('span', { text: t('chat.attempt', { current: r.current_attempt, max: r.max_attempts }) }),
       h('span', { class: 'progress grow', 'data-tone': tone, style: '--value:' + pct + '%' }, h('i')),
       h('span', { text: r.base_branch + ' @ ' + short(r.base_sha) })),
     h('div', { class: 'run-actions' },
-      button([icon('review', 'ic--sm'), r.status === 'needs_review' ? 'Review ' + short(sha) : 'Open'], () => act.openRun(r.id, true), undefined, { 'data-focus-key': 'open-' + r.id })));
+      button([icon('review', 'ic--sm'), r.status === 'needs_review' ? t('chat.reviewSha', { sha: short(sha) }) : t('chat.open')], () => act.openRun(r.id, true), undefined, { 'data-focus-key': 'open-' + r.id })));
   return card;
 }
 
 function overview(act: Actions): HTMLElement {
   const wrap = h('section', { class: 'welcome' },
-    h('h2', { text: 'Global Hub' }),
-    h('p', { text: 'Every registered project at a glance. Choose a project Hub to talk to it, or open a Worker run to review its evidence.' }));
+    h('h2', { text: t('chat.globalHub') }),
+    h('p', { text: t('chat.overview') }));
   const grid = h('div', { class: 'overview' });
   for (const s of hubSessions()) {
     const runs = sessionRuns(s.id);
@@ -98,35 +98,35 @@ function overview(act: Actions): HTMLElement {
       h('span', { class: 'card-title', text: s.name }),
       h('span', { class: 'card-sub mono', text: basename(s.repo_cwd) }),
       h('span', { class: 'stats' },
-        h('span', { text: runs.filter(r => r.status === 'running').length + ' running' }),
-        h('span', { text: runs.filter(r => r.status === 'needs_review').length + ' to review' }),
-        h('span', { text: runs.filter(r => r.status === 'done').length + ' verified' }))));
+        h('span', { text: t('chat.runningCount', { count: runs.filter(r => r.status === 'running').length }) }),
+        h('span', { text: t('chat.reviewCount', { count: runs.filter(r => r.status === 'needs_review').length }) }),
+        h('span', { text: t('chat.verifiedCount', { count: runs.filter(r => r.status === 'done').length }) }))));
   }
-  if (!grid.childElementCount) grid.append(h('p', { class: 'empty', text: 'No projects registered yet.' }));
+  if (!grid.childElementCount) grid.append(h('p', { class: 'empty', text: t('chat.noProjects') }));
   wrap.append(grid);
   return wrap;
 }
 
 function welcome(): HTMLElement {
   return h('section', { class: 'welcome' },
-    h('h2', { text: S.selected ? 'Start the conversation' : 'A local place to coordinate your agents' }),
-    h('p', { text: 'The Hub plans with you, records tickets and dispatches Workers into isolated attempts. Nothing leaves this machine except the provider calls you choose.' }),
+    h('h2', { text: S.selected ? t('chat.startConversation') : t('chat.localPlace') }),
+    h('p', { text: t('chat.welcome') }),
     h('ol', { class: 'steps' },
-      h('li', { text: 'Register a local repository with +.' }),
-      h('li', { text: 'Pick a provider and model in the selector above.' }),
-      h('li', { text: 'Describe the work; turn a message into a ticket when it is ready for a Worker.' })));
+      h('li', { text: t('chat.registerStep') }),
+      h('li', { text: t('chat.providerStep') }),
+      h('li', { text: t('chat.ticketStep') })));
 }
 
 export function renderChat(api: Api, act: Actions): void {
   const s = selectedSession();
-  byId('crumb-project').textContent = S.global ? 'All projects' : s ? basename(s.repo_cwd) : 'Polyclave';
-  byId('title').textContent = S.global ? 'Global Hub' : s?.name ?? 'Workspace Hub';
+  byId('crumb-project').textContent = S.global ? t('chat.allProjects') : s ? basename(s.repo_cwd) : 'Polyclave';
+  byId('title').textContent = S.global ? t('chat.globalHub') : s?.name ?? t('chat.workspaceHub');
 
   const ticket = s ? S.tickets.filter(t => t.hub === s.id && t.status !== 'done' && t.status !== 'cancelled').slice(-1)[0] : undefined;
   const chip = byId<HTMLButtonElement>('ticket-chip');
   chip.hidden = !ticket || S.global;
   if (ticket) {
-    chip.textContent = 'Ticket ' + ticket.id + ' · ' + ticket.used + '/' + ticket.limit + ' runs';
+    chip.textContent = t('chat.ticketChip', { id: ticket.id, used: ticket.used, limit: ticket.limit });
     chip.dataset.tone = ticket.status === 'blocked_on_user' ? 'review' : '';
     chip.onclick = () => act.setPanel('Topology');
   }
@@ -165,18 +165,18 @@ export function renderChat(api: Api, act: Actions): void {
   // Composer chrome
   const prompt = byId<HTMLTextAreaElement>('prompt');
   prompt.disabled = S.global || !s;
-  prompt.placeholder = S.global ? 'Choose a project Hub to send a message' : s ? 'Message ' + s.name + ' — Enter to send, Shift+Enter for a new line' : 'Register a project to start';
+  prompt.placeholder = S.global ? t('chat.chooseHub') : s ? t('chat.messagePlaceholder', { name: s.name }) : t('chat.registerProject');
   byId<HTMLButtonElement>('send').disabled = S.global || !s;
   const pill = byId<HTMLButtonElement>('model-pill');
   pill.replaceChildren(h('span', { class: 'label', text: currentModelLabel() }), icon('chevronDown', 'ic--sm'));
   pill.disabled = !s || S.global;
   const verified = S.memory.filter(m => m.status === 'verified').length;
-  byId('memory-chip').replaceChildren(icon('memory', 'ic--sm'), h('span', { text: 'Memory ' + verified }));
+  byId('memory-chip').replaceChildren(icon('memory', 'ic--sm'), h('span', { text: t('chat.memoryCount', { count: verified }) }));
   const vendor = vendorOf(s ? s.profile_id + ' ' + s.provider_model : '');
   const usage = S.usage.find(u => vendorOf(u.vendor) === vendor);
   const ctx = usage?.context ?? null;
   byId('vial-label').textContent = (ctx ? compact(ctx) : '—') + ' / 512K';
-  byId('vial-wrap').title = ctx ? 'Largest prompt in the last 24 hours: ' + ctx.toLocaleString() + ' of 512,000 tokens' : 'Context use not reported yet';
+  byId('vial-wrap').title = ctx ? t('chat.contextTitle', { count: ctx.toLocaleString() }) : t('chat.contextUnreported');
   document.dispatchEvent(new CustomEvent('pc-context', { detail: ctx ? ctx / 512000 : 0 }));
 }
 

@@ -1,4 +1,5 @@
 // Dialog flows that create durable records. Each one shows the exact data and saves only on explicit confirmation.
+import { t } from '../i18n.js';
 import type { Api } from '../api/client.js';
 import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDto, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
 import { S, selectedSession } from '../state/store.js';
@@ -15,128 +16,130 @@ function errorLine(): HTMLElement { const p = h('p', { class: 'field-hint', role
 export function rememberRule(api: Api, act: Actions, text: string, source: { message_id: number } | { run_id: string }): void {
   const session = S.selected;
   if (!session) return;
-  const [titleL, title] = textField('Rule title', { value: text.split('\n')[0]?.slice(0, 64) || 'Project rule' });
-  const [ruleL, rule] = areaField('Rule text', { value: text, rows: 5 });
-  const [kindL, kind] = selectField('Kind', KINDS, 'constraint');
+  const [titleL, title] = textField(t('flows.ruleTitle'), { value: text.split('\n')[0]?.slice(0, 64) || t('flows.projectRule') });
+  const [ruleL, rule] = areaField(t('flows.ruleText'), { value: text, rows: 5 });
+  const [kindL, kind] = selectField(t('flows.kind'), KINDS, 'constraint');
+  const kindLabels = [t('flows.kindConstraint'), t('flows.kindPreference'), t('flows.kindPitfall'), t('flows.kindDecision'), t('flows.kindCodebaseFact')];
+  Array.from(kind.options).forEach((option, i) => { option.text = kindLabels[i] ?? option.text; });
   const err = errorLine();
-  const save = button([icon('check'), 'Confirm and save'], () => {
-    const t = title.value.trim(), c = rule.value.trim();
-    if (!t || !c) { err.textContent = 'A title and rule text are required.'; return; }
+  const save = button([icon('check'), t('flows.confirmAndSave')], () => {
+    const ruleTitle = title.value.trim(), c = rule.value.trim();
+    if (!ruleTitle || !c) { err.textContent = t('flows.aTitleAndRuleTextAreRequired'); return; }
     save.disabled = true;
     void (async () => {
-      const draft = await api.draftMemory(session, kind.value as MemoryKind, t, c, source);
+      const draft = await api.draftMemory(session, kind.value as MemoryKind, ruleTitle, c, source);
       await api.commitMemory(session, draft.id);
       closeDialog();
-      act.tell('Verified rule saved', 'info');
+      act.tell(t('flows.verifiedRuleSaved'), 'info');
       act.setPanel('Memory');
       await act.refresh();
-    })().catch(e => { save.disabled = false; err.textContent = e instanceof Error ? e.message : 'The rule was not saved'; });
+    })().catch(e => { save.disabled = false; err.textContent = e instanceof Error ? e.message : t('flows.theRuleWasNotSaved'); });
   }, 'btn-primary');
-  openDialog('Remember this rule', [
-    h('p', { text: 'Check the wording. The rule is drafted and then verified only when you confirm; until then nothing is applied to future turns.' }),
+  openDialog(t('flows.rememberThisRule'), [
+    h('p', { text: t('flows.checkTheWordingTheRuleIsDrafted') }),
     titleL, ruleL, kindL,
-    h('p', { class: 'field-hint', text: 'Scope: this project. Earlier versions are kept as superseded records.' }), err,
-  ], { footer: [button('Cancel', closeDialog, 'btn-ghost'), save] });
+    h('p', { class: 'field-hint', text: t('flows.scopeThisProjectEarlierVersionsAreKept') }), err,
+  ], { footer: [button(t('flows.cancel'), closeDialog, 'btn-ghost'), save] });
 }
 
 export function createTicket(api: Api, act: Actions, messageId: number, text: string): void {
   const session = S.selected;
   if (!session) return;
-  const [titleL, title] = textField('Ticket title', { value: text.split('\n')[0]?.slice(0, 80) ?? '' });
-  const [goalL, goal] = areaField('Goal', { value: text, rows: 3 });
-  const [pathsL, paths] = areaField('Allowed paths', { placeholder: 'crates/polyclave-os/\ndocs/notes.md', rows: 2, hint: 'One per line, relative to the repository. Required.' });
-  const [forbidL, forbid] = areaField('Forbidden actions', { placeholder: 'push to main', rows: 2, hint: 'Optional, one per line.' });
-  const [critL, crit] = areaField('Acceptance criteria', { placeholder: 'cargo test passes', rows: 2, hint: 'Optional, one per line.' });
-  const [maxL, max] = textField('Run budget', { value: '4', type: 'text', hint: 'Maximum Worker runs for this ticket (1–12).' });
+  const [titleL, title] = textField(t('flows.ticketTitle'), { value: text.split('\n')[0]?.slice(0, 80) ?? '' });
+  const [goalL, goal] = areaField(t('flows.goal'), { value: text, rows: 3 });
+  const [pathsL, paths] = areaField(t('flows.allowedPaths'), { placeholder: 'crates/polyclave-os/\ndocs/notes.md', rows: 2, hint: t('flows.onePerLineRelativeToTheRepository') });
+  const [forbidL, forbid] = areaField(t('flows.forbiddenActions'), { placeholder: t('flows.pushToMain'), rows: 2, hint: t('flows.optionalOnePerLine') });
+  const [critL, crit] = areaField(t('flows.acceptanceCriteria'), { placeholder: t('flows.cargoTestPasses'), rows: 2, hint: t('flows.optionalOnePerLine') });
+  const [maxL, max] = textField(t('flows.runBudget'), { value: '4', type: 'text', hint: t('flows.runBudgetHint') });
   max.inputMode = 'numeric';
   const err = errorLine();
-  const save = button([icon('ticket'), 'Create ticket'], () => {
+  const save = button([icon('ticket'), t('flows.createTicket')], () => {
     const allowed = lines(paths.value);
     const budget = Number.parseInt(max.value, 10);
-    if (!title.value.trim() || !goal.value.trim()) { err.textContent = 'A title and goal are required.'; return; }
-    if (!allowed.length) { err.textContent = 'List at least one allowed path.'; return; }
-    if (!Number.isInteger(budget) || budget < 1 || budget > 12) { err.textContent = 'The run budget must be a whole number from 1 to 12.'; return; }
+    if (!title.value.trim() || !goal.value.trim()) { err.textContent = t('flows.aTitleAndGoalAreRequired'); return; }
+    if (!allowed.length) { err.textContent = t('flows.listAtLeastOneAllowedPath'); return; }
+    if (!Number.isInteger(budget) || budget < 1 || budget > 12) { err.textContent = t('flows.theRunBudgetMustBeAWhole'); return; }
     save.disabled = true;
     void api.createTicket(session, messageId, title.value.trim(), {
       goal: goal.value.trim(), allowed_paths: allowed, forbidden_actions: lines(forbid.value), acceptance_criteria: lines(crit.value),
     }, budget).then(async () => {
-      closeDialog(); act.tell('Ticket created', 'info'); act.setPanel('Topology'); await act.refresh();
-    }).catch(e => { save.disabled = false; err.textContent = e instanceof Error ? e.message : 'The ticket was not created'; });
+      closeDialog(); act.tell(t('flows.ticketCreated'), 'info'); act.setPanel('Topology'); await act.refresh();
+    }).catch(e => { save.disabled = false; err.textContent = e instanceof Error ? e.message : t('flows.theTicketWasNotCreated'); });
   }, 'btn-primary');
-  openDialog('Create ticket', [
-    h('p', { text: 'A ticket records an explicit mandate from this message. Workers dispatched under it stay inside the allowed paths.' }),
+  openDialog(t('flows.createTicket'), [
+    h('p', { text: t('flows.aTicketRecordsAnExplicitMandateFrom') }),
     titleL, goalL, h('div', { class: 'grid-2' }, pathsL, forbidL), critL, maxL, err,
-  ], { footer: [button('Cancel', closeDialog, 'btn-ghost'), save] });
+  ], { footer: [button(t('flows.cancel'), closeDialog, 'btn-ghost'), save] });
 }
 
 export function dispatchWorker(api: Api, act: Actions, ticketId: string | null): void {
   const s = selectedSession();
-  if (!s) { act.tell('Choose a project Hub first'); return; }
+  if (!s) { act.tell(t('flows.chooseAProjectHubFirst')); return; }
   let vendor: Vendor = 'codex';
-  const vendorSeg = segmented('Worker vendor', ['codex', 'claude', 'agy', 'dsh'] as const, vendor, v => { vendor = v; }, { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', dsh: 'DSH' });
-  const [modelL, model] = textField('Model', { placeholder: 'Vendor default', hint: 'Leave empty to use the vendor default.', mono: true });
-  const [branchL, branch] = textField('Base branch', { value: 'main', mono: true });
-  const [instL, inst] = areaField('Instructions', { rows: 6, placeholder: 'Describe the change, the files involved and how to verify it.' });
+  const vendorSeg = segmented(t('flows.workerVendor'), ['codex', 'claude', 'agy', 'dsh'] as const, vendor, v => { vendor = v; }, { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', dsh: 'DSH' });
+  const [modelL, model] = textField(t('flows.model'), { placeholder: t('flows.vendorDefault'), hint: t('flows.leaveEmptyToUseTheVendorDefault'), mono: true });
+  const [branchL, branch] = textField(t('flows.baseBranch'), { value: 'main', mono: true });
+  const [instL, inst] = areaField(t('flows.instructions'), { rows: 6, placeholder: t('flows.describeTheChangeTheFilesInvolvedAnd') });
   const err = errorLine();
-  const go = button([icon('bolt'), 'Dispatch Worker'], () => {
-    if (!inst.value.trim()) { err.textContent = 'Instructions are required.'; return; }
-    if (!branch.value.trim()) { err.textContent = 'A base branch is required.'; return; }
+  const go = button([icon('bolt'), t('flows.dispatchWorker')], () => {
+    if (!inst.value.trim()) { err.textContent = t('flows.instructionsAreRequired'); return; }
+    if (!branch.value.trim()) { err.textContent = t('flows.aBaseBranchIsRequired'); return; }
     go.disabled = true;
     void api.dispatch({
       hub_session_id: s.id, request_id: crypto.randomUUID(), vendor, model: model.value.trim() || null, repo_cwd: s.repo_cwd,
       instructions: inst.value.trim(), base_branch: branch.value.trim(), ticket_id: ticketId,
     }).then(async run => {
-      closeDialog(); act.tell('Worker ' + run.id + ' dispatched', 'info'); await act.refresh(); act.openRun(run.id, true);
-    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : 'The Worker was not dispatched'; });
+      closeDialog(); act.tell(t('flows.workerDispatched', { id: run.id }), 'info'); await act.refresh(); act.openRun(run.id, true);
+    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : t('flows.theWorkerWasNotDispatched'); });
   }, 'btn-primary');
-  openDialog(ticketId ? 'Dispatch Worker · ' + ticketId : 'Dispatch Worker', [
-    h('p', { text: 'The host prepares an isolated Attempt worktree from the base branch and verifies the result before you review it.' }),
-    h('div', { class: 'field-label' }, h('span', { text: 'Vendor' }), vendorSeg), h('div', { class: 'grid-2' }, modelL, branchL), instL, err,
-  ], { footer: [button('Cancel', closeDialog, 'btn-ghost'), go] });
+  openDialog(ticketId ? t('flows.dispatchTitle', { id: ticketId }) : t('flows.dispatchWorker'), [
+    h('p', { text: t('flows.theHostPreparesAnIsolatedAttemptWorktree') }),
+    h('div', { class: 'field-label' }, h('span', { text: t('flows.vendor') }), vendorSeg), h('div', { class: 'grid-2' }, modelL, branchL), instL, err,
+  ], { footer: [button(t('flows.cancel'), closeDialog, 'btn-ghost'), go] });
 }
 
 export function startCouncilDialog(api: Api, act: Actions): void {
   const s = selectedSession();
-  if (!s) { act.tell('Choose a project Hub first'); return; }
+  if (!s) { act.tell(t('flows.chooseAProjectHubFirst')); return; }
   let level: CouncilLevel = 'direction';
   let preference: PlanningPreference = 'balanced';
-  const levelSeg = segmented('Council level', ['direction', 'detail'] as const, level, v => { level = v; }, { direction: 'Direction · user picks', detail: 'Detail · auto-selects if safe' });
-  const prefSeg = segmented('Planning preference', ['thorough', 'balanced', 'conservative'] as const, preference, v => { preference = v; }, { thorough: 'Thorough', balanced: 'Balanced', conservative: 'Conservative' });
-  const [promptL, prompt] = areaField('Proposal prompt', { rows: 5, placeholder: 'Describe the architectural question or implementation trade-offs for the blind council.' });
+  const levelSeg = segmented(t('flows.councilLevel'), ['direction', 'detail'] as const, level, v => { level = v; }, { direction: t('flows.directionUserPicks'), detail: t('flows.detailAutoSelectsIfSafe') });
+  const prefSeg = segmented(t('flows.planningPreference'), ['thorough', 'balanced', 'conservative'] as const, preference, v => { preference = v; }, { thorough: t('flows.thorough'), balanced: t('flows.balanced'), conservative: t('flows.conservative') });
+  const [promptL, prompt] = areaField(t('flows.proposalPrompt'), { rows: 5, placeholder: t('flows.describeTheArchitecturalQuestionOrImplementationTrade') });
   const err = errorLine();
-  const go = button([icon('bolt'), 'Start Council'], () => {
+  const go = button([icon('bolt'), t('flows.startCouncil')], () => {
     const text = prompt.value.trim();
-    if (!text) { err.textContent = 'A prompt is required.'; return; }
+    if (!text) { err.textContent = t('flows.aPromptIsRequired'); return; }
     go.disabled = true;
     void api.startCouncil({ hub_session_id: s.id, repo_cwd: s.repo_cwd, level, preference, prompt: text }).then(async council => {
       closeDialog();
       S.activeCouncil = council.id;
       S.reviewView = 'council';
       act.setPanel('Review');
-      act.tell('Council ' + council.id + ' started', 'info');
+      act.tell(t('flows.councilStarted', { id: council.id }), 'info');
       await act.refresh();
-    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : 'The council could not be started'; });
+    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : t('flows.theCouncilCouldNotBeStarted'); });
   }, 'btn-primary');
-  openDialog('Start blind council', [
-    h('p', { text: 'Enabled managers produce independent proposals without seeing each other. Vendor and model identities stay hidden until a decision is made.' }),
-    h('div', { class: 'field-label' }, h('span', { text: 'Level' }), levelSeg),
-    h('div', { class: 'field-label' }, h('span', { text: 'Preference' }), prefSeg),
+  openDialog(t('flows.startBlindCouncil'), [
+    h('p', { text: t('flows.enabledManagersProduceIndependentProposalsWithoutSeeing') }),
+    h('div', { class: 'field-label' }, h('span', { text: t('flows.level') }), levelSeg),
+    h('div', { class: 'field-label' }, h('span', { text: t('flows.preference') }), prefSeg),
     promptL, err,
-  ], { footer: [button('Cancel', closeDialog, 'btn-ghost'), go] });
+  ], { footer: [button(t('flows.cancel'), closeDialog, 'btn-ghost'), go] });
 }
 
 export function registerProject(api: Api, act: Actions): void {
-  const [nameL, name] = textField('Project name', { placeholder: 'polyclave' });
-  const [pathL, path] = textField('Local repository path', { placeholder: '~/Developer/project', mono: true, hint: 'The daemon resolves and checks the path before registering it.' });
+  const [nameL, name] = textField(t('flows.projectName'), { placeholder: 'polyclave' });
+  const [pathL, path] = textField(t('flows.localRepositoryPath'), { placeholder: '~/Developer/project', mono: true, hint: t('flows.theDaemonResolvesAndChecksThePath') });
   const err = errorLine();
-  const go = button([icon('plus'), 'Register'], () => {
-    if (!name.value.trim() || !path.value.trim()) { err.textContent = 'A name and a path are required.'; return; }
+  const go = button([icon('plus'), t('flows.register')], () => {
+    if (!name.value.trim() || !path.value.trim()) { err.textContent = t('flows.aNameAndAPathAreRequired'); return; }
     go.disabled = true;
     void api.register(name.value.trim(), path.value.trim()).then(async s => {
       closeDialog(); await act.refresh(); act.selectSession(s.id);
-    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : 'The project was not registered'; });
+    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : t('flows.theProjectWasNotRegistered'); });
   }, 'btn-primary');
-  openDialog('Register project', [nameL, pathL, err], { footer: [button('Cancel', closeDialog, 'btn-ghost'), go] });
+  openDialog(t('flows.registerProject'), [nameL, pathL, err], { footer: [button(t('flows.cancel'), closeDialog, 'btn-ghost'), go] });
 }
 
 export function tokenDialog(act: Actions): void {
@@ -144,29 +147,29 @@ export function tokenDialog(act: Actions): void {
   // On the phone the pairing link is the only way in: the loopback capability
   // token is printed on the host's own machine and is useless here. A device
   // token can still be pasted if the link was consumed on another tab.
-  const [tokL, tok] = textField(https ? 'Paired device token' : 'Local daemon token', {
+  const [tokL, tok] = textField(https ? t('flows.pairedDeviceToken') : t('flows.localDaemonToken'), {
     type: 'password', mono: true, autocomplete: 'off',
-    hint: https ? 'Issued when the pairing link was opened. Leave empty to rescan a new link.' : 'Printed by polyclaved at start-up after #token=.',
+    hint: https ? t('flows.issuedWhenThePairingLinkWasOpened') : t('flows.printedByPolyclavedAtStartUpAfter'),
   });
   const err = errorLine();
-  const go = button(https ? 'Reconnect' : 'Connect', () => {
+  const go = button(https ? t('flows.reconnect') : t('flows.connect'), () => {
     const value = tok.value.trim();
     tok.value = '';
     if (!/^[0-9a-f]{32,64}$/i.test(value)) {
       err.textContent = https
-        ? 'Open the pairing link again to get a new device token, or paste the token this device was given.'
-        : 'Use the local daemon address (127.0.0.1) and its token.';
+        ? t('flows.openThePairingLinkAgainToGet')
+        : t('flows.localDaemonAddressHint');
       return;
     }
     try {
       if (https) localStorage.setItem('pc-device', value); else sessionStorage.setItem('pc-session', value);
-    } catch { act.tell('Storage is unavailable'); return; }
+    } catch { act.tell(t('flows.storageIsUnavailable')); return; }
     location.reload();
   }, 'btn-primary');
-  openDialog(https ? 'Reconnect this device' : 'Connect to the local daemon', [
+  openDialog(https ? t('flows.reconnectThisDevice') : t('flows.connectToTheLocalDaemon'), [
     h('p', { text: https
-      ? 'This device talks to Polyclave through the host\u2019s Tailscale HTTPS origin. Open a fresh pairing link from the host, or paste the device token it issued.'
-      : 'Open the address polyclaved printed, or paste its token here. The token stays in this tab only.' }),
+      ? t('flows.deviceHint', {})
+      : t('flows.openTheAddressPolyclavedPrintedOrPaste') }),
     tokL, err,
   ], { footer: [go] });
 }
@@ -181,13 +184,13 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
   let reviewerVendor: Vendor = preset?.vendor ?? defaultReviewer;
   let reviewerEffort: string = preset?.reasoning_effort ?? 'default';
   let modelEdited = false;
-  const [slugL, slug] = textField('GitHub repository (owner/repo)', { placeholder: 'owner/repo', value: rerun?.repo_slug, mono: true });
-  const [branchL, branch] = textField('PR branch', { value: rerun?.branch ?? 'polyclave/' + run.id, mono: true });
-  const [titleL, title] = textField('PR title', { value: (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
-  const [modelL, model] = textField('Reviewer model', { value: preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
+  const [slugL, slug] = textField(t('flows.gitHubRepositoryOwnerRepo'), { placeholder: 'owner/repo', value: rerun?.repo_slug, mono: true });
+  const [branchL, branch] = textField(t('flows.pRBranch'), { value: rerun?.branch ?? 'polyclave/' + run.id, mono: true });
+  const [titleL, title] = textField(t('flows.pRTitle'), { value: (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
+  const [modelL, model] = textField(t('flows.reviewerModel'), { value: preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
   model.addEventListener('input', () => { modelEdited = true; });
   const revSeg = segmented(
-    'Reviewer vendor',
+    t('flows.reviewerVendor'),
     ['codex', 'claude', 'agy', 'dsh'] as const,
     reviewerVendor,
     v => {
@@ -197,16 +200,16 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
     { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', dsh: 'DSH' },
   );
   const effortSeg = segmented(
-    'Reviewer reasoning effort',
+    t('flows.reviewerReasoningEffort'),
     ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const,
     reviewerEffort as 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max',
     v => { reviewerEffort = v; },
-    { default: 'Default', low: 'Low', medium: 'Med', high: 'High', xhigh: 'XHigh', max: 'Max' },
+    { default: t('flows.default'), low: t('flows.low'), medium: t('flows.med'), high: t('flows.high'), xhigh: t('flows.xHigh'), max: t('flows.max') },
   );
   const reviewerWrap = h('div', { style: 'display:grid;gap:10px;min-width:0' },
-    h('div', { class: 'field-label' }, h('span', { text: 'Reviewer vendor' }), revSeg),
+    h('div', { class: 'field-label' }, h('span', { text: t('flows.reviewerVendor') }), revSeg),
     modelL,
-    h('div', { class: 'field-label' }, h('span', { text: 'Reviewer reasoning effort' }), effortSeg),
+    h('div', { class: 'field-label' }, h('span', { text: t('flows.reviewerReasoningEffort') }), effortSeg),
   );
   const seatsSummary = h('p', { class: 'field-hint' });
   const syncModeUi = () => {
@@ -216,27 +219,27 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
       S.reviewPolicy.blind_seats.length > 0;
     reviewerWrap.style.display = isOff || usesConfiguredBlindSeats ? 'none' : 'grid';
     if (isOff) {
-      seatsSummary.textContent = 'AI review is off for this PR: pushes and opens the PR for direct human approval (auto-merge is never armed).';
+      seatsSummary.textContent = t('flows.aIReviewIsOffForThisPR');
       seatsSummary.style.display = 'block';
     } else if (usesConfiguredBlindSeats) {
-      seatsSummary.textContent = 'Configured seats (' + S.reviewPolicy.blind_seats.length + '): ' + S.reviewPolicy.blind_seats.map(s => s.vendor + (s.model ? '/' + s.model : '') + (s.reasoning_effort ? ' (' + s.reasoning_effort + ')' : '')).join(', ');
+      seatsSummary.textContent = t('flows.seatsSummary', { count: S.reviewPolicy.blind_seats.length, seats: S.reviewPolicy.blind_seats.map(s => s.vendor + (s.model ? '/' + s.model : '') + (s.reasoning_effort ? ' (' + s.reasoning_effort + ')' : '')).join(', ') });
       seatsSummary.style.display = 'block';
     } else {
       seatsSummary.style.display = 'none';
     }
   };
   const modeSeg = segmented(
-    'Review mode',
+    t('flows.reviewMode'),
     ['off', 'daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const,
     selectedMode,
     v => { selectedMode = v; syncModeUi(); },
-    { off: 'Off', daily_heterogeneous: 'Daily', token_saver_blind: 'Blind', milestone_cross_review: 'Milestone' },
+    { off: t('flows.off'), daily_heterogeneous: t('flows.daily'), token_saver_blind: t('flows.blind'), milestone_cross_review: t('flows.milestone') },
   );
   syncModeUi();
   const err = errorLine();
-  const go = button([icon('review'), rerun ? 'Run PR Gate' : 'Open PR Gate'], () => {
+  const go = button([icon('review'), rerun ? t('flows.runPRGate') : t('flows.openPRGate')], () => {
     const repoSlug = slug.value.trim();
-    if (!/^[^/\s]+\/[^/\s]+$/.test(repoSlug)) { err.textContent = 'Enter repository as owner/repo.'; return; }
+    if (!/^[^/\s]+\/[^/\s]+$/.test(repoSlug)) { err.textContent = t('flows.enterRepositoryAsOwnerRepo'); return; }
     go.disabled = true;
     const usesConfiguredBlindSeats =
       (selectedMode === 'token_saver_blind' || selectedMode === 'milestone_cross_review') &&
@@ -260,15 +263,15 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
       S.activePrGate = gate.id;
       S.reviewView = 'pr_gates';
       act.setPanel('Review');
-      act.tell('PR Gate ' + gate.id + ' started', 'info');
+      act.tell(t('flows.gateStarted', { id: gate.id }), 'info');
       await act.refresh();
-    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : 'PR Gate could not be started'; });
+    }).catch(e => { go.disabled = false; err.textContent = e instanceof Error ? e.message : t('flows.pRGateCouldNotBeStarted'); });
   }, 'btn-primary');
-  openDialog(rerun ? 'Run PR Gate · ' + rerun.id : 'Open PR Gate · ' + run.id, [
-    h('p', { text: 'Pushes R1-verified commit ' + run.result_sha?.slice(0, 7) + ' and runs review before asking for your approval.' }),
-    h('div', { class: 'field-label' }, h('span', { text: 'Review mode' }), modeSeg),
+  openDialog(rerun ? t('flows.runGateTitle', { id: rerun.id }) : t('flows.openGateTitle', { id: run.id }), [
+    h('p', { text: t('flows.gateHint', { sha: String(run.result_sha?.slice(0, 7)) }) }),
+    h('div', { class: 'field-label' }, h('span', { text: t('flows.reviewMode') }), modeSeg),
     seatsSummary,
     slugL, h('div', { class: 'grid-2' }, branchL, titleL),
     reviewerWrap, err,
-  ], { footer: [button('Cancel', closeDialog, 'btn-ghost'), go] });
+  ], { footer: [button(t('flows.cancel'), closeDialog, 'btn-ghost'), go] });
 }
