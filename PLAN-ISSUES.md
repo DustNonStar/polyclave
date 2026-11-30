@@ -700,7 +700,7 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 
 ## [direction, open] P0 batch 3 — single-account mode cannot merge where GitHub requires an approving review
 
-1. **What happened** (live check, `DustNonStar/polyclave-acceptance-sandbox` PR #3):
+1. **What happened** (live check, the private acceptance sandbox, PR #3):
    - The single-account gate pushed the branch, opened the PR and posted a COMMENTED review ("Polyclave review verdict: approve").
    - Approval then got a 409: "GitHub reports this PR is not mergeable yet (BLOCKED); approve again when it is". GitHub reported `reviewDecision: REVIEW_REQUIRED`, because `main` requires 1 approving review.
    - The lead removed the review requirement for about one minute (with the user's approval), approved (squash merge `4fe0b33`), and restored the setting exactly.

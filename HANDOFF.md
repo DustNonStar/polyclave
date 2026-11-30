@@ -2072,7 +2072,7 @@ Live checks of the gates (real daemon built from `main`, signed, on this host):
   - In both, the result branch already pointed at the reviewed head (R1 publishes it), so the `AlreadyAtHead` path ran. The fast-forward path is covered only by fixture tests.
 - **Default gate entry:**
   - When the Run settled, the Hub got exactly one `pr_gate_offer` notice.
-  - The defaults route gave `local_only` with `local/repo` for the scratch repository, and `single_account` with `DustNonStar/polyclave-acceptance-sandbox` (derived from an SSH origin) for the GitHub sandbox.
+  - The defaults route gave `local_only` with `local/repo` for the scratch repository, and `single_account` with the sandbox slug (derived from an SSH origin) for the GitHub sandbox.
   - The Hub's own `run_pr_gate` call without reviewers was refused with no reason. This was fixed in this batch (see `PLAN-ISSUES.md`). After the fix, the same request opened gate `g5e02c954` with the suggested cross-vendor reviewer.
 - **Single-account GitHub gate (`gc7d197e5`, PR #3 on the private acceptance sandbox):**
   - The branch was pushed and the PR opened. The review was posted as `COMMENTED` with the verdict as its first line, and auto-merge was not armed.
