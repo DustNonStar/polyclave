@@ -1930,3 +1930,10 @@ Verified only with fakes: GitHub merge-state errors (fake SCM). Not exercised: a
 Hand check: no new UI beyond copy selection, covered by the browser tests at 1440 and 375; the CUA card and status indicator are gone (browser tests pass without them). No screenshots this batch.
 Cleanup: run worktrees under `/tmp/polyclave-hc/b2-*`; the 4310 daemon keeps running and is rebuilt after merge.
 Not done: P0 batch 3 (review diff cap, single-account PR Gate mode, default gate entry after `done`, live Claude `Bash` check in Seatbelt).
+
+## Keychain reads through the security tool (2026-11-30)
+
+Commits: 3ea2b85 fix(os): read macos keychain items through the security tool
+Why: a locally signed polyclaved has no Team ID, so each Keychain "Always Allow" was bound to the binary's cdhash and every rebuild prompted again (unified log: `ACL partition mismatch: client cdhash:…`). macOS reads now go through Apple's `/usr/bin/security`; writes still use the keyring crate.
+Tests: workspace 298 passed (two new parser tests); native macOS and Windows CI green on 3ea2b85. Merged by the lead at the user's request.
+Not verified by tests: the live Keychain read; checked by hand after the daemon restart.
