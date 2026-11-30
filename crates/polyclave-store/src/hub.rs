@@ -526,7 +526,7 @@ impl Store {
                 [source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let data=mandate.to_string();
             if let Some((id,prior_title,prior_data,prior_budget))=existing{
-                if prior_title!=title || prior_data!=data || prior_budget!=max{return Err(Error::ConflictError);}
+                if prior_title!=title || prior_data!=data || prior_budget<max{return Err(Error::ConflictError);}
                 return load_ticket(db,&id);
             }
             let id=crate::new_id('t');

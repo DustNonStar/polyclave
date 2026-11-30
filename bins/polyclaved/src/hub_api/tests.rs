@@ -10,6 +10,72 @@ use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn ticket_extension_rejects_device_and_missing_credentials() {
+    let (_dir, hub, _rx) = test_hub().await;
+    insert_ticket(&hub.store, "owner-only", "hub", "repo", 1, "active");
+    let (_, secret) = hub
+        .store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Ios, "phone", 600)
+        .unwrap();
+    let (_, token) = hub
+        .store
+        .exchange_pairing_ticket(&secret, Some("user@tailnet".into()))
+        .unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: hub.store.clone(),
+            runs: hub.runs.clone(),
+            runner: hub.runner.clone(),
+            stream: hub.stream.clone(),
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store("owner".into(), 4310, Some(hub.store.clone())),
+    );
+    let request = |token: Option<&str>| {
+        let mut builder = Request::post("/api/tickets/owner-only/extend")
+            .header("host", "polyclave.tailnet.ts.net")
+            .header("Tailscale-User-Login", "user@tailnet")
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder
+            .body(Body::from(json!({"add_runs":1}).to_string()))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request(Some(&token)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.oneshot(request(None)).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn ticket_tool_accepts_original_budget_after_extension() {
+    let (_dir, hub, _rx) = test_hub().await;
+    insert_ticket(&hub.store, "replay-tool", "hub", "repo", 1, "active");
+    hub.store.extend_ticket_budget("replay-tool", 1).unwrap();
+    let scope = ToolScope::new(1, "hub", "hub", "repo");
+    assert!(hub
+        .call_tool(
+            &scope,
+            "create_or_update_ticket",
+            json!({"ticket_id":"replay-tool", "max_runs":1})
+        )
+        .await
+        .is_ok());
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn extended_ticket_can_dispatch_a_previously_budget_refused_run() {
     let p = mesh_pair().await;
     insert_ticket(&p.primary.store, "t-extend", "hub", &p.repo, 1, "active");
@@ -135,7 +201,9 @@ async fn owner_can_extend_exhausted_ticket_budget() {
             .status(),
         StatusCode::CONFLICT
     );
-    assert!(!json!(tool_list(true)).to_string().contains("extend_ticket"));
+    assert!(tool_list(true)
+        .iter()
+        .all(|tool| !tool["name"].as_str().unwrap().contains("extend")));
     hub.close().await;
 }
 

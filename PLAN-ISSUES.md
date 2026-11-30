@@ -517,3 +517,7 @@ An early approval can run concurrently with startup reconciliation (`bins/polycl
 3. Recommended: authorize updating this named admission test to make a real .github/workflows/check.yml commit, preserving its reviewer assertions and caller-high-risk case. Implementation and new tests remain undone pending authorization.
 
 **Lead resolution (2026-11-30):** The Task 1 test was added by Task 1 and may change. `host_and_caller_high_risk_require_two_different_vendor_reviewers` now commits a real `.github/workflows/check.yml` change from base to head instead of setting the mandate field; it retains the reviewer assertions and caller-high-risk case. The mandate remains `["**"]`.
+
+# Resolved detail — ticket budget extension
+
+The Task 3 live-schema change widens the tickets `max_runs` CHECK from 20 to 100 without a schema version bump. The upgrade rebuilds the table while preserving child references and restores the prior foreign-keys setting. A `blocked_on_user` ticket returns to `active` only when its old budget was exhausted (`runs_used >= max_runs`); other blocks remain in place. This resolves the review's schema and status details and preserves the owner's intended budget extension behavior.

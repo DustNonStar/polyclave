@@ -488,7 +488,7 @@ impl Hub {
                     params![id,caller.session,caller.repo], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))
                     .optional()?.ok_or(StoreError::NotFound)?;
                 let saved_mandate:Value = serde_json::from_str(&mandate)?;
-                if req.message_id.is_some_and(|b| Some(b)!=basis) || req.max_runs.is_some_and(|v|v!=budget)
+                if req.message_id.is_some_and(|b| Some(b)!=basis) || req.max_runs.is_some_and(|v|v>budget)
                     || req.mandate.as_ref().is_some_and(|v|json!(v)!=saved_mandate) {
                     return Err(StoreError::ConflictError);
                 }

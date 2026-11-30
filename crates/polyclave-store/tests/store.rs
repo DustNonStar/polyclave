@@ -10,6 +10,100 @@ use rusqlite::Connection;
 use serde_json::json;
 use std::sync::{Arc, Barrier};
 
+#[test]
+fn ticket_budget_upgrade_preserves_references_and_is_idempotent() {
+    let (dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store.write(|db| { db.execute("INSERT INTO remote_dispatches(hub_session_id,request_id,node_id,ticket_id,outcome,created_at,updated_at) VALUES('hub','remote','node','ticket','reserved','now','now')", [])?; Ok(()) }).unwrap();
+    drop(store);
+    let path = dir.path().join("state.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA writable_schema=ON; UPDATE sqlite_master SET sql=replace(sql,'BETWEEN 1 AND 100','BETWEEN 1 AND 20') WHERE type='table' AND name='tickets'; PRAGMA writable_schema=OFF;").unwrap();
+    drop(db);
+    let db = Connection::open(&path).unwrap();
+    assert!(db
+        .execute("UPDATE tickets SET max_runs=100 WHERE id='ticket'", [])
+        .is_err());
+    drop(db);
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        store.read(|db| {
+            for sql in ["SELECT count(*) FROM tickets WHERE id='ticket'", "SELECT count(*) FROM runs WHERE id='run' AND ticket_id='ticket'", "SELECT count(*) FROM pr_gates WHERE run_id='run' AND ticket_id='ticket'", "SELECT count(*) FROM remote_dispatches WHERE request_id='remote' AND ticket_id='ticket'"] { assert_eq!(db.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1); }
+            assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0))?, 0);
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.pr_gate(&gate.id).unwrap().head_sha, "head");
+        store
+            .write(|db| {
+                db.execute("UPDATE tickets SET max_runs=100 WHERE id='ticket'", [])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn extending_only_unblocks_exhausted_tickets_and_preserves_create_replays() {
+    let (_dir, store) = fixture();
+    let source = store
+        .hub_enqueue("hub", "budget-replay", "request")
+        .unwrap();
+    let ticket = store
+        .hub_ticket("hub", source.id, "title", json!({"goal":"work"}), 1)
+        .unwrap();
+    store
+        .write({
+            let id = ticket.id.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE tickets SET status='blocked_on_user',runs_used=0 WHERE id=?1",
+                    [&id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        store.extend_ticket_budget(&ticket.id, 1).unwrap().status,
+        "blocked_on_user"
+    );
+    store
+        .write({
+            let id = ticket.id.clone();
+            move |db| {
+                db.execute("UPDATE tickets SET runs_used=max_runs WHERE id=?1", [&id])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        store.extend_ticket_budget(&ticket.id, 1).unwrap().status,
+        "active"
+    );
+    assert_eq!(
+        store
+            .hub_ticket("hub", source.id, "title", json!({"goal":"work"}), 1)
+            .unwrap()
+            .id,
+        ticket.id
+    );
+    assert!(store
+        .hub_ticket("hub", source.id, "different", json!({"goal":"work"}), 1)
+        .is_err());
+    assert!(store
+        .hub_ticket("hub", source.id, "title", json!({"goal":"different"}), 1)
+        .is_err());
+}
+
 fn fixture() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("state.sqlite")).unwrap();

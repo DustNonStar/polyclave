@@ -295,6 +295,7 @@ fn upgrade_ticket_budget(db: &mut Connection) -> Result<()> {
     if sql.contains("BETWEEN 1 AND 100") {
         return Ok(());
     }
+    let foreign_keys: bool = db.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
     db.pragma_update(None, "foreign_keys", false)?;
     let res = (|| -> Result<()> {
         let tx = db.transaction()?;
@@ -313,7 +314,7 @@ fn upgrade_ticket_budget(db: &mut Connection) -> Result<()> {
         tx.commit()?;
         Ok(())
     })();
-    let _ = db.pragma_update(None, "foreign_keys", true);
+    db.pragma_update(None, "foreign_keys", foreign_keys)?;
     res
 }
 
