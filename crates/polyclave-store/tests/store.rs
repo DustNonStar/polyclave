@@ -1780,3 +1780,22 @@ fn repo_scm_settings_match_case_insensitively() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].repo_slug, "org/REPO");
 }
+
+#[test]
+fn repo_scm_setting_refuses_an_unconfigured_or_inconsistent_mode() {
+    use polyclave_proto::{ProtectedMode, RepoScmSettingDto};
+    let (_dir, store) = fixture();
+    let make = |mode, login: Option<&str>| RepoScmSettingDto {
+        repo_slug: "org/repo".into(),
+        protected_mode: mode,
+        merger_login: login.map(str::to_owned),
+        updated_at: String::new(),
+    };
+    assert!(store
+        .set_repo_scm_setting(make(Some(ProtectedMode::DesignatedMerger), None))
+        .is_err());
+    assert!(store
+        .set_repo_scm_setting(make(Some(ProtectedMode::SecondAccount), Some("someone")))
+        .is_err());
+    assert!(store.list_repo_scm_settings().unwrap().is_empty());
+}

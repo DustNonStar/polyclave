@@ -6272,3 +6272,44 @@ async fn repo_scm_settings_validate_and_round_trip() {
     assert_eq!(value, json!([]));
     hub.close().await;
 }
+
+#[tokio::test]
+async fn designated_merger_is_never_a_global_policy_and_slugs_use_github_characters() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let put = |path: &str, body: Value| {
+        Request::builder()
+            .method("PUT")
+            .uri(path)
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let cases = [
+        (
+            "/api/settings/review-policy",
+            json!({"mode":"daily_heterogeneous","blind_seats":[],"scm_policy":"designated_merger"}),
+            "a designated merger is set per repository",
+        ),
+        (
+            "/api/settings/repo-scm",
+            json!({"repo_slug":"org/re@po","protected_mode":"designated_merger","merger_login":"someone"}),
+            "repo_slug must be owner/repo",
+        ),
+    ];
+    for (path, body, message) in cases {
+        let response = app.clone().oneshot(put(path, body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains(message), "{text}");
+    }
+    assert_ne!(
+        hub.store.get_review_policy().unwrap().scm_policy,
+        polyclave_proto::ScmPolicy::DesignatedMerger
+    );
+}

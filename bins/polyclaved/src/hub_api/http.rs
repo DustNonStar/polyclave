@@ -223,10 +223,10 @@ async fn save_repo_scm_setting(State(hub): State<Hub>, Json(body): Json<RepoScmB
         || parts.next().is_some()
         || owner.contains("..")
         || repo.contains("..")
-        || body
+        || !body
             .repo_slug
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
+            .all(|c| c == '/' || c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         return Err(HttpError(
             StatusCode::BAD_REQUEST,
@@ -300,6 +300,13 @@ struct ReviewPolicyBody {
 }
 
 async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolicyBody>) -> Reply {
+    if body.scm_policy == polyclave_proto::ScmPolicy::DesignatedMerger {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "a designated merger is set per repository",
+        ));
+    }
     if body.blind_seats.iter().any(|seat| {
         seat.model
             .as_ref()

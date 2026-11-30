@@ -1,5 +1,5 @@
 use crate::{decode_enum, enum_value, now, Result, Store};
-use polyclave_proto::RepoScmSettingDto;
+use polyclave_proto::{ProtectedMode, RepoScmSettingDto};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 pub(crate) fn upgrade(db: &Connection) -> Result<()> {
@@ -35,6 +35,18 @@ impl Store {
     }
 
     pub fn set_repo_scm_setting(&self, mut dto: RepoScmSettingDto) -> Result<RepoScmSettingDto> {
+        let consistent = match dto.protected_mode {
+            Some(ProtectedMode::DesignatedMerger) => dto
+                .merger_login
+                .as_deref()
+                .is_some_and(|l| !l.trim().is_empty()),
+            _ => dto.merger_login.is_none(),
+        };
+        if !consistent {
+            return Err(crate::Error::Invalid(
+                "a designated merger needs a login, and only a designated merger has one",
+            ));
+        }
         self.write(move |db| {
             dto.updated_at = now(db)?;
             db.execute("DELETE FROM repo_scm_settings WHERE lower(repo_slug)=lower(?1)", [&dto.repo_slug])?;
