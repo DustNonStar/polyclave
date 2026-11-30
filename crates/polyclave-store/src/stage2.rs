@@ -21,18 +21,6 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
              CHECK (remote_intent IN ('enable', 'disable'));",
         )?;
     }
-    // `awaiting_human_approval` was added to the status CHECK. SQLite cannot add a
-    // value to a CHECK, so the table is rebuilt in place when the live schema does
-    // not know it yet. `user_version` still stays 10.
-    let accepts_state: bool = db.query_row(
-        "SELECT instr(COALESCE((SELECT sql FROM sqlite_master WHERE name='pr_gates'),''),
-                          'awaiting_human_approval') > 0",
-        [],
-        |r| r.get(0),
-    )?;
-    if !accepts_state {
-        rebuild_pr_gates(db)?;
-    }
     let has_review_mode: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='review_mode')",
         [],
@@ -65,6 +53,20 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_merger_login {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN merger_login TEXT;")?;
     }
+    // New states were added to the status CHECK (`awaiting_human_approval`, then
+    // `awaiting_merger`). SQLite cannot add a value to a CHECK, so the table is
+    // rebuilt in place when the live schema does not know the newest one. The
+    // columns above are added first, so the rebuild carries them. `user_version`
+    // still stays 10.
+    let accepts_state: bool = db.query_row(
+        "SELECT instr(COALESCE((SELECT sql FROM sqlite_master WHERE name='pr_gates'),''),
+                          'awaiting_merger') > 0",
+        [],
+        |r| r.get(0),
+    )?;
+    if !accepts_state {
+        rebuild_pr_gates(db)?;
+    }
     Ok(())
 }
 
@@ -73,7 +75,8 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
 /// `pr_reviews` references `pr_gates`, and foreign keys are enforced, so its rows
 /// are parked in a temporary table while the parent is replaced and restored
 /// afterwards: the child never points at a missing parent, and nothing is lost.
-// Any later rebuild must carry review_mode, or review-off gates silently return to arming.
+// Any later rebuild must carry every column (review_mode, scm_policy, merger_login):
+// losing review_mode silently returns review-off gates to arming.
 fn rebuild_pr_gates(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE pr_gates_rebuilt (
@@ -87,18 +90,23 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            pr_number             INTEGER,
            pr_url                TEXT,
            status                TEXT NOT NULL CHECK (status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
-                                   'awaiting_human_approval', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
+                                   'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
            touched_paths_json    TEXT NOT NULL DEFAULT '[]',
            scope_violations_json TEXT NOT NULL DEFAULT '[]',
            revise_rounds         INTEGER NOT NULL DEFAULT 0 CHECK (revise_rounds >= 0),
            auto_merge_armed      INTEGER NOT NULL DEFAULT 0 CHECK (auto_merge_armed IN (0, 1)),
            remote_intent         TEXT CHECK (remote_intent IN ('enable', 'disable')),
            created_at            TEXT NOT NULL,
-           updated_at            TEXT NOT NULL);
-         INSERT INTO pr_gates_rebuilt
+           updated_at            TEXT NOT NULL,
+           review_mode           TEXT,
+           scm_policy            TEXT,
+           merger_login          TEXT);
+         INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
+                  touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
+                  created_at,updated_at,review_mode,scm_policy,merger_login)
            SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at
+                  created_at,updated_at,review_mode,scm_policy,merger_login
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -165,7 +173,7 @@ CREATE TABLE IF NOT EXISTS pr_gates (
   pr_number             INTEGER,
   pr_url                TEXT,
   status                TEXT NOT NULL CHECK (status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
-                          'awaiting_human_approval', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
+                          'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
   touched_paths_json    TEXT NOT NULL DEFAULT '[]',
   scope_violations_json TEXT NOT NULL DEFAULT '[]',
   revise_rounds         INTEGER NOT NULL DEFAULT 0 CHECK (revise_rounds >= 0),

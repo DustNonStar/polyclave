@@ -1799,3 +1799,93 @@ fn repo_scm_setting_refuses_an_unconfigured_or_inconsistent_mode() {
         .is_err());
     assert!(store.list_repo_scm_settings().unwrap().is_empty());
 }
+
+#[test]
+fn pr_gates_gains_the_awaiting_merger_state_and_keeps_every_column() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+
+    let (dir, store) = fixture();
+    let path = dir.path().join("state.sqlite");
+    let gate = store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id: "run".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/merger".into(),
+                base_sha: "base".into(),
+                head_sha: "head".into(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("token_saver_blind".into()),
+            Some(ScmPolicy::DesignatedMerger),
+            Some("merger".into()),
+        )
+        .unwrap();
+    store
+        .record_pr_opened(&gate.id, 7, "https://example.invalid/7")
+        .unwrap();
+    store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: polyclave_proto::Vendor::Claude,
+                reviewer_model: "sonnet".into(),
+                reviewed_sha: "head".into(),
+                verdict: polyclave_proto::ReviewVerdict::Approve,
+                comments: "Clean".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    // Rewrite the ledger the way batch 3 left it: the CHECK knows
+    // `awaiting_human_approval` but not `awaiting_merger`, and the later columns
+    // sit at the end as ALTER TABLE added them.
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE pr_gates_old (
+               id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
+               ticket_id TEXT NOT NULL REFERENCES tickets(id), repo_slug TEXT NOT NULL,
+               branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT NOT NULL,
+               pr_number INTEGER, pr_url TEXT,
+               status TEXT NOT NULL CHECK (status IN ('pending','scope_violation','reviewing','revise_requested',
+                    'awaiting_human_approval','approved','auto_merge_armed','merged','escalated','paused','failed')),
+               touched_paths_json TEXT NOT NULL DEFAULT '[]',
+               scope_violations_json TEXT NOT NULL DEFAULT '[]',
+               revise_rounds INTEGER NOT NULL DEFAULT 0,
+               auto_merge_armed INTEGER NOT NULL DEFAULT 0,
+               remote_intent TEXT,
+               created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+               review_mode TEXT, scm_policy TEXT, merger_login TEXT);
+             INSERT INTO pr_gates_old SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,created_at,updated_at,review_mode,scm_policy,merger_login FROM pr_gates;
+             CREATE TEMP TABLE reviews_parked AS SELECT * FROM pr_reviews;
+             DELETE FROM pr_reviews;
+             DROP TABLE pr_gates;
+             ALTER TABLE pr_gates_old RENAME TO pr_gates;
+             INSERT INTO pr_reviews SELECT * FROM reviews_parked;
+             DROP TABLE reviews_parked;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let kept = store.pr_gate(&gate.id).unwrap();
+    assert_eq!(kept.reviews.len(), 1, "{kept:?}");
+    assert_eq!(kept.pr_number, Some(7));
+    assert_eq!(kept.scm_policy, Some(ScmPolicy::DesignatedMerger));
+    assert_eq!(kept.merger_login.as_deref(), Some("merger"));
+    assert_eq!(kept.review_mode, gate.review_mode);
+    let waiting = store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
+        .unwrap();
+    assert_eq!(waiting.status, PrGateStatus::AwaitingMerger);
+    // Opening the ledger again does not rebuild or lose anything.
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingMerger
+    );
+}

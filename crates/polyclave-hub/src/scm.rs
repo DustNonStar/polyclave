@@ -514,7 +514,10 @@ impl ScmClient for GitHubScmClient {
                 }
                 let protection: Option<GitHubBranchProtection> = self
                     .rest_optional(
-                        &format!("/repos/{repo_slug}/branches/{base_branch}/protection"),
+                        &format!(
+                            "/repos/{repo_slug}/branches/{}/protection",
+                            encode_branch_path(base_branch)
+                        ),
                         &self.config.bot_token,
                         "get_branch_protection",
                         true,
@@ -522,7 +525,10 @@ impl ScmClient for GitHubScmClient {
                     .await?;
                 let rules: Option<Vec<GitHubBranchRule>> = self
                     .rest_optional(
-                        &format!("/repos/{repo_slug}/rules/branches/{base_branch}"),
+                        &format!(
+                            "/repos/{repo_slug}/rules/branches/{}",
+                            encode_branch_path(base_branch)
+                        ),
                         &self.config.bot_token,
                         "get_branch_rules",
                         true,
@@ -617,7 +623,10 @@ impl ScmClient for GitHubScmClient {
                 )
                 .await?;
 
-            let prot_path = format!("/repos/{owner}/{repo}/branches/{base_branch}/protection");
+            let prot_path = format!(
+                "/repos/{owner}/{repo}/branches/{}/protection",
+                encode_branch_path(base_branch)
+            );
             let protection: Option<GitHubBranchProtection> = self
                 .rest_optional(
                     &prot_path,
@@ -1099,6 +1108,20 @@ impl ScmClient for GitHubScmClient {
             })
         })
     }
+}
+
+/// Percent-encodes a branch name for a REST path, keeping `/` as the segment
+/// separator GitHub expects, so `#`, `%`, `?` or spaces cannot change the request.
+fn encode_branch_path(branch: &str) -> String {
+    let mut out = String::with_capacity(branch.len());
+    for b in branch.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn parse_repo_slug(slug: &str) -> Result<(&str, &str), ScmError> {
@@ -1942,5 +1965,19 @@ mod tests {
         assert!(obs.reviews[1].body.contains(
             "[agent-reviewer · claude/claude-opus-4-5 · aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]"
         ));
+    }
+}
+
+#[cfg(test)]
+mod branch_path_tests {
+    use super::encode_branch_path;
+
+    #[test]
+    fn branch_names_cannot_change_the_rest_path() {
+        assert_eq!(encode_branch_path("release/1.2_x-y"), "release/1.2_x-y");
+        assert_eq!(encode_branch_path("a#b"), "a%23b");
+        assert_eq!(encode_branch_path("50%off"), "50%25off");
+        assert_eq!(encode_branch_path("x?y z"), "x%3Fy%20z");
+        assert_eq!(encode_branch_path("é"), "%C3%A9");
     }
 }
