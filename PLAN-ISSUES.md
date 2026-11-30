@@ -1,5 +1,9 @@
 # Plan issues
 
+## [detail, resolved] Ticket budget replay test correction
+
+`ticket_tool_accepts_original_budget_after_extension` in `bins/polyclaved/src/hub_api/tests.rs` previously inserted a fixture and sent an update with a mismatched repository, asserting only success. It now creates through an authorized Hub turn and replays the identical create request after extending the budget, asserting the same Ticket ID and extended limit. This directly checks the original replay property. `ticket_budget_upgrade_preserves_references_and_is_idempotent` in `crates/polyclave-store/tests/store.rs` additionally asserts that foreign keys are enabled on each reopened store; its existing reference and idempotence assertions remain.
+
 ## [detail, resolved] 2026-11-26 page review fixes, item 2 — a third existing test resolves a run of a frozen session
 
 Item 2 of `docs/superpowers/plans/2026-11-26-page-review-fixes.md` makes `Runs.resolve` throw `FrozenError` when the run's session is frozen ("before any other check"), and HTTP map it to `409`. It names exactly two existing tests that "resolve before unfreezing and must swap those two steps", with "no other change": `tests/milestone.spec.ts` (the `resolve … allow_retry` then `unfreeze` case, near line 601) and `tests/recovery.spec.ts` (near line 564, `runs.resolve(… 'allow_retry' …)` before `store.unfreezeSession`). The session rules for this work also say the only allowed change to an existing test is those two swaps.

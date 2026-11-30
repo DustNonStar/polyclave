@@ -37,6 +37,7 @@ fn ticket_budget_upgrade_preserves_references_and_is_idempotent() {
     for _ in 0..2 {
         let store = Store::open(&path).unwrap();
         store.read(|db| {
+            assert_eq!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))?, 1);
             for sql in ["SELECT count(*) FROM tickets WHERE id='ticket'", "SELECT count(*) FROM runs WHERE id='run' AND ticket_id='ticket'", "SELECT count(*) FROM pr_gates WHERE run_id='run' AND ticket_id='ticket'", "SELECT count(*) FROM remote_dispatches WHERE request_id='remote' AND ticket_id='ticket'"] { assert_eq!(db.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1); }
             assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0))?, 0);
             Ok(())

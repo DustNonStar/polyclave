@@ -61,17 +61,32 @@ async fn ticket_extension_rejects_device_and_missing_credentials() {
 #[tokio::test]
 async fn ticket_tool_accepts_original_budget_after_extension() {
     let (_dir, hub, _rx) = test_hub().await;
-    insert_ticket(&hub.store, "replay-tool", "hub", "repo", 1, "active");
-    hub.store.extend_ticket_budget("replay-tool", 1).unwrap();
-    let scope = ToolScope::new(1, "hub", "hub", "repo");
-    assert!(hub
-        .call_tool(
-            &scope,
-            "create_or_update_ticket",
-            json!({"ticket_id":"replay-tool", "max_runs":1})
-        )
+    hub.store
+        .hub_enqueue("hub", "replay", "make ticket")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let request = json!({"title":"Replay", "mandate": {
+        "goal":"Fix bug", "allowed_paths":["hello.txt"],
+        "forbidden_actions":[], "acceptance_criteria":["passes"]
+    }, "max_runs":1});
+    let created = hub
+        .call_tool(&scope, "create_or_update_ticket", request.clone())
         .await
-        .is_ok());
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    hub.store.extend_ticket_budget(id, 1).unwrap();
+    let replayed = hub
+        .call_tool(&scope, "create_or_update_ticket", request)
+        .await
+        .unwrap();
+    assert_eq!(replayed["id"], created["id"]);
+    assert_eq!(replayed["limit"], 2);
     hub.close().await;
 }
 
