@@ -91,6 +91,64 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
 }
 
 #[test]
+fn codex_worker_uses_private_attempt_temp_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("work");
+    let stage = dir.path().join("stage");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    for path in [&state, &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = dir
+        .path()
+        .join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 22,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+    let work = polyclave_os::canonical_real_path(&work).unwrap();
+    let stage = polyclave_os::canonical_real_path(&stage).unwrap();
+    let temp = stage.join("polyclave-tmp");
+    for _ in 0..2 {
+        let cmd = codex_worker(&ctx).unwrap();
+        assert!(temp.is_dir());
+        let roots = cmd
+            .args
+            .iter()
+            .filter_map(|arg| arg.to_str())
+            .filter_map(|arg| arg.strip_prefix("sandbox_workspace_write.writable_roots="))
+            .collect::<Vec<_>>();
+        assert_eq!(roots.len(), 1);
+        let roots: Vec<PathBuf> = serde_json::from_str(roots[0]).unwrap();
+        assert_eq!(roots, vec![work.clone(), temp.clone()]);
+        assert!(!roots.contains(&stage));
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            let values: Vec<_> = cmd.env.iter().filter(|(k, _)| k == key).collect();
+            assert_eq!(values.len(), 1);
+            assert_eq!(Path::new(&values[0].1), temp);
+        }
+    }
+}
+
+#[test]
 fn vendor_args_do_not_enable_user_configuration_or_disable_claude_tools() {
     let paths: Vec<_> = ["worktree", "staging"]
         .into_iter()

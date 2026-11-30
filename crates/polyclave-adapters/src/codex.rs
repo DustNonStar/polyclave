@@ -2,7 +2,7 @@ use crate::{
     base_environment, prepare_isolated_home, push_option, roots, Error, WorkerCommand,
     WorkerContext,
 };
-use polyclave_os::resolve_cli_binary;
+use polyclave_os::{create_private_dir, resolve_cli_binary};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::Value;
 use std::{ffi::OsString, path::PathBuf};
@@ -81,7 +81,19 @@ fn codex_args_with_effort(
 
 pub fn codex_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     let paths = roots(ctx)?;
+    let temp = paths[1].join("polyclave-tmp");
+    match create_private_dir(&temp) {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && temp.symlink_metadata()?.file_type().is_dir() => {}
+        Err(error) => return Err(error.into()),
+    }
     let mut env = base_environment();
+    env.retain(|(key, _)| key != "TMPDIR" && key != "TMP" && key != "TEMP");
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        env.push((key.into(), temp.as_os_str().to_owned()));
+    }
     env.push((
         "CODEX_HOME".into(),
         prepare_isolated_home(ctx.state_dir, Vendor::Codex)?.into_os_string(),
@@ -90,7 +102,7 @@ pub fn codex_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     Ok(WorkerCommand {
         executable: resolve_cli_binary(ctx.executable)?,
         args: codex_args_with_effort(
-            &paths[..1],
+            &[paths[0].clone(), temp],
             ctx.mcp_url,
             ctx.model,
             ctx.thread,
