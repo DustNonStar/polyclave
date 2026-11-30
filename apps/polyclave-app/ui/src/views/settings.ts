@@ -18,7 +18,7 @@ const VENDOR_COLOR: Record<string, string> = { claude: 'var(--v-claude)', codex:
 function meter(label: string, value: number | null, vendor: string): HTMLElement {
   const known = value !== null;
   return h('div', { class: 'meter', 'data-unavailable': String(!known) },
-    h('div', { class: 'm-top' }, h('span', { text: label }), h('b', { text: known ? Math.round(value) + '%' : 'not reported' })),
+    h('div', { class: 'm-top' }, h('span', { text: label }), h('b', { text: known ? Math.round(value) + '%' : t('settings.notReported') })),
     h('div', { class: 'bar' }, known ? h('i', { style: `--value:${value}%;--vendor:${VENDOR_COLOR[vendor] ?? 'var(--blue)'}`, 'data-high': String(value >= 80) }) : null));
 }
 
@@ -29,16 +29,16 @@ function vendorCards(): HTMLElement {
     const five = typeof u?.five_hour === 'number' ? u.five_hour : null;
     const week = typeof u?.weekly === 'number' ? u.weekly : null;
     const card = h('article', { class: 'card vendor-card' },
-      h('div', { class: 'v-head' }, h('span', { class: 'dot', style: 'background:' + (VENDOR_COLOR[v.id] ?? 'var(--blue)') }), h('span', { class: 'v-name', text: v.name }), h('small', { text: u ? 'local ledger' : 'no data' })));
+      h('div', { class: 'v-head' }, h('span', { class: 'dot', style: 'background:' + (VENDOR_COLOR[v.id] ?? 'var(--blue)') }), h('span', { class: 'v-name', text: v.name }), h('small', { text: u ? t('settings.localLedger') : t('settings.noData') })));
     if (v.id === 'deepseek') {
-      card.append(h('div', { class: 'meter' }, h('div', { class: 'm-top' }, h('span', { text: 'Balance' }), h('b', { text: typeof u?.balance === 'number' ? '¥' + u.balance.toFixed(2) : 'not reported' }))));
+      card.append(h('div', { class: 'meter' }, h('div', { class: 'm-top' }, h('span', { text: t('settings.balance') }), h('b', { text: typeof u?.balance === 'number' ? '¥' + u.balance.toFixed(2) : t('settings.notReported') }))));
     } else {
-      card.append(meter('5-hour window', five, v.id), meter('Weekly limit', week, v.id));
+      card.append(meter(t('settings.fiveHour'), five, v.id), meter(t('settings.weeklyLimit'), week, v.id));
     }
     card.append(h('div', { class: 'v-stats' },
-      h('span', null, h('b', { text: u?.tokens ? compact(u.tokens) : '—' }), ' tokens · 24 h'),
-      h('span', null, h('b', { text: typeof u?.cost === 'number' ? u.cost.toFixed(2) : '—' }), ' cost'),
-      h('span', null, h('b', { text: u?.turns ? String(u.turns) : '—' }), ' turns')));
+      h('span', null, h('b', { text: u?.tokens ? compact(u.tokens) : '—' }), t('settings.tokensSuffix')),
+      h('span', null, h('b', { text: typeof u?.cost === 'number' ? u.cost.toFixed(2) : '—' }), t('settings.costSuffix')),
+      h('span', null, h('b', { text: u?.turns ? String(u.turns) : '—' }), t('settings.turnsSuffix'))));
     grid.append(card);
   }
   return grid;
@@ -51,16 +51,16 @@ function usageBars(): HTMLElement {
   if (series.length) {
     const hours = Array.from({ length: 24 }, (_, i) => series.reduce((n, s) => n + (s[s.length - 24 + i] ?? 0), 0));
     const max = Math.max(1, ...hours);
-    hours.forEach((v, i) => bars.append(h('div', { class: 'bar-col', title: v.toLocaleString() + ' tokens' }, h('i', { style: '--amount:' + (100 * v / max).toFixed(1) + '%' }), h('span', { text: i % 6 === 0 ? String(i - 23) + 'h' : '' }))));
-    caption = 'Hourly tokens over the last 24 hours, all providers.';
+    hours.forEach((v, i) => bars.append(h('div', { class: 'bar-col', title: t('settings.tokens', { value: v.toLocaleString() }) }, h('i', { style: '--amount:' + (100 * v / max).toFixed(1) + '%' }), h('span', { text: i % 6 === 0 ? String(i - 23) + 'h' : '' }))));
+    caption = t('settings.hourlyCaption');
   } else {
     const values = VENDORS.map(v => ({ v, n: usageFor(v.id)?.tokens ?? 0 }));
     const max = Math.max(1, ...values.map(x => x.n));
     for (const { v, n } of values) {
-      bars.append(h('div', { class: 'bar-col', title: v.name + ': ' + (n ? n.toLocaleString() + ' tokens' : 'no data') },
+      bars.append(h('div', { class: 'bar-col', title: v.name + ': ' + (n ? t('settings.tokens', { value: n.toLocaleString() }) : t('settings.noData')) },
         h('i', { style: `--amount:${n ? Math.max(2, 100 * n / max).toFixed(1) : 1}%;--vendor:${VENDOR_COLOR[v.id]}` }), h('span', { text: v.name + (n ? ' · ' + compact(n) : '') })));
     }
-    caption = 'Tokens by provider over the last 24 hours, from the local ledger. Hourly series appear when the host reports them.';
+    caption = t('settings.providerCaption');
   }
   bars.setAttribute('aria-label', caption);
   return h('div', { class: 'bars-24' }, bars, h('p', { class: 'field-hint', text: caption }));
@@ -70,37 +70,37 @@ function keyRows(act: Actions): HTMLElement {
   const rt = native();
   const wrap = h('div', { class: 'key-list', style: 'display:grid;gap:12px' });
   const apiProfiles: Profile[] = S.profiles.filter(p => p.kind === 'openai_compat' || p.kind === 'anthropic_compat');
-  if (!rt) { wrap.append(h('p', { class: 'empty', text: 'Provider keys are stored in the system keychain by the desktop app. This browser tab never sees them.' })); return wrap; }
-  if (!apiProfiles.length) { wrap.append(h('p', { class: 'empty', text: 'No API provider profiles are registered.' })); return wrap; }
+  if (!rt) { wrap.append(h('p', { class: 'empty', text: t('settings.keysBrowser') })); return wrap; }
+  if (!apiProfiles.length) { wrap.append(h('p', { class: 'empty', text: t('settings.keysEmpty') })); return wrap; }
   for (const p of apiProfiles) {
-    const status = h('span', { class: 'key-status', text: 'Checking keychain…' });
-    const show = (s: KeyStatus) => { status.textContent = s.configured ? 'Configured · ••••' + (s.masked_tail ?? '') : 'Not configured'; status.dataset.ok = String(s.configured); };
-    void rt.core.invoke<KeyStatus>('key_status', { profile: p.id }).then(show).catch(() => { status.textContent = 'Keychain unavailable'; });
-    const [fieldL, field] = textField('Replace key for ' + p.display_name, { type: 'password', autocomplete: 'off', mono: true, placeholder: 'Paste a new key' });
-    const save = button([icon('key', 'ic--sm'), 'Save to keychain'], () => {
+    const status = h('span', { class: 'key-status', text: t('settings.checkingKeychain') });
+    const show = (s: KeyStatus) => { status.textContent = s.configured ? t('settings.configured', { tail: s.masked_tail ?? '' }) : t('settings.notConfigured'); status.dataset.ok = String(s.configured); };
+    void rt.core.invoke<KeyStatus>('key_status', { profile: p.id }).then(show).catch(() => { status.textContent = t('settings.keychainUnavailable'); });
+    const [fieldL, field] = textField(t('settings.replaceKey', { name: p.display_name }), { type: 'password', autocomplete: 'off', mono: true, placeholder: t('settings.pasteKey') });
+    const save = button([icon('key', 'ic--sm'), t('settings.saveKey')], () => {
       const value = field.value.trim();
       field.value = '';
-      if (!value) { status.textContent = 'Enter a key first'; return; }
-      void rt.core.invoke<KeyStatus>('save_key', { profile: p.id, value }).then(s => { show(s); act.tell('Key saved for ' + p.display_name, 'info'); })
-        .catch(e => { status.textContent = typeof e === 'string' ? e : 'The key was not saved'; });
+      if (!value) { status.textContent = t('settings.enterKey'); return; }
+      void rt.core.invoke<KeyStatus>('save_key', { profile: p.id, value }).then(s => { show(s); act.tell(t('settings.keySaved', { name: p.display_name }), 'info'); })
+        .catch(e => { status.textContent = typeof e === 'string' ? e : t('settings.keyNotSaved'); });
     }, 'btn-primary');
-    const remove = button('Remove', () => {
+    const remove = button(t('settings.remove'), () => {
       void rt.core.invoke<KeyStatus>('delete_key', { profile: p.id }).then(show)
-        .catch(() => { status.textContent = 'Removing keys needs a newer desktop build'; });
+        .catch(() => { status.textContent = t('settings.removeKeyUnavailable'); });
     }, 'btn-danger');
     wrap.append(h('div', { class: 'card key-row' }, h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: p.display_name }), status), fieldL, h('div', { class: 'row actions' }, save, remove)));
   }
   wrap.append(h('div', { class: 'card key-row' },
-    h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: 'GitHub PR Gate & SCM Observer' }), h('span', { class: 'key-status', text: 'System keychain' })),
-    h('p', { class: 'field-hint', text: 'PR Gate and SCM Observer read separate Bot and Reviewer tokens from the OS keychain under service "Polyclave.GitHub" (accounts "bot_token" and "reviewer_token"). Bot and Reviewer accounts must be distinct; tokens never appear in UI output or logs.' })));
+    h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: t('settings.githubTitle') }), h('span', { class: 'key-status', text: t('settings.systemKeychain') })),
+    h('p', { class: 'field-hint', text: t('settings.githubHint') })));
   return wrap;
 }
 
 function remoteDevicesSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:12px' });
-  const [labelL, labelInput] = textField('Device label', { placeholder: 'My iPhone', value: 'Mobile client' });
+  const [labelL, labelInput] = textField(t('settings.deviceLabel'), { placeholder: t('settings.myIphone'), value: 'Mobile client' });
   let kind: ClientKind = 'ios';
-  const kindSeg = segmented('Device platform', ['ios', 'android'] as const, kind, v => { kind = v; }, { ios: 'iOS', android: 'Android' });
+  const kindSeg = segmented(t('settings.devicePlatform'), ['ios', 'android'] as const, kind, v => { kind = v; }, { ios: 'iOS', android: 'Android' });
   const qrSlot = h('div', { class: 'qr-slot' });
   const showQr = () => {
     qrSlot.replaceChildren();
@@ -111,25 +111,25 @@ function remoteDevicesSection(api: Api, act: Actions): HTMLElement {
       // could open, so no link and no QR are handed out.
       qrSlot.append(h('div', { class: 'card qr-box', 'data-pairing': 'no-origin' },
         h('div', { style: 'display:grid;gap:6px;min-width:0' },
-          h('span', { class: 'card-title', text: 'Pairing link unavailable' }),
-          h('p', { class: 'field-hint', text: 'Set POLYCLAVE_TAILSCALE_ORIGIN to the https origin this daemon is served on (for example https://polyclave.tailnet.ts.net), restart the daemon, and create a new ticket. A link without it cannot reach this machine.' }),
-          h('p', { class: 'field-hint', text: 'The ticket is valid until ' + S.lastPairing.ticket.expires_at + '.' }))));
+          h('span', { class: 'card-title', text: t('settings.pairingUnavailable') }),
+          h('p', { class: 'field-hint', text: t('settings.pairingOrigin') }),
+          h('p', { class: 'field-hint', text: t('settings.ticketExpires', { time: S.lastPairing.ticket.expires_at }) }))));
       return;
     }
     qrSlot.append(h('div', { class: 'card qr-box' },
       renderPairingMatrix(link),
       h('div', { style: 'display:grid;gap:6px;min-width:0' },
-        h('span', { class: 'card-title', text: '10-minute one-time pairing ticket' }),
+        h('span', { class: 'card-title', text: t('settings.pairingTicket') }),
         h('p', { class: 'field-hint mono', style: 'overflow-wrap:anywhere', text: link, 'data-pairing': 'link' }),
-        h('p', { class: 'field-hint', text: 'Expires: ' + S.lastPairing.ticket.expires_at + ' · Scan it with the phone; the page exchanges the secret for a device token and strips it from the address bar.' }))));
+        h('p', { class: 'field-hint', text: t('settings.qrExpires', { time: S.lastPairing.ticket.expires_at }) }))));
   };
   showQr();
-  const genBtn = button('Create 10-min QR', () => {
+  const genBtn = button(t('settings.createQr'), () => {
     genBtn.disabled = true;
     void api.createPairingTicket(kind, labelInput.value.trim() || 'Mobile client', 600).then(res => {
       S.lastPairing = res;
       showQr();
-      act.tell('10-minute pairing ticket created', 'info');
+      act.tell(t('settings.pairingCreated'), 'info');
     }).catch(act.problem).finally(() => { genBtn.disabled = false; });
   }, 'btn-primary', { 'data-focus-key': 'create-qr' });
   wrap.append(h('div', { class: 'card', style: 'display:grid;gap:10px' },
@@ -137,14 +137,14 @@ function remoteDevicesSection(api: Api, act: Actions): HTMLElement {
 
   const devList = h('div', { style: 'display:grid;gap:8px' });
   if (!S.devices.length) {
-    devList.append(h('p', { class: 'empty', text: 'No paired mobile or remote devices yet.' }));
+    devList.append(h('p', { class: 'empty', text: t('settings.noDevices') }));
   } else {
     for (const d of S.devices) {
       devList.append(h('div', { class: 'card row' },
         h('div', { class: 'grow', style: 'min-width:0' },
           h('div', { class: 'card-title', text: d.label + ' (' + d.client_kind + ')' }),
-          h('p', { class: 'field-hint', text: (d.peer_identity ?? 'loopback') + (d.revoked_at ? ' · revoked' : ' · active') })),
-        !d.revoked_at ? button('Revoke', () => {
+          h('p', { class: 'field-hint', text: t(d.revoked_at ? 'settings.deviceRevoked' : 'settings.deviceActive', { peer: d.peer_identity ?? t('settings.loopback') }) })),
+        !d.revoked_at ? button(t('settings.revoke'), () => {
           void api.revokeDevice(d.id).then(() => act.refresh()).catch(act.problem);
         }, 'btn-danger', { 'data-focus-key': 'rev-dev-' + d.id }) : null));
     }
@@ -165,7 +165,7 @@ function meshConcurrency(api: Api, act: Actions, nodeId: string): HTMLElement {
   const hint = h('p', { class: 'field-hint' });
   const show = () => {
     out.textContent = String(value);
-    hint.textContent = active + ' running now · new Runs over the limit are refused, not queued · default ' + MESH_CONCURRENCY_DEFAULT + ', up to ' + MESH_CONCURRENCY_MAX;
+    hint.textContent = t('settings.meshHint', { active, default: MESH_CONCURRENCY_DEFAULT, max: MESH_CONCURRENCY_MAX });
     dec.disabled = value <= 1;
     inc.disabled = value >= MESH_CONCURRENCY_MAX;
   };
@@ -176,32 +176,32 @@ function meshConcurrency(api: Api, act: Actions, nodeId: string): HTMLElement {
       .then(res => {
         value = res.max_concurrent_runs; active = res.active_runs;
         S.meshLimits = S.meshLimits.filter(l => l.node_id !== nodeId).concat(res);
-        act.tell('At most ' + value + ' concurrent Runs from this node', 'info');
+        act.tell(t('settings.meshSaved', { value }), 'info');
       })
       .catch(act.problem)
       .finally(show);
   };
-  const dec = button('\u2212', () => save(value - 1), 'stepper-btn', { 'aria-label': 'Fewer concurrent Runs', 'data-focus-key': 'mesh-dec-' + nodeId });
-  const inc = button('+', () => save(value + 1), 'stepper-btn', { 'aria-label': 'More concurrent Runs', 'data-focus-key': 'mesh-inc-' + nodeId });
+  const dec = button('\u2212', () => save(value - 1), 'stepper-btn', { 'aria-label': t('settings.fewerRuns'), 'data-focus-key': 'mesh-dec-' + nodeId });
+  const inc = button('+', () => save(value + 1), 'stepper-btn', { 'aria-label': t('settings.moreRuns'), 'data-focus-key': 'mesh-inc-' + nodeId });
   show();
   return h('div', { class: 'mesh-cap' },
-    h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'mesh-cap-label', text: 'Concurrent Runs' }), hint),
-    h('div', { class: 'stepper', role: 'group', 'aria-label': 'Concurrent Runs from ' + nodeId }, dec, out, inc));
+    h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'mesh-cap-label', text: t('settings.concurrentRuns') }), hint),
+    h('div', { class: 'stepper', role: 'group', 'aria-label': t('settings.meshFrom', { node: nodeId }) }, dec, out, inc));
 }
 
 function meshSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:10px' });
   if (!S.meshNodes.length) {
-    wrap.append(h('p', { class: 'empty', text: 'No AgentMesh peer nodes registered. Federated execution uses deny-by-default attenuated capability tokens.' }));
+    wrap.append(h('p', { class: 'empty', text: t('settings.noMesh') }));
     return wrap;
   }
   for (const n of S.meshNodes) {
     wrap.append(h('div', { class: 'card mesh-node' },
       h('div', { class: 'row' },
         h('div', { class: 'grow', style: 'min-width:0' },
-          h('div', { class: 'card-title', text: n.name + ' · ' + n.os_family + ' (' + n.status + ')' }),
-          h('p', { class: 'field-hint mono', style: 'overflow-wrap:anywhere', text: n.endpoint + ' · repos: ' + (n.allowed_repos.join(', ') || 'none') })),
-        n.status !== 'revoked' ? button('Revoke', () => {
+          h('div', { class: 'card-title', text: n.name + ' · ' + n.os_family + ' (' + t(n.status === 'online' ? 'settings.meshOnline' : n.status === 'offline' ? 'settings.meshOffline' : 'settings.meshRevoked') + ')' }),
+          h('p', { class: 'field-hint mono', style: 'overflow-wrap:anywhere', text: t('settings.meshRepos', { endpoint: n.endpoint, repos: n.allowed_repos.join(', ') || t('settings.none') }) })),
+        n.status !== 'revoked' ? button(t('settings.revoke'), () => {
           void api.revokeMeshNode(n.id).then(() => act.refresh()).catch(act.problem);
         }, 'btn-danger', { 'data-focus-key': 'rev-mesh-' + n.id }) : null),
       n.status !== 'revoked' ? meshConcurrency(api, act, n.id) : null));
@@ -212,23 +212,23 @@ function meshSection(api: Api, act: Actions): HTMLElement {
 function notifySection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:10px' });
   let kind: NotificationChannelKind = 'ntfy';
-  const kindSeg = segmented('Channel type', ['ntfy', 'unified_push'] as const, kind, v => { kind = v; }, { ntfy: 'Self-hosted ntfy', unified_push: 'UnifiedPush' });
-  const [epL, ep] = textField('Private endpoint URL', { placeholder: 'http://127.0.0.1:8090', mono: true });
-  const [topL, top] = textField('Topic', { placeholder: 'polyclave', value: 'polyclave', mono: true });
-  const addBtn = button('Save channel', () => {
+  const kindSeg = segmented(t('settings.channelType'), ['ntfy', 'unified_push'] as const, kind, v => { kind = v; }, { ntfy: t('settings.selfHostedNtfy'), unified_push: 'UnifiedPush' });
+  const [epL, ep] = textField(t('settings.endpoint'), { placeholder: 'http://127.0.0.1:8090', mono: true });
+  const [topL, top] = textField(t('settings.topic'), { placeholder: 'polyclave', value: 'polyclave', mono: true });
+  const addBtn = button(t('settings.saveChannel'), () => {
     const endpoint = ep.value.trim();
-    if (!endpoint) { act.tell('Private endpoint URL is required'); return; }
+    if (!endpoint) { act.tell(t('settings.endpointRequired')); return; }
     addBtn.disabled = true;
     void api.upsertNotificationChannel({ kind, label: kind === 'ntfy' ? 'Private ntfy' : 'UnifiedPush', endpoint, topic: top.value.trim() || 'polyclave', enabled: true })
-      .then(() => { ep.value = ''; act.tell('Private notification channel saved', 'info'); return act.refresh(); })
+      .then(() => { ep.value = ''; act.tell(t('settings.channelSaved'), 'info'); return act.refresh(); })
       .catch(act.problem).finally(() => { addBtn.disabled = false; });
   }, 'btn-primary', { 'data-focus-key': 'save-notify' });
-  const testBtn = button('Test wakeup', () => {
+  const testBtn = button(t('settings.testWakeup'), () => {
     testBtn.disabled = true;
-    void api.testNotifications().then(r => act.tell('Delivered ' + r.delivered + ' private wakeup(s)', 'info')).catch(act.problem).finally(() => { testBtn.disabled = false; });
+    void api.testNotifications().then(r => act.tell(t('settings.delivered', { count: r.delivered }), 'info')).catch(act.problem).finally(() => { testBtn.disabled = false; });
   }, 'btn-ghost', { 'data-focus-key': 'test-notify' });
   wrap.append(h('div', { class: 'card', style: 'display:grid;gap:10px' },
-    h('p', { class: 'field-hint', text: 'Only loopback, private RFC1918, or Tailscale endpoints are permitted. Wakeups carry metadata only (no code or chat text).' }),
+    h('p', { class: 'field-hint', text: t('settings.notifyHint') }),
     kindSeg, epL, topL, h('div', { class: 'actions' }, addBtn, testBtn)));
   for (const ch of S.notificationChannels) {
     wrap.append(h('div', { class: 'card row' },
@@ -243,12 +243,12 @@ function cuaSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { class: 'card', style: 'display:grid;gap:10px' });
   wrap.append(
     h('div', { class: 'row' },
-      h('span', { class: 'card-title grow', text: S.cua.locked ? 'Desktop CUA lock held by ' + (S.cua.holder_run_id ?? 'agent') : 'Desktop CUA lock is free' }),
-      h('span', { class: 'pill-tag', 'data-tone': S.cua.locked ? 'review' : 'done', text: S.cua.locked ? 'Locked' : 'Idle' })),
-    h('p', { class: 'field-hint', text: 'Single-machine mutex. Acquires only after ' + S.cua.idle_threshold_secs + 's of user idle; click Reclaim Desktop anytime to take control back immediately.' }),
+      h('span', { class: 'card-title grow', text: S.cua.locked ? t('settings.cuaHeld', { holder: S.cua.holder_run_id ?? t('settings.agent') }) : t('settings.cuaFree') }),
+      h('span', { class: 'pill-tag', 'data-tone': S.cua.locked ? 'review' : 'done', text: S.cua.locked ? t('settings.locked') : t('settings.idle') })),
+    h('p', { class: 'field-hint', text: t('settings.cuaHint', { seconds: S.cua.idle_threshold_secs }) }),
     h('div', { class: 'actions' },
-      button('Reclaim desktop', () => {
-        void api.reclaimCua().then(c => { S.cua = c; act.tell('Desktop reclaimed', 'info'); return act.refresh(); }).catch(act.problem);
+      button(t('settings.reclaimDesktop'), () => {
+        void api.reclaimCua().then(c => { S.cua = c; act.tell(t('settings.desktopReclaimed'), 'info'); return act.refresh(); }).catch(act.problem);
       }, 'btn-danger', { 'data-focus-key': 'cua-reclaim' })));
   return wrap;
 }
@@ -256,47 +256,47 @@ function cuaSection(api: Api, act: Actions): HTMLElement {
 function evolutionAndSkillsSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:10px' });
   wrap.append(h('div', { class: 'card', style: 'display:grid;gap:8px' },
-    h('p', { class: 'field-hint', text: 'Local-only distillation from SQLite history and Teach-Once versioned skills synced strictly to isolated vendor homes (never user global skills).' }),
+    h('p', { class: 'field-hint', text: t('settings.evolutionHint') }),
     h('div', { class: 'actions' },
-      button('Distill local suggestions', () => {
-        void api.distillEvolution().then(async () => { act.tell('Local evolution suggestions distilled', 'info'); await act.refresh(); }).catch(act.problem);
+      button(t('settings.distill'), () => {
+        void api.distillEvolution().then(async () => { act.tell(t('settings.distilled'), 'info'); await act.refresh(); }).catch(act.problem);
       }, 'btn-primary', { 'data-focus-key': 'distill-evo' }))));
   for (const e of S.evolutionSuggestions.slice(0, 6)) {
     wrap.append(h('div', { class: 'card', style: 'display:grid;gap:6px' },
-      h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: e.title }), h('span', { class: 'pill-tag', text: e.status })),
+      h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: e.title }), h('span', { class: 'pill-tag', text: t(e.status === 'proposed' ? 'settings.statusProposed' : e.status === 'applied' ? 'settings.statusApplied' : e.status === 'rolled_back' ? 'settings.statusRolledBack' : 'settings.statusRejected') })),
       h('p', { class: 'field-hint', text: e.rationale }),
       h('div', { class: 'actions' },
-        e.status === 'proposed' ? button('Apply', () => { void api.applyEvolution(e.id).then(() => act.refresh()).catch(act.problem); }, 'btn-ghost') : null,
-        e.status === 'applied' ? button('Rollback', () => { void api.rollbackEvolution(e.id).then(() => act.refresh()).catch(act.problem); }, 'btn-danger') : null)));
+        e.status === 'proposed' ? button(t('settings.apply'), () => { void api.applyEvolution(e.id).then(() => act.refresh()).catch(act.problem); }, 'btn-ghost') : null,
+        e.status === 'applied' ? button(t('settings.rollback'), () => { void api.rollbackEvolution(e.id).then(() => act.refresh()).catch(act.problem); }, 'btn-danger') : null)));
   }
-  const [nameL, nameIn] = textField('Teach-Once skill name', { placeholder: 'fast-verify', mono: true });
-  const [bodyL, bodyIn] = textField('Skill instructions', { placeholder: '# Fast Verify\ncargo test --locked' });
+  const [nameL, nameIn] = textField(t('settings.skillName'), { placeholder: 'fast-verify', mono: true });
+  const [bodyL, bodyIn] = textField(t('settings.skillInstructions'), { placeholder: t('settings.skillPlaceholder') });
   wrap.append(h('div', { class: 'card', style: 'display:grid;gap:8px' },
     nameL, bodyL,
     h('div', { class: 'actions' },
-      button('Save & sync skill', () => {
-        if (!nameIn.value.trim() || !bodyIn.value.trim()) { act.tell('Skill name and body required'); return; }
+      button(t('settings.saveSkill'), () => {
+        if (!nameIn.value.trim() || !bodyIn.value.trim()) { act.tell(t('settings.skillRequired')); return; }
         void api.saveLocalSkill({ name: nameIn.value.trim(), description: 'Teach-Once workflow skill', body_md: bodyIn.value.trim() })
-          .then(async () => { nameIn.value = ''; bodyIn.value = ''; act.tell('Skill saved and synced to isolated homes', 'info'); await act.refresh(); })
+          .then(async () => { nameIn.value = ''; bodyIn.value = ''; act.tell(t('settings.skillSaved'), 'info'); await act.refresh(); })
           .catch(act.problem);
       }, 'btn-primary', { 'data-focus-key': 'save-skill' }))));
   for (const sk of S.localSkills.slice(0, 4)) {
     wrap.append(h('div', { class: 'card row' },
-      h('div', { class: 'grow' }, h('div', { class: 'card-title', text: sk.name + ' · v' + sk.version + (sk.enabled ? '' : ' (disabled)') }), h('p', { class: 'field-hint', text: sk.description })),
-      sk.supersedes_id ? button('Rollback', () => { void api.rollbackLocalSkill(sk.id).then(() => act.refresh()).catch(act.problem); }, 'btn-ghost') : null));
+      h('div', { class: 'grow' }, h('div', { class: 'card-title', text: sk.name + ' · v' + sk.version + (sk.enabled ? '' : t('settings.disabledSuffix')) }), h('p', { class: 'field-hint', text: sk.description })),
+      sk.supersedes_id ? button(t('settings.rollback'), () => { void api.rollbackLocalSkill(sk.id).then(() => act.refresh()).catch(act.problem); }, 'btn-ghost') : null));
   }
   return wrap;
 }
 
 function communitySection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { class: 'card', style: 'display:grid;gap:10px' });
-  const preview = h('p', { class: 'field-hint mono', text: 'Opt-in is disabled by default. Nothing is ever uploaded automatically.' });
+  const preview = h('p', { class: 'field-hint mono', text: t('settings.communityDefault') });
   wrap.append(
-    h('p', { class: 'field-hint', text: 'When explicitly enabled, Polyclave generates a locally redacted markdown draft (stripping paths, emails, and secrets) for your review.' }),
+    h('p', { class: 'field-hint', text: t('settings.communityHint') }),
     h('div', { class: 'actions' },
-      button('Enable & preview redacted draft', () => {
+      button(t('settings.communityPreview'), () => {
         void api.setCommunityOptIn(true).then(() => api.communityDraft()).then(d => {
-          preview.textContent = d.title + ' (stripped ' + d.stripped_items + ' items): ' + d.redacted_markdown.slice(0, 140);
+          preview.textContent = t('settings.communityResult', { title: d.title, count: d.stripped_items, body: d.redacted_markdown.slice(0, 140) });
         }).catch(act.problem);
       }, 'btn-ghost', { 'data-focus-key': 'preview-community' })),
     preview);
@@ -307,21 +307,23 @@ const vendors = ['codex', 'claude', 'agy', 'dsh'] as const;
 const efforts = ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 function presetFields(preset: RolePresetDto, prefix: string): { element: HTMLElement; read: () => RolePresetDto } {
-  const [vendorL, vendor] = selectField(prefix + ' Vendor', vendors, preset.vendor);
-  const [modelL, model] = textField(prefix + ' Model', { value: preset.model ?? '', placeholder: 'Default' });
-  const [effortL, effort] = selectField(prefix + ' Reasoning effort', efforts, preset.reasoning_effort ?? 'default');
+  const [vendorL, vendor] = selectField(t('settings.fieldVendor', { role: prefix }), vendors, preset.vendor);
+  const [modelL, model] = textField(t('settings.fieldModel', { role: prefix }), { value: preset.model ?? '', placeholder: t('settings.default') });
+  const [effortL, effort] = selectField(t('settings.fieldEffort', { role: prefix }), efforts, preset.reasoning_effort ?? 'default');
+  const effortLabels = [t('settings.effortDefault'), t('settings.effortLow'), t('settings.effortMedium'), t('settings.effortHigh'), t('settings.effortXhigh'), t('settings.effortMax')];
+  Array.from(effort.options).forEach((option, index) => { option.textContent = effortLabels[index] ?? option.textContent; });
   return { element: h('div', { style: 'display:grid;gap:10px;min-width:0' }, vendorL, modelL, effortL), read: () => ({ ...preset, vendor: vendor.value as Vendor, model: model.value.trim() || null, reasoning_effort: effort.value === 'default' ? null : effort.value as ReasoningEffort }) };
 }
 
 function rolePresetsSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:10px;min-width:0' });
   for (const role of ['hub', 'worker', 'reviewer'] as const) {
-    const label = role.charAt(0).toUpperCase() + role.slice(1);
+    const label = role === 'hub' ? t('settings.roleHub') : role === 'worker' ? t('settings.roleWorker') : t('settings.roleReviewer');
     const preset = S.rolePresets.find(p => p.role === role) ?? { role, vendor: 'codex' as const, model: null, reasoning_effort: null, updated_at: '' };
     const fields = presetFields(preset, label);
-    const save = button('Save ' + label, () => {
+    const save = button(t('settings.saveRole', { role: label }), () => {
       save.disabled = true;
-      void api.saveRolePreset(fields.read()).then(saved => { S.rolePresets = S.rolePresets.filter(p => p.role !== role).concat(saved); act.tell(label + ' preset saved', 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
+      void api.saveRolePreset(fields.read()).then(saved => { S.rolePresets = S.rolePresets.filter(p => p.role !== role).concat(saved); act.tell(t('settings.roleSaved', { role: label }), 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
     }, 'btn-primary');
     wrap.append(h('div', { class: 'card', style: 'display:grid;gap:10px;min-width:0' }, h('div', { class: 'card-title', text: label }), fields.element, h('div', { class: 'actions' }, save)));
   }
@@ -329,8 +331,10 @@ function rolePresetsSection(api: Api, act: Actions): HTMLElement {
 }
 
 function reviewPolicySection(api: Api, act: Actions): HTMLElement {
-  const [modeL, mode] = selectField('Review mode', ['off', 'daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const, S.reviewPolicy.mode);
-  const [roundsL, rounds] = textField('Max revise rounds', { value: String(S.reviewPolicy.max_revise_rounds || 3), placeholder: '3' });
+  const [modeL, mode] = selectField(t('settings.reviewMode'), ['off', 'daily_heterogeneous', 'token_saver_blind', 'milestone_cross_review'] as const, S.reviewPolicy.mode);
+  const modeLabels = [t('settings.modeOff'), t('settings.modeDaily'), t('settings.modeBlind'), t('settings.modeMilestone')];
+  Array.from(mode.options).forEach((option, index) => { option.textContent = modeLabels[index] ?? option.textContent; });
+  const [roundsL, rounds] = textField(t('settings.maxRounds'), { value: String(S.reviewPolicy.max_revise_rounds || 3), placeholder: '3' });
   rounds.type = 'number';
   rounds.min = '1';
   rounds.max = '10';
@@ -339,64 +343,71 @@ function reviewPolicySection(api: Api, act: Actions): HTMLElement {
   const draw = () => {
     list.replaceChildren();
     seats.forEach((seat, index) => {
-      const fields = presetFields(seat, 'Seat ' + (index + 1));
-      list.append(h('div', { class: 'card', style: 'display:grid;gap:10px;min-width:0' }, fields.element, button('Remove seat ' + (index + 1), () => { seats = seats.map((s, i) => i === index ? fields.read() : s); seats.splice(index, 1); draw(); }, 'btn-ghost')));
+      const fields = presetFields(seat, t('settings.seat', { number: index + 1 }));
+      list.append(h('div', { class: 'card', 'data-seat': String(index), style: 'display:grid;gap:10px;min-width:0' }, fields.element, button(t('settings.removeSeat', { number: index + 1 }), () => { seats = seats.map((s, i) => i === index ? fields.read() : s); seats.splice(index, 1); draw(); }, 'btn-ghost', { 'data-remove-seat': '' })));
       for (const el of fields.element.querySelectorAll('input, select')) el.addEventListener('change', () => { seats[index] = fields.read(); });
     });
   };
   draw();
-  const add = button('Add review seat', () => {
-    if (seats.length >= 5) { act.tell('At most 5 review seats are supported'); return; }
+  const add = button(t('settings.addSeat'), () => {
+    if (seats.length >= 5) { act.tell(t('settings.maxSeats')); return; }
     seats.push({ role: 'council_seat', vendor: seats.length % 2 ? 'claude' : 'codex', model: null, reasoning_effort: null, updated_at: '' });
     draw();
-  }, 'btn-ghost');
-  const save = button('Save review mode', () => {
+  }, 'btn-ghost', { 'data-add-seat': '' });
+  const save = button(t('settings.saveReview'), () => {
     const maxRounds = Number.parseInt(rounds.value.trim(), 10);
     if (!Number.isFinite(maxRounds) || maxRounds < 1 || maxRounds > 10) {
-      act.tell('Max revise rounds must be between 1 and 10');
+      act.tell(t('settings.roundsRange'));
       return;
     }
     save.disabled = true;
-    void api.saveReviewPolicy({ mode: mode.value as ReviewMode, blind_seats: seats, max_revise_rounds: maxRounds }).then(saved => { S.reviewPolicy = saved; act.tell('Review mode saved', 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
+    void api.saveReviewPolicy({ mode: mode.value as ReviewMode, blind_seats: seats, max_revise_rounds: maxRounds }).then(saved => { S.reviewPolicy = saved; act.tell(t('settings.reviewSaved'), 'info'); }).catch(act.problem).finally(() => { save.disabled = false; });
   }, 'btn-primary');
-  return h('div', { style: 'display:grid;gap:10px;min-width:0' }, modeL, roundsL, h('p', { class: 'field-hint', text: 'Recommended default: 2+ heterogeneous seats (required for high-risk). Non-high-risk tasks allow 1 seat with a different model or effort, or Off to skip AI review.' }), list, h('div', { class: 'actions' }, add, save));
+  return h('div', { style: 'display:grid;gap:10px;min-width:0' }, modeL, roundsL, h('p', { class: 'field-hint', text: t('settings.reviewHint') }), list, h('div', { class: 'actions' }, add, save));
 }
 
 export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) => void): void {
+  const old = document.querySelector<HTMLElement>('.settings-main');
+  const previous = old ? Array.from(old.querySelectorAll<HTMLElement>('section')).map(section => ({
+    id: section.id,
+    values: Array.from(section.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select')).map(input => input.value),
+    radios: Array.from(section.querySelectorAll<HTMLButtonElement>('[role="radio"][aria-checked="true"]')).map(input => input.dataset.value ?? ''),
+    seats: section.querySelectorAll('[data-seat]').length,
+  })) : [];
   const sections: [string, string, () => Node[]][] = [
-    ['role-presets', 'Role presets', () => [rolePresetsSection(api, act)]],
-    ['review-mode', 'Review mode', () => [reviewPolicySection(api, act)]],
-    ['usage', 'Usage & limits', () => [vendorCards()]],
-    ['devices', 'Devices & pairing', () => [remoteDevicesSection(api, act)]],
-    ['mesh', 'AgentMesh nodes', () => [meshSection(api, act)]],
-    ['notify', 'Private notifications', () => [notifySection(api, act)]],
-    ['cua', 'CUA desktop lock', () => [cuaSection(api, act)]],
-    ['evolution', 'Evolution & skills', () => [evolutionAndSkillsSection(api, act)]],
-    ['community', 'Community draft', () => [communitySection(api, act)]],
-    ['context', 'Context', () => {
+    ['language', t('settings.language.title'), () => [segmented(t('settings.language.title'), ['en', 'zh-CN', 'auto'] as const, getLangPref(), setLangPref, { auto: t('settings.language.followSystem'), en: t('settings.language.english'), 'zh-CN': t('settings.language.chinese') })]],
+    ['role-presets', t('settings.rolePresets'), () => [rolePresetsSection(api, act)]],
+    ['review-mode', t('settings.reviewMode'), () => [reviewPolicySection(api, act)]],
+    ['usage', t('settings.usage'), () => [vendorCards()]],
+    ['devices', t('settings.devices'), () => [remoteDevicesSection(api, act)]],
+    ['mesh', t('settings.mesh'), () => [meshSection(api, act)]],
+    ['notify', t('settings.notifications'), () => [notifySection(api, act)]],
+    ['cua', t('settings.cua'), () => [cuaSection(api, act)]],
+    ['evolution', t('settings.evolution'), () => [evolutionAndSkillsSection(api, act)]],
+    ['community', t('settings.community'), () => [communitySection(api, act)]],
+    ['context', t('settings.context'), () => {
       const ctx = S.usage.reduce((n, u) => Math.max(n, u.context ?? 0), 0);
       const canvas = h('canvas', { id: 'settings-vial', 'aria-hidden': 'true' });
       return [h('div', { class: 'card context-card' }, canvas, h('div', null,
         h('div', { class: 'big', text: ctx ? compact(ctx) + ' / 512K' : '— / 512K' }),
-        h('p', { class: 'card-sub', text: ctx ? 'Largest prompt sent in the last 24 hours (' + (100 * ctx / 512000).toFixed(1) + '% of the window). Context use is separate from provider quota.' : 'No prompt sizes recorded in the last 24 hours.' })))];
+        h('p', { class: 'card-sub', text: ctx ? t('settings.largestPrompt', { percent: (100 * ctx / 512000).toFixed(1) }) : t('settings.noPrompt') })))];
     }],
-    ['activity', '24-hour usage', () => [usageBars()]],
-    ['language', t('settings.language.title'), () => [segmented(t('settings.language.title'), ['en', 'zh-CN', 'auto'] as const, getLangPref(), setLangPref, { auto: t('settings.language.followSystem'), en: t('settings.language.english'), 'zh-CN': t('settings.language.chinese') })]],
-    ['motion', 'Motion', () => {
+    ['activity', t('settings.activity'), () => [usageBars()]],
+    ['motion', t('settings.motion'), () => {
       let saved: string | null = null;
       try { saved = localStorage.getItem('pc-motion'); } catch { /* ignore */ }
       const current = (saved === 'off' || saved === 'subtle' || saved === 'ultra' ? saved : 'standard') as Intensity;
-      return [segmented('Motion intensity', ['off', 'subtle', 'standard', 'ultra'] as const, current, v => {
+      return [segmented(t('settings.motionIntensity'), ['off', 'subtle', 'standard', 'ultra'] as const, current, v => {
         try { localStorage.setItem('pc-motion', v); } catch { /* ignore */ }
         document.dispatchEvent(new CustomEvent('pc-intensity', { detail: v }));
-      }, { off: 'Off · 0fps', subtle: 'Subtle', standard: 'Standard', ultra: 'Ultra' }),
-      h('p', { class: 'field-hint', text: 'Animation runs only while agents work and sleeps to 0 fps when idle. The system reduced-motion setting always wins.' })];
+      }, { off: t('settings.offFps'), subtle: t('settings.subtle'), standard: t('settings.standard'), ultra: t('settings.ultra') }),
+      h('p', { class: 'field-hint', text: t('settings.motionHint') })];
     }],
-    ['appearance', 'Appearance', () => [segmented('Theme', ['dark', 'light'] as const, document.documentElement.dataset.theme === 'light' ? 'light' : 'dark', v => setTheme(v === 'light'), { dark: 'Deep Obsidian', light: 'Daylight Crystal' })]],
-    ['keys', 'Provider keys', () => [keyRows(act)]],
+    ['appearance', t('settings.appearance'), () => [segmented(t('settings.theme'), ['dark', 'light'] as const, document.documentElement.dataset.theme === 'light' ? 'light' : 'dark', v => setTheme(v === 'light'), { dark: 'Deep Obsidian', light: 'Daylight Crystal' })]],
+    ['keys', t('settings.providerKeys'), () => [keyRows(act)]],
   ];
   const main = h('div', { class: 'settings-main' });
-  const nav = h('nav', { class: 'settings-nav', 'aria-label': 'Settings sections' });
+  const nav = h('nav', { class: 'settings-nav', 'aria-label': t('settings.sections') });
   for (const [id, title, build] of sections) {
     main.append(h('section', { class: 'settings-section', id: 'set-' + id, 'aria-labelledby': 'set-h-' + id }, h('h3', { id: 'set-h-' + id, text: title }), ...build()));
     nav.append(button(title, () => {
@@ -406,7 +417,24 @@ export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) 
     }, undefined, { 'data-target': id }));
   }
   nav.querySelector('button')?.setAttribute('aria-current', 'true');
-  openDialog('Settings · Usage & limits', [h('div', { class: 'settings' }, nav, main)], { wide: true });
+  openDialog(t('settings.usageAndLimits'), [h('div', { class: 'settings' }, nav, main)], { wide: true });
+  for (const state of previous) {
+    const section = main.querySelector<HTMLElement>('#' + state.id);
+    if (!section || state.id === 'set-language') continue;
+    if (state.id === 'set-review-mode') {
+      const difference = state.seats - section.querySelectorAll('[data-seat]').length;
+      for (let i = 0; i < Math.abs(difference); i++) section.querySelector<HTMLButtonElement>(difference > 0 ? '[data-add-seat]' : '[data-remove-seat]')?.click();
+    }
+    section.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input, select').forEach((input, index) => {
+      const value = state.values[index];
+      if (value !== undefined) { input.value = value; input.dispatchEvent(new Event('change')); }
+    });
+    if (state.id === 'set-devices' || state.id === 'set-notify') {
+      section.querySelectorAll<HTMLElement>('[role="radiogroup"]').forEach((group, index) => {
+        Array.from(group.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(b => b.dataset.value === state.radios[index])?.click();
+      });
+    }
+  }
   document.dispatchEvent(new Event('pc-settings'));
   const ctx = S.usage.reduce((n, u) => Math.max(n, u.context ?? 0), 0);
   document.dispatchEvent(new CustomEvent('pc-context', { detail: ctx / 512000 }));
