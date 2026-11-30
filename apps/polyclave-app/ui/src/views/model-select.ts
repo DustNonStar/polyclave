@@ -1,3 +1,4 @@
+import { t } from '../i18n.js';
 // Custom provider/model listbox. DeepSeek API is listed first, with deepseek-flash (its default) before deepseek-v4-pro.
 import { S, selectedSession } from '../state/store.js';
 import type { Profile } from '../api/client.js';
@@ -16,7 +17,7 @@ export function modelOptions(profiles: Profile[]): ModelOption[] {
       ? [...p.models].sort((a, b) => rank(a) - rank(b))
       : p.models;
     for (const m of models) {
-      const suffix = m === 'default' ? '' : ' · ' + m + (p.id === 'deepseek-api' && m === 'deepseek-flash' ? ' (default)' : '');
+      const suffix = m === 'default' ? '' : ' · ' + m + (p.id === 'deepseek-api' && m === 'deepseek-flash' ? t('model-select.s0') : '');
       out.push({ value: p.id + '|' + m, label: p.display_name + suffix, profile: p, model: m });
     }
   }
@@ -26,9 +27,9 @@ function rank(model: string): number { const i = DEEPSEEK_ORDER.indexOf(model); 
 
 export function currentModelLabel(): string {
   const s = selectedSession();
-  if (!s) return 'Choose model';
+  if (!s) return t('model-select.s1');
   const o = modelOptions(S.profiles).find(x => x.value === s.profile_id + '|' + s.provider_model);
-  return o?.label ?? (s.profile_id === 'builtin-hub' ? 'Local hub' : s.provider_model);
+  return o?.label ?? (s.profile_id === 'builtin-hub' ? t('model-select.s2') : s.provider_model);
 }
 
 let open = false;
@@ -38,8 +39,8 @@ let onPick: (o: ModelOption) => void = () => {};
 export function mountModelSelect(pick: (o: ModelOption) => void): void {
   onPick = pick;
   const root = byId('provider');
-  const trigger = h('button', { type: 'button', class: 'model-trigger', id: 'provider-trigger', 'aria-haspopup': 'listbox', 'aria-expanded': 'false', 'aria-controls': 'provider-menu', 'aria-label': 'Model provider' });
-  const menu = h('div', { class: 'model-menu', id: 'provider-menu', role: 'listbox', 'aria-label': 'Provider and model', tabindex: '-1' });
+  const trigger = h('button', { type: 'button', class: 'model-trigger', id: 'provider-trigger', 'aria-haspopup': 'listbox', 'aria-expanded': 'false', 'aria-controls': 'provider-menu', 'aria-label': t('model-select.s3') });
+  const menu = h('div', { class: 'model-menu', id: 'provider-menu', role: 'listbox', 'aria-label': t('model-select.s4'), tabindex: '-1' });
   menu.hidden = true;
   root.replaceChildren(trigger, menu);
   trigger.addEventListener('click', () => (open ? close() : show()));
@@ -93,6 +94,8 @@ export function renderModelSelect(): void {
   const menu = document.getElementById('provider-menu');
   if (!trigger || !menu) return;
   const s = selectedSession();
+  trigger.setAttribute('aria-label', t('model-select.s3'));
+  menu.setAttribute('aria-label', t('model-select.s4'));
   trigger.replaceChildren(h('span', { class: 'label', text: currentModelLabel() }), icon('chevronDown', 'ic--sm'));
   (trigger as HTMLButtonElement).disabled = !s;
   const current = s ? s.profile_id + '|' + s.provider_model : '';
@@ -110,5 +113,5 @@ export function renderModelSelect(): void {
     }, h('span', { class: 'label', text: o.label }), icon('check', 'ic--sm check'));
     menu.append(item);
   });
-  if (!list.length) menu.append(h('div', { class: 'model-group', text: 'No registered providers' }));
+  if (!list.length) menu.append(h('div', { class: 'model-group', text: t('model-select.s5') }));
 }

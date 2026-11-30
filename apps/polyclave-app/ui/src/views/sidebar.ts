@@ -1,3 +1,4 @@
+import { t } from '../i18n.js';
 // Left navigation: Global Hub, Needs you and the collapsible project tree.
 import { S, hubSessions, runLabel, runTone, totalNeedsCount } from '../state/store.js';
 import type { Actions } from '../state/store.js';
@@ -17,10 +18,10 @@ export function renderSidebar(act: Actions): void {
   const count = byId('needs-count');
   count.hidden = waitingTotal === 0;
   count.textContent = String(waitingTotal);
-  byId('needs-you').setAttribute('aria-label', 'Needs you' + (waitingTotal ? ', ' + waitingTotal + ' waiting' : ''));
+  byId('needs-you').setAttribute('aria-label', waitingTotal ? t('sidebar.needs', { count: waitingTotal }) : t('static.s8'));
   byId('global-hub').setAttribute('aria-pressed', String(S.global));
   const running = S.runs.filter(r => r.status === 'running').length;
-  byId('global-meta').textContent = running ? running + ' running' : hubSessions().length ? 'All projects' : '';
+  byId('global-meta').textContent = running ? t('sidebar.running', { count: running }) : hubSessions().length ? t('sidebar.s0') : '';
 
   const tree = byId('projects');
   const projects = new Map<string, typeof S.sessions>();
@@ -33,7 +34,7 @@ export function renderSidebar(act: Actions): void {
   withFocusPreserved(tree, () => {
     tree.replaceChildren();
     if (!projects.size) {
-      tree.append(h('p', { class: 'tree-empty', text: S.online ? 'No projects yet. Use + to register a local repository.' : 'Projects appear once the local daemon is connected.' }));
+      tree.append(h('p', { class: 'tree-empty', text: S.online ? t('sidebar.s1') : t('sidebar.s2') }));
       return;
     }
     for (const [repo, sessions] of projects) {
@@ -48,8 +49,8 @@ export function renderSidebar(act: Actions): void {
           saveCollapsed(); renderSidebar(act);
         },
       }, icon('chevronDown', 'ic--sm chev'), h('span', { class: 'name', text: basename(repo) }),
-        waiting ? h('span', { class: 'badge', text: String(waiting), title: waiting + ' waiting for review' }) :
-          live ? h('span', { class: 'pill-tag', 'data-tone': 'run', text: live + ' running' }) : null);
+        waiting ? h('span', { class: 'badge', text: String(waiting), title: t('sidebar.waiting', { count: waiting }) }) :
+          live ? h('span', { class: 'pill-tag', 'data-tone': 'run', text: t('sidebar.running', { count: live }) }) : null);
       const body = h('div', { class: 'project-body' });
       for (const s of sessions) {
         const streaming = S.live.has(s.id);
@@ -59,8 +60,8 @@ export function renderSidebar(act: Actions): void {
         },
         h('span', { class: 'dot ' + (streaming ? 'dot--think pulse' : 'dot--idle') }),
         h('span', { class: 't-title', text: s.name }),
-        h('span', { class: 't-meta', text: streaming ? 'Thinking' : s.role === 'manager' ? 'Advisor' : 'Hub' }),
-        h('span', { class: 't-sub', text: s.profile_id === 'builtin-hub' ? 'Local hub' : s.provider_model }));
+        h('span', { class: 't-meta', text: streaming ? t('sidebar.s3') : s.role === 'manager' ? t('sidebar.s4') : 'Hub' }),
+        h('span', { class: 't-sub', text: s.profile_id === 'builtin-hub' ? t('sidebar.s5') : s.provider_model }));
         body.append(b);
         for (const r of runs.filter(x => x.hub_session_id === s.id).slice(-8).reverse()) {
           const tone = runTone(r.status);
@@ -70,7 +71,7 @@ export function renderSidebar(act: Actions): void {
           },
           h('span', { class: 'dot dot--' + (tone === 'run' ? 'run' : tone === 'review' ? 'review' : tone === 'done' ? 'done' : tone === 'fail' ? 'fail' : 'idle') }),
           h('span', { class: 't-title', text: r.instructions.split('\n')[0]?.slice(0, 80) || r.id }),
-          h('span', { class: 't-meta', 'data-tone': tone, text: runLabel(r.status) }),
+          h('span', { class: 't-meta', 'data-tone': tone, text: ({ pending: t('sidebar.queued'), running: t('sidebar.run'), needs_review: t('sidebar.review'), interrupted: t('sidebar.interrupted'), done: t('sidebar.verified'), failed: t('sidebar.failed') } as Record<string, string>)[r.status] ?? runLabel(r.status) }),
           h('span', { class: 't-sub', text: r.id + ' · ' + r.vendor + (r.model ? ' · ' + r.model : '') })));
         }
       }

@@ -1,3 +1,4 @@
+import { t } from '../i18n.js';
 // Bottom status bar: connection, run counts and the four vendor quota rings.
 import type { ProviderUsage } from '../api/client.js';
 import { S, vendorOf } from '../state/store.js';
@@ -39,23 +40,23 @@ export function renderStatus(): void {
   if (pauseBtn) {
     pauseBtn.setAttribute('aria-pressed', String(S.pause.paused));
     pauseBtn.dataset.paused = String(S.pause.paused);
-    pauseBtn.textContent = S.pause.paused ? 'Paused · Resume' : 'Pause';
+    pauseBtn.textContent = S.pause.paused ? t('statusbar.s0') : t('statusbar.s1');
     pauseBtn.title = S.pause.paused
-      ? (S.pause.reason ? 'Paused: ' + S.pause.reason + ' — click to resume' : 'Host globally paused — click to resume')
-      : 'Pause all dispatches and auto-merges';
+      ? (S.pause.reason ? t('status.reason', { reason: S.pause.reason }) : t('statusbar.s2'))
+      : t('statusbar.s3');
   }
   const count = (status: string) => S.runs.filter(r => r.status === status).length;
   const thinking = [...S.live.keys()].filter(k => S.sessions.some(s => s.id === k)).length;
   const items: [string, number, string][] = [
-    ['run', count('running'), 'running'], ['think', thinking, 'thinking'], ['review', count('needs_review'), 'to review'], ['done', count('done'), 'done'],
+    ['run', count('running'), t('status.running')], ['think', thinking, t('status.thinking')], ['review', count('needs_review'), t('status.review')], ['done', count('done'), t('status.done')],
   ];
   const countNodes: Node[] = items.map(([tone, n, label]) =>
-    h('span', { class: 'count', title: n + ' ' + label }, h('span', { class: 'dot dot--' + tone }), h('b', { text: String(n) }), h('span', { class: 'count-label', text: label })));
+    h('span', { class: 'count', title: t('status.count', { count: n, label }) }, h('span', { class: 'dot dot--' + tone }), h('b', { text: String(n) }), h('span', { class: 'count-label', text: label })));
   if (S.pause.paused) {
-    countNodes.unshift(h('span', { class: 'pill-tag status-paused', 'data-tone': 'review', text: 'Paused' }));
+    countNodes.unshift(h('span', { class: 'pill-tag status-paused', 'data-tone': 'review', text: t('statusbar.s4') }));
   }
   if (S.cua.locked) {
-    countNodes.unshift(h('span', { class: 'pill-tag status-cua', 'data-tone': 'review', text: 'CUA locked' }));
+    countNodes.unshift(h('span', { class: 'pill-tag status-cua', 'data-tone': 'review', text: t('statusbar.s5') }));
   }
   byId('counts').replaceChildren(...countNodes);
 
@@ -67,8 +68,8 @@ export function renderStatus(): void {
       ? (typeof u?.balance === 'number' ? '¥' + u.balance.toFixed(2) : '—')
       : five !== null ? Math.round(five) + '%' : '—';
     const title = v.id === 'deepseek'
-      ? v.name + (typeof u?.balance === 'number' ? ' · balance ' + u.balance.toFixed(2) : ' · balance not reported') + (u?.tokens ? ' · ' + u.tokens.toLocaleString() + ' local tokens (24 h)' : '')
-      : v.name + ' · 5-hour ' + (five !== null ? five + '%' : 'not reported') + ' · weekly ' + (week !== null ? week + '%' : 'not reported');
+      ? (u?.tokens ? t('status.tokens', { base: typeof u?.balance === 'number' ? t('status.balance', { vendor: v.name, balance: u.balance.toFixed(2) }) : t('status.noBalance', { vendor: v.name }), tokens: u.tokens.toLocaleString() }) : typeof u?.balance === 'number' ? t('status.balance', { vendor: v.name, balance: u.balance.toFixed(2) }) : t('status.noBalance', { vendor: v.name }))
+      : t('status.quota', { vendor: v.name, five: five !== null ? five + '%' : t('status.unreported'), week: week !== null ? week + '%' : t('status.unreported') });
     return h('span', { class: 'q', 'data-vendor': v.id, title, role: 'img', 'aria-label': title },
       ring(v.id), h('span', { class: 'q-label', text: v.name }), h('span', { class: 'q-val', text: value }));
   }));

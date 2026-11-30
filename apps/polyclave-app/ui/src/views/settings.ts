@@ -1,3 +1,4 @@
+import { t, getLangPref, setLangPref } from '../i18n.js';
 // Settings · Usage & limits: provider quotas, local usage, context vial, motion, theme and native keychain.
 import { native } from '../api/sse.js';
 import type { Api, Profile } from '../api/client.js';
@@ -380,6 +381,7 @@ export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) 
         h('p', { class: 'card-sub', text: ctx ? 'Largest prompt sent in the last 24 hours (' + (100 * ctx / 512000).toFixed(1) + '% of the window). Context use is separate from provider quota.' : 'No prompt sizes recorded in the last 24 hours.' })))];
     }],
     ['activity', '24-hour usage', () => [usageBars()]],
+    ['language', t('settings.language'), () => [segmented(t('settings.language'), ['auto', 'en', 'zh-CN'] as const, getLangPref(), setLangPref, { auto: t('settings.auto'), en: t('settings.english'), 'zh-CN': t('settings.chinese') })]],
     ['motion', 'Motion', () => {
       let saved: string | null = null;
       try { saved = localStorage.getItem('pc-motion'); } catch { /* ignore */ }

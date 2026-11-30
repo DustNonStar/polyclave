@@ -1,3 +1,4 @@
+import { t } from '../i18n.js';
 // Inline SVG QR code (ISO/IEC 18004) for 10-minute pairing URIs.
 // Encoding comes from qrcode-generator, which build.mjs copies into dist/assets/vendor.
 import qrcode from '../vendor/qrcode-generator.js';
@@ -20,7 +21,7 @@ export function renderPairingMatrix(payload: string): SVGSVGElement {
     viewBox: `0 0 ${size} ${size}`,
     class: 'qr-svg',
     role: 'img',
-    'aria-label': 'One-time pairing QR code',
+    'aria-label': t('qr.s0'),
     'shape-rendering': 'crispEdges',
   });
   for (let row = 0; row < count; row++) {
