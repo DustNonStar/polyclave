@@ -649,3 +649,27 @@ The standing authorization adds neutral values only: reviewer credentials are wr
      - A result branch that is checked out in the user's repository is refused with a message that says so.
      - The test now covers a side-line mirror commit, a checked-out branch and an unrelated root.
    - **Deliberate deviation:** `PrGateDto` has no free-text detail field. The "ready to merge by hand" text is sent as a Hub notice when the approval names a Hub session. Adding a field would mean a proto change for one sentence, and the UI is frozen.
+
+## [detail, resolved] P0 batch 3 Part 4a — split again; one regression fixed by the lead
+
+1. **What happened.**
+   - Part 4a stopped twice.
+     - The first time was a real gap: a strict Run without a GitHub origin. It was decided in the work list.
+     - The second time was "unable to complete" with no conflict named.
+   - The lead dispatched it again as two smaller slices:
+     - 4a1 `feat(daemon): derive pr gate defaults from the run`;
+     - 4a2 `feat(daemon): offer the pr gate when a run is done`.
+   - On the host, 4a1 failed four daemon tests:
+     - three same-vendor refusal tests (`pr_gate_http_reports_same_vendor_refusal`, `pr_gate_mcp_reports_same_vendor_refusal_as_tool_error`, `pr_gate_tool_reports_same_vendor_refusal`);
+     - its own new test `pr_gate_http_and_tool_accept_omitted_repo_slug`.
+2. **Why.**
+   - Beyond its scope, 4a1 replaced gate preparation's reviewer resolution with the defaults route's cross-vendor pick. That resolution is the reviewer preset as configured, otherwise the manager sessions' reviewers. The replacement removed `resolve_default_reviewers` and made the test injection `#[cfg(test)]`.
+   - The change silently swapped a misconfigured same-vendor reviewer for a different vendor, so a configuration the host must refuse was accepted.
+   - The new test read `parameters` where the tool schema uses `inputSchema`.
+3. **Decision.** The lead commit `fix(daemon): keep the caller's reviewer resolution when preparing a gate`:
+   - restores the previous reviewer resolution in `prepare_pr_gate_run`;
+   - keeps the cross-vendor pick only in the defaults route, which is a suggestion to a person;
+   - removes the test-only override inside the defaults function;
+   - fixes the schema key in the new test.
+
+   After this, all 80 daemon tests pass on the host.

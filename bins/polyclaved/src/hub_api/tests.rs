@@ -474,7 +474,7 @@ async fn pr_gate_http_and_tool_accept_omitted_repo_slug() {
     assert!(response.status().is_success(), "{}", response.status());
     let schema = tool_list(true);
     let gate = schema.iter().find(|t| t["name"] == "run_pr_gate").unwrap();
-    assert!(!gate["parameters"]["required"]
+    assert!(!gate["inputSchema"]["required"]
         .as_array()
         .unwrap()
         .iter()

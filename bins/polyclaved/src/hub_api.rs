@@ -621,7 +621,6 @@ struct Stage2Deps {
     pusher: Mutex<Arc<dyn MirrorPusher>>,
     worker_revise: Mutex<Option<Arc<dyn WorkerReviseExecutor>>>,
     council_participants: Mutex<Option<Vec<CouncilParticipant>>>,
-    #[cfg(test)]
     default_reviewers: Mutex<Option<Vec<ReviewerSpec>>>,
 }
 
@@ -633,7 +632,6 @@ impl Stage2Deps {
             pusher: Mutex::new(Arc::new(GitMirrorPusher::default())),
             worker_revise: Mutex::new(Some(Arc::new(HostWorkerReviseExecutor { runner }))),
             council_participants: Mutex::new(None),
-            #[cfg(test)]
             default_reviewers: Mutex::new(None),
         }
     }
@@ -798,12 +796,7 @@ impl Hub {
     }
     #[cfg(test)]
     pub(crate) fn set_default_reviewers(&self, reviewers: Vec<ReviewerSpec>) {
-        let _ = self
-            .stage2
-            .default_reviewers
-            .lock()
-            .unwrap()
-            .replace(reviewers);
+        *self.stage2.default_reviewers.lock().unwrap() = Some(reviewers);
     }
     /// The observer the daemon runs: it resolves each event's owning Hub per
     /// gate and wakes that Hub after the event is queued. Exposed so a test can
@@ -1099,6 +1092,46 @@ impl Hub {
                     reasoning_effort: seat.reasoning_effort,
                     provider,
                 })
+            })
+            .collect()
+    }
+    pub(crate) fn resolve_default_reviewers(&self, repo_cwd: &str) -> Vec<ReviewerSpec> {
+        if let Some(injected) = self.stage2.default_reviewers.lock().unwrap().clone() {
+            return injected;
+        }
+        let repo = repo_cwd.to_owned();
+        let rows = self
+            .store
+            .read(move |db| {
+                let mut stmt = db.prepare(
+                    "SELECT s.profile_id, s.provider_model, s.vendor, p.base_url
+                     FROM sessions s
+                     JOIN provider_profiles p ON p.id = s.profile_id
+                     WHERE s.role = 'manager' AND s.repo_cwd = ?1
+                     ORDER BY s.created_at, s.id",
+                )?;
+                let list = stmt
+                    .query_map([repo], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(list)
+            })
+            .unwrap_or_default();
+        rows.into_iter()
+            .map(|(profile_id, model, vendor_col, base_url)| ReviewerSpec {
+                reasoning_effort: None,
+                vendor: infer_vendor(
+                    vendor_col.as_deref(),
+                    &profile_id,
+                    base_url.as_deref().unwrap_or(""),
+                ),
+                model,
             })
             .collect()
     }
@@ -1451,8 +1484,7 @@ impl Hub {
             .map_err(|_| PrGatePrepError::Internal)?
             .into_iter()
             .find(|p| p.role == AgentRole::Reviewer && p.vendor != run.vendor);
-        #[allow(unused_mut)]
-        let mut reviewer = match preset {
+        let reviewer = match preset {
             Some(p) => polyclave_proto::PrGateReviewerDto {
                 vendor: p.vendor,
                 model: p
@@ -1471,23 +1503,6 @@ impl Hub {
                 reasoning_effort: None,
             },
         };
-        #[cfg(test)]
-        if let Some(spec) = self
-            .stage2
-            .default_reviewers
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|list| list.iter().find(|spec| spec.vendor != run.vendor))
-        {
-            if reviewer.model == "default" {
-                reviewer = polyclave_proto::PrGateReviewerDto {
-                    vendor: spec.vendor,
-                    model: spec.model.clone(),
-                    reasoning_effort: spec.reasoning_effort,
-                };
-            }
-        }
         Ok(polyclave_proto::PrGateDefaultsDto {
             scm_policy: effective,
             repo_slug,
@@ -1635,11 +1650,24 @@ impl Hub {
                     .collect()
             }
             None => {
-                vec![ReviewerSpec {
-                    vendor: defaults.reviewer.vendor,
-                    model: defaults.reviewer.model,
-                    reasoning_effort: defaults.reviewer.reasoning_effort,
-                }]
+                let preset = self
+                    .store
+                    .get_role_presets()
+                    .map_err(|_| PrGatePrepError::Internal)?
+                    .into_iter()
+                    .find(|p| p.role == AgentRole::Reviewer);
+                preset
+                    .map(|p| {
+                        vec![ReviewerSpec {
+                            vendor: p.vendor,
+                            model: p
+                                .model
+                                .filter(|m| !m.trim().is_empty())
+                                .unwrap_or_else(|| "default".to_owned()),
+                            reasoning_effort: p.reasoning_effort,
+                        }]
+                    })
+                    .unwrap_or_else(|| self.resolve_default_reviewers(&run.repo_cwd))
             }
         };
         let hub_session_id = inputs
