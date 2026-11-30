@@ -317,7 +317,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
     let row = db
         .query_row(
             "SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
-                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at
+                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode
              FROM pr_gates WHERE id=?1",
             [id],
             |r| {
@@ -337,6 +337,10 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     auto_merge_armed: r.get(12)?,
                     reviews: Vec::new(),
                     updated_at: r.get(13)?,
+                    review_mode: r
+                        .get::<_, Option<String>>(14)?
+                        .map(|mode| decode_enum(&mode))
+                        .transpose()?,
                 })
             },
         )

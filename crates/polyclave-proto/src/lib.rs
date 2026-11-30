@@ -110,6 +110,36 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
     }
 
     #[test]
+    fn pr_gate_review_mode_round_trips() {
+        for mode in [
+            None,
+            Some(ReviewMode::Off),
+            Some(ReviewMode::DailyHeterogeneous),
+        ] {
+            let gate = PrGateDto {
+                id: "g".into(),
+                run_id: "r".into(),
+                ticket_id: "t".into(),
+                repo_slug: "a/b".into(),
+                branch: "b".into(),
+                base_sha: "a".into(),
+                head_sha: "b".into(),
+                pr_number: None,
+                pr_url: None,
+                status: PrGateStatus::AwaitingHumanApproval,
+                scope_violations: vec![],
+                revise_rounds: 0,
+                auto_merge_armed: false,
+                review_mode: mode,
+                reviews: vec![],
+                updated_at: "now".into(),
+            };
+            let json = serde_json::to_string(&gate).unwrap();
+            assert_eq!(serde_json::from_str::<PrGateDto>(&json).unwrap(), gate);
+        }
+    }
+
+    #[test]
     fn public_turn_serialization_has_no_host_secret_or_process_identity() {
         let turn = TurnDto {
             id: 1,

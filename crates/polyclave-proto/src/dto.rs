@@ -602,6 +602,7 @@ pub struct PrGateDto {
     pub scope_violations: Vec<String>,
     pub revise_rounds: u32,
     pub auto_merge_armed: bool,
+    pub review_mode: Option<ReviewMode>,
     pub reviews: Vec<PrReviewDto>,
     pub updated_at: String,
 }

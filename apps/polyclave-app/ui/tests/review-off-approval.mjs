@@ -12,7 +12,7 @@ const gate = {
   base_sha: 'c'.repeat(40), head_sha: shaB, pr_number: 42,
   pr_url: 'https://github.com/org/repo/pull/42', status: 'awaiting_human_approval',
   touched_paths: ['src/**'], scope_violations: [], revise_rounds: 0, auto_merge_armed: false,
-  updated_at: '2026-11-28T00:00:00Z', reviews: [],
+  updated_at: '2026-11-28T00:00:00Z', review_mode: 'off', reviews: [],
 };
 const run = (id, status, sha) => ({
   id, ticket_id: 't1', hub_session_id: 'sfixture', worker_session_id: 'w1', request_id: 'q' + id,
@@ -68,6 +68,7 @@ try {
     assert.equal(overflow.body, width, 'no horizontal overflow on the approval card');
     assert.deepEqual(errors, []);
     await page.close();
+    gate.review_mode = 'daily_heterogeneous';
     gate.reviews = [{ reviewer_vendor: 'claude', reviewer_model: 'fixture', reviewed_sha: shaB, verdict: 'approve', comments: 'OK' }];
     const reviewed = await browser.newPage({ viewport: { width, height } });
     await reviewed.route('**/*', handle);
@@ -82,6 +83,7 @@ try {
     assert.doesNotMatch(reviewedText, /AI review is off for this PR/);
     await reviewed.close();
     gate.reviews = [];
+    gate.review_mode = 'off';
     console.log('review-off approval card ' + width + 'x' + height + ' ok');
   }
 } finally {

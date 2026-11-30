@@ -470,7 +470,7 @@ function prGatesSection(api: Api, act: Actions): Node[] {
     active.status === 'awaiting_human_approval'
       ? h('div', { class: 'diff-well', 'data-approval': 'pending' },
           h('div', { class: 'diff-title', text: t('inspector.waitingApproval', { sha: short(active.head_sha) }) }),
-          h('p', { class: 'field-hint', text: t(active.reviews.length ? 'inspector.approvalExplanation' : 'inspector.approvalExplanationReviewOff') }),
+          h('p', { class: 'field-hint', text: t(active.review_mode === 'off' ? 'inspector.approvalExplanationReviewOff' : 'inspector.approvalExplanation') }),
           approvalDiffSlot(api, act, active))
       : null,
     h('div', { class: 'actions' },

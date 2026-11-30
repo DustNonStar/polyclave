@@ -1582,8 +1582,13 @@ pub async fn approve_pr_gate(
                 .scm
                 .get_pr_merge_state_status(&pr_state.node_id)
                 .await
-                .ok()
-                .flatten(),
+                .map_err(|err| Error::Http {
+                    status: 409,
+                    detail: format!(
+                        "GitHub merge state could not be read ({}); approve again later",
+                        scm_error_kind(&err)
+                    ),
+                })?,
         };
         if !is_immediately_mergeable(merge_state.as_deref()) {
             return Err(Error::Http {
@@ -1677,6 +1682,18 @@ pub async fn approve_pr_gate(
 
 /// True when GitHub's `mergeStateStatus` indicates the PR can be merged
 /// immediately via `mergePullRequest` without arming `enablePullRequestAutoMerge`.
+fn scm_error_kind(error: &ScmError) -> &'static str {
+    match error {
+        ScmError::InvalidRepoSlug(_) => "invalid repository slug",
+        ScmError::EmptyToken(_) => "empty token",
+        ScmError::SameBotAndReviewerAccount { .. } => "same bot and reviewer account",
+        ScmError::Transport { .. } => "transport",
+        ScmError::Http { .. } => "http",
+        ScmError::GraphQl { .. } => "graphql",
+        ScmError::InvalidResponse { .. } => "invalid response",
+    }
+}
+
 pub fn is_immediately_mergeable(merge_state_status: Option<&str>) -> bool {
     merge_state_status.is_some_and(|s| {
         s.eq_ignore_ascii_case("CLEAN")
@@ -2785,6 +2802,7 @@ mod tests {
         /// The head this stand-in reports for the PR.
         head: Mutex<String>,
         merge_status: Mutex<Option<String>>,
+        fail_merge_status: AtomicBool,
     }
 
     impl RacingScm {
@@ -2907,6 +2925,22 @@ mod tests {
         ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
             self.state.ops.lock().unwrap().push("merge");
             Box::pin(async { Ok(()) })
+        }
+        fn get_pr_merge_state_status<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, ScmError>> {
+            Box::pin(async move {
+                if self.state.fail_merge_status.load(Ordering::SeqCst) {
+                    Err(ScmError::Http {
+                        op: "merge_state",
+                        status: 500,
+                        message: "secret response".into(),
+                    })
+                } else {
+                    Ok(None)
+                }
+            })
         }
         fn get_pr_state<'a>(
             &'a self,
@@ -3058,6 +3092,33 @@ mod tests {
                 assert_eq!(scm.started.available_permits(), 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn off_approval_merge_state_error_preserves_kind_without_writes() {
+        let fix = setup_git_and_store();
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&fix.good_head_sha);
+        scm.state.fail_merge_status.store(true, Ordering::SeqCst);
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let mut request = range_request(&fix, &fix.good_head_sha, "feat/off-error");
+        request.review_mode = Some(ReviewMode::Off);
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        let error = approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
+            .await
+            .unwrap_err();
+        match error {
+            Error::Http { status, detail } => {
+                assert_eq!(status, 409);
+                assert_eq!(
+                    detail,
+                    "GitHub merge state could not be read (http); approve again later"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(fix.store.pr_gate(&gate.id).unwrap(), gate);
+        assert!(scm.ops().is_empty());
     }
 
     #[tokio::test]
