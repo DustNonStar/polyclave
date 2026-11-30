@@ -100,7 +100,10 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     for id in store.hub_idle_sessions().map_err(io::Error::other)? {
         hub.kick(id);
     }
-    hub.try_start_scm_observer_from_keychain().await;
+    let observer_hub = hub.clone();
+    let observer_start = start_observer_in_background(async move {
+        observer_hub.try_start_scm_observer_from_keychain().await;
+    });
     hub.start_notification_dispatcher().await;
     hub.start_mesh_heartbeat().await;
     hub.start_evolution_scheduler().await;
@@ -123,12 +126,19 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     let result = axum::serve(api, app)
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            observer_start.abort();
             stop_hub.close().await;
         })
         .await;
     mcp.abort();
     let _ = remove_if_present(&token_file);
     result
+}
+
+fn start_observer_in_background(
+    start: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(start)
 }
 
 async fn shutdown_signal() {

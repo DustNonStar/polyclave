@@ -527,6 +527,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runs_are_served_while_observer_start_is_blocked() {
+        let (_dir, _store, app) = fixture();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let startup = crate::start_observer_in_background(async move {
+            started_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+        });
+        started_rx.await.unwrap();
+        let response = app
+            .oneshot(
+                Request::get("/api/runs")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        release_tx.send(()).unwrap();
+        startup.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn direct_sandboxed_dispatch_requires_an_explicit_ticket_scope() {
         let (dir, store, app) = fixture();
         for vendor in ["codex", "claude"] {
