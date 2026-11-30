@@ -698,7 +698,7 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 2. **Why.** The lead's work list overlooked a pinned test.
 3. **Decision.** The lead commit `fix(daemon): keep a paused host's gate refusal as a policy error` keeps `Policy` for a paused host. The reason text is for refusals the caller can act on (`Invalid`, `NotFound`). No test changed. That follow-up was reviewed by the lead only, not by a separate reviewer.
 
-## [direction, open] P0 batch 3 — single-account mode cannot merge where GitHub requires an approving review
+## [direction, resolved] P0 batch 3 — single-account mode cannot merge where GitHub requires an approving review
 
 1. **What happened** (live check, the private acceptance sandbox, PR #3):
    - The single-account gate pushed the branch, opened the PR and posted a COMMENTED review ("Polyclave review verdict: approve").
@@ -716,3 +716,13 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 ## [detail, open] P0 batch 3 — re-approving a merged GitHub gate returns a generic 409
 
 A merged local gate re-approved returns 200. A merged GitHub gate (`gc7d197e5`) re-approved returns 409 "The host refused this operation". The two kinds of gate should match: an idempotent 200 when the gate is already merged at that head.
+
+**Resolution (user decision, 2026-11-30; recorded as decision 16 in `docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`):**
+- The default stays single-account with no branch protection.
+- A per-repository "protected branch" mode is optional. It is on when the user enables it, or automatically when the preflight finds that GitHub requires an approving review on the base branch.
+- When the mode is on, the gate needs one of these:
+  - (a) a second GitHub account (`strict`) that approves the exact head;
+  - (b) a named other person's GitHub account, which gets the review request and approves and merges on GitHub. Polyclave records `merged` only when the merged head equals the reviewed SHA.
+- With neither configured, the preflight refuses before any push.
+- Applying protection on GitHub itself is an optional, separately confirmed step, available only where the plan allows it.
+- This supersedes options (a)–(c) above. It goes into the next batch's work list.
