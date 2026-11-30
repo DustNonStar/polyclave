@@ -634,3 +634,13 @@ The renderer talks only to the authenticated loopback daemon (`Authorization: Be
 # Role presets and review policy
 
 Settings uses stacked cards with labelled native selectors and text inputs for each role and blind seat. Review mode uses a native selector, and an empty seat list represents the default fallback. Seat controls stack to fit narrow screens.
+
+- **Settings · Repository merge (batch 4, user decision 16):** sits after Review mode. One stacked card per saved repository, plus an empty card to add one.
+  - The `owner/repo` field is mono, and read-only once saved.
+  - A "Protected branch" checkbox. When it is checked, a native selector requires a merge mode:
+    - "Second GitHub account" is disabled, with the hint "add a reviewer account first", while no reviewer account is configured;
+    - "Designated merger" shows a mono login field.
+  - Save stays disabled until the choice is valid, and a server refusal prints its text under the card. Unchecking and saving removes the setting.
+  - For a saved, enabled repository, a ghost button "Also turn on protection on GitHub" with a mono branch field (default `main`) asks for confirmation naming the repository and branch, then prints GitHub's resulting review count or the refusal text.
+- **PR gate dialog:** a hint line under the intro names the effective merge mode: single account, second account, designated merger `<login>`, or local result branch. For `local_only`, the repository field is labelled "Local result branch", is read-only and is drawn at reduced opacity.
+- **PR gate card · awaiting merger:** status label "awaiting merger" in the review tone, a hint "Waiting for `<login>` to merge on GitHub", the PR link, and no approve button.

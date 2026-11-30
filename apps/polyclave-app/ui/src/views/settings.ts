@@ -2,7 +2,7 @@ import { t, getLangPref, setLangPref } from '../i18n.js';
 // Settings · Usage & limits: provider quotas, local usage, context vial, motion, theme and native keychain.
 import { native } from '../api/sse.js';
 import type { Api, Profile } from '../api/client.js';
-import type { ClientKind, NotificationChannelKind, RolePresetDto, Vendor, ReasoningEffort, ReviewMode } from '../generated/proto.js';
+import type { ClientKind, NotificationChannelKind, RolePresetDto, Vendor, ReasoningEffort, ReviewMode, RepoScmSettingDto } from '../generated/proto.js';
 import { S } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, compact, h } from './elements.js';
@@ -367,6 +367,61 @@ function reviewPolicySection(api: Api, act: Actions, previousSeats?: SeatState[]
   return h('div', { style: 'display:grid;gap:10px;min-width:0' }, modeL, roundsL, h('p', { class: 'field-hint', text: t('settings.reviewHint') }), list, h('div', { class: 'actions' }, add, save));
 }
 
+function repoMergeSection(api: Api): HTMLElement {
+  const wrap = h('div', { style: 'display:grid;gap:10px;min-width:0' });
+  const message = h('p', { class: 'field-hint', role: 'status' });
+  const list = h('div', { style: 'display:grid;gap:10px;min-width:0' });
+  wrap.append(message, list);
+  let reviewer = false;
+  const draw = (settings: RepoScmSettingDto[]) => {
+    list.replaceChildren();
+    const editor = (setting?: RepoScmSettingDto) => {
+      const [slugL, slug] = textField(t('settings.repoSlug'), { value: setting?.repo_slug, placeholder: 'owner/repo', mono: true });
+      if (setting) slug.readOnly = true;
+      const toggle = h('input', { type: 'checkbox' });
+      toggle.checked = !!setting?.protected_mode;
+      const toggleL = h('label', { class: 'field-label' }, h('span', { text: t('settings.protectedBranch') }), toggle);
+      const choice = h('select', { class: 'field', 'aria-label': t('settings.mergeChoice') });
+      choice.add(new Option(t('settings.chooseMode'), ''));
+      const second = new Option(t('settings.secondAccount'), 'second_account');
+      second.disabled = !reviewer; choice.add(second);
+      choice.add(new Option(t('settings.designatedMerger'), 'designated_merger'));
+      choice.value = setting?.protected_mode ?? '';
+      const [loginL, login] = textField(t('settings.mergerLogin'), { value: setting?.merger_login ?? '', mono: true });
+      const [branchL, branch] = textField(t('settings.protectionBranch'), { value: 'main', mono: true });
+      const hint = h('p', { class: 'field-hint', text: t('settings.reviewerFirst') });
+      const result = h('p', { class: 'field-hint', role: 'status' });
+      const save = button(t('settings.saveRepoMerge'), () => {
+        save.disabled = true;
+        void api.saveRepoScmSetting({ repo_slug: slug.value.trim(), protected_mode: toggle.checked ? choice.value as 'second_account' | 'designated_merger' : null, merger_login: toggle.checked && choice.value === 'designated_merger' ? login.value.trim() : null }).then(() => api.repoScmSettings()).then(draw).catch(e => { result.textContent = e instanceof Error ? e.message : String(e); sync(); });
+      }, 'btn-primary');
+      const apply = button(t('settings.applyProtection'), () => {
+        const repo = slug.value.trim(), base = branch.value.trim();
+        if (!window.confirm(t('settings.confirmProtection', { repo, branch: base }))) return;
+        apply.disabled = true;
+        void api.applyProtection(repo, base).then(r => { result.textContent = t('settings.protectionResult', { count: r.required_approving_review_count }); }).catch(e => { result.textContent = e instanceof Error ? e.message : String(e); }).finally(sync);
+      }, 'btn-ghost');
+      const sync = () => {
+        choice.disabled = !toggle.checked;
+        loginL.hidden = !toggle.checked || choice.value !== 'designated_merger';
+        hint.hidden = !toggle.checked || reviewer;
+        branchL.hidden = !setting?.protected_mode || !toggle.checked;
+        apply.hidden = !setting?.protected_mode || !toggle.checked;
+        const validLogin = /^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(login.value.trim());
+        save.disabled = !/^[^/\s]+\/[^/\s]+$/.test(slug.value.trim()) || (toggle.checked && (!choice.value || (choice.value === 'second_account' && !reviewer) || (choice.value === 'designated_merger' && !validLogin)));
+        apply.disabled = !setting?.protected_mode || !toggle.checked || !branch.value.trim();
+      };
+      for (const el of [slug, toggle, choice, login, branch]) { el.addEventListener('input', sync); el.addEventListener('change', sync); }
+      sync();
+      return h('div', { class: 'card', style: 'display:grid;gap:10px;min-width:0' }, slugL, toggleL, choice, hint, loginL, h('div', { class: 'actions' }, save), branchL, apply, result);
+    };
+    for (const setting of settings) list.append(editor(setting));
+    list.append(editor());
+  };
+  void Promise.all([api.repoScmSettings(), api.scmAccounts()]).then(([settings, accounts]) => { reviewer = accounts.reviewer_account; draw(settings); }).catch(e => { message.textContent = e instanceof Error ? e.message : String(e); });
+  return wrap;
+}
+
 export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) => void): void {
   const old = document.querySelector<HTMLElement>('.settings-main');
   const previous = old ? Array.from(old.querySelectorAll<HTMLElement>('section')).map(section => ({
@@ -381,6 +436,7 @@ export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) 
     ['language', t('settings.language.title'), () => [segmented(t('settings.language.title'), ['en', 'zh-CN', 'auto'] as const, getLangPref(), setLangPref, { auto: t('settings.language.followSystem'), en: t('settings.language.english'), 'zh-CN': t('settings.language.chinese') })]],
     ['role-presets', t('settings.rolePresets'), () => [rolePresetsSection(api, act)]],
     ['review-mode', t('settings.reviewMode'), () => [reviewPolicySection(api, act, previous.find(state => state.id === 'set-review-mode')?.seats)]],
+    ['repo-merge', t('settings.repoMerge'), () => [repoMergeSection(api)]],
     ['usage', t('settings.usage'), () => [vendorCards()]],
     ['devices', t('settings.devices'), () => [remoteDevicesSection(api, act)]],
     ['mesh', t('settings.mesh'), () => [meshSection(api, act)]],

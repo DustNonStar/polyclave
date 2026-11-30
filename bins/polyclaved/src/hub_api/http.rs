@@ -87,6 +87,7 @@ pub fn router(hub: Hub) -> Router {
             "/settings/review-policy",
             axum::routing::get(review_policy).put(save_review_policy),
         )
+        .route("/settings/scm-accounts", axum::routing::get(scm_accounts))
         .route(
             "/settings/repo-scm",
             axum::routing::get(repo_scm_settings).put(save_repo_scm_setting),
@@ -201,6 +202,17 @@ async fn review_policy(State(hub): State<Hub>) -> Reply {
     let policy =
         run_blocking(move || hub.store.get_review_policy().map_err(HttpError::from)).await?;
     Ok(Json(json!(policy)))
+}
+
+async fn scm_accounts(State(hub): State<Hub>) -> Reply {
+    let reviewer_account = hub
+        .stage2
+        .scm
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|scm| scm.has_reviewer_token());
+    Ok(Json(json!({"reviewer_account": reviewer_account})))
 }
 
 async fn repo_scm_settings(State(hub): State<Hub>) -> Reply {

@@ -6262,6 +6262,20 @@ async fn apply_protection_route_requires_confirmation_and_mode() {
 }
 
 #[tokio::test]
+async fn scm_accounts_reports_only_reviewer_presence() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let response = daemon_router(&hub)
+        .oneshot(authed_get("/api/settings/scm-accounts"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value, json!({"reviewer_account": false}));
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn repo_scm_settings_validate_and_round_trip() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);

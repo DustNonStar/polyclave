@@ -24,7 +24,8 @@ function displayStatus(value: string): string {
     case 'decided': return t('inspector.status.decided');
     case 'failed': return t('inspector.status.failed');
     case 'reviewing': return t('inspector.status.reviewing');
-    case 'awaiting_merger': case 'awaiting_human_approval': return t('inspector.status.awaiting_human_approval');
+    case 'awaiting_merger': return t('inspector.status.awaiting_merger');
+    case 'awaiting_human_approval': return t('inspector.status.awaiting_human_approval');
     case 'scope_violation': return t('inspector.status.scope_violation');
     case 'revise_requested': return t('inspector.status.revise_requested');
     case 'escalated': return t('inspector.status.escalated');
@@ -465,6 +466,7 @@ function prGatesSection(api: Api, act: Actions): Node[] {
           h('div', { class: 'diff-title', text: t('inspector.scopeViolations', { count: active.scope_violations.length }) }),
           ...active.scope_violations.map(v => h('div', { class: 'diff-row' }, h('span', { class: 'path', text: v }))))
       : null,
+    active.status === 'awaiting_merger' ? h('p', { class: 'field-hint', text: t('inspector.waitingMerger', { login: active.merger_login ?? '' }) }) : null,
     prGateEvidenceSlot(active),
     // Exactly the SHA a person is being asked to approve, and what it contains.
     active.status === 'awaiting_human_approval'
