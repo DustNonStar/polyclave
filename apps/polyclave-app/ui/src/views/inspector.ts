@@ -13,6 +13,7 @@ import type { IconName } from './icons.js';
 import { dispatchWorker, openPrGateDialog, rememberRule, startCouncilDialog } from './flows.js';
 import { areaField } from './dialog.js';
 import { approvalEvidence, evidenceCard } from './evidence.js';
+import { t } from '../i18n.js';
 
 const PANELS: readonly [Panel, IconName][] = [['Topology', 'topology'], ['Review', 'review'], ['Files', 'file'], ['Memory', 'memory']];
 
@@ -35,8 +36,9 @@ export function renderTabs(act: Actions): void {
     const b = byId('tab-' + name.toLowerCase());
     const on = name === S.panel;
     b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1;
-    b.replaceChildren(document.createTextNode(name));
-    if (name === 'Review' && waiting) b.append(h('span', { class: 'badge', text: String(waiting), 'aria-label': waiting + ' waiting' }));
+    const label = name === 'Topology' ? t('inspector.topology') : name === 'Review' ? t('inspector.review') : name === 'Files' ? t('inspector.files') : t('inspector.memory');
+    b.replaceChildren(document.createTextNode(label));
+    if (name === 'Review' && waiting) b.append(h('span', { class: 'badge', text: String(waiting), 'aria-label': t('inspector.waiting', { count: waiting }) }));
   }
 }
 
