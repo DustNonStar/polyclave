@@ -574,6 +574,29 @@ pub enum ReviewVerdict {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct ReviewCoverageChunkDto {
+    pub index: usize,
+    pub files: Vec<String>,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct ReviewCoverageExcludedDto {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct ReviewCoverageDto {
+    pub base_sha: String,
+    pub head_sha: String,
+    pub chunks: Vec<ReviewCoverageChunkDto>,
+    pub excluded: Vec<ReviewCoverageExcludedDto>,
+    pub total_files: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
 pub struct PrReviewDto {
     pub id: String,
     pub pr_gate_id: String,
@@ -582,6 +605,7 @@ pub struct PrReviewDto {
     pub reviewed_sha: String,
     pub verdict: ReviewVerdict,
     pub comments: String,
+    pub coverage: Option<ReviewCoverageDto>,
     #[ts(type = "number | null")]
     pub github_review_id: Option<i64>,
     pub created_at: String,

@@ -11,10 +11,11 @@ use crate::{
 use polyclave_core::{scope::check_touched_paths, worktree::WorktreeManager, GitError};
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{
-    AgentRole, PauseStateDto, PrGateDto, PrGateStatus, ReasoningEffort, ReviewMode, ReviewVerdict,
-    Vendor,
+    AgentRole, PauseStateDto, PrGateDto, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
+    ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, Vendor,
 };
 use polyclave_store::{NewPrGate, NewPrReview, Store};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -47,6 +48,68 @@ pub struct ReviewPlan {
     pub too_large: bool,
 }
 
+fn coverage(plan: &ReviewPlan, base: &str, head: &str) -> Result<ReviewCoverageDto> {
+    let expected: std::collections::HashSet<_> =
+        plan.files.iter().map(|f| f.path.clone()).collect();
+    let mut covered = std::collections::HashSet::new();
+    let chunks = plan
+        .chunks
+        .iter()
+        .map(|c| {
+            for file in &c.files {
+                covered.insert(review_file_path(file));
+            }
+            ReviewCoverageChunkDto {
+                index: c.index,
+                files: c.files.clone(),
+                bytes: c.text.len(),
+                sha256: format!("{:x}", Sha256::digest(c.text.as_bytes())),
+            }
+        })
+        .collect();
+    let excluded = plan
+        .files
+        .iter()
+        .filter_map(|f| {
+            f.excluded.map(|reason| {
+                covered.insert(f.path.clone());
+                ReviewCoverageExcludedDto {
+                    path: f.path.clone(),
+                    reason: reason.to_owned(),
+                }
+            })
+        })
+        .collect();
+    if covered != expected {
+        return Err(Error::ReviewCoverage);
+    }
+    Ok(ReviewCoverageDto {
+        base_sha: base.to_owned(),
+        head_sha: head.to_owned(),
+        chunks,
+        excluded,
+        total_files: expected.len(),
+    })
+}
+
+pub fn review_file_path(file: &str) -> String {
+    let file = file.replace('\\', "/");
+    if let Some((path, suffix)) = file.rsplit_once(" (part ") {
+        if let Some(numbers) = suffix.strip_suffix(')') {
+            if let Some((a, b)) = numbers.split_once('/') {
+                if !a.is_empty()
+                    && !b.is_empty()
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+                {
+                    return path.to_owned();
+                }
+            }
+        }
+    }
+    file
+}
+
 /// Prepare a complete range, excluding generated, lock, and binary content.
 pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
     if !is_full_oid(base) || !is_full_oid(head) {
@@ -62,7 +125,7 @@ pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
         if !out.status.success() {
             return Err(Error::Policy);
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        String::from_utf8(out.stdout).map_err(|_| Error::Policy)
     };
     let commits = run(&["log", "--no-decorate", "--format=%H %s", &range, "--"])?;
     let stat = run(&[
@@ -119,7 +182,10 @@ pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
         .contains(&name)
         {
             Some("lockfile")
-        } else if path.split('/').any(|part| part == "generated") {
+        } else if path
+            .rsplit_once('/')
+            .is_some_and(|(dirs, _)| dirs.split('/').any(|part| part == "generated"))
+        {
             Some("generated")
         } else if binary.contains(path) {
             Some("binary")
@@ -130,7 +196,7 @@ pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
             path: path.to_owned(),
             excluded,
         });
-        if excluded.is_some() {
+        if excluded.is_some() || chunks.len() > MAX_REVIEW_CHUNKS {
             continue;
         }
         let literal_path = format!(":(literal){path}");
@@ -144,7 +210,7 @@ pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
             "--",
             &literal_path,
         ])?;
-        let parts = split_review_patch(&patch);
+        let parts = checked_review_patch(&patch)?;
         let count = parts.len();
         for (i, part) in parts.into_iter().enumerate() {
             let label = if count > 1 {
@@ -162,6 +228,9 @@ pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
                     text: String::new(),
                 });
             }
+            if chunks.len() > MAX_REVIEW_CHUNKS {
+                break;
+            }
             let chunk = chunks.last_mut().expect("chunk exists");
             chunk.files.push(label);
             chunk.text.push_str(&part);
@@ -175,6 +244,13 @@ pub fn review_plan(repo: &Path, base: &str, head: &str) -> Result<ReviewPlan> {
         chunks,
         too_large,
     })
+}
+
+fn checked_review_patch(patch: &str) -> Result<Vec<String>> {
+    if patch.is_empty() {
+        return Err(Error::Policy);
+    }
+    Ok(split_review_patch(patch))
 }
 
 fn split_review_patch(patch: &str) -> Vec<String> {
@@ -281,6 +357,11 @@ pub struct ReviewerSpec {
 
 #[derive(Clone, Debug)]
 pub struct ReviewWorktreeRequest {
+    pub chunk_index: usize,
+    pub chunk_count: usize,
+    pub chunk_files: Vec<String>,
+    pub chunk_text: String,
+    pub range_overview: String,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub cross_review_summary: Option<String>,
     pub gate_id: String,
@@ -883,7 +964,20 @@ fn reviewable_diff(
     base_sha: &str,
     head_sha: &str,
 ) -> Result<Option<PrGateDto>> {
-    let plan = review_plan(mirror, base_sha, head_sha)?;
+    let plan = match review_plan(mirror, base_sha, head_sha) {
+        Ok(plan) => plan,
+        Err(Error::Policy) => {
+            return escalate(
+                deps,
+                &gate.id,
+                hub_session_id,
+                "review_coverage",
+                "The changed paths or patches could not be read for review",
+            )
+            .map(Some)
+        }
+        Err(error) => return Err(error),
+    };
     if !plan.too_large {
         return Ok(None);
     }
@@ -1454,6 +1548,29 @@ pub async fn execute_admitted_pr_gate(
             } else {
                 None
             };
+            let plan = review_plan(&req.mirror_path, &req.base_sha, &current_head)?;
+            let receipt = match coverage(&plan, &req.base_sha, &current_head) {
+                Ok(receipt) => receipt,
+                Err(_) => {
+                    return escalate(
+                        deps,
+                        &gate.id,
+                        req.hub_session_id.as_deref(),
+                        "review_coverage",
+                        "Review plan does not cover every changed file",
+                    )
+                }
+            };
+            let overview = format!(
+                "Commits:\n{}\nStat:\n{}\nExcluded files:\n{}",
+                plan.commits,
+                plan.stat,
+                plan.files
+                    .iter()
+                    .filter_map(|f| f.excluded.map(|r| format!("{}: {r}", f.path)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
             for (seat, spec) in selected_reviewers.iter().enumerate() {
                 let mirror = req.mirror_path.clone();
                 let sha = current_head.clone();
@@ -1463,31 +1580,82 @@ pub async fn execute_admitted_pr_gate(
                 let base_sha = req.base_sha.clone();
                 let reviewer = deps.reviewer.clone();
                 let spec_clone = spec.clone();
+                let chunks = plan.chunks.clone();
+                let chunk_count = chunks.len();
+                let overview = overview.clone();
 
                 let summary = summary.clone();
-                let mut outcome = WorktreeManager::with_disposable_review_worktree_async(
+                let outcome = WorktreeManager::with_disposable_review_worktree_async(
                     &mirror,
                     &sha.clone(),
                     move |wt_path| async move {
-                        reviewer
-                            .run_review(ReviewWorktreeRequest {
-                                reasoning_effort: spec_clone.reasoning_effort,
-                                cross_review_summary: summary,
-                                gate_id,
-                                repo_slug,
-                                pr_number,
-                                base_sha,
-                                head_sha: sha,
-                                worktree_path: wt_path,
-                                vendor: spec_clone.vendor,
-                                model: spec_clone.model,
+                        let mut outcomes = Vec::new();
+                        for chunk in chunks {
+                            let result = reviewer
+                                .run_review(ReviewWorktreeRequest {
+                                    chunk_index: chunk.index,
+                                    chunk_count,
+                                    chunk_files: chunk.files.clone(),
+                                    chunk_text: chunk.text,
+                                    range_overview: overview.clone(),
+                                    reasoning_effort: spec_clone.reasoning_effort,
+                                    cross_review_summary: summary.clone(),
+                                    gate_id: gate_id.clone(),
+                                    repo_slug: repo_slug.clone(),
+                                    pr_number,
+                                    base_sha: base_sha.clone(),
+                                    head_sha: sha.clone(),
+                                    worktree_path: wt_path.clone(),
+                                    vendor: spec_clone.vendor,
+                                    model: spec_clone.model.clone(),
+                                })
+                                .await;
+                            match result {
+                                Ok(outcome) => outcomes.push((chunk.index, chunk.files, outcome)),
+                                Err(e) => return Ok(Err((chunk.index, e))),
+                            }
+                        }
+                        let verdict = if outcomes
+                            .iter()
+                            .any(|(_, _, o)| o.verdict == ReviewVerdict::Revise)
+                        {
+                            ReviewVerdict::Revise
+                        } else {
+                            ReviewVerdict::Approve
+                        };
+                        let comments = outcomes
+                            .into_iter()
+                            .map(|(i, files, o)| {
+                                if chunk_count == 1 {
+                                    o.comments
+                                } else {
+                                    format!(
+                                        "### Part {i}/{chunk_count}: {}\n{}",
+                                        files.join(", "),
+                                        o.comments
+                                    )
+                                }
                             })
-                            .await
-                            .map_err(|_| GitError::Command("heterogeneous review failed"))
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        Ok(Ok(ReviewOutcome { verdict, comments }))
                     },
                 )
                 .await
                 .map_err(map_git_err)?;
+                let mut outcome = match outcome {
+                    Ok(outcome) => outcome,
+                    Err((index, Error::ReviewCoverage)) => {
+                        return escalate(
+                            deps,
+                            &gate.id,
+                            req.hub_session_id.as_deref(),
+                            "review_coverage",
+                            &format!("Coverage verification failed for chunk {index}"),
+                        )
+                    }
+                    Err((_, error)) => return Err(error),
+                };
 
                 if round == 0 && rounds == 2 {
                     first_round.push(outcome);
@@ -1530,6 +1698,7 @@ pub async fn execute_admitted_pr_gate(
                     .record_pr_review(
                         &gate.id,
                         NewPrReview {
+                            coverage: Some(receipt.clone()),
                             reviewer_vendor: spec.vendor,
                             reviewer_model: spec.model.clone(),
                             reviewed_sha: current_head.clone(),
@@ -4562,6 +4731,195 @@ mod tests {
                 model: "claude-sonnet-4-6".into(),
             }],
         }
+    }
+
+    #[test]
+    fn review_plan_rejects_empty_file_patch() {
+        assert!(matches!(checked_review_patch(""), Err(Error::Policy)));
+    }
+
+    #[test]
+    fn review_coverage_rejects_a_dropped_path() {
+        let plan = ReviewPlan {
+            commits: String::new(),
+            stat: String::new(),
+            files: vec![ReviewFile {
+                path: "missing".into(),
+                excluded: None,
+            }],
+            chunks: vec![],
+            too_large: false,
+        };
+        assert!(matches!(
+            coverage(&plan, "base", "head"),
+            Err(Error::ReviewCoverage)
+        ));
+    }
+
+    #[tokio::test]
+    async fn chunk_verdicts_are_aggregated_into_one_seat_review() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/large.rs", &"line of review text\n".repeat(6000));
+        let (base_url, _, _, server) = spawn_fake_github(fix.store.clone()).await;
+        let scm = Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            )
+            .unwrap(),
+        );
+        let count = review_plan(&fix.mirror, &fix.base_sha, &head)
+            .unwrap()
+            .chunks
+            .len();
+        let mut verdicts = vec![ReviewVerdict::Approve; count];
+        verdicts[0] = ReviewVerdict::Revise;
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm,
+            reviewer: Arc::new(MockReviewer {
+                verdicts: Mutex::new(verdicts),
+                seen_worktrees: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        let gate = run_pr_gate(&deps, range_request(&fix, &head, "feat/chunks"))
+            .await
+            .unwrap();
+        assert_eq!(gate.reviews.len(), 1);
+        assert_eq!(gate.reviews[0].verdict, ReviewVerdict::Revise);
+        assert!(gate.reviews[0].comments.contains("### Part 1/"));
+        assert_eq!(
+            gate.reviews[0].coverage.as_ref().unwrap().chunks.len(),
+            count
+        );
+        server.abort();
+    }
+
+    struct CoverageFailureReviewer;
+    impl ReviewerExecutor for CoverageFailureReviewer {
+        fn check_available(&self, _: &ReviewerSpec) -> Result<()> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            _: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            Box::pin(async { Err(Error::ReviewCoverage) })
+        }
+    }
+
+    #[tokio::test]
+    async fn coverage_failure_escalates_without_recording_a_review() {
+        let fix = setup_git_and_store();
+        let (base_url, _, _, server) = spawn_fake_github(fix.store.clone()).await;
+        let scm = Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            )
+            .unwrap(),
+        );
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm,
+            reviewer: Arc::new(CoverageFailureReviewer),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        let gate = run_pr_gate(
+            &deps,
+            range_request(&fix, &fix.good_head_sha, "feat/coverage"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert!(gate.reviews.is_empty());
+        server.abort();
+    }
+
+    #[test]
+    fn review_plan_multiline_parts_and_generated_filename() {
+        let fix = setup_git_and_store();
+        let work = fix._dir.path().join("work");
+        git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("src/generated"), "ordinary file").unwrap();
+        std::fs::write(work.join("src/large"), "a long line of text\n".repeat(6500)).unwrap();
+        std::fs::write(work.join("src/Cargo.lock"), "excluded").unwrap();
+        std::fs::create_dir_all(work.join("src/generated_dir/generated")).unwrap();
+        std::fs::write(work.join("src/generated_dir/generated/out"), "excluded").unwrap();
+        std::fs::write(work.join("src/binary"), b"\0binary").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "large multiline"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &["push", fix.mirror.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        let plan = review_plan(&fix.mirror, &fix.base_sha, &head).unwrap();
+        assert!(plan
+            .files
+            .iter()
+            .any(|f| f.path == "src/generated" && f.excluded.is_none()));
+        let labels: Vec<_> = plan
+            .chunks
+            .iter()
+            .flat_map(|c| &c.files)
+            .filter(|f| f.starts_with("src/large (part "))
+            .collect();
+        assert!(labels.len() >= 3);
+        for (i, label) in labels.iter().enumerate() {
+            assert_eq!(
+                **label,
+                format!("src/large (part {}/{})", i + 1, labels.len())
+            );
+        }
+        for path in [
+            "src/Cargo.lock",
+            "src/generated_dir/generated/out",
+            "src/binary",
+        ] {
+            assert!(plan
+                .chunks
+                .iter()
+                .all(|c| !c.files.iter().any(|f| f == path)));
+        }
+        assert!(coverage(&plan, &fix.base_sha, &head).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_plan_rejects_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let fix = setup_git_and_store();
+        let work = fix._dir.path().join("work");
+        git(&work, &["checkout", "main"]);
+        let blob = git(&work, &["hash-object", "-w", "src/lib.rs"]);
+        let mut entry = format!("100644,{blob},x").into_bytes();
+        entry.push(0xff);
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&work)
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(std::ffi::OsString::from_vec(entry))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        git(&work, &["commit", "-m", "nonutf8"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &["push", fix.mirror.to_str().unwrap(), "HEAD:refs/heads/main"],
+        );
+        assert!(matches!(
+            review_plan(&fix.mirror, &fix.base_sha, &head),
+            Err(Error::Policy)
+        ));
     }
 
     #[test]

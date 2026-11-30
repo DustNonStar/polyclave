@@ -571,3 +571,9 @@ These blocks exercised the removed host CUA lock; Task 5 explicitly authorizes t
 ## [detail] Task 2 invalid blocked argument response
 
 `blocked_report_validates_reason_and_allows_only_one_per_turn` in `crates/polyclave-adapters/tests/mcp.rs`: invalid reasons previously allowed either a JSON-RPC error or an `isError` tool result; the review explicitly requests the JSON-RPC error form. The assertion still checks rejection and now pins the actual protocol response.
+## [detail] P0 batch 3 Task 1 standing test-literal authorization
+
+- `pr_gate_auto_merge_ledger_and_pause_flag_persist_across_reopen`, `crates/polyclave-store/tests/store.rs`: its `review` fixture adds `coverage: None` to `NewPrReview`.
+- `pr_gates_gains_the_awaiting_state_and_keeps_its_rows_and_reviews`, `crates/polyclave-store/tests/store.rs`: its `NewPrReview` literal adds `coverage: None`.
+
+Both previously constructed reviews without a coverage field; the neutral value preserves their inputs and assertions, which continue to exercise the ledger and upgrade respectively.

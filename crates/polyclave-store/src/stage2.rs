@@ -41,6 +41,14 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_review_mode {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN review_mode TEXT;")?;
     }
+    let has_coverage: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_reviews') WHERE name='coverage_json')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_coverage {
+        db.execute_batch("ALTER TABLE pr_reviews ADD COLUMN coverage_json TEXT;")?;
+    }
     Ok(())
 }
 
@@ -88,8 +96,8 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
 }
 use polyclave_proto::{
     ChangeTopic, CouncilDto, CouncilLevel, CouncilProposalDto, CouncilStatus, PauseStateDto,
-    PlanningPreference, PrGateDto, PrGateStatus, PrReviewDto, ProposalPayload, ReviewVerdict,
-    Vendor,
+    PlanningPreference, PrGateDto, PrGateStatus, PrReviewDto, ProposalPayload, ReviewCoverageDto,
+    ReviewVerdict, Vendor,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -209,6 +217,7 @@ pub struct NewPrGate {
 }
 
 pub struct NewPrReview {
+    pub coverage: Option<ReviewCoverageDto>,
     pub reviewer_vendor: Vendor,
     pub reviewer_model: String,
     pub reviewed_sha: String,
@@ -350,7 +359,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
     };
     let mut stmt = db.prepare(
         "SELECT id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,comments,
-                github_review_id,created_at FROM pr_reviews WHERE pr_gate_id=?1 ORDER BY rowid",
+                github_review_id,created_at,coverage_json FROM pr_reviews WHERE pr_gate_id=?1 ORDER BY rowid",
     )?;
     let mut rows = stmt.query([id])?;
     while let Some(r) = rows.next()? {
@@ -364,6 +373,10 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
             comments: r.get(6)?,
             github_review_id: r.get(7)?,
             created_at: r.get(8)?,
+            coverage: r
+                .get::<_, Option<String>>(9)?
+                .map(|v| parse_json(v, 9))
+                .transpose()?,
         });
     }
     Ok(gate)
@@ -808,7 +821,7 @@ impl Store {
             }
             db.execute(
                 "INSERT INTO pr_reviews(id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,
-                    comments,github_review_id,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    comments,github_review_id,created_at,coverage_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     new_id('v'),
                     gate_id,
@@ -818,7 +831,8 @@ impl Store {
                     enum_value(input.verdict)?,
                     input.comments,
                     input.github_review_id,
-                    now(db)?
+                    now(db)?,
+                    input.coverage.map(|v| serde_json::to_string(&v)).transpose().map_err(|_| Error::ConflictError)?
                 ],
             )?;
             publish_pr_gate(db, &gate_id)

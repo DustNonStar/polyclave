@@ -534,7 +534,7 @@ fn map_hub_err(err: Error) -> HttpError {
             "policy",
             "reviewer vendor must differ from the author vendor",
         ),
-        Error::Policy | Error::Profile | Error::Publish => HttpError(
+        Error::Policy | Error::Profile | Error::Publish | Error::ReviewCoverage => HttpError(
             StatusCode::CONFLICT,
             "conflict",
             "Request refused in the current state",

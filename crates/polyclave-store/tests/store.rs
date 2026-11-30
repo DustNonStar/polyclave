@@ -618,6 +618,7 @@ fn council_proposals_stay_blind_until_decided_including_change_log() {
 
 fn review(sha: &str, verdict: ReviewVerdict) -> NewPrReview {
     NewPrReview {
+        coverage: None,
         reviewer_vendor: Vendor::Claude,
         reviewer_model: "reviewer".into(),
         reviewed_sha: sha.into(),
@@ -625,6 +626,47 @@ fn review(sha: &str, verdict: ReviewVerdict) -> NewPrReview {
         comments: "looks fine".into(),
         github_review_id: Some(7),
     }
+}
+
+#[test]
+fn review_coverage_round_trips_through_ledger_and_dto() {
+    use polyclave_proto::{ReviewCoverageChunkDto, ReviewCoverageDto, ReviewCoverageExcludedDto};
+    let (dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "owner/repo".into(),
+            branch: "agent/run".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec!["**".into()],
+        })
+        .unwrap();
+    let coverage = ReviewCoverageDto {
+        base_sha: "base".into(),
+        head_sha: "head".into(),
+        chunks: vec![ReviewCoverageChunkDto {
+            index: 1,
+            files: vec!["src/a".into()],
+            bytes: 42,
+            sha256: "digest".into(),
+        }],
+        excluded: vec![ReviewCoverageExcludedDto {
+            path: "Cargo.lock".into(),
+            reason: "lockfile".into(),
+        }],
+        total_files: 2,
+    };
+    let mut input = review("head", ReviewVerdict::Approve);
+    input.coverage = Some(coverage.clone());
+    store.record_pr_review(&gate.id, input).unwrap();
+    drop(store);
+    let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+    let result = reopened.pr_gate(&gate.id).unwrap();
+    assert_eq!(result.reviews[0].coverage, Some(coverage.clone()));
+    let dto: polyclave_proto::PrReviewDto =
+        serde_json::from_str(&serde_json::to_string(&result.reviews[0]).unwrap()).unwrap();
+    assert_eq!(dto.coverage, Some(coverage));
 }
 
 #[test]
@@ -1542,6 +1584,7 @@ fn pr_gates_gains_the_awaiting_state_and_keeps_its_rows_and_reviews() {
         .record_pr_review(
             &gate.id,
             polyclave_store::NewPrReview {
+                coverage: None,
                 reviewer_vendor: polyclave_proto::Vendor::Claude,
                 reviewer_model: "sonnet".into(),
                 reviewed_sha: "head".into(),

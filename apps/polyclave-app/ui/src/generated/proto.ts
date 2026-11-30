@@ -91,7 +91,13 @@ export type PrGateStatus = "pending" | "scope_violation" | "reviewing" | "revise
 
 export type ReviewVerdict = "approve" | "revise";
 
-export type PrReviewDto = { id: string, pr_gate_id: string, reviewer_vendor: Vendor, reviewer_model: string, reviewed_sha: string, verdict: ReviewVerdict, comments: string, github_review_id: number | null, created_at: string, };
+export type ReviewCoverageChunkDto = { index: number, files: Array<string>, bytes: number, sha256: string, };
+
+export type ReviewCoverageExcludedDto = { path: string, reason: string, };
+
+export type ReviewCoverageDto = { base_sha: string, head_sha: string, chunks: Array<ReviewCoverageChunkDto>, excluded: Array<ReviewCoverageExcludedDto>, total_files: number, };
+
+export type PrReviewDto = { id: string, pr_gate_id: string, reviewer_vendor: Vendor, reviewer_model: string, reviewed_sha: string, verdict: ReviewVerdict, comments: string, coverage: ReviewCoverageDto | null, github_review_id: number | null, created_at: string, };
 
 export type PrGateDto = { id: string, run_id: string, ticket_id: string, repo_slug: string, branch: string, base_sha: string, head_sha: string, pr_number: number | null, pr_url: string | null, status: PrGateStatus, scope_violations: Array<string>, revise_rounds: number, auto_merge_armed: boolean, review_mode: ReviewMode | null, reviews: Array<PrReviewDto>, updated_at: string, };
 
