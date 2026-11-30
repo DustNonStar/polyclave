@@ -252,7 +252,7 @@ impl TurnRunner {
         loop {
             let token = Uuid::new_v4().simple().to_string();
             let delivery = if matches!(work.run.vendor, Vendor::Codex | Vendor::Claude) {
-                "Use the host commit_and_stage tool with a commit message and optional repository-relative paths within the Ticket scope. Then call submit_result with the SHA it returned. Do not commit or push with shell Git.".to_owned()
+                "Use the host commit_and_stage tool with a commit message and optional repository-relative paths within the Ticket scope. Then call submit_result with the SHA it returned. Pass complete: false if you stop before the requested work is finished, and list what remains in not_done. Do not commit or push with shell Git.".to_owned()
             } else {
                 let refspec = work.id.full_ref();
                 format!(

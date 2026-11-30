@@ -50,6 +50,80 @@ fn end(rm: &RunManager, turn: i64) -> (String, String) {
 }
 
 #[test]
+fn recovery_respects_worker_completion_and_allows_manual_accept() {
+    for complete in [None, Some(true), Some(false)] {
+        let (_tmp, rm, runner, req) = fixture();
+        let (run, _) = rm.accept(req).unwrap();
+        let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+        let turn = crashed(&rm, &work, "previous-boot".into());
+        std::fs::write(runner.marker(turn), b"released").unwrap();
+        let cwd = &work.workspace.cwd;
+        git(
+            cwd,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "verified",
+                "--trailer",
+                &format!("Run-Id: {}", run.id),
+            ],
+        );
+        let tip = git(cwd, &["rev-parse", "HEAD"]);
+        let reference = work.id.full_ref();
+        git(
+            cwd,
+            &[
+                "push",
+                "polyclave-staging",
+                &format!("{reference}:{reference}"),
+            ],
+        );
+        let mut payload = serde_json::json!({"sha":tip});
+        if let Some(value) = complete {
+            payload["complete"] = value.into();
+        }
+        let id = run.id.clone();
+        let attempt = work.attempt.id;
+        rm.store.write(move |db| {
+            db.execute("INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES(?1,?2,?3,1,?4,'now')", params![id,attempt,turn,payload.to_string()])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(runner.recover().unwrap(), 1);
+        let result = rm.get(&run.id).unwrap();
+        assert_eq!(result.observed_sha.as_deref(), Some(tip.as_str()));
+        if complete == Some(false) {
+            assert_eq!(result.status, RunStatus::NeedsReview);
+            assert_eq!(
+                result.detail.as_deref(),
+                Some("worker reported the work incomplete")
+            );
+            assert_eq!(result.result_sha, None);
+            assert_eq!(result.accepted_attempt_id, None);
+            let accepted = rm
+                .resolve_seen(&run.id, Resolution::Accept, "reviewed", Some(&tip))
+                .unwrap();
+            assert_eq!(accepted.status, RunStatus::Done);
+            assert_eq!(accepted.result_sha.as_deref(), Some(tip.as_str()));
+            assert_eq!(
+                git(
+                    std::path::Path::new(&run.repo_cwd),
+                    &["rev-parse", &format!("polyclave/{}", run.id)]
+                ),
+                tip
+            );
+        } else {
+            assert_eq!(result.status, RunStatus::Done);
+            assert_eq!(result.result_sha.as_deref(), Some(tip.as_str()));
+        }
+    }
+}
+
+#[test]
 fn legacy_attempt_requires_explicit_retry_before_worker_chat() {
     let (tmp, rm, _, req) = fixture();
     let (run, _) = rm.accept(req).unwrap();

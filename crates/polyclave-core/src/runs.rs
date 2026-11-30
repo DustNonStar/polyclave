@@ -759,12 +759,22 @@ impl RunManager {
 
     pub(crate) fn verdict(&self, work: &RunWork, writer: WriterCheck) -> Result<Verdict> {
         let current=self.store.read(|db|Ok(db.query_row(
-            "SELECT json_extract(payload_json,'$.sha') FROM results WHERE attempt_id=?1 AND accepted=1",[work.attempt.id],|r|r.get::<_,String>(0)).optional()?))?;
-        Ok(classify_run(
+            "SELECT json_extract(payload_json,'$.sha'), json_type(payload_json,'$.complete') FROM results WHERE attempt_id=?1 AND accepted=1",[work.attempt.id],|r|Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?))).optional()?))?;
+        let mut verdict = classify_run(
             writer,
-            current.as_deref(),
+            current.as_ref().map(|(sha, _)| sha.as_str()),
             self.git.reconcile(&work.id),
-        ))
+        );
+        if verdict.status == RunStatus::Done
+            && current
+                .as_ref()
+                .is_some_and(|(_, complete)| complete.as_deref() == Some("false"))
+        {
+            verdict.status = RunStatus::NeedsReview;
+            verdict.result_sha = None;
+            verdict.detail = Some("worker reported the work incomplete".into());
+        }
+        Ok(verdict)
     }
 
     pub(crate) fn old_work(&self, id: &str, attempt_id: i64) -> Result<RunWork> {

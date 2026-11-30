@@ -88,6 +88,36 @@ async fn call(app: Router, token: &str, name: &str, args: Value) -> (StatusCode,
 fn submit(sha: &str) -> Value {
     json!({"run_id":"run","branch":"agent/run/a1","sha":sha.repeat(40)})
 }
+
+#[tokio::test]
+async fn submit_result_validates_and_stores_completion() {
+    for value in [json!("false"), json!(0), json!([])] {
+        let (_dir, store, app) = fixture(None);
+        let mut request = submit("a");
+        request["complete"] = value;
+        let (_, body) = call(app, WORKER, "submit_result", request).await;
+        assert_eq!(body["result"]["isError"], true);
+        assert_eq!(accepted(&store), 0);
+    }
+    let (_dir, store, app) = fixture(None);
+    let mut request = submit("a");
+    request["complete"] = json!(false);
+    let (_, body) = call(app, WORKER, "submit_result", request).await;
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let payload: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT payload_json FROM results WHERE accepted=1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&payload).unwrap()["complete"],
+        false
+    );
+}
 fn accepted(store: &Store) -> i64 {
     store
         .read(|db| {

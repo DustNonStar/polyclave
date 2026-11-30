@@ -507,6 +507,18 @@ struct Submit {
     /// What the Worker did not finish or could not verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     not_done: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_bool"
+    )]
+    complete: Option<bool>,
+}
+
+fn optional_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 impl Submit {
@@ -605,7 +617,8 @@ fn definitions(read_only: bool, can_stage: bool) -> Vec<Value> {
             "submit_result",
             "Submit a pushed commit for host verification",
             json!({"run_id":str_type,"branch":str_type,"sha":str_type,
-                "tests":str_type,"tests_status":str_type,"not_done":str_type}),
+                "tests":str_type,"tests_status":str_type,"not_done":str_type,
+                "complete":{"type":"boolean","description":"false if the requested work is not finished; omit or true when it is"}}),
             json!(["run_id", "branch", "sha"]),
         );
         tool(
