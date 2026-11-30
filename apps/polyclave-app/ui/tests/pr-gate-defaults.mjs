@@ -135,11 +135,13 @@ try {
     await secondPage.addInitScript(() => { sessionStorage.setItem('pc-session', 'f'.repeat(32)); });
     await secondPage.goto('http://127.0.0.1:4310/?visit=1');
     await secondPage.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected');
+    if (width === 375) await secondPage.getByRole('button', { name: 'Workspace', exact: true }).click();
     await secondPage.locator('[data-focus-key="run:r1"]').click();
     if (width === 375) await secondPage.getByRole('button', { name: 'Inspect', exact: true }).click();
     await secondPage.locator('#tab-review').click();
     await secondPage.locator('[data-focus-key="open-pr-gate"]').click();
     await firstRequest;
+    if (width === 375) await secondPage.getByRole('button', { name: 'Workspace', exact: true }).click();
     await secondPage.locator('[data-focus-key="run:r2"]').click();
     if (width === 375) await secondPage.getByRole('button', { name: 'Inspect', exact: true }).click();
     await secondPage.locator('#tab-review').click();
