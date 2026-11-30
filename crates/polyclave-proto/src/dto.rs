@@ -680,16 +680,6 @@ pub struct NotificationChannelDto {
     pub created_at: String,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
-pub struct CuaLockDto {
-    pub locked: bool,
-    pub holder_run_id: Option<String>,
-    pub target_window: Option<String>,
-    pub idle_threshold_secs: u32,
-    pub acquired_at: Option<String>,
-    pub reclaimed_at: Option<String>,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum EvolutionKind {

@@ -74,7 +74,6 @@ mod tests {
             MeshNodeLimitDto,
             NotificationChannelKind,
             NotificationChannelDto,
-            CuaLockDto,
             EvolutionKind,
             EvolutionStatus,
             EvolutionSuggestionDto,

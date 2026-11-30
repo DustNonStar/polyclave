@@ -137,10 +137,6 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::delete(delete_notification_channel),
         )
         .route("/notifications/test", post(test_notifications))
-        .route("/cua", axum::routing::get(cua_state))
-        .route("/cua/acquire", post(cua_acquire))
-        .route("/cua/release", post(cua_release))
-        .route("/cua/reclaim", post(cua_reclaim))
         .route(
             "/evolution/suggestions",
             axum::routing::get(evolution_suggestions),
@@ -1135,53 +1131,6 @@ async fn test_notifications(State(hub): State<Hub>) -> Reply {
         delivered += 1;
     }
     Ok(Json(json!({ "delivered": delivered })))
-}
-
-async fn cua_state(State(hub): State<Hub>) -> Reply {
-    let state = run_blocking(move || hub.store.cua_state().map_err(HttpError::from)).await?;
-    Ok(Json(json!(state)))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CuaAcquireBody {
-    holder_run_id: String,
-    target_window: String,
-    observed_idle_secs: Option<u32>,
-}
-
-async fn cua_acquire(State(hub): State<Hub>, Json(body): Json<CuaAcquireBody>) -> Reply {
-    let state = run_blocking(move || {
-        let idle = body
-            .observed_idle_secs
-            .unwrap_or_else(|| polyclave_os::desktop_idle_secs().unwrap_or(0));
-        hub.store
-            .cua_acquire(body.holder_run_id, body.target_window, idle)
-            .map_err(HttpError::from)
-    })
-    .await?;
-    Ok(Json(json!(state)))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CuaReleaseBody {
-    holder_run_id: String,
-}
-
-async fn cua_release(State(hub): State<Hub>, Json(body): Json<CuaReleaseBody>) -> Reply {
-    let state = run_blocking(move || {
-        hub.store
-            .cua_release(&body.holder_run_id)
-            .map_err(HttpError::from)
-    })
-    .await?;
-    Ok(Json(json!(state)))
-}
-
-async fn cua_reclaim(State(hub): State<Hub>) -> Reply {
-    let state = run_blocking(move || hub.store.cua_reclaim().map_err(HttpError::from)).await?;
-    Ok(Json(json!(state)))
 }
 
 async fn evolution_suggestions(State(hub): State<Hub>) -> Reply {

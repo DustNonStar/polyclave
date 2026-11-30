@@ -243,20 +243,6 @@ function notifySection(api: Api, act: Actions): HTMLElement {
   return wrap;
 }
 
-function cuaSection(api: Api, act: Actions): HTMLElement {
-  const wrap = h('div', { class: 'card', style: 'display:grid;gap:10px' });
-  wrap.append(
-    h('div', { class: 'row' },
-      h('span', { class: 'card-title grow', text: S.cua.locked ? t('settings.cuaHeld', { holder: S.cua.holder_run_id ?? t('settings.agent') }) : t('settings.cuaFree') }),
-      h('span', { class: 'pill-tag', 'data-tone': S.cua.locked ? 'review' : 'done', text: S.cua.locked ? t('settings.locked') : t('settings.idle') })),
-    h('p', { class: 'field-hint', text: t('settings.cuaHint', { seconds: S.cua.idle_threshold_secs }) }),
-    h('div', { class: 'actions' },
-      button(t('settings.reclaimDesktop'), () => {
-        void api.reclaimCua().then(c => { S.cua = c; act.tell(t('settings.desktopReclaimed'), 'info'); return act.refresh(); }).catch(act.problem);
-      }, 'btn-danger', { 'data-focus-key': 'cua-reclaim' })));
-  return wrap;
-}
-
 function evolutionAndSkillsSection(api: Api, act: Actions): HTMLElement {
   const wrap = h('div', { style: 'display:grid;gap:10px' });
   wrap.append(h('div', { class: 'card', style: 'display:grid;gap:8px' },
@@ -399,7 +385,6 @@ export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) 
     ['devices', t('settings.devices'), () => [remoteDevicesSection(api, act)]],
     ['mesh', t('settings.mesh'), () => [meshSection(api, act)]],
     ['notify', t('settings.notifications'), () => [notifySection(api, act)]],
-    ['cua', t('settings.cua'), () => [cuaSection(api, act)]],
     ['evolution', t('settings.evolution'), () => [evolutionAndSkillsSection(api, act)]],
     ['community', t('settings.community'), () => [communitySection(api, act)]],
     ['context', t('settings.context'), () => {

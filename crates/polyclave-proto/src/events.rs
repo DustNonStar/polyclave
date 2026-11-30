@@ -19,7 +19,6 @@ pub enum ChangeTopic {
     Device,
     MeshNode,
     Notification,
-    Cua,
     Evolution,
     Skill,
 }
@@ -41,4 +40,14 @@ pub enum AgentEvent {
     TextDelta { text: String },
     ReasoningDelta { text: String },
     Finished { success: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChangeTopic;
+
+    #[test]
+    fn cua_is_not_a_change_topic() {
+        assert!(serde_json::from_str::<ChangeTopic>(r#""cua""#).is_err());
+    }
 }

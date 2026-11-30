@@ -55,9 +55,7 @@ export function renderStatus(): void {
   if (S.pause.paused) {
     countNodes.unshift(h('span', { class: 'pill-tag status-paused', 'data-tone': 'review', text: t('status.paused') }));
   }
-  if (S.cua.locked) {
-    countNodes.unshift(h('span', { class: 'pill-tag status-cua', 'data-tone': 'review', text: t('status.cuaLocked') }));
-  }
+
   byId('counts').replaceChildren(...countNodes);
 
   const quota = byId('quota');

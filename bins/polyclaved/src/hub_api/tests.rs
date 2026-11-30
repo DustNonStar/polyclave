@@ -2753,38 +2753,6 @@ async fn stage4_cua_reclaim_evolution_skills_and_opt_in_community_routes() {
             .unwrap()
     };
 
-    // CUA acquire + busy + 1-click reclaim.
-    assert_eq!(
-        app.clone()
-            .oneshot(post_json(
-                "/api/cua/acquire",
-                json!({"holder_run_id":"r1","target_window":"Polyclave","observed_idle_secs":45})
-            ))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(post_json(
-                "/api/cua/acquire",
-                json!({"holder_run_id":"r2","target_window":"Polyclave","observed_idle_secs":45})
-            ))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        app.clone()
-            .oneshot(post_json("/api/cua/reclaim", json!({})))
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-
     // Community draft refused when opt_in=false, succeeds when opt_in=true.
     let get_draft = Request::builder()
         .method("GET")
@@ -5410,4 +5378,41 @@ async fn evolution_distill_route_empty_database_creates_nothing() {
     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!([]));
     assert!(store.list_evolution_suggestions().unwrap().is_empty());
     hub.close().await;
+}
+
+#[tokio::test]
+async fn removed_cua_routes_return_not_found() {
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+    let (_dir, hub, _rx) = test_hub().await;
+    let store = hub.store.clone();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: store.clone(),
+            runs: hub.runs.clone(),
+            runner: hub.runner.clone(),
+            stream: hub.stream.clone(),
+            hub: Some(hub),
+        },
+        crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store)),
+    );
+    for (method, uri) in [
+        ("GET", "/api/cua"),
+        ("POST", "/api/cua/acquire"),
+        ("POST", "/api/cua/release"),
+        ("POST", "/api/cua/reclaim"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:4310")
+            .header(header::AUTHORIZATION, "Bearer cap-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
 }

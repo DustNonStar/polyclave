@@ -3,7 +3,7 @@ import { request } from './sse.js';
 import type { PrGateDiffDto } from '../generated/proto.js';
 import type { Connection } from './sse.js';
 import type {
-  ClientKind, CommunityDraftDto, CouncilDto, CouncilLevel, CuaLockDto, EvolutionSuggestionDto,
+  ClientKind, CommunityDraftDto, CouncilDto, CouncilLevel, EvolutionSuggestionDto,
   JsonValue, LocalSkillDto, MemoryItemDto, MemoryKind, MeshNodeDto, MeshNodeLimitDto, NotificationChannelDto,
   NotificationChannelKind, PairedDeviceDto, PairingTicketDto, PauseStateDto, PlanningPreference,
   PrGateDto, RunDto, RunEvidenceDto, SessionDto, Vendor, RolePresetDto, ReviewPolicyDto, ReviewMode,
@@ -100,8 +100,6 @@ export function api(connection: () => Connection | null) {
     upsertNotificationChannel: (body: { kind: NotificationChannelKind; label: string; endpoint: string; topic: string; enabled?: boolean }) =>
       call<NotificationChannelDto>('/api/notifications/channels', body),
     testNotifications: () => call<{ delivered: number }>('/api/notifications/test', {}),
-    cua: () => call<CuaLockDto>('/api/cua'),
-    reclaimCua: () => call<CuaLockDto>('/api/cua/reclaim', {}),
     evolutionSuggestions: () => call<EvolutionSuggestionDto[]>('/api/evolution/suggestions'),
     distillEvolution: () => call<EvolutionSuggestionDto[]>('/api/evolution/distill', {}),
     applyEvolution: (id: string) => call<EvolutionSuggestionDto>('/api/evolution/suggestions/' + enc(id) + '/apply', {}),

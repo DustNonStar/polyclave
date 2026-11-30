@@ -1,9 +1,9 @@
-//! Stage 4 durable state: CUA desktop mutex lock, hybrid memory embeddings,
+//! Stage 4 durable state: hybrid memory embeddings,
 //! local evolution suggestions (with rollback), Teach-Once local skills, and opt-in
 //! community sharing preference.
 use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
 use polyclave_proto::{
-    ChangeTopic, CuaLockDto, EvolutionKind, EvolutionStatus, EvolutionSuggestionDto, LocalSkillDto,
+    ChangeTopic, EvolutionKind, EvolutionStatus, EvolutionSuggestionDto, LocalSkillDto,
     MemoryItemDto, Vendor,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -11,16 +11,7 @@ use serde_json::Value;
 
 /// Additive, idempotent Stage 4 schema.
 pub(crate) const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS cua_lock_state (
-  singleton           INTEGER PRIMARY KEY CHECK (singleton = 1),
-  locked              INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
-  holder_run_id       TEXT,
-  target_window       TEXT,
-  idle_threshold_secs INTEGER NOT NULL DEFAULT 30,
-  acquired_at         TEXT,
-  reclaimed_at        TEXT
-);
-INSERT OR IGNORE INTO cua_lock_state (singleton, locked, idle_threshold_secs) VALUES (1, 0, 30);
+DROP TABLE IF EXISTS cua_lock_state;
 
 CREATE TABLE IF NOT EXISTS evolution_suggestions (
   id            TEXT PRIMARY KEY,
@@ -77,25 +68,6 @@ pub struct NewLocalSkill {
     pub description: String,
     pub body_md: String,
     pub synced_vendors: Vec<Vendor>,
-}
-
-fn read_cua(db: &Connection) -> Result<CuaLockDto> {
-    db.query_row(
-        "SELECT locked, holder_run_id, target_window, idle_threshold_secs, acquired_at, reclaimed_at
-         FROM cua_lock_state WHERE singleton=1",
-        [],
-        |r| {
-            Ok(CuaLockDto {
-                locked: r.get::<_, i64>(0)? != 0,
-                holder_run_id: r.get(1)?,
-                target_window: r.get(2)?,
-                idle_threshold_secs: r.get::<_, u32>(3)?,
-                acquired_at: r.get(4)?,
-                reclaimed_at: r.get(5)?,
-            })
-        },
-    )
-    .map_err(Error::from)
 }
 
 fn read_evolution(db: &Connection, id: &str) -> Result<EvolutionSuggestionDto> {
@@ -218,82 +190,6 @@ pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 impl Store {
-    pub fn cua_state(&self) -> Result<CuaLockDto> {
-        self.read(read_cua)
-    }
-
-    /// Acquires the single-machine CUA desktop mutex if unlocked and user is idle.
-    /// Never blocks; returns `Error::BusyError` immediately if occupied or user is active.
-    pub fn cua_acquire(
-        &self,
-        holder_run_id: impl Into<String>,
-        target_window: impl Into<String>,
-        observed_idle_secs: u32,
-    ) -> Result<CuaLockDto> {
-        let holder = holder_run_id.into();
-        let target = target_window.into();
-        if holder.trim().is_empty() || target.trim().is_empty() {
-            return Err(Error::Invalid("holder_run_id and target_window required"));
-        }
-        self.write(move |db| {
-            let cur = read_cua(db)?;
-            if cur.locked || observed_idle_secs < cur.idle_threshold_secs {
-                return Err(Error::BusyError);
-            }
-            let ts = now(db)?;
-            db.execute(
-                "UPDATE cua_lock_state
-                 SET locked=1, holder_run_id=?1, target_window=?2, acquired_at=?3
-                 WHERE singleton=1 AND locked=0",
-                params![holder, target, ts],
-            )?;
-            let dto = read_cua(db)?;
-            Store::append_change(db, ChangeTopic::Cua, "cua", &serde_json::to_value(&dto)?)?;
-            Ok(dto)
-        })
-    }
-
-    pub fn cua_release(&self, holder_run_id: &str) -> Result<CuaLockDto> {
-        let holder = holder_run_id.to_owned();
-        self.write(move |db| {
-            let cur = read_cua(db)?;
-            if !cur.locked {
-                return Ok(cur);
-            }
-            if cur.holder_run_id.as_deref() != Some(holder.as_str()) {
-                return Err(Error::ConflictError);
-            }
-            db.execute(
-                "UPDATE cua_lock_state SET locked=0, holder_run_id=NULL, target_window=NULL WHERE singleton=1",
-                [],
-            )?;
-            let dto = read_cua(db)?;
-            Store::append_change(
-                db,
-                ChangeTopic::Cua,
-                "cua",
-                &serde_json::to_value(&dto)?,
-            )?;
-            Ok(dto)
-        })
-    }
-
-    /// Immediate unconditional user reclaim of the desktop CUA lock.
-    pub fn cua_reclaim(&self) -> Result<CuaLockDto> {
-        self.write(|db| {
-            let ts = now(db)?;
-            db.execute(
-                "UPDATE cua_lock_state
-                 SET locked=0, holder_run_id=NULL, target_window=NULL, reclaimed_at=?1
-                 WHERE singleton=1",
-                [&ts],
-            )?;
-            let dto = read_cua(db)?;
-            Store::append_change(db, ChangeTopic::Cua, "cua", &serde_json::to_value(&dto)?)?;
-            Ok(dto)
-        })
-    }
-
     pub fn store_memory_embedding(&self, memory_id: &str, embedding: &[f32]) -> Result<()> {
         let id = memory_id.to_owned();
         let blob = encode_f32_le(embedding);

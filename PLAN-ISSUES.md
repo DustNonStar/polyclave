@@ -533,3 +533,11 @@ Task 4 authorizes seeding settled Runs in existing tests without changing assert
 - `redacts_paths_emails_secrets_and_respects_opt_in`, `crates/polyclave-hub/src/evolution.rs:443`: seeds ten failed Runs before distilling. The nonempty-suggestion assertion still exercises distillation, while the opt-in, redaction and skill-sync assertions remain intact.
 - `applied_evolution_guidance_reflects_apply_and_rollback`, `crates/polyclave-hub/src/evolution.rs:501`: seeds ten failed Runs before distilling. It still verifies pending suggestions are not duplicated and that applying and rolling back a suggestion adds and removes guidance.
 - `community_submit_route_and_applied_evolution_system_prompt_work`, `bins/polyclaved/src/hub_api/tests.rs:2796`: seeds ten failed Runs before distilling. It still checks community submission refusal and verifies applied guidance enters the system prompt and disappears after rollback.
+
+## [detail] P0 batch 2 Task 5 authorized CUA test removals
+
+- `crates/polyclave-store/tests/store.rs:736`, `stage4_cua_mutex_hybrid_memory_evolution_and_skills_work`: removed idle refusal, acquisition, contention and reclaim assertions; memory, evolution and skills assertions remain.
+- `bins/polyclaved/src/hub_api/tests.rs:2543`, `stage4_cua_reclaim_evolution_skills_and_opt_in_community_routes`: removed successful acquisition, busy refusal and reclaim requests and assertions; other route assertions remain.
+- `apps/polyclave-app/ui/tests/offline-browser.mjs:69,186`: removed the reclaim fixture and click; pairing, notification and evolution checks remain.
+
+These blocks exercised the removed host CUA lock; Task 5 explicitly authorizes their removal. The retained assertions continue to test the unrelated features.

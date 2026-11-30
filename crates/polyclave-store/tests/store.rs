@@ -828,21 +828,6 @@ fn stage4_cua_mutex_hybrid_memory_evolution_and_skills_work() {
 
     let (_dir, store) = fixture();
 
-    // CUA mutex: rejects when user active, acquires when idle, blocks 2nd caller, 1-click reclaim unlocks.
-    assert!(matches!(
-        store.cua_acquire("r1", "Polyclave", 5),
-        Err(Error::BusyError)
-    ));
-    let lock = store.cua_acquire("r1", "Polyclave", 45).unwrap();
-    assert!(lock.locked);
-    assert!(matches!(
-        store.cua_acquire("r2", "Polyclave", 60),
-        Err(Error::BusyError)
-    ));
-    let reclaimed = store.cua_reclaim().unwrap();
-    assert!(!reclaimed.locked);
-    assert!(reclaimed.reclaimed_at.is_some());
-
     // Hybrid semantic search on verified memory_items.embedding_blob.
     store
         .write(|db| {
@@ -1616,4 +1601,46 @@ fn review_mode_column_upgrade_preserves_old_rows_and_is_idempotent() {
             .unwrap();
         assert_eq!(count, 1);
     }
+}
+
+#[test]
+fn opening_drops_cua_table_and_preserves_stage4_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    drop(Store::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE cua_lock_state (singleton INTEGER); INSERT INTO cua_lock_state VALUES (1); INSERT INTO local_skills (id, name, version, description, body_md, created_at) VALUES ('keep', 'keep', 1, 'd', 'b', 'now');").unwrap();
+    drop(db);
+    drop(Store::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='cua_lock_state'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    for table in [
+        "evolution_suggestions",
+        "local_skills",
+        "community_preferences",
+    ] {
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{table}");
+    }
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM local_skills WHERE id='keep'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
 }
