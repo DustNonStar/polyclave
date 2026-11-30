@@ -787,6 +787,51 @@ fn remote_answer_is_definite(err: &ScmError) -> bool {
     }
 }
 
+/// Returns the host's reason for treating a set of touched paths as high risk.
+pub fn host_high_risk_reason(touched_paths: &[String]) -> Option<&'static str> {
+    if touched_paths.len() > 40 {
+        return Some("more than 40 touched paths");
+    }
+    for path in touched_paths {
+        let path = path.to_ascii_lowercase();
+        if path.starts_with(".github/") || path.starts_with("scripts/") {
+            return Some("automation path");
+        }
+        let segments: Vec<&str> = path.split('/').collect();
+        if segments.last().is_some_and(|name| {
+            matches!(
+                *name,
+                "cargo.toml"
+                    | "cargo.lock"
+                    | "package.json"
+                    | "package-lock.json"
+                    | "pnpm-lock.yaml"
+                    | "agents.md"
+                    | "reviewer.md"
+            )
+        }) {
+            return Some("configuration file");
+        }
+        if segments.iter().any(|segment| {
+            [
+                "auth",
+                "credential",
+                "keychain",
+                "sandbox",
+                "seatbelt",
+                "secret",
+                "token",
+                "migration",
+            ]
+            .iter()
+            .any(|term| segment.contains(term))
+        }) {
+            return Some("sensitive path");
+        }
+    }
+    None
+}
+
 /// Admits a PR gate synchronously: checks global pause, heterogeneous reviewer
 /// selection, non-empty diff range, and creates the `pending` PR gate row
 /// (enforcing I1: at most one active/armed gate per Run).
@@ -799,6 +844,7 @@ pub fn admit_pr_gate(
     }
 
     let (author_vendor, _, _) = lookup_author_launch(store, &req.run_id)?;
+    let is_high_risk = req.is_high_risk || host_high_risk_reason(&req.touched_paths).is_some();
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
     let selected_reviewers: Vec<ReviewerSpec> = if mode == ReviewMode::Off {
         Vec::new()
@@ -838,7 +884,7 @@ pub fn admit_pr_gate(
                     .collect();
                 distinct
                     .into_iter()
-                    .take(if req.is_high_risk { 2 } else { 1 })
+                    .take(if is_high_risk { 2 } else { 1 })
                     .collect()
             }
             _ => configured,
@@ -847,7 +893,7 @@ pub fn admit_pr_gate(
             .iter()
             .filter(|r| is_distinct_reviewer(r, author_vendor))
             .count()
-            < if req.is_high_risk { 2 } else { 1 }
+            < if is_high_risk { 2 } else { 1 }
         {
             return Err(Error::ReviewerVendor);
         }
@@ -1928,6 +1974,69 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn host_risk_identifies_each_path_rule() {
+        for path in [
+            ".GITHUB/workflows/check.yml",
+            "Scripts/check.sh",
+            "nested/Cargo.toml",
+            "Cargo.lock",
+            "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "AGENTS.md",
+            "REVIEWER.md",
+            "src/Auth.rs",
+            "src/credentials/file",
+            "src/keychain.rs",
+            "src/sandbox.rs",
+            "src/seatbelt.rs",
+            "src/secrets.rs",
+            "src/token.rs",
+            "src/migrations/one.rs",
+        ] {
+            assert!(host_high_risk_reason(&[path.into()]).is_some(), "{path}");
+        }
+        assert!(
+            host_high_risk_reason(&(0..41).map(|i| format!("src/{i}.rs")).collect::<Vec<_>>())
+                .is_some()
+        );
+        assert!(host_high_risk_reason(&["src/main.rs".into(), "README.md".into()]).is_none());
+        assert!(
+            host_high_risk_reason(&(0..40).map(|i| format!("src/{i}.rs")).collect::<Vec<_>>())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn host_and_caller_high_risk_require_two_different_vendor_reviewers() {
+        for (path, caller_high_risk) in [
+            (".github/workflows/check.yml", false),
+            ("src/main.rs", true),
+        ] {
+            let fix = setup_git_and_store();
+            let mut req = range_request(&fix, &fix.good_head_sha, "feat/host-risk");
+            req.touched_paths = vec![path.into()];
+            req.is_high_risk = caller_high_risk;
+            req.reviewers = vec![ReviewerSpec {
+                vendor: Vendor::Claude,
+                model: "default".into(),
+                reasoning_effort: None,
+            }];
+            assert!(matches!(
+                admit_pr_gate(&fix.store, &req),
+                Err(Error::ReviewerVendor)
+            ));
+            req.reviewers.push(ReviewerSpec {
+                vendor: Vendor::Agy,
+                model: "default".into(),
+                reasoning_effort: None,
+            });
+            let (_, selected) = admit_pr_gate(&fix.store, &req).unwrap();
+            assert_eq!(selected.len(), 2);
+        }
+    }
 
     #[derive(Default)]
     struct FakeGhState {
