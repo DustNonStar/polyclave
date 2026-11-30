@@ -340,6 +340,153 @@ async fn review_policy_http_defaults_scm_policy_and_rejects_unknown_values() {
 }
 
 #[tokio::test]
+async fn pr_gate_defaults_route_reports_policy_origin_reviewer_and_verification() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::Strict,
+        )
+        .unwrap();
+    let app = daemon_router(&hub);
+    let get = || authed_get(&format!("/api/runs/{run_id}/pr-gate-defaults"));
+    let response = app.clone().oneshot(get()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["repo_slug"], "org/repo");
+    assert_eq!(body["scm_policy"], "strict");
+    assert_eq!(body["review_mode"], "off");
+    assert_eq!(body["reviewer"]["vendor"], "claude");
+    assert_eq!(body["reviewer"]["model"], "default");
+    assert_eq!(body["branch"], format!("polyclave/{run_id}"));
+    assert_eq!(body["pr_title"], "do it");
+    hub.store
+        .upsert_role_preset(RolePresetDto {
+            role: AgentRole::Reviewer,
+            vendor: Vendor::Claude,
+            model: Some("review-model".into()),
+            reasoning_effort: Some(polyclave_proto::ReasoningEffort::High),
+            updated_at: String::new(),
+        })
+        .unwrap();
+    let response = app.clone().oneshot(get()).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["reviewer"]["model"], "review-model");
+    assert_eq!(body["reviewer"]["reasoning_effort"], "high");
+    let id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE run_publish_origins SET urls_json='[]' WHERE run_id=?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let response = app.clone().oneshot(get()).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(body["repo_slug"].is_null());
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    let response = app.clone().oneshot(get()).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["repo_slug"], "local/repo");
+    let id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute("UPDATE runs SET result_sha=NULL WHERE id=?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        app.oneshot(get()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn pr_gate_http_and_tool_accept_omitted_repo_slug() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    let app = daemon_router(&hub);
+    let response = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let schema = tool_list(true);
+    let gate = schema.iter().find(|t| t["name"] == "run_pr_gate").unwrap();
+    assert!(!gate["parameters"]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "repo_slug"));
+    hub.close().await;
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.store
+        .hub_enqueue("hub", "req-default-gate", "gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    assert!(hub
+        .call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({"run_id":run_id, "branch":"polyclave/tool", "pr_title":"Gate"})
+        )
+        .await
+        .is_ok());
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fallback() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);

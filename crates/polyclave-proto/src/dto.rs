@@ -82,6 +82,23 @@ pub struct ReviewPolicyDto {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct PrGateReviewerDto {
+    pub vendor: Vendor,
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct PrGateDefaultsDto {
+    pub scm_policy: ScmPolicy,
+    pub repo_slug: Option<String>,
+    pub branch: String,
+    pub pr_title: String,
+    pub review_mode: ReviewMode,
+    pub reviewer: PrGateReviewerDto,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageSource {

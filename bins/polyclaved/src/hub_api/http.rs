@@ -107,6 +107,10 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::get(councils).post(start_council),
         )
         .route("/councils/{id}/resolve", post(resolve_council))
+        .route(
+            "/runs/{id}/pr-gate-defaults",
+            axum::routing::get(pr_gate_defaults),
+        )
         .route("/pr-gates", axum::routing::get(pr_gates))
         .route("/pr-gates/{id}", axum::routing::get(pr_gate))
         .route("/pr-gates/{id}/run", post(run_pr_gate))
@@ -837,6 +841,41 @@ struct RunPrGateBody {
     reviewers: Option<Vec<ReviewerInput>>,
     hub_session_id: Option<String>,
     review_mode: Option<ReviewMode>,
+}
+
+async fn pr_gate_defaults(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
+    let defaults = run_blocking(move || {
+        let run = hub.runs.get(&id).map_err(|e| match e {
+            polyclave_store::Error::NotFound => {
+                HttpError(StatusCode::NOT_FOUND, "not_found", "Not found")
+            }
+            _ => HttpError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Internal error",
+            ),
+        })?;
+        let policy = hub.store.get_review_policy().map_err(|_| {
+            HttpError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Internal error",
+            )
+        })?;
+        hub.pr_gate_defaults(&run, policy.scm_policy)
+            .map_err(|e| match e {
+                PrGatePrepError::Invalid(detail) => {
+                    HttpError(StatusCode::CONFLICT, "invalid", detail)
+                }
+                _ => HttpError(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Internal error",
+                ),
+            })
+    })
+    .await?;
+    Ok(Json(json!(defaults)))
 }
 
 async fn run_pr_gate(

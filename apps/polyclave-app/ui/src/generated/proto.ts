@@ -17,6 +17,10 @@ export type RolePresetDto = { role: AgentRole, vendor: Vendor, model: string | n
 
 export type ReviewPolicyDto = { mode: ReviewMode, scm_policy: ScmPolicy, blind_seats: Array<RolePresetDto>, max_revise_rounds: number, updated_at: string, };
 
+export type PrGateReviewerDto = { vendor: Vendor, model: string, reasoning_effort: ReasoningEffort | null, };
+
+export type PrGateDefaultsDto = { scm_policy: ScmPolicy, repo_slug: string | null, branch: string, pr_title: string, review_mode: ReviewMode, reviewer: PrGateReviewerDto, };
+
 export type MessageSource = "user" | "agent" | "host";
 
 export type ClientKind = "desktop" | "web" | "ios" | "android" | "cli";

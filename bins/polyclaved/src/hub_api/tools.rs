@@ -142,7 +142,7 @@ impl Hub {
                         .prepare_pr_gate_run(PrGateRunInputs {
                             target_id: req_input.run_id,
                             hub_session_id: Some(caller_clone.session.clone()),
-                            repo_slug: Some(req_input.repo_slug),
+                            repo_slug: req_input.repo_slug,
                             branch: Some(req_input.branch),
                             head_sha: req_input.head_sha,
                             pr_title: Some(req_input.pr_title),
@@ -550,7 +550,7 @@ struct StartCouncilTool {
 #[serde(deny_unknown_fields)]
 struct RunPrGateTool {
     run_id: String,
-    repo_slug: String,
+    repo_slug: Option<String>,
     branch: String,
     head_sha: Option<String>,
     pr_title: String,
@@ -700,7 +700,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                     "reviewers": {"type": "array", "items": {"type": "object", "properties": {"vendor": string, "model": string, "reasoning_effort":string}, "required": ["vendor", "model"], "additionalProperties": false}},
                     "repo_cwd": string
                 }),
-                &["run_id", "repo_slug", "branch", "pr_title"],
+                &["run_id", "branch", "pr_title"],
             ),
             tool(
                 "dispatch_remote",

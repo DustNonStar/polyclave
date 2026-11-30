@@ -28,6 +28,8 @@ mod tests {
             ScmPolicy,
             RolePresetDto,
             ReviewPolicyDto,
+            PrGateReviewerDto,
+            PrGateDefaultsDto,
             MessageSource,
             ClientKind,
             TicketSource,
