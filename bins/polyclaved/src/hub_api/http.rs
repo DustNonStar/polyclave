@@ -194,6 +194,8 @@ async fn review_policy(State(hub): State<Hub>) -> Reply {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReviewPolicyBody {
+    #[serde(default)]
+    scm_policy: polyclave_proto::ScmPolicy,
     mode: ReviewMode,
     blind_seats: Vec<RolePresetDto>,
     #[serde(default)]
@@ -218,6 +220,7 @@ async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolic
                 body.mode,
                 body.blind_seats,
                 body.max_revise_rounds.unwrap_or(3),
+                body.scm_policy,
             )
             .map_err(HttpError::from)
     })

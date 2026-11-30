@@ -673,8 +673,11 @@ mod tests {
     fn observer_for(store: &Store, base_url: &str) -> ScmObserver {
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -1130,8 +1133,11 @@ mod tests {
         let (base_url, gh_state, server) = spawn_observer_gh().await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );

@@ -47,6 +47,15 @@ pub enum ReviewMode {
     MilestoneCrossReview,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ScmPolicy {
+    #[default]
+    SingleAccount,
+    Strict,
+    LocalOnly,
+}
+
 fn default_max_revise_rounds() -> u32 {
     3
 }
@@ -65,6 +74,8 @@ pub struct RolePresetDto {
 #[serde(rename_all = "snake_case")]
 pub struct ReviewPolicyDto {
     pub mode: ReviewMode,
+    #[serde(default)]
+    pub scm_policy: ScmPolicy,
     pub blind_seats: Vec<RolePresetDto>,
     #[serde(default = "default_max_revise_rounds")]
     pub max_revise_rounds: u32,
@@ -627,6 +638,7 @@ pub struct PrGateDto {
     pub revise_rounds: u32,
     pub auto_merge_armed: bool,
     pub review_mode: Option<ReviewMode>,
+    pub scm_policy: Option<ScmPolicy>,
     pub reviews: Vec<PrReviewDto>,
     pub updated_at: String,
 }

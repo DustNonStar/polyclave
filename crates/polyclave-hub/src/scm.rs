@@ -62,11 +62,11 @@ pub struct GitHubConfig {
     pub rest_base_url: String,
     pub graphql_url: String,
     pub bot_token: SecretToken,
-    pub reviewer_token: SecretToken,
+    pub reviewer_token: Option<SecretToken>,
 }
 
 impl GitHubConfig {
-    pub fn new(bot_token: SecretToken, reviewer_token: SecretToken) -> Self {
+    pub fn new(bot_token: SecretToken, reviewer_token: Option<SecretToken>) -> Self {
         Self {
             rest_base_url: DEFAULT_REST_BASE_URL.to_owned(),
             graphql_url: DEFAULT_GRAPHQL_URL.to_owned(),
@@ -288,7 +288,11 @@ impl GitHubScmClient {
         if config.bot_token.expose().trim().is_empty() {
             return Err(ScmError::EmptyToken("bot"));
         }
-        if config.reviewer_token.expose().trim().is_empty() {
+        if config
+            .reviewer_token
+            .as_ref()
+            .is_some_and(|t| t.expose().trim().is_empty())
+        {
             return Err(ScmError::EmptyToken("reviewer"));
         }
         let http = Client::builder()
@@ -422,7 +426,11 @@ impl GitHubScmClient {
         let mut out = input.to_owned();
         for tok in [
             self.config.bot_token.expose(),
-            self.config.reviewer_token.expose(),
+            self.config
+                .reviewer_token
+                .as_ref()
+                .map(SecretToken::expose)
+                .unwrap_or(""),
         ] {
             if !tok.is_empty() {
                 out = out.replace(tok, "[REDACTED]");
@@ -441,6 +449,20 @@ impl ScmClient for GitHubScmClient {
         Box::pin(async move {
             let (owner, repo) = parse_repo_slug(repo_slug)?;
 
+            let Some(reviewer_token) = self.config.reviewer_token.as_ref() else {
+                return Ok(PreflightReport {
+                    bot_login: String::new(),
+                    reviewer_login: String::new(),
+                    default_branch: String::new(),
+                    branch_protected: false,
+                    approval_required: false,
+                    required_approving_review_count: 0,
+                    squash_merge_allowed: false,
+                    auto_merge_allowed: false,
+                    passed: false,
+                    issues: vec!["strict policy needs a separate reviewer account token".to_owned()],
+                });
+            };
             let bot_user: GitHubUser = self
                 .rest_json(
                     Method::GET,
@@ -454,7 +476,7 @@ impl ScmClient for GitHubScmClient {
                 .rest_json(
                     Method::GET,
                     "/user",
-                    &self.config.reviewer_token,
+                    reviewer_token,
                     Option::<&()>::None,
                     "get_reviewer_user",
                 )
@@ -605,7 +627,10 @@ impl ScmClient for GitHubScmClient {
                 .rest_json(
                     Method::POST,
                     &path,
-                    &self.config.reviewer_token,
+                    self.config
+                        .reviewer_token
+                        .as_ref()
+                        .ok_or(ScmError::EmptyToken("reviewer"))?,
                     Some(&payload),
                     "submit_review",
                 )
@@ -1297,6 +1322,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_preflight_without_reviewer_token_reports_issue() {
+        let client =
+            GitHubScmClient::new(GitHubConfig::new(SecretToken::new("bot-secret-123"), None))
+                .unwrap();
+        let report = client.preflight_repo("owner/repo", "main").await.unwrap();
+        assert!(!report.passed);
+        assert_eq!(
+            report.issues,
+            ["strict policy needs a separate reviewer account token"]
+        );
+    }
+
+    #[tokio::test]
     async fn preflight_refuses_same_bot_and_reviewer_account() {
         let state = Arc::new(Mutex::new(MockGitHubState {
             bot_token: "bot-secret-123".into(),
@@ -1312,7 +1350,7 @@ mod tests {
         let client = GitHubScmClient::new(
             GitHubConfig::new(
                 SecretToken::new("bot-secret-123"),
-                SecretToken::new("rev-secret-456"),
+                Some(SecretToken::new("rev-secret-456")),
             )
             .with_base_urls(&base, format!("{base}/graphql")),
         )
@@ -1348,7 +1386,7 @@ mod tests {
             ..Default::default()
         }));
         let base = spawn_mock_github(state.clone()).await;
-        let cfg = GitHubConfig::new(SecretToken::new(bot_tok), SecretToken::new(rev_tok))
+        let cfg = GitHubConfig::new(SecretToken::new(bot_tok), Some(SecretToken::new(rev_tok)))
             .with_base_urls(&base, format!("{base}/graphql"));
         let client = GitHubScmClient::new(cfg.clone()).unwrap();
 

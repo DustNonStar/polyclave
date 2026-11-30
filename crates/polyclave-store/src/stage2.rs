@@ -49,6 +49,14 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_coverage {
         db.execute_batch("ALTER TABLE pr_reviews ADD COLUMN coverage_json TEXT;")?;
     }
+    let has_scm_policy: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='scm_policy')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_scm_policy {
+        db.execute_batch("ALTER TABLE pr_gates ADD COLUMN scm_policy TEXT;")?;
+    }
     Ok(())
 }
 
@@ -326,7 +334,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
     let row = db
         .query_row(
             "SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
-                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode
+                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy
              FROM pr_gates WHERE id=?1",
             [id],
             |r| {
@@ -344,6 +352,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     scope_violations: parse_json(r.get(10)?, 10)?,
                     revise_rounds: r.get(11)?,
                     auto_merge_armed: r.get(12)?,
+                    scm_policy: r.get::<_, Option<String>>(15)?.map(|v| decode_enum(&v)).transpose()?,
                     reviews: Vec::new(),
                     updated_at: r.get(13)?,
                     review_mode: r
@@ -682,6 +691,14 @@ impl Store {
         input: NewPrGate,
         review_mode: Option<String>,
     ) -> Result<PrGateDto> {
+        self.create_pr_gate_with_policy(input, review_mode, None)
+    }
+    pub fn create_pr_gate_with_policy(
+        &self,
+        input: NewPrGate,
+        review_mode: Option<String>,
+        scm_policy: Option<polyclave_proto::ScmPolicy>,
+    ) -> Result<PrGateDto> {
         ensure(
             !input.repo_slug.is_empty()
                 && !input.branch.is_empty()
@@ -715,8 +732,8 @@ impl Store {
             let at = now(db)?;
             db.execute(
                 "INSERT INTO pr_gates(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,status,
-                    touched_paths_json,created_at,updated_at,review_mode)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?9,?10)",
+                    touched_paths_json,created_at,updated_at,review_mode,scm_policy)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?9,?10,?11)",
                 params![
                     id,
                     input.run_id,
@@ -727,7 +744,8 @@ impl Store {
                     input.head_sha,
                     serde_json::to_string(&input.touched_paths)?,
                     at,
-                    review_mode
+                    review_mode,
+                    scm_policy.map(enum_value).transpose()?
                 ],
             )?;
             publish_pr_gate(db, &id)

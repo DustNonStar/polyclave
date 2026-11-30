@@ -12,7 +12,7 @@ use polyclave_core::{scope::check_touched_paths, worktree::WorktreeManager, GitE
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{
     AgentRole, PauseStateDto, PrGateDto, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
-    ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, Vendor,
+    ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
 };
 use polyclave_store::{NewPrGate, NewPrReview, Store};
 use sha2::{Digest, Sha256};
@@ -804,6 +804,7 @@ impl MirrorPusher for GitMirrorPusher {
 
 #[derive(Clone)]
 pub struct RunPrGateRequest {
+    pub scm_policy: ScmPolicy,
     pub review_mode: Option<ReviewMode>,
     pub max_revise_rounds: Option<u32>,
     pub run_id: String,
@@ -1200,7 +1201,7 @@ pub fn admit_pr_gate(
     }
 
     let gate = store
-        .create_pr_gate_with_review_mode(
+        .create_pr_gate_with_policy(
             NewPrGate {
                 run_id: req.run_id.clone(),
                 repo_slug: req.repo_slug.clone(),
@@ -1216,6 +1217,7 @@ pub fn admit_pr_gate(
                     .ok_or(Error::Protocol)?
                     .to_owned(),
             ),
+            Some(req.scm_policy),
         )
         .map_err(map_store_err)?;
 
@@ -1262,6 +1264,15 @@ pub async fn execute_admitted_pr_gate(
     req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
+    if req.scm_policy == ScmPolicy::LocalOnly {
+        return escalate(
+            deps,
+            &gate.id,
+            req.hub_session_id.as_deref(),
+            "local_only_unavailable",
+            "local-only PR gates are not yet available; nothing was pushed",
+        );
+    }
     // Publish target: only the origin snapshotted at admission, and only when
     // it names exactly this GitHub repository. Checked before anything is
     // pushed or a PR is opened.
@@ -2892,8 +2903,11 @@ mod tests {
         let (base_url, gh, app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -2916,6 +2930,7 @@ mod tests {
         let err = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -2947,6 +2962,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -3015,6 +3031,7 @@ mod tests {
         let blocked = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -3053,8 +3070,11 @@ mod tests {
         let (base_url, _gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -3078,6 +3098,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4046,8 +4067,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4083,8 +4107,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4338,8 +4365,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4359,6 +4389,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4426,8 +4457,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4452,6 +4486,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4510,8 +4545,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4557,8 +4595,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4582,6 +4623,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4633,8 +4675,11 @@ mod tests {
         let (base_url, _gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4656,6 +4701,7 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                scm_policy: ScmPolicy::Strict,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4724,6 +4770,7 @@ mod tests {
 
     fn range_request(fix: &GitFixture, head: &str, branch: &str) -> RunPrGateRequest {
         RunPrGateRequest {
+            scm_policy: ScmPolicy::Strict,
             review_mode: None,
             max_revise_rounds: None,
             run_id: "run1".into(),
@@ -5132,6 +5179,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_only_gate_is_snapshotted_and_escalates_before_scm() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "local.txt", "local change");
+        let mut req = range_request(&fix, &head, "polyclave/local");
+        req.scm_policy = ScmPolicy::LocalOnly;
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert!(scm.ops().is_empty());
+        assert_eq!(gate.scm_policy, Some(ScmPolicy::LocalOnly));
+        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert!(gate.pr_number.is_none());
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().scm_policy,
+            Some(ScmPolicy::LocalOnly)
+        );
+    }
+
+    #[tokio::test]
     async fn reviewer_sees_the_whole_two_commit_pr_range() {
         let fix = setup_git_and_store();
         let head = extend_good_head(&fix, "src/two.rs", "pub fn two() {}\n");
@@ -5148,8 +5214,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5198,8 +5267,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5273,8 +5345,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5351,8 +5426,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5408,8 +5486,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5498,8 +5579,11 @@ mod tests {
             let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
             let scm = Arc::new(
                 GitHubScmClient::new(
-                    GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                        .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                    GitHubConfig::new(
+                        SecretToken::new("bot-tok"),
+                        Some(SecretToken::new("rev-tok")),
+                    )
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
                 )
                 .unwrap(),
             );
@@ -5590,8 +5674,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5762,8 +5849,11 @@ mod tests {
         let (base_url, _gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -6010,8 +6100,11 @@ mod tests {
             let (base_url, _gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
             let scm = Arc::new(
                 GitHubScmClient::new(
-                    GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                        .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                    GitHubConfig::new(
+                        SecretToken::new("bot-tok"),
+                        Some(SecretToken::new("rev-tok")),
+                    )
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
                 )
                 .unwrap(),
             );
@@ -6214,8 +6307,11 @@ mod tests {
         let (base_url, _gh, _state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -6268,8 +6364,11 @@ mod tests {
         let (base_url, _gh, _state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -6302,8 +6401,11 @@ mod tests {
         let (base_url, _gh, _state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );

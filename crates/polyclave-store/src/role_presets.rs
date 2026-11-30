@@ -1,5 +1,5 @@
 use crate::{decode_enum, enum_value, now, parse_json, Error, Result, Store};
-use polyclave_proto::{AgentRole, ReviewMode, ReviewPolicyDto, RolePresetDto};
+use polyclave_proto::{AgentRole, ReviewMode, ReviewPolicyDto, RolePresetDto, ScmPolicy};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Adds settings tables and columns to both new and existing v10 ledgers.
@@ -26,6 +26,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "max_revise_rounds",
         "INTEGER NOT NULL DEFAULT 3",
     )?;
+    ensure_column(db, "review_policy", "scm_policy", "TEXT")?;
     ensure_column(db, "runs", "reasoning_effort", "TEXT")?;
     Ok(())
 }
@@ -102,7 +103,7 @@ impl Store {
         self.read(|db| {
             let policy = db
                 .query_row(
-                    "SELECT mode, blind_seats_json, max_revise_rounds, updated_at FROM review_policy WHERE id=1",
+                    "SELECT mode, blind_seats_json, max_revise_rounds, updated_at, scm_policy FROM review_policy WHERE id=1",
                     [],
                     |row| {
                         Ok(ReviewPolicyDto {
@@ -110,12 +111,14 @@ impl Store {
                             blind_seats: parse_json(row.get(1)?, 1)?,
                             max_revise_rounds: row.get(2)?,
                             updated_at: row.get(3)?,
+                            scm_policy: row.get::<_, Option<String>>(4)?.map(|v| decode_enum(&v)).transpose()?.unwrap_or_default(),
                         })
                     },
                 )
                 .optional()?;
             Ok(policy.unwrap_or_else(|| ReviewPolicyDto {
                 mode: ReviewMode::DailyHeterogeneous,
+                scm_policy: ScmPolicy::default(),
                 blind_seats: Vec::new(),
                 max_revise_rounds: 3,
                 updated_at: String::new(),
@@ -129,6 +132,7 @@ impl Store {
         mode: ReviewMode,
         blind_seats: Vec<RolePresetDto>,
         max_revise_rounds: u32,
+        scm_policy: ScmPolicy,
     ) -> Result<ReviewPolicyDto> {
         if !(1..=10).contains(&max_revise_rounds) {
             return Err(Error::Invalid("max_revise_rounds must be between 1 and 10"));
@@ -139,21 +143,23 @@ impl Store {
         self.write(move |db| {
             let updated_at = now(db)?;
             db.execute(
-                "INSERT INTO review_policy(id, mode, blind_seats_json, max_revise_rounds, updated_at)
-                 VALUES (1, ?1, ?2, ?3, ?4)
+                "INSERT INTO review_policy(id, mode, blind_seats_json, max_revise_rounds, updated_at, scm_policy)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(id) DO UPDATE SET mode=excluded.mode,
                     blind_seats_json=excluded.blind_seats_json,
                     max_revise_rounds=excluded.max_revise_rounds,
-                    updated_at=excluded.updated_at",
+                    updated_at=excluded.updated_at, scm_policy=excluded.scm_policy",
                 params![
                     enum_value(mode)?,
                     serde_json::to_string(&blind_seats)?,
                     max_revise_rounds,
-                    updated_at
+                    updated_at,
+                    enum_value(scm_policy)?
                 ],
             )?;
             Ok(ReviewPolicyDto {
                 mode,
+                scm_policy,
                 blind_seats,
                 max_revise_rounds,
                 updated_at,
@@ -165,7 +171,9 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use crate::{Error, Store};
-    use polyclave_proto::{AgentRole, ReasoningEffort, ReviewMode, RolePresetDto, Vendor};
+    use polyclave_proto::{
+        AgentRole, ReasoningEffort, ReviewMode, RolePresetDto, ScmPolicy, Vendor,
+    };
     use rusqlite::Connection;
 
     fn preset(role: AgentRole, vendor: Vendor) -> RolePresetDto {
@@ -176,6 +184,33 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::Xhigh),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn scm_policy_round_trips_and_null_defaults_to_single_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger.db")).unwrap();
+        for policy in [
+            ScmPolicy::SingleAccount,
+            ScmPolicy::Strict,
+            ScmPolicy::LocalOnly,
+        ] {
+            let saved = store
+                .set_review_policy(ReviewMode::Off, vec![], 3, policy)
+                .unwrap();
+            assert_eq!(saved.scm_policy, policy);
+            assert_eq!(store.get_review_policy().unwrap().scm_policy, policy);
+        }
+        store
+            .write(|db| {
+                db.execute("UPDATE review_policy SET scm_policy=NULL", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.get_review_policy().unwrap().scm_policy,
+            ScmPolicy::SingleAccount
+        );
     }
 
     #[test]
@@ -200,7 +235,12 @@ mod tests {
             .upsert_role_preset(preset(AgentRole::Hub, Vendor::Codex))
             .unwrap();
         let policy = store
-            .set_review_policy(ReviewMode::MilestoneCrossReview, Vec::new(), 4)
+            .set_review_policy(
+                ReviewMode::MilestoneCrossReview,
+                Vec::new(),
+                4,
+                ScmPolicy::SingleAccount,
+            )
             .unwrap();
         drop(store);
 
@@ -262,7 +302,12 @@ mod tests {
         ];
 
         let saved = store
-            .set_review_policy(ReviewMode::TokenSaverBlind, seats.clone(), 5)
+            .set_review_policy(
+                ReviewMode::TokenSaverBlind,
+                seats.clone(),
+                5,
+                ScmPolicy::SingleAccount,
+            )
             .unwrap();
         assert_eq!(saved.mode, ReviewMode::TokenSaverBlind);
         assert_eq!(saved.blind_seats, seats);
@@ -272,28 +317,38 @@ mod tests {
 
         // 1 seat is allowed for user-configured custom review.
         let single = store
-            .set_review_policy(ReviewMode::MilestoneCrossReview, vec![seats[0].clone()], 2)
+            .set_review_policy(
+                ReviewMode::MilestoneCrossReview,
+                vec![seats[0].clone()],
+                2,
+                ScmPolicy::SingleAccount,
+            )
             .unwrap();
         assert_eq!(single.blind_seats.len(), 1);
         assert_eq!(single.max_revise_rounds, 2);
 
         // Bounds checks: 0 or >10 rounds, or >5 seats are rejected.
         assert!(matches!(
-            store.set_review_policy(ReviewMode::Off, Vec::new(), 0),
+            store.set_review_policy(ReviewMode::Off, Vec::new(), 0, ScmPolicy::SingleAccount),
             Err(Error::Invalid(_))
         ));
         assert!(matches!(
-            store.set_review_policy(ReviewMode::Off, Vec::new(), 11),
+            store.set_review_policy(ReviewMode::Off, Vec::new(), 11, ScmPolicy::SingleAccount),
             Err(Error::Invalid(_))
         ));
         let six_seats = vec![seats[0].clone(); 6];
         assert!(matches!(
-            store.set_review_policy(ReviewMode::TokenSaverBlind, six_seats, 3),
+            store.set_review_policy(
+                ReviewMode::TokenSaverBlind,
+                six_seats,
+                3,
+                ScmPolicy::SingleAccount
+            ),
             Err(Error::Invalid(_))
         ));
 
         let off = store
-            .set_review_policy(ReviewMode::Off, Vec::new(), 1)
+            .set_review_policy(ReviewMode::Off, Vec::new(), 1, ScmPolicy::SingleAccount)
             .unwrap();
         assert_eq!(off.mode, ReviewMode::Off);
         assert!(off.blind_seats.is_empty());

@@ -696,6 +696,19 @@ fn load_or_create_mesh_key(state: &FsPath) -> std::io::Result<Vec<u8>> {
     Ok(key)
 }
 
+fn github_client_from_credentials(
+    bot: String,
+    reviewer: Option<String>,
+) -> Option<GitHubScmClient> {
+    if bot.trim().is_empty() {
+        return None;
+    }
+    let reviewer = reviewer
+        .filter(|value| !value.trim().is_empty())
+        .map(SecretToken::new);
+    GitHubScmClient::new(GitHubConfig::new(SecretToken::new(bot), reviewer)).ok()
+}
+
 impl Hub {
     pub async fn new(
         store: Store,
@@ -806,16 +819,9 @@ impl Hub {
         let creds = spawn_blocking(|| {
             let bot =
                 polyclave_os::read_provider_credential("Polyclave.GitHub", "bot_token").ok()?;
-            let rev = polyclave_os::read_provider_credential("Polyclave.GitHub", "reviewer_token")
-                .ok()?;
-            if bot.trim().is_empty() || rev.trim().is_empty() {
-                return None;
-            }
-            GitHubScmClient::new(GitHubConfig::new(
-                SecretToken::new(bot),
-                SecretToken::new(rev),
-            ))
-            .ok()
+            let rev =
+                polyclave_os::read_provider_credential("Polyclave.GitHub", "reviewer_token").ok();
+            github_client_from_credentials(bot, rev)
         })
         .await
         .ok()
@@ -1394,6 +1400,10 @@ impl Hub {
             _ => PrGatePrepError::Internal,
         })?;
         let req = RunPrGateRequest {
+            scm_policy: existing_gate
+                .as_ref()
+                .and_then(|g| g.scm_policy)
+                .unwrap_or(policy.scm_policy),
             review_mode: Some(mode),
             max_revise_rounds: Some(policy.max_revise_rounds),
             run_id: run.id.clone(),

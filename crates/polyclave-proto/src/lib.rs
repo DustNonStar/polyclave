@@ -25,6 +25,7 @@ mod tests {
             AgentRole,
             ReasoningEffort,
             ReviewMode,
+            ScmPolicy,
             RolePresetDto,
             ReviewPolicyDto,
             MessageSource,
@@ -120,6 +121,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
             Some(ReviewMode::DailyHeterogeneous),
         ] {
             let gate = PrGateDto {
+                scm_policy: None,
                 id: "g".into(),
                 run_id: "r".into(),
                 ticket_id: "t".into(),

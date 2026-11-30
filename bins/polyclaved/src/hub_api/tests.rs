@@ -2506,6 +2506,17 @@ async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direct
 }
 
 #[tokio::test]
+async fn observer_starts_with_only_bot_credential() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let client = github_client_from_credentials("bot-token".into(), None).unwrap();
+    hub.start_scm_observer(Arc::new(client), Duration::from_secs(60))
+        .await;
+    assert!(hub.scm().is_some());
+    assert!(hub.lifecycle.observer.lock().await.is_some());
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn scm_observer_starts_polls_and_stops_cleanly_on_hub_close() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _base, _head) = setup_git_run_fixture(dir.path(), &hub);

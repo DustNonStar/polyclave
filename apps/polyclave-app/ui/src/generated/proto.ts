@@ -11,9 +11,11 @@ export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export type ReviewMode = "off" | "daily_heterogeneous" | "token_saver_blind" | "milestone_cross_review";
 
+export type ScmPolicy = "single_account" | "strict" | "local_only";
+
 export type RolePresetDto = { role: AgentRole, vendor: Vendor, model: string | null, reasoning_effort: ReasoningEffort | null, updated_at: string, };
 
-export type ReviewPolicyDto = { mode: ReviewMode, blind_seats: Array<RolePresetDto>, max_revise_rounds: number, updated_at: string, };
+export type ReviewPolicyDto = { mode: ReviewMode, scm_policy: ScmPolicy, blind_seats: Array<RolePresetDto>, max_revise_rounds: number, updated_at: string, };
 
 export type MessageSource = "user" | "agent" | "host";
 
@@ -99,7 +101,7 @@ export type ReviewCoverageDto = { base_sha: string, head_sha: string, chunks: Ar
 
 export type PrReviewDto = { id: string, pr_gate_id: string, reviewer_vendor: Vendor, reviewer_model: string, reviewed_sha: string, verdict: ReviewVerdict, comments: string, coverage: ReviewCoverageDto | null, github_review_id: number | null, created_at: string, };
 
-export type PrGateDto = { id: string, run_id: string, ticket_id: string, repo_slug: string, branch: string, base_sha: string, head_sha: string, pr_number: number | null, pr_url: string | null, status: PrGateStatus, scope_violations: Array<string>, revise_rounds: number, auto_merge_armed: boolean, review_mode: ReviewMode | null, reviews: Array<PrReviewDto>, updated_at: string, };
+export type PrGateDto = { id: string, run_id: string, ticket_id: string, repo_slug: string, branch: string, base_sha: string, head_sha: string, pr_number: number | null, pr_url: string | null, status: PrGateStatus, scope_violations: Array<string>, revise_rounds: number, auto_merge_armed: boolean, review_mode: ReviewMode | null, scm_policy: ScmPolicy | null, reviews: Array<PrReviewDto>, updated_at: string, };
 
 export type PrGateDiffDto = { gate_id: string, base_sha: string, head_sha: string, text: string, bytes: number, truncated: boolean, };
 
