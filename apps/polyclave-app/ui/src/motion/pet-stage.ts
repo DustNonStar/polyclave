@@ -1,4 +1,5 @@
 import type { FrameClock } from './scheduler.js';
+import { onLangChange, t } from '../i18n.js';
 
 // Four original 16 × 10 pixel partners. No black outlines; eyes are 1 × 2 vertical pixels.
 // Key: B body, S shade, L legs, E eye, T tail/fluke, A accent, N nose, W wing.
@@ -408,16 +409,19 @@ export function mountPets(canvas: HTMLCanvasElement, clock: FrameClock, caption?
     }
   }
 
-  const captions: Record<PetState, string> = {
-    idle: 'Partners resting',
-    thinking: 'Thinking together',
-    running: 'Workers in motion',
-    review: 'Waiting for your review',
+  const captions = (): Record<PetState, string> => ({
+    idle: t('conversation.partnersResting'),
+    thinking: t('pets.thinking'),
+    running: t('pets.running'),
+    review: t('pets.review'),
+  });
+  const updateCaption = (): void => {
+    if (caption) caption.textContent = captions()[state];
   };
   const change = (next: PetState): void => {
     state = next;
     since = performance.now();
-    if (caption) caption.textContent = captions[next];
+    updateCaption();
     schedule();
   };
   document.addEventListener('pc-start', () => change('thinking'));
@@ -425,6 +429,7 @@ export function mountPets(canvas: HTMLCanvasElement, clock: FrameClock, caption?
   document.addEventListener('pc-idle', () => change('idle'));
   document.addEventListener('pc-review', () => change('review'));
   document.addEventListener('pc-intensity', () => schedule());
+  onLangChange(updateCaption);
   document.addEventListener('visibilitychange', () => schedule());
   clock.reduced.addEventListener('change', () => schedule());
   paint(0);

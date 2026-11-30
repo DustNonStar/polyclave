@@ -1,5 +1,15 @@
 export type Lang = 'en' | 'zh-CN';
 const en = {
+  "conversation.writing": "Writing",
+  "conversation.thoughtProcess": "Thought process",
+  "conversation.toolCalls": "Tool calls",
+  "conversation.you": "You",
+  "conversation.queued": "Queued",
+  "conversation.rememberRule": "Remember this rule",
+  "conversation.createTicket": "Create ticket",
+  "pets.thinking": "Thinking together",
+  "pets.running": "Workers in motion",
+  "pets.review": "Waiting for your review",
   "nav.workspaceAreas": "Workspace areas",
   "nav.workspace": "Workspace",
   "nav.hub": "Hub",
@@ -91,6 +101,16 @@ const en = {
   "sidebar.runStatus.failed": "Failed",
 } as const;
 const zhCN: { [K in keyof typeof en]: string } = {
+  "conversation.writing": "写作中",
+  "conversation.thoughtProcess": "思考过程",
+  "conversation.toolCalls": "工具调用",
+  "conversation.you": "你",
+  "conversation.queued": "排队中",
+  "conversation.rememberRule": "记住这条规则",
+  "conversation.createTicket": "创建工单",
+  "pets.thinking": "一起思考中",
+  "pets.running": "Worker 工作中",
+  "pets.review": "等待你的评审",
   "nav.workspaceAreas": "工作区导航",
   "nav.workspace": "工作区",
   "nav.hub": "Hub",

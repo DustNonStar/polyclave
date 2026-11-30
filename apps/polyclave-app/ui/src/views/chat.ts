@@ -1,5 +1,6 @@
 // Center pane: breadcrumb, message stream with thinking cards, tool calls and Worker run cards, live turn.
 import type { Api, HubMessage } from '../api/client.js';
+import { t } from '../i18n.js';
 import type { JsonValue, RunDto } from '../generated/proto.js';
 import { S, hubSessions, runLabel, runTone, selectedSession, sessionRuns, vendorOf } from '../state/store.js';
 import type { Actions } from '../state/store.js';
@@ -27,7 +28,7 @@ function toolCalls(m: HubMessage): ToolCall[] {
 
 function thinkCard(text: string, open = false, live = false): HTMLDetailsElement {
   const d = h('details', { class: 'think-card' },
-    h('summary', null, h('span', { class: 'dot dot--think' + (live ? ' pulse' : '') }), live ? 'Thinking' : 'Thought process', icon('chevronDown', 'ic--sm')),
+    h('summary', null, h('span', { class: 'dot dot--think' + (live ? ' pulse' : '') }), live ? t('conversation.thinking') : t('conversation.thoughtProcess'), icon('chevronDown', 'ic--sm')),
     h('div', { class: 'think-body', text }));
   d.open = open;
   return d;
@@ -40,10 +41,10 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   const cls = 'msg msg--' + m.source + (enter ? ' enter' : '');
   if (m.source === 'user') {
     const tools = h('div', { class: 'msg-tools' },
-      button([icon('memory', 'ic--sm'), 'Remember this rule'], () => rememberRule(api, act, m.text, { message_id: m.id }), undefined, { 'data-focus-key': 'remember-' + m.id }),
-      button([icon('ticket', 'ic--sm'), 'Create ticket'], () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
+      button([icon('memory', 'ic--sm'), t('conversation.rememberRule')], () => rememberRule(api, act, m.text, { message_id: m.id }), undefined, { 'data-focus-key': 'remember-' + m.id }),
+      button([icon('ticket', 'ic--sm'), t('conversation.createTicket')], () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
     return h('article', { class: cls, 'data-kind': 'user' },
-      h('header', { class: 'msg-head' }, m.queued ? h('span', { class: 'queued', text: 'Queued' }) : null, h('span', { class: 'msg-who', text: 'You' })),
+      h('header', { class: 'msg-head' }, m.queued ? h('span', { class: 'queued', text: t('conversation.queued') }) : null, h('span', { class: 'msg-who', text: t('conversation.you') })),
       h('div', { class: 'msg-bubble msg-body' }, richText(m.text)), tools);
   }
   if (m.source === 'host') {
@@ -53,8 +54,8 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   if (m.reasoning) card.append(thinkCard(m.reasoning));
   const calls = toolCalls(m);
   if (calls.length) {
-    card.append(h('div', { class: 'tool-list', 'aria-label': 'Tool calls' }, ...calls.map(c =>
-      h('div', { class: 'tool-row' }, icon('tool', 'ic--sm'), h('span', { class: 'name', text: c.name }), h('span', { class: 'args', text: c.args }), h('span', { class: 'pill-tag', 'data-tone': 'done', text: 'done' })))));
+    card.append(h('div', { class: 'tool-list', 'aria-label': t('conversation.toolCalls') }, ...calls.map(c =>
+      h('div', { class: 'tool-row' }, icon('tool', 'ic--sm'), h('span', { class: 'name', text: c.name }), h('span', { class: 'args', text: c.args }), h('span', { class: 'pill-tag', 'data-tone': 'done', text: t('status.done') })))));
   }
   if (m.text) card.append(h('div', { class: 'msg-body' }, richText(m.text)));
   return h('article', { class: cls, 'data-kind': 'agent' },
@@ -189,7 +190,7 @@ export function renderLive(): void {
   const think = byId<HTMLDetailsElement>('live-think');
   think.hidden = !live.reasoning;
   byId('live-reasoning').textContent = live.reasoning;
-  byId('live-state').textContent = live.text ? 'Writing' : 'Thinking';
+  byId('live-state').textContent = live.text ? t('conversation.writing') : t('conversation.thinking');
   const stream = byId('stream');
   if (stream.textContent !== live.text) stream.textContent = live.text;
 }
