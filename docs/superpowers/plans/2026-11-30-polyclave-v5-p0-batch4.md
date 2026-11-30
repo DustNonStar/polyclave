@@ -43,6 +43,12 @@ These are batch 3's Hard rules 1–6 unchanged, including the standing test-lite
 3. **No merge in designated-merger mode.** No code path in that mode may call a merge or enable auto-merge. A test must prove it.
 4. **UI.** Only the changes Task 5 names.
 
+## Task 1 split (lead decision, in advance)
+
+Task 1 is done in two parts, one Run and one commit each:
+- **Part 1a — commit `feat(hub): store a protected-branch mode per repository`:** Do items 1–3 and their tests (proto, store, routes and validation).
+- **Part 1b — commit `feat(hub): resolve the gate policy from the repository setting`. Base: Part 1a.** Do items 4–5 and their tests (effective policy, gate snapshot, defaults, `DesignatedMerger` escalation).
+
 ## Task 1 — Store and API: per-repository protected-branch mode
 
 Commit `feat(hub): store a protected-branch mode per repository`.
