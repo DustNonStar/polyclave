@@ -1894,3 +1894,39 @@ Open follow-ups (for batch 2): the approval card decides the review-off copy fro
 Hand check: one UI string only (review-off approval explanation), covered by the browser test at 1440 and 375; no screenshots this batch.
 Cleanup: run worktrees under `/tmp/polyclave-hc/p0-*`; the 4310 daemon keeps running and is rebuilt after merge.
 Privacy scan: see the pre-push run.
+
+## 2026-11-30 — P0 batch 2: host-derived risk, blocked Workers, ticket budgets, weekly Evolution, CUA removal, review mode on the gate DTO (lead: Claude, via Polyclave)
+
+Work list: `docs/superpowers/plans/2026-11-30-polyclave-v5-p0-batch2.md`. Code by Polyclave Runs (`codex` / `gpt-6.1-terra` / `medium`); reviews by Polyclave Runs (`claude` / `claude-sonnet-5-5` / `medium`). The lead ran every host gate, decided the detail-level conflicts, assembled this branch by cherry-picking the verified run branches (one real conflict: Task 4 and Task 5 both appended tests at the end of `bins/polyclaved/src/hub_api/tests.rs`; both kept), rebuilt `PLAN-ISSUES.md` from each chain's additions, and reset Worker authorship.
+
+Commits (in order):
+- Task 1: `fix(hub): derive pr gate high risk on the host`; `fix(hub): judge pr gate risk from the files the run changed` (conflict record, then the fix).
+- Task 3: `feat(daemon): let the owner extend a ticket run budget`; `fix(daemon): harden the ticket budget extension`; `test(daemon): replay the original ticket create after an extension`.
+- Task 4: `fix(hub): run evolution weekly and only after enough real runs`; `test(hub): tighten the evolution threshold tests`.
+- Task 5: `refactor: remove the host cua lock`.
+- Task 2: `feat(adapters,core): let a blocked worker report the conflict instead of a result` (conflict record, then the implementation); `fix(core): keep safety verdicts and scope blocked reports to their turn`.
+- Task 6: `fix(hub,ui): expose the gate review mode and keep merge state errors`; `test(store): pin the gate review mode read from the ledger`.
+
+Tests (host, assembled head before this report): `cargo fmt --check` clean; Clippy `-D warnings` clean; `cargo test --locked --workspace` 296 passed, 0 failed; `proto.ts` matches the generator; `npx tsc --noEmit` clean; `npm run build` ok. Native macOS + Windows CI: see the CI run on this branch head. Browser checks: 29 `ok` lines (27 existing + the new `tests/legacy-gate-approval.mjs` at 1440 and 375).
+
+Lead decisions (detail):
+- Task 1: high risk is judged from the real `base..head` diff in the mirror (`--no-renames`, `-z`), not from `req.touched_paths`, which in production is the Ticket's mandate globs; an unreadable diff is high risk (fail closed). Substring segment matching over-flags (`author`, `oauth`) by design.
+- Task 2: `RunEvidenceDto` gains `blocked_reason` (proto regenerated; three test literals and one JSON expectation gained the field). A blocked report never overrides a safety verdict (unreadable mirror, possible writer), counts only for the turn that made it, and is refused after an accepted result.
+- Task 3: Ticket creation keeps its 1..=20 cap; only the owner-token route extends, to a total of 100. The `tickets.max_runs` CHECK was widened through a live table rebuild (foreign keys restored, references preserved, tested on an old-schema database). A `blocked_on_user` Ticket is reactivated only when its budget was exhausted. Replaying the original create after an extension returns the existing Ticket.
+- Task 4: 7-day interval; distill creates nothing below 10 settled Runs since the newest suggestion; the "Keep Flash-first routing" template is gone. The browser tests use a fake API and needed no change.
+- Task 5: CUA routes, DTO, change topic, store methods, table (dropped on open) and UI removed; three mixed tests lost only their CUA blocks (listed in `PLAN-ISSUES.md`). `polyclave_os::desktop_idle_secs` lost its only caller and stays for a later cleanup.
+- Task 6: the approval card uses `review_mode === 'off'`; an unreadable GitHub merge state returns `GitHub merge state could not be read (<kind>); approve again later` with a fixed error-kind label and writes nothing.
+
+Reviews (`docs/superpowers/reviews/2026-11-30-p0-batch2/`): Task 1 CHANGES REQUESTED → round 2 APPROVE; Task 2 APPROVE WITH FIXES → round 2 APPROVE; Task 3 CHANGES REQUESTED → round 2 APPROVE (its replay test then failed on the host and was corrected); Task 4 CHANGES REQUESTED (formatting claim disproved by the host `cargo fmt --check`) → round 2 APPROVE; Task 5 PASS; Task 6 APPROVE with one should-fix (fixed). Reviewers cannot run cargo or npm; every test result comes from host runs.
+
+Dogfooding observations:
+1. Batch 1's honest-completion path worked: Workers whose sandbox could not run some tests reported `complete: false`, and the Runs stopped in `needs_review` instead of `done`. The lead accepted them after host gates. Worker prompts now say that untestable-in-sandbox is not incomplete.
+2. Workers stopped on real conflicts three times and wrote them to `PLAN-ISSUES.md` with a receipt, as instructed; no Run was buried by correction rounds.
+3. The lead's own run watchers broke twice (rotated token after a daemon restart; zsh does not word-split `$var`); fixed with a bash watcher that re-reads the token.
+4. Workers cannot run loopback, boot-identity or nested-Seatbelt tests, so three new tests first ran on the host and one of them was wrong.
+
+Verified only with fakes: GitHub merge-state errors (fake SCM). Not exercised: a real GitHub PR, a real Worker calling `report_blocked` end to end against a live Codex or Claude CLI.
+
+Hand check: no new UI beyond copy selection, covered by the browser tests at 1440 and 375; the CUA card and status indicator are gone (browser tests pass without them). No screenshots this batch.
+Cleanup: run worktrees under `/tmp/polyclave-hc/b2-*`; the 4310 daemon keeps running and is rebuilt after merge.
+Not done: P0 batch 3 (review diff cap, single-account PR Gate mode, default gate entry after `done`, live Claude `Bash` check in Seatbelt).
