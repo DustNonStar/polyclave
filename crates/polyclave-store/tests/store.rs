@@ -1,6 +1,6 @@
 use polyclave_proto::{
     ChangeTopic, CouncilLevel, CouncilStatus, MemoryKind, MemoryScope, MemoryStatus,
-    PlanningPreference, PrGateStatus, ProposalPayload, ReviewVerdict, Vendor,
+    PlanningPreference, PrGateStatus, ProposalPayload, ReviewMode, ReviewVerdict, Vendor,
 };
 use polyclave_store::{
     reserve_ticket, CandidateMemory, Changes, Error, MemoryFilter, NewCouncil, NewPrGate,
@@ -126,6 +126,47 @@ fn fixture() -> (tempfile::TempDir, Store) {
         Ok(())
     }).unwrap();
     (dir, store)
+}
+
+#[test]
+fn pr_gate_reads_review_mode_from_ledger() {
+    let (_dir, store) = fixture();
+    let mut expected = Vec::new();
+    for (mode, review_mode) in [
+        (Some("off"), Some(ReviewMode::Off)),
+        (
+            Some("daily_heterogeneous"),
+            Some(ReviewMode::DailyHeterogeneous),
+        ),
+        (None, None),
+    ] {
+        let gate = store
+            .create_pr_gate_with_review_mode(
+                NewPrGate {
+                    run_id: "run".into(),
+                    repo_slug: "owner/repo".into(),
+                    branch: "agent/run".into(),
+                    base_sha: "base".into(),
+                    head_sha: "head".into(),
+                    touched_paths: vec![],
+                },
+                mode.map(str::to_owned),
+            )
+            .unwrap();
+        assert_eq!(store.pr_gate(&gate.id).unwrap().review_mode, review_mode);
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Failed)
+            .unwrap();
+        expected.push((gate.id, review_mode));
+    }
+    let gates = store.list_pr_gates().unwrap();
+    assert_eq!(gates.len(), expected.len());
+    for (id, review_mode) in expected {
+        assert_eq!(
+            gates.iter().find(|gate| gate.id == id).unwrap().review_mode,
+            review_mode
+        );
+    }
 }
 
 fn contenders<T: Send + 'static>(

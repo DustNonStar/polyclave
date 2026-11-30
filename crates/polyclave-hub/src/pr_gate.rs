@@ -1680,8 +1680,6 @@ pub async fn approve_pr_gate(
     .await
 }
 
-/// True when GitHub's `mergeStateStatus` indicates the PR can be merged
-/// immediately via `mergePullRequest` without arming `enablePullRequestAutoMerge`.
 fn scm_error_kind(error: &ScmError) -> &'static str {
     match error {
         ScmError::InvalidRepoSlug(_) => "invalid repository slug",
@@ -1694,6 +1692,8 @@ fn scm_error_kind(error: &ScmError) -> &'static str {
     }
 }
 
+/// True when GitHub's `mergeStateStatus` indicates the PR can be merged
+/// immediately via `mergePullRequest` without arming `enablePullRequestAutoMerge`.
 pub fn is_immediately_mergeable(merge_state_status: Option<&str>) -> bool {
     merge_state_status.is_some_and(|s| {
         s.eq_ignore_ascii_case("CLEAN")

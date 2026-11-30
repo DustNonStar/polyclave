@@ -1,27 +1,5 @@
 # Plan issues
 
-## [detail, resolved] Ticket budget replay test correction
-
-`ticket_tool_accepts_original_budget_after_extension` in `bins/polyclaved/src/hub_api/tests.rs` previously inserted a fixture and sent an update with a mismatched repository, asserting only success. It now creates through an authorized Hub turn and replays the identical create request after extending the budget, asserting the same Ticket ID and extended limit. This directly checks the original replay property. `ticket_budget_upgrade_preserves_references_and_is_idempotent` in `crates/polyclave-store/tests/store.rs` additionally asserts that foreign keys are enabled on each reopened store; its existing reference and idempotence assertions remain.
-
-## [detail, resolved] Task 2 blocked report cannot be represented in Run evidence
-
-1. Task 2 requires the full blocked reason in Run evidence, but `RunEvidenceDto` in `crates/polyclave-proto/src/dto.rs` had no field for it and hard rule 3 restricted protocol changes to Tasks 5 and 6.
-2. The evidence interface omitted blocked reports, an overlooked design assumption.
-3. The lead authorized a Task 2 exception: add `blocked_reason: Option<String>` to `RunEvidenceDto`, populate it in `crates/polyclave-core/src/runs.rs`, and regenerate `proto.ts`; existing evidence fields retain their meaning.
-4. This resolution preserves the full stored reason and the other evidence semantics.
-
-## [detail, resolved] Task 2 evidence field conflicts with existing test restrictions
-
-1. The lead-authorized `blocked_reason: Option<String>` field must be added to `RunEvidenceDto`, but `crates/polyclave-proto/src/lib.rs:137` test `run_evidence_serializes_absent_evidence_as_null_and_empty_results` constructs the struct without that field and asserts exact JSON without it. `crates/polyclave-core/tests/recovery.rs:512,533` also constructs the struct without the field. Adding the field makes these existing test struct literals fail to compile; including the field in serialized evidence also contradicts the exact JSON assertion. Task 2 names no existing tests for changes, and hard rule 1 forbids changing them otherwise.
-2. The DTO extension necessarily changes construction and the serialized shape checked by these tests. The lead's field authorization did not name or authorize changes to the existing tests, exposing an overlooked test-contract dependency.
-3. Recommend authorizing the three existing struct literals to add `blocked_reason: None`, and the proto test's exact JSON expectation to add `"blocked_reason": null`. The test would still prove absent evidence serializes as null and results as an empty list.
-4. Lead decision: the three literals may add `blocked_reason: None` and the exact JSON expectation may add `"blocked_reason": null`, without other changes. The test retains its absent-evidence and empty-results assertions.
-
-Existing tests changed under that decision:
-- `run_evidence_serializes_absent_evidence_as_null_and_empty_results`, `crates/polyclave-proto/src/lib.rs:137`: the literal gains `blocked_reason: None` and the exact JSON gains `"blocked_reason": null`; it still checks absent values and an empty results list.
-- `approval_evidence_reads_only_the_current_attempt_and_never_an_older_receipt`, `crates/polyclave-core/tests/recovery.rs:548` and `crates/polyclave-core/tests/recovery.rs:570`: both evidence literals gain `blocked_reason: None`; the attempt-isolation assertions remain intact.
-
 ## [detail, resolved] 2026-11-26 page review fixes, item 2 — a third existing test resolves a run of a frozen session
 
 Item 2 of `docs/superpowers/plans/2026-11-26-page-review-fixes.md` makes `Runs.resolve` throw `FrozenError` when the run's session is frozen ("before any other check"), and HTTP map it to `409`. It names exactly two existing tests that "resolve before unfreezing and must swap those two steps", with "no other change": `tests/milestone.spec.ts` (the `resolve … allow_retry` then `unfreeze` case, near line 601) and `tests/recovery.spec.ts` (near line 564, `runs.resolve(… 'allow_retry' …)` before `store.unfreezeSession`). The session rules for this work also say the only allowed change to an existing test is those two swaps.
@@ -257,7 +235,6 @@ Found while building the approval evidence card (2026-11-27). Nothing stores "te
 So the card's "Tests for this exact SHA" row always says "No test result recorded for <sha>", and its "Request satisfied" row says the Worker cannot list unfinished items.
 
 **What recording them would need (not built):** a `test_results` table keyed by `(run_id, sha, source)` with `source` in {`worker_claim`, `host_run`, `ci`}, status (`passed`/`failed`/`pending`), a summary and the time; for CI, the SCM observer writes one row per check-run conclusion for `head_sha` when it equals a Run's `result_sha`/`observed_sha`; optionally an extended `submit_result` with `tests` and `not_done` fields stored as the Worker's claim and shown labelled as such. `RunEvidenceDto` would then gain a list filtered by the exact SHA, so a result from an older SHA can never show. A host-run test (the host itself running the project's tests on the mirror SHA) is the only source that is not a claim and would need a direction decision.
-
 
 **Resolved (project owner, 2026-11-27):** built in `b5aff98`; the design that was recorded here as "not built" is what shipped. The seven owner decisions and what each one means in the code are recorded under "[direction, resolved] What recording a test result per SHA still needs" below.
 
@@ -540,6 +517,10 @@ An early approval can run concurrently with startup reconciliation (`bins/polycl
 
 **Lead resolution (2026-11-30):** The Task 1 test was added by Task 1 and may change. `host_and_caller_high_risk_require_two_different_vendor_reviewers` now commits a real `.github/workflows/check.yml` change from base to head instead of setting the mandate field; it retains the reviewer assertions and caller-high-risk case. The mandate remains `["**"]`.
 
+## [detail, resolved] Ticket budget replay test correction
+
+`ticket_tool_accepts_original_budget_after_extension` in `bins/polyclaved/src/hub_api/tests.rs` previously inserted a fixture and sent an update with a mismatched repository, asserting only success. It now creates through an authorized Hub turn and replays the identical create request after extending the budget, asserting the same Ticket ID and extended limit. This directly checks the original replay property. `ticket_budget_upgrade_preserves_references_and_is_idempotent` in `crates/polyclave-store/tests/store.rs` additionally asserts that foreign keys are enabled on each reopened store; its existing reference and idempotence assertions remain.
+
 # Resolved detail — ticket budget extension
 
 The Task 3 live-schema change widens the tickets `max_runs` CHECK from 20 to 100 without a schema version bump. The upgrade rebuilds the table while preserving child references and restores the prior foreign-keys setting. A `blocked_on_user` ticket returns to `active` only when its old budget was exhausted (`runs_used >= max_runs`); other blocks remain in place. This resolves the review's schema and status details and preserves the owner's intended budget extension behavior.
@@ -552,6 +533,24 @@ Task 4 authorizes seeding settled Runs in existing tests without changing assert
 - `applied_evolution_guidance_reflects_apply_and_rollback`, `crates/polyclave-hub/src/evolution.rs:501`: seeds ten failed Runs before distilling. It still verifies pending suggestions are not duplicated and that applying and rolling back a suggestion adds and removes guidance.
 - `community_submit_route_and_applied_evolution_system_prompt_work`, `bins/polyclaved/src/hub_api/tests.rs:2796`: seeds ten failed Runs before distilling. It still checks community submission refusal and verifies applied guidance enters the system prompt and disappears after rollback.
 
+## [detail, resolved] Task 2 blocked report cannot be represented in Run evidence
+
+1. Task 2 requires the full blocked reason in Run evidence, but `RunEvidenceDto` in `crates/polyclave-proto/src/dto.rs` had no field for it and hard rule 3 restricted protocol changes to Tasks 5 and 6.
+2. The evidence interface omitted blocked reports, an overlooked design assumption.
+3. The lead authorized a Task 2 exception: add `blocked_reason: Option<String>` to `RunEvidenceDto`, populate it in `crates/polyclave-core/src/runs.rs`, and regenerate `proto.ts`; existing evidence fields retain their meaning.
+4. This resolution preserves the full stored reason and the other evidence semantics.
+
+## [detail, resolved] Task 2 evidence field conflicts with existing test restrictions
+
+1. The lead-authorized `blocked_reason: Option<String>` field must be added to `RunEvidenceDto`, but `crates/polyclave-proto/src/lib.rs:137` test `run_evidence_serializes_absent_evidence_as_null_and_empty_results` constructs the struct without that field and asserts exact JSON without it. `crates/polyclave-core/tests/recovery.rs:512,533` also constructs the struct without the field. Adding the field makes these existing test struct literals fail to compile; including the field in serialized evidence also contradicts the exact JSON assertion. Task 2 names no existing tests for changes, and hard rule 1 forbids changing them otherwise.
+2. The DTO extension necessarily changes construction and the serialized shape checked by these tests. The lead's field authorization did not name or authorize changes to the existing tests, exposing an overlooked test-contract dependency.
+3. Recommend authorizing the three existing struct literals to add `blocked_reason: None`, and the proto test's exact JSON expectation to add `"blocked_reason": null`. The test would still prove absent evidence serializes as null and results as an empty list.
+4. Lead decision: the three literals may add `blocked_reason: None` and the exact JSON expectation may add `"blocked_reason": null`, without other changes. The test retains its absent-evidence and empty-results assertions.
+
+Existing tests changed under that decision:
+- `run_evidence_serializes_absent_evidence_as_null_and_empty_results`, `crates/polyclave-proto/src/lib.rs:137`: the literal gains `blocked_reason: None` and the exact JSON gains `"blocked_reason": null`; it still checks absent values and an empty results list.
+- `approval_evidence_reads_only_the_current_attempt_and_never_an_older_receipt`, `crates/polyclave-core/tests/recovery.rs:548` and `crates/polyclave-core/tests/recovery.rs:570`: both evidence literals gain `blocked_reason: None`; the attempt-isolation assertions remain intact.
+
 ## [detail] P0 batch 2 Task 5 authorized CUA test removals
 
 - `crates/polyclave-store/tests/store.rs:736`, `stage4_cua_mutex_hybrid_memory_evolution_and_skills_work`: removed idle refusal, acquisition, contention and reclaim assertions; memory, evolution and skills assertions remain.
@@ -562,7 +561,7 @@ These blocks exercised the removed host CUA lock; Task 5 explicitly authorizes t
 
 ## [detail] P0 batch 2 Task 6 authorized browser fixture change
 
-`apps/polyclave-app/ui/tests/review-off-approval.mjs`: the off fixture now supplies `review_mode: 'off'` and the reviewed fixture supplies `review_mode: 'daily_heterogeneous'`; assertions are unchanged and still check both explanations. Task 6 explicitly authorizes this fixture change.
+`apps/polyclave-app/ui/tests/review-off-approval.mjs:15`: the off fixture now supplies `review_mode: 'off'`. `apps/polyclave-app/ui/tests/review-off-approval.mjs:71`: the reviewed fixture supplies `review_mode: 'daily_heterogeneous'`. `apps/polyclave-app/ui/tests/review-off-approval.mjs:86`: the off fixture's mode is restored for the next viewport. Assertions are unchanged and still check both explanations. Task 6 explicitly authorizes this fixture change.
 ## [detail] Task 2 invalid blocked argument response
 
 `blocked_report_validates_reason_and_allows_only_one_per_turn` in `crates/polyclave-adapters/tests/mcp.rs`: invalid reasons previously allowed either a JSON-RPC error or an `isError` tool result; the review explicitly requests the JSON-RPC error form. The assertion still checks rejection and now pins the actual protocol response.
