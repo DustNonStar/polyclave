@@ -2001,3 +2001,41 @@ What changed:
 - Pause and auto-merge reconcile skip local gates.
 
 Verified only with local fixtures: everything here, since the local flow has no remote side. A real local-gate approval in the user's own repository is still to do before the batch closes.
+
+## 2026-11-30 — P0 batch 3, Task 4: default gate entry (lead: Claude, via Polyclave)
+
+Commits:
+- `feat(daemon): derive pr gate defaults from the run` (Part 4a1, Codex Worker)
+- `feat(daemon): offer the pr gate when a run is done` (Part 4a2, Codex Worker)
+- `fix(daemon): keep the caller's reviewer resolution when preparing a gate` (lead)
+- `fix(daemon): offer a gate on startup only for recent runs never offered` (lead, review follow-up)
+- `feat(ui): pre-fill the pr gate dialog from the host defaults` (Part 4b, Codex Worker)
+- `fix(ui): open the pr gate dialog once and only for the current run` (Codex Worker, review follow-up)
+
+Tests:
+- Host gate at the branch head: fmt, clippy, protocol and tsc pass, and the build succeeds. Workspace: 341 passed, 0 failed. Browser: 31 passed, including the new `tests/pr-gate-defaults.mjs` at 1440 and 375.
+- No existing test changed. `package.json` only appends the new browser test.
+- Native macOS and Windows CI: see the merge.
+
+Reviews (`claude-sonnet-5-5`, in `docs/superpowers/reviews/2026-11-30-p0-batch3/`):
+- 4a: approve with nits. The medium finding (startup back-fill) and the silent auto-start failure are fixed.
+- 4b round 1: revise (the dialog could open twice or late); fixed.
+- 4b round 2: approve with nits.
+
+Open nits are recorded in `PLAN-ISSUES.md`.
+
+Hand check (`handcheck/p0-batch3-t4/`, fake-API fixture):
+- `item5-desktop-github.jpg` / `item5-phone-github.jpg`: the dialog opens pre-filled with `org/repo`, `polyclave/r1`, the first instruction line, Daily, Claude, `claude-sonnet-5-5` and Med.
+- `item5-desktop-local.jpg` / `item5-phone-local.jpg`: shows `local/fixture` read-only. The label still says "GitHub repository" (recorded as an open nit).
+- `item5-desktop-nogithub.jpg` / `item5-phone-nogithub.jpg`: the field is empty with the hint "No GitHub origin found; enter owner/repo."
+- `measurements.md`: no page or dialog overflow at either width.
+
+What changed:
+- `GET /api/runs/{id}/pr-gate-defaults` and gate preparation share one derivation (policy, slug, branch, title, review mode).
+- Strict without a GitHub origin gives `repo_slug: null`, never auto-starts, and still requires an explicit slug.
+- When a Run is verified done, the Hub gets one `pr_gate_offer:<runId>` notice.
+- `auto_gate_on_done` defaults to off. When it is on, the daemon starts at most one gate per Run; a failure sends `pr_gate_auto_failed:<runId>`.
+- Startup recovery only looks at Runs done within the last day that were never offered.
+- The dialog pre-fills from the defaults for a new gate (a re-run keeps the gate's own values) and falls back to the old values when the call fails.
+
+Verified only with fakes: the UI (fake API) and the auto-gate start (fake reviewers). A real defaults-driven gate on the user's repository is part of the batch-end live check.

@@ -680,3 +680,14 @@ The standing authorization adds neutral values only: reviewer credentials are wr
      - were never offered (no `pr_gate_offer:<runId>` request).
    - **Low finding fixed.** A failed automatic start now sends a `pr_gate_auto_failed:<runId>` Hub notice with the reason, instead of failing silently.
    - **New test:** `offer_recovery_never_back_fills_old_or_already_offered_runs`.
+
+## [detail, open] P0 batch 3 Part 4b — review nits left for a later batch
+
+1. **What happened.** Part 4b review round 1 said revise: the dialog opened asynchronously with no guard. The Codex fix `fix(ui): open the pr gate dialog once and only for the current run` closed it; round 2 said approve with nits. The hand check also showed one wording gap.
+2. **Open nits (none blocks the merge).**
+   - The in-flight marker has no timeout. A defaults request that never settles leaves the Open PR Gate button silent until reload (`apps/polyclave-app/ui/src/views/flows.ts`, `openPrGateDialog`).
+   - The marker is global, not keyed by Run id. A click on a second Run while the first Run's request is pending is ignored.
+   - No browser test covers suppression when the Run changed or another dialog is open.
+   - For `local_only` the field is read-only but still labelled "GitHub repository (owner/repo)" (`handcheck/p0-batch3-t4/item5-desktop-local.jpg`). A local label and a visual read-only cue belong with the next UI batch.
+3. **Part 4a review items still open:** a non-Ticket Run is not checked against a ticket before an automatic gate; a policy PUT that omits `auto_gate_on_done` turns it off; the completion sink has no direct test; the gate-start mutex is hub-wide; one `.expect("local slug")`.
+4. **Recommendation.** Fold these into the next hardening batch; none changes a decision.
