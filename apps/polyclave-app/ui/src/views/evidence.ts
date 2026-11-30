@@ -7,6 +7,7 @@
 //   3. Request satisfied: always the user's judgment; the Worker's text is shown
 //      as its claim, never as a check.
 import type { RunDto, RunEvidenceDto, TestResultDto } from '../generated/proto.js';
+import { t } from '../i18n.js';
 import { h, short } from './elements.js';
 
 export type EvidenceTone = 'done' | 'review' | 'fail' | 'none';
@@ -27,38 +28,44 @@ const INCOMPLETE_CHECKS_NAME = 'polyclave/check-runs';
 const WRITER_DETAIL = 'a writer may still have access to the old Attempt';
 
 function delivery(r: RunDto, ev: RunEvidenceDto | null, sha: string | null): [EvidenceRow, string] {
-  const source = 'Host check at turn end (R1: signed receipt, authoritative mirror tip, base ancestry, Run-Id trailers)';
+  const source = t('evidence.deliverySource');
   const receipt = ev?.receipt_sha ?? null;
   const facts = [
-    'Receipt: ' + (receipt ? short(receipt) : 'none submitted') + ' · mirror tip: ' + (r.observed_sha ? short(r.observed_sha) : 'no branch'),
+    t('evidence.receipt', { receipt: receipt ? short(receipt) : t('evidence.noneSubmitted'), tip: r.observed_sha ? short(r.observed_sha) : t('evidence.noBranch') }),
   ];
   if (r.status === 'pending' || r.status === 'running') {
-    return [{ key: 'delivery', label: 'Delivery verified (R1)', state: 'Not checked yet', tone: 'none', facts: ['The host checks delivery when the Worker’s turn ends.'], source }, 'commit not checked yet'];
+    return [{ key: 'delivery', label: t('evidence.deliveryLabel'), state: t('evidence.notChecked'), tone: 'none', facts: [t('evidence.hostChecks')], source }, t('evidence.commitUnchecked')];
   }
   if (r.status === 'done' && r.result_source === 'agent' && r.result_sha) {
     return [{
-      key: 'delivery', label: 'Delivery verified (R1)', state: 'Verified', tone: 'done',
-      facts: ['Receipt ' + short(receipt ?? r.result_sha) + ' equals the mirror tip ' + short(r.result_sha) + '; base ' + short(r.base_sha) + ' is an ancestor; every commit carries Run-Id ' + r.id + '.'],
+      key: 'delivery', label: t('evidence.deliveryLabel'), state: t('evidence.verified'), tone: 'done',
+      facts: [t('evidence.deliveryVerified', { receipt: short(receipt ?? r.result_sha), tip: short(r.result_sha), base: short(r.base_sha), id: r.id })],
       source,
-    }, 'commit verified'];
+    }, t('evidence.commitVerified')];
   }
   if (r.status === 'done' && r.result_source === 'user') {
     return [{
-      key: 'delivery', label: 'Delivery verified (R1)', state: 'Not verified', tone: 'fail',
-      facts: ['R1 did not verify this delivery; you accepted ' + short(r.result_sha) + ' by hand.', ...facts], source,
-    }, 'commit not verified'];
+      key: 'delivery', label: t('evidence.deliveryLabel'), state: t('evidence.notVerified'), tone: 'fail',
+      facts: [t('evidence.deliveryManual', { sha: short(r.result_sha) }), ...facts], source,
+    }, t('evidence.commitNotVerified')];
   }
   if (r.detail === WRITER_DETAIL) {
-    return [{ key: 'delivery', label: 'Delivery verified (R1)', state: 'Needs review', tone: 'review', facts: ['Reason: ' + r.detail + '.', ...facts], source }, 'commit needs review'];
+    return [{ key: 'delivery', label: t('evidence.deliveryLabel'), state: t('evidence.needsReview'), tone: 'review', facts: [t('evidence.reason', { reason: r.detail }), ...facts], source }, t('evidence.commitNeedsReview')];
   }
-  const reason = r.detail ?? (sha ? 'the host recorded no reason' : 'no commit was delivered');
-  return [{ key: 'delivery', label: 'Delivery verified (R1)', state: 'Not verified', tone: 'fail', facts: ['Reason: ' + reason + '.', ...facts], source }, 'commit not verified'];
+  const reason = r.detail ?? (sha ? t('evidence.noReason') : t('evidence.noCommitDelivered'));
+  return [{ key: 'delivery', label: t('evidence.deliveryLabel'), state: t('evidence.notVerified'), tone: 'fail', facts: [t('evidence.reason', { reason }), ...facts], source }, t('evidence.commitNotVerified')];
 }
 
-const STATUS_WORD: Record<string, string> = { passed: 'passed', failed: 'failed', pending: 'pending' };
+function statusWord(status: string): string {
+  if (status === 'passed') return t('evidence.statusPassed');
+  if (status === 'failed') return t('evidence.statusFailed');
+  if (status === 'pending') return t('evidence.statusPending');
+  return status;
+}
+function checkName(): string { return t('evidence.check'); }
 
 function sourceName(row: TestResultDto): string {
-  return row.source === 'ci' ? 'CI' : row.source === 'host_run' ? 'Host run' : 'Worker’s claim';
+  return row.source === 'ci' ? 'CI' : row.source === 'host_run' ? t('evidence.hostRun') : t('evidence.workerClaim');
 }
 
 function clip(text: string, max: number): string {
@@ -67,33 +74,33 @@ function clip(text: string, max: number): string {
 }
 
 function tests(r: RunDto, ev: RunEvidenceDto | null, sha: string | null): [EvidenceRow, string] {
-  const label = 'Tests for this exact SHA';
+  const label = t('evidence.testsLabel');
   const target = ev?.test_sha ?? sha;
   // Only rows recorded for the SHA this card is about; an older commit's result
   // can never be borrowed, because the comparison is exact.
   const rows = (ev?.test_results ?? []).filter(t => target !== null && t.sha === target);
   const checks = rows.filter(t => t.source === 'ci' || t.source === 'host_run');
   const claims = rows.filter(t => t.source === 'worker_claim');
-  const claimFacts = claims.map(c => 'Worker’s claim: “' + clip(c.summary, 300) + '” (' + (STATUS_WORD[c.status] ?? c.status) + ').');
+  const claimFacts = claims.map(c => t('evidence.claimFact', { claim: clip(c.summary, 300), status: statusWord(c.status) }));
 
   if (rows.length === 0) {
-    const fact = target ? 'No test result recorded for ' + short(target) + '.' : 'No commit to test yet.';
+    const fact = target ? t('evidence.noTestFor', { sha: short(target) }) : t('evidence.noCommitToTest');
     return [{
-      key: 'tests', label, state: 'No result recorded', tone: 'none', facts: [fact],
-      source: 'CI check runs are recorded per SHA when they finish; a test summary from submit_result is shown as the Worker’s claim, never as a host check.',
-    }, target ? 'no test result for ' + short(target) : 'no commit to test'];
+      key: 'tests', label, state: t('evidence.noResult'), tone: 'none', facts: [fact],
+      source: t('evidence.testsSourceEmpty'),
+    }, target ? t('evidence.noTestTail', { sha: short(target) }) : t('evidence.noCommitTail')];
   }
 
   if (checks.length === 0) {
     // The Worker's own claim only: never green, whatever it says.
     return [{
-      key: 'tests', label, state: 'Worker’s claim', tone: 'review',
+      key: 'tests', label, state: t('evidence.workerClaim'), tone: 'review',
       facts: [
         ...claimFacts,
-        'Nothing host-side has checked ' + short(target ?? '') + ': no CI check run is recorded for this commit.',
+        t('evidence.noHostCheck', { sha: short(target ?? '') }),
       ],
-      source: 'submit_result is the Worker speaking. Only CI (or a future host run) for this exact SHA can report a pass.',
-    }, 'worker claim only for ' + short(target ?? '')];
+      source: t('evidence.claimSource'),
+    }, t('evidence.claimOnly', { sha: short(target ?? '') })];
   }
 
   const failed = checks.filter(t => t.status === 'failed');
@@ -103,32 +110,31 @@ function tests(r: RunDto, ev: RunEvidenceDto | null, sha: string | null): [Evide
   // field without an R1 receipt, so it can never turn this row green.
   const r1Verified = r.result_source === 'agent';
   const verified = r1Verified && target !== null && r.result_sha === target;
-  const state = failed.length ? 'Failed' : pending.length ? 'Running' : verified ? 'Passed' : 'Reference only';
+  const state = failed.length ? t('evidence.failed') : pending.length ? t('evidence.running') : verified ? t('evidence.passed') : t('evidence.referenceOnly');
   const tone: EvidenceTone = failed.length ? 'fail' : pending.length ? 'review' : verified ? 'done' : 'review';
-  const facts = checks.map(t =>
-    sourceName(t) + ': ' + (t.name || 'check') + ' — ' + (STATUS_WORD[t.status] ?? t.status) + ' at ' + short(t.sha) + '.');
+  const facts = checks.map(result =>
+    t('evidence.checkFact', { source: sourceName(result), name: result.name || checkName(), status: statusWord(result.status), sha: short(result.sha) }));
   if (!verified && !failed.length) {
     facts.push(target !== null && r.result_sha === target && !r1Verified
-      ? 'You accepted ' + short(target) + ' by hand; R1 did not verify it, so its checks can never turn this row green.'
-      : 'This is a reference, not a pass: the host has not verified ' + short(target ?? '') +
-        (r.result_sha ? ', it verified ' + short(r.result_sha) : ', nothing is verified yet') + '.');
+      ? t('evidence.manualTests', { sha: short(target) })
+      : t('evidence.reference', { sha: short(target ?? ''), suffix: r.result_sha ? t('evidence.verifiedOther', { sha: short(r.result_sha) }) : t('evidence.nothingVerified') }));
   }
   // The host writes this marker when it could not read every check run for the
   // commit. It is a pending CI row, so the set can never look complete.
   if (checks.some(t => t.source === 'ci' && t.name === INCOMPLETE_CHECKS_NAME)) {
-    facts.push('The host could not read every check run for this commit, so this row stays not-green until it can.');
+    facts.push(t('evidence.incomplete'));
   }
   const claim0 = claims[0];
   if (claim0) {
-    facts.push('The Worker also reports: “' + clip(claim0.summary, 300) + '” (' + (STATUS_WORD[claim0.status] ?? claim0.status) + '). A CI result wins over a claim.');
+    facts.push(t('evidence.alsoReports', { claim: clip(claim0.summary, 300), status: statusWord(claim0.status) }));
   }
-  const tail = failed.length ? 'tests failed for ' + short(target ?? '')
-    : pending.length ? 'tests still running for ' + short(target ?? '')
-    : verified ? 'tests passed for ' + short(target ?? '')
-    : 'tests recorded, not verified, for ' + short(target ?? '');
+  const tail = failed.length ? t('evidence.testsFailed', { sha: short(target ?? '') })
+    : pending.length ? t('evidence.testsRunning', { sha: short(target ?? '') })
+    : verified ? t('evidence.testsPassed', { sha: short(target ?? '') })
+    : t('evidence.testsRecorded', { sha: short(target ?? '') });
   return [{
     key: 'tests', label, state, tone, facts,
-    source: 'Recorded by the host from GitHub check runs, keyed by the exact SHA; only the Run’s verified result can turn this green.',
+    source: t('evidence.testsSource'),
   }, tail];
 }
 
@@ -138,23 +144,23 @@ function decision(r: RunDto, ev: RunEvidenceDto | null, sha: string | null): [Ev
   const submitted = ev?.receipt_tests?.trim();
   const notDone = ev?.receipt_not_done?.trim();
   const facts = [
-    claim ? 'Worker’s claim: “' + claim + '”' : 'The Worker sent no progress report for attempt ' + (ev?.attempt_no ?? r.current_attempt) + '.',
+    claim ? t('evidence.decisionClaim', { claim }) : t('evidence.noProgress', { attempt: ev?.attempt_no ?? r.current_attempt }),
     submitted
-      ? 'Tests, as the Worker submitted them' + (ev?.receipt_tests_status ? ' (' + (STATUS_WORD[ev.receipt_tests_status] ?? ev.receipt_tests_status) + ')' : '') + ': “' + clip(submitted, 400) + '”.'
-      : 'The Worker submitted no test summary.',
+      ? t('evidence.submittedTests', { status: ev?.receipt_tests_status ? t('evidence.statusSuffix', { status: statusWord(ev.receipt_tests_status) }) : '', tests: clip(submitted, 400) })
+      : t('evidence.noSummary'),
     notDone
-      ? 'Not done or unverified, per the Worker: “' + clip(notDone, 400) + '”.'
-      : 'The Worker listed no unfinished or unverified items.',
+      ? t('evidence.notDone', { items: clip(notDone, 400) })
+      : t('evidence.noUnfinished'),
   ];
   let tail: string;
-  if (r.status === 'needs_review' || r.status === 'interrupted') tail = sha ? 'waiting for your decision' : 'nothing to accept';
-  else if (r.status === 'pending' || r.status === 'running') tail = 'Worker still running';
-  else if (r.status === 'done' && r.resolution === 'accept') { tail = 'you accepted ' + short(r.result_sha); facts.unshift('You accepted ' + short(r.result_sha) + '.'); }
-  else if (r.status === 'failed') tail = 'closed as failed';
-  else tail = 'not judged by you';
+  if (r.status === 'needs_review' || r.status === 'interrupted') tail = sha ? t('evidence.waitingDecision') : t('evidence.nothingAccept');
+  else if (r.status === 'pending' || r.status === 'running') tail = t('evidence.workerRunning');
+  else if (r.status === 'done' && r.resolution === 'accept') { tail = t('evidence.youAccepted', { sha: short(r.result_sha) }); facts.unshift(t('evidence.youAcceptedFact', { sha: short(r.result_sha) })); }
+  else if (r.status === 'failed') tail = t('evidence.closedFailed');
+  else tail = t('evidence.notJudged');
   return [{
-    key: 'decision', label: 'Request satisfied', state: 'Your decision', tone: 'review', facts,
-    source: 'Your judgment. Text from the Worker is its own claim; the host does not check it.',
+    key: 'decision', label: t('evidence.requestSatisfied'), state: t('evidence.yourDecision'), tone: 'review', facts,
+    source: t('evidence.decisionSource'),
   }, tail];
 }
 
@@ -169,7 +175,7 @@ export function approvalEvidence(r: RunDto, ev: RunEvidenceDto | null | undefine
 }
 
 export function evidenceCard(ev: ApprovalEvidence): HTMLElement {
-  const card = h('section', { class: 'card evidence', 'aria-label': 'Approval evidence' },
+  const card = h('section', { class: 'card evidence', 'aria-label': t('evidence.approvalEvidence') },
     h('p', { class: 'evidence-summary', 'data-evidence-summary': '', text: ev.summary }));
   const list = h('dl', { class: 'evidence-rows' });
   for (const row of ev.rows) {
