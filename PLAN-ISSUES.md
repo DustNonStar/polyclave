@@ -673,3 +673,10 @@ The standing authorization adds neutral values only: reviewer credentials are wr
    - fixes the schema key in the new test.
 
    After this, all 80 daemon tests pass on the host.
+4. **Review follow-up (Part 4a review: approve with nits).**
+   - **Medium finding fixed** in the lead commit `fix(daemon): offer a gate on startup only for recent runs never offered`. Startup recovery used to scan every done Run with no gate. A first start after the upgrade would have sent offers for every historical Run. Turning `auto_gate_on_done` on later would have back-filled gates and reviewer spend for all of them. Recovery now considers only done Runs that:
+     - settled within the last day;
+     - have no gate;
+     - were never offered (no `pr_gate_offer:<runId>` request).
+   - **Low finding fixed.** A failed automatic start now sends a `pr_gate_auto_failed:<runId>` Hub notice with the reason, instead of failing silently.
+   - **New test:** `offer_recovery_never_back_fills_old_or_already_offered_runs`.

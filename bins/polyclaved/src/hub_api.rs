@@ -1342,13 +1342,29 @@ impl Hub {
             None => pr_gate_pause_all(&self.store, &LocalOnlyScm, reason).await,
         }
     }
+    /// How far back startup recovery looks for done Runs that were never offered
+    /// a gate (a SQLite date modifier).
+    const PR_GATE_OFFER_RECOVERY_WINDOW: &'static str = "-1 day";
     async fn recover_pr_gate_offers(&self) {
         let ids = self
             .store
             .read(|db| {
-                let mut stmt = db.prepare("SELECT id FROM runs WHERE status='done'")?;
+                // Only Runs that settled recently and were never offered: a first
+                // start after an upgrade, or turning auto_gate_on_done on later,
+                // must not back-fill notices or gates for old Runs.
+                let mut stmt = db.prepare(
+                    "SELECT r.id FROM runs r
+                     WHERE r.status='done'
+                       AND r.updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)
+                       AND NOT EXISTS (SELECT 1 FROM pr_gates g WHERE g.run_id=r.id)
+                       AND NOT EXISTS (SELECT 1 FROM hub_input_requests h
+                                       WHERE h.session_id=r.hub_session_id
+                                         AND h.request_id='pr_gate_offer:'||r.id)",
+                )?;
                 let ids = stmt
-                    .query_map([], |row| row.get::<_, String>(0))?
+                    .query_map([Self::PR_GATE_OFFER_RECOVERY_WINDOW], |row| {
+                        row.get::<_, String>(0)
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(ids)
             })
@@ -1424,8 +1440,26 @@ impl Hub {
             reviewers: None,
             review_mode: None,
         };
-        if let Ok((req, deps, _)) = self.prepare_pr_gate_run(inputs) {
-            let _ = self.start_pr_gate_locked(deps, req).await;
+        let started = match self.prepare_pr_gate_run(inputs) {
+            Ok((req, deps, _)) => self
+                .start_pr_gate_locked(deps, req)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string()),
+            Err(_) => Err("the gate could not be prepared with the default review".to_owned()),
+        };
+        if let Err(reason) = started {
+            if self
+                .store
+                .hub_enqueue(
+                    &run.hub_session_id,
+                    &format!("pr_gate_auto_failed:{id}"),
+                    &format!("The automatic PR gate for Run {id} did not start: {reason}; open it by hand"),
+                )
+                .is_ok()
+            {
+                self.kick(run.hub_session_id.clone());
+            }
         }
     }
     pub(crate) fn pr_gate_defaults(

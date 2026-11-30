@@ -5975,3 +5975,68 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
     assert_eq!(git_cmd(&repo, &["status", "--porcelain"]), status_before);
     hub.close().await;
 }
+
+#[tokio::test]
+async fn offer_recovery_never_back_fills_old_or_already_offered_runs() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    // A Run that settled long before this start: recovery leaves it alone,
+    // even with auto_gate_on_done on.
+    let id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE runs SET updated_at='2020-01-01T00:00:00.000Z' WHERE id=?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+            true,
+        )
+        .unwrap();
+    hub.recover_pr_gate_offers().await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (0, 0));
+
+    // A recent Run that was already offered while auto-gate was off: turning
+    // auto-gate on later does not start a gate for it on the next recovery.
+    let id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE runs SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+            false,
+        )
+        .unwrap();
+    hub.offer_pr_gate_for_done(&run_id).await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+            true,
+        )
+        .unwrap();
+    hub.recover_pr_gate_offers().await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    hub.close().await;
+}
