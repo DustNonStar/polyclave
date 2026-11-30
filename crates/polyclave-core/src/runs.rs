@@ -23,6 +23,13 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+fn blocked_reason(db: &Connection, attempt: i64, turn: Option<i64>) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT json_extract(payload_json,'$.reason') FROM results WHERE attempt_id=?1 AND error='blocked' AND (?2 IS NULL OR turn_id=?2) ORDER BY id DESC LIMIT 1",
+        params![attempt, turn], |r| r.get(0),
+    ).optional()?)
+}
+
 /// An extra condition on admitting a new Run, such as a per-node cap.
 pub trait AdmissionGuard: Send + Sync + 'static {
     /// Read-only early refusal, before any mirror work is done.
@@ -631,7 +638,7 @@ impl RunManager {
                 )
                 .optional()?
                 .flatten();
-            let blocked_reason = db.query_row("SELECT json_extract(payload_json,'$.reason') FROM results WHERE attempt_id=?1 AND error='blocked' ORDER BY id DESC LIMIT 1", [attempt], |r| r.get::<_, String>(0)).optional()?;
+            let blocked_reason = blocked_reason(db, attempt, None)?;
             Ok(RunEvidenceDto {
                 attempt_no: number,
                 receipt_sha,
@@ -760,18 +767,38 @@ impl RunManager {
         Ok(())
     }
 
-    pub(crate) fn verdict(&self, work: &RunWork, writer: WriterCheck) -> Result<Verdict> {
+    pub(crate) fn verdict(
+        &self,
+        work: &RunWork,
+        writer: WriterCheck,
+        turn: Option<i64>,
+    ) -> Result<Verdict> {
         let current=self.store.read(|db|Ok(db.query_row(
             "SELECT json_extract(payload_json,'$.sha'), json_type(payload_json,'$.complete') FROM results WHERE attempt_id=?1 AND accepted=1",[work.attempt.id],|r|Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?))).optional()?))?;
+        let branch = self.git.reconcile(&work.id);
+        let safety = writer == WriterCheck::Possible || branch == BranchCheck::Unreadable;
         let mut verdict = classify_run(
             writer,
             current.as_ref().map(|(sha, _)| sha.as_str()),
-            self.git.reconcile(&work.id),
+            branch,
         );
-        if current.is_none() {
-            let reason: Option<String> = self.store.read(|db| Ok(db.query_row(
-                "SELECT json_extract(payload_json,'$.reason') FROM results WHERE attempt_id=?1 AND error='blocked' ORDER BY id DESC LIMIT 1",
-                [work.attempt.id], |r| r.get(0)).optional()?))?;
+        if current.is_none() && !safety {
+            let reason = self.store.read(|db| {
+                let turn = match turn {
+                    Some(turn) => Some(turn),
+                    None => db
+                        .query_row(
+                            "SELECT id FROM turns WHERE attempt_id=?1 ORDER BY id DESC LIMIT 1",
+                            [work.attempt.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                };
+                match turn {
+                    Some(turn) => blocked_reason(db, work.attempt.id, Some(turn)),
+                    None => Ok(None),
+                }
+            })?;
             if let Some(reason) = reason {
                 verdict.status = RunStatus::NeedsReview;
                 verdict.result_sha = None;

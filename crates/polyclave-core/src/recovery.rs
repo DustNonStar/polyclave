@@ -118,7 +118,7 @@ impl TurnRunner {
                     self.runs.interrupt_unstarted_attempt(work.attempt)?;
                     continue;
                 }
-                let verdict = self.runs.verdict(&work, WriterCheck::Excluded)?;
+                let verdict = self.runs.verdict(&work, WriterCheck::Excluded, None)?;
                 let rid = id.clone();
                 let sync_sha = verdict.result_sha.clone();
                 self.runs.store.write(move |db| {

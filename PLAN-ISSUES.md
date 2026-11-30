@@ -563,3 +563,6 @@ These blocks exercised the removed host CUA lock; Task 5 explicitly authorizes t
 ## [detail] P0 batch 2 Task 6 authorized browser fixture change
 
 `apps/polyclave-app/ui/tests/review-off-approval.mjs`: the off fixture now supplies `review_mode: 'off'` and the reviewed fixture supplies `review_mode: 'daily_heterogeneous'`; assertions are unchanged and still check both explanations. Task 6 explicitly authorizes this fixture change.
+## [detail] Task 2 invalid blocked argument response
+
+`blocked_report_validates_reason_and_allows_only_one_per_turn` in `crates/polyclave-adapters/tests/mcp.rs`: invalid reasons previously allowed either a JSON-RPC error or an `isError` tool result; the review explicitly requests the JSON-RPC error form. The assertion still checks rejection and now pins the actual protocol response.

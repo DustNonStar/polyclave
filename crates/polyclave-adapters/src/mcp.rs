@@ -296,17 +296,20 @@ impl Mcp {
                 );
                 let outcome = self.store.write(move |db| {
                     if active(db, &token, &host)? != Some(turn.clone()) { return Ok(None); }
+                    let accepted: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM results WHERE attempt_id=?1 AND accepted=1)", [id], |r| r.get(0))?;
+                    if accepted { return Ok(Some(2)); }
                     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM results WHERE turn_id=?1 AND error='blocked')", [turn.id], |r| r.get(0))?;
-                    if exists { return Ok(Some(false)); }
+                    if exists { return Ok(Some(1)); }
                     db.execute("INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,error,created_at) VALUES(?1,?2,?3,0,?4,'blocked',?5)", params![run,id,turn.id,json!({"reason":reason}).to_string(),now(db)?])?;
-                    Ok(Some(true))
+                    Ok(Some(0))
                 })?;
                 match outcome {
-                    Some(true) => Ok(tool_text("Blocked report recorded.", false)),
-                    Some(false) => Ok(tool_text(
+                    Some(0) => Ok(tool_text("Blocked report recorded.", false)),
+                    Some(1) => Ok(tool_text(
                         "Rejected: blocked report already recorded for this turn",
                         true,
                     )),
+                    Some(_) => Ok(tool_text("Rejected: a result was already accepted", true)),
                     None => Err(CallError::Expired),
                 }
             }

@@ -112,10 +112,7 @@ async fn blocked_report_validates_reason_and_allows_only_one_per_turn() {
             json!({"reason":reason}),
         )
         .await;
-        assert!(
-            body.get("error").is_some() || body["result"]["isError"] == true,
-            "{body}"
-        );
+        assert!(body.get("error").is_some(), "{body}");
     }
     let (_, body) = call(
         app.clone(),
@@ -137,6 +134,47 @@ async fn blocked_report_validates_reason_and_allows_only_one_per_turn() {
         })
         .unwrap();
     assert_eq!(reason, "conflict");
+}
+
+#[tokio::test]
+async fn blocked_reason_counts_unicode_characters() {
+    let (_dir, _store, app) = fixture(None);
+    let (_, body) = call(
+        app.clone(),
+        WORKER,
+        "report_blocked",
+        json!({"reason":"é".repeat(4001)}),
+    )
+    .await;
+    assert!(body.get("error").is_some(), "{body}");
+    let (_, body) = call(
+        app,
+        WORKER,
+        "report_blocked",
+        json!({"reason":"é".repeat(4000)}),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn blocked_report_after_accepted_result_is_rejected() {
+    let (_dir, store, app) = fixture(None);
+    let (_, body) = call(app.clone(), WORKER, "submit_result", submit("a")).await;
+    assert_eq!(body["result"]["isError"], false);
+    let (_, body) = call(app, WORKER, "report_blocked", json!({"reason":"conflict"})).await;
+    assert_eq!(body["result"]["isError"], true);
+    assert!(body.to_string().contains("already accepted"));
+    let count: i64 = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM results WHERE error='blocked'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 #[tokio::test]

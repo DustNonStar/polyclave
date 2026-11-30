@@ -297,7 +297,7 @@ impl TurnRunner {
                 };
                 if end == EndReason::Exit && allow_correction {
                     self.revoke(turn)?;
-                    let verdict = self.runs.verdict(&work, writer)?;
+                    let verdict = self.runs.verdict(&work, writer, Some(turn))?;
                     let retryable =
                         verdict.detail.as_deref() == Some(crate::classify::RETRYABLE_DETAIL);
                     if retryable && work.attempt.corrections < 2 && !cancel.load(Ordering::Acquire)
@@ -703,7 +703,9 @@ impl TurnRunner {
         // Revoke the token before importing Git state, so an in-flight MCP
         // verification cannot create a late receipt after this snapshot.
         self.revoke(turn)?;
-        let mut verdict = work.map(|w| self.runs.verdict(w, writer)).transpose()?;
+        let mut verdict = work
+            .map(|w| self.runs.verdict(w, writer, Some(turn)))
+            .transpose()?;
         if let (Some(w), Some(v)) = (work, &mut verdict) {
             if end == EndReason::Exit
                 && w.attempt.corrections >= 2

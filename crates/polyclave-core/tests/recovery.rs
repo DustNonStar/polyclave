@@ -77,6 +77,88 @@ fn recovery_preserves_blocked_report_and_full_evidence() {
     );
 }
 
+fn insert_blocked(rm: &RunManager, work: &polyclave_core::runs::RunWork, turn: i64) {
+    let id = work.run.id.clone();
+    let attempt = work.attempt.id;
+    rm.store.write(move |db| {
+        db.execute("INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,error,created_at) VALUES(?1,?2,?3,0,'{\"reason\":\"conflict\"}','blocked','now')", params![id,attempt,turn])?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn blocked_report_does_not_mask_unreadable_mirror() {
+    let (_tmp, rm, runner, req) = fixture();
+    let (run, _) = rm.accept(req).unwrap();
+    let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &work, "previous-boot".into());
+    insert_blocked(&rm, &work, turn);
+    std::fs::write(runner.marker(turn), b"released").unwrap();
+    std::fs::rename(
+        &work.id.run.mirror,
+        work.id.run.mirror.with_extension("moved"),
+    )
+    .unwrap();
+    runner.recover().unwrap();
+    let result = rm.get(&run.id).unwrap();
+    assert_eq!(result.status, RunStatus::Interrupted);
+    assert_eq!(result.detail.as_deref(), Some("mirror check failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_report_does_not_mask_possible_writer() {
+    let (_tmp, rm, runner, req) = fixture();
+    let (run, _) = rm.accept(req).unwrap();
+    let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &work, polyclave_os::boot_epoch().unwrap());
+    insert_blocked(&rm, &work, turn);
+    std::fs::write(runner.marker(turn), b"released").unwrap();
+    runner.recover().unwrap();
+    let result = rm.get(&run.id).unwrap();
+    assert_eq!(result.status, RunStatus::NeedsReview);
+    assert_eq!(
+        result.detail.as_deref(),
+        Some("a writer may still have access to the old Attempt")
+    );
+}
+
+#[test]
+fn earlier_blocked_report_does_not_decide_later_turn() {
+    let (_tmp, rm, runner, req) = fixture();
+    let (run, _) = rm.accept(req).unwrap();
+    let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let first = crashed(&rm, &work, "previous-boot".into());
+    insert_blocked(&rm, &work, first);
+    rm.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='completed',mcp_token='fixture-first' WHERE id=?1",
+                [first],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let later = crashed(&rm, &work, "previous-boot".into());
+    rm.store
+        .write(move |db| {
+            db.execute("UPDATE turns SET mode='correction' WHERE id=?1", [later])?;
+            Ok(())
+        })
+        .unwrap();
+    std::fs::write(runner.marker(later), b"released").unwrap();
+    runner.recover().unwrap();
+    let result = rm.get(&run.id).unwrap();
+    assert_ne!(result.detail.as_deref(), Some("worker blocked: conflict"));
+    assert_eq!(
+        rm.evidence_for_run(&result)
+            .unwrap()
+            .blocked_reason
+            .as_deref(),
+        Some("conflict")
+    );
+}
+
 #[test]
 fn recovery_respects_worker_completion_and_allows_manual_accept() {
     for complete in [None, Some(true), Some(false)] {
