@@ -1861,3 +1861,36 @@ Cleanup: the 4320 preview daemon was stopped; the 4310 daemon keeps running for 
 Privacy scan: see the last line of the pre-push run.
 
 Not done: native CI on the `dot/ui-zh-cn` head; then merge. Next: P0 (see NEXT.md).
+
+## 2026-11-30 — P0 batch 1: honest completion, non-blocking startup, strict cross-vendor review, review-off semantics (lead: Claude, via Polyclave)
+
+Work list: `docs/superpowers/plans/2026-11-30-polyclave-v5-p0-batch1.md`. Code by Polyclave Runs (`codex` / `gpt-6.1-terra` / `medium`, priority tier); reviews by Polyclave Runs (`claude` / `claude-sonnet-5-5` / `medium`). The lead ran every host gate, decided detail-level conflicts, assembled this branch by cherry-picking the verified run branches, and reset Worker authorship to the project account.
+
+Commits (in order):
+- Task 1: `fix(core): keep self-reported incomplete runs in needs review`; `test(core): cover incomplete receipts on the live settle path`.
+- Task 2: `fix(daemon): start the scm observer in the background after serving`; `test(daemon): prove serving does not wait on the scm observer start`.
+- Task 3: `fix(hub): require a reviewer from a different vendor than the author` (first commit records the `Error::Policy` conflict in `PLAN-ISSUES.md`, second implements the resolution); `test(hub): expect the reviewer vendor refusal in the full pr gate test`; `fix(daemon): return 409 with the reviewer vendor reason over http`; `fix(daemon): report the reviewer vendor refusal as a tool error with its reason`.
+- Task 4: `fix(hub,ui): never arm auto-merge for review-off gates and fix the approval copy`; `fix(hub,ui): check review-off merge state before recording the approval`; `test(daemon): use a full sha for the unknown review-off gate approval`.
+
+Tests (host, assembled head before this report): `cargo fmt --check` clean; Clippy `-D warnings` clean; `cargo test --locked --workspace` 269 passed, 0 failed; `proto.ts` unchanged; `npx tsc --noEmit` clean; `npm run build` ok; `npm run test:browser` 27 `ok` lines (25 existing + the new `tests/review-off-approval.mjs` at 1440 and 375, which also asserts the reviewed-gate negative case). Native macOS + Windows CI: see the CI run on this branch head.
+
+Existing tests changed (all recorded in `PLAN-ISSUES.md`):
+- `identical_vendor_model_effort_is_rejected_but_distinct_effort_is_admitted_for_non_high_risk`: distinct-effort case now refused; matched variant `Error::ReviewerVendor` (work-list authorization plus the lead's resolution of the `Error::Policy` unit-variant conflict).
+- `full_pr_gate_disposable_worktree_crash_safe_automerge_and_pause_revocation`: matched variant only (same resolution).
+- `crates/polyclave-store/tests/store.rs:1453` migration fixture: `SELECT *` replaced by an explicit column list (lead authorization; a new column otherwise breaks the positional copy).
+- Shared test fakes (not assertions): `tests/fixtures/fake_agent.rs` can send `complete`; the hub `RacingScm` fake gained a `merge_status` field (default `None`, so existing assertions are unchanged) and records a `merge` op.
+
+Lead decisions (detail):
+- Task 3: a reviewer-vendor refusal is a dedicated `Error::ReviewerVendor`; HTTP maps it to 409 with "reviewer vendor must differ from the author vendor"; the Hub MCP tool returns it as `isError: true` with that text (every other tool error stays the generic "Tool request refused"). No configured reviewer stays `Error::Policy`.
+- Task 4: for a review-off gate the merge state is checked before the approval is recorded; a refused approve writes and publishes nothing, so "approve again when it is" always works. An unknown gate id still returns 409, as before.
+- Task 2: startup reconciliation now runs concurrently with early requests; safe per gate because approve and reconcile share the per-gate lock (recorded in `PLAN-ISSUES.md`).
+
+Reviews (`docs/superpowers/reviews/2026-11-30-p0-batch1/`): Task 1 round 1 CHANGES REQUESTED → round 2 PASS; Task 2 round 1 CHANGES REQUESTED → round 2 PASS; Task 3 round 1 and round 2 CHANGES REQUESTED; Task 4 round 1 CHANGES REQUESTED; final review of Tasks 3 + 4 PASS. Review Workers cannot run `cargo` in their sandbox; every test result above comes from the lead's host runs.
+
+Verified only with fakes: the GitHub merge / auto-merge path (fake SCM), Keychain blocking (barrier-injected future, not a real prompt). Not exercised: a real GitHub PR, a real macOS Keychain prompt at daemon start.
+
+Open follow-ups (for batch 2): the approval card decides the review-off copy from `reviews.length == 0` because `PrGateDto` has no `review_mode` (a legacy no-review gate would show the off text); a `get_pr_merge_state_status` error is reported as "(unknown)"; the pause check in `approve_pr_gate` precedes the per-gate lock (pre-existing); the Task 2 test covers `serve_startup_tail`, not `serve()` itself; Workers that stop without a receipt are buried by correction rounds (seen twice in this batch); Ticket budgets.
+
+Hand check: one UI string only (review-off approval explanation), covered by the browser test at 1440 and 375; no screenshots this batch.
+Cleanup: run worktrees under `/tmp/polyclave-hc/p0-*`; the 4310 daemon keeps running and is rebuilt after merge.
+Privacy scan: see the pre-push run.
