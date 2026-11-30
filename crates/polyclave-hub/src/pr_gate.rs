@@ -2000,10 +2000,14 @@ pub async fn approve_pr_gate(
         if !is_immediately_mergeable(merge_state.as_deref()) {
             return Err(Error::Http {
                 status: 409,
-                detail: format!(
-                    "GitHub reports this PR is not mergeable yet ({}); approve again when it is",
-                    merge_state.as_deref().unwrap_or("unknown")
-                ),
+                detail: blocked_detail(
+                    deps.scm.as_ref(),
+                    waiting_gate.scm_policy,
+                    &waiting_gate.repo_slug,
+                    &pr_state.node_id,
+                    merge_state.as_deref(),
+                )
+                .await,
             });
         }
         let gate = deps
@@ -2082,10 +2086,14 @@ pub async fn approve_pr_gate(
             .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
         return Err(Error::Http {
             status: 409,
-            detail: format!(
-                "GitHub reports this PR is not mergeable yet ({}); approve again when it is",
-                merge_state.as_deref().unwrap_or("unknown")
-            ),
+            detail: blocked_detail(
+                deps.scm.as_ref(),
+                gate.scm_policy,
+                &gate.repo_slug,
+                &pr_state.node_id,
+                merge_state.as_deref(),
+            )
+            .await,
         });
     }
     arm_and_enable(
@@ -2113,6 +2121,25 @@ fn scm_error_kind(error: &ScmError) -> &'static str {
 
 /// True when GitHub's `mergeStateStatus` indicates the PR can be merged
 /// immediately via `mergePullRequest` without arming `enablePullRequestAutoMerge`.
+async fn blocked_detail(
+    scm: &dyn ScmClient,
+    policy: Option<ScmPolicy>,
+    repo: &str,
+    node: &str,
+    state: Option<&str>,
+) -> String {
+    if policy == Some(ScmPolicy::SingleAccount)
+        && state == Some("BLOCKED")
+        && matches!(scm.get_pr_review_decision(node).await, Ok(Some(ref decision)) if decision == "REVIEW_REQUIRED")
+    {
+        return format!("GitHub requires an approving review on this branch; single-account cannot provide one. Turn on protected-branch mode for {repo}.");
+    }
+    format!(
+        "GitHub reports this PR is not mergeable yet ({}); approve again when it is",
+        state.unwrap_or("unknown")
+    )
+}
+
 pub fn is_immediately_mergeable(merge_state_status: Option<&str>) -> bool {
     merge_state_status.is_some_and(|s| {
         s.eq_ignore_ascii_case("CLEAN")
@@ -3245,6 +3272,7 @@ mod tests {
         /// The head this stand-in reports for the PR.
         head: Mutex<String>,
         merge_status: Mutex<Option<String>>,
+        review_decision: Mutex<Option<String>>,
         reviews: Mutex<Vec<SubmitReviewRequest>>,
         fail_merge_status: AtomicBool,
     }
@@ -3268,6 +3296,13 @@ mod tests {
     }
 
     impl ScmClient for RacingScm {
+        fn get_pr_review_decision<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, ScmError>> {
+            let decision = self.state.review_decision.lock().unwrap().clone();
+            Box::pin(async move { Ok(decision) })
+        }
         fn preflight_repo<'a>(
             &'a self,
             _repo_slug: &'a str,
@@ -5307,6 +5342,37 @@ mod tests {
         let merged = approve_pr_gate(&deps, &gate.id, &head, None).await.unwrap();
         assert_eq!(merged.status, PrGateStatus::Merged);
         assert_eq!(scm.ops(), vec!["merge"]);
+    }
+
+    #[tokio::test]
+    async fn single_account_blocked_review_decision_explains_both_approval_paths() {
+        for off in [false, true] {
+            for decision in ["REVIEW_REQUIRED", "APPROVED"] {
+                let fix = setup_git_and_store();
+                let head = extend_good_head(&fix, "src/decision.rs", "decision");
+                let mut req = range_request(&fix, &head, "polyclave/decision");
+                req.scm_policy = ScmPolicy::SingleAccount;
+                if off {
+                    req.review_mode = Some(ReviewMode::Off);
+                }
+                let scm = RacingScm::new(EnableAnswer::Armed);
+                scm.set_head(&head);
+                *scm.state.merge_status.lock().unwrap() = Some("BLOCKED".into());
+                *scm.state.review_decision.lock().unwrap() = Some(decision.into());
+                let deps = arming_deps(&fix, scm.clone()).await;
+                let gate = run_pr_gate(&deps, req).await.unwrap();
+                let err = approve_pr_gate(&deps, &gate.id, &head, None)
+                    .await
+                    .unwrap_err();
+                let expected = if decision == "REVIEW_REQUIRED" {
+                    format!("GitHub requires an approving review on this branch; single-account cannot provide one. Turn on protected-branch mode for {}.", gate.repo_slug)
+                } else {
+                    "GitHub reports this PR is not mergeable yet (BLOCKED); approve again when it is".into()
+                };
+                assert!(matches!(err, Error::Http { status: 409, detail } if detail == expected));
+                assert!(scm.ops().is_empty());
+            }
+        }
     }
 
     #[tokio::test]

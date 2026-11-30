@@ -274,6 +274,13 @@ pub trait ScmClient: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    fn get_pr_review_decision<'a>(
+        &'a self,
+        _id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ScmError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn get_pr_state<'a>(
         &'a self,
         repo_slug: &'a str,
@@ -357,6 +364,7 @@ impl GitHubScmClient {
         path: &str,
         token: &SecretToken,
         op: &'static str,
+        forbidden_is_none: bool,
     ) -> Result<Option<T>, ScmError> {
         let url = format!("{}{}", self.config.rest_base_url, path);
         let resp = self
@@ -369,7 +377,8 @@ impl GitHubScmClient {
             .await
             .map_err(|_| ScmError::Transport { op })?;
         let status = resp.status();
-        if status == StatusCode::NOT_FOUND {
+        if status == StatusCode::NOT_FOUND || (forbidden_is_none && status == StatusCode::FORBIDDEN)
+        {
             return Ok(None);
         }
         let bytes = resp.bytes().await.map_err(|_| ScmError::Transport { op })?;
@@ -503,13 +512,50 @@ impl ScmClient for GitHubScmClient {
                 {
                     issues.push("token cannot push to repository".to_owned());
                 }
+                let protection: Option<GitHubBranchProtection> = self
+                    .rest_optional(
+                        &format!("/repos/{repo_slug}/branches/{base_branch}/protection"),
+                        &self.config.bot_token,
+                        "get_branch_protection",
+                        true,
+                    )
+                    .await?;
+                let rules: Option<Vec<GitHubBranchRule>> = self
+                    .rest_optional(
+                        &format!("/repos/{repo_slug}/rules/branches/{base_branch}"),
+                        &self.config.bot_token,
+                        "get_branch_rules",
+                        true,
+                    )
+                    .await?;
+                let classic_count = protection
+                    .as_ref()
+                    .and_then(|p| p.required_pull_request_reviews.as_ref())
+                    .map(|r| r.required_approving_review_count)
+                    .unwrap_or(0);
+                let rules_count = rules
+                    .as_ref()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r.rule_type == "pull_request")
+                    .filter_map(|r| r.parameters.as_ref())
+                    .map(|p| p.required_approving_review_count)
+                    .max()
+                    .unwrap_or(0);
+                let required_approving_review_count = classic_count.max(rules_count);
+                let approval_required = required_approving_review_count > 0;
+                let branch_protected =
+                    protection.is_some() || rules.as_ref().is_some_and(|r| !r.is_empty());
+                if approval_required {
+                    issues.push(format!("branch '{base_branch}' requires an approving review; single-account cannot provide one. Turn on protected-branch mode for {repo_slug} with a second account or a designated merger."));
+                }
                 return Ok(PreflightReport {
                     bot_login: bot.login,
                     reviewer_login: String::new(),
                     default_branch: repo.default_branch,
-                    branch_protected: false,
-                    approval_required: false,
-                    required_approving_review_count: 0,
+                    branch_protected,
+                    approval_required,
+                    required_approving_review_count,
                     squash_merge_allowed: repo.allow_squash_merge.unwrap_or(false),
                     merge_commit_allowed: repo.allow_merge_commit.unwrap_or(false),
                     rebase_merge_allowed: repo.allow_rebase_merge.unwrap_or(false),
@@ -573,7 +619,12 @@ impl ScmClient for GitHubScmClient {
 
             let prot_path = format!("/repos/{owner}/{repo}/branches/{base_branch}/protection");
             let protection: Option<GitHubBranchProtection> = self
-                .rest_optional(&prot_path, &self.config.bot_token, "get_branch_protection")
+                .rest_optional(
+                    &prot_path,
+                    &self.config.bot_token,
+                    "get_branch_protection",
+                    false,
+                )
                 .await?;
 
             let branch_protected = protection.is_some();
@@ -889,6 +940,20 @@ impl ScmClient for GitHubScmClient {
         })
     }
 
+    fn get_pr_review_decision<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, ScmError>> {
+        Box::pin(async move {
+            let data = self.graphql("query PrReviewDecision($id: ID!) { node(id: $id) { ... on PullRequest { reviewDecision } } }", serde_json::json!({"id": id}), "get_pr_review_decision").await?;
+            Ok(data
+                .get("node")
+                .and_then(|n| n.get("reviewDecision"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned))
+        })
+    }
+
     fn get_pr_state<'a>(
         &'a self,
         repo_slug: &'a str,
@@ -1100,6 +1165,13 @@ struct GitHubRequiredReviews {
     required_approving_review_count: u32,
 }
 
+#[derive(Deserialize)]
+struct GitHubBranchRule {
+    #[serde(rename = "type")]
+    rule_type: String,
+    parameters: Option<GitHubRequiredReviews>,
+}
+
 #[derive(Serialize)]
 struct CreatePullPayload<'a> {
     title: &'a str,
@@ -1196,6 +1268,9 @@ mod tests {
         allow_squash_merge: bool,
         branch_protected: bool,
         required_approvals: u32,
+        rules_approvals: Option<u32>,
+        protection_forbidden: bool,
+        rules_forbidden: bool,
         archived: bool,
         push: bool,
         allow_merge_commit: bool,
@@ -1256,6 +1331,9 @@ mod tests {
                 "/repos/{owner}/{repo}/branches/{branch}/protection",
                 get(|State(st): State<Arc<Mutex<MockGitHubState>>>| async move {
                     let guard = st.lock().unwrap();
+                    if guard.protection_forbidden {
+                        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"message": "private body"})));
+                    }
                     if !guard.branch_protected {
                         return (
                             StatusCode::NOT_FOUND,
@@ -1270,6 +1348,17 @@ mod tests {
                             }
                         })),
                     )
+                }),
+            )
+            .route(
+                "/repos/{owner}/{repo}/rules/branches/{branch}",
+                get(|State(st): State<Arc<Mutex<MockGitHubState>>>| async move {
+                    let guard = st.lock().unwrap();
+                    if guard.rules_forbidden { return (StatusCode::FORBIDDEN, Json(serde_json::json!({"message": "private body"}))); }
+                    match guard.rules_approvals {
+                        Some(count) => (StatusCode::OK, Json(serde_json::json!([{"type":"pull_request", "parameters":{"required_approving_review_count":count}}]))),
+                        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({}))),
+                    }
                 }),
             )
             .route(
@@ -1453,6 +1542,64 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn single_account_preflight_detects_protection_and_rules_and_tolerates_unknown() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "bot".into(),
+            push: true,
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        for rule in [false, true] {
+            {
+                let mut s = state.lock().unwrap();
+                s.branch_protected = !rule;
+                s.required_approvals = 1;
+                s.rules_approvals = rule.then_some(1);
+            }
+            let report = client
+                .preflight_repo("owner/repo", "main", ScmPolicy::SingleAccount)
+                .await
+                .unwrap();
+            assert!(!report.passed);
+            assert!(report.branch_protected && report.approval_required);
+            assert_eq!(report.required_approving_review_count, 1);
+            assert_eq!(report.issues, ["branch 'main' requires an approving review; single-account cannot provide one. Turn on protected-branch mode for owner/repo with a second account or a designated merger."]);
+            assert!(state.lock().unwrap().prs.is_empty());
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.branch_protected = false;
+            s.rules_approvals = None;
+            s.protection_forbidden = true;
+            s.rules_forbidden = true;
+        }
+        assert!(
+            client
+                .preflight_repo("owner/repo", "main", ScmPolicy::SingleAccount)
+                .await
+                .unwrap()
+                .passed
+        );
+        {
+            let mut s = state.lock().unwrap();
+            s.protection_forbidden = false;
+            s.rules_forbidden = false;
+        }
+        assert!(
+            client
+                .preflight_repo("owner/repo", "main", ScmPolicy::SingleAccount)
+                .await
+                .unwrap()
+                .passed
+        );
     }
 
     #[tokio::test]
