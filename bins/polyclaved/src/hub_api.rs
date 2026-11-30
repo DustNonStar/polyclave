@@ -1462,6 +1462,52 @@ impl Hub {
             }
         }
     }
+    fn effective_scm_policy(
+        &self,
+        slug: Option<&str>,
+        stored: polyclave_proto::ScmPolicy,
+        origin: &Result<
+            polyclave_hub::publish_origin::PublishTarget,
+            polyclave_hub::publish_origin::OriginRejection,
+        >,
+    ) -> Result<(polyclave_proto::ScmPolicy, Option<String>), PrGatePrepError> {
+        use polyclave_proto::{ProtectedMode, ScmPolicy};
+        if stored == ScmPolicy::LocalOnly {
+            return Ok((stored, None));
+        }
+        if stored == ScmPolicy::SingleAccount
+            && matches!(
+                origin,
+                Err(polyclave_hub::publish_origin::OriginRejection::Missing
+                    | polyclave_hub::publish_origin::OriginRejection::NotGitHub)
+            )
+        {
+            return Ok((ScmPolicy::LocalOnly, None));
+        }
+        if matches!(
+            origin,
+            Err(polyclave_hub::publish_origin::OriginRejection::Missing
+                | polyclave_hub::publish_origin::OriginRejection::NotGitHub)
+        ) {
+            return Ok((stored, None));
+        }
+        if let Some(slug) = slug {
+            if let Some(setting) = self
+                .store
+                .get_repo_scm_setting(slug)
+                .map_err(|_| PrGatePrepError::Internal)?
+            {
+                return Ok(match setting.protected_mode {
+                    Some(ProtectedMode::SecondAccount) => (ScmPolicy::Strict, None),
+                    Some(ProtectedMode::DesignatedMerger) => {
+                        (ScmPolicy::DesignatedMerger, setting.merger_login)
+                    }
+                    None => (stored, None),
+                });
+            }
+        }
+        Ok((stored, None))
+    }
     pub(crate) fn pr_gate_defaults(
         &self,
         run: &polyclave_proto::RunDto,
@@ -1478,16 +1524,14 @@ impl Hub {
             .map_err(|_| PrGatePrepError::Internal)?;
         let origin =
             polyclave_hub::publish_origin::resolve_publish_target(snapshot.as_ref(), "local/repo");
-        let effective = if stored == polyclave_proto::ScmPolicy::SingleAccount
-            && matches!(
-                origin,
-                Err(polyclave_hub::publish_origin::OriginRejection::Missing
-                    | polyclave_hub::publish_origin::OriginRejection::NotGitHub)
-            ) {
-            polyclave_proto::ScmPolicy::LocalOnly
-        } else {
-            stored
+        let origin_slug = match &origin {
+            Err(polyclave_hub::publish_origin::OriginRejection::SlugMismatch { origin_slug }) => {
+                Some(origin_slug.as_str())
+            }
+            Ok(target) => Some(target.repo_slug()),
+            _ => None,
         };
+        let (effective, merger_login) = self.effective_scm_policy(origin_slug, stored, &origin)?;
         let repo_slug = if effective == polyclave_proto::ScmPolicy::LocalOnly {
             let name = std::path::Path::new(&run.repo_cwd)
                 .file_name()
@@ -1531,6 +1575,7 @@ impl Hub {
         };
         Ok(polyclave_proto::PrGateDefaultsDto {
             scm_policy: effective,
+            merger_login,
             repo_slug,
             branch: format!("polyclave/{}", run.id),
             pr_title: run
@@ -1591,7 +1636,24 @@ impl Hub {
             .and_then(|g| g.scm_policy)
             .unwrap_or(policy.scm_policy);
         let defaults = self.pr_gate_defaults(&run, stored_policy)?;
-        let effective_policy = defaults.scm_policy;
+        let snapshot = self
+            .store
+            .run_origin_snapshot(&run.id)
+            .map_err(|_| PrGatePrepError::Internal)?;
+        let origin =
+            polyclave_hub::publish_origin::resolve_publish_target(snapshot.as_ref(), "local/repo");
+        let selected_slug = inputs
+            .repo_slug
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| existing_gate.as_ref().map(|g| g.repo_slug.as_str()))
+            .or(defaults.repo_slug.as_deref());
+        let (effective_policy, merger_login) =
+            if let Some(gate) = existing_gate.as_ref().filter(|g| g.scm_policy.is_some()) {
+                (gate.scm_policy.unwrap(), gate.merger_login.clone())
+            } else {
+                self.effective_scm_policy(selected_slug, stored_policy, &origin)?
+            };
         if effective_policy != polyclave_proto::ScmPolicy::LocalOnly
             && self
                 .store
@@ -1712,13 +1774,18 @@ impl Hub {
             .hub_session_id
             .or_else(|| Some(run.hub_session_id.clone()));
         let deps = self
-            .pr_gate_deps(effective_policy == polyclave_proto::ScmPolicy::LocalOnly)
+            .pr_gate_deps(matches!(
+                effective_policy,
+                polyclave_proto::ScmPolicy::LocalOnly
+                    | polyclave_proto::ScmPolicy::DesignatedMerger
+            ))
             .map_err(|err| match err {
                 Error::Credential => PrGatePrepError::ScmUnconfigured,
                 _ => PrGatePrepError::Internal,
             })?;
         let req = RunPrGateRequest {
             scm_policy: effective_policy,
+            merger_login,
             review_mode: Some(mode),
             max_revise_rounds: Some(policy.max_revise_rounds),
             run_id: run.id.clone(),

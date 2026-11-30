@@ -110,6 +110,7 @@ pub struct PrGateReviewerDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 pub struct PrGateDefaultsDto {
     pub scm_policy: ScmPolicy,
+    pub merger_login: Option<String>,
     pub repo_slug: Option<String>,
     pub branch: String,
     pub pr_title: String,
@@ -675,6 +676,7 @@ pub struct PrGateDto {
     pub auto_merge_armed: bool,
     pub review_mode: Option<ReviewMode>,
     pub scm_policy: Option<ScmPolicy>,
+    pub merger_login: Option<String>,
     pub reviews: Vec<PrReviewDto>,
     pub updated_at: String,
 }

@@ -805,6 +805,7 @@ impl MirrorPusher for GitMirrorPusher {
 #[derive(Clone)]
 pub struct RunPrGateRequest {
     pub scm_policy: ScmPolicy,
+    pub merger_login: Option<String>,
     pub review_mode: Option<ReviewMode>,
     pub max_revise_rounds: Option<u32>,
     pub run_id: String,
@@ -1219,6 +1220,7 @@ pub fn admit_pr_gate(
                     .to_owned(),
             ),
             Some(req.scm_policy),
+            req.merger_login.clone(),
         )
         .map_err(map_store_err)?;
 
@@ -1265,6 +1267,15 @@ pub async fn execute_admitted_pr_gate(
     req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
+    if req.scm_policy == ScmPolicy::DesignatedMerger {
+        return escalate(
+            deps,
+            &gate.id,
+            req.hub_session_id.as_deref(),
+            "designated_merger_unavailable",
+            "designated merger gates are not available yet; nothing was pushed",
+        );
+    }
     let local = req.scm_policy == ScmPolicy::LocalOnly;
     // Publish target: only the origin snapshotted at admission, and only when
     // it names exactly this GitHub repository. Checked before anything is
@@ -2999,6 +3010,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -3031,6 +3043,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -3100,6 +3113,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -3167,6 +3181,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4464,6 +4479,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4561,6 +4577,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4698,6 +4715,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4776,6 +4794,7 @@ mod tests {
             &deps,
             RunPrGateRequest {
                 scm_policy: ScmPolicy::Strict,
+                merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
@@ -4845,6 +4864,7 @@ mod tests {
     fn range_request(fix: &GitFixture, head: &str, branch: &str) -> RunPrGateRequest {
         RunPrGateRequest {
             scm_policy: ScmPolicy::Strict,
+            merger_login: None,
             review_mode: None,
             max_revise_rounds: None,
             run_id: "run1".into(),
@@ -5332,6 +5352,35 @@ mod tests {
         );
         assert!(!scm.ops().contains(&"merge"));
         assert!(!scm.ops().contains(&"enable"));
+    }
+
+    #[tokio::test]
+    async fn designated_merger_escalates_before_push_and_snapshots_login() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/merger.txt", "change");
+        let mut req = range_request(&fix, &head, "polyclave/merger");
+        req.scm_policy = ScmPolicy::DesignatedMerger;
+        req.merger_login = Some("reviewer".into());
+        req.hub_session_id = Some("hub".into());
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let pusher = Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        });
+        let mut deps = arming_deps(&fix, scm.clone()).await;
+        deps.pusher = pusher.clone();
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert_eq!(gate.scm_policy, Some(ScmPolicy::DesignatedMerger));
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().merger_login.as_deref(),
+            Some("reviewer")
+        );
+        assert!(pusher.pushed.lock().unwrap().is_empty());
+        assert!(scm.ops().is_empty());
+        let notices = fix.store.hub_messages("hub").unwrap();
+        assert!(notices
+            .iter()
+            .any(|n| n.text.contains("designated merger gates")));
     }
 
     #[tokio::test]

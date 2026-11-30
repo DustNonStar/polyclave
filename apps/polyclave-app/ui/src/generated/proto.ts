@@ -23,7 +23,7 @@ export type ReviewPolicyDto = { mode: ReviewMode, scm_policy: ScmPolicy, auto_ga
 
 export type PrGateReviewerDto = { vendor: Vendor, model: string, reasoning_effort: ReasoningEffort | null, };
 
-export type PrGateDefaultsDto = { scm_policy: ScmPolicy, repo_slug: string | null, branch: string, pr_title: string, review_mode: ReviewMode, reviewer: PrGateReviewerDto, };
+export type PrGateDefaultsDto = { scm_policy: ScmPolicy, merger_login: string | null, repo_slug: string | null, branch: string, pr_title: string, review_mode: ReviewMode, reviewer: PrGateReviewerDto, };
 
 export type MessageSource = "user" | "agent" | "host";
 
@@ -109,7 +109,7 @@ export type ReviewCoverageDto = { base_sha: string, head_sha: string, chunks: Ar
 
 export type PrReviewDto = { id: string, pr_gate_id: string, reviewer_vendor: Vendor, reviewer_model: string, reviewed_sha: string, verdict: ReviewVerdict, comments: string, coverage: ReviewCoverageDto | null, github_review_id: number | null, created_at: string, };
 
-export type PrGateDto = { id: string, run_id: string, ticket_id: string, repo_slug: string, branch: string, base_sha: string, head_sha: string, pr_number: number | null, pr_url: string | null, status: PrGateStatus, scope_violations: Array<string>, revise_rounds: number, auto_merge_armed: boolean, review_mode: ReviewMode | null, scm_policy: ScmPolicy | null, reviews: Array<PrReviewDto>, updated_at: string, };
+export type PrGateDto = { id: string, run_id: string, ticket_id: string, repo_slug: string, branch: string, base_sha: string, head_sha: string, pr_number: number | null, pr_url: string | null, status: PrGateStatus, scope_violations: Array<string>, revise_rounds: number, auto_merge_armed: boolean, review_mode: ReviewMode | null, scm_policy: ScmPolicy | null, merger_login: string | null, reviews: Array<PrReviewDto>, updated_at: string, };
 
 export type PrGateDiffDto = { gate_id: string, base_sha: string, head_sha: string, text: string, bytes: number, truncated: boolean, };
 

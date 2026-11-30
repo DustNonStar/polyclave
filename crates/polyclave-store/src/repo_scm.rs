@@ -23,7 +23,7 @@ fn setting(row: &Row<'_>) -> rusqlite::Result<RepoScmSettingDto> {
 
 impl Store {
     pub fn get_repo_scm_setting(&self, slug: &str) -> Result<Option<RepoScmSettingDto>> {
-        self.read(|db| Ok(db.query_row("SELECT repo_slug, protected_mode, merger_login, updated_at FROM repo_scm_settings WHERE repo_slug=?1", [slug], setting).optional()?))
+        self.read(|db| Ok(db.query_row("SELECT repo_slug, protected_mode, merger_login, updated_at FROM repo_scm_settings WHERE lower(repo_slug)=lower(?1)", [slug], setting).optional()?))
     }
 
     pub fn list_repo_scm_settings(&self) -> Result<Vec<RepoScmSettingDto>> {
@@ -37,10 +37,9 @@ impl Store {
     pub fn set_repo_scm_setting(&self, mut dto: RepoScmSettingDto) -> Result<RepoScmSettingDto> {
         self.write(move |db| {
             dto.updated_at = now(db)?;
+            db.execute("DELETE FROM repo_scm_settings WHERE lower(repo_slug)=lower(?1)", [&dto.repo_slug])?;
             if let Some(mode) = dto.protected_mode {
                 db.execute("INSERT INTO repo_scm_settings(repo_slug, protected_mode, merger_login, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(repo_slug) DO UPDATE SET protected_mode=excluded.protected_mode, merger_login=excluded.merger_login, updated_at=excluded.updated_at", params![dto.repo_slug, enum_value(mode)?, dto.merger_login, dto.updated_at])?;
-            } else {
-                db.execute("DELETE FROM repo_scm_settings WHERE repo_slug=?1", [&dto.repo_slug])?;
             }
             Ok(dto)
         })

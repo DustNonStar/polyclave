@@ -726,3 +726,11 @@ A merged local gate re-approved returns 200. A merged GitHub gate (`gc7d197e5`) 
 - The only remaining refusal is a repository that is still single-account in Polyclave while GitHub requires an approving review on its base branch. The preflight detects this before any push and asks the user to turn the mode on with (a) or (b).
 - Applying protection on GitHub itself is an optional, separately confirmed step, available only where the plan allows it.
 - This supersedes options (a)–(c) above. It goes into the next batch's work list.
+
+## [detail, recorded] P0 batch 4 Task 1b — neutral test literal additions
+
+Batch 3 Hard rule 1 standing authorization: added `merger_login: None` to existing request or DTO literals, and `None` to the existing store call. Previously the field/argument did not exist; assertions and expected behavior are unchanged. These tests still prove the same behavior.
+
+- `pr_gate_review_mode_round_trips` (`crates/polyclave-proto/src/lib.rs:121`).
+- `gate_preparation_uses_stored_policy_and_preserves_existing_snapshot` (`bins/polyclaved/src/hub_api/tests.rs:610`).
+- `full_pr_gate_disposable_worktree_crash_safe_automerge_and_pause_revocation`, `scope_violation_bounces_once_then_escalates_on_second_violation`, `gate_pushes_the_verified_head_sha_not_a_side_ref`, `unverified_revise_result_escalates_instead_of_reaching_review`, `out_of_scope_revise_escalates_with_a_hub_notice_and_pushes_nothing`, and `unverified_scope_bounce_result_escalates_without_push` (`crates/polyclave-hub/src/pr_gate.rs:3012` and following). The shared `range_request` test fixture also supplies `None` (`crates/polyclave-hub/src/pr_gate.rs:4866`).

@@ -126,6 +126,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
         ] {
             let gate = PrGateDto {
                 scm_policy: None,
+                merger_login: None,
                 id: "g".into(),
                 run_id: "r".into(),
                 ticket_id: "t".into(),

@@ -448,6 +448,59 @@ async fn pr_gate_defaults_route_reports_policy_origin_reviewer_and_verification(
 }
 
 #[tokio::test]
+async fn repository_override_defaults_and_local_fallback() {
+    use polyclave_proto::{ProtectedMode, RepoScmSettingDto, ScmPolicy};
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_repo_scm_setting(RepoScmSettingDto {
+            repo_slug: "Org/Repo".into(),
+            protected_mode: Some(ProtectedMode::DesignatedMerger),
+            merger_login: Some("reviewer".into()),
+            updated_at: String::new(),
+        })
+        .unwrap();
+    let app = daemon_router(&hub);
+    let response = app
+        .oneshot(authed_get(&format!("/api/runs/{run_id}/pr-gate-defaults")))
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["scm_policy"], "designated_merger");
+    assert_eq!(body["merger_login"], "reviewer");
+    let inputs = PrGateRunInputs {
+        target_id: run_id.clone(),
+        hub_session_id: None,
+        repo_slug: None,
+        branch: None,
+        head_sha: None,
+        pr_title: None,
+        pr_body: None,
+        is_high_risk: None,
+        reviewers: None,
+        review_mode: Some(ReviewMode::Off),
+    };
+    let (request, _, _) = hub.prepare_pr_gate_run(inputs).ok().unwrap();
+    assert_eq!(request.scm_policy, ScmPolicy::DesignatedMerger);
+    assert_eq!(request.merger_login.as_deref(), Some("reviewer"));
+    let missing = Err(polyclave_hub::publish_origin::OriginRejection::Missing);
+    assert_eq!(
+        hub.effective_scm_policy(Some("org/repo"), ScmPolicy::SingleAccount, &missing)
+            .ok()
+            .unwrap(),
+        (ScmPolicy::LocalOnly, None)
+    );
+    assert_eq!(
+        hub.effective_scm_policy(None, ScmPolicy::Strict, &missing)
+            .ok()
+            .unwrap(),
+        (ScmPolicy::Strict, None)
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn pr_gate_http_and_tool_accept_omitted_repo_slug() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
@@ -617,6 +670,7 @@ async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
             },
             Some("off".into()),
             Some(req.scm_policy),
+            None,
         )
         .unwrap();
     hub.store

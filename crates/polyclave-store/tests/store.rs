@@ -1762,3 +1762,21 @@ fn repo_scm_settings_round_trip_and_delete() {
     assert!(store.get_repo_scm_setting("org/repo").unwrap().is_none());
     assert!(store.list_repo_scm_settings().unwrap().is_empty());
 }
+
+#[test]
+fn repo_scm_settings_match_case_insensitively() {
+    use polyclave_proto::{ProtectedMode, RepoScmSettingDto};
+    let (_dir, store) = fixture();
+    let make = |slug: &str| RepoScmSettingDto {
+        repo_slug: slug.into(),
+        protected_mode: Some(ProtectedMode::DesignatedMerger),
+        merger_login: Some("merger".into()),
+        updated_at: String::new(),
+    };
+    store.set_repo_scm_setting(make("Org/Repo")).unwrap();
+    assert!(store.get_repo_scm_setting("org/repo").unwrap().is_some());
+    store.set_repo_scm_setting(make("org/REPO")).unwrap();
+    let rows = store.list_repo_scm_settings().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].repo_slug, "org/REPO");
+}
