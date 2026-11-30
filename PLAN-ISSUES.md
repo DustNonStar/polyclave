@@ -4,6 +4,20 @@
 
 `ticket_tool_accepts_original_budget_after_extension` in `bins/polyclaved/src/hub_api/tests.rs` previously inserted a fixture and sent an update with a mismatched repository, asserting only success. It now creates through an authorized Hub turn and replays the identical create request after extending the budget, asserting the same Ticket ID and extended limit. This directly checks the original replay property. `ticket_budget_upgrade_preserves_references_and_is_idempotent` in `crates/polyclave-store/tests/store.rs` additionally asserts that foreign keys are enabled on each reopened store; its existing reference and idempotence assertions remain.
 
+## [detail, resolved] Task 2 blocked report cannot be represented in Run evidence
+
+1. Task 2 requires the full blocked reason in Run evidence, but `RunEvidenceDto` in `crates/polyclave-proto/src/dto.rs` had no field for it and hard rule 3 restricted protocol changes to Tasks 5 and 6.
+2. The evidence interface omitted blocked reports, an overlooked design assumption.
+3. The lead authorized a Task 2 exception: add `blocked_reason: Option<String>` to `RunEvidenceDto`, populate it in `crates/polyclave-core/src/runs.rs`, and regenerate `proto.ts`; existing evidence fields retain their meaning.
+4. This resolution preserves the full stored reason and the other evidence semantics.
+
+## [detail] Task 2 evidence field conflicts with existing test restrictions
+
+1. The lead-authorized `blocked_reason: Option<String>` field must be added to `RunEvidenceDto`, but `crates/polyclave-proto/src/lib.rs:137` test `run_evidence_serializes_absent_evidence_as_null_and_empty_results` constructs the struct without that field and asserts exact JSON without it. `crates/polyclave-core/tests/recovery.rs:512,533` also constructs the struct without the field. Adding the field makes these existing test struct literals fail to compile; including the field in serialized evidence also contradicts the exact JSON assertion. Task 2 names no existing tests for changes, and hard rule 1 forbids changing them otherwise.
+2. The DTO extension necessarily changes construction and the serialized shape checked by these tests. The lead's field authorization did not name or authorize changes to the existing tests, exposing an overlooked test-contract dependency.
+3. Recommend authorizing the three existing struct literals to add `blocked_reason: None`, and the proto test's exact JSON expectation to add `"blocked_reason": null`. The test would still prove absent evidence serializes as null and results as an empty list.
+4. Stopped before implementation as required by hard rule 5. Task 2 implementation and its new tests remain undone pending that authorization.
+
 ## [detail, resolved] 2026-11-26 page review fixes, item 2 — a third existing test resolves a run of a frozen session
 
 Item 2 of `docs/superpowers/plans/2026-11-26-page-review-fixes.md` makes `Runs.resolve` throw `FrozenError` when the run's session is frozen ("before any other check"), and HTTP map it to `409`. It names exactly two existing tests that "resolve before unfreezing and must swap those two steps", with "no other change": `tests/milestone.spec.ts` (the `resolve … allow_retry` then `unfreeze` case, near line 601) and `tests/recovery.spec.ts` (near line 564, `runs.resolve(… 'allow_retry' …)` before `store.unfreezeSession`). The session rules for this work also say the only allowed change to an existing test is those two swaps.
