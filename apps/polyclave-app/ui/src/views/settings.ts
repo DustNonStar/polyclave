@@ -378,9 +378,9 @@ function repoMergeSection(api: Api): HTMLElement {
     const editor = (setting?: RepoScmSettingDto) => {
       const [slugL, slug] = textField(t('settings.repoSlug'), { value: setting?.repo_slug, placeholder: 'owner/repo', mono: true });
       if (setting) slug.readOnly = true;
-      const toggle = h('input', { type: 'checkbox' });
+      const toggle = h('input', { type: 'checkbox', style: 'width:auto;min-width:20px;height:20px;margin:0;flex:none' });
       toggle.checked = !!setting?.protected_mode;
-      const toggleL = h('label', { class: 'field-label' }, h('span', { text: t('settings.protectedBranch') }), toggle);
+      const toggleL = h('label', { class: 'field-label', style: 'display:flex;flex-direction:row;align-items:center;gap:10px;min-height:var(--touch)' }, toggle, h('span', { text: t('settings.protectedBranch') }));
       const choice = h('select', { class: 'field', 'aria-label': t('settings.mergeChoice') });
       choice.add(new Option(t('settings.chooseMode'), ''));
       const second = new Option(t('settings.secondAccount'), 'second_account');
