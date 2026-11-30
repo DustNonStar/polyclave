@@ -1179,6 +1179,11 @@ impl Hub {
             .pr_gate(gate_id)
             .map(|g| g.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly))
             .unwrap_or(false);
+        if local {
+            return self
+                .approve_local_pr_gate(gate_id, expected_sha, hub_session_id)
+                .await;
+        }
         let deps = self.pr_gate_deps(local).map_err(|err| match err {
             Error::Credential => Error::Credential,
             _ => Error::Store,
@@ -1190,6 +1195,63 @@ impl Hub {
             hub_session_id.as_deref(),
         )
         .await
+    }
+
+    /// Approves a local-only gate: the person's approval of exactly `expected_sha`
+    /// fast-forwards the Run's `polyclave/<runId>` branch in its repository to that
+    /// head. Nothing is pushed or merged; the base branch, `HEAD`, the index and the
+    /// working tree are never touched. Approving the same head again is a no-op.
+    async fn approve_local_pr_gate(
+        &self,
+        gate_id: &str,
+        expected_sha: &str,
+        hub_session_id: Option<String>,
+    ) -> HubResult<polyclave_proto::PrGateDto> {
+        use polyclave_proto::PrGateStatus;
+        let _guard = polyclave_hub::pr_gate::auto_merge_locks()
+            .lock(gate_id)
+            .await;
+        let gate = self.store.pr_gate(gate_id).map_err(|_| Error::Store)?;
+        if gate.head_sha != expected_sha {
+            return Err(Error::Policy);
+        }
+        match gate.status {
+            PrGateStatus::Merged => return Ok(gate),
+            PrGateStatus::AwaitingHumanApproval => {}
+            _ => return Err(Error::Policy),
+        }
+        let run = self.runs.get(&gate.run_id).map_err(|_| Error::Store)?;
+        let runs = self.runs.clone();
+        let head = gate.head_sha.clone();
+        blocking(move || {
+            runs.publish_result_branch(&run, &head)
+                .map(|_| ())
+                .map_err(|err| match err {
+                    polyclave_store::Error::Invalid(reason) => Error::Http {
+                        status: 409,
+                        detail: format!(
+                            "cannot move the result branch to the approved head: {reason}; nothing was changed"
+                        ),
+                    },
+                    _ => Error::Store,
+                })
+        })
+        .await?;
+        let merged = self
+            .store
+            .set_pr_gate_status(gate_id, PrGateStatus::Merged)
+            .map_err(|_| Error::Store)?;
+        if let Some(hub) = hub_session_id.as_deref() {
+            let _ = self.store.hub_enqueue(
+                hub,
+                &format!("pr_gate:{gate_id}:local_approved"),
+                &format!(
+                    "PR gate {gate_id} approved locally: branch polyclave/{} now points at {}; it is ready to merge by hand",
+                    merged.run_id, merged.head_sha
+                ),
+            );
+        }
+        Ok(merged)
     }
 
     /// Admits a PR gate synchronously (I1/I3) and runs its long lifecycle in a

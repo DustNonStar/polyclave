@@ -470,9 +470,68 @@ impl MirrorManager {
         })
     }
 
+    /// Fast-forwards the user's `refs/heads/polyclave/<runId>` to `head`, a commit
+    /// of the host mirror, for an approved local PR gate.
+    ///
+    /// The branch only ever moves forward: a branch whose tip is not an ancestor of
+    /// `head` is refused and left as it is. Nothing else in the user's repository is
+    /// touched — not the base branch, `HEAD`, the index or the working tree — because
+    /// the only write is a non-forced fetch into that one ref.
+    pub fn publish_result_branch(&self, run: &RunGit, head: &str) -> Result<PublishOutcome> {
+        self.with_repo(&run.repo, |repo| {
+            self.validate_run(run, repo)?;
+            validate_oid(head)?;
+            let commit = format!("{head}^{{commit}}");
+            if self.oid(&run.mirror, &commit)? != head {
+                return Err(GitError::Invalid("gate head is not a commit of the mirror"));
+            }
+            let dest = format!("refs/heads/polyclave/{}", run.id);
+            let current = self.ref_tip(repo, &dest)?;
+            if current.as_deref() == Some(head) {
+                return Ok(PublishOutcome::AlreadyAtHead);
+            }
+            if let Some(tip) = current.as_deref() {
+                let check = self.git(&run.mirror, ["merge-base", "--is-ancestor", tip, head])?;
+                match check.status.code() {
+                    Some(0) => {}
+                    Some(1) | Some(128) => {
+                        return Err(GitError::Invalid(
+                            "result branch has diverged from the gate head",
+                        ))
+                    }
+                    _ => return Err(GitError::Command("verify result branch ancestry")),
+                }
+            }
+            // A local fetch serves refs, not bare SHAs, so the head is exposed
+            // under a host-only ref for the duration of the fetch.
+            let staged = format!("refs/polyclave-publish/{}", run.id);
+            self.require(
+                &run.mirror,
+                ["update-ref", "--no-deref", &staged, head],
+                "stage result branch head",
+            )?;
+            let fetched = self.fetch(repo, &run.mirror, &format!("{staged}:{dest}"));
+            let _ = self.git(&run.mirror, ["update-ref", "-d", &staged]);
+            fetched?;
+            if self.ref_tip(repo, &dest)?.as_deref() != Some(head) {
+                return Err(GitError::Invalid(
+                    "result branch differs from the gate head",
+                ));
+            }
+            Ok(PublishOutcome::Moved)
+        })
+    }
+
     pub fn staging_path(&self, a: &AttemptGit) -> PathBuf {
         self.root.join("staging").join(format!("{}.git", a.name()))
     }
+}
+
+/// What [`MirrorManager::publish_result_branch`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublishOutcome {
+    Moved,
+    AlreadyAtHead,
 }
 
 #[derive(Debug, Eq, PartialEq, serde::Serialize)]

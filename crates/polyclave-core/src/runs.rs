@@ -672,6 +672,22 @@ impl RunManager {
         })
     }
 
+    /// Fast-forwards the Run's `polyclave/<runId>` branch in its repository to
+    /// `head` (see [`MirrorManager::publish_result_branch`]).
+    pub fn publish_result_branch(
+        &self,
+        run: &RunDto,
+        head: &str,
+    ) -> Result<crate::mirror::PublishOutcome> {
+        let attempt = self.attempt_git(run, 1)?;
+        self.git
+            .publish_result_branch(&attempt.run, head)
+            .map_err(|error| match error {
+                crate::GitError::Invalid(reason) => Error::Invalid(reason),
+                _ => Error::Invalid("host could not publish the result branch"),
+            })
+    }
+
     pub fn resolve(&self, id: &str, decision: Resolution, note: &str) -> Result<RunDto> {
         self.resolve_seen(id, decision, note, None)
     }

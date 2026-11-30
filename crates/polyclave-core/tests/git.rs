@@ -504,3 +504,65 @@ fn disposable_review_worktree_isolates_writes_and_cleans_up_on_error_and_panic()
     let wt_list = git(&run.mirror, &["worktree", "list", "--porcelain"]);
     assert_eq!(wt_list.matches("worktree ").count(), 1);
 }
+
+#[test]
+fn local_gate_approval_fast_forwards_only_the_result_branch() {
+    use polyclave_core::mirror::PublishOutcome;
+    let (_tmp, repo, m) = fixture();
+    let a = AttemptGit {
+        run: m.admit(&repo, ID, "main").unwrap(),
+        number: 1,
+    };
+    let w = m.prepare_attempt(&a).unwrap();
+    std::fs::write(w.cwd.join("one.txt"), "one").unwrap();
+    git(&w.cwd, &["add", "one.txt"]);
+    let first = commit(&w.cwd, "one", Some(ID));
+    push(&w.cwd, &a.full_ref());
+    assert!(matches!(m.reconcile(&a), BranchCheck::Present { .. }));
+    m.sync_done(&a, &first).unwrap();
+    let branch = format!("polyclave/{ID}");
+    assert_eq!(git(&repo, &["rev-parse", &branch]), first);
+
+    // A later verified head (a revision) on top of the first result.
+    std::fs::write(w.cwd.join("two.txt"), "two").unwrap();
+    git(&w.cwd, &["add", "two.txt"]);
+    let second = commit(&w.cwd, "two", Some(ID));
+    push(&w.cwd, &a.full_ref());
+    assert!(matches!(m.reconcile(&a), BranchCheck::Present { .. }));
+
+    // The user's own state, which approval must never touch.
+    std::fs::write(repo.join("scratch.txt"), "uncommitted").unwrap();
+    let main_before = git(&repo, &["rev-parse", "main"]);
+    let head_before = git(&repo, &["symbolic-ref", "HEAD"]);
+    let status_before = git(&repo, &["status", "--porcelain"]);
+
+    assert_eq!(
+        m.publish_result_branch(&a.run, &second).unwrap(),
+        PublishOutcome::Moved
+    );
+    assert_eq!(git(&repo, &["rev-parse", &branch]), second);
+    assert_eq!(
+        m.publish_result_branch(&a.run, &second).unwrap(),
+        PublishOutcome::AlreadyAtHead,
+        "approving the same head again is a no-op"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(git(&repo, &["symbolic-ref", "HEAD"]), head_before);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), status_before);
+
+    // A branch moved elsewhere by the user is never rewound or forced.
+    let elsewhere = commit(&repo, "user work", None);
+    git(&repo, &["branch", "-f", &branch, &elsewhere]);
+    git(&repo, &["reset", "--soft", &main_before]);
+    let err = m.publish_result_branch(&a.run, &second).unwrap_err();
+    assert!(
+        matches!(err, GitError::Invalid(reason) if reason.contains("diverged")),
+        "{err:?}"
+    );
+    assert_eq!(git(&repo, &["rev-parse", &branch]), elsewhere);
+
+    // A head the mirror does not hold is refused outright.
+    git(&repo, &["branch", "-f", &branch, &second]);
+    assert!(m.publish_result_branch(&a.run, &elsewhere).is_err());
+    assert_eq!(git(&repo, &["rev-parse", &branch]), second);
+}

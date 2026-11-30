@@ -1942,7 +1942,9 @@ pub async fn approve_pr_gate(
     if waiting.scm_policy == Some(ScmPolicy::LocalOnly) {
         return Err(Error::Http {
             status: 409,
-            detail: "local gate approval is not available yet".into(),
+            detail:
+                "a local gate is approved by the host daemon, which fast-forwards its result branch"
+                    .into(),
         });
     }
     if deps.store.pause_state().map_err(map_store_err)?.paused {
@@ -5357,7 +5359,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, Error::Http { status: 409, detail } if detail == "local gate approval is not available yet")
+            matches!(err, Error::Http { status: 409, detail } if detail == "a local gate is approved by the host daemon, which fast-forwards its result branch")
         );
         assert!(scm.ops().is_empty());
     }

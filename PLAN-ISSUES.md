@@ -622,3 +622,22 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 # Task 3a — authorized local-only test change (detail)
 
 `local_only_gate_is_snapshotted_and_escalates_before_scm` (`crates/polyclave-hub/src/pr_gate.rs`) previously expected the interim `local_only_unavailable` escalation. It now expects a locally reviewed gate awaiting human approval with no SCM calls or PR, and uses `src/local.txt` to satisfy the unchanged scope mandate. The test still verifies the snapshotted local-only policy and that no SCM operation occurs; the new expectation covers its replacement local flow. The user explicitly authorized this change for Part 3a.
+
+## [detail, resolved] P0 batch 3 Part 3b — written by the lead
+
+1. **What happened.**
+   - Two whole-Task Runs for Task 3 stopped without changing any code.
+   - After the split, Part 3a was implemented.
+   - The Part 3b Run then stopped with "could not complete Part 3b in this turn", naming no conflict.
+2. **Why.** The approval needs `MirrorManager`, which belongs to `polyclave-core`. The gate's approval function lives in `polyclave-hub` and has no `MirrorManager` handle.
+3. **Decision.** The lead wrote Part 3b on the 3a branch:
+   - `MirrorManager::publish_result_branch` stages the head under a host-only ref in the mirror and fetches it into `refs/heads/polyclave/<runId>` without `+`.
+     - It refuses a diverged branch, or a head the mirror does not hold.
+     - Re-approving the same head is a no-op.
+     - It touches nothing else in the user's repository.
+   - `RunManager::publish_result_branch` and the daemon's `Hub::approve_pr_gate` handle local gates before any SCM dependency is needed.
+   - The gate becomes `Merged`, and a Hub notice says that the branch is ready to merge by hand.
+   - `polyclave_hub::pr_gate::approve_pr_gate` keeps refusing local gates with a 409 that names the daemon path. The Part 3a test `local_only_gate_is_snapshotted_and_escalates_before_scm` now asserts that new message; its other assertions are unchanged.
+4. **Tests.**
+   - `crates/polyclave-core/tests/git.rs` `local_gate_approval_fast_forwards_only_the_result_branch`
+   - `bins/polyclaved/src/hub_api/tests.rs` `local_gate_approval_moves_only_the_result_branch_and_is_idempotent`

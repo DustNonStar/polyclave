@@ -5596,3 +5596,94 @@ async fn removed_cua_routes_return_not_found() {
         );
     }
 }
+
+#[tokio::test]
+async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base_sha, head_sha) = setup_git_run_fixture(dir.path(), &hub);
+    let snapshot_run_id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE run_publish_origins SET urls_json = '[]', push_urls_json = '[]' WHERE run_id = ?1",
+                [&snapshot_run_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (req, deps, _) = hub
+        .prepare_pr_gate_run(PrGateRunInputs {
+            target_id: run_id.clone(),
+            hub_session_id: Some("hub".into()),
+            repo_slug: None,
+            branch: None,
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: Some(ReviewMode::Off),
+        })
+        .ok()
+        .unwrap();
+    assert_eq!(req.scm_policy, polyclave_proto::ScmPolicy::LocalOnly);
+    let gate = hub.start_pr_gate_async(deps, req).await.unwrap();
+    hub.wait_pr_gate(&gate.id).await;
+    let gate = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        gate.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(gate.head_sha, head_sha);
+
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    let branch = format!("refs/heads/polyclave/{run_id}");
+    std::fs::write(repo.join("scratch.txt"), "uncommitted").unwrap();
+    let main_before = git_cmd(&repo, &["rev-parse", "main"]);
+    let head_before = git_cmd(&repo, &["symbolic-ref", "HEAD"]);
+    let status_before = git_cmd(&repo, &["status", "--porcelain"]);
+
+    // A stale SHA is never approved.
+    assert!(hub
+        .approve_pr_gate(&gate.id, &base_sha, None)
+        .await
+        .is_err());
+
+    // The user moved the branch to their own work: refused, nothing changes.
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "user work"]);
+    let user_work = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["reset", "--soft", &main_before]);
+    git_cmd(&repo, &["update-ref", &branch, &user_work]);
+    let err = hub
+        .approve_pr_gate(&gate.id, &head_sha, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Http { status: 409, detail } if detail.contains("diverged")),
+        "{err:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", &branch]), user_work);
+    assert_eq!(
+        hub.store.pr_gate(&gate.id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Back at the base: approval fast-forwards the branch to the head.
+    git_cmd(&repo, &["update-ref", &branch, &base_sha]);
+    let merged = hub
+        .approve_pr_gate(&gate.id, &head_sha, Some("hub".into()))
+        .await
+        .unwrap();
+    assert_eq!(merged.status, polyclave_proto::PrGateStatus::Merged);
+    assert_eq!(git_cmd(&repo, &["rev-parse", &branch]), head_sha);
+    let again = hub
+        .approve_pr_gate(&gate.id, &head_sha, None)
+        .await
+        .unwrap();
+    assert_eq!(again.status, polyclave_proto::PrGateStatus::Merged);
+
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(git_cmd(&repo, &["symbolic-ref", "HEAD"]), head_before);
+    assert_eq!(git_cmd(&repo, &["status", "--porcelain"]), status_before);
+    hub.close().await;
+}
