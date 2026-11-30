@@ -199,6 +199,8 @@ async fn review_policy(State(hub): State<Hub>) -> Reply {
 #[serde(deny_unknown_fields)]
 struct ReviewPolicyBody {
     #[serde(default)]
+    auto_gate_on_done: bool,
+    #[serde(default)]
     scm_policy: polyclave_proto::ScmPolicy,
     mode: ReviewMode,
     blind_seats: Vec<RolePresetDto>,
@@ -220,11 +222,12 @@ async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolic
     }
     let policy = run_blocking(move || {
         hub.store
-            .set_review_policy(
+            .set_review_policy_with_auto_gate(
                 body.mode,
                 body.blind_seats,
                 body.max_revise_rounds.unwrap_or(3),
                 body.scm_policy,
+                body.auto_gate_on_done,
             )
             .map_err(HttpError::from)
     })

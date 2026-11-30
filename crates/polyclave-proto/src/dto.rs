@@ -76,6 +76,8 @@ pub struct ReviewPolicyDto {
     pub mode: ReviewMode,
     #[serde(default)]
     pub scm_policy: ScmPolicy,
+    #[serde(default)]
+    pub auto_gate_on_done: bool,
     pub blind_seats: Vec<RolePresetDto>,
     #[serde(default = "default_max_revise_rounds")]
     pub max_revise_rounds: u32,

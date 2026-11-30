@@ -15,7 +15,7 @@ export type ScmPolicy = "single_account" | "strict" | "local_only";
 
 export type RolePresetDto = { role: AgentRole, vendor: Vendor, model: string | null, reasoning_effort: ReasoningEffort | null, updated_at: string, };
 
-export type ReviewPolicyDto = { mode: ReviewMode, scm_policy: ScmPolicy, blind_seats: Array<RolePresetDto>, max_revise_rounds: number, updated_at: string, };
+export type ReviewPolicyDto = { mode: ReviewMode, scm_policy: ScmPolicy, auto_gate_on_done: boolean, blind_seats: Array<RolePresetDto>, max_revise_rounds: number, updated_at: string, };
 
 export type PrGateReviewerDto = { vendor: Vendor, model: string, reasoning_effort: ReasoningEffort | null, };
 

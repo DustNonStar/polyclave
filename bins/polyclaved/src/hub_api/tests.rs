@@ -307,6 +307,35 @@ async fn role_settings_http_auth_roundtrip_and_validation() {
 }
 
 #[tokio::test]
+async fn review_policy_http_round_trips_auto_gate() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let path = "/api/settings/review-policy";
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(path)
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", "Bearer test-only")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"mode":"off", "blind_seats":[], "auto_gate_on_done":true}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app.oneshot(authed_get(path)).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["auto_gate_on_done"], true);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn review_policy_http_defaults_scm_policy_and_rejects_unknown_values() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);
@@ -1400,6 +1429,118 @@ fn setup_git_run_fixture(dir: &FsPath, hub: &Hub) -> (String, String, String) {
         })
         .unwrap();
     (run_id, base_sha, head_sha)
+}
+
+fn gate_offer_counts(hub: &Hub, run_id: &str) -> (i64, i64) {
+    let id = run_id.to_owned();
+    hub.store
+        .read(move |db| {
+            let messages = db.query_row(
+                "SELECT COUNT(*) FROM hub_input_requests WHERE request_id=?1",
+                [format!("pr_gate_offer:{id}")],
+                |r| r.get(0),
+            )?;
+            let gates = db.query_row(
+                "SELECT COUNT(*) FROM pr_gates WHERE run_id=?1",
+                [&id],
+                |r| r.get(0),
+            )?;
+            Ok((messages, gates))
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn done_gate_offer_is_idempotent_and_disabled_by_default() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.offer_pr_gate_for_done(&run_id).await;
+    hub.offer_pr_gate_for_done(&run_id).await;
+    hub.recover_pr_gate_offers().await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    let id = run_id.clone();
+    let text: String = hub.store.read(move |db| Ok(db.query_row("SELECT m.text FROM messages m JOIN hub_input_requests i ON i.message_id=m.id WHERE i.request_id=?1", [format!("pr_gate_offer:{id}")], |r| r.get(0))?)).unwrap();
+    assert_eq!(text, format!("Run {run_id} is done and verified; a PR gate can be opened with the default review (daily_heterogeneous, single_account)"));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn unverified_done_run_has_no_gate_offer() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE results SET accepted=0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    hub.offer_pr_gate_for_done(&run_id).await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (0, 0));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn automatic_gate_starts_once_across_recovery() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            true,
+        )
+        .unwrap();
+    hub.offer_pr_gate_for_done(&run_id).await;
+    hub.offer_pr_gate_for_done(&run_id).await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 1));
+    let store = hub.store.clone();
+    let runs = hub.runs.clone();
+    let runner = hub.runner.clone();
+    hub.close().await;
+    let (stream, _) = broadcast::channel(64);
+    let restarted = Hub::new(
+        store,
+        runs,
+        runner,
+        "restart".into(),
+        dir.path().to_path_buf(),
+        stream,
+    )
+    .await
+    .unwrap();
+    restarted.recover_pr_gate_offers().await;
+    assert_eq!(gate_offer_counts(&restarted, &run_id), (1, 1));
+    restarted.close().await;
+}
+
+#[tokio::test]
+async fn strict_missing_origin_offers_explanation_and_never_auto_starts() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::Strict,
+            true,
+        )
+        .unwrap();
+    let id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute("DELETE FROM run_publish_origins WHERE run_id=?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    hub.offer_pr_gate_for_done(&run_id).await;
+    hub.recover_pr_gate_offers().await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    let text: String = hub.store.read(move |db| Ok(db.query_row("SELECT m.text FROM messages m JOIN hub_input_requests i ON i.message_id=m.id WHERE i.request_id=?1", [format!("pr_gate_offer:{run_id}")], |r| r.get(0))?)).unwrap();
+    assert!(text.contains("strict policy needs a GitHub origin"));
+    hub.close().await;
 }
 
 #[tokio::test]

@@ -131,6 +131,7 @@ struct Lifecycle {
     mesh_probe: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     evolution_sched: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     pr_gate_tasks: tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>,
+    gate_offers: tokio::sync::Mutex<()>,
 }
 
 struct OneShotCliModelProvider {
@@ -757,6 +758,12 @@ impl Hub {
                 .with_graceful_shutdown(async move { shutdown.wait().await })
                 .await
         }));
+        let completion_hub = hub.clone();
+        let runtime = tokio::runtime::Handle::current();
+        hub.runner.set_completion_sink(Some(Arc::new(move |id| {
+            let hub = completion_hub.clone();
+            runtime.spawn(async move { hub.offer_pr_gate_for_done(&id).await });
+        })));
         Ok(hub)
     }
     pub fn is_closed(&self) -> bool {
@@ -834,14 +841,14 @@ impl Hub {
         .await
         .ok()
         .flatten();
-        let Some(client) = creds else {
-            return;
-        };
-        let scm: Arc<dyn ScmClient> = Arc::new(client);
-        // Startup reconciliation: any auto-merge whose remote outcome was never
-        // confirmed is settled against GitHub concurrently with early requests.
-        let _ = self.reconcile_auto_merge(scm.clone()).await;
-        self.start_scm_observer(scm, Duration::from_secs(30)).await;
+        if let Some(client) = creds {
+            let scm: Arc<dyn ScmClient> = Arc::new(client);
+            // Startup reconciliation: any auto-merge whose remote outcome was never
+            // confirmed is settled against GitHub concurrently with early requests.
+            let _ = self.reconcile_auto_merge(scm.clone()).await;
+            self.start_scm_observer(scm, Duration::from_secs(30)).await;
+        }
+        self.recover_pr_gate_offers().await;
     }
     pub async fn start_notification_dispatcher(&self) {
         let mut slot = self.lifecycle.notifier.lock().await;
@@ -1228,6 +1235,15 @@ impl Hub {
         deps: PrGateDeps,
         req: RunPrGateRequest,
     ) -> HubResult<PrGateDto> {
+        let _guard = self.lifecycle.gate_offers.lock().await;
+        self.start_pr_gate_locked(deps, req).await
+    }
+
+    async fn start_pr_gate_locked(
+        &self,
+        deps: PrGateDeps,
+        req: RunPrGateRequest,
+    ) -> HubResult<PrGateDto> {
         let store = deps.store.clone();
         let req_for_admit = req.clone();
         let (gate, selected_reviewers) =
@@ -1291,6 +1307,92 @@ impl Hub {
         match self.scm() {
             Some(scm) => pr_gate_pause_all(&self.store, scm.as_ref(), reason).await,
             None => pr_gate_pause_all(&self.store, &LocalOnlyScm, reason).await,
+        }
+    }
+    async fn recover_pr_gate_offers(&self) {
+        let ids = self
+            .store
+            .read(|db| {
+                let mut stmt = db.prepare("SELECT id FROM runs WHERE status='done'")?;
+                let ids = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(ids)
+            })
+            .unwrap_or_default();
+        for id in ids {
+            self.offer_pr_gate_for_done(&id).await;
+        }
+    }
+
+    async fn offer_pr_gate_for_done(&self, id: &str) {
+        let _guard = self.lifecycle.gate_offers.lock().await;
+        if self.is_closed() {
+            return;
+        }
+        let Ok(run) = self.runs.get(id) else {
+            return;
+        };
+        if run.status != polyclave_proto::RunStatus::Done {
+            return;
+        }
+        let run_id = id.to_owned();
+        let has_gate = self
+            .store
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pr_gates WHERE run_id=?1)",
+                    [run_id],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap_or(true);
+        if has_gate {
+            return;
+        }
+        let Ok(policy) = self.store.get_review_policy() else {
+            return;
+        };
+        let Ok(defaults) = self.pr_gate_defaults(&run, policy.scm_policy) else {
+            return;
+        };
+        let mode = serde_json::to_value(defaults.review_mode)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let scm = serde_json::to_value(defaults.scm_policy)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let text = if defaults.repo_slug.is_none() {
+            format!("Run {id} is done and verified; the strict policy needs a GitHub origin")
+        } else {
+            format!("Run {id} is done and verified; a PR gate can be opened with the default review ({mode}, {scm})")
+        };
+        if self
+            .store
+            .hub_enqueue(&run.hub_session_id, &format!("pr_gate_offer:{id}"), &text)
+            .is_ok()
+        {
+            self.kick(run.hub_session_id.clone());
+        }
+        if !policy.auto_gate_on_done || defaults.repo_slug.is_none() {
+            return;
+        }
+        let inputs = PrGateRunInputs {
+            target_id: id.to_owned(),
+            hub_session_id: None,
+            repo_slug: None,
+            branch: None,
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: None,
+        };
+        if let Ok((req, deps, _)) = self.prepare_pr_gate_run(inputs) {
+            let _ = self.start_pr_gate_locked(deps, req).await;
         }
     }
     pub(crate) fn pr_gate_defaults(
@@ -1570,6 +1672,7 @@ impl Hub {
         Ok((req, deps, run))
     }
     pub async fn close(&self) {
+        self.runner.set_completion_sink(None);
         self.lifecycle.shutdown.cancel();
         if let Some((tx, handle)) = self.lifecycle.observer.lock().await.take() {
             let _ = tx.send(true);

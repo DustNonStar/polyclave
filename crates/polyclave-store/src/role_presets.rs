@@ -27,6 +27,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 3",
     )?;
     ensure_column(db, "review_policy", "scm_policy", "TEXT")?;
+    ensure_column(db, "review_policy", "auto_gate_on_done", "INTEGER")?;
     ensure_column(db, "runs", "reasoning_effort", "TEXT")?;
     Ok(())
 }
@@ -103,10 +104,11 @@ impl Store {
         self.read(|db| {
             let policy = db
                 .query_row(
-                    "SELECT mode, blind_seats_json, max_revise_rounds, updated_at, scm_policy FROM review_policy WHERE id=1",
+                    "SELECT mode, blind_seats_json, max_revise_rounds, updated_at, scm_policy, auto_gate_on_done FROM review_policy WHERE id=1",
                     [],
                     |row| {
                         Ok(ReviewPolicyDto {
+                            auto_gate_on_done: row.get::<_, Option<bool>>(5)?.unwrap_or(false),
                             mode: decode_enum(&row.get::<_, String>(0)?)?,
                             blind_seats: parse_json(row.get(1)?, 1)?,
                             max_revise_rounds: row.get(2)?,
@@ -117,6 +119,7 @@ impl Store {
                 )
                 .optional()?;
             Ok(policy.unwrap_or_else(|| ReviewPolicyDto {
+                auto_gate_on_done: false,
                 mode: ReviewMode::DailyHeterogeneous,
                 scm_policy: ScmPolicy::default(),
                 blind_seats: Vec::new(),
@@ -134,6 +137,23 @@ impl Store {
         max_revise_rounds: u32,
         scm_policy: ScmPolicy,
     ) -> Result<ReviewPolicyDto> {
+        self.set_review_policy_with_auto_gate(
+            mode,
+            blind_seats,
+            max_revise_rounds,
+            scm_policy,
+            false,
+        )
+    }
+
+    pub fn set_review_policy_with_auto_gate(
+        &self,
+        mode: ReviewMode,
+        blind_seats: Vec<RolePresetDto>,
+        max_revise_rounds: u32,
+        scm_policy: ScmPolicy,
+        auto_gate_on_done: bool,
+    ) -> Result<ReviewPolicyDto> {
         if !(1..=10).contains(&max_revise_rounds) {
             return Err(Error::Invalid("max_revise_rounds must be between 1 and 10"));
         }
@@ -143,21 +163,24 @@ impl Store {
         self.write(move |db| {
             let updated_at = now(db)?;
             db.execute(
-                "INSERT INTO review_policy(id, mode, blind_seats_json, max_revise_rounds, updated_at, scm_policy)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO review_policy(id, mode, blind_seats_json, max_revise_rounds, updated_at, scm_policy, auto_gate_on_done)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET mode=excluded.mode,
                     blind_seats_json=excluded.blind_seats_json,
                     max_revise_rounds=excluded.max_revise_rounds,
-                    updated_at=excluded.updated_at, scm_policy=excluded.scm_policy",
+                    updated_at=excluded.updated_at, scm_policy=excluded.scm_policy,
+                    auto_gate_on_done=excluded.auto_gate_on_done",
                 params![
                     enum_value(mode)?,
                     serde_json::to_string(&blind_seats)?,
                     max_revise_rounds,
                     updated_at,
-                    enum_value(scm_policy)?
+                    enum_value(scm_policy)?,
+                    auto_gate_on_done
                 ],
             )?;
             Ok(ReviewPolicyDto {
+                auto_gate_on_done,
                 mode,
                 scm_policy,
                 blind_seats,
@@ -184,6 +207,24 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::Xhigh),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn auto_gate_policy_round_trips_and_null_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger.db")).unwrap();
+        assert!(!store.get_review_policy().unwrap().auto_gate_on_done);
+        store
+            .set_review_policy_with_auto_gate(ReviewMode::Off, vec![], 3, ScmPolicy::Strict, true)
+            .unwrap();
+        assert!(store.get_review_policy().unwrap().auto_gate_on_done);
+        store
+            .write(|db| {
+                db.execute("UPDATE review_policy SET auto_gate_on_done=NULL", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.get_review_policy().unwrap().auto_gate_on_done);
     }
 
     #[test]

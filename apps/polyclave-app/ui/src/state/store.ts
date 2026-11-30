@@ -22,7 +22,7 @@ export const S = {
   tickets: [] as TicketIntent[],
   profiles: [] as Profile[],
   rolePresets: [] as RolePresetDto[],
-  reviewPolicy: { scm_policy: 'single_account', mode: 'daily_heterogeneous', blind_seats: [], max_revise_rounds: 3, updated_at: '' } as ReviewPolicyDto,
+  reviewPolicy: { auto_gate_on_done: false, scm_policy: 'single_account', mode: 'daily_heterogeneous', blind_seats: [], max_revise_rounds: 3, updated_at: '' } as ReviewPolicyDto,
   usage: [] as ProviderUsage[],
   memory: [] as MemoryItemDto[],
   messages: [] as HubMessage[],

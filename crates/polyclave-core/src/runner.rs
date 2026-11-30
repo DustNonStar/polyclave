@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 type Active = HashMap<String, Arc<AtomicBool>>;
 type EventSink = dyn Fn(&str, AgentEvent) + Send + Sync;
+type CompletionSink = dyn Fn(String) + Send + Sync;
 #[derive(Clone)]
 pub struct TurnRunner {
     pub runs: RunManager,
@@ -43,6 +44,7 @@ pub struct TurnRunner {
     active: Arc<Mutex<Active>>,
     idle: Arc<Condvar>,
     events: Arc<EventSink>,
+    completion: Arc<Mutex<Option<Arc<CompletionSink>>>>,
 }
 
 pub struct RunnerConfig {
@@ -92,7 +94,12 @@ impl TurnRunner {
             active: Arc::new(Mutex::new(HashMap::new())),
             idle: Arc::new(Condvar::new()),
             events: Arc::new(events),
+            completion: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn set_completion_sink(&self, sink: Option<Arc<CompletionSink>>) {
+        *self.completion.lock().unwrap() = sink;
     }
 
     /// Waits up to `timeout` for all active Worker turn threads to exit and settle.
@@ -686,6 +693,12 @@ impl TurnRunner {
         if let (Some(work), Some(run)) = (work, &run) {
             if let Some(sha) = run.result_sha.as_deref() {
                 self.runs.sync_verified(&work.id, sha)?;
+            }
+            if run.status == RunStatus::Done {
+                let sink = self.completion.lock().unwrap().clone();
+                if let Some(sink) = sink {
+                    sink(run.id.clone());
+                }
             }
         }
         run.ok_or(Error::NotFound)
