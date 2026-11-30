@@ -6,7 +6,7 @@ import type {
   ClientKind, CommunityDraftDto, CouncilDto, CouncilLevel, EvolutionSuggestionDto,
   JsonValue, LocalSkillDto, MemoryItemDto, MemoryKind, MeshNodeDto, MeshNodeLimitDto, NotificationChannelDto,
   NotificationChannelKind, PairedDeviceDto, PairingTicketDto, PauseStateDto, PlanningPreference,
-  PrGateDto, RunDto, RunEvidenceDto, SessionDto, Vendor, RolePresetDto, ReviewPolicyDto, ReviewMode,
+  PrGateDefaultsDto, PrGateDto, RunDto, RunEvidenceDto, SessionDto, Vendor, RolePresetDto, ReviewPolicyDto, ReviewMode,
 } from '../generated/proto.js';
 
 export interface Profile { id: string; display_name: string; kind: string; models: string[] }
@@ -77,6 +77,7 @@ export function api(connection: () => Connection | null) {
     }) => call<CouncilDto>('/api/councils', body),
     resolveCouncil: (id: string, chosen_label: string, decision_note?: string | null) =>
       call<CouncilDto>('/api/councils/' + enc(id) + '/resolve', { chosen_label, decision_note: decision_note || null }),
+    prGateDefaults: (id: string) => call<PrGateDefaultsDto>(r(id) + '/pr-gate-defaults'),
     prGates: () => call<PrGateDto[]>('/api/pr-gates'),
     prGate: (id: string) => call<PrGateDto>('/api/pr-gates/' + enc(id)),
     prGateDiff: (id: string) => call<PrGateDiffDto>('/api/pr-gates/' + enc(id) + '/diff'),

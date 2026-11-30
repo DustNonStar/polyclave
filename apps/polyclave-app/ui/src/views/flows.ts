@@ -1,7 +1,7 @@
 // Dialog flows that create durable records. Each one shows the exact data and saves only on explicit confirmation.
 import { t } from '../i18n.js';
 import type { Api } from '../api/client.js';
-import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDto, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
+import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDefaultsDto, PrGateDto, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
 import { S, selectedSession } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, h } from './elements.js';
@@ -176,16 +176,26 @@ export function tokenDialog(act: Actions): void {
 // the reviewer is chosen again here, because a re-run without one falls back
 // to repository defaults that rarely hold a heterogeneous reviewer.
 export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto): void {
+  if (rerun) { showPrGateDialog(api, act, run, rerun); return; }
+  void api.prGateDefaults(run.id).then(
+    defaults => showPrGateDialog(api, act, run, undefined, defaults),
+    () => showPrGateDialog(api, act, run),
+  );
+}
+
+function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto, defaults?: PrGateDefaultsDto): void {
   const defaultReviewer: Vendor = run.vendor === 'claude' ? 'codex' : 'claude';
   const preset = S.rolePresets.find(p => p.role === 'reviewer');
-  let selectedMode: ReviewMode = S.reviewPolicy.mode ?? 'daily_heterogeneous';
-  let reviewerVendor: Vendor = preset?.vendor ?? defaultReviewer;
-  let reviewerEffort: string = preset?.reasoning_effort ?? 'default';
+  let selectedMode: ReviewMode = defaults?.review_mode ?? S.reviewPolicy.mode ?? 'daily_heterogeneous';
+  let reviewerVendor: Vendor = defaults?.reviewer.vendor ?? preset?.vendor ?? defaultReviewer;
+  let reviewerEffort: string = defaults ? (defaults.reviewer.reasoning_effort ?? 'default') : (preset?.reasoning_effort ?? 'default');
   let modelEdited = false;
-  const [slugL, slug] = textField(t('flows.gitHubRepositoryOwnerRepo'), { placeholder: 'owner/repo', value: rerun?.repo_slug, mono: true });
-  const [branchL, branch] = textField(t('flows.pRBranch'), { value: rerun?.branch ?? 'polyclave/' + run.id, mono: true });
-  const [titleL, title] = textField(t('flows.pRTitle'), { value: (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
-  const [modelL, model] = textField(t('flows.reviewerModel'), { value: preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
+  const [slugL, slug] = textField(t('flows.gitHubRepositoryOwnerRepo'), { placeholder: 'owner/repo', value: defaults?.repo_slug ?? rerun?.repo_slug, mono: true, hint: defaults && defaults.scm_policy !== 'local_only' && defaults.repo_slug === null ? t('flows.githubOriginMissing') : undefined });
+  const localOnly = defaults?.scm_policy === 'local_only';
+  slug.readOnly = localOnly;
+  const [branchL, branch] = textField(t('flows.pRBranch'), { value: defaults?.branch ?? rerun?.branch ?? 'polyclave/' + run.id, mono: true });
+  const [titleL, title] = textField(t('flows.pRTitle'), { value: defaults?.pr_title ?? (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
+  const [modelL, model] = textField(t('flows.reviewerModel'), { value: defaults?.reviewer.model ?? preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
   model.addEventListener('input', () => { modelEdited = true; });
   const revSeg = segmented(
     t('flows.reviewerVendor'),
@@ -237,13 +247,13 @@ export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: Pr
   const err = errorLine();
   const go = button([icon('review'), rerun ? t('flows.runPRGate') : t('flows.openPRGate')], () => {
     const repoSlug = slug.value.trim();
-    if (!/^[^/\s]+\/[^/\s]+$/.test(repoSlug)) { err.textContent = t('flows.enterRepositoryAsOwnerRepo'); return; }
+    if (!localOnly && !/^[^/\s]+\/[^/\s]+$/.test(repoSlug)) { err.textContent = t('flows.enterRepositoryAsOwnerRepo'); return; }
     go.disabled = true;
     const usesConfiguredBlindSeats =
       (selectedMode === 'token_saver_blind' || selectedMode === 'milestone_cross_review') &&
       S.reviewPolicy.blind_seats.length > 0;
     const payload: Record<string, unknown> = {
-      repo_slug: repoSlug,
+      ...(!localOnly ? { repo_slug: repoSlug } : {}),
       branch: branch.value.trim() || undefined,
       pr_title: title.value.trim() || undefined,
       review_mode: selectedMode,
