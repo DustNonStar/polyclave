@@ -711,6 +711,23 @@ fn github_client_from_credentials(
     GitHubScmClient::new(GitHubConfig::new(SecretToken::new(bot), reviewer)).ok()
 }
 
+fn local_repo_slug(repo_cwd: &str) -> String {
+    let name: String = std::path::Path::new(repo_cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repository")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("local/{name}")
+}
+
 impl Hub {
     pub async fn new(
         store: Store,
@@ -1533,20 +1550,7 @@ impl Hub {
         };
         let (effective, merger_login) = self.effective_scm_policy(origin_slug, stored, &origin)?;
         let repo_slug = if effective == polyclave_proto::ScmPolicy::LocalOnly {
-            let name = std::path::Path::new(&run.repo_cwd)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("repository")
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect::<String>();
-            Some(format!("local/{name}"))
+            Some(local_repo_slug(&run.repo_cwd))
         } else {
             match origin {
                 Err(polyclave_hub::publish_origin::OriginRejection::SlugMismatch {
@@ -1664,7 +1668,10 @@ impl Hub {
             return Err(PrGatePrepError::Paused);
         }
         let repo_slug = if effective_policy == polyclave_proto::ScmPolicy::LocalOnly {
-            defaults.repo_slug.clone().expect("local slug")
+            defaults
+                .repo_slug
+                .clone()
+                .unwrap_or_else(|| local_repo_slug(&run.repo_cwd))
         } else {
             inputs
                 .repo_slug

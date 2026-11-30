@@ -373,7 +373,7 @@ async fn apply_branch_protection(
 #[serde(deny_unknown_fields)]
 struct ReviewPolicyBody {
     #[serde(default)]
-    auto_gate_on_done: bool,
+    auto_gate_on_done: Option<bool>,
     #[serde(default)]
     scm_policy: polyclave_proto::ScmPolicy,
     mode: ReviewMode,
@@ -402,13 +402,22 @@ async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolic
         ));
     }
     let policy = run_blocking(move || {
+        let auto_gate = match body.auto_gate_on_done {
+            Some(value) => value,
+            None => {
+                hub.store
+                    .get_review_policy()
+                    .map_err(HttpError::from)?
+                    .auto_gate_on_done
+            }
+        };
         hub.store
             .set_review_policy_with_auto_gate(
                 body.mode,
                 body.blind_seats,
                 body.max_revise_rounds.unwrap_or(3),
                 body.scm_policy,
-                body.auto_gate_on_done,
+                auto_gate,
             )
             .map_err(HttpError::from)
     })

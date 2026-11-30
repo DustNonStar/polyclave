@@ -7,6 +7,8 @@ import { chromium } from 'playwright';
 const root = resolve('dist');
 const session = { id: 'sfixture', name: 'Fixture workspace', role: 'hub', repo_cwd: 'fixture', profile_id: 'builtin-hub', provider_model: 'default' };
 const run = { id: 'r1', ticket_id: 't1', hub_session_id: 'sfixture', worker_session_id: 'w1', request_id: 'q1', repo_cwd: 'fixture', vendor: 'codex', model: null, instructions: 'Original instruction', context_refs_json: null, base_branch: 'main', base_sha: 'c'.repeat(40), status: 'done', current_attempt: 1, max_attempts: 5, accepted_attempt_id: 1, detail: null, result_sha: 'b'.repeat(40), observed_sha: 'b'.repeat(40), result_source: 'agent', resolution: null, created_at: '2026-11-28T00:00:00Z', updated_at: '2026-11-28T00:00:00Z' };
+const run2 = { ...run, id: 'r2', instructions: 'Second instruction' };
+let twoRuns = false;
 const baseDefaults = { scm_policy: 'strict', repo_slug: 'org/repo', branch: 'feature/from-host', pr_title: 'Title from host', review_mode: 'daily_heterogeneous', reviewer: { vendor: 'claude', model: 'host-model', reasoning_effort: 'high' } };
 let defaults = baseDefaults;
 let posts = [];
@@ -20,9 +22,10 @@ async function handle(route) {
     if (route.request().headers()['authorization'] !== 'Bearer ' + 'f'.repeat(32)) return json({}, 401);
     if (path === '/api/events') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': ready\n\n' });
     if (path === '/api/sessions') return json([session]);
-    if (path === '/api/runs') return json([run]);
+    if (path === '/api/runs') return json(twoRuns ? [run, run2] : [run]);
     if (path === '/api/runs/r1') return json({ run, commit: null, evidence: null });
-    if (path === '/api/runs/r1/pr-gate-defaults') {
+    if (path === '/api/runs/r2') return json({ run: run2, commit: null, evidence: null });
+    if (path === '/api/runs/r1/pr-gate-defaults' || path === '/api/runs/r2/pr-gate-defaults') {
       defaultsRequests++;
       if (delayDefaults) await delayDefaults(defaultsRequests);
       return defaults === null ? json({}, 500) : json(defaults);
@@ -120,6 +123,37 @@ try {
     assert.equal(await slug.inputValue(), 'typed/repo');
     delayDefaults = null;
     await page.close();
+    twoRuns = true;
+    defaultsRequests = 0;
+    let releasePending, firstStarted, secondStarted;
+    const pending = new Promise(resolve => { releasePending = resolve; });
+    const firstRequest = new Promise(resolve => { firstStarted = resolve; });
+    const secondRequest = new Promise(resolve => { secondStarted = resolve; });
+    delayDefaults = count => { if (count === 1) { firstStarted(); return pending; } secondStarted(); };
+    const secondPage = await browser.newPage({ viewport: { width, height } });
+    await secondPage.route('**/*', handle);
+    await secondPage.addInitScript(() => { sessionStorage.setItem('pc-session', 'f'.repeat(32)); });
+    await secondPage.goto('http://127.0.0.1:4310/?visit=1');
+    await secondPage.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected');
+    await secondPage.locator('[data-focus-key="run:r1"]').click();
+    if (width === 375) await secondPage.getByRole('button', { name: 'Inspect', exact: true }).click();
+    await secondPage.locator('#tab-review').click();
+    await secondPage.locator('[data-focus-key="open-pr-gate"]').click();
+    await firstRequest;
+    await secondPage.locator('[data-focus-key="run:r2"]').click();
+    if (width === 375) await secondPage.getByRole('button', { name: 'Inspect', exact: true }).click();
+    await secondPage.locator('#tab-review').click();
+    await secondPage.locator('[data-focus-key="open-pr-gate"]').click();
+    await secondRequest;
+    await secondPage.locator('#dialog-title').waitFor({ state: 'visible' });
+    const staleResponse = secondPage.waitForResponse(response => response.url().includes('/r1/pr-gate-defaults'));
+    releasePending();
+    await staleResponse;
+    assert.equal(await secondPage.locator('dialog[open]').count(), 1);
+    assert.equal(defaultsRequests, 2);
+    await secondPage.close();
+    delayDefaults = null;
+    twoRuns = false;
     console.log('PR gate defaults ' + width + 'x' + height + ' ok');
   }
 } finally {

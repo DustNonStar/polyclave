@@ -175,16 +175,20 @@ export function tokenDialog(act: Actions): void {
 // `rerun` re-runs that gate (failed, escalated, scope violation or paused):
 // the reviewer is chosen again here, because a re-run without one falls back
 // to repository defaults that rarely hold a heterogeneous reviewer.
-let prGateDefaultsLoading: object | null = null;
+const prGateDefaultsLoading = new Map<string, object>();
 
 export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto): void {
   if (rerun) { showPrGateDialog(api, act, run, rerun); return; }
-  if (prGateDefaultsLoading) return;
+  if (prGateDefaultsLoading.has(run.id)) return;
   const request = {};
-  prGateDefaultsLoading = request;
+  prGateDefaultsLoading.set(run.id, request);
+  const timeout = setTimeout(() => {
+    if (prGateDefaultsLoading.get(run.id) === request) prGateDefaultsLoading.delete(run.id);
+  }, 15_000);
   const finish = (defaults?: PrGateDefaultsDto) => {
-    if (prGateDefaultsLoading !== request) return;
-    prGateDefaultsLoading = null;
+    if (prGateDefaultsLoading.get(run.id) !== request) return;
+    clearTimeout(timeout);
+    prGateDefaultsLoading.delete(run.id);
     if ((document.getElementById('modal') as HTMLDialogElement).open || activeRunDto()?.id !== run.id) return;
     showPrGateDialog(api, act, run, undefined, defaults);
   };

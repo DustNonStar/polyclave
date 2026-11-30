@@ -1326,7 +1326,7 @@ pub async fn execute_admitted_pr_gate(
                 .preflight_designated_merger(
                     &req.repo_slug,
                     &req.base_branch,
-                    req.merger_login.as_deref().ok_or(Error::Policy)?,
+                    designated_login(deps, &req, &gate)?,
                 )
                 .await
         } else {
@@ -1950,6 +1950,32 @@ pub async fn execute_admitted_pr_gate(
         .map_err(map_store_err)
 }
 
+fn designated_login<'a>(
+    deps: &PrGateDeps,
+    req: &'a RunPrGateRequest,
+    gate: &PrGateDto,
+) -> Result<&'a str> {
+    match req
+        .merger_login
+        .as_deref()
+        .filter(|login| !login.trim().is_empty())
+    {
+        Some(login) => Ok(login),
+        None => {
+            deps.store
+                .set_pr_gate_status(&gate.id, PrGateStatus::Failed)
+                .map_err(map_store_err)?;
+            enqueue_hub_notice(
+                &deps.store,
+                req.hub_session_id.as_deref(),
+                &format!("pr_gate:{}:missing_merger", gate.id),
+                "designated merger login is missing",
+            );
+            Err(Error::Policy)
+        }
+    }
+}
+
 async fn request_designated_review(
     deps: &PrGateDeps,
     req: &RunPrGateRequest,
@@ -1957,10 +1983,10 @@ async fn request_designated_review(
     pr_number: u64,
 ) -> Result<()> {
     if req.scm_policy == ScmPolicy::DesignatedMerger {
-        let login = req.merger_login.as_ref().ok_or(Error::Policy)?;
+        let login = designated_login(deps, req, gate)?;
         if deps
             .scm
-            .request_reviewers(&req.repo_slug, pr_number, std::slice::from_ref(login))
+            .request_reviewers(&req.repo_slug, pr_number, &[login.to_owned()])
             .await
             .is_err()
         {
@@ -2001,6 +2027,9 @@ pub async fn approve_pr_gate(
     }
     let guard = auto_merge_locks().lock(gate_id).await;
     let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
+    if waiting_gate.status == PrGateStatus::Merged && waiting_gate.head_sha == expected_head_sha {
+        return Ok(waiting_gate);
+    }
     if waiting_gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
         if waiting_gate.head_sha != expected_head_sha {
             return Err(Error::Policy);
@@ -2021,7 +2050,7 @@ pub async fn approve_pr_gate(
             .get_pr_state(&waiting_gate.repo_slug, number)
             .await
             .map_err(map_scm_err)?;
-        if state.head_sha != expected_head_sha {
+        if state.head_sha != expected_head_sha || state.state != "open" || state.merged {
             return Err(Error::Policy);
         }
         deps.scm.comment_on_pr(&waiting_gate.repo_slug, number, &format!("Approved in Polyclave for merge at {expected_head_sha}. @{login} please review and merge.")).await.map_err(map_scm_err)?;
@@ -3355,6 +3384,8 @@ mod tests {
         comments: Mutex<Vec<String>>,
         fail_request: AtomicBool,
         fail_merge_status: AtomicBool,
+        closed: AtomicBool,
+        merged: AtomicBool,
     }
 
     impl RacingScm {
@@ -3541,6 +3572,8 @@ mod tests {
             repo_slug: &'a str,
             pr_number: u64,
         ) -> BoxFuture<'a, std::result::Result<PrState, ScmError>> {
+            let closed = self.state.closed.load(Ordering::SeqCst);
+            let merged = self.state.merged.load(Ordering::SeqCst);
             let enabled = *self.state.enabled.lock().unwrap();
             let head = self.state.head.lock().unwrap().clone();
             let merge_status = self.state.merge_status.lock().unwrap().clone();
@@ -3562,8 +3595,8 @@ mod tests {
                 Ok(PrState {
                     number: pr_number,
                     node_id: format!("PR_node_{pr_number}"),
-                    state: "open".into(),
-                    merged: false,
+                    state: if closed { "closed" } else { "open" }.into(),
+                    merged,
                     merged_by: None,
                     mergeable: Some(true),
                     mergeable_state: Some("clean".into()),
@@ -5432,6 +5465,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merged_github_gate_reapproval_is_idempotent() {
+        for policy in [ScmPolicy::SingleAccount, ScmPolicy::Strict] {
+            for off in [false, true] {
+                let fix = setup_git_and_store();
+                let head = extend_good_head(&fix, "src/parity.rs", "parity");
+                let mut req = range_request(&fix, &head, "polyclave/parity");
+                req.scm_policy = policy;
+                if off {
+                    req.review_mode = Some(ReviewMode::Off);
+                }
+                let scm = RacingScm::new(EnableAnswer::Armed);
+                scm.set_head(&head);
+                let deps = arming_deps(&fix, scm.clone()).await;
+                let gate = run_pr_gate(&deps, req).await.unwrap();
+                fix.store
+                    .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+                    .unwrap();
+                assert_eq!(
+                    approve_pr_gate(&deps, &gate.id, &head, None)
+                        .await
+                        .unwrap()
+                        .status,
+                    PrGateStatus::Merged
+                );
+                assert!(approve_pr_gate(&deps, &gate.id, "wrong", None)
+                    .await
+                    .is_err());
+                assert!(scm.ops().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn designated_merger_missing_login_fails_gate() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/missing.rs", "missing");
+        let mut req = range_request(&fix, &head, "polyclave/missing");
+        req.scm_policy = ScmPolicy::DesignatedMerger;
+        req.hub_session_id = Some("hub".into());
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let deps = arming_deps(&fix, scm).await;
+        assert!(matches!(run_pr_gate(&deps, req).await, Err(Error::Policy)));
+        let gates = fix.store.list_pr_gates().unwrap();
+        assert_eq!(gates[0].status, PrGateStatus::Failed);
+    }
+
+    #[tokio::test]
     async fn single_account_gate_posts_comment_and_merges_only_after_approval() {
         let fix = setup_git_and_store();
         let head = extend_good_head(&fix, "src/single.rs", "single account");
@@ -5530,6 +5610,28 @@ mod tests {
         );
         assert!(!scm.ops().contains(&"merge"));
         assert!(!scm.ops().contains(&"enable"));
+    }
+
+    #[tokio::test]
+    async fn designated_merger_refuses_closed_or_merged_pr_without_comment() {
+        for merged in [false, true] {
+            let fix = setup_git_and_store();
+            let head = extend_good_head(&fix, "src/closed.rs", "closed");
+            let mut req = range_request(&fix, &head, "polyclave/closed");
+            req.scm_policy = ScmPolicy::DesignatedMerger;
+            req.merger_login = Some("reviewer".into());
+            let scm = RacingScm::new(EnableAnswer::Armed);
+            scm.set_head(&head);
+            let deps = arming_deps(&fix, scm.clone()).await;
+            let gate = run_pr_gate(&deps, req).await.unwrap();
+            scm.state.closed.store(!merged, Ordering::SeqCst);
+            scm.state.merged.store(merged, Ordering::SeqCst);
+            assert!(matches!(
+                approve_pr_gate(&deps, &gate.id, &head, None).await,
+                Err(Error::Policy)
+            ));
+            assert!(scm.state.comments.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]

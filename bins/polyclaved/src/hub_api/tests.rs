@@ -336,6 +336,38 @@ async fn review_policy_http_round_trips_auto_gate() {
 }
 
 #[tokio::test]
+async fn review_policy_omitted_auto_gate_preserves_value() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+            true,
+        )
+        .unwrap();
+    let response = daemon_router(&hub)
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/settings/review-policy")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", "Bearer test-only")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"mode":"off", "blind_seats":[]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(hub.store.get_review_policy().unwrap().auto_gate_on_done);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn review_policy_http_defaults_scm_policy_and_rejects_unknown_values() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);
@@ -6547,4 +6579,10 @@ async fn designated_merger_is_never_a_global_policy_and_slugs_use_github_charact
         hub.store.get_review_policy().unwrap().scm_policy,
         polyclave_proto::ScmPolicy::DesignatedMerger
     );
+}
+
+#[test]
+fn local_slug_fallback_uses_repository_directory() {
+    assert_eq!(local_repo_slug("/work/my repo"), "local/my_repo");
+    assert_eq!(local_repo_slug("/"), "local/repository");
 }
