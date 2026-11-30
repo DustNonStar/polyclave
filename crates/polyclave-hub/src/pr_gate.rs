@@ -4893,8 +4893,11 @@ mod tests {
             let (base_url, gh, _, server) = spawn_fake_github(fix.store.clone()).await;
             let scm = Arc::new(
                 GitHubScmClient::new(
-                    GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                        .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                    GitHubConfig::new(
+                        SecretToken::new("bot-tok"),
+                        Some(SecretToken::new("rev-tok")),
+                    )
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
                 )
                 .unwrap(),
             );
@@ -4955,8 +4958,11 @@ mod tests {
         let (base_url, gh, _, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -4990,8 +4996,11 @@ mod tests {
         let (base_url, _, _, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5045,8 +5054,11 @@ mod tests {
         let (base_url, _, _, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
@@ -5510,8 +5522,11 @@ mod tests {
         let (base_url, gh, _app_state, server) = spawn_fake_github(fix.store.clone()).await;
         let scm = Arc::new(
             GitHubScmClient::new(
-                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
-                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                GitHubConfig::new(
+                    SecretToken::new("bot-tok"),
+                    Some(SecretToken::new("rev-tok")),
+                )
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
             )
             .unwrap(),
         );
