@@ -88,6 +88,10 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::get(review_policy).put(save_review_policy),
         )
         .route(
+            "/settings/repo-scm",
+            axum::routing::get(repo_scm_settings).put(save_repo_scm_setting),
+        )
+        .route(
             "/profiles/{id}/credential-binding",
             axum::routing::get(binding),
         )
@@ -193,6 +197,93 @@ async fn review_policy(State(hub): State<Hub>) -> Reply {
     let policy =
         run_blocking(move || hub.store.get_review_policy().map_err(HttpError::from)).await?;
     Ok(Json(json!(policy)))
+}
+
+async fn repo_scm_settings(State(hub): State<Hub>) -> Reply {
+    let settings =
+        run_blocking(move || hub.store.list_repo_scm_settings().map_err(HttpError::from)).await?;
+    Ok(Json(json!(settings)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoScmBody {
+    repo_slug: String,
+    protected_mode: Option<polyclave_proto::ProtectedMode>,
+    merger_login: Option<String>,
+}
+
+async fn save_repo_scm_setting(State(hub): State<Hub>, Json(body): Json<RepoScmBody>) -> Reply {
+    use polyclave_proto::ProtectedMode;
+    let mut parts = body.repo_slug.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repo = parts.next().unwrap_or_default();
+    if owner.is_empty()
+        || repo.is_empty()
+        || parts.next().is_some()
+        || owner.contains("..")
+        || repo.contains("..")
+        || body
+            .repo_slug
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
+    {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_slug must be owner/repo",
+        ));
+    }
+    if body.protected_mode == Some(ProtectedMode::DesignatedMerger) {
+        let valid = body.merger_login.as_deref().is_some_and(|login| {
+            !login.is_empty()
+                && login.len() <= 39
+                && !login.starts_with('-')
+                && !login.ends_with('-')
+                && !login.contains("--")
+                && login
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        });
+        if !valid {
+            return Err(HttpError(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "a designated merger needs a GitHub login",
+            ));
+        }
+    }
+    if body.protected_mode == Some(ProtectedMode::SecondAccount)
+        && !hub
+            .stage2
+            .scm
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|scm| scm.has_reviewer_token())
+    {
+        return Err(HttpError(
+            StatusCode::CONFLICT,
+            "conflict",
+            "add a reviewer account before choosing a second account",
+        ));
+    }
+    if body.protected_mode != Some(ProtectedMode::DesignatedMerger) && body.merger_login.is_some() {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "merger_login is only for a designated merger",
+        ));
+    }
+    let dto = polyclave_proto::RepoScmSettingDto {
+        repo_slug: body.repo_slug,
+        protected_mode: body.protected_mode,
+        merger_login: body.merger_login,
+        updated_at: String::new(),
+    };
+    let saved =
+        run_blocking(move || hub.store.set_repo_scm_setting(dto).map_err(HttpError::from)).await?;
+    Ok(Json(json!(saved)))
 }
 
 #[derive(Deserialize)]

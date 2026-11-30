@@ -5,6 +5,7 @@ mod memory;
 pub mod mesh_limits;
 mod publish;
 pub mod remote_dispatch;
+mod repo_scm;
 pub mod role_presets;
 mod scm_cursors;
 pub mod test_results;

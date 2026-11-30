@@ -6112,3 +6112,109 @@ async fn offer_recovery_never_back_fills_old_or_already_offered_runs() {
     assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
     hub.close().await;
 }
+
+#[tokio::test]
+async fn repo_scm_settings_validate_and_round_trip() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let path = "/api/settings/repo-scm";
+    let request = |method: &str, path: &str, body: Value, _auth: bool| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let cases = [
+        (
+            json!({"repo_slug":"bad", "protected_mode":"designated_merger"}),
+            StatusCode::BAD_REQUEST,
+            "repo_slug must be owner/repo",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":"designated_merger", "merger_login":"a--b"}),
+            StatusCode::BAD_REQUEST,
+            "a designated merger needs a GitHub login",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":"designated_merger"}),
+            StatusCode::BAD_REQUEST,
+            "a designated merger needs a GitHub login",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":"second_account", "merger_login":"a"}),
+            StatusCode::CONFLICT,
+            "add a reviewer account before choosing a second account",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":null, "merger_login":"a"}),
+            StatusCode::BAD_REQUEST,
+            "merger_login is only for a designated merger",
+        ),
+    ];
+    for (body, status, message) in cases {
+        let response = app
+            .clone()
+            .oneshot(request("PUT", path, body, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], message);
+    }
+    let response = app.clone().oneshot(request("PUT", path, json!({"repo_slug":"org/repo", "protected_mode":"designated_merger", "merger_login":"test-user"}), true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app.clone().oneshot(authed_get(path)).await.unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value[0]["merger_login"], "test-user");
+    let client = GitHubScmClient::new(GitHubConfig::new(
+        SecretToken::new("bot"),
+        Some(SecretToken::new("reviewer")),
+    ))
+    .unwrap();
+    hub.set_scm(Arc::new(client));
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            path,
+            json!({"repo_slug":"org/repo", "protected_mode":"second_account", "merger_login":"a"}),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            path,
+            json!({"repo_slug":"org/repo", "protected_mode":"second_account"}),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            path,
+            json!({"repo_slug":"org/repo", "protected_mode":null}),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app.oneshot(authed_get(path)).await.unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value, json!([]));
+    hub.close().await;
+}

@@ -26,6 +26,8 @@ mod tests {
             ReasoningEffort,
             ReviewMode,
             ScmPolicy,
+            ProtectedMode,
+            RepoScmSettingDto,
             RolePresetDto,
             ReviewPolicyDto,
             PrGateReviewerDto,

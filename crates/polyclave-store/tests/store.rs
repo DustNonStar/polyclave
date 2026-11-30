@@ -1728,3 +1728,37 @@ fn opening_drops_cua_table_and_preserves_stage4_tables() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn repo_scm_settings_round_trip_and_delete() {
+    use polyclave_proto::{ProtectedMode, RepoScmSettingDto};
+    let (dir, store) = fixture();
+    let dto = RepoScmSettingDto {
+        repo_slug: "org/repo".into(),
+        protected_mode: Some(ProtectedMode::DesignatedMerger),
+        merger_login: Some("reviewer-1".into()),
+        updated_at: String::new(),
+    };
+    let saved = store.set_repo_scm_setting(dto).unwrap();
+    assert!(!saved.updated_at.is_empty());
+    assert_eq!(
+        store.get_repo_scm_setting("org/repo").unwrap(),
+        Some(saved.clone())
+    );
+    assert_eq!(store.list_repo_scm_settings().unwrap(), vec![saved.clone()]);
+    drop(store);
+    let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+    assert_eq!(
+        store.get_repo_scm_setting("org/repo").unwrap(),
+        Some(saved.clone())
+    );
+    store
+        .set_repo_scm_setting(RepoScmSettingDto {
+            protected_mode: None,
+            merger_login: None,
+            ..saved
+        })
+        .unwrap();
+    assert!(store.get_repo_scm_setting("org/repo").unwrap().is_none());
+    assert!(store.list_repo_scm_settings().unwrap().is_empty());
+}

@@ -11,7 +11,11 @@ export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export type ReviewMode = "off" | "daily_heterogeneous" | "token_saver_blind" | "milestone_cross_review";
 
-export type ScmPolicy = "single_account" | "strict" | "local_only";
+export type ScmPolicy = "single_account" | "designated_merger" | "strict" | "local_only";
+
+export type ProtectedMode = "second_account" | "designated_merger";
+
+export type RepoScmSettingDto = { repo_slug: string, protected_mode: ProtectedMode | null, merger_login: string | null, updated_at: string, };
 
 export type RolePresetDto = { role: AgentRole, vendor: Vendor, model: string | null, reasoning_effort: ReasoningEffort | null, updated_at: string, };
 
@@ -93,7 +97,7 @@ export type CouncilProposalDto = { label: string, payload: ProposalPayload, vend
 
 export type CouncilDto = { id: string, ticket_id: string | null, repo_cwd: string, level: CouncilLevel, status: CouncilStatus, prompt: string, escalation_reasons: Array<string>, chosen_label: string | null, decision_note: string | null, proposals: Array<CouncilProposalDto>, created_at: string, decided_at: string | null, };
 
-export type PrGateStatus = "pending" | "scope_violation" | "reviewing" | "revise_requested" | "awaiting_human_approval" | "approved" | "auto_merge_armed" | "merged" | "escalated" | "paused" | "failed";
+export type PrGateStatus = "pending" | "scope_violation" | "reviewing" | "revise_requested" | "awaiting_human_approval" | "awaiting_merger" | "approved" | "auto_merge_armed" | "merged" | "escalated" | "paused" | "failed";
 
 export type ReviewVerdict = "approve" | "revise";
 

@@ -24,7 +24,7 @@ function displayStatus(value: string): string {
     case 'decided': return t('inspector.status.decided');
     case 'failed': return t('inspector.status.failed');
     case 'reviewing': return t('inspector.status.reviewing');
-    case 'awaiting_human_approval': return t('inspector.status.awaiting_human_approval');
+    case 'awaiting_merger': case 'awaiting_human_approval': return t('inspector.status.awaiting_human_approval');
     case 'scope_violation': return t('inspector.status.scope_violation');
     case 'revise_requested': return t('inspector.status.revise_requested');
     case 'escalated': return t('inspector.status.escalated');
@@ -245,7 +245,7 @@ function councilTone(status: CouncilDto['status']): string {
 function prGateTone(status: PrGateDto['status']): string {
   switch (status) {
     case 'reviewing': return 'run';
-    case 'awaiting_human_approval': return 'review';
+    case 'awaiting_merger': case 'awaiting_human_approval': return 'review';
     case 'scope_violation': case 'revise_requested': case 'escalated': case 'paused': return 'review';
     case 'approved': case 'auto_merge_armed': case 'merged': return 'done';
     case 'failed': return 'fail';

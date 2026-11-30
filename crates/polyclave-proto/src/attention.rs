@@ -14,7 +14,9 @@ pub fn run_needs_attention(status: RunStatus) -> Option<&'static str> {
 
 pub fn pr_gate_needs_attention(status: PrGateStatus) -> Option<&'static str> {
     match status {
-        PrGateStatus::AwaitingHumanApproval => Some("PR gate awaiting your approval"),
+        PrGateStatus::AwaitingHumanApproval | PrGateStatus::AwaitingMerger => {
+            Some("PR gate awaiting your approval")
+        }
         PrGateStatus::ScopeViolation => Some("PR gate has scope violations"),
         PrGateStatus::Escalated => Some("PR gate escalated for human review"),
         PrGateStatus::Failed => Some("PR gate failed"),

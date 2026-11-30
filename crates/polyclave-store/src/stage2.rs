@@ -57,6 +57,14 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_scm_policy {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN scm_policy TEXT;")?;
     }
+    let has_merger_login: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='merger_login')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_merger_login {
+        db.execute_batch("ALTER TABLE pr_gates ADD COLUMN merger_login TEXT;")?;
+    }
     Ok(())
 }
 

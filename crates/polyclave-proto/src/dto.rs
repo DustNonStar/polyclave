@@ -52,8 +52,24 @@ pub enum ReviewMode {
 pub enum ScmPolicy {
     #[default]
     SingleAccount,
+    DesignatedMerger,
     Strict,
     LocalOnly,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedMode {
+    SecondAccount,
+    DesignatedMerger,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct RepoScmSettingDto {
+    pub repo_slug: String,
+    pub protected_mode: Option<ProtectedMode>,
+    pub merger_login: Option<String>,
+    pub updated_at: String,
 }
 
 fn default_max_revise_rounds() -> u32 {
@@ -573,6 +589,7 @@ pub enum PrGateStatus {
     /// Heterogeneous reviewers approved the exact head SHA, and the gate is
     /// waiting for a person to approve that same SHA. Nothing is armed here.
     AwaitingHumanApproval,
+    AwaitingMerger,
     Approved,
     AutoMergeArmed,
     Merged,

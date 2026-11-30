@@ -222,6 +222,10 @@ pub fn is_agent_reviewer_marker(body: &str) -> bool {
 }
 
 pub trait ScmClient: Send + Sync {
+    fn has_reviewer_token(&self) -> bool {
+        false
+    }
+
     fn preflight_repo<'a>(
         &'a self,
         repo_slug: &'a str,
@@ -455,6 +459,10 @@ impl GitHubScmClient {
 }
 
 impl ScmClient for GitHubScmClient {
+    fn has_reviewer_token(&self) -> bool {
+        self.config.reviewer_token.is_some()
+    }
+
     fn preflight_repo<'a>(
         &'a self,
         repo_slug: &'a str,
