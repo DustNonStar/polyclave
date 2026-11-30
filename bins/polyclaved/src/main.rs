@@ -52,7 +52,6 @@ async fn serve(state: PathBuf) -> io::Result<()> {
         .map_err(|_| io::Error::other("invalid loopback port"))?
         .unwrap_or(4310);
     let api = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let port = api.local_addr()?.port();
     let store = Store::open(state.join("polyclave.sqlite")).map_err(io::Error::other)?;
     let runs = RunManager::new(
         store.clone(),
@@ -101,44 +100,54 @@ async fn serve(state: PathBuf) -> io::Result<()> {
         hub.kick(id);
     }
     let observer_hub = hub.clone();
-    let observer_start = start_observer_in_background(async move {
-        observer_hub.try_start_scm_observer_from_keychain().await;
-    });
     hub.start_notification_dispatcher().await;
     hub.start_mesh_heartbeat().await;
     hub.start_evolution_scheduler().await;
     let stop_hub = hub.clone();
+    let result = serve_startup_tail(
+        api,
+        &state,
+        move |token, port| {
+            routes::router(
+                routes::App {
+                    store: store.clone(),
+                    runs,
+                    runner,
+                    stream,
+                    hub: Some(hub),
+                },
+                auth::LocalAuth::with_store(token, port, Some(store)),
+            )
+        },
+        async move { observer_hub.try_start_scm_observer_from_keychain().await },
+        async move {
+            shutdown_signal().await;
+            stop_hub.close().await;
+        },
+    )
+    .await;
+    mcp.abort();
+    result
+}
+
+async fn serve_startup_tail(
+    api: tokio::net::TcpListener,
+    state: &Path,
+    make_app: impl FnOnce(String, u16) -> axum::Router,
+    observer_start: impl std::future::Future<Output = ()> + Send + 'static,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> io::Result<()> {
+    let port = api.local_addr()?.port();
     let token = Uuid::new_v4().simple().to_string();
     let token_file = state.join("local-auth.token");
     remove_if_present(&token_file)?;
     write_private_file(&token_file, token.as_bytes())?;
-    let app = routes::router(
-        routes::App {
-            store: store.clone(),
-            runs,
-            runner,
-            stream,
-            hub: Some(hub),
-        },
-        auth::LocalAuth::with_store(token.clone(), port, Some(store)),
-    );
+    let app = make_app(token.clone(), port);
     println!("http://127.0.0.1:{port}/#token={token}");
-    let result = axum::serve(api, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            observer_start.abort();
-            stop_hub.close().await;
-        })
-        .await;
-    mcp.abort();
+    tokio::spawn(observer_start);
+    let result = axum::serve(api, app).with_graceful_shutdown(shutdown).await;
     let _ = remove_if_present(&token_file);
     result
-}
-
-fn start_observer_in_background(
-    start: impl std::future::Future<Output = ()> + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(start)
 }
 
 async fn shutdown_signal() {

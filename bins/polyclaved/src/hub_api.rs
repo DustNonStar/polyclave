@@ -800,7 +800,7 @@ impl Hub {
         };
         let scm: Arc<dyn ScmClient> = Arc::new(client);
         // Startup reconciliation: any auto-merge whose remote outcome was never
-        // confirmed is settled against GitHub before the host accepts new work.
+        // confirmed is settled against GitHub concurrently with early requests.
         let _ = self.reconcile_auto_merge(scm.clone()).await;
         self.start_scm_observer(scm, Duration::from_secs(30)).await;
     }

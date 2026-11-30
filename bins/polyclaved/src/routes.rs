@@ -492,6 +492,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn fixture() -> (tempfile::TempDir, Store, Router) {
+        fixture_with_auth("test-only".into(), 4310)
+    }
+
+    fn fixture_with_auth(token: String, port: u16) -> (tempfile::TempDir, Store, Router) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db")).unwrap();
         let runs = RunManager::new(
@@ -521,34 +525,67 @@ mod tests {
                 stream,
                 hub: None,
             },
-            LocalAuth::new("test-only".into(), 4310),
+            LocalAuth::new(token, port),
         );
         (dir, store, app)
     }
 
     #[tokio::test]
     async fn runs_are_served_while_observer_start_is_blocked() {
-        let (_dir, _store, app) = fixture();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let startup = crate::start_observer_in_background(async move {
-            started_tx.send(()).unwrap();
-            release_rx.await.unwrap();
-        });
-        started_rx.await.unwrap();
-        let response = app
-            .oneshot(
-                Request::get("/api/runs")
-                    .header("host", "127.0.0.1:4310")
-                    .header("authorization", "Bearer test-only")
-                    .body(Body::empty())
-                    .unwrap(),
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (fixture_tx, fixture_rx) = tokio::sync::oneshot::channel();
+        let state = dir.path().to_owned();
+        let server = tokio::spawn(async move {
+            crate::serve_startup_tail(
+                listener,
+                &state,
+                |token, port| {
+                    let (fixture_dir, _store, app) = fixture_with_auth(token, port);
+                    fixture_tx.send(fixture_dir).unwrap();
+                    app
+                },
+                async move {
+                    started_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                },
+                async move {
+                    let _ = shutdown_rx.await;
+                },
             )
             .await
+        });
+        timeout(Duration::from_secs(5), started_rx)
+            .await
+            .unwrap()
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let _fixture_dir = timeout(Duration::from_secs(5), fixture_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = std::fs::read_to_string(dir.path().join("local-auth.token")).unwrap();
+        let response = timeout(Duration::from_secs(5), async {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            socket.write_all(format!("GET /api/runs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            response
+        }).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         release_tx.send(()).unwrap();
-        startup.await.unwrap();
+        shutdown_tx.send(()).unwrap();
+        timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
