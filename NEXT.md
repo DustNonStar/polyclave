@@ -11,4 +11,4 @@ P0, from the 2026-11-29 handover in `HANDOFF.md` plus what the 2026-11-30 dogfoo
 6. Start the GitHub SCM observer in the background after the daemon serves (`bins/polyclaved/src/main.rs:103`).
 7. Strip the empty CUA shell; weekly Evolution with a minimum real-run threshold.
 
-Work list to be written by the lead before dispatch. Workers: Polyclave Runs (`codex` / `gpt-6.1-terra` / `medium`); reviewer: `claude` / `claude-sonnet-5-5` / `medium`.
+Batch 1 (items 1, 2, 5, 6) work list: `docs/superpowers/plans/2026-11-30-polyclave-v5-p0-batch1.md`. Items 3, 4, 7 and a host-derived `is_high_risk` follow in batch 2. Workers: Polyclave Runs (`codex` / `gpt-6.1-terra` / `medium`); reviewer: `claude` / `claude-sonnet-5-5` / `medium`.
