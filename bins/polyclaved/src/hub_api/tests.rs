@@ -1092,6 +1092,7 @@ impl HubModelProvider for MockCouncilProvider {
 
 #[derive(Default)]
 struct MockScmState {
+    protection_error: Mutex<Option<bool>>,
     disabled_nodes: Mutex<Vec<String>>,
     enabled_nodes: Mutex<Vec<(String, String)>>,
     merged_nodes: Mutex<Vec<(String, String)>>,
@@ -1108,6 +1109,20 @@ struct MockScmClient {
 }
 
 impl ScmClient for MockScmClient {
+    fn apply_branch_protection<'a>(
+        &'a self,
+        _repo: &'a str,
+        _base: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<polyclave_hub::scm::ProtectionOutcome, ScmError>> {
+        Box::pin(async move {
+            match *self.state.protection_error.lock().unwrap() {
+                Some(plan) => Err(ScmError::ProtectionForbidden { plan }),
+                None => Ok(polyclave_hub::scm::ProtectionOutcome {
+                    required_approving_review_count: 1,
+                }),
+            }
+        })
+    }
     fn preflight_repo<'a>(
         &'a self,
         _repo_slug: &'a str,
@@ -6171,6 +6186,78 @@ async fn offer_recovery_never_back_fills_old_or_already_offered_runs() {
         .unwrap();
     hub.recover_pr_gate_offers().await;
     assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn apply_protection_route_requires_confirmation_and_mode() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let state = Arc::new(MockScmState::default());
+    hub.set_scm(Arc::new(MockScmClient {
+        state: state.clone(),
+        polled: None,
+    }));
+    let app = daemon_router(&hub);
+    let send = |body: Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/settings/repo-scm/apply-protection")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    for (body, status, message) in [
+        (
+            json!({"repo_slug":"org/repo","base_branch":"main"}),
+            StatusCode::BAD_REQUEST,
+            "confirm must be true",
+        ),
+        (
+            json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}),
+            StatusCode::CONFLICT,
+            "turn on protected-branch mode first",
+        ),
+        (
+            json!({"repo_slug":"org/%repo","base_branch":"main","confirm":true}),
+            StatusCode::BAD_REQUEST,
+            "repo_slug must be owner/repo",
+        ),
+    ] {
+        let response = app.clone().oneshot(send(body)).await.unwrap();
+        assert_eq!(response.status(), status);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], message);
+    }
+    hub.store
+        .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+            repo_slug: "Org/Repo".into(),
+            protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
+            merger_login: Some("merger".into()),
+            updated_at: String::new(),
+        })
+        .unwrap();
+    for (plan, message) in [(true, "GitHub does not offer branch protection for this repository's plan; protected-branch mode still applies in Polyclave"), (false, "the GitHub account cannot change branch protection here")] {
+        *state.protection_error.lock().unwrap() = Some(plan);
+        let response = app.clone().oneshot(send(json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let value: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(value["message"], message);
+    }
+    *state.protection_error.lock().unwrap() = None;
+    let response = app
+        .oneshot(send(
+            json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value, json!({"required_approving_review_count":1}));
     hub.close().await;
 }
 

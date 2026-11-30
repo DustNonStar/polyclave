@@ -844,7 +844,8 @@ fn map_store_err(err: polyclave_store::Error) -> Error {
 
 fn map_scm_err(err: ScmError) -> Error {
     match err {
-        ScmError::SameBotAndReviewerAccount { .. }
+        ScmError::ProtectionForbidden { .. }
+        | ScmError::SameBotAndReviewerAccount { .. }
         | ScmError::InvalidRepoSlug(_)
         | ScmError::EmptyToken(_) => Error::Policy,
         ScmError::Http {
@@ -1067,7 +1068,8 @@ fn remote_answer_is_definite(err: &ScmError) -> bool {
     match err {
         ScmError::Transport { .. } | ScmError::InvalidResponse { .. } => false,
         ScmError::Http { status, .. } => *status < 500,
-        ScmError::GraphQl { .. }
+        ScmError::ProtectionForbidden { .. }
+        | ScmError::GraphQl { .. }
         | ScmError::InvalidRepoSlug(_)
         | ScmError::EmptyToken(_)
         | ScmError::SameBotAndReviewerAccount { .. } => true,
@@ -2177,6 +2179,7 @@ pub async fn approve_pr_gate(
 
 fn scm_error_kind(error: &ScmError) -> &'static str {
     match error {
+        ScmError::ProtectionForbidden { .. } => "protection forbidden",
         ScmError::InvalidRepoSlug(_) => "invalid repository slug",
         ScmError::EmptyToken(_) => "empty token",
         ScmError::SameBotAndReviewerAccount { .. } => "same bot and reviewer account",

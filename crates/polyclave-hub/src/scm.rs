@@ -38,6 +38,8 @@ impl fmt::Display for SecretToken {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
+    #[error("GitHub refused branch protection")]
+    ProtectionForbidden { plan: bool },
     #[error("invalid repository slug '{0}' (expected owner/repo)")]
     InvalidRepoSlug(String),
     #[error("empty GitHub credential for {0}")]
@@ -223,7 +225,22 @@ pub fn is_agent_reviewer_marker(body: &str) -> bool {
     body.contains("[agent-reviewer · ")
 }
 
+pub struct ProtectionOutcome {
+    pub required_approving_review_count: u32,
+}
+
 pub trait ScmClient: Send + Sync {
+    fn apply_branch_protection<'a>(
+        &'a self,
+        _repo: &'a str,
+        _base: &'a str,
+    ) -> BoxFuture<'a, Result<ProtectionOutcome, ScmError>> {
+        Box::pin(async {
+            Err(ScmError::InvalidResponse {
+                op: "apply_branch_protection",
+            })
+        })
+    }
     fn has_reviewer_token(&self) -> bool {
         false
     }
@@ -497,6 +514,49 @@ impl GitHubScmClient {
 }
 
 impl ScmClient for GitHubScmClient {
+    fn apply_branch_protection<'a>(
+        &'a self,
+        repo: &'a str,
+        base: &'a str,
+    ) -> BoxFuture<'a, Result<ProtectionOutcome, ScmError>> {
+        Box::pin(async move {
+            parse_repo_slug(repo)?;
+            let path = format!(
+                "/repos/{repo}/branches/{}/protection",
+                encode_branch_path(base)
+            );
+            let result = async {
+                let existing: Option<GitHubBranchProtection> = self.rest_optional(&path, &self.config.bot_token, "get_branch_protection", false).await?;
+                let (method, path, body) = if let Some(protection) = existing {
+                    let mut body = serde_json::json!({"required_approving_review_count": 1});
+                    if let Some(reviews) = protection.required_pull_request_reviews {
+                        for (key, value) in reviews.other {
+                            if matches!(key.as_str(), "dismiss_stale_reviews" | "require_code_owner_reviews" | "require_last_push_approval") { body[key] = value; }
+                        }
+                    }
+                    (Method::PATCH, format!("{path}/required_pull_request_reviews"), body)
+                } else {
+                    (Method::PUT, path, serde_json::json!({"required_status_checks": null, "enforce_admins": false, "required_pull_request_reviews": {"required_approving_review_count": 1}, "restrictions": null}))
+                };
+                let response: serde_json::Value = self.rest_json(method, &path, &self.config.bot_token, Some(&body), "apply_branch_protection").await?;
+                let count = response.get("required_approving_review_count").or_else(|| response.pointer("/required_pull_request_reviews/required_approving_review_count")).and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok()).ok_or(ScmError::InvalidResponse { op: "apply_branch_protection" })?;
+                Ok(ProtectionOutcome { required_approving_review_count: count })
+            }.await;
+            result.map_err(|err| match err {
+                ScmError::Http {
+                    status: 403,
+                    message,
+                    ..
+                } => {
+                    let message = message.to_ascii_lowercase();
+                    ScmError::ProtectionForbidden {
+                        plan: message.contains("upgrade") || message.contains("plan"),
+                    }
+                }
+                other => other,
+            })
+        })
+    }
     fn preflight_designated_merger<'a>(
         &'a self,
         repo: &'a str,
@@ -1335,6 +1395,8 @@ struct GitHubBranchProtection {
 
 #[derive(Deserialize)]
 struct GitHubRequiredReviews {
+    #[serde(flatten)]
+    other: std::collections::HashMap<String, serde_json::Value>,
     #[serde(default)]
     required_approving_review_count: u32,
 }
@@ -1445,6 +1507,8 @@ mod tests {
         required_approvals: u32,
         rules_approvals: Option<u32>,
         protection_forbidden: bool,
+        protection_error: Option<String>,
+        protection_writes: Vec<(String, serde_json::Value)>,
         rules_forbidden: bool,
         archived: bool,
         push: bool,
@@ -1516,6 +1580,7 @@ mod tests {
                 "/repos/{owner}/{repo}/branches/{branch}/protection",
                 get(|State(st): State<Arc<Mutex<MockGitHubState>>>| async move {
                     let guard = st.lock().unwrap();
+                    if let Some(message) = &guard.protection_error { return (StatusCode::FORBIDDEN, Json(serde_json::json!({"message": message}))); }
                     if guard.protection_forbidden {
                         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"message": "private body"})));
                     }
@@ -1529,12 +1594,22 @@ mod tests {
                         StatusCode::OK,
                         Json(serde_json::json!({
                             "required_pull_request_reviews": {
-                                "required_approving_review_count": guard.required_approvals
+                                "required_approving_review_count": guard.required_approvals,
+                                "dismiss_stale_reviews": true,
+                                "require_code_owner_reviews": false,
+                                "require_last_push_approval": true
                             }
                         })),
                     )
+                }).put(|State(st): State<Arc<Mutex<MockGitHubState>>>, Json(body): Json<serde_json::Value>| async move {
+                    st.lock().unwrap().protection_writes.push(("PUT".into(), body.clone()));
+                    Json(body)
                 }),
             )
+            .route("/repos/{owner}/{repo}/branches/{branch}/protection/required_pull_request_reviews", axum::routing::patch(|State(st): State<Arc<Mutex<MockGitHubState>>>, Json(body): Json<serde_json::Value>| async move {
+                st.lock().unwrap().protection_writes.push(("PATCH".into(), body.clone()));
+                Json(body)
+            }))
             .route(
                 "/repos/{owner}/{repo}/rules/branches/{branch}",
                 get(|State(st): State<Arc<Mutex<MockGitHubState>>>| async move {
@@ -1783,6 +1858,53 @@ mod tests {
         assert!(report
             .issues
             .contains(&"token cannot push to repository".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn apply_protection_preserves_reviews_and_handles_forbidden() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            branch_protected: true,
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), None)
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        assert_eq!(
+            client
+                .apply_branch_protection("owner/repo", "main")
+                .await
+                .unwrap()
+                .required_approving_review_count,
+            1
+        );
+        assert_eq!(
+            state.lock().unwrap().protection_writes[0],
+            (
+                "PATCH".into(),
+                serde_json::json!({"required_approving_review_count":1,"dismiss_stale_reviews":true,"require_code_owner_reviews":false,"require_last_push_approval":true})
+            )
+        );
+        state.lock().unwrap().branch_protected = false;
+        client
+            .apply_branch_protection("owner/repo", "main")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().protection_writes[1],
+            (
+                "PUT".into(),
+                serde_json::json!({"required_status_checks":null,"enforce_admins":false,"required_pull_request_reviews":{"required_approving_review_count":1},"restrictions":null})
+            )
+        );
+        for (message, expected) in [("Upgrade your plan", true), ("permission denied", false)] {
+            state.lock().unwrap().protection_error = Some(message.into());
+            assert!(
+                matches!(client.apply_branch_protection("owner/repo", "main").await, Err(ScmError::ProtectionForbidden { plan }) if plan == expected)
+            );
+        }
     }
 
     #[tokio::test]

@@ -92,6 +92,10 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::get(repo_scm_settings).put(save_repo_scm_setting),
         )
         .route(
+            "/settings/repo-scm/apply-protection",
+            post(apply_branch_protection),
+        )
+        .route(
             "/profiles/{id}/credential-binding",
             axum::routing::get(binding),
         )
@@ -215,19 +219,7 @@ struct RepoScmBody {
 
 async fn save_repo_scm_setting(State(hub): State<Hub>, Json(body): Json<RepoScmBody>) -> Reply {
     use polyclave_proto::ProtectedMode;
-    let mut parts = body.repo_slug.split('/');
-    let owner = parts.next().unwrap_or_default();
-    let repo = parts.next().unwrap_or_default();
-    if owner.is_empty()
-        || repo.is_empty()
-        || parts.next().is_some()
-        || owner.contains("..")
-        || repo.contains("..")
-        || !body
-            .repo_slug
-            .chars()
-            .all(|c| c == '/' || c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    {
+    if !valid_repo_slug(&body.repo_slug) {
         return Err(HttpError(
             StatusCode::BAD_REQUEST,
             "invalid_request",
@@ -284,6 +276,83 @@ async fn save_repo_scm_setting(State(hub): State<Hub>, Json(body): Json<RepoScmB
     let saved =
         run_blocking(move || hub.store.set_repo_scm_setting(dto).map_err(HttpError::from)).await?;
     Ok(Json(json!(saved)))
+}
+
+fn valid_repo_slug(slug: &str) -> bool {
+    let mut parts = slug.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repo = parts.next().unwrap_or_default();
+    !owner.is_empty()
+        && !repo.is_empty()
+        && parts.next().is_none()
+        && !owner.contains("..")
+        && !repo.contains("..")
+        && slug
+            .chars()
+            .all(|c| c == '/' || c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyProtectionBody {
+    repo_slug: String,
+    base_branch: String,
+    #[serde(default)]
+    confirm: Option<Value>,
+}
+
+async fn apply_branch_protection(
+    State(hub): State<Hub>,
+    Json(body): Json<ApplyProtectionBody>,
+) -> Reply {
+    use polyclave_hub::scm::ScmError;
+    if body.confirm != Some(json!(true)) {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "confirm must be true",
+        ));
+    }
+    if !valid_repo_slug(&body.repo_slug) {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_slug must be owner/repo",
+        ));
+    }
+    if body.base_branch.trim().is_empty() {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "base_branch must be non-empty",
+        ));
+    }
+    let store = hub.store.clone();
+    let slug = body.repo_slug.clone();
+    let setting =
+        run_blocking(move || store.get_repo_scm_setting(&slug).map_err(HttpError::from)).await?;
+    if !setting.is_some_and(|s| s.protected_mode.is_some()) {
+        return Err(HttpError(
+            StatusCode::CONFLICT,
+            "conflict",
+            "turn on protected-branch mode first",
+        ));
+    }
+    let scm = hub.scm().ok_or_else(|| {
+        HttpError(
+            StatusCode::CONFLICT,
+            "conflict",
+            "GitHub account is not configured",
+        )
+    })?;
+    let result = scm.apply_branch_protection(&body.repo_slug, &body.base_branch).await.map_err(|err| match err {
+        ScmError::ProtectionForbidden { plan: true } => HttpError(StatusCode::CONFLICT, "conflict", "GitHub does not offer branch protection for this repository's plan; protected-branch mode still applies in Polyclave"),
+        ScmError::ProtectionForbidden { plan: false } => HttpError(StatusCode::CONFLICT, "conflict", "the GitHub account cannot change branch protection here"),
+        _ => HttpError(StatusCode::BAD_GATEWAY, "scm_error", "GitHub branch protection request failed"),
+    })?;
+    Ok(Json(
+        json!({"required_approving_review_count": result.required_approving_review_count}),
+    ))
 }
 
 #[derive(Deserialize)]
