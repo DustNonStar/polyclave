@@ -15,6 +15,51 @@ import { areaField } from './dialog.js';
 import { approvalEvidence, evidenceCard } from './evidence.js';
 import { t } from '../i18n.js';
 
+function displayStatus(value: string): string {
+  switch (value) {
+    case 'active': return t('inspector.status.active');
+    case 'proposed': return t('inspector.status.proposed');
+    case 'running': return t('inspector.status.running');
+    case 'awaiting_user': return t('inspector.status.awaiting_user');
+    case 'decided': return t('inspector.status.decided');
+    case 'failed': return t('inspector.status.failed');
+    case 'reviewing': return t('inspector.status.reviewing');
+    case 'awaiting_human_approval': return t('inspector.status.awaiting_human_approval');
+    case 'scope_violation': return t('inspector.status.scope_violation');
+    case 'revise_requested': return t('inspector.status.revise_requested');
+    case 'escalated': return t('inspector.status.escalated');
+    case 'paused': return t('inspector.status.paused');
+    case 'approved': return t('inspector.status.approved');
+    case 'auto_merge_armed': return t('inspector.status.auto_merge_armed');
+    case 'merged': return t('inspector.status.merged');
+    case 'verified': return t('inspector.status.verified');
+    case 'candidate': return t('inspector.status.candidate');
+    case 'archived': return t('inspector.status.archived');
+    case 'all': return t('inspector.status.all');
+    case 'pending': return t('inspector.status.pending');
+    case 'passed': return t('inspector.status.passed');
+    case 'blocked_on_user': return t('inspector.status.blocked_on_user');
+    case 'done': return t('inspector.status.done');
+    case 'cancelled': return t('inspector.status.cancelled');
+    case 'superseded': return t('inspector.status.superseded');
+    case 'global': return t('inspector.status.global');
+    case 'project': return t('inspector.status.project');
+    case 'run': return t('inspector.status.run');
+    case 'decision': return t('inspector.status.decision');
+    case 'constraint': return t('inspector.status.constraint');
+    case 'progress': return t('inspector.status.progress');
+    case 'codebase_fact': return t('inspector.status.codebase_fact');
+    case 'pitfall': return t('inspector.status.pitfall');
+    case 'preference': return t('inspector.status.preference');
+    case 'receipt': return t('inspector.status.receipt');
+    case 'direction': return t('inspector.status.direction');
+    case 'detail': return t('inspector.status.detail');
+    case 'approve': return t('inspector.status.approve');
+    case 'revise': return t('inspector.status.revise');
+    default: return value.replaceAll('_', ' ');
+  }
+}
+
 const PANELS: readonly [Panel, IconName][] = [['Topology', 'topology'], ['Review', 'review'], ['Files', 'file'], ['Memory', 'memory']];
 
 export function renderTabs(act: Actions): void {
@@ -62,15 +107,15 @@ function topology(api: Api, act: Actions): Node[] {
   const s = selectedSession();
   const runs = visibleRuns().slice(-8);
   const head = h('header', { class: 'panel-head' },
-    h('h2', { text: S.global ? 'Agent network · all projects' : 'Agent network' }),
-    h('small', { text: runs.length + ' worker' + (runs.length === 1 ? '' : 's') }));
+    h('h2', { text: S.global ? t('inspector.networkAll') : t('inspector.network') }),
+    h('small', { text: t(runs.length === 1 ? 'inspector.workerSingle' : 'inspector.workers', { count: runs.length }) }));
   const topo = h('div', { class: 'topo', id: 'topo' });
   const wires = svgEl('svg', { class: 'topo-wires', id: 'topo-wires', 'aria-hidden': 'true' });
   topo.append(wires);
   const hub = h('button', { type: 'button', class: 'topo-node hub', 'data-node': 'hub', 'data-focus-key': 'topo-hub', onclick: () => act.setPane('chat') },
-    h('div', { class: 'n-top' }, h('span', { class: 'vendor-tag', text: S.global ? 'Global' : 'Hub' }), h('span', { class: 'model', text: s ? (s.profile_id === 'builtin-hub' ? 'local' : s.provider_model) : '' })),
-    h('div', { class: 'n-title', text: S.global ? 'Global Hub' : s?.name ?? 'No project selected' }),
-    h('div', { class: 'n-foot' }, h('span', { class: 'dot ' + (s && S.live.has(s.id) ? 'dot--think pulse' : 'dot--idle') }), h('span', { text: s && S.live.has(s.id) ? 'Thinking' : 'Coordinating' })));
+    h('div', { class: 'n-top' }, h('span', { class: 'vendor-tag', text: S.global ? t('inspector.global') : t('inspector.hub') }), h('span', { class: 'model', text: s ? (s.profile_id === 'builtin-hub' ? t('inspector.local') : s.provider_model) : '' })),
+    h('div', { class: 'n-title', text: S.global ? t('inspector.globalHub') : s?.name ?? t('inspector.noProject') }),
+    h('div', { class: 'n-foot' }, h('span', { class: 'dot ' + (s && S.live.has(s.id) ? 'dot--think pulse' : 'dot--idle') }), h('span', { text: s && S.live.has(s.id) ? t('inspector.thinking') : t('inspector.coordinating') })));
   topo.append(hub);
   for (const r of runs) {
     const tone = runTone(r.status);
@@ -79,34 +124,34 @@ function topology(api: Api, act: Actions): Node[] {
       type: 'button', class: 'topo-node', 'data-node': r.id, 'data-tone': tone, 'aria-pressed': String(r.id === S.activeRun), 'data-focus-key': 'topo-' + r.id,
       onclick: () => act.openRun(r.id, true), title: r.instructions.slice(0, 240),
     },
-    h('div', { class: 'n-top' }, h('span', { class: 'vendor-tag', 'data-vendor': r.vendor, text: vendorLabel(r.vendor) }), h('span', { class: 'model', text: r.model ?? 'default' })),
+    h('div', { class: 'n-top' }, h('span', { class: 'vendor-tag', 'data-vendor': r.vendor, text: vendorLabel(r.vendor) }), h('span', { class: 'model', text: r.model ?? t('inspector.defaultModel') })),
     h('div', { class: 'n-title', text: r.instructions.split('\n')[0] || r.id }),
     h('div', { class: 'n-foot' }, h('span', { text: runLabel(r.status) }), h('span', { class: 'progress', 'data-tone': tone, style: '--value:' + pct + '%' }, h('i')), h('span', { text: r.current_attempt + '/' + r.max_attempts }))));
   }
-  if (!runs.length) topo.append(h('p', { class: 'topo-empty', text: 'No Worker runs yet. Create a ticket from a message, then dispatch a Worker.' }));
+  if (!runs.length) topo.append(h('p', { class: 'topo-empty', text: t('inspector.noWorkerRuns') }));
 
   const nodes: Node[] = [head, topo];
   if (!S.global && s) {
     const tickets = S.tickets.filter(t => t.hub === s.id);
     const list = h('div', { class: 'ticket-list' });
-    for (const t of tickets.slice(-6).reverse()) {
-      const open = t.status === 'active' || t.status === 'proposed';
+    for (const ticket of tickets.slice(-6).reverse()) {
+      const open = ticket.status === 'active' || ticket.status === 'proposed';
       list.append(h('div', { class: 'ticket-row' },
-        icon('ticket', 'ic--sm'), h('span', { class: 'id', text: t.id }),
-        h('span', { class: 'grow ellipsis', text: t.status.replaceAll('_', ' ') + ' · ' + t.used + '/' + t.limit + ' runs' }),
-        open && t.used < t.limit ? button('Dispatch', () => dispatchWorker(api, act, t.id), undefined, { 'data-focus-key': 'disp-' + t.id }) : null));
+        icon('ticket', 'ic--sm'), h('span', { class: 'id', text: ticket.id }),
+        h('span', { class: 'grow ellipsis', text: t('inspector.ticketRuns', { status: displayStatus(ticket.status), used: ticket.used, limit: ticket.limit }) }),
+        open && ticket.used < ticket.limit ? button(t('inspector.dispatch'), () => dispatchWorker(api, act, ticket.id), undefined, { 'data-focus-key': 'disp-' + ticket.id }) : null));
     }
-    nodes.push(h('header', { class: 'panel-head' }, h('h2', { text: 'Tickets' }),
-      button([icon('bolt', 'ic--sm'), 'Dispatch Worker'], () => dispatchWorker(api, act, null), 'btn-ghost', { 'data-focus-key': 'disp-free' })));
-    nodes.push(tickets.length ? list : h('p', { class: 'empty', text: 'No tickets. Use “Create ticket” on one of your messages.' }));
+    nodes.push(h('header', { class: 'panel-head' }, h('h2', { text: t('inspector.tickets') }),
+      button([icon('bolt', 'ic--sm'), t('inspector.dispatchWorker')], () => dispatchWorker(api, act, null), 'btn-ghost', { 'data-focus-key': 'disp-free' })));
+    nodes.push(tickets.length ? list : h('p', { class: 'empty', text: t('inspector.noTickets') }));
   }
   const waiting = runs.find(r => r.status === 'needs_review');
   if (waiting) {
     const sha = waiting.observed_sha ?? waiting.result_sha;
     nodes.push(h('article', { class: 'card', 'data-tone': 'review' },
-      h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: waiting.id + ' · waiting for your decision' }), h('span', { class: 'vendor-tag', 'data-vendor': waiting.vendor, text: waiting.vendor })),
-      h('p', { class: 'card-sub', text: (waiting.detail ?? 'Host verification finished.') + (sha ? ' Result ' + short(sha) + '.' : '') }),
-      h('div', { class: 'actions' }, button([icon('review', 'ic--sm'), 'Open review'], () => act.openRun(waiting.id, true), 'btn-primary', { 'data-focus-key': 'quick-review' }))));
+      h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: t('inspector.waitingDecision', { id: waiting.id }) }), h('span', { class: 'vendor-tag', 'data-vendor': waiting.vendor, text: waiting.vendor })),
+      h('p', { class: 'card-sub', text: sha ? t('inspector.verificationResult', { detail: waiting.detail ?? t('inspector.verificationFinished'), sha: short(sha) }) : (waiting.detail ?? t('inspector.verificationFinished')) }),
+      h('div', { class: 'actions' }, button([icon('review', 'ic--sm'), t('inspector.openReview')], () => act.openRun(waiting.id, true), 'btn-primary', { 'data-focus-key': 'quick-review' }))));
   }
   return nodes;
 }
@@ -170,11 +215,11 @@ function parseFiles(files: string): { path: string; add: string; del: string }[]
 
 function reviewSubtabs(api: Api, act: Actions): HTMLElement {
   const views: [ReviewView, string, number][] = [
-    ['runs', 'Runs', needsReview().length],
-    ['council', 'Council', awaitingCouncils().length],
-    ['pr_gates', 'PR Gates', attentionPrGates().length],
+    ['runs', t('inspector.runs'), needsReview().length],
+    ['council', t('inspector.council'), awaitingCouncils().length],
+    ['pr_gates', t('inspector.prGates'), attentionPrGates().length],
   ];
-  const bar = h('div', { class: 'review-subtabs', role: 'group', 'aria-label': 'Review sections' });
+  const bar = h('div', { class: 'review-subtabs', role: 'group', 'aria-label': t('inspector.reviewSections') });
   for (const [key, label, count] of views) {
     const b = button(label, () => { S.reviewView = key; void renderInspector(api, act); }, 'subtab', {
       'aria-pressed': String(S.reviewView === key),
@@ -212,16 +257,16 @@ function councilSection(api: Api, act: Actions): Node[] {
   const list = S.councils;
   const active = list.find(c => c.id === S.activeCouncil) ?? list.find(c => c.status === 'awaiting_user') ?? list.slice(-1)[0];
   const head = h('header', { class: 'panel-head' },
-    h('h2', { text: 'Blind Council' }),
-    button([icon('bolt', 'ic--sm'), 'New Council'], () => startCouncilDialog(api, act), 'btn-ghost', { 'data-focus-key': 'new-council', disabled: S.pause.paused }));
+    h('h2', { text: t('inspector.blindCouncil') }),
+    button([icon('bolt', 'ic--sm'), t('inspector.newCouncil')], () => startCouncilDialog(api, act), 'btn-ghost', { 'data-focus-key': 'new-council', disabled: S.pause.paused }));
   if (!active) {
-    return [head, h('p', { class: 'empty', text: 'No blind councils yet. Start one to gather anonymous proposals from enabled managers.' })];
+    return [head, h('p', { class: 'empty', text: t('inspector.noCouncils') })];
   }
   const nodes: Node[] = [head];
   if (list.length > 1) {
-    const picker = h('select', { class: 'field run-picker', 'aria-label': 'Council session', 'data-focus-key': 'council-picker' });
+    const picker = h('select', { class: 'field run-picker', 'aria-label': t('inspector.councilSession'), 'data-focus-key': 'council-picker' });
     for (const c of list.slice().reverse()) {
-      picker.add(new Option(c.id + ' · ' + c.status.replaceAll('_', ' ') + ' · ' + c.prompt.slice(0, 44), c.id));
+      picker.add(new Option(c.id + ' · ' + displayStatus(c.status) + ' · ' + c.prompt.slice(0, 44), c.id));
     }
     picker.value = active.id;
     picker.addEventListener('change', () => { S.activeCouncil = picker.value; void renderInspector(api, act); });
@@ -230,8 +275,8 @@ function councilSection(api: Api, act: Actions): Node[] {
 
   const meta = h('section', { class: 'review-head' },
     h('div', { class: 'row' },
-      h('span', { class: 'eyebrow grow', text: active.id + ' · ' + active.level }),
-      h('span', { class: 'pill-tag', 'data-tone': councilTone(active.status), text: active.status.replaceAll('_', ' ') })),
+      h('span', { class: 'eyebrow grow', text: active.id + ' · ' + displayStatus(active.level) }),
+      h('span', { class: 'pill-tag', 'data-tone': councilTone(active.status), text: displayStatus(active.status) })),
     h('h2', { text: active.prompt }),
     active.escalation_reasons.length
       ? h('div', { class: 'chips' }, ...active.escalation_reasons.map(r => h('span', { class: 'pill-tag', 'data-tone': 'review', text: r })))
@@ -252,49 +297,49 @@ function councilSection(api: Api, act: Actions): Node[] {
       h('span', { class: 'card-title grow', text: p.label }),
       revealed
         ? h('span', { class: 'vendor-tag', 'data-vendor': p.vendor ?? undefined, text: vendorLabel(p.vendor!) + (p.model ? ' · ' + p.model : '') })
-        : h('span', { class: 'pill-tag', text: 'Blind' })),
+        : h('span', { class: 'pill-tag', text: t('inspector.blind') })),
     h('p', { class: 'proposal-summary', text: p.payload.summary }),
     h('p', { class: 'card-sub', text: p.payload.approach }),
     h('div', { class: 'risk-chips' },
-      h('span', { class: 'pill-tag', text: p.payload.touched_paths.length + ' paths' }),
-      p.payload.security_sensitive ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: 'security sensitive' }) : null,
-      p.payload.public_interface_changes ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: 'public API change' }) : null,
-      p.payload.new_dependencies.length ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: p.payload.new_dependencies.length + ' new deps' }) : null,
-      p.payload.beyond_request ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: 'beyond request' }) : null,
-      p.payload.open_questions.length ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: p.payload.open_questions.length + ' open questions' }) : null),
-    p.payload.pros.length ? h('p', { class: 'decision-note', text: 'Pros: ' + p.payload.pros.join(' · ') }) : null,
-    p.payload.cons.length ? h('p', { class: 'decision-note', text: 'Cons: ' + p.payload.cons.join(' · ') }) : null);
+      h('span', { class: 'pill-tag', text: t('inspector.pathsCount', { count: p.payload.touched_paths.length }) }),
+      p.payload.security_sensitive ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: t('inspector.securitySensitive') }) : null,
+      p.payload.public_interface_changes ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: t('inspector.publicApiChange') }) : null,
+      p.payload.new_dependencies.length ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: t('inspector.depsCount', { count: p.payload.new_dependencies.length }) }) : null,
+      p.payload.beyond_request ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: t('inspector.beyondRequest') }) : null,
+      p.payload.open_questions.length ? h('span', { class: 'pill-tag', 'data-tone': 'review', text: t('inspector.questionsCount', { count: p.payload.open_questions.length }) }) : null),
+    p.payload.pros.length ? h('p', { class: 'decision-note', text: t('inspector.pros', { items: p.payload.pros.join(' · ') }) }) : null,
+    p.payload.cons.length ? h('p', { class: 'decision-note', text: t('inspector.cons', { items: p.payload.cons.join(' · ') }) }) : null);
     grid.append(card);
   }
   nodes.push(grid);
 
   if (active.status === 'awaiting_user' && active.proposals.length) {
-    const [noteL, note] = areaField('Decision note', { rows: 2, placeholder: 'Optional rationale for choosing this proposal.' });
+    const [noteL, note] = areaField(t('inspector.decisionNote'), { rows: 2, placeholder: t('inspector.optionalRationale') });
     note.dataset.focusKey = 'council-note-' + active.id;
     const choiceBar = h('div', { class: 'actions' });
     const btns: HTMLButtonElement[] = [];
     for (const p of active.proposals) {
-      const b = button('Choose ' + p.label, () => {
+      const b = button(t('inspector.chooseProposal', { label: p.label }), () => {
         selectedLabel = p.label;
         for (const x of btns) x.setAttribute('aria-pressed', String(x === b));
       }, 'btn-ghost', { 'aria-pressed': String(selectedLabel === p.label), 'data-focus-key': 'choose-' + p.label });
       btns.push(b);
       choiceBar.append(b);
     }
-    const confirm = button([icon('check'), 'Confirm decision'], () => {
+    const confirm = button([icon('check'), t('inspector.confirmDecision')], () => {
       if (!selectedLabel) return;
       confirm.disabled = true;
       void api.resolveCouncil(active.id, selectedLabel, note.value.trim() || null).then(async updated => {
         S.activeCouncil = updated.id;
-        act.tell('Council decided: ' + selectedLabel, 'info');
+        act.tell(t('inspector.councilDecided', { label: selectedLabel }), 'info');
         await act.refresh();
       }).catch(e => { confirm.disabled = false; act.problem(e); });
     }, 'btn-primary', { 'data-focus-key': 'confirm-council' });
     nodes.push(h('section', { class: 'card decision', 'data-tone': 'review' },
-      h('span', { class: 'card-title', text: 'Select winning proposal' }),
+      h('span', { class: 'card-title', text: t('inspector.selectProposal') }),
       choiceBar, noteL, h('div', { class: 'actions' }, confirm)));
   } else if (active.decision_note) {
-    nodes.push(h('p', { class: 'decision-note', text: 'Decision note: ' + active.decision_note }));
+    nodes.push(h('p', { class: 'decision-note', text: t('inspector.decisionNoteValue', { note: active.decision_note }) }));
   }
   return nodes;
 }
@@ -318,14 +363,14 @@ function approvalDiffSlot(api: Api, act: Actions, gate: PrGateDto): HTMLElement 
     slot.append(diffPanel(cached, gate.pr_url));
     return slot;
   }
-  const load = button('Show the diff for ' + short(gate.head_sha), () => {
+  const load = button(t('inspector.showDiff', { sha: short(gate.head_sha) }), () => {
     load.disabled = true;
     void api.prGateDiff(gate.id).then(diff => {
       S.prGateDiffs.set(diffKey, diff);
       slot.replaceChildren(diffPanel(diff, gate.pr_url));
     }).catch((e: unknown) => {
       load.disabled = false;
-      act.tell(e instanceof Error ? e.message : 'The diff could not be read', 'info');
+      act.tell(e instanceof Error ? e.message : t('inspector.diffReadError'), 'info');
     });
   }, 'btn-ghost', { 'data-focus-key': 'show-diff' });
   slot.append(load);
@@ -338,19 +383,19 @@ function diffPanel(diff: PrGateDiffDto, prUrl?: string | null): HTMLElement {
   const body = h('pre', { class: 'diff-body', text: allLines.slice(0, 400).join('\n') });
   let expanded = false;
   const toggle = lineTruncated
-    ? button('Show all ' + allLines.length + ' lines', () => {
+    ? button(t('inspector.showAllLines', { count: allLines.length }), () => {
         expanded = !expanded;
         body.textContent = (expanded ? allLines : allLines.slice(0, 400)).join('\n');
-        if (toggle) toggle.textContent = expanded ? 'Show first 400 lines' : 'Show all ' + allLines.length + ' lines';
+        if (toggle) toggle.textContent = expanded ? t('inspector.showFirstLines') : t('inspector.showAllLines', { count: allLines.length });
       }, 'btn-ghost', { 'data-focus-key': 'toggle-full-diff' })
     : null;
   const safePr = safeHttpsUrl(prUrl);
   return h('div', { class: 'diff-panel', 'data-diff': 'text' },
-    h('div', { class: 'diff-title', text: short(diff.base_sha) + ' .. ' + short(diff.head_sha) + ' · ' + diff.bytes + ' bytes' }),
+    h('div', { class: 'diff-title', text: t('inspector.diffBytes', { base: short(diff.base_sha), head: short(diff.head_sha), bytes: diff.bytes }) }),
     diff.truncated || lineTruncated
-      ? h('p', { class: 'field-hint', 'data-truncated': 'true', text: (lineTruncated && !diff.truncated ? 'Showing first 400 of ' + allLines.length + ' lines. ' : 'Showing the first ' + diff.text.length + ' of ' + diff.bytes + ' bytes. ') + 'Full diff is never silently hidden.' },
+      ? h('p', { class: 'field-hint', 'data-truncated': 'true', text: lineTruncated && !diff.truncated ? t('inspector.truncatedLines', { count: allLines.length }) : t('inspector.truncatedBytes', { shown: diff.text.length, total: diff.bytes }) },
           toggle,
-          safePr ? h('a', { href: safePr, target: '_blank', rel: 'noopener noreferrer', class: 'btn-ghost', text: 'Open PR on GitHub' }) : null)
+          safePr ? h('a', { href: safePr, target: '_blank', rel: 'noopener noreferrer', class: 'btn-ghost', text: t('inspector.openGithubPr') }) : null)
       : null,
     body);
 }
@@ -363,35 +408,35 @@ function prGateEvidenceSlot(gate: PrGateDto): HTMLElement | null {
     ? ev.receipt_not_done?.trim() || null
     : null;
   const box = h('div', { class: 'diff-well', 'data-gate-evidence': gate.head_sha },
-    h('div', { class: 'diff-title', text: 'Evidence for ' + short(gate.head_sha) }));
+    h('div', { class: 'diff-title', text: t('inspector.evidenceFor', { sha: short(gate.head_sha) }) }));
   if (tests.length) {
-    for (const t of tests) {
+    for (const test of tests) {
       box.append(h('div', { class: 'diff-row' },
-        h('span', { class: 'pill-tag', 'data-tone': t.status === 'passed' ? 'done' : t.status === 'failed' ? 'fail' : 'review', text: t.status }),
-        h('span', { class: 'path', text: (t.source === 'ci' ? 'CI: ' : t.source === 'host_run' ? 'Host: ' : 'Claim: ') + (t.name || t.summary) })));
+        h('span', { class: 'pill-tag', 'data-tone': test.status === 'passed' ? 'done' : test.status === 'failed' ? 'fail' : 'review', text: displayStatus(test.status) }),
+        h('span', { class: 'path', text: t(test.source === 'ci' ? 'inspector.evidenceCi' : test.source === 'host_run' ? 'inspector.evidenceHost' : 'inspector.evidenceClaim', { name: test.name || test.summary }) })));
     }
   } else {
-    box.append(h('div', { class: 'diff-row' }, h('span', { class: 'path', text: 'No test result recorded for ' + short(gate.head_sha) + '.' })));
+    box.append(h('div', { class: 'diff-row' }, h('span', { class: 'path', text: t('inspector.noTestResult', { sha: short(gate.head_sha) }) })));
   }
   box.append(h('div', { class: 'diff-row' },
-    h('span', { class: 'path', text: notDone ? 'Not done (Worker): ' + notDone : 'No unfinished items listed by Worker.' })));
+    h('span', { class: 'path', text: notDone ? t('inspector.notDoneWorker', { items: notDone }) : t('inspector.noUnfinished') })));
   return box;
 }
 
 function prGatesSection(api: Api, act: Actions): Node[] {
   const list = S.prGates;
   const head = h('header', { class: 'panel-head' },
-    h('h2', { text: 'PR Gates & SCM Observer' }),
-    h('small', { text: S.pause.paused ? 'Globally paused' : list.length + ' gates' }));
+    h('h2', { text: t('inspector.gatesHeading') }),
+    h('small', { text: S.pause.paused ? t('inspector.globallyPaused') : t('inspector.gateCount', { count: list.length }) }));
   const active = list.find(g => g.id === S.activePrGate) ?? attentionPrGates()[0] ?? list.slice(-1)[0];
   if (!active) {
-    return [head, h('p', { class: 'empty', text: 'No PR gates yet. Completed Worker runs can be pushed and reviewed through PR Gate.' })];
+    return [head, h('p', { class: 'empty', text: t('inspector.noGates') })];
   }
   const nodes: Node[] = [head];
   if (list.length > 1) {
-    const picker = h('select', { class: 'field run-picker', 'aria-label': 'PR Gate', 'data-focus-key': 'pr-gate-picker' });
+    const picker = h('select', { class: 'field run-picker', 'aria-label': t('inspector.prGate'), 'data-focus-key': 'pr-gate-picker' });
     for (const g of list.slice().reverse()) {
-      picker.add(new Option(g.id + ' · ' + g.status.replaceAll('_', ' ') + ' · ' + g.repo_slug, g.id));
+      picker.add(new Option(g.id + ' · ' + displayStatus(g.status) + ' · ' + g.repo_slug, g.id));
     }
     picker.value = active.id;
     picker.addEventListener('change', () => { S.activePrGate = picker.value; void renderInspector(api, act); });
@@ -407,42 +452,42 @@ function prGatesSection(api: Api, act: Actions): Node[] {
   const gateCard = h('section', { class: 'card pr-gate-card', 'data-tone': prGateTone(active.status) },
     h('div', { class: 'row' },
       h('span', { class: 'card-title grow', text: active.repo_slug + (active.pr_number ? ' #' + active.pr_number : '') }),
-      safePr ? h('a', { href: safePr, target: '_blank', rel: 'noopener noreferrer', class: 'pill-tag', 'data-pr-link': 'true', text: 'GitHub PR' }) : null,
-      h('span', { class: 'pill-tag', 'data-tone': prGateTone(active.status), text: active.status.replaceAll('_', ' ') })),
+      safePr ? h('a', { href: safePr, target: '_blank', rel: 'noopener noreferrer', class: 'pill-tag', 'data-pr-link': 'true', text: t('inspector.githubPr') }) : null,
+      h('span', { class: 'pill-tag', 'data-tone': prGateTone(active.status), text: displayStatus(active.status) })),
     h('div', { class: 'chips' },
-      h('span', { class: 'sha' }, h('b', { text: 'branch' }), active.branch),
-      h('span', { class: 'sha' }, h('b', { text: 'base' }), short(active.base_sha)),
-      h('span', { class: 'sha', 'data-tone': 'done' }, h('b', { text: 'head' }), short(active.head_sha)),
-      active.auto_merge_armed ? h('span', { class: 'pill-tag', 'data-tone': 'done', text: 'auto-merge armed' }) : null,
-      active.revise_rounds > 0 ? h('span', { class: 'pill-tag', text: active.revise_rounds + ' revise rounds' }) : null),
+      h('span', { class: 'sha' }, h('b', { text: t('inspector.branch') }), active.branch),
+      h('span', { class: 'sha' }, h('b', { text: t('inspector.base') }), short(active.base_sha)),
+      h('span', { class: 'sha', 'data-tone': 'done' }, h('b', { text: t('inspector.head') }), short(active.head_sha)),
+      active.auto_merge_armed ? h('span', { class: 'pill-tag', 'data-tone': 'done', text: t('inspector.autoMergeArmed') }) : null,
+      active.revise_rounds > 0 ? h('span', { class: 'pill-tag', text: t('inspector.reviseRounds', { count: active.revise_rounds }) }) : null),
     active.scope_violations.length
       ? h('div', { class: 'diff-well' },
-          h('div', { class: 'diff-title', text: 'Scope violations (' + active.scope_violations.length + ')' }),
+          h('div', { class: 'diff-title', text: t('inspector.scopeViolations', { count: active.scope_violations.length }) }),
           ...active.scope_violations.map(v => h('div', { class: 'diff-row' }, h('span', { class: 'path', text: v }))))
       : null,
     prGateEvidenceSlot(active),
     // Exactly the SHA a person is being asked to approve, and what it contains.
     active.status === 'awaiting_human_approval'
       ? h('div', { class: 'diff-well', 'data-approval': 'pending' },
-          h('div', { class: 'diff-title', text: 'Waiting for your approval of ' + short(active.head_sha) }),
-          h('p', { class: 'field-hint', text: 'Reviewers approved this exact commit. Auto-merge is not armed and nothing is sent to GitHub until you approve this same SHA.' }),
+          h('div', { class: 'diff-title', text: t('inspector.waitingApproval', { sha: short(active.head_sha) }) }),
+          h('p', { class: 'field-hint', text: t('inspector.approvalExplanation') }),
           approvalDiffSlot(api, act, active))
       : null,
     h('div', { class: 'actions' },
       active.status === 'awaiting_human_approval'
-        ? button([icon('check', 'ic--sm'), 'Approve ' + short(active.head_sha)], () => {
+        ? button([icon('check', 'ic--sm'), t('inspector.approveSha', { sha: short(active.head_sha) })], () => {
             void api.approvePrGate(active.id, active.head_sha).then(async () => {
-              act.tell('Approved ' + short(active.head_sha), 'info');
+              act.tell(t('inspector.approvedSha', { sha: short(active.head_sha) }), 'info');
               await act.refresh();
             }).catch((e: unknown) => {
               // A gate whose head moved refuses the old SHA: say so, do not retry.
-              act.tell(e instanceof Error ? e.message : 'The approval was refused', 'info');
+              act.tell(e instanceof Error ? e.message : t('inspector.approvalRefused'), 'info');
               void act.refresh();
             });
           }, 'btn-primary', { 'data-focus-key': 'approve-pr-gate', disabled: S.pause.paused })
         : null,
       canRunGate
-        ? button([icon('review', 'ic--sm'), 'Run PR Gate'], () => {
+        ? button([icon('review', 'ic--sm'), t('inspector.runPrGate')], () => {
             // A re-run names its heterogeneous reviewer again, as opening one does.
             void api.run(active.run_id).then(d => openPrGateDialog(api, act, d.run, active)).catch(act.problem);
           }, 'btn-primary', { 'data-focus-key': 'run-pr-gate', disabled: S.pause.paused })
@@ -450,11 +495,11 @@ function prGatesSection(api: Api, act: Actions): Node[] {
   nodes.push(gateCard);
 
   if (active.reviews.length) {
-    const revBox = h('section', { class: 'diff-well' }, h('div', { class: 'diff-title', text: 'Heterogeneous reviews (' + active.reviews.length + ')' }));
+    const revBox = h('section', { class: 'diff-well' }, h('div', { class: 'diff-title', text: t('inspector.heterogeneousReviews', { count: active.reviews.length }) }));
     for (const rv of active.reviews) {
       revBox.append(h('div', { class: 'diff-row' },
         h('span', { class: 'vendor-tag', 'data-vendor': rv.reviewer_vendor, text: vendorLabel(rv.reviewer_vendor) }),
-        h('span', { class: 'path', text: rv.reviewer_model + ' · ' + rv.verdict + ' @ ' + short(rv.reviewed_sha) + (rv.comments ? ' — ' + rv.comments : '') })));
+        h('span', { class: 'path', text: rv.reviewer_model + ' · ' + displayStatus(rv.verdict) + ' @ ' + short(rv.reviewed_sha) + (rv.comments ? ' — ' + rv.comments : '') })));
     }
     nodes.push(revBox);
   }
@@ -476,33 +521,33 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
   }
   const runs = visibleRuns();
   const run = activeRunDto();
-  if (!run) return [sub, h('p', { class: 'empty', text: 'No Worker run selected. Dispatch a Worker from a ticket to see host verification here.' })];
+  if (!run) return [sub, h('p', { class: 'empty', text: t('inspector.noRunSelected') })];
   let detail: RunDetail | undefined = S.details.get(run.id);
   try { detail = await api.run(run.id); S.details.set(run.id, detail); } catch { /* keep the last known detail */ }
   const r: RunDto = detail?.run ?? run;
   const tone = runTone(r.status);
   const sha = r.observed_sha ?? r.result_sha;
 
-  const picker = h('select', { class: 'field run-picker', 'aria-label': 'Worker run', 'data-focus-key': 'run-picker' });
+  const picker = h('select', { class: 'field run-picker', 'aria-label': t('inspector.workerRun'), 'data-focus-key': 'run-picker' });
   for (const x of runs.slice().reverse()) picker.add(new Option(x.id + ' · ' + runLabel(x.status) + ' · ' + (x.instructions.split('\n')[0] ?? '').slice(0, 50), x.id));
   picker.value = r.id;
   picker.addEventListener('change', () => act.openRun(picker.value));
 
   const head = h('section', { class: 'review-head' },
-    h('div', { class: 'row' }, h('span', { class: 'eyebrow grow', text: r.id + ' · attempt ' + r.current_attempt + '/' + r.max_attempts }), h('span', { class: 'vendor-tag', 'data-vendor': r.vendor, text: vendorLabel(r.vendor) + (r.model ? ' · ' + r.model : '') })),
+    h('div', { class: 'row' }, h('span', { class: 'eyebrow grow', text: t('inspector.attemptProgress', { id: r.id, current: r.current_attempt, max: r.max_attempts }) }), h('span', { class: 'vendor-tag', 'data-vendor': r.vendor, text: vendorLabel(r.vendor) + (r.model ? ' · ' + r.model : '') })),
     h('h2', { text: r.instructions.split('\n')[0] || r.id }),
     h('div', { class: 'chips' },
       h('span', { class: 'pill-tag', 'data-tone': tone, text: runLabel(r.status) }),
-      h('span', { class: 'sha' }, h('b', { text: 'base' }), short(r.base_sha)),
-      r.observed_sha ? h('span', { class: 'sha', 'data-tone': 'review' }, h('b', { text: 'observed' }), short(r.observed_sha)) : null,
-      r.result_sha ? h('span', { class: 'sha', 'data-tone': 'done' }, h('b', { text: 'result' }), short(r.result_sha)) : null),
+      h('span', { class: 'sha' }, h('b', { text: t('inspector.base') }), short(r.base_sha)),
+      r.observed_sha ? h('span', { class: 'sha', 'data-tone': 'review' }, h('b', { text: t('inspector.observed') }), short(r.observed_sha)) : null,
+      r.result_sha ? h('span', { class: 'sha', 'data-tone': 'done' }, h('b', { text: t('inspector.result') }), short(r.result_sha)) : null),
     r.detail ? h('p', { class: 'card-sub', text: r.detail }) : null,
-    r.resolution ? h('p', { class: 'card-sub', text: 'Resolution: ' + r.resolution }) : null);
+    r.resolution ? h('p', { class: 'card-sub', text: t('inspector.resolution', { resolution: r.resolution }) }) : null);
 
   const evidence = approvalEvidence(r, detail?.evidence);
   const nodes: Node[] = [sub, runs.length > 1 ? picker : h('span'), head, evidenceCard(evidence)];
 
-  const diff = h('section', { class: 'diff-well' }, h('div', { class: 'diff-title' }, icon('branch', 'ic--sm'), 'What changed', sha ? h('span', { class: 'sha', text: short(sha) }) : null));
+  const diff = h('section', { class: 'diff-well' }, h('div', { class: 'diff-title' }, icon('branch', 'ic--sm'), t('inspector.whatChanged'), sha ? h('span', { class: 'sha', text: short(sha) }) : null));
   if (detail?.commit) {
     for (const c of detail.commit.commits.split('\n').filter(Boolean)) {
       const [hash, ...rest] = c.split(' ');
@@ -511,23 +556,23 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
     for (const f of parseFiles(detail.commit.files)) {
       diff.append(h('div', { class: 'diff-row' }, h('span', { class: 'path', text: f.path }), f.add ? h('span', { class: 'add', text: '+' + f.add }) : null, f.del ? h('span', { class: 'del', text: '−' + f.del }) : null));
     }
-  } else diff.append(h('div', { class: 'diff-row' }, h('span', { class: 'path', text: r.status === 'running' || r.status === 'pending' ? 'The Worker has not produced a result yet.' : 'No commit evidence recorded for this run.' })));
+  } else diff.append(h('div', { class: 'diff-row' }, h('span', { class: 'path', text: r.status === 'running' || r.status === 'pending' ? t('inspector.workerNoResult') : t('inspector.noCommitEvidence') })));
   nodes.push(diff);
 
   // Decision
   const decision = h('section', { class: 'card decision', 'data-tone': tone });
   const reviewable = r.status === 'needs_review' || r.status === 'interrupted';
   if (reviewable) {
-    const [noteL, note] = areaField('Decision note', { rows: 2, placeholder: 'Required for Mark failed and Allow retry. Example: tests fail on Windows path handling.' });
+    const [noteL, note] = areaField(t('inspector.decisionNote'), { rows: 2, placeholder: t('inspector.decisionRequired') });
     note.dataset.focusKey = 'decision-note-' + r.id;
     const err = h('p', { class: 'field-hint', role: 'alert' });
     err.style.color = 'var(--red)';
     const resolve = (d: Decision) => {
       const text = note.value.trim();
-      if (d !== 'accept' && !text) { err.textContent = 'Write a note so the next attempt knows what to change.'; note.focus(); return; }
+      if (d !== 'accept' && !text) { err.textContent = t('inspector.writeDecisionNote'); note.focus(); return; }
       void api.resolve(r.id, d, text, d === 'accept' ? sha : null).then(async () => {
         confirmAccept = null;
-        act.tell(d === 'accept' ? 'Accepted ' + short(sha) : d === 'fail' ? 'Run marked failed' : 'Retry allowed', 'info');
+        act.tell(d === 'accept' ? t('inspector.acceptedSha', { sha: short(sha) }) : d === 'fail' ? t('inspector.runMarkedFailed') : t('inspector.retryAllowed'), 'info');
         await act.refresh();
         if (d !== 'accept' && text) rememberRule(api, act, text, { run_id: r.id });
       }).catch(act.problem);
@@ -535,20 +580,20 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
     const acts = h('div', { class: 'actions' });
     if (sha && confirmAccept === r.id) {
       acts.append(
-        button([icon('check'), 'Confirm accept ' + short(sha)], () => resolve('accept'), 'btn-primary', { 'data-focus-key': 'confirm-accept' }),
-        button('Back', () => { confirmAccept = null; void renderInspector(api, act); }, 'btn-ghost', { 'data-focus-key': 'accept-back' }));
+        button([icon('check'), t('inspector.confirmAccept', { sha: short(sha) })], () => resolve('accept'), 'btn-primary', { 'data-focus-key': 'confirm-accept' }),
+        button(t('inspector.back'), () => { confirmAccept = null; void renderInspector(api, act); }, 'btn-ghost', { 'data-focus-key': 'accept-back' }));
     } else {
-      if (sha) acts.append(button([icon('check'), 'Accept ' + short(sha)], () => { confirmAccept = r.id; void renderInspector(api, act).then(() => document.querySelector<HTMLElement>('[data-focus-key="confirm-accept"]')?.focus()); }, 'btn-primary', { 'data-focus-key': 'accept' }));
-      acts.append(button('Mark failed', () => resolve('fail'), 'btn-danger', { 'data-focus-key': 'fail' }), button('Allow retry', () => resolve('allow_retry'), 'btn-ghost', { 'data-focus-key': 'allow-retry' }));
+      if (sha) acts.append(button([icon('check'), t('inspector.acceptSha', { sha: short(sha) })], () => { confirmAccept = r.id; void renderInspector(api, act).then(() => document.querySelector<HTMLElement>('[data-focus-key="confirm-accept"]')?.focus()); }, 'btn-primary', { 'data-focus-key': 'accept' }));
+      acts.append(button(t('inspector.markFailed'), () => resolve('fail'), 'btn-danger', { 'data-focus-key': 'fail' }), button(t('inspector.allowRetry'), () => resolve('allow_retry'), 'btn-ghost', { 'data-focus-key': 'allow-retry' }));
     }
-    decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: sha ? 'Your decision on ' + short(sha) : 'Your decision' })), noteL, err, acts,
-      h('p', { class: 'decision-note', text: sha ? 'Accept applies only to ' + short(sha) + ', the SHA shown here. Allow retry supersedes this attempt and starts a fresh branch on the next run.' : 'No result SHA was observed, so this run can only be failed or retried.' }));
+    decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: sha ? t('inspector.decisionOnSha', { sha: short(sha) }) : t('inspector.yourDecision') })), noteL, err, acts,
+      h('p', { class: 'decision-note', text: sha ? t('inspector.acceptExplanation', { sha: short(sha) }) : t('inspector.noResultSha') }));
   } else {
-    decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: r.status === 'done' ? 'Accepted and verified' : r.status === 'failed' ? 'Closed as failed' : 'Worker in progress' })));
+    decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: r.status === 'done' ? t('inspector.acceptedVerified') : r.status === 'failed' ? t('inspector.closedFailed') : t('inspector.workerInProgress') })));
   }
   const ops = h('div', { class: 'actions' });
-  if (r.status === 'running' || r.status === 'pending') ops.append(button([icon('stop', 'ic--sm'), 'Cancel'], () => { void api.cancelRun(r.id).then(() => { act.tell('Cancel requested', 'info'); return act.refresh(); }).catch(act.problem); }, 'btn-danger', { 'data-focus-key': 'run-cancel' }));
-  if (r.status === 'failed' || r.status === 'interrupted') ops.append(button([icon('retry', 'ic--sm'), 'Retry'], () => { void api.retry(r.id).then(() => { act.tell('Retry scheduled', 'info'); return act.refresh(); }).catch(act.problem); }, 'btn-ghost', { 'data-focus-key': 'run-retry' }));
+  if (r.status === 'running' || r.status === 'pending') ops.append(button([icon('stop', 'ic--sm'), t('inspector.cancel')], () => { void api.cancelRun(r.id).then(() => { act.tell(t('inspector.cancelRequested'), 'info'); return act.refresh(); }).catch(act.problem); }, 'btn-danger', { 'data-focus-key': 'run-cancel' }));
+  if (r.status === 'failed' || r.status === 'interrupted') ops.append(button([icon('retry', 'ic--sm'), t('inspector.retry')], () => { void api.retry(r.id).then(() => { act.tell(t('inspector.retryScheduled'), 'info'); return act.refresh(); }).catch(act.problem); }, 'btn-ghost', { 'data-focus-key': 'run-retry' }));
   if (r.status === 'done' && r.result_source === 'agent' && r.result_sha) {
     const runGates = S.prGates.filter(g => g.run_id === r.id);
     const activeOrMergedGate = runGates.find(g =>
@@ -556,14 +601,14 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
     );
     const latestGate = runGates[runGates.length - 1];
     if (latestGate) {
-      ops.append(button([icon('review', 'ic--sm'), 'View PR Gate'], () => {
+      ops.append(button([icon('review', 'ic--sm'), t('inspector.viewPrGate')], () => {
         S.activePrGate = (activeOrMergedGate ?? latestGate).id;
         S.reviewView = 'pr_gates';
         act.setPanel('Review');
       }, 'btn-ghost', { 'data-focus-key': 'view-pr-gate' }));
     }
     if (!activeOrMergedGate) {
-      ops.append(button([icon('review', 'ic--sm'), 'Open PR Gate'], () => openPrGateDialog(api, act, r), 'btn-primary', { 'data-focus-key': 'open-pr-gate', disabled: S.pause.paused }));
+      ops.append(button([icon('review', 'ic--sm'), t('inspector.openPrGate')], () => openPrGateDialog(api, act, r), 'btn-primary', { 'data-focus-key': 'open-pr-gate', disabled: S.pause.paused }));
     }
   }
   if (ops.childElementCount) decision.append(ops);
@@ -571,15 +616,15 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
 
   // Follow-up chat with the Worker
   if (r.status !== 'done' && r.status !== 'failed') {
-    const [chatL, chat] = areaField('Ask the Worker', { rows: 2, placeholder: 'Follow-up question or correction for this attempt' });
+    const [chatL, chat] = areaField(t('inspector.askWorker'), { rows: 2, placeholder: t('inspector.followUp') });
     chat.dataset.focusKey = 'worker-chat-' + r.id;
     const live = S.live.get(r.id);
-    nodes.push(h('section', { class: 'card chat-box' }, h('div', { class: 'row' }, icon('chat', 'ic--sm'), h('span', { class: 'card-title', text: 'worker-chat' })),
+    nodes.push(h('section', { class: 'card chat-box' }, h('div', { class: 'row' }, icon('chat', 'ic--sm'), h('span', { class: 'card-title', text: t('inspector.workerChat') })),
       live?.text ? h('p', { class: 'card-sub mono', text: live.text.slice(-400) }) : null,
-      chatL, h('div', { class: 'row chat-send' }, button([icon('send', 'ic--sm'), 'Send to Worker'], () => {
+      chatL, h('div', { class: 'row chat-send' }, button([icon('send', 'ic--sm'), t('inspector.sendWorker')], () => {
         const text = chat.value.trim();
         if (!text) return;
-        void api.workerChat(r.id, text).then(() => { chat.value = ''; act.tell('Sent to ' + r.id, 'info'); }).catch(act.problem);
+        void api.workerChat(r.id, text).then(() => { chat.value = ''; act.tell(t('inspector.sentTo', { id: r.id }), 'info'); }).catch(act.problem);
       }, 'btn-ghost', { 'data-focus-key': 'worker-chat-send' }))));
   }
   return nodes;
@@ -588,51 +633,51 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
 /* ---------- Files ---------- */
 function files(api: Api, act: Actions): Node[] {
   const s = selectedSession();
-  if (!s) return [h('p', { class: 'empty', text: 'Choose a project Hub to browse its registered repository.' })];
-  const input = h('input', { type: 'text', value: S.filePath, placeholder: 'src/main.rs', 'aria-label': 'Relative file path', 'data-focus-key': 'file-path', spellcheck: false });
+  if (!s) return [h('p', { class: 'empty', text: t('inspector.chooseProjectFiles') })];
+  const input = h('input', { type: 'text', value: S.filePath, placeholder: t('inspector.examplePath'), 'aria-label': t('inspector.relativePath'), 'data-focus-key': 'file-path', spellcheck: false });
   const read = () => {
     const path = input.value.trim();
     if (!path) return;
     S.filePath = path;
     void api.repoFile(s.id, path).then(v => { S.fileText = v.text; S.fileError = ''; act.rerender(); })
-      .catch(e => { S.fileText = null; S.fileError = e instanceof Error ? e.message : 'The file could not be read'; act.rerender(); });
+      .catch(e => { S.fileText = null; S.fileError = e instanceof Error ? e.message : t('inspector.fileReadError'); act.rerender(); });
   };
   input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); read(); } });
-  const form = h('div', { class: 'file-form' }, input, button([icon('file', 'ic--sm'), 'Read'], read, 'btn-ghost', { 'data-focus-key': 'file-read' }));
-  const nodes: Node[] = [h('header', { class: 'panel-head' }, h('h2', { text: 'Project files' }), h('small', { text: 'read-only' })), form];
+  const form = h('div', { class: 'file-form' }, input, button([icon('file', 'ic--sm'), t('inspector.read')], read, 'btn-ghost', { 'data-focus-key': 'file-read' }));
+  const nodes: Node[] = [h('header', { class: 'panel-head' }, h('h2', { text: t('inspector.projectFiles') }), h('small', { text: t('inspector.readOnly') })), form];
   if (S.fileError) nodes.push(h('p', { class: 'empty', role: 'alert', text: S.fileError }));
   if (S.fileText !== null) {
     const ol = h('ol');
     for (const line of S.fileText.split('\n').slice(0, 4000)) ol.append(h('li', { text: line || ' ' }));
     nodes.push(h('div', { class: 'file-view', tabindex: '0', 'aria-label': S.filePath }, ol));
-  } else if (!S.fileError) nodes.push(h('p', { class: 'empty', text: 'Paths resolve inside ' + s.repo_cwd.split(/[\\/]/).pop() + '; files outside the registered repository are refused.' }));
+  } else if (!S.fileError) nodes.push(h('p', { class: 'empty', text: t('inspector.pathsInside', { repo: s.repo_cwd.split(/[\\/]/).pop() ?? '' }) }));
   return nodes;
 }
 
 /* ---------- Memory ---------- */
 function memory(api: Api, act: Actions): Node[] {
   const s = selectedSession();
-  if (!s) return [h('p', { class: 'empty', text: 'Choose a project Hub to see its verified memory.' })];
+  if (!s) return [h('p', { class: 'empty', text: t('inspector.chooseProjectMemory') })];
   const kinds = ['all', ...new Set(S.memory.map(m => m.kind))];
-  const filters = h('div', { class: 'mem-filters', role: 'group', 'aria-label': 'Filter by kind' });
-  for (const k of kinds) filters.append(button(k.replaceAll('_', ' '), () => { S.memFilter = k; act.rerender(); }, undefined, { 'aria-pressed': String(S.memFilter === k), 'data-focus-key': 'mem-' + k }));
+  const filters = h('div', { class: 'mem-filters', role: 'group', 'aria-label': t('inspector.filterKind') });
+  for (const k of kinds) filters.append(button(displayStatus(k), () => { S.memFilter = k; act.rerender(); }, undefined, { 'aria-pressed': String(S.memFilter === k), 'data-focus-key': 'mem-' + k }));
   const items = S.memory.filter(m => m.status !== 'archived' && (S.memFilter === 'all' || m.kind === S.memFilter));
   const nodes: Node[] = [
-    h('header', { class: 'panel-head' }, h('h2', { text: 'Verified memory' }), h('small', { text: S.memory.filter(m => m.status === 'verified').length + ' verified' })),
-    h('p', { class: 'card-sub', text: 'Rules carry across providers. Use “Remember this rule” on a message or a review decision; drafts become active only after you confirm.' }),
+    h('header', { class: 'panel-head' }, h('h2', { text: t('inspector.verifiedMemory') }), h('small', { text: t('inspector.verifiedCount', { count: S.memory.filter(m => m.status === 'verified').length }) })),
+    h('p', { class: 'card-sub', text: t('inspector.memoryHint') }),
     filters,
   ];
-  if (!items.length) nodes.push(h('p', { class: 'empty', text: 'No memory in this view yet.' }));
+  if (!items.length) nodes.push(h('p', { class: 'empty', text: t('inspector.noMemory') }));
   for (const m of items) {
     const tone = m.status === 'verified' ? 'done' : m.status === 'candidate' ? 'review' : 'archive';
     nodes.push(h('article', { class: 'card mem-item' },
       h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: m.title }),
-        m.status === 'verified' ? button('Archive', () => { void api.archiveMemory(s.id, m.id).then(() => act.refresh()).catch(act.problem); }, 'btn-ghost', { 'data-focus-key': 'arch-' + m.id }) : null),
+        m.status === 'verified' ? button(t('inspector.archive'), () => { void api.archiveMemory(s.id, m.id).then(() => act.refresh()).catch(act.problem); }, 'btn-ghost', { 'data-focus-key': 'arch-' + m.id }) : null),
       h('p', { text: m.content }),
       h('div', { class: 'mem-meta' },
-        h('span', { class: 'pill-tag', 'data-tone': tone, text: m.status }),
-        h('span', { class: 'pill-tag', text: m.kind.replaceAll('_', ' ') }),
-        h('span', { class: 'pill-tag', text: m.scope }),
+        h('span', { class: 'pill-tag', 'data-tone': tone, text: displayStatus(m.status) }),
+        h('span', { class: 'pill-tag', text: displayStatus(m.kind) }),
+        h('span', { class: 'pill-tag', text: displayStatus(m.scope) }),
         ...m.tags.slice(0, 4).map(t => h('span', { class: 'pill-tag', text: '#' + t })))));
   }
   return nodes;
