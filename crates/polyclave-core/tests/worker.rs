@@ -492,7 +492,15 @@ async fn commit_and_stage_uses_only_the_authorized_attempt_and_preserves_r1() {
         .unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(sandbox_roots).unwrap(),
-        json!([work.workspace.cwd])
+        json!([
+            work.workspace.cwd,
+            work.workspace.staging.join("polyclave-tmp")
+        ])
+    );
+    assert!(
+        !serde_json::from_str::<Vec<std::path::PathBuf>>(sandbox_roots)
+            .unwrap()
+            .contains(&work.workspace.staging)
     );
     assert!(codex
         .args
