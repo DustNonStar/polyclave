@@ -479,3 +479,10 @@ The reviewer authorized updating the R1 worker test to expect that subdirectory 
 ## [detail] Startup reconciliation racing with early approval
 
 An early approval can run concurrently with startup reconciliation (`bins/polyclaved/src/hub_api.rs:804`). This is safe for a given gate: `approve_pr_gate` takes the process-wide per-gate `auto_merge_locks` before changing the ledger or consulting GitHub (`crates/polyclave-hub/src/pr_gate.rs:1519`), and `reconcile_auto_merge` takes the same lock and re-reads the gate before acting (`crates/polyclave-hub/src/pr_gate.rs:1794`). The registry maps each gate ID to one mutex (`crates/polyclave-hub/src/pr_gate.rs:775`). Reconciliation's initial list can omit a newly armed gate; that approval handles its own remote operation and leaves uncertain outcomes for later reconciliation. No change to `pr_gate.rs` is recommended.
+
+## [detail] P0 batch 1 Task 3: policy refusal cannot carry the required specific reason
+
+1. Task 3 requires a reviewer-vendor refusal to be `Error::Policy` and to name the reason `reviewer vendor must differ from the author vendor`. `crates/polyclave-hub/src/lib.rs:41` defines `Policy` as a unit variant shared by unrelated failures. `bins/polyclaved/src/hub_api/http.rs:715` maps every such error to `The host refused this operation`. The named existing test must match `Err(Error::Policy)`.
+2. A unit variant carries no information distinguishing this refusal from other policy refusals. Giving every policy refusal the vendor message would misreport unrelated errors; changing the variant would break the required pattern and other existing tests. This exposes an overlooked error-interface assumption.
+3. Recommended: authorize a dedicated policy error variant with the required message and authorize the named test to match it; alternatively specify contextual error mapping that preserves `Error::Policy` without mislabeling unrelated failures.
+4. Stopped before implementation as the work list requires for a code conflict. Task 3 and its tests remain undone.
