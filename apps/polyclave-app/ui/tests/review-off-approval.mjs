@@ -1,6 +1,4 @@
-// Offline browser check of the Needs you entry: when a gate waits for an
-// exact-SHA approval, Needs you opens that approval card even while older
-// failed Runs are also waiting, at 1440 and on a 375 px phone.
+// Offline browser check: a gate with no reviews (AI review off) shows the review-off approval explanation, at 1440 and on a 375 px phone.
 import assert from 'node:assert/strict';
 import { resolve, sep } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -69,8 +67,22 @@ try {
     const overflow = await page.evaluate(() => ({ body: document.documentElement.scrollWidth, viewport: innerWidth }));
     assert.equal(overflow.body, width, 'no horizontal overflow on the approval card');
     assert.deepEqual(errors, []);
-    console.log('needs you approval first ' + width + 'x' + height + ' ok');
     await page.close();
+    gate.reviews = [{ reviewer_vendor: 'claude', reviewer_model: 'fixture', reviewed_sha: shaB, verdict: 'approve', comments: 'OK' }];
+    const reviewed = await browser.newPage({ viewport: { width, height } });
+    await reviewed.route('**/*', handle);
+    await reviewed.addInitScript(() => { sessionStorage.setItem('pc-session', 'f'.repeat(32)); });
+    await reviewed.goto('http://127.0.0.1:4310/?visit=1');
+    await reviewed.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected');
+    if (width === 375) await reviewed.getByRole('button', { name: 'Workspace', exact: true }).click();
+    await reviewed.locator('#needs-you').click();
+    await reviewed.locator('.pr-gate-card').waitFor({ state: 'visible' });
+    const reviewedText = await reviewed.locator('.pr-gate-card').textContent();
+    assert.match(reviewedText, /Reviewers approved this exact commit\./);
+    assert.doesNotMatch(reviewedText, /AI review is off for this PR/);
+    await reviewed.close();
+    gate.reviews = [];
+    console.log('review-off approval card ' + width + 'x' + height + ' ok');
   }
 } finally {
   await browser.close();

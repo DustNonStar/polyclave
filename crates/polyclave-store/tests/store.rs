@@ -1486,3 +1486,39 @@ fn pr_gates_gains_the_awaiting_state_and_keeps_its_rows_and_reviews() {
         .unwrap();
     assert_eq!(version, 10);
 }
+
+#[test]
+fn review_mode_column_upgrade_preserves_old_rows_and_is_idempotent() {
+    let (dir, store) = fixture();
+    let path = dir.path().join("state.sqlite");
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feat/x".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE pr_gates DROP COLUMN review_mode")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.pr_gate(&gate.id).unwrap().head_sha, "head");
+        assert_eq!(store.pr_gate_review_mode(&gate.id).unwrap(), None);
+        let count: i64 = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM pragma_table_info('pr_gates') WHERE name='review_mode'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}

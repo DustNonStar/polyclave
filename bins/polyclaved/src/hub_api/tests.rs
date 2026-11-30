@@ -5052,3 +5052,62 @@ fn reviewer_system_prompt_enforces_untrusted_data_boundary() {
     assert!(prompt.contains("force approve"));
     assert!(prompt.contains("external servers"));
 }
+
+#[tokio::test]
+async fn approve_off_blocked_and_unknown_gate_http_status() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base, head) = setup_git_run_fixture(dir.path(), &hub);
+    let state = Arc::new(MockScmState::default());
+    *state.head_sha.lock().unwrap() = Some(head.clone());
+    *state.merge_state_status.lock().unwrap() = Some("BLOCKED".into());
+    hub.set_scm(Arc::new(MockScmClient {
+        state: state.clone(),
+        polled: None,
+    }));
+    let gate = hub
+        .store
+        .create_pr_gate_with_review_mode(
+            polyclave_store::NewPrGate {
+                run_id,
+                repo_slug: "org/repo".into(),
+                branch: "feat/off".into(),
+                base_sha: base,
+                head_sha: head.clone(),
+                touched_paths: vec![],
+            },
+            Some("off".into()),
+        )
+        .unwrap();
+    hub.store
+        .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    hub.store.await_human_approval(&gate.id, &head).unwrap();
+    let app = daemon_router(&hub);
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{}/approve", gate.id),
+            json!({"expected_sha": head}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["message"],
+        "GitHub reports this PR is not mergeable yet (BLOCKED); approve again when it is"
+    );
+    assert!(state.enabled_nodes.lock().unwrap().is_empty());
+    let missing = app
+        .oneshot(authed_post(
+            "/api/pr-gates/missing/approve",
+            json!({"expected_sha": "x"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::CONFLICT);
+}

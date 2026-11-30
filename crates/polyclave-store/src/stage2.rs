@@ -49,6 +49,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
 /// `pr_reviews` references `pr_gates`, and foreign keys are enforced, so its rows
 /// are parked in a temporary table while the parent is replaced and restored
 /// afterwards: the child never points at a missing parent, and nothing is lost.
+// Any later rebuild must carry review_mode, or review-off gates silently return to arming.
 fn rebuild_pr_gates(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE pr_gates_rebuilt (

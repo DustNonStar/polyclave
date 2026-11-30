@@ -1502,10 +1502,59 @@ pub async fn approve_pr_gate(
         return Err(Error::Policy);
     }
     let guard = auto_merge_locks().lock(gate_id).await;
+    let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
     let review_mode = deps
         .store
         .pr_gate_review_mode(gate_id)
         .map_err(map_store_err)?;
+    if review_mode.as_deref() == Some("off") {
+        if waiting_gate.status != PrGateStatus::AwaitingHumanApproval
+            || waiting_gate.auto_merge_armed
+            || waiting_gate.head_sha != expected_head_sha
+        {
+            return Err(Error::Policy);
+        }
+        let pr_number = waiting_gate.pr_number.ok_or(Error::Policy)?;
+        let pr_state = deps
+            .scm
+            .get_pr_state(&waiting_gate.repo_slug, pr_number as u64)
+            .await
+            .map_err(map_scm_err)?;
+        if pr_state.head_sha != expected_head_sha {
+            return Err(Error::Policy);
+        }
+        let merge_state = match pr_state.merge_state_status.clone() {
+            Some(status) => Some(status),
+            None => deps
+                .scm
+                .get_pr_merge_state_status(&pr_state.node_id)
+                .await
+                .ok()
+                .flatten(),
+        };
+        if !is_immediately_mergeable(merge_state.as_deref()) {
+            return Err(Error::Http {
+                status: 409,
+                detail: format!(
+                    "GitHub reports this PR is not mergeable yet ({}); approve again when it is",
+                    merge_state.as_deref().unwrap_or("unknown")
+                ),
+            });
+        }
+        let gate = deps
+            .store
+            .approve_pr_gate(gate_id, expected_head_sha)
+            .map_err(map_store_err)?;
+        return merge_immediately(
+            deps,
+            guard,
+            gate,
+            expected_head_sha.to_owned(),
+            pr_state.node_id,
+            hub_session_id,
+        )
+        .await;
+    }
     // Atomic against the ledger: the gate must still be waiting for this SHA.
     let gate = deps
         .store
@@ -1561,18 +1610,6 @@ pub async fn approve_pr_gate(
             hub_session_id,
         )
         .await;
-    }
-    if review_mode.as_deref() == Some("off") {
-        deps.store
-            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
-            .map_err(map_store_err)?;
-        return Err(Error::Http {
-            status: 409,
-            detail: format!(
-                "GitHub reports this PR is not mergeable yet ({}); approve again when it is",
-                merge_state.as_deref().unwrap_or("unknown")
-            ),
-        });
     }
     arm_and_enable(
         deps,
@@ -2834,6 +2871,72 @@ mod tests {
                 assert_eq!(scm.started.available_permits(), 0);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn off_blocked_can_be_approved_after_becoming_clean() {
+        let fix = setup_git_and_store();
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&fix.good_head_sha);
+        *scm.state.merge_status.lock().unwrap() = Some("BLOCKED".into());
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let mut request = range_request(&fix, &fix.good_head_sha, "feat/off-retry");
+        request.review_mode = Some(ReviewMode::Off);
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        let before: i64 = fix
+            .store
+            .read(|db| Ok(db.query_row("SELECT count(*) FROM change_log", [], |r| r.get(0))?))
+            .unwrap();
+        assert!(matches!(
+            approve_pr_gate(&deps, &gate.id, &gate.head_sha, None).await,
+            Err(Error::Http { status: 409, .. })
+        ));
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::AwaitingHumanApproval
+        );
+        let after: i64 = fix
+            .store
+            .read(|db| Ok(db.query_row("SELECT count(*) FROM change_log", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(before, after);
+        assert!(scm.ops().is_empty());
+        *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+        assert_eq!(
+            approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
+                .await
+                .unwrap()
+                .status,
+            PrGateStatus::Merged
+        );
+        assert_eq!(scm.ops(), vec!["merge"]);
+    }
+
+    #[tokio::test]
+    async fn off_unknown_merge_state_keeps_gate_waiting() {
+        let fix = setup_git_and_store();
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&fix.good_head_sha);
+        *scm.state.merge_status.lock().unwrap() = None;
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let mut request = range_request(&fix, &fix.good_head_sha, "feat/off-unknown");
+        request.review_mode = Some(ReviewMode::Off);
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        match approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
+            .await
+            .unwrap_err()
+        {
+            Error::Http { status, detail } => {
+                assert_eq!(status, 409);
+                assert!(detail.contains("(unknown)"));
+            }
+            err => panic!("{err:?}"),
+        }
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::AwaitingHumanApproval
+        );
+        assert!(scm.ops().is_empty());
     }
 
     #[tokio::test]
