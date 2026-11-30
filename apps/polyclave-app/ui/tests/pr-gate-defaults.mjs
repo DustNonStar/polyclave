@@ -10,6 +10,8 @@ const run = { id: 'r1', ticket_id: 't1', hub_session_id: 'sfixture', worker_sess
 const baseDefaults = { scm_policy: 'strict', repo_slug: 'org/repo', branch: 'feature/from-host', pr_title: 'Title from host', review_mode: 'daily_heterogeneous', reviewer: { vendor: 'claude', model: 'host-model', reasoning_effort: 'high' } };
 let defaults = baseDefaults;
 let posts = [];
+let defaultsRequests = 0;
+let delayDefaults = null;
 
 async function handle(route) {
   const path = new URL(route.request().url()).pathname;
@@ -20,7 +22,11 @@ async function handle(route) {
     if (path === '/api/sessions') return json([session]);
     if (path === '/api/runs') return json([run]);
     if (path === '/api/runs/r1') return json({ run, commit: null, evidence: null });
-    if (path === '/api/runs/r1/pr-gate-defaults') return defaults === null ? json({}, 500) : json(defaults);
+    if (path === '/api/runs/r1/pr-gate-defaults') {
+      defaultsRequests++;
+      if (delayDefaults) await delayDefaults(defaultsRequests);
+      return defaults === null ? json({}, 500) : json(defaults);
+    }
     if (path === '/api/pr-gates/r1/run' && route.request().method() === 'POST') {
       posts.push(JSON.parse(route.request().postData() ?? '{}'));
       return json({ id: 'g1' });
@@ -42,6 +48,7 @@ try {
     for (const variant of ['strict', 'local', 'missing', 'failure']) {
       defaults = variant === 'failure' ? null : { ...baseDefaults, ...(variant === 'local' ? { scm_policy: 'local_only', repo_slug: 'local/fixture' } : variant === 'missing' ? { repo_slug: null } : {}) };
       posts = [];
+      defaultsRequests = 0;
       const page = await browser.newPage({ viewport: { width, height } });
       const errors = [];
       page.on('pageerror', e => errors.push(e.message));
@@ -65,6 +72,9 @@ try {
         assert.equal(await dialog.getByRole('radio', { name: 'Daily' }).getAttribute('aria-checked'), 'true');
         assert.equal(await dialog.getByRole('radio', { name: 'Claude' }).getAttribute('aria-checked'), 'true');
         assert.equal(await dialog.getByRole('radio', { name: 'High', exact: true }).getAttribute('aria-checked'), 'true');
+      } else {
+        assert.equal(await fields.nth(1).inputValue(), 'polyclave/r1');
+        assert.equal(await fields.nth(2).inputValue(), 'Original instruction');
       }
       const overflow = await dialog.evaluate(el => [...el.querySelectorAll('*'), el].filter(e => e.scrollWidth > e.clientWidth && getComputedStyle(e).overflowX === 'visible').map(e => e.tagName));
       assert.deepEqual(overflow, [], 'dialog has no visible horizontal overflow');
@@ -81,6 +91,35 @@ try {
       assert.deepEqual(errors, []);
       await page.close();
     }
+    defaults = baseDefaults;
+    defaultsRequests = 0;
+    let releaseFirst, releaseLater, requestStarted;
+    const first = new Promise(resolve => { releaseFirst = resolve; });
+    const later = new Promise(resolve => { releaseLater = resolve; });
+    const started = new Promise(resolve => { requestStarted = resolve; });
+    delayDefaults = count => { requestStarted(); return count === 1 ? first : later; };
+    const page = await browser.newPage({ viewport: { width, height } });
+    await page.route('**/*', handle);
+    await page.addInitScript(() => { sessionStorage.setItem('pc-session', 'f'.repeat(32)); });
+    await page.goto('http://127.0.0.1:4310/?visit=1');
+    await page.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected');
+    if (width === 375) await page.getByRole('button', { name: 'Inspect', exact: true }).click();
+    await page.locator('#tab-review').click();
+    await page.locator('[data-focus-key="open-pr-gate"]').evaluate(button => { button.click(); button.click(); });
+    await started;
+    releaseFirst();
+    const dialog = page.locator('#modal');
+    await page.locator('#dialog-title').waitFor({ state: 'visible' });
+    const slug = dialog.locator('.dlg-body input').nth(0);
+    await slug.fill('typed/repo');
+    const laterResponse = defaultsRequests > 1 ? page.waitForResponse(response => response.url().endsWith('/pr-gate-defaults')) : null;
+    releaseLater();
+    if (laterResponse) await laterResponse;
+    assert.equal(defaultsRequests, 1);
+    assert.equal(await page.locator('dialog[open]').count(), 1);
+    assert.equal(await slug.inputValue(), 'typed/repo');
+    delayDefaults = null;
+    await page.close();
     console.log('PR gate defaults ' + width + 'x' + height + ' ok');
   }
 } finally {

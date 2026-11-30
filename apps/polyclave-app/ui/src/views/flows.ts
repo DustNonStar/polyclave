@@ -2,7 +2,7 @@
 import { t } from '../i18n.js';
 import type { Api } from '../api/client.js';
 import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDefaultsDto, PrGateDto, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
-import { S, selectedSession } from '../state/store.js';
+import { S, activeRunDto, selectedSession } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, h } from './elements.js';
 import { areaField, closeDialog, openDialog, segmented, selectField, textField } from './dialog.js';
@@ -175,11 +175,22 @@ export function tokenDialog(act: Actions): void {
 // `rerun` re-runs that gate (failed, escalated, scope violation or paused):
 // the reviewer is chosen again here, because a re-run without one falls back
 // to repository defaults that rarely hold a heterogeneous reviewer.
+let prGateDefaultsLoading: object | null = null;
+
 export function openPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto): void {
   if (rerun) { showPrGateDialog(api, act, run, rerun); return; }
+  if (prGateDefaultsLoading) return;
+  const request = {};
+  prGateDefaultsLoading = request;
+  const finish = (defaults?: PrGateDefaultsDto) => {
+    if (prGateDefaultsLoading !== request) return;
+    prGateDefaultsLoading = null;
+    if ((document.getElementById('modal') as HTMLDialogElement).open || activeRunDto()?.id !== run.id) return;
+    showPrGateDialog(api, act, run, undefined, defaults);
+  };
   void api.prGateDefaults(run.id).then(
-    defaults => showPrGateDialog(api, act, run, undefined, defaults),
-    () => showPrGateDialog(api, act, run),
+    defaults => finish(defaults),
+    () => finish(),
   );
 }
 
