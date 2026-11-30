@@ -232,6 +232,18 @@ Two whole-Task Runs stopped without changing code. Task 3 is therefore done in t
     - re-approval is idempotent;
     - the user's working tree and base branch are untouched (compare their SHA and `git status --porcelain` before and after).
 
+## Task 4 split (lead decision of 2026-11-30)
+
+Task 4 is done in two parts from the start, because whole-Task Runs repeatedly stopped early in this batch.
+
+- **Part 4a — commit `feat(daemon): derive pr gate defaults and offer the gate when a run is done`:** Task 4 Do items 1–4 and their Rust tests.
+  - The defaults route.
+  - The derived `repo_slug`; the Hub tool schema makes `repo_slug` optional.
+  - The one-time Hub notice.
+  - `auto_gate_on_done` (stored, default `false`, at most one gate per Run, restart-safe). Regenerate `proto.ts`.
+  - Only the UI literal changes that the new proto field forces may touch UI files in this part, for example the default `ReviewPolicyDto` in `apps/polyclave-app/ui/src/state/store.ts`.
+- **Part 4b — commit `feat(ui): pre-fill the pr gate dialog from the host defaults`. Base: Part 4a.** Task 4 Do item 5 and the browser test.
+
 ## Task 4 — Default gate entry when a Run is `done`
 
 - **Commit:** `feat(daemon,ui): offer the pr gate by default when a run is done`
