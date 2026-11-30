@@ -92,6 +92,39 @@ fn coverage(plan: &ReviewPlan, base: &str, head: &str) -> Result<ReviewCoverageD
     })
 }
 
+fn aggregate_review_outcomes(
+    outcomes: Vec<(usize, Vec<String>, ReviewOutcome)>,
+    chunk_count: usize,
+) -> Result<ReviewOutcome> {
+    if outcomes.is_empty() {
+        return Err(Error::ReviewCoverage);
+    }
+    let verdict = if outcomes
+        .iter()
+        .any(|(_, _, o)| o.verdict == ReviewVerdict::Revise)
+    {
+        ReviewVerdict::Revise
+    } else {
+        ReviewVerdict::Approve
+    };
+    let comments = outcomes
+        .into_iter()
+        .map(|(i, files, o)| {
+            if chunk_count == 1 {
+                o.comments
+            } else {
+                format!(
+                    "### Part {i}/{chunk_count}: {}\n{}",
+                    files.join(", "),
+                    o.comments
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    Ok(ReviewOutcome { verdict, comments })
+}
+
 pub fn review_file_path(file: &str) -> String {
     let file = file.replace('\\', "/");
     if let Some((path, suffix)) = file.rsplit_once(" (part ") {
@@ -978,6 +1011,9 @@ fn reviewable_diff(
         }
         Err(error) => return Err(error),
     };
+    if plan.chunks.is_empty() {
+        return escalate(deps, &gate.id, hub_session_id, "review_coverage", "every changed file is excluded from review text (lockfile, generated or binary); a human must review it").map(Some);
+    }
     if !plan.too_large {
         return Ok(None);
     }
@@ -1615,30 +1651,7 @@ pub async fn execute_admitted_pr_gate(
                                 Err(e) => return Ok(Err((chunk.index, e))),
                             }
                         }
-                        let verdict = if outcomes
-                            .iter()
-                            .any(|(_, _, o)| o.verdict == ReviewVerdict::Revise)
-                        {
-                            ReviewVerdict::Revise
-                        } else {
-                            ReviewVerdict::Approve
-                        };
-                        let comments = outcomes
-                            .into_iter()
-                            .map(|(i, files, o)| {
-                                if chunk_count == 1 {
-                                    o.comments
-                                } else {
-                                    format!(
-                                        "### Part {i}/{chunk_count}: {}\n{}",
-                                        files.join(", "),
-                                        o.comments
-                                    )
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n\n");
-                        Ok(Ok(ReviewOutcome { verdict, comments }))
+                        Ok(aggregate_review_outcomes(outcomes, chunk_count).map_err(|e| (0, e)))
                     },
                 )
                 .await
@@ -4754,6 +4767,129 @@ mod tests {
             coverage(&plan, "base", "head"),
             Err(Error::ReviewCoverage)
         ));
+    }
+
+    #[test]
+    fn empty_seat_outcomes_are_not_an_approval() {
+        assert!(matches!(
+            aggregate_review_outcomes(Vec::new(), 0),
+            Err(Error::ReviewCoverage)
+        ));
+    }
+
+    #[tokio::test]
+    async fn excluded_only_ranges_require_human_review_unless_off() {
+        for off in [false, true] {
+            let fix = setup_git_and_store();
+            let work = fix._dir.path().join("work");
+            git(&work, &["checkout", "-b", "lock-only", &fix.base_sha]);
+            std::fs::write(work.join("src/Cargo.lock"), "lock data").unwrap();
+            git(&work, &["add", "src/Cargo.lock"]);
+            git(&work, &["commit", "-m", "lock only"]);
+            let head = git(&work, &["rev-parse", "HEAD"]);
+            git(
+                &work,
+                &[
+                    "push",
+                    fix.mirror.to_str().unwrap(),
+                    "HEAD:refs/heads/lock-only",
+                ],
+            );
+            assert!(review_plan(&fix.mirror, &fix.base_sha, &head)
+                .unwrap()
+                .chunks
+                .is_empty());
+            let (base_url, gh, _, server) = spawn_fake_github(fix.store.clone()).await;
+            let scm = Arc::new(
+                GitHubScmClient::new(
+                    GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                        .with_base_urls(&base_url, format!("{base_url}/graphql")),
+                )
+                .unwrap(),
+            );
+            let pusher = Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            });
+            let reviewer = Arc::new(RangeReviewer {
+                seen: Mutex::new(Vec::new()),
+            });
+            let deps = PrGateDeps {
+                store: fix.store.clone(),
+                scm,
+                reviewer: reviewer.clone(),
+                worker_revise: None,
+                pusher: pusher.clone(),
+            };
+            let mut request = range_request(&fix, &head, "feat/lock");
+            request.hub_session_id = Some("hub".into());
+            request.reviewers.push(ReviewerSpec {
+                vendor: Vendor::Agy,
+                model: "agy".into(),
+                reasoning_effort: None,
+            });
+            if off {
+                request.review_mode = Some(ReviewMode::Off);
+            }
+            let gate = run_pr_gate(&deps, request).await.unwrap();
+            assert_eq!(
+                gate.status,
+                if off {
+                    PrGateStatus::AwaitingHumanApproval
+                } else {
+                    PrGateStatus::Escalated
+                }
+            );
+            assert_eq!(pusher.pushed.lock().unwrap().len(), usize::from(off));
+            assert!(gate.reviews.is_empty());
+            assert!(reviewer.seen.lock().unwrap().is_empty());
+            assert!(gh.submitted_reviews.lock().unwrap().is_empty());
+            if !off {
+                assert_eq!(gate.pr_number, None);
+                assert!(fix.store.hub_messages("hub").unwrap().iter().any(|m| m.text.contains("every changed file is excluded from review text (lockfile, generated or binary); a human must review it")));
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_path_in_plan_escalates_through_gate_loop() {
+        let fix = setup_git_and_store();
+        std::fs::create_dir_all(fix._dir.path().join("work/src/back (part 1")).unwrap();
+        let head = extend_good_head(&fix, "src/back (part 1/2)", "text\n");
+        let plan = review_plan(&fix.mirror, &fix.base_sha, &head).unwrap();
+        assert!(matches!(
+            coverage(&plan, &fix.base_sha, &head),
+            Err(Error::ReviewCoverage)
+        ));
+        let (base_url, gh, _, server) = spawn_fake_github(fix.store.clone()).await;
+        let scm = Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("bot-tok"), SecretToken::new("rev-tok"))
+                    .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            )
+            .unwrap(),
+        );
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm,
+            reviewer: Arc::new(RangeReviewer {
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        let mut request = range_request(&fix, &head, "feat/dropped");
+        request.hub_session_id = Some("hub".into());
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert!(gate.reviews.is_empty());
+        assert!(gh.submitted_reviews.lock().unwrap().is_empty());
+        assert!(fix.store.hub_messages("hub").unwrap().iter().any(|m| m
+            .text
+            .contains("Review plan does not cover every changed file")));
+        server.abort();
     }
 
     #[tokio::test]

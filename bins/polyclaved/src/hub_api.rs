@@ -430,9 +430,17 @@ async fn execute_review_chunk(
     req: ReviewWorktreeRequest,
 ) -> HubResult<ReviewOutcome> {
     let (tx, _) = broadcast::channel(64);
+    let parts = if req.chunk_count == 1 {
+        "The range has one part.".to_owned()
+    } else {
+        format!(
+            "The range has {} parts; this is part {}.",
+            req.chunk_count, req.chunk_index
+        )
+    };
     let prompt = format!(
-                "Review PR #{} ({}), base {} to head {}. The range has {} parts; this is part {}. Judge only the files shown against the overview. Echo all files in the required files array.\n\nOverview:\n{}\n\nFiles: {}\n\nPatch:\n{}",
-                req.pr_number, req.repo_slug, req.base_sha, req.head_sha, req.chunk_count, req.chunk_index, req.range_overview, req.chunk_files.join(", "), req.chunk_text
+                "Review PR #{} ({}), base {} to head {}. {} Judge only the files shown against the overview. Echo all files in the required files array.\n\nOverview:\n{}\n\nFiles: {}\n\nPatch:\n{}",
+                req.pr_number, req.repo_slug, req.base_sha, req.head_sha, parts, req.range_overview, req.chunk_files.join(", "), req.chunk_text
             );
     let prompt = match req.cross_review_summary {
         Some(summary) => format!("{prompt}\n\nAnonymized first-round reviews:\n{summary}"),
