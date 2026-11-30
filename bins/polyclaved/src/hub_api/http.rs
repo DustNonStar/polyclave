@@ -58,7 +58,7 @@ pub(super) async fn mcp(
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"isError":false})
                 }
-                Err(err @ Error::ReviewerVendor) => {
+                Err(err @ (Error::ReviewerVendor | Error::Refused(_))) => {
                     json!({"content":[{"type":"text","text":err.to_string()}],"isError":true})
                 }
                 Err(_) => {
@@ -544,7 +544,11 @@ fn map_hub_err(err: Error) -> HttpError {
             "policy",
             "reviewer vendor must differ from the author vendor",
         ),
-        Error::Policy | Error::Profile | Error::Publish | Error::ReviewCoverage => HttpError(
+        Error::Policy
+        | Error::Refused(_)
+        | Error::Profile
+        | Error::Publish
+        | Error::ReviewCoverage => HttpError(
             StatusCode::CONFLICT,
             "conflict",
             "Request refused in the current state",

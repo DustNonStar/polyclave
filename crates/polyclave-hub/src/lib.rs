@@ -39,6 +39,8 @@ pub enum Error {
     Store,
     #[error("requested action is outside the registered scope")]
     Policy,
+    #[error("{0}")]
+    Refused(String),
     #[error("review coverage could not be verified")]
     ReviewCoverage,
     #[error("reviewer vendor must differ from the author vendor")]

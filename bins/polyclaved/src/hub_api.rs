@@ -1527,15 +1527,7 @@ impl Hub {
                     .unwrap_or_else(|| "default".into()),
                 reasoning_effort: p.reasoning_effort,
             },
-            None => polyclave_proto::PrGateReviewerDto {
-                vendor: if run.vendor == Vendor::Claude {
-                    Vendor::Codex
-                } else {
-                    Vendor::Claude
-                },
-                model: "default".into(),
-                reasoning_effort: None,
-            },
+            None => suggested_pr_gate_reviewer(run.vendor),
         };
         Ok(polyclave_proto::PrGateDefaultsDto {
             scm_policy: effective,
@@ -1701,7 +1693,19 @@ impl Hub {
                             reasoning_effort: p.reasoning_effort,
                         }]
                     })
-                    .unwrap_or_else(|| self.resolve_default_reviewers(&run.repo_cwd))
+                    .unwrap_or_else(|| {
+                        let reviewers = self.resolve_default_reviewers(&run.repo_cwd);
+                        if reviewers.is_empty() {
+                            let suggestion = suggested_pr_gate_reviewer(run.vendor);
+                            vec![ReviewerSpec {
+                                vendor: suggestion.vendor,
+                                model: suggestion.model,
+                                reasoning_effort: suggestion.reasoning_effort,
+                            }]
+                        } else {
+                            reviewers
+                        }
+                    })
             }
         };
         let hub_session_id = inputs
@@ -2168,6 +2172,18 @@ pub(crate) struct PrGateRunInputs {
     pub is_high_risk: Option<bool>,
     pub reviewers: Option<Vec<ReviewerSpec>>,
     pub review_mode: Option<ReviewMode>,
+}
+
+fn suggested_pr_gate_reviewer(author: Vendor) -> polyclave_proto::PrGateReviewerDto {
+    polyclave_proto::PrGateReviewerDto {
+        vendor: if author == Vendor::Claude {
+            Vendor::Codex
+        } else {
+            Vendor::Claude
+        },
+        model: "default".into(),
+        reasoning_effort: None,
+    }
 }
 
 pub(crate) enum PrGatePrepError {

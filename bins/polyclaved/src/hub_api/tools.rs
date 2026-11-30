@@ -154,7 +154,9 @@ impl Hub {
                         .map_err(|err| match err {
                             PrGatePrepError::ScmUnconfigured => Error::Credential,
                             PrGatePrepError::Internal => Error::Store,
-                            _ => Error::Policy,
+                            PrGatePrepError::Invalid(msg) => Error::Refused(msg.to_owned()),
+                            PrGatePrepError::Paused => Error::Refused("the host is paused".into()),
+                            PrGatePrepError::NotFound => Error::Refused("run not found".into()),
                         })?;
                     let same_repo = match (
                         polyclave_os::canonical_real_path(FsPath::new(&run.repo_cwd)),

@@ -2816,6 +2816,78 @@ async fn pr_gate_tool_reports_same_vendor_refusal() {
 }
 
 #[tokio::test]
+async fn pr_gate_tool_uses_suggested_reviewer_when_unconfigured() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    let run = hub.runs.get(&run_id).unwrap();
+    let suggestion = hub
+        .pr_gate_defaults(&run, hub.store.get_review_policy().unwrap().scm_policy)
+        .ok()
+        .unwrap()
+        .reviewer;
+    hub.store
+        .hub_enqueue("hub", "req-fallback", "run gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let gate = hub.call_tool(&scope, "run_pr_gate", json!({"run_id":run_id, "repo_slug":"org/repo", "branch":"feat/fallback", "pr_title":"Fallback"})).await.unwrap();
+    let id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(id).await;
+    let gate = hub.store.pr_gate(id).unwrap();
+    assert_eq!(gate.reviews.len(), 1);
+    assert_eq!(gate.reviews[0].reviewer_vendor, suggestion.vendor);
+    assert_eq!(gate.reviews[0].reviewer_model, suggestion.model);
+    assert_eq!(suggestion.vendor, Vendor::Claude);
+    assert_eq!(suggestion.reasoning_effort, None);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn pr_gate_mcp_reports_unverified_result_reason() {
+    let (dir, hub, _rx) = test_hub().await;
+    setup_git_run_fixture(dir.path(), &hub);
+    setup_unreceipted_run(dir.path(), &hub, "ra0000ad3", 99);
+    hub.store
+        .hub_enqueue("hub", "req-unverified-mcp", "run gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let request = Request::post("/mcp")
+        .header("authorization", format!("Bearer {}", claim.turn_credential()))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+            "name":"run_pr_gate", "arguments":{"run_id":"ra0000ad3", "repo_slug":"org/repo", "branch":"feat/unverified", "pr_title":"Unverified"}
+        }}).to_string())).unwrap();
+    let app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let response = app.oneshot(request).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["result"]["isError"], true);
+    assert!(body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("run has no R1-verified result_sha"));
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direction_invariant() {
     let (dir, hub, _rx) = test_hub().await;
     hub.store
