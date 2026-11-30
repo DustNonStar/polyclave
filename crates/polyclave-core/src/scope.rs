@@ -27,7 +27,8 @@ pub fn check_touched_paths(
     Ok(validate_touched_paths(&changed, touched_paths))
 }
 
-pub(crate) fn read_touched_paths(
+/// Read changed paths from the authoritative mirror for a commit range.
+pub fn read_touched_paths(
     mirror: &Path,
     base_sha: &str,
     head_sha: &str,

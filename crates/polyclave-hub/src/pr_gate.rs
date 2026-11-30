@@ -792,8 +792,18 @@ pub fn host_high_risk_reason(touched_paths: &[String]) -> Option<&'static str> {
     if touched_paths.len() > 40 {
         return Some("more than 40 touched paths");
     }
+    const SENSITIVE_SEGMENTS: &[&str] = &[
+        "auth",
+        "credential",
+        "keychain",
+        "sandbox",
+        "seatbelt",
+        "secret",
+        "token",
+        "migration",
+    ];
     for path in touched_paths {
-        let path = path.to_ascii_lowercase();
+        let path = path.replace('\\', "/").to_ascii_lowercase();
         if path.starts_with(".github/") || path.starts_with("scripts/") {
             return Some("automation path");
         }
@@ -812,20 +822,10 @@ pub fn host_high_risk_reason(touched_paths: &[String]) -> Option<&'static str> {
         }) {
             return Some("configuration file");
         }
-        if segments.iter().any(|segment| {
-            [
-                "auth",
-                "credential",
-                "keychain",
-                "sandbox",
-                "seatbelt",
-                "secret",
-                "token",
-                "migration",
-            ]
+        if segments
             .iter()
-            .any(|term| segment.contains(term))
-        }) {
+            .any(|segment| SENSITIVE_SEGMENTS.iter().any(|term| segment.contains(term)))
+        {
             return Some("sensitive path");
         }
     }
@@ -844,7 +844,14 @@ pub fn admit_pr_gate(
     }
 
     let (author_vendor, _, _) = lookup_author_launch(store, &req.run_id)?;
-    let is_high_risk = req.is_high_risk || host_high_risk_reason(&req.touched_paths).is_some();
+    let is_high_risk = req.is_high_risk
+        || polyclave_core::scope::read_touched_paths(
+            &req.mirror_path,
+            &req.base_sha,
+            &req.head_sha,
+        )
+        .map(|paths| host_high_risk_reason(&paths).is_some())
+        .unwrap_or(true);
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
     let selected_reviewers: Vec<ReviewerSpec> = if mode == ReviewMode::Off {
         Vec::new()
@@ -2016,8 +2023,13 @@ mod tests {
             ("src/main.rs", true),
         ] {
             let fix = setup_git_and_store();
-            let mut req = range_request(&fix, &fix.good_head_sha, "feat/host-risk");
-            req.touched_paths = vec![path.into()];
+            let head = if caller_high_risk {
+                fix.good_head_sha.clone()
+            } else {
+                commit_paths(&fix, &[path.to_owned()])
+            };
+            let mut req = range_request(&fix, &head, "feat/host-risk");
+            req.touched_paths = vec!["**".into()];
             req.is_high_risk = caller_high_risk;
             req.reviewers = vec![ReviewerSpec {
                 vendor: Vendor::Claude,
@@ -2036,6 +2048,72 @@ mod tests {
             let (_, selected) = admit_pr_gate(&fix.store, &req).unwrap();
             assert_eq!(selected.len(), 2);
         }
+    }
+
+    fn commit_paths(fix: &GitFixture, paths: &[String]) -> String {
+        let work = fix._dir.path().join("work");
+        git(&work, &["checkout", "-B", "risk-test", &fix.base_sha]);
+        for path in paths {
+            let file = work.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "changed\n").unwrap();
+        }
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "risk test"]);
+        let head = git(&work, &["rev-parse", "HEAD"]);
+        git(&fix.mirror, &["fetch", work.to_str().unwrap(), &head]);
+        head
+    }
+
+    #[test]
+    fn mandate_glob_uses_real_diff_and_fails_closed() {
+        for (paths, high_risk) in [
+            (vec![".github/workflows/x.yml".to_owned()], true),
+            ((0..41).map(|i| format!("src/{i}.rs")).collect(), true),
+            (vec!["src/ordinary.rs".to_owned()], false),
+        ] {
+            let fix = setup_git_and_store();
+            let head = commit_paths(&fix, &paths);
+            let mut req = range_request(&fix, &head, "feat/real-diff");
+            req.touched_paths = vec!["**".into()];
+            req.reviewers = vec![ReviewerSpec {
+                vendor: Vendor::Claude,
+                model: "default".into(),
+                reasoning_effort: None,
+            }];
+            if high_risk {
+                assert!(matches!(
+                    admit_pr_gate(&fix.store, &req),
+                    Err(Error::ReviewerVendor)
+                ));
+                req.reviewers.push(ReviewerSpec {
+                    vendor: Vendor::Agy,
+                    model: "default".into(),
+                    reasoning_effort: None,
+                });
+                assert_eq!(admit_pr_gate(&fix.store, &req).unwrap().1.len(), 2);
+            } else {
+                assert_eq!(admit_pr_gate(&fix.store, &req).unwrap().1.len(), 1);
+            }
+        }
+        let fix = setup_git_and_store();
+        let mut req = range_request(&fix, &fix.good_head_sha, "feat/missing-diff");
+        req.mirror_path = fix.mirror.join("missing");
+        req.reviewers = vec![ReviewerSpec {
+            vendor: Vendor::Claude,
+            model: "default".into(),
+            reasoning_effort: None,
+        }];
+        assert!(matches!(
+            admit_pr_gate(&fix.store, &req),
+            Err(Error::ReviewerVendor)
+        ));
+    }
+
+    #[test]
+    fn risk_paths_normalize_backslashes() {
+        assert!(host_high_risk_reason(&[r".github\workflows\check.yml".into()]).is_some());
+        assert!(host_high_risk_reason(&[r"src\auth\file.rs".into()]).is_some());
     }
 
     #[derive(Default)]
