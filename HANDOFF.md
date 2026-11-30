@@ -1937,3 +1937,40 @@ Commits: 3ea2b85 fix(os): read macos keychain items through the security tool
 Why: a locally signed polyclaved has no Team ID, so each Keychain "Always Allow" was bound to the binary's cdhash and every rebuild prompted again (unified log: `ACL partition mismatch: client cdhash:…`). macOS reads now go through Apple's `/usr/bin/security`; writes still use the keyring crate.
 Tests: workspace 298 passed (two new parser tests); native macOS and Windows CI green on 3ea2b85. Merged by the lead at the user's request.
 Not verified by tests: the live Keychain read; checked by hand after the daemon restart.
+
+## 2026-11-30 — P0 batch 3, Tasks 1 and 2: chunked review with a coverage receipt; single-account and strict PR Gate policies (lead: Claude, via Polyclave)
+
+Commits (Workers: `codex` / `gpt-6.1-terra` / `medium`; the last commit is the lead's):
+- `feat(hub): plan pr review ranges in chunks` (Part 1a)
+- `feat(hub): review large pr ranges in chunks with a host coverage receipt` (Part 1b)
+- `fix(hub): escalate a review range with no reviewable text` (review fix for 1b)
+- `feat(hub): store the pr gate scm policy` (Part 2a)
+- `feat(hub): add single-account and strict pr gate policies` (Part 2b)
+- `fix(hub): keep strict daemon gate tests and harden single-account merge` (review fix for 2b)
+- `test(hub): pass the optional reviewer token in the chunked review tests` (lead, joining the parallel parts)
+
+Tests on the branch head, on the host:
+- fmt, clippy `-D warnings`, protocol check, tsc and build pass.
+- `cargo test --locked --workspace`: 327 passed, 0 failed.
+- Browser checks: 29 passed.
+- Native macOS and Windows CI: see the merge.
+- Changed existing tests are listed in `PLAN-ISSUES.md`. Each change adds a neutral literal or argument, or sets the stored policy to `strict` in a dual-account daemon test; none changes an assertion.
+
+Reviews (`claude` / `claude-sonnet-5-5` / `medium`, in `docs/superpowers/reviews/2026-11-30-p0-batch3/`):
+- 1a and 2a: approve with nits; the nits were folded into 1b and 2b.
+- 1b: revise. A range in which every file was excluded was approved with no review; this is fixed.
+- 2b: approve with nits; fixed.
+- Both round-2 reviews: approve with nits; the remaining notes are recorded in `PLAN-ISSUES.md`.
+
+What changed:
+- A reviewed PR range is planned in chunks of up to 48,000 bytes, 24 chunks at most:
+  - lockfiles, `generated/` directories and binary files are listed but their text is not sent;
+  - long files split at hunks, then lines, then UTF-8 characters;
+  - each reviewer reply must echo the files it reviewed, with one retry;
+  - the host checks that the chunks and exclusions together cover every changed path, and stores a coverage receipt on each review (`pr_reviews.coverage_json`, `PrReviewDto.coverage`).
+- `ReviewMode::Off` is never refused by size.
+- `ScmPolicy` is one of `single_account` (the default), `strict` or `local_only`. `local_only` escalates `local_only_unavailable` until Task 3.
+  - **Single-account:** needs only the bot token. Its preflight checks push access and that the repository is not archived. Reviews are posted as `COMMENT` with a verdict first line. Auto-merge is never armed. A person's approval merges with `expectedHeadOid` using squash, then merge, then rebase, whichever the repository allows.
+  - **Strict:** unchanged.
+
+Verified only with fakes: GitHub (single-account preflight, COMMENT reviews, merge methods) and reviewers (scripted replies). A real single-account merge on a scratch repository is still to do before the batch closes.

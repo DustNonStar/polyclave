@@ -599,3 +599,23 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 - `pr_gate_routes_run_gate_and_expose_reviews_scope_and_auto_merge` (`bins/polyclaved/src/hub_api/tests.rs:2090`) and `hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direction_invariant` (`bins/polyclaved/src/hub_api/tests.rs:2467`) now store strict policy before the gate instead of relying on the former default. Their assertions remain unchanged and still exercise dual-account auto-merge. This is authorized by the lead's fix-round instruction.
 - The shared GitHub review mock in `crates/polyclave-hub/src/scm.rs` also accepts the bot token for a COMMENT event and returns COMMENTED for it; strict reviewer-token behavior remains covered.
 - `local_only_gate_is_snapshotted_and_escalates_before_scm` (`crates/polyclave-hub/src/pr_gate.rs`) gained `hub_session_id` as input so its authorized notice assertion can identify the session; its original expectations remain intact.
+
+## [detail, resolved] P0 batch 3 lead decisions while running Tasks 1 and 2
+
+1. **What happened.**
+   - The first whole-Task Runs reported real gaps through `report_blocked`:
+     - a renamed type in a named test;
+     - new function parameters;
+     - a single line longer than the chunk;
+     - a new DTO field in a struct literal;
+     - the Strict immediate-merge path.
+   - Two later attempts stopped after one small change because the Task was large.
+2. **Why.** The work list authorized test changes one test at a time and left out mechanical literal updates. Whole Tasks were too big for one `gpt-6.1-terra` / `medium` turn.
+3. **Decisions**, recorded in the work list (`e0aeb6f`, `88e9137`, `bbbcb28`):
+   - **Test literals:** a standing test-literal authorization, which adds neutral values only and never changes an assertion.
+   - **Long lines:** a line over the chunk size splits at UTF-8 boundaries.
+   - **Strict merge:** Strict keeps today's behaviour, merging at once when GitHub reports the PR mergeable and arming auto-merge otherwise.
+   - **Split:** Tasks 1 and 2 were each split into two parts.
+   - **Fix round 1b:** a reviewed range in which every file is excluded, or that has no changed file at all, escalates `review_coverage` before any push. An empty set of seat outcomes is `Error::ReviewCoverage` and never an approval.
+   - **Lead merge commit `test(hub): pass the optional reviewer token in the chunked review tests`:** wraps the reviewer token in `Some` in the gate tests Task 1 added. It falls under the standing authorization.
+4. **Status.** Resolved. Reviews and round-2 reviews are in `docs/superpowers/reviews/2026-11-30-p0-batch3/`.
