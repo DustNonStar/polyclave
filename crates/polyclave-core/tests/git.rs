@@ -561,6 +561,72 @@ fn local_gate_approval_fast_forwards_only_the_result_branch() {
     );
     assert_eq!(git(&repo, &["rev-parse", &branch]), elsewhere);
 
+    // A mirror commit on a side line is not an ancestor of the head either.
+    let tree = format!("{first}^{{tree}}");
+    let side = git(
+        &a.run.mirror,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &tree,
+            "-p",
+            &first,
+            "-m",
+            "side",
+        ],
+    );
+    git(&a.run.mirror, &["update-ref", "refs/tmp/side", &side]);
+    git(
+        &repo,
+        &[
+            "fetch",
+            a.run.mirror.to_str().unwrap(),
+            &format!("refs/tmp/side:refs/heads/{branch}"),
+            "--force",
+        ],
+    );
+    assert_eq!(git(&repo, &["rev-parse", &branch]), side);
+    let err = m.publish_result_branch(&a.run, &second).unwrap_err();
+    assert!(
+        matches!(err, GitError::Invalid(reason) if reason.contains("diverged")),
+        "{err:?}"
+    );
+    assert_eq!(git(&repo, &["rev-parse", &branch]), side);
+
+    // A checked-out result branch is never updated under the user.
+    git(&repo, &["branch", "-f", &branch, &first]);
+    git(&repo, &["checkout", "-q", &branch]);
+    let err = m.publish_result_branch(&a.run, &second).unwrap_err();
+    assert!(
+        matches!(err, GitError::Invalid(reason) if reason.contains("checked out")),
+        "{err:?}"
+    );
+    assert_eq!(git(&repo, &["rev-parse", &branch]), first);
+    git(&repo, &["checkout", "-q", "main"]);
+
+    // A mirror commit that does not descend from the run baseline is refused.
+    let unrelated = git(
+        &a.run.mirror,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit-tree",
+            &tree,
+            "-m",
+            "unrelated root",
+        ],
+    );
+    let err = m.publish_result_branch(&a.run, &unrelated).unwrap_err();
+    assert!(
+        matches!(err, GitError::Invalid(reason) if reason.contains("baseline")),
+        "{err:?}"
+    );
+
     // A head the mirror does not hold is refused outright.
     git(&repo, &["branch", "-f", &branch, &second]);
     assert!(m.publish_result_branch(&a.run, &elsewhere).is_err());

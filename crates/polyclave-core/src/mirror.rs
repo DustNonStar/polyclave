@@ -485,22 +485,52 @@ impl MirrorManager {
             if self.oid(&run.mirror, &commit)? != head {
                 return Err(GitError::Invalid("gate head is not a commit of the mirror"));
             }
+            match self
+                .git(&run.mirror, ["merge-base", "--is-ancestor", &run.base, head])?
+                .status
+                .code()
+            {
+                Some(0) => {}
+                Some(1) => {
+                    return Err(GitError::Invalid(
+                        "gate head does not descend from the run baseline",
+                    ))
+                }
+                _ => return Err(GitError::Command("verify gate head ancestry")),
+            }
             let dest = format!("refs/heads/polyclave/{}", run.id);
             let current = self.ref_tip(repo, &dest)?;
             if current.as_deref() == Some(head) {
                 return Ok(PublishOutcome::AlreadyAtHead);
             }
             if let Some(tip) = current.as_deref() {
-                let check = self.git(&run.mirror, ["merge-base", "--is-ancestor", tip, head])?;
-                match check.status.code() {
-                    Some(0) => {}
-                    Some(1) | Some(128) => {
-                        return Err(GitError::Invalid(
-                            "result branch has diverged from the gate head",
-                        ))
-                    }
-                    _ => return Err(GitError::Command("verify result branch ancestry")),
+                // A tip the mirror never held is the user's own commit: the branch
+                // went its own way, so it is diverged, not a Git failure.
+                let known = self
+                    .git(&run.mirror, ["cat-file", "-e", &format!("{tip}^{{commit}}")])?
+                    .status
+                    .success();
+                let ancestor = known
+                    && match self
+                        .git(&run.mirror, ["merge-base", "--is-ancestor", tip, head])?
+                        .status
+                        .code()
+                    {
+                        Some(0) => true,
+                        Some(1) => false,
+                        _ => return Err(GitError::Command("verify result branch ancestry")),
+                    };
+                if !ancestor {
+                    return Err(GitError::Invalid(
+                        "result branch has diverged from the gate head",
+                    ));
                 }
+            }
+            let checked_out = self.git(repo, ["symbolic-ref", "--quiet", "HEAD"])?;
+            if String::from_utf8_lossy(&checked_out.stdout).trim() == dest {
+                return Err(GitError::Invalid(
+                    "the result branch is checked out in the repository; switch to another branch and approve again",
+                ));
             }
             // A local fetch serves refs, not bare SHAs, so the head is exposed
             // under a host-only ref for the duration of the fetch.

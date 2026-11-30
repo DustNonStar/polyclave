@@ -641,3 +641,11 @@ The standing authorization adds neutral values only: reviewer credentials are wr
 4. **Tests.**
    - `crates/polyclave-core/tests/git.rs` `local_gate_approval_fast_forwards_only_the_result_branch`
    - `bins/polyclaved/src/hub_api/tests.rs` `local_gate_approval_moves_only_the_result_branch_and_is_idempotent`
+5. **Review follow-up (Task 3 review, approve with nits).**
+   - **Fixed in `fix(core): tighten local result branch checks`:**
+     - The head must descend from the Run baseline.
+     - A tip the mirror never held counts as diverged, because it is the user's own work. So does a mirror commit that is not an ancestor of the head.
+     - Any other `merge-base` failure is a Git error, not "diverged".
+     - A result branch that is checked out in the user's repository is refused with a message that says so.
+     - The test now covers a side-line mirror commit, a checked-out branch and an unrelated root.
+   - **Deliberate deviation:** `PrGateDto` has no free-text detail field. The "ready to merge by hand" text is sent as a Hub notice when the approval names a Hub session. Adding a field would mean a proto change for one sentence, and the UI is frozen.
