@@ -71,8 +71,7 @@ export function renderSidebar(act: Actions): void {
           },
           h('span', { class: 'dot dot--' + (tone === 'run' ? 'run' : tone === 'review' ? 'review' : tone === 'done' ? 'done' : tone === 'fail' ? 'fail' : 'idle') }),
           h('span', { class: 't-title', text: r.instructions.split('\n')[0]?.slice(0, 80) || r.id }),
-          // Keep these status labels aligned with runLabel in state/store.ts.
-          h('span', { class: 't-meta', 'data-tone': tone, text: ({ pending: t('sidebar.runStatus.pending'), running: t('sidebar.runStatus.running'), needs_review: t('sidebar.runStatus.needs_review'), interrupted: t('sidebar.runStatus.interrupted'), done: t('sidebar.runStatus.done'), failed: t('sidebar.runStatus.failed') } as Record<string, string>)[r.status] ?? runLabel(r.status) }),
+          h('span', { class: 't-meta', 'data-tone': tone, text: runLabel(r.status) }),
           h('span', { class: 't-sub', text: r.id + ' · ' + r.vendor + (r.model ? ' · ' + r.model : '') })));
         }
       }

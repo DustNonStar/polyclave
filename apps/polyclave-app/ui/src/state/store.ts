@@ -1,4 +1,5 @@
 // Single client-side state object. Views read it; app.ts owns every mutation.
+import { t } from '../i18n.js';
 import type { Connection } from '../api/sse.js';
 import type { HubMessage, Profile, ProviderUsage, RunDetail, TicketIntent } from '../api/client.js';
 import type {
@@ -89,9 +90,13 @@ export function runTone(status: string): Tone {
     default: return 'idle';
   }
 }
-export const runLabel = (status: string): string => ({
-  pending: 'Queued', running: 'Running', needs_review: 'Needs review', interrupted: 'Interrupted', done: 'Verified', failed: 'Failed',
-} as Record<string, string>)[status] ?? status.replaceAll('_', ' ');
+export function runLabel(status: string): string {
+  switch (status) {
+    case 'pending': case 'running': case 'needs_review': case 'interrupted': case 'done': case 'failed':
+      return t(`runStatus.${status}`);
+    default: return status.replaceAll('_', ' ');
+  }
+}
 
 /** Map a profile or provider label onto one of the four quota vendors. */
 export function vendorOf(text: string | null | undefined): 'claude' | 'codex' | 'gemini' | 'deepseek' {

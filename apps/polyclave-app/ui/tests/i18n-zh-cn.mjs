@@ -80,14 +80,25 @@ try {
     await page.waitForFunction(() => document.documentElement.lang === 'zh-CN' && document.getElementById('conn-dot')?.dataset.state === 'online', null, { timeout: 5000 });
     assert.equal((await page.locator('#pause-toggle').innerText()).trim(), '暂停');
     console.log('language switch and persistence ' + viewport + ' ok');
+    if (width === 375) await page.locator('.mobile-nav [data-pane="work"]').click();
+    await page.locator('[data-focus-key="sess:sfixture"]').click();
+    await page.locator('.run-card .pill-tag').waitFor({ state: 'visible' });
+    assert.match((await page.locator('.run-card .pill-tag').innerText()).trim(), /^待评审/);
+    if (width === 375) await page.locator('.mobile-nav [data-pane="work"]').click();
+    await page.locator('#needs-you').click();
+    await page.locator('.evidence').waitFor({ state: 'visible' });
+    assert.match(await page.locator('.evidence').innerText(), /交付已验证/);
+    assert.match(await page.locator('#inspect-tabs').innerText(), /评审/);
+    assert.equal((await page.locator('.review-head .pill-tag').innerText()).trim(), '待评审');
     if (width === 375) {
-      await page.locator('.mobile-nav [data-pane="work"]').click();
-      await page.locator('#needs-you').click();
-      await page.locator('.evidence').waitFor({ state: 'visible' });
-      await noOverflow(page, '.evidence');
+      for (const selector of ['.evidence', '.inspector', '.card.decision']) await noOverflow(page, selector);
       console.log('mobile overflow ' + viewport + ' ok');
     }
     await context.close();
+    const noPreference = await openPage(width, height, 'zh-CN', null);
+    assert.equal(await noPreference.page.locator('html').getAttribute('lang'), 'en');
+    assert.equal((await noPreference.page.locator('#pause-toggle').innerText()).trim(), 'Pause');
+    await noPreference.context.close();
     for (const [locale, expected] of [['zh-CN', 'zh-CN'], ['en-US', 'en']]) {
       const auto = await openPage(width, height, locale, 'auto');
       assert.equal(await auto.page.locator('html').getAttribute('lang'), expected);
