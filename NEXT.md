@@ -1,9 +1,14 @@
-# Next job: Simplified Chinese (zh-CN) UI
+# Next job: P0 — PR Gate de-frictioning and host hardening
 
-Owner decision 2026-11-29: add a Chinese UI now (strings and a language switch only), dispatched through Polyclave itself.
+The zh-CN UI (owner decision 2026-11-29) is done on `dot/ui-zh-cn`; see the 2026-11-30 section of `HANDOFF.md`.
 
-- **Work list**: `docs/superpowers/plans/2026-11-29-polyclave-v5-ui-zh-cn.md` (Tasks 1–3, one commit each, exact messages from the work list).
-- **Worker**: Polyclave Run, `codex` / `gpt-6.1-terra` / effort `medium`; Task N+1 starts from Task N's verified run branch.
-- **Reviewer**: Polyclave Run, `claude` / `claude-sonnet-5-5` / effort `medium`, after every Task.
-- **Rules**: `AGENTS.md`; do not change existing tests; no new dependencies; host runs `tsc`, `build`, `test:browser` and `scripts/privacy-scan.sh` after every Task.
-- **After**: P0 from the 2026-11-29 handover in `HANDOFF.md` (host-enforced cross-vendor review, `ReviewMode::Off` semantics, diff cap, single-account PR Gate, CUA shell removal, weekly Evolution).
+P0, from the 2026-11-29 handover in `HANDOFF.md` plus what the 2026-11-30 dogfooding found:
+1. Host-enforced cross-vendor review (`reviewer vendor != worker vendor`, no same-vendor effort-only substitution in `crates/polyclave-hub/src/pr_gate.rs`).
+2. `ReviewMode::Off` persisted on `pr_gates`; approval never arms auto-merge in Off mode; fix the approval card copy.
+3. Remove the 24 KB review diff cap (`MAX_REVIEW_DIFF_BYTES`) in favour of chunked review with a file-coverage receipt.
+4. Single-account GitHub / local-branch PR Gate mode; keep the five-item preflight as an optional `strict` policy.
+5. A Run whose receipt reports `receipt_not_done` must not become `done` (go to `needs_review`).
+6. Start the GitHub SCM observer in the background after the daemon serves (`bins/polyclaved/src/main.rs:103`).
+7. Strip the empty CUA shell; weekly Evolution with a minimum real-run threshold.
+
+Work list to be written by the lead before dispatch. Workers: Polyclave Runs (`codex` / `gpt-6.1-terra` / `medium`); reviewer: `claude` / `claude-sonnet-5-5` / `medium`.

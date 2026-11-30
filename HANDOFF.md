@@ -1820,3 +1820,44 @@ Not done (queued next for Claude + Codex handover):
    - Complete `dsh` real-environment model selection (`DshModelUnsupported`) + MCP/R1 integration.
 4. **P3 (Final phase) — Cross-device Mesh**:
    - Add key-exchange and primary-host Git object re-verification for R1, then run real two-machine Mesh verification.
+
+## 2026-11-30 — zh-CN UI, Keychain prompts and Codex temp dir (lead: Claude, dogfooded via Polyclave)
+
+All code below was written by Polyclave Runs (`codex` / `gpt-6.1-terra` / effort `medium`, Codex `service_tier = "priority"` set in the isolated Codex home) and reviewed by Polyclave Runs (`claude` / `claude-sonnet-5-5` / effort `medium`). The lead ran every host gate, the hand check, and merged. Worker commit authorship was reset to the project account (the Worker placeholder email fails `scripts/privacy-scan.sh`).
+
+Commits already on `main` (each branch head green on native macOS + Windows CI before merging):
+- `52e9a33` `fix(os): cache native credential reads for ten minutes`
+- `9952d77` `fix(os): make the credential cache opt-in for hot paths with a 60 second ttl`
+- `b69d1e5` `chore(dev): sign local macOS builds with a stable identity`
+- `141e2d7` `fix(adapters): give codex workers a private writable temp dir`
+- `82b3467` `test(core): expect the codex polyclave-tmp writable root in the r1 worker test` (the one authorized test change; see `PLAN-ISSUES.md`)
+
+Commits on `dot/ui-zh-cn` (this report): `ecda8a3` … `a170fa0` (12 UI commits, messages from the work list and the fix rounds). Note: `0a9934e` carries the Task 3 message but only translated the inspector tab labels; the rest of Task 3 landed in `1ad55b1`, `a3361cf`, `358d3fb`, `a170fa0`.
+
+Tests (host, on `a170fa0`): `npx tsc --noEmit` clean; `npm run build` ok; `POLYCLAVE_BROWSER_CHANNEL=chrome npm run test:browser` all suites pass (25 `ok` lines from the existing suites unchanged, plus the new `tests/i18n-zh-cn.mjs` at 1440×900 and 375×812). No existing test file changed; `package.json` only appends the new test to `test:browser`. Rust: no Rust change on this branch; native CI pending for the exact head.
+
+Owner/lead decisions:
+- Owner (2026-11-29): add a Chinese UI now; scoped exception to "UI frozen" (strings and a language switch only).
+- Lead (detail): with no stored preference the UI is English — the first build followed `navigator.language` and broke every existing English test on a zh machine. `pc-lang` is `en` / `zh-CN` / `auto`; Language is the first Settings section.
+- Lead (detail): Keychain prompts — local builds are signed with a stable self-signed identity (`scripts/dev-sign-macos.sh`, README); daemon caches only the Claude token and the Hub API key for 60 s (GitHub / PR Gate / desktop reads stay fresh).
+- Lead (detail): Codex Workers get `staging/<attempt>.git/polyclave-tmp` as their only extra writable root with `TMPDIR`/`TMP`/`TEMP` pointed at it (parity with Claude).
+
+Reviews (Sonnet 5.5, in `docs/superpowers/reviews/`): zh-CN Task 1, 2, 3 each `CHANGES REQUESTED`, all findings fixed (notably: a translated memory title was sent to the host API; Settings restore was index-based; `runLabel` was untranslated; the zh-CN test asserted no Chinese text). Keychain cache: round 1 `CHANGES REQUESTED` (deleted tokens stayed usable 10 min), round 2 `PASS`. Codex temp dir: `PASS` (two defence-in-depth follow-ups recorded in `PLAN-ISSUES.md`). The final zh-CN fix round (`a170fa0`) was verified by the lead and the strengthened test, not re-reviewed by Sonnet.
+
+Hand check (`handcheck/ui-zh-cn/`, offline fixture, zh-CN):
+- `desktop-1440-hub-zh.jpg`, `phone-375-hub-zh.jpg`: shell, sidebar, Hub card (`待评审 · bbbbbbb`), composer and status bar in Chinese.
+- `desktop-1440-inspector-evidence-zh.jpg`, `phone-375-inspector-evidence-zh.jpg`: inspector tabs, review chip `待评审`, evidence card (`交付已验证（R1）`, `此 SHA 的测试`, `请求已满足`) and decision card in Chinese. Host-supplied text (`mirror tip differs from the receipt`) and the Worker claim stay as sent, by design.
+- `desktop-1440-settings-zh.jpg`, `phone-375-settings-zh.jpg`: Settings with 语言 first; at 375 the section tab strip scrolls horizontally as before.
+- `measurements.md`: 0 visible-overflow elements in `.evidence`, `.inspector`, `.card.decision`, `.statusbar`, `#modal`, `.mobile-nav`; document `scrollWidth` equals the viewport at both widths.
+
+Observations found while dogfooding (not fixed here, queued for P0):
+1. A Run whose receipt says `receipt_not_done` (Worker reports partial work) is still marked `done` — R1 proves delivery, not completion. Twice a partial translation came back `done`.
+2. `polyclaved` reads the GitHub tokens from the Keychain before writing the auth token and serving (`bins/polyclaved/src/main.rs:103`); an unanswered Keychain prompt leaves the port listening but every request hanging.
+3. A Ticket's Run budget (12) was exhausted by fix rounds; working as designed, but large jobs need a bigger budget or one Ticket per Task.
+4. Codex Workers stopped mid-task because heredocs/tsc/cargo failed without a temp dir (fixed above); review Workers still cannot run `cargo`/`npm` in their sandbox (no `node_modules`, nested `sandbox-exec`), so host gates remain mandatory.
+
+Cleanup: the 4320 preview daemon was stopped; the 4310 daemon keeps running for the user and serves the zh-CN build from `apps/polyclave-app/ui/dist` (an untracked build output). Hand-check fixtures stay under `/tmp/polyclave-hc/ui-zh-cn/`.
+
+Privacy scan: see the last line of the pre-push run.
+
+Not done: native CI on the `dot/ui-zh-cn` head; then merge. Next: P0 (see NEXT.md).
