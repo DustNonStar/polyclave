@@ -5378,7 +5378,36 @@ async fn approve_off_blocked_and_unknown_gate_http_status() {
         .unwrap();
     assert_eq!(missing.status(), StatusCode::CONFLICT);
 }
+
 #[test]
 fn evolution_scheduler_interval_is_one_week() {
     assert_eq!(super::EVOLUTION_INTERVAL_SECS, 604_800);
+}
+
+#[tokio::test]
+async fn evolution_distill_route_empty_database_creates_nothing() {
+    use tower::ServiceExt;
+    let (_dir, hub, _rx) = test_hub().await;
+    let store = hub.store.clone();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: store.clone(),
+            runs: hub.runs.clone(),
+            runner: hub.runner.clone(),
+            stream: hub.stream.clone(),
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store("test-only".into(), 4310, Some(store.clone())),
+    );
+    let response = app
+        .oneshot(authed_post("/api/evolution/distill", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!([]));
+    assert!(store.list_evolution_suggestions().unwrap().is_empty());
+    hub.close().await;
 }

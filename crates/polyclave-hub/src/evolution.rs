@@ -549,10 +549,12 @@ mod tests {
 
         let other = Store::open(dir.path().join("done.sqlite")).unwrap();
         seed_runs(&other, 0, 10, "done", "2000");
-        assert!(distill_local_suggestions(&other)
-            .unwrap()
-            .iter()
-            .all(|s| s.kind != EvolutionKind::Routing));
+        let suggestions = distill_local_suggestions(&other).unwrap();
+        assert!(!suggestions.iter().any(|s| s.kind == EvolutionKind::Routing));
+        assert!(
+            suggestions.is_empty()
+                || (suggestions.len() == 1 && suggestions[0].kind == EvolutionKind::MemoryRule)
+        );
     }
 
     #[tokio::test]

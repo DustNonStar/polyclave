@@ -1,5 +1,3 @@
-const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
-
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
@@ -57,6 +55,8 @@ use tokio::{
     sync::{broadcast, watch, Notify},
     task::{spawn_blocking, JoinHandle},
 };
+
+const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 
 mod http;
 mod tools;

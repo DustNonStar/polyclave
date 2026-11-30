@@ -528,4 +528,8 @@ The Task 3 live-schema change widens the tickets `max_runs` CHECK from 20 to 100
 
 ## [detail] Task 4 distillation fixture updates
 
-Task 4 authorizes seeding settled Runs in existing tests without changing assertions. `redacts_paths_emails_secrets_and_respects_opt_in` and `applied_evolution_guidance_reflects_apply_and_rollback` in `crates/polyclave-hub/src/evolution.rs`, and `community_submit_route_and_applied_evolution_system_prompt_work` in `bins/polyclaved/src/hub_api/tests.rs`, now seed ten failed Runs. Their prior expectation of a nonempty suggestion is unchanged; each still tests its original redaction or guidance behavior with sufficient history.
+Task 4 authorizes seeding settled Runs in existing tests without changing assertions. Each fixture now seeds ten failed Runs, meeting the threshold and providing observed failures for a routing suggestion. Previously each distilled with fewer than ten settled Runs; all existing expectations remain unchanged.
+
+- `redacts_paths_emails_secrets_and_respects_opt_in`, `crates/polyclave-hub/src/evolution.rs:443`: seeds ten failed Runs before distilling. The nonempty-suggestion assertion still exercises distillation, while the opt-in, redaction and skill-sync assertions remain intact.
+- `applied_evolution_guidance_reflects_apply_and_rollback`, `crates/polyclave-hub/src/evolution.rs:501`: seeds ten failed Runs before distilling. It still verifies pending suggestions are not duplicated and that applying and rolling back a suggestion adds and removes guidance.
+- `community_submit_route_and_applied_evolution_system_prompt_work`, `bins/polyclaved/src/hub_api/tests.rs:2796`: seeds ten failed Runs before distilling. It still checks community submission refusal and verifies applied guidance enters the system prompt and disappears after rollback.
