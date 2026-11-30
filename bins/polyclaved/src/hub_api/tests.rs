@@ -2044,6 +2044,71 @@ async fn pause_and_resume_routes_handle_missing_token_revoke_armed_prs_and_block
 }
 
 #[tokio::test]
+async fn pr_gate_http_reports_same_vendor_refusal() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        vendor: Vendor::Codex,
+        model: "default".into(),
+        reasoning_effort: None,
+    }]);
+    let response = daemon_router(&hub)
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({"repo_slug":"org/repo", "branch":"feat/vendor-http", "pr_title":"Vendor"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body)
+        .contains("reviewer vendor must differ from the author vendor"));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn pr_gate_tool_reports_same_vendor_refusal() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        vendor: Vendor::Codex,
+        model: "default".into(),
+        reasoning_effort: None,
+    }]);
+    hub.store
+        .hub_enqueue("hub", "req-vendor", "run gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let err = hub.call_tool(&scope, "run_pr_gate", json!({
+        "run_id": run_id, "repo_slug":"org/repo", "branch":"feat/vendor-tool", "pr_title":"Vendor"
+    })).await.unwrap_err();
+    assert!(matches!(err, Error::ReviewerVendor));
+    assert_eq!(
+        err.to_string(),
+        "reviewer vendor must differ from the author vendor"
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direction_invariant() {
     let (dir, hub, _rx) = test_hub().await;
     let tools = tool_list(true);

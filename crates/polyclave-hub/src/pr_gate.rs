@@ -826,6 +826,9 @@ pub fn admit_pr_gate(
                 });
             }
         }
+        if configured.is_empty() {
+            return Err(Error::Policy);
+        }
         let selected: Vec<ReviewerSpec> = match mode {
             ReviewMode::DailyHeterogeneous => {
                 let distinct: Vec<ReviewerSpec> = configured
@@ -4994,6 +4997,24 @@ mod tests {
             Err(Error::ReviewerVendor)
         ));
     }
+
+    #[test]
+    fn admission_without_configured_reviewers_returns_policy() {
+        let fix = setup_git_and_store();
+        let mut req = range_request(&fix, &fix.good_head_sha, "feat/no-reviewers");
+        req.reviewers.clear();
+        assert!(!fix
+            .store
+            .get_role_presets()
+            .unwrap()
+            .iter()
+            .any(|p| p.role == AgentRole::Reviewer));
+        assert!(matches!(
+            admit_pr_gate(&fix.store, &req),
+            Err(Error::Policy)
+        ));
+    }
+
     #[test]
     fn cross_vendor_admission_requires_enough_different_vendor_seats() {
         for mode in [
@@ -5048,6 +5069,7 @@ mod tests {
             ));
         }
     }
+
     struct RevisionSeatReviewer {
         calls: AtomicUsize,
     }
