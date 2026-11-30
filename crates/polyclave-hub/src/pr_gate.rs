@@ -2331,7 +2331,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, Error::Policy));
+        assert!(matches!(err, Error::ReviewerVendor));
 
         // 2. Heterogeneous reviewer succeeds, arms auto-merge AFTER persisting in SQLite
         // Pre-populate gate_id observer hook via list_pr_gates after creation isn't needed if we

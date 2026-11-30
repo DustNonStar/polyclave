@@ -487,6 +487,8 @@ The reviewer authorized updating the R1 worker test to expect that subdirectory 
 
 **Existing test changed:** `identical_vendor_model_effort_is_rejected_but_distinct_effort_is_admitted_for_non_high_risk`, `crates/polyclave-hub/src/pr_gate.rs:4837`: the identical and high-risk same-vendor refusals change from `Error::Policy` to `Error::ReviewerVendor`; the distinct-effort same-vendor request changes from successful admission with one seat to `Error::ReviewerVendor`. The test still checks all three modes and the high-risk refusal; the revised assertion enforces the owner decision.
 
+**Existing test changed:** `full_pr_gate_disposable_worktree_crash_safe_automerge_and_pause_revocation`, `crates/polyclave-hub/src/pr_gate.rs:2334`: the same-vendor reviewer refusal changes from `Error::Policy` to `Error::ReviewerVendor`.
+
 ## [detail] Startup reconciliation racing with early approval
 
 An early approval can run concurrently with startup reconciliation (`bins/polyclaved/src/hub_api.rs:804`). This is safe for a given gate: `approve_pr_gate` takes the process-wide per-gate `auto_merge_locks` before changing the ledger or consulting GitHub (`crates/polyclave-hub/src/pr_gate.rs:1519`), and `reconcile_auto_merge` takes the same lock and re-reads the gate before acting (`crates/polyclave-hub/src/pr_gate.rs:1794`). The registry maps each gate ID to one mutex (`crates/polyclave-hub/src/pr_gate.rs:775`). Reconciliation's initial list can omit a newly armed gate; that approval handles its own remote operation and leaves uncertain outcomes for later reconciliation. No change to `pr_gate.rs` is recommended.
