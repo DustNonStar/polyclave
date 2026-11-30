@@ -50,7 +50,7 @@ async function openPage(width, height, locale, preference) {
   }, preference);
   const page = await context.newPage();
   await page.goto('http://127.0.0.1:4310/');
-  await page.waitForFunction(() => document.querySelector('#connection')?.getAttribute('data-state') === 'online', null, { timeout: 5000 });
+  await page.waitForFunction(() => document.getElementById('conn-dot')?.dataset.state === 'online', null, { timeout: 5000 });
   return { context, page };
 }
 async function noOverflow(page, selector) {
@@ -77,7 +77,7 @@ try {
       for (const selector of ['.statusbar', '.mobile-nav', '#modal']) await noOverflow(page, selector);
     }
     await page.reload();
-    await page.waitForFunction(() => document.documentElement.lang === 'zh-CN' && document.querySelector('#connection')?.getAttribute('data-state') === 'online', null, { timeout: 5000 });
+    await page.waitForFunction(() => document.documentElement.lang === 'zh-CN' && document.getElementById('conn-dot')?.dataset.state === 'online', null, { timeout: 5000 });
     assert.equal((await page.locator('#pause-toggle').innerText()).trim(), '暂停');
     console.log('language switch and persistence ' + viewport + ' ok');
     if (width === 375) {
