@@ -319,3 +319,25 @@ Task 4 is done in two parts from the start, because whole-Task Runs repeatedly s
   - Do not widen the Seatbelt profile. In particular, do not allow `/private/tmp/claude-*-cwd`: those names are shared with the user's own Claude Code sessions.
   - New test: the prepared Claude Worker environment has exactly one `CLAUDE_CODE_TMPDIR`, equal to its `TMPDIR` and inside the staging directory. On macOS, extend nothing existing; add the assertion in a new test.
 - After the fix is merged, the lead re-runs the live check and expects every Bash call to exit 0 with no `operation not permitted` line except the two negative controls.
+
+## Task 4 follow-up: a gate with no configured reviewer (lead decision, 2026-11-30)
+
+- **Found in the live check.**
+  - On the scratch repository the Hub (Codex) called `run_pr_gate` without reviewers and got only "Tool request refused". The same request over HTTP gave a 409 "Request refused in the current state".
+  - Cause: with no reviewer role preset and no manager session for the repository, gate preparation resolves no reviewer and is refused. The defaults route meanwhile suggests the cross-vendor reviewer, so the UI works (it sends the reviewer) while the Hub tool and `auto_gate_on_done` cannot open a gate in a fresh repository, and the refusal names no cause.
+- **Fix (P0, Worker Task), commit `fix(daemon): fall back to the suggested reviewer and say why a gate is refused`.**
+  1. In `prepare_pr_gate_run`, when no reviewers are passed and the mode needs one, keep the order:
+     - the reviewer role preset as configured (a same-vendor preset is still refused);
+     - otherwise the manager sessions' reviewers;
+     - only when both give nothing, the same cross-vendor reviewer the defaults route suggests (Claude Worker → codex, otherwise claude; model `default`, no effort).
+
+     Share one helper between the two places so they cannot disagree.
+  2. Add `Error::Refused(String)` (Display: the message) to `polyclave-hub`.
+     - In the `run_pr_gate` tool, map `PrGatePrepError::Invalid(msg)` to `Refused(msg)`, `Paused` to `Refused("the host is paused")` and `NotFound` to `Refused("run not found")`.
+     - The MCP `tools/call` handler returns the message text for `Refused`, as it already does for `ReviewerVendor`.
+     - `map_hub_err` maps `Refused` to the same 409 as `Policy`. The HTTP text is unchanged in this fix.
+  3. **New tests:**
+     - with no preset and no manager session, the `run_pr_gate` tool starts a gate whose reviewer is the cross-vendor suggestion and equals the defaults route's reviewer;
+     - a refused tool call (for example, a Run that has no R1-verified result) returns its reason text, not "Tool request refused".
+
+     The existing same-vendor refusal tests stay unchanged and must still pass.
