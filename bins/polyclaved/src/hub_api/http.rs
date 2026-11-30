@@ -58,7 +58,10 @@ pub(super) async fn mcp(
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"isError":false})
                 }
-                _ => {
+                Err(err @ Error::ReviewerVendor) => {
+                    json!({"content":[{"type":"text","text":err.to_string()}],"isError":true})
+                }
+                Err(_) => {
                     json!({"content":[{"type":"text","text":"Tool request refused"}],"isError":true})
                 }
             }

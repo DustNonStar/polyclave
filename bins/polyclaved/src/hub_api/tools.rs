@@ -169,12 +169,7 @@ impl Hub {
                     Ok((req, deps))
                 })
                 .await?;
-                let gate = match self.start_pr_gate_async(deps, req).await {
-                    Err(Error::ReviewerVendor) => {
-                        return Ok(json!({"error": Error::ReviewerVendor.to_string()}));
-                    }
-                    result => result?,
-                };
+                let gate = self.start_pr_gate_async(deps, req).await?;
                 serde_json::to_value(gate).map_err(|_| Error::Store)
             }
             "dispatch_remote" => {

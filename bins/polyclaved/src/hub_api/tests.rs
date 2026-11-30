@@ -2073,6 +2073,51 @@ async fn pr_gate_http_reports_same_vendor_refusal() {
 }
 
 #[tokio::test]
+async fn pr_gate_mcp_reports_same_vendor_refusal_as_tool_error() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        vendor: Vendor::Codex,
+        model: "default".into(),
+        reasoning_effort: None,
+    }]);
+    hub.store
+        .hub_enqueue("hub", "req-vendor-mcp", "run gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let request = Request::post("/mcp")
+        .header("authorization", format!("Bearer {}", claim.turn_credential()))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+            "name":"run_pr_gate", "arguments":{"run_id":run_id, "repo_slug":"org/repo", "branch":"feat/vendor-mcp", "pr_title":"Vendor"}
+        }}).to_string())).unwrap();
+    let app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["result"]["isError"], true);
+    assert_eq!(
+        body["result"]["content"][0]["text"],
+        "reviewer vendor must differ from the author vendor"
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn pr_gate_tool_reports_same_vendor_refusal() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
