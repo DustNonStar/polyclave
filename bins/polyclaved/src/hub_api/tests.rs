@@ -1093,6 +1093,7 @@ impl HubModelProvider for MockCouncilProvider {
 #[derive(Default)]
 struct MockScmState {
     protection_error: Mutex<Option<bool>>,
+    protection_without_reviews: Mutex<bool>,
     disabled_nodes: Mutex<Vec<String>>,
     enabled_nodes: Mutex<Vec<(String, String)>>,
     merged_nodes: Mutex<Vec<(String, String)>>,
@@ -1115,6 +1116,9 @@ impl ScmClient for MockScmClient {
         _base: &'a str,
     ) -> BoxFuture<'a, std::result::Result<polyclave_hub::scm::ProtectionOutcome, ScmError>> {
         Box::pin(async move {
+            if *self.state.protection_without_reviews.lock().unwrap() {
+                return Err(ScmError::ProtectionWithoutReviews);
+            }
             match *self.state.protection_error.lock().unwrap() {
                 Some(plan) => Err(ScmError::ProtectionForbidden { plan }),
                 None => Ok(polyclave_hub::scm::ProtectionOutcome {
@@ -6186,6 +6190,129 @@ async fn offer_recovery_never_back_fills_old_or_already_offered_runs() {
         .unwrap();
     hub.recover_pr_gate_offers().await;
     assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn apply_protection_reports_existing_protection_without_reviews() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let state = Arc::new(MockScmState::default());
+    *state.protection_without_reviews.lock().unwrap() = true;
+    hub.set_scm(Arc::new(MockScmClient {
+        state,
+        polled: None,
+    }));
+    hub.store
+        .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+            repo_slug: "org/repo".into(),
+            protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
+            merger_login: Some("merger".into()),
+            updated_at: String::new(),
+        })
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/settings/repo-scm/apply-protection")
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", "Bearer test-only")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}).to_string(),
+        ))
+        .unwrap();
+    let response = daemon_router(&hub).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["message"], "this branch already has protection without required reviews; add the review requirement in GitHub's branch settings");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn apply_protection_rejects_invalid_inputs_and_missing_client() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+            repo_slug: "org/repo".into(),
+            protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
+            merger_login: Some("merger".into()),
+            updated_at: String::new(),
+        })
+        .unwrap();
+    let app = daemon_router(&hub);
+    for (branch, confirm, status, message) in [
+        (
+            "main",
+            json!("true"),
+            StatusCode::BAD_REQUEST,
+            "confirm must be true",
+        ),
+        (
+            "main",
+            json!(1),
+            StatusCode::BAD_REQUEST,
+            "confirm must be true",
+        ),
+        (
+            "x/../../other/repo/branches/main",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "a//b",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "./x",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "-x",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "a b",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "release/1.2",
+            json!(true),
+            StatusCode::CONFLICT,
+            "GitHub account is not configured",
+        ),
+        (
+            "feat/x_y-z",
+            json!(true),
+            StatusCode::CONFLICT,
+            "GitHub account is not configured",
+        ),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/settings/repo-scm/apply-protection")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"repo_slug":"org/repo","base_branch":branch,"confirm":confirm}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{branch}");
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], message);
+    }
     hub.close().await;
 }
 

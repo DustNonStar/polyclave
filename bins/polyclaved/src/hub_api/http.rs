@@ -332,11 +332,11 @@ async fn apply_branch_protection(
             "repo_slug must be owner/repo",
         ));
     }
-    if body.base_branch.trim().is_empty() {
+    if !polyclave_hub::scm::valid_branch_name(&body.base_branch) {
         return Err(HttpError(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            "base_branch must be non-empty",
+            "base_branch must be a branch name",
         ));
     }
     let store = hub.store.clone();
@@ -358,6 +358,8 @@ async fn apply_branch_protection(
         )
     })?;
     let result = scm.apply_branch_protection(&body.repo_slug, &body.base_branch).await.map_err(|err| match err {
+        ScmError::InvalidBranchName => HttpError(StatusCode::BAD_REQUEST, "invalid_request", "base_branch must be a branch name"),
+        ScmError::ProtectionWithoutReviews => HttpError(StatusCode::CONFLICT, "conflict", "this branch already has protection without required reviews; add the review requirement in GitHub's branch settings"),
         ScmError::ProtectionForbidden { plan: true } => HttpError(StatusCode::CONFLICT, "conflict", "GitHub does not offer branch protection for this repository's plan; protected-branch mode still applies in Polyclave"),
         ScmError::ProtectionForbidden { plan: false } => HttpError(StatusCode::CONFLICT, "conflict", "the GitHub account cannot change branch protection here"),
         _ => HttpError(StatusCode::BAD_GATEWAY, "scm_error", "GitHub branch protection request failed"),

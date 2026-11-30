@@ -844,7 +844,9 @@ fn map_store_err(err: polyclave_store::Error) -> Error {
 
 fn map_scm_err(err: ScmError) -> Error {
     match err {
-        ScmError::ProtectionForbidden { .. }
+        ScmError::InvalidBranchName
+        | ScmError::ProtectionWithoutReviews
+        | ScmError::ProtectionForbidden { .. }
         | ScmError::SameBotAndReviewerAccount { .. }
         | ScmError::InvalidRepoSlug(_)
         | ScmError::EmptyToken(_) => Error::Policy,
@@ -1068,7 +1070,9 @@ fn remote_answer_is_definite(err: &ScmError) -> bool {
     match err {
         ScmError::Transport { .. } | ScmError::InvalidResponse { .. } => false,
         ScmError::Http { status, .. } => *status < 500,
-        ScmError::ProtectionForbidden { .. }
+        ScmError::InvalidBranchName
+        | ScmError::ProtectionWithoutReviews
+        | ScmError::ProtectionForbidden { .. }
         | ScmError::GraphQl { .. }
         | ScmError::InvalidRepoSlug(_)
         | ScmError::EmptyToken(_)
@@ -2179,6 +2183,8 @@ pub async fn approve_pr_gate(
 
 fn scm_error_kind(error: &ScmError) -> &'static str {
     match error {
+        ScmError::InvalidBranchName => "invalid branch name",
+        ScmError::ProtectionWithoutReviews => "protection without reviews",
         ScmError::ProtectionForbidden { .. } => "protection forbidden",
         ScmError::InvalidRepoSlug(_) => "invalid repository slug",
         ScmError::EmptyToken(_) => "empty token",
