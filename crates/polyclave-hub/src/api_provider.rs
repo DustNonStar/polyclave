@@ -25,7 +25,7 @@ trait Credentials: Send + Sync + 'static {
 struct NativeCredentials;
 impl Credentials for NativeCredentials {
     fn read(&self, binding: &CredentialBinding) -> Result<Zeroizing<String>> {
-        polyclave_os::read_provider_credential(&binding.service, &binding.account)
+        polyclave_os::read_provider_credential_cached(&binding.service, &binding.account)
             .map(Zeroizing::new)
             .map_err(|_| Error::Credential)
     }

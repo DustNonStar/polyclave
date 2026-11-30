@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod path;
@@ -278,90 +278,92 @@ pub fn exclude_old_supervisor(identity: &ProcessIdentity) -> io::Result<()> {
     }
 }
 
-const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(60);
 type CredentialKey = (String, String);
-type CredentialCache = HashMap<CredentialKey, (String, Instant)>;
+type CredentialSlot = Arc<Mutex<Option<(String, Instant)>>>;
+type CredentialCache = HashMap<CredentialKey, CredentialSlot>;
 static CREDENTIAL_CACHE: OnceLock<Mutex<CredentialCache>> = OnceLock::new();
 
-fn update_cached_credential(
-    cache: &mut CredentialCache,
-    key: &CredentialKey,
-    value: &str,
-    now: Instant,
-) {
+fn credential_slot(cache: &Mutex<CredentialCache>, key: &CredentialKey) -> CredentialSlot {
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key.clone())
+        .or_default()
+        .clone()
+}
+
+fn update_cached_credential(slot: &mut Option<(String, Instant)>, value: &str, now: Instant) {
     if value.is_empty() {
-        cache.remove(key);
+        *slot = None;
     } else {
-        cache.insert(key.clone(), (value.to_owned(), now));
+        *slot = Some((value.to_owned(), now));
     }
 }
 
 fn cached_read(
-    cache: &mut CredentialCache,
-    key: &CredentialKey,
-    now: Instant,
+    slot: &mut Option<(String, Instant)>,
     ttl: Duration,
+    clock: impl Fn() -> Instant,
     load: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<String> {
-    if let Some((value, inserted)) = cache.get(key) {
-        if now.saturating_duration_since(*inserted) < ttl {
+    if let Some((value, inserted)) = slot.as_ref() {
+        if clock().saturating_duration_since(*inserted) < ttl {
             return Ok(value.clone());
         }
     }
-    cache.remove(key);
+    *slot = None;
     let value = load()?;
-    update_cached_credential(cache, key, &value, now);
+    update_cached_credential(slot, &value, clock());
     Ok(value)
 }
 
-/// Reads an explicitly bound native credential, caching successful non-empty reads
-/// for ten minutes to reduce native store prompts while picking up external changes.
+/// Reads an explicitly bound native credential without caching.
 /// Never falls back to a mock store.
 pub fn read_provider_credential(service: &str, account: &str) -> io::Result<String> {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        keyring::Entry::new(service, account)
+            .and_then(|entry| entry.get_password())
+            .map_err(|_| io::Error::other("native credential unavailable"))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (service, account);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native credential store is not configured",
+        ))
+    }
+}
+
+/// Reads a native credential, caching successful non-empty reads for 60 seconds.
+/// A key deleted in the desktop app (a separate process) may still be used by
+/// the daemon for up to 60 seconds.
+pub fn read_provider_credential_cached(service: &str, account: &str) -> io::Result<String> {
     let key = (service.to_owned(), account.to_owned());
-    let mut cache = CREDENTIAL_CACHE
-        .get_or_init(|| Mutex::new(CredentialCache::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    cached_read(
-        &mut cache,
+    let slot = credential_slot(
+        CREDENTIAL_CACHE.get_or_init(|| Mutex::new(CredentialCache::new())),
         &key,
-        Instant::now(),
-        CREDENTIAL_CACHE_TTL,
-        || {
-            #[cfg(any(target_os = "macos", windows))]
-            {
-                keyring::Entry::new(service, account)
-                    .and_then(|entry| entry.get_password())
-                    .map_err(|_| io::Error::other("native credential unavailable"))
-            }
-            #[cfg(not(any(target_os = "macos", windows)))]
-            {
-                let _ = (service, account);
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "native credential store is not configured",
-                ))
-            }
-        },
-    )
+    );
+    let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+    cached_read(&mut cached, CREDENTIAL_CACHE_TTL, Instant::now, || {
+        read_provider_credential(service, account)
+    })
 }
 
 #[cfg(any(target_os = "macos", windows))]
 pub fn write_provider_credential(service: &str, account: &str, value: &str) -> io::Result<()> {
-    let mut cache = CREDENTIAL_CACHE
-        .get_or_init(|| Mutex::new(CredentialCache::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let key = (service.to_owned(), account.to_owned());
+    let slot = credential_slot(
+        CREDENTIAL_CACHE.get_or_init(|| Mutex::new(CredentialCache::new())),
+        &key,
+    );
+    let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
     keyring::Entry::new(service, account)
         .and_then(|entry| entry.set_password(value))
         .map_err(|_| io::Error::other("native credential could not be saved"))?;
-    update_cached_credential(
-        &mut cache,
-        &(service.to_owned(), account.to_owned()),
-        value,
-        Instant::now(),
-    );
+    update_cached_credential(&mut cached, value, Instant::now());
     Ok(())
 }
 
@@ -371,38 +373,65 @@ mod credential_cache_tests {
     use std::cell::Cell;
 
     #[test]
+    fn cache_timestamp_is_taken_after_loading() {
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let mut slot = None;
+        cached_read(
+            &mut slot,
+            CREDENTIAL_CACHE_TTL,
+            || clock.get(),
+            || {
+                clock.set(start + CREDENTIAL_CACHE_TTL);
+                Ok("token".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(slot.unwrap().1, start + CREDENTIAL_CACHE_TTL);
+    }
+
+    #[test]
+    fn slots_are_shared_per_key_and_independent_between_keys() {
+        let cache = Mutex::new(CredentialCache::new());
+        let first = ("service".into(), "first".into());
+        let second = ("service".into(), "second".into());
+        let slot = credential_slot(&cache, &first);
+        let guard = slot.lock().unwrap();
+        assert!(Arc::ptr_eq(&slot, &credential_slot(&cache, &first)));
+        assert!(credential_slot(&cache, &second).try_lock().is_ok());
+        drop(guard);
+    }
+
+    #[test]
     fn reads_are_cached_until_expiry_and_scoped_by_key() {
-        let mut cache = CredentialCache::new();
+        let mut cache = None;
         let now = Instant::now();
-        let key = ("service".to_owned(), "account".to_owned());
         let calls = Cell::new(0);
         let load = || {
             calls.set(calls.get() + 1);
             Ok("token".to_owned())
         };
         assert_eq!(
-            cached_read(&mut cache, &key, now, CREDENTIAL_CACHE_TTL, load).unwrap(),
+            cached_read(&mut cache, CREDENTIAL_CACHE_TTL, || now, load).unwrap(),
             "token"
         );
         assert_eq!(
             cached_read(
                 &mut cache,
-                &key,
-                now + CREDENTIAL_CACHE_TTL - Duration::from_secs(1),
                 CREDENTIAL_CACHE_TTL,
+                || now + CREDENTIAL_CACHE_TTL - Duration::from_secs(1),
                 load
             )
             .unwrap(),
             "token"
         );
         assert_eq!(calls.get(), 1);
-        let other = ("service".to_owned(), "other".to_owned());
-        cached_read(&mut cache, &other, now, CREDENTIAL_CACHE_TTL, load).unwrap();
+        let mut other = None;
+        cached_read(&mut other, CREDENTIAL_CACHE_TTL, || now, load).unwrap();
         cached_read(
             &mut cache,
-            &key,
-            now + CREDENTIAL_CACHE_TTL,
             CREDENTIAL_CACHE_TTL,
+            || now + CREDENTIAL_CACHE_TTL,
             load,
         )
         .unwrap();
@@ -411,26 +440,32 @@ mod credential_cache_tests {
 
     #[test]
     fn errors_and_empty_values_are_not_cached() {
-        let mut cache = CredentialCache::new();
-        let key = ("service".to_owned(), "account".to_owned());
+        let mut cache = None;
         let now = Instant::now();
-        assert!(
-            cached_read(&mut cache, &key, now, CREDENTIAL_CACHE_TTL, || Err(
-                io::Error::other("failure")
-            ))
-            .is_err()
-        );
+        assert!(cached_read(
+            &mut cache,
+            CREDENTIAL_CACHE_TTL,
+            || now,
+            || Err(io::Error::other("failure"))
+        )
+        .is_err());
         assert_eq!(
-            cached_read(&mut cache, &key, now, CREDENTIAL_CACHE_TTL, || Ok(
-                String::new()
-            ))
+            cached_read(
+                &mut cache,
+                CREDENTIAL_CACHE_TTL,
+                || now,
+                || Ok(String::new())
+            )
             .unwrap(),
             ""
         );
         assert_eq!(
-            cached_read(&mut cache, &key, now, CREDENTIAL_CACHE_TTL, || Ok(
-                "fresh".into()
-            ))
+            cached_read(
+                &mut cache,
+                CREDENTIAL_CACHE_TTL,
+                || now,
+                || Ok("fresh".into())
+            )
             .unwrap(),
             "fresh"
         );
@@ -438,23 +473,28 @@ mod credential_cache_tests {
 
     #[test]
     fn successful_write_replaces_or_removes_cached_value() {
-        let mut cache = CredentialCache::new();
-        let key = ("service".to_owned(), "account".to_owned());
+        let mut cache = None;
         let now = Instant::now();
-        update_cached_credential(&mut cache, &key, "old", now);
-        update_cached_credential(&mut cache, &key, "new", now);
+        update_cached_credential(&mut cache, "old", now);
+        update_cached_credential(&mut cache, "new", now);
         assert_eq!(
-            cached_read(&mut cache, &key, now, CREDENTIAL_CACHE_TTL, || panic!(
-                "unexpected load"
-            ))
+            cached_read(
+                &mut cache,
+                CREDENTIAL_CACHE_TTL,
+                || now,
+                || panic!("unexpected load")
+            )
             .unwrap(),
             "new"
         );
-        update_cached_credential(&mut cache, &key, "", now);
+        update_cached_credential(&mut cache, "", now);
         assert_eq!(
-            cached_read(&mut cache, &key, now, CREDENTIAL_CACHE_TTL, || Ok(
-                "loaded".into()
-            ))
+            cached_read(
+                &mut cache,
+                CREDENTIAL_CACHE_TTL,
+                || now,
+                || Ok("loaded".into())
+            )
             .unwrap(),
             "loaded"
         );

@@ -371,17 +371,20 @@ pub fn claude_auth_environment() -> Vec<(OsString, OsString)> {
     {
         return Vec::new();
     }
-    polyclave_os::read_provider_credential(CLAUDE_CREDENTIAL_SERVICE, CLAUDE_CREDENTIAL_ACCOUNT)
-        .ok()
-        .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty())
-        .map(|token| {
-            vec![(
-                OsString::from("CLAUDE_CODE_OAUTH_TOKEN"),
-                OsString::from(token),
-            )]
-        })
-        .unwrap_or_default()
+    polyclave_os::read_provider_credential_cached(
+        CLAUDE_CREDENTIAL_SERVICE,
+        CLAUDE_CREDENTIAL_ACCOUNT,
+    )
+    .ok()
+    .map(|token| token.trim().to_owned())
+    .filter(|token| !token.is_empty())
+    .map(|token| {
+        vec![(
+            OsString::from("CLAUDE_CODE_OAUTH_TOKEN"),
+            OsString::from(token),
+        )]
+    })
+    .unwrap_or_default()
 }
 
 fn push_option(args: &mut Vec<OsString>, flag: &str, value: impl AsRef<OsStr>) {
