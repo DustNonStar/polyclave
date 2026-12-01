@@ -6714,3 +6714,68 @@ async fn ticket_and_gate_http_refusals_explain_the_cause() {
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn completion_sink_offers_gate_once_per_settled_run() {
+    let (_dir, hub, repo, server) = worker_hub().await;
+    let message = hub
+        .store
+        .hub_enqueue("hub", "req-completion-sink", "deliver once")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            message.id,
+            "Completion sink",
+            json!({
+                "goal": "deliver once",
+                "allowed_paths": ["result-*.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": []
+            }),
+            4,
+        )
+        .unwrap();
+    let (run, _) = hub
+        .runs
+        .accept_local_worker(polyclave_core::runs::RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: "req-completion-sink".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: std::path::PathBuf::from(&repo),
+            instructions: "Fixture: first delivery".into(),
+            base_branch: "main".into(),
+            ticket_id: Some(ticket.id.clone()),
+        })
+        .unwrap();
+    let run_id = run.id.clone();
+
+    let mut stream = hub.stream.subscribe();
+    let done = run_turn(&hub, &run_id, TurnMode::Start, "Fixture: first delivery").await;
+    assert_eq!(done.status, polyclave_proto::RunStatus::Done, "{done:?}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match stream.recv().await {
+                Ok((session, _)) if session == "hub" => break,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("hub stream closed before gate offer drained: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("completion sink offered gate");
+
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+
+    // A second settle/offer for the same Run sends no second offer.
+    hub.offer_pr_gate_for_done(&run_id).await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+
+    hub.close().await;
+    server.abort();
+}

@@ -7045,4 +7045,145 @@ mod tests {
         assert_eq!(gate.status, PrGateStatus::Escalated);
         server.abort();
     }
+
+    #[tokio::test]
+    async fn observer_escalation_during_inflight_review_keeps_escalated() {
+        struct BlockingReviewer {
+            started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl ReviewerExecutor for BlockingReviewer {
+            fn check_available(&self, _spec: &ReviewerSpec) -> Result<()> {
+                Ok(())
+            }
+            fn run_review<'a>(
+                &'a self,
+                req: ReviewWorktreeRequest,
+            ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+                assert!(req.worktree_path.exists());
+                let release = self.release.clone();
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                Box::pin(async move {
+                    release.notified().await;
+                    Ok(ReviewOutcome {
+                        verdict: ReviewVerdict::Approve,
+                        comments: "LGTM".into(),
+                    })
+                })
+            }
+        }
+
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/inflight.txt", "change");
+        let req = range_request(&fix, &head, "polyclave/inflight");
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&head);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut deps = arming_deps(&fix, scm.clone()).await;
+        deps.reviewer = Arc::new(BlockingReviewer {
+            started: Mutex::new(Some(started_tx)),
+            release: release.clone(),
+        });
+
+        let gate_task = tokio::spawn(async move { run_pr_gate(&deps, req).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+            .await
+            .expect("reviewer started")
+            .unwrap();
+
+        let gate = fix
+            .store
+            .list_pr_gates()
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("gate created");
+        assert_eq!(gate.status, PrGateStatus::Reviewing);
+
+        fix.store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+            .unwrap();
+        release.notify_one();
+
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(10), gate_task)
+            .await
+            .expect("gate task finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, PrGateStatus::Escalated);
+        assert!(!finished.auto_merge_armed);
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::Escalated
+        );
+        assert!(!scm.ops().contains(&"enable"));
+        assert!(!scm.ops().contains(&"merge"));
+    }
+
+    #[tokio::test]
+    async fn designated_merger_approval_retry_after_status_write_failure_posts_one_comment() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/merger-retry.txt", "change");
+        let mut req = range_request(&fix, &head, "polyclave/merger-retry");
+        req.scm_policy = ScmPolicy::DesignatedMerger;
+        req.merger_login = Some("reviewer".into());
+        req.hub_session_id = Some("hub".into());
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&head);
+        let deps = arming_deps(&fix, scm.clone()).await;
+
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+
+        fix.store
+            .write(|db| {
+                db.execute_batch(
+                    "CREATE TRIGGER fail_awaiting_merger_once
+                     BEFORE UPDATE OF status ON pr_gates
+                     WHEN NEW.status = 'awaiting_merger'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated awaiting_merger write failure');
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let err = approve_pr_gate(&deps, &gate.id, &head, Some("hub"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Store), "unexpected error: {err:?}");
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::AwaitingHumanApproval
+        );
+        assert_eq!(
+            fix.store.merger_comment_sha(&gate.id).unwrap().as_deref(),
+            Some(head.as_str())
+        );
+        assert_eq!(scm.state.comments.lock().unwrap().len(), 1);
+
+        fix.store
+            .write(|db| {
+                db.execute_batch("DROP TRIGGER fail_awaiting_merger_once;")?;
+                Ok(())
+            })
+            .unwrap();
+
+        let approved = approve_pr_gate(&deps, &gate.id, &head, Some("hub"))
+            .await
+            .unwrap();
+        assert_eq!(approved.status, PrGateStatus::AwaitingMerger);
+        assert_eq!(
+            *scm.state.comments.lock().unwrap(),
+            vec![format!(
+                "Approved in Polyclave for merge at {head}. @reviewer please review and merge."
+            )]
+        );
+        assert!(!scm.ops().contains(&"merge"));
+        assert!(!scm.ops().contains(&"enable"));
+    }
 }
