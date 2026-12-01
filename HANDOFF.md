@@ -2155,3 +2155,30 @@ Hand check (`handcheck/p0-batch4/`, fake API):
 - **`measurements.md`:** no overflow at 1440 or 375.
 
 Verified only with fakes: GitHub protection and rules reads, the designated-merger review request, comment and observer cases, and applying protection. The batch-end live check (Task 7) follows the merge.
+
+## 2026-12-01 — P0 batch 4, Task 7: live checks (lead)
+
+These ran against the daemon built from `main` at `d7bd436`, signed, on this host.
+
+- **Re-approving a merged GitHub gate** (batch 3 gate `gc7d197e5`): 200. Before batch 4 it returned 409.
+- **Single-account on the private acceptance sandbox, where `main` requires 1 approving review:**
+  - gate `gf410a66d` failed in the preflight before any push;
+  - the Hub notice reads: "branch 'main' requires an approving review; single-account cannot provide one. Turn on protected-branch mode for … with a second account or a designated merger.";
+  - the GitHub branch list and PR count were unchanged, and no `polyclave/r34cca00f` branch appeared.
+- **Apply protection:**
+  - with the mode off: 409 "turn on protected-branch mode first";
+  - with a traversal branch: 400 "base_branch must be a branch name";
+  - with the mode on (`second_account`): 200, `required_approving_review_count: 1`. The branch protection read back afterwards is identical to the one read before.
+- **Second account (strict):**
+  - after the sandbox's mode was set to `second_account`, a new gate for the same Run (`gdaf455a1`) resolved to `strict`;
+  - the earlier failed single-account gate's snapshot was not reused;
+  - PR #4 was opened, the reviewer account submitted `APPROVED` at the exact head, GitHub reported `reviewDecision: APPROVED` and `CLEAN`, and auto-merge was not armed;
+  - the gate waits in `awaiting_human_approval`; merging was left to the user's decision.
+- **Single-account on a free-plan private repository** (a new scratch repository in the user's free organization, created at the user's request):
+  - classic protection and branch rules both return 403 "Upgrade to GitHub Pro…", as on the user's real project;
+  - the preflight treated both as unknown and passed;
+  - gate `g79fb4a77` pushed, opened PR #1 and posted a `COMMENTED` review ("Polyclave review verdict: approve"); `reviewDecision` was empty and the state `CLEAN`;
+  - approval squash-merged `2d9fa50` (one parent, only the notes file) at the reviewed head `53ee956`;
+  - re-approving returned 200.
+- **Designated merger: not run live yet.** It needs the second account to merge on GitHub by hand; the user decides when.
+- **New finding:** the Hub's own `run_pr_gate` tool still requires `branch` and `pr_title`. In both live repositories the Hub agent stalled asking which branch the Worker pushed. They should default like `repo_slug`. Next batch.

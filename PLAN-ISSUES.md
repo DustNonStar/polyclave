@@ -786,3 +786,7 @@ Under the standing authorization, existing `PrState` literals in `bins/polyclave
   - **N5:** an observer escalation can be overwritten by a still-running review;
   - **N6:** a PR closed while still `Reviewing` is not escalated for any policy.
 - **Hub refusals without a reason.** A Ticket over the 20-Run limit is refused with the generic "Could not create ticket in the current state". So are other Hub and HTTP refusals; give each its reason.
+
+## [detail, open] P0 batch 4 live check — the Hub's `run_pr_gate` tool requires `branch` and `pr_title`
+
+In both live repositories the Hub agent (Codex) could not open a gate itself: it asked which branch the Worker had pushed. `RunPrGateTool` makes `branch` and `pr_title` mandatory (`bins/polyclaved/src/hub_api/tools.rs`), although `prepare_pr_gate_run` already falls back to the defaults (`polyclave/<runId>` and the instruction's first line). Make both optional in the tool schema, and update the tool description to say that the host fills them. Next batch.
