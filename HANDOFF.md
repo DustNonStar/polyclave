@@ -2311,3 +2311,42 @@ The lead role passes from Claude to Gemini because Claude's quota is nearly used
   - an external lead can only poll.
 
 The lessons behind them are `docs/LESSONS.md` 27–30. They are not in batch 6. Ask the user which of them go into batch 7. The user owns the direction item on the lead's job and will solve it personally next; do not plan work for it.
+
+## 2026-12-01 — Lead handover: Gemini App → Orchestrator Neon (Batch 6A)
+
+The lead role hands over mid-Batch 6A (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a.md`) so Orchestrator Neon can finish Task A's final review, push/CI/merge Tasks C and A, complete Task B (`dsh`), and run Task D live verification without Gemini App's per-command network approval popups.
+
+### Confirmed model & workflow rules (user, 2026-12-01)
+- **Worker (code):** `agy` / `gemini-pro-orchestrator-neon` / `medium`. Every Worker must complete the 5-question adversarial self-review (`docs/LESSONS.md` lesson 18) before `commit_and_stage` + `submit_result`. Never pass `--agent` to `agy` (4x quota multiplier).
+- **Reviewer:** `codex` / `gpt-6.1-terra` / `medium` (fallback on spend cap: `claude` / `claude-sonnet-5-5` / `medium`).
+- **Push / GitHub gate:** Always reset Worker authorship (`git rebase -q --exec 'git commit -q --amend --no-edit --reset-author' main`), run `bash scripts/privacy-scan.sh` (`clean`), and ask the user before pushing branches or merging on GitHub.
+
+### Current branch & task state
+- **`main` (`ea0dda8` + this handover commit, unpushed):**
+  - Contains `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a.md`, updated `NEXT.md`, and updated `scripts/lead/README.md`.
+- **Task C — `dot/batch6a-lead-mcp` @ `52da524` (`polyclaved mcp-lead`) — APPROVED, ready for push/CI:**
+  - Independent Round-8 Codex (`gpt-6.1-terra` / `medium`) blind review verdict: **`APPROVE WITH NITS` (0 High, 0 Medium, 1 Low, 0 Nits)** (`docs/superpowers/reviews/2026-12-01-batch6a/task-c-r8-codex-gpt-6.1-terra.md`).
+  - Verified on host: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, all 5 `lead_mcp` tests (including real router + live `HubModelProvider` turn, non-blocking concurrent cancellation, stdin EOF cancellation, and broken-pipe stdout shutdown).
+  - Worker authorship already reset to the project account; `bash scripts/privacy-scan.sh` passed (`clean`).
+  - Compiled binary with `mcp-lead` is ready at `target/debug/polyclaved` (invoke via `target/debug/polyclaved mcp-lead --state-dir "$HOME/Library/Application Support/polyclave"`).
+- **Task A — `dot/batch6a-agy-acp` @ `7613e2b` (`agy` over ACP for Hub & PR Gate reviewer) — 1 final review remaining:**
+  - Checked out in worktree `/tmp/polyclave-hc/gate-task-a` (target dir `/tmp/polyclave-hc/gate-target-task-a`).
+  - Round-4 Codex review (`docs/superpowers/reviews/2026-12-01-batch6a/task-a-r4-codex-gpt-6.1-terra.md`) confirmed the Windows `CREATE_SUSPENDED` + Job Object startup fix and raised 1 Medium: Windows `.cmd`/`.bat` launch via `cmd.exe /d /s /c` could expand `%VAR%` in paths/arguments.
+  - Fixed in `7613e2b` (`fix(os): reject percent and quote characters fail-closed on Windows batch launch`) with native Windows tests in `crates/polyclave-os/tests/command_tree_windows.rs`.
+  - Verified offline on host (`7613e2b`): `cargo fmt --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `polyclave-os --lib` (10/10), `polyclave-adapters --test acp_bridge` (20/20), `polyclave-hub cli_provider` (10/10).
+  - Remaining: dispatch Round-5 Codex (`gpt-6.1-terra` / `medium`) review on `dot/batch6a-agy-acp` (`7613e2b`), then reset Worker authorship and run `bash scripts/privacy-scan.sh`.
+- **Task B — `dsh` (DeepSeek Harness) — Step B0 partially complete:**
+  - Isolated schema and default config captured in `/tmp/polyclave-hc/dsh-schema.json` and `/tmp/polyclave-hc/dsh-config.yaml` (`agent-default-model` confirmed).
+  - Still needed before Task B1: inspect `dsh` external MCP configuration mechanism (live probe outside sandbox) and lock exact config keys in `PLAN-ISSUES.md`.
+- **Task D — Live verification:** Pending merge of Tasks A–C and daemon rebuild/re-sign.
+
+### Active host daemon & IDs
+- Running `polyclaved` on loopback port `4310` (log: `/tmp/polyclave-hc/polyclaved.log`).
+- Polyclave repo Hub session: `s51f53f46`.
+- Active Tickets: Task A Worker `t734a5a38`, Task A Review `tba46178b`, Task C Review `t6a70a3b7`.
+
+### Ordered next steps for Orchestrator Neon
+1. Dispatch **Task A Round-5 Codex (`gpt-6.1-terra` / `medium`) review** on `dot/batch6a-agy-acp` (`7613e2b`, Ticket `tba46178b`). Once it returns `APPROVE` / `APPROVE WITH NITS`, reset Worker authorship on `dot/batch6a-agy-acp` and run `bash scripts/privacy-scan.sh`.
+2. Ask the user before pushing `main`, `dot/batch6a-lead-mcp`, and `dot/batch6a-agy-acp` to GitHub to run native macOS + Windows CI (verifying the new Windows `ManagedChild` Job Object and batch-launch tests on `windows-latest`).
+3. Finish **Step B0** (`dsh` external MCP config probe) and dispatch **Task B1** (`dsh` Worker/Hub/Reviewer integration) to an `agy` / `gemini-pro-orchestrator-neon` / `medium` Worker.
+4. After Tasks A–C pass dual-platform CI and merge into `main`, rebuild, sign (`scripts/dev-sign-macos.sh`), and restart `polyclaved`, run **Task D** live checks, record results in `HANDOFF.md`, and proceed to **Batch 6B** (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`).
