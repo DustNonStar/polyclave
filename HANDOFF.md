@@ -2173,7 +2173,7 @@ These ran against the daemon built from `main` at `d7bd436`, signed, on this hos
   - after the sandbox's mode was set to `second_account`, a new gate for the same Run (`gdaf455a1`) resolved to `strict`;
   - the earlier failed single-account gate's snapshot was not reused;
   - PR #4 was opened, the reviewer account submitted `APPROVED` at the exact head, GitHub reported `reviewDecision: APPROVED` and `CLEAN`, and auto-merge was not armed;
-  - the gate waits in `awaiting_human_approval`; merging was left to the user's decision.
+  - on the user's approval, the gate merged PR #4 immediately as `77d2549`: a squash with one parent, only the notes file, at the reviewed head `e864ef9`, and auto-merge was not armed. Re-approving returned 200.
 - **Single-account on a free-plan private repository** (a new scratch repository in the user's free organization, created at the user's request):
   - classic protection and branch rules both return 403 "Upgrade to GitHub Pro…", as on the user's real project;
   - the preflight treated both as unknown and passed;
