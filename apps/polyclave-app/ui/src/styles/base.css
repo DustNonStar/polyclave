@@ -47,7 +47,8 @@ button {
 }
 button:hover { border-color: color-mix(in srgb, var(--ink) 22%, var(--line)); background: var(--card-hi); }
 button:active { transform: translateY(0.5px) scale(.99); }
-button:disabled { opacity: .45; cursor: not-allowed; }
+button:disabled, .field--readonly { opacity: .45; }
+button:disabled { cursor: not-allowed; }
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
 .btn-primary {

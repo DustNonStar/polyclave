@@ -1,5 +1,9 @@
 # Plan issues
 
+## [detail, resolved] 2026-12-01 batch 5 Task 3 — repository settings browser test
+
+`apps/polyclave-app/ui/tests/repo-scm-settings.mjs:74`: Task 3 item 5 authorizes replacing the native-dialog assertion and dismissal with assertions on the in-place group naming `org/repo` and `main`, followed by Cancel; Confirm now activates that group. Both versions verify the repository and branch and that cancellation sends no request. The existing awaiting-merger assertions remain, and new checks cover Escape, errors, results and gate policy lines.
+
 ## [detail, resolved] 2026-11-30 batch 3 Part 1a — authorized review plan test changes
 
 - `reviewer_sees_the_whole_two_commit_pr_range` (`crates/polyclave-hub/src/pr_gate.rs:4641`): the old complete-diff commit count and SHA assertions now read `ReviewPlan.commits`, and the patch assertions read the chunk text; the same two commits and both patches remain required.

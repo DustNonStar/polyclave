@@ -205,10 +205,12 @@ function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto
   let reviewerVendor: Vendor = defaults?.reviewer.vendor ?? preset?.vendor ?? defaultReviewer;
   let reviewerEffort: string = defaults ? (defaults.reviewer.reasoning_effort ?? 'default') : (preset?.reasoning_effort ?? 'default');
   let modelEdited = false;
-  const localOnly = defaults?.scm_policy === 'local_only';
+  const policy = defaults?.scm_policy ?? rerun?.scm_policy;
+  const mergerLogin = defaults?.merger_login ?? rerun?.merger_login;
+  const localOnly = policy === 'local_only';
   const [slugL, slug] = textField(t(localOnly ? 'flows.localResultBranch' : 'flows.gitHubRepositoryOwnerRepo'), { placeholder: 'owner/repo', value: defaults?.repo_slug ?? rerun?.repo_slug, mono: true, hint: defaults && defaults.scm_policy !== 'local_only' && defaults.repo_slug === null ? t('flows.githubOriginMissing') : undefined });
   slug.readOnly = localOnly;
-  if (localOnly) slug.style.opacity = '.45';
+  if (localOnly) slug.classList.add('field--readonly');
   const [branchL, branch] = textField(t('flows.pRBranch'), { value: defaults?.branch ?? rerun?.branch ?? 'polyclave/' + run.id, mono: true });
   const [titleL, title] = textField(t('flows.pRTitle'), { value: defaults?.pr_title ?? (run.instructions.split('\n')[0] || 'Polyclave ' + run.id).slice(0, 80) });
   const [modelL, model] = textField(t('flows.reviewerModel'), { value: defaults?.reviewer.model ?? preset?.model ?? (reviewerVendor === 'claude' ? 'claude-sonnet-4-6' : 'default'), mono: true });
@@ -293,7 +295,7 @@ function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto
   }, 'btn-primary');
   openDialog(rerun ? t('flows.runGateTitle', { id: rerun.id }) : t('flows.openGateTitle', { id: run.id }), [
     h('p', { text: t('flows.gateHint', { sha: String(run.result_sha?.slice(0, 7)) }) }),
-    ...(defaults ? [h('p', { class: 'field-hint', text: defaults.scm_policy === 'local_only' ? t('flows.localResultBranch') : defaults.scm_policy === 'designated_merger' ? t('flows.mergeDesignated', { login: defaults.merger_login ?? '' }) : t(defaults.scm_policy === 'strict' ? 'flows.mergeSecond' : 'flows.mergeSingle') })] : []),
+    ...(policy ? [h('p', { class: 'field-hint', text: policy === 'local_only' ? t('flows.mergeLocal') : policy === 'designated_merger' ? t('flows.mergeDesignated', { login: mergerLogin ?? '' }) : t(policy === 'strict' ? 'flows.mergeSecond' : 'flows.mergeSingle') })] : []),
     h('div', { class: 'field-label' }, h('span', { text: t('flows.reviewMode') }), modeSeg),
     seatsSummary,
     slugL, h('div', { class: 'grid-2' }, branchL, titleL),
