@@ -1,15 +1,16 @@
-# Next job: P0 batch 4 — protected-branch mode per repository
+# Next job: batch 5 — Hub opens gates by itself, refusals say why, gate hardening, UI follow-ups, README refresh
 
-The work list is `docs/superpowers/plans/2026-11-30-polyclave-v5-p0-batch4.md`. It implements user decision 16 in `docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`. P0 batch 3 is closed; see the last section of `HANDOFF.md`.
+The work list is `docs/superpowers/plans/2026-12-01-polyclave-v5-batch5.md`. P0 batch 4 is closed and live-checked; see the last sections of `HANDOFF.md`.
 
-1. Task 1: store a protected-branch mode per repository (second account or designated merger), with one function for the effective policy.
-2. Task 2: the single-account preflight detects a branch that requires an approving review and refuses before any push.
-3. Task 3: designated-merger mode (Parts 3a and 3b). Polyclave opens the PR and requests the merger's review; after the person's approval it waits for the merger to merge on GitHub, and never merges itself.
-4. Task 4: apply GitHub branch protection only when the person asks and confirms.
-5. Task 5: repository merge settings in the UI, and the awaiting-merger gate state.
-6. Task 6: batch 3 follow-ups.
-7. Task 7: a live check by the lead on the private acceptance sandbox.
+1. Task 1: the Hub's `run_pr_gate` tool accepts just a Run id; ticket and gate refusals carry their cause.
+2. Task 2: harden gate state against retries and races (no second merger comment, observer escalations stick, closed PRs while reviewing, per-Run auto-gate lock).
+3. Task 3: UI follow-ups (in-place confirm, gate-mode line, refusal texts, settings edge cases, a stronger settings test).
+4. Task 4: refresh both READMEs (gate modes, sandboxing, adapter limits, R1 failure path).
+5. Task 5: a live check by the lead (the Hub opens a gate itself; designated merger end to end with the user's second account).
 
-The Tasks run in order, each from the previous one's verified branch.
+Dispatch order:
+- Tasks 1 and 2 run in parallel from `main`.
+- Task 3 runs after Task 1.
+- Task 4 runs last.
 
 Workers: Polyclave Runs (`codex` / `gpt-6.1-terra` / `medium`). Reviewer: `claude` / `claude-sonnet-5-5` / `medium`.
