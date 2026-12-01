@@ -100,7 +100,7 @@ PR Gate policies are configured via `/api/settings/review-policy` (global defaul
   - **Designated merger (`designated_merger`):** Requests a review from the configured GitHub user (`merger_login`); your approval posts one comment and sets the gate to `awaiting_merger`, and that person merges on GitHub while the SCM observer verifies the merge against the reviewed head.
 - **`local_only`:** For repositories without a GitHub origin (or explicitly set to `local_only`). Reviews directly from the host mirror without GitHub credentials, never pushes, and never opens a PR.
 - **Apply branch protection on GitHub:** After explicit in-UI confirmation, `POST /api/settings/repo-scm/apply-protection` (requires `confirm: true`, not exposed to MCP) enables or updates at least 1 required approving review on the base branch.
-- **`auto_gate_on_done`:** Off by default; when enabled, the daemon automatically starts at most one PR Gate when a Ticketed Run is verified `done` (a Run without a Ticket receives an offer notice only).
+- **`auto_gate_on_done`:** Off by default; when enabled, the daemon starts at most one PR Gate when a Run is verified `done` and its Ticket declares at least one `allowed_paths` entry; a Run without declared paths (such as a direct request) receives an offer notice only.
 
 ---
 
