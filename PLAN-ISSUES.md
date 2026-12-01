@@ -819,7 +819,7 @@ In both live repositories the Hub agent (Codex) could not open a gate itself: it
 
   It was reviewed by agy/Sonnet (approve with nits; M1, M2, L1 and L2 fixed).
 
-## [detail, open] Batch 5 — items left for a later batch
+## [detail, carried to batch 6] Batch 5 — items left for a later batch
 
 - **The Hub's own `agy` CLI provider** (`crates/polyclave-hub/src/cli_provider.rs`) still uses print mode. A Hub session on `agy` therefore loads the user's global MCP servers. Move it to the ACP bridge as well.
 - **`agy` permissions:** every permission request is allowed once. `agy --sandbox` is agy's own terminal sandbox, not an external Seatbelt like the Claude Worker's, and there is no `ClaudeIsolation` counterpart for `agy` (agy ACP review, "allow-once" section). Decide whether to filter permission requests by path or to require an external sandbox.
@@ -827,10 +827,19 @@ In both live repositories the Hub agent (Codex) could not open a gate itself: it
 - **Review nits:** Task 1 nits 1–7, Task 3 nits 1–6, and Task 2 review nits 1–3, all in `docs/superpowers/reviews/2026-12-01-batch5/`.
 - **`dsh`** still pushes its own branch and has no model flag; this is P2.
 
-## [detail, open] Batch 5 CI — `scm_events_route_to_the_owning_hub_and_wake_it` is flaky under load
+## [detail, carried to batch 6] Batch 5 CI — `scm_events_route_to_the_owning_hub_and_wake_it` is flaky under load
 
 On the batch 5 branch head (`1994b4e`), native macOS CI failed once at `bins/polyclaved/src/hub_api/tests.rs:2260`: "hub-b has only its own event", left 2, right 1. A rerun of the failed job passed, and 15 local runs passed. The test waits until its own Hub's message is claimed, then counts the other Hub's messages, which by then may include that Hub's reply to its own event. The count should exclude replies: count only `source == "host"` messages, or wait for both Hubs before counting. No batch 5 change touches this path: the mock PR state is `open`, so `closed_unmerged` does not fire.
 
-## [detail, open] Batch 5 live check — switching a Hub profile with an unknown model gives no reason
+## [detail, carried to batch 6] Batch 5 live check — switching a Hub profile with an unknown model gives no reason
 
 `POST /api/sessions/{id}/profile` with a model that is not in the profile's `models_json` returns 409 "Not permitted in the current state" (`hub_switch_profile` returns `ConflictError`). It should say "model <m> is not offered by profile <p>; choose one of …". A running turn (`BusyError`) should say "stop the Hub turn first".
+
+
+## [detail, recorded] Batch 6 planning — where each open item went
+
+- **agy Hub provider on print mode, and the agy reviewer:** batch 6 Task 1.
+- **agy permissions:** resolved in direction by user decision 17. Each Worker uses its own agent's sandbox; batch 6 Task 5 checks whether agy's sandbox blocks writes outside the worktree. If it does not, open a `direction` item.
+- **The flaky SCM routing test, the completion-sink test, profile-switch reasons, and the batch 5 review nits:** batch 6 Task 2. The batch 5 Task 3 UI nits go to Task 4.
+- **Finished Tickets that stay `active`:** batch 6 Task 2 (close by hand) and Task 3 (close after the merge, user decision 18).
+- **`dsh`:** stays P2 and is not in batch 6.

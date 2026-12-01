@@ -1,0 +1,110 @@
+# Lead playbook (on the user's machine)
+
+This file is for the agent the user makes **lead** (主控). The lead plans each batch, dispatches the work through Polyclave Runs on this Mac, runs the host gates, reviews, merges into `main`, and runs the live checks. It is the "merge reviewer" of `AGENTS.md`, plus planning and dispatch. Read `AGENTS.md`, `NEXT.md` and the active work list first.
+
+## Standing rules from the user
+
+- **Language:** reply to the user in Chinese. Repository docs, commit messages and Worker prompts stay in English.
+- **Who writes what:** work is done by Polyclave Runs, not by the lead's own editor. The lead writes code itself only when a Worker cannot, for example when an adapter is broken. When it does, it says so in `HANDOFF.md`.
+- **Models** (user, 2026-12-01):
+  - code: `codex` / `gpt-6.1-terra` / effort `medium`;
+  - review: `agy` / `claude-sonnet-5-5-medium` / effort `medium`.
+
+  If Codex hits its spend cap, stop and ask the user before switching vendors.
+- **Secrets:** never ask for, read, print or repeat a token, API key or password. Do not read keychain secret values.
+- **Privacy:** the repository is public. Run `scripts/privacy-scan.sh` before every push; it must print `clean`. Docs never contain local user paths, account names, e-mails or private repository names.
+- **Git:**
+  - never push with `--force`;
+  - only the lead merges into `main`;
+  - code, test, UI or CI changes go through a `dot/<job>` branch and native macOS and Windows CI before a fast-forward merge;
+  - docs-only changes (plans, `NEXT.md`, `HANDOFF.md`, `PLAN-ISSUES.md`, specs, reviews, `docs/LESSONS.md`) go straight to `main` after a clean privacy scan.
+- **Ask first:**
+  - anything outward-facing: GitHub settings, merges on GitHub, deleting remote branches, posting;
+  - anything destructive.
+- **Direction items:** anything that changes a spec decision goes to the user as 2–3 options with a recommendation. Record the answer in the spec as a numbered decision.
+- **Lessons:** when a batch teaches something, propose entries for `docs/LESSONS.md`. Write them after the user agrees.
+
+## The daemon
+
+- **Build and sign:**
+
+  ```
+  cargo build -p polyclaved
+  scripts/dev-sign-macos.sh target/debug/polyclaved
+  ```
+
+  Signing keeps macOS folder-access grants across rebuilds.
+- **Start:** run `./target/debug/polyclaved` from the main checkout, in the background, with output going to a log file. It listens on `127.0.0.1:4310`.
+- **Token:** the local token is in `~/Library/Application Support/polyclave/local-auth.token`. It changes on every restart, so re-read it before each call and never print it. The user opens `http://127.0.0.1:4310/#token=<token>`; give them that link only when they ask to open the page.
+- **State:** everything lives in `~/Library/Application Support/polyclave/`:
+  - `polyclave.sqlite`: open it read-only for inspection;
+  - `mirrors/`: the bare mirrors that Worker commits land in;
+  - `isolated-homes/`: the per-vendor CLI homes.
+- **Restart** the daemon after merging code that it runs. Stop it at the end of a session if the user asks.
+
+## Dispatching a batch
+
+All calls send `Authorization: Bearer <token>` and JSON.
+
+1. **A Hub session for the repository.** Use an existing one (`GET /api/sessions`), or register the repository.
+2. **A Ticket.** Tickets need a user message as their basis:
+   1. `POST /api/sessions/{sid}/messages` with a short line naming the job;
+   2. cancel that Hub turn;
+   3. `POST /api/sessions/{sid}/tickets` with `{message_id, title, mandate: {goal, allowed_paths, forbidden_actions, acceptance_criteria}, max_runs}`.
+
+   `max_runs` is 1–20; add more with `POST /api/tickets/{id}/extend {add_runs}`. Copy `allowed_paths` from the work list. A path outside them makes `commit_and_stage` refuse the commit.
+3. **A Run.** Send `POST /api/runs` with:
+   - `hub_session_id`, `request_id` (unique), `ticket_id`;
+   - `vendor`, `model`, `reasoning_effort`;
+   - `repo_cwd`;
+   - `base_branch`: a *local* branch, usually `main`;
+   - `instructions`.
+
+   The instructions name the work list Task, the commit message, the gates to run inside the sandbox, and "commit with `commit_and_stage`".
+4. **Wait** with `scripts/lead/wait.sh <run>...`. `done` means the host verified the commit (R1). `needs_review` carries the Worker's blocked reason in `detail` (`GET /api/runs/{id}`).
+5. **Fetch the result.** Worker commits are on `polyclave/<runId>` in the repository's mirror under `mirrors/`. Run `git fetch <mirror> polyclave/<runId>`, then branch from `FETCH_HEAD`.
+6. **Review.** Dispatch one review Run with the reviewer model. Its instructions:
+   - give the commit range;
+   - say "review only, do not change files";
+   - name what to check;
+   - ask it to write the review to `docs/superpowers/reviews/<date>-<batch>/<task>-<model>.md` and commit it.
+
+   Fix rounds go back to a Codex Run with the review findings.
+7. **Gates.** Run `scripts/lead/gate.sh <branch> <name>`. Every line must be OK, and the failed count must be 0. Then do the hand check from `AGENTS.md` for UI work, at 1440 and 375 in the browser.
+
+## Merging
+
+1. Create `dot/<job>` from the latest `main` with the Worker and review commits.
+2. Append the `HANDOFF.md` report in the `AGENTS.md` format, committed as `chore: <job>`.
+3. Reset the commit author to the project account: `git rebase -q --exec 'git commit -q --amend --no-edit --reset-author' main`. The Worker placeholder e-mail fails the privacy scan.
+4. Run `scripts/privacy-scan.sh` and push the branch.
+5. Watch native CI: `gh run list -b <branch>`, then `gh run watch <id> --exit-status`.
+6. When both macOS and Windows are green:
+   1. run `git merge --ff-only` on `main`;
+   2. push `main`;
+   3. delete the branch locally and on origin;
+   4. remove its gate worktree and target dir.
+7. Close what is finished:
+   - a Run left in `needs_review` whose work landed: `POST /api/runs/{id}/resolve {decision, note}`;
+   - Tickets: from batch 6, `POST /api/tickets/{id}/close`.
+
+## Live checks
+
+- **Fixtures** go under `/tmp/polyclave-hc/<job>/`.
+- **Test repositories:** the user has two private ones (ask the user for their names):
+  - a protected one on a paid plan (main requires one approval and a status check);
+  - a scratch one on a free plan.
+
+  The second GitHub account (reviewer or merger) belongs to the user. Anything that needs it, such as merging as that account, is done by the user.
+- **Gate calls:**
+  - `POST /api/pr-gates/{runId}/run` opens a gate;
+  - `POST /api/pr-gates/{id}/approve {expected_sha}` approves it;
+  - `PUT /api/settings/repo-scm` sets the per-repository mode.
+- **The SCM observer** polls every 30 s. Wait for the specific change-log event before calling something broken (`docs/LESSONS.md` lesson 25).
+
+## Shell pitfalls (zsh)
+
+- `$SHA:r` is a zsh modifier; write `${SHA}:refs`.
+- Do not `echo` JSON; it mangles escapes. Write it with a heredoc or Python.
+- There is no `timeout` command.
+- Re-read the token before each call, because a daemon restart changes it.

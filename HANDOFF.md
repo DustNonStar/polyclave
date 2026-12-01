@@ -2261,3 +2261,40 @@ Verified only with fakes: the bridge's resume replay suppression, the refusal of
 - Gate `ga6811fe0` (`scm_policy: designated_merger`) pushed the branch, opened PR #5, and its Claude review approved. It then waited in `awaiting_human_approval`.
 - Approval at the exact head SHA moved the gate to `awaiting_merger`. The PR got one comment asking the merger to review and merge, plus a review request to the merger. The comment SHA was recorded in `merger_comment_sha`.
 - The user approved and merged PR #5 on GitHub as the second account. Within one 30-second observer poll, the gate became `merged` and the change log recorded "merged by" the merger. The owning Hub was woken and reported the merge.
+
+## 2026-12-01 — Lead handover: Claude → Gemini
+
+The lead role passes from Claude to Gemini because Claude's quota is nearly used up. The new lead starts with `scripts/lead/README.md`, which describes the role on the user's machine, the user's standing rules, the daemon, dispatch, merging and live checks. Then it reads `NEXT.md` and `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`.
+
+**State at handover (`main`, docs-only commits after `96f276a`):**
+- **Batches:**
+  - Batch 5 is merged and fully live-checked, including the designated merger end to end. `docs/LESSONS.md` gained lessons 20–26.
+  - Batch 6 is planned and not dispatched. Its Tasks:
+    1. agy over ACP for the Hub and the PR Gate reviewer;
+    2. refusal reasons, Ticket close by hand, and the batch 5 test debt;
+    3. per-repository merge modes and automatic Ticket close;
+    4. UI and README;
+    5. the lead's live check.
+- **User decisions recorded in the spec:**
+  - **17:** each Worker uses its own agent's sandbox. Claude keeps the host Seatbelt, because Claude Code's own sandbox covers only Bash.
+  - **18:** per-repository merge modes `human` (default), `direct` and `by_risk`, with a safety floor no mode skips. Tickets close themselves after the merge.
+- **Models:**
+  - code: `codex` / `gpt-6.1-terra` / `medium`;
+  - review: `agy` / `claude-sonnet-5-5-medium` / `medium`.
+- **Lead scripts** moved from a temp dir into the repository: `scripts/lead/gate.sh` (host gates for a branch) and `scripts/lead/wait.sh` (wait for Runs).
+- **Host cleanup on 12-01:**
+  - The 33 Runs left in `needs_review` were resolved as `fail`, with a note saying their work had landed or been superseded.
+  - The gate worktrees and target dirs under `/tmp/polyclave-hc` were removed (about 100 GB), along with the local `polyclave/*` branches.
+  - The free-plan scratch Hub session is back on the Codex profile.
+  - The protected sandbox repository is back to `second_account` mode.
+  - Gate `g163c3af5` was approved and merged in single-account mode (scratch PR #2).
+  - The worker branches were deleted from both test repositories.
+  - The daemon is stopped.
+- **Still open:**
+  - 20 Tickets remain `active` although all their Runs are finished. Nothing can close them yet; batch 6 Task 2 adds the route, and Task 5 closes them.
+  - The other open items are listed in `PLAN-ISSUES.md` and carried into batch 6.
+
+**First steps for the new lead:**
+1. Read `scripts/lead/README.md`, then `NEXT.md` and the batch 6 work list.
+2. Build, sign and start the daemon.
+3. Ask the user before dispatching batch 6. The last answer was "later".

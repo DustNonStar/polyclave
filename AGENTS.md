@@ -23,6 +23,7 @@ Several agents build this project. The user relays messages between them by hand
 | `DESIGN.md` | implementer, in the same commit as the UI change | the page's design system |
 | `handcheck/<job>/` | implementer | hand-check screenshots and measurements, committed with the report |
 | `scripts/privacy-scan.sh` | — | must pass before every push |
+| `scripts/lead/` | lead | the lead playbook (`README.md`) and the host gate and wait scripts |
 
 ## Dot's branch flow (the default since 2026-11-26)
 
