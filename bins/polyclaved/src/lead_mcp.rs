@@ -1,0 +1,210 @@
+use serde_json::{json, Value};
+use std::{
+    ffi::OsString,
+    io::{self, BufRead, BufReader, Write},
+    path::PathBuf,
+};
+
+pub const LEAD_MCP_ARG: &str = "mcp-lead";
+const DEFAULT_PORT: u16 = 4310;
+
+#[derive(Debug, Clone)]
+pub struct LeadMcpConfig {
+    pub port: u16,
+    pub state_dir: PathBuf,
+}
+
+pub fn lead_mcp_main(args: &[OsString]) -> i32 {
+    let config = match parse_config(args) {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            eprintln!("polyclaved {LEAD_MCP_ARG}: {msg}");
+            return 2;
+        }
+    };
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    if let Err(err) = serve_stdio(&config, &mut reader, &mut writer) {
+        eprintln!("polyclaved {LEAD_MCP_ARG}: {err}");
+        return 1;
+    }
+    0
+}
+
+fn parse_config(args: &[OsString]) -> Result<LeadMcpConfig, String> {
+    let mut port = std::env::var("POLYCLAVE_PORT")
+        .ok()
+        .map(|s| {
+            s.parse::<u16>()
+                .map_err(|_| "POLYCLAVE_PORT must be a valid u16".to_owned())
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_PORT);
+    if let Ok(url) = std::env::var("POLYCLAVE_DAEMON_URL") {
+        port = parse_loopback_port(&url)?;
+    }
+    let mut state_dir = std::env::var_os("POLYCLAVE_STATE_DIR").map(PathBuf::from);
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        match arg.as_ref() {
+            "--daemon-url" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("--daemon-url requires a value".into());
+                };
+                port = parse_loopback_port(&val.to_string_lossy())?;
+            }
+            "--port" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("--port requires a value".into());
+                };
+                port = val
+                    .to_string_lossy()
+                    .parse::<u16>()
+                    .map_err(|_| "--port must be a valid u16".to_owned())?;
+            }
+            "--state-dir" => {
+                idx += 1;
+                let Some(val) = args.get(idx) else {
+                    return Err("--state-dir requires a value".into());
+                };
+                state_dir = Some(PathBuf::from(val));
+            }
+            "--help" | "-h" => {
+                return Err(
+                    "usage: polyclaved mcp-lead [--port 4310] [--daemon-url <loopback>] [--state-dir <dir>]"
+                        .into(),
+                );
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        idx += 1;
+    }
+    if port == 0 {
+        return Err("port must be non-zero".into());
+    }
+    let state_dir = match state_dir {
+        Some(dir) => dir,
+        None => crate::state_dir().map_err(|err| format!("state dir error: {err}"))?,
+    };
+    Ok(LeadMcpConfig { port, state_dir })
+}
+
+pub(crate) fn parse_loopback_port(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| "daemon_url must use http:// on loopback".to_owned())?;
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return Err("daemon_url must be a bare loopback host:port authority".to_owned());
+    }
+    let (host, port_str) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| "daemon_url must include :port".to_owned())?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "daemon_url port must be a valid u16".to_owned())?;
+    if port == 0 {
+        return Err("daemon_url port must be non-zero".to_owned());
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower != "127.0.0.1" && lower != "localhost" {
+        return Err("daemon_url host must be loopback (127.0.0.1 or localhost)".into());
+    }
+    Ok(port)
+}
+
+pub fn serve_stdio<R: BufRead, W: Write>(
+    config: &LeadMcpConfig,
+    reader: &mut R,
+    writer: &mut W,
+) -> io::Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = handle_json_rpc_line(config, trimmed);
+        if let Some(payload) = reply {
+            serde_json::to_writer(&mut *writer, &payload)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> {
+    let input: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Parse error" }
+            }));
+        }
+    };
+    let id = input.get("id")?.clone();
+    let method = input.get("method").and_then(Value::as_str);
+    let result = match method {
+        Some("initialize") => json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "polyclave-lead-mcp", "version": "0.1.0" }
+        }),
+        Some("ping") => json!({}),
+        Some("tools/list") => json!({ "tools": crate::lead_mcp_tools::lead_tool_list() }),
+        Some("tools/call") => {
+            let Some(name) = input["params"]["name"].as_str() else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Missing tool name" }
+                }));
+            };
+            let args = input["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match crate::lead_mcp_tools::dispatch_tool(config, name, &args) {
+                Ok(val) => json!({
+                    "content": [{ "type": "text", "text": val.to_string() }],
+                    "isError": false
+                }),
+                Err(msg) => json!({
+                    "content": [{ "type": "text", "text": msg }],
+                    "isError": true
+                }),
+            }
+        }
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Unknown method" }
+            }));
+        }
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    }))
+}

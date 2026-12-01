@@ -1,5 +1,10 @@
 mod auth;
 mod hub_api;
+mod lead_http;
+mod lead_mcp;
+#[cfg(test)]
+mod lead_mcp_tests;
+mod lead_mcp_tools;
 mod routes;
 
 use polyclave_adapters::mcp::Mcp;
@@ -31,6 +36,9 @@ fn main() {
         .is_some_and(|s| s == polyclave_adapters::acp::AGY_ACP_BRIDGE_ARG)
     {
         std::process::exit(polyclave_adapters::acp::agy_acp_bridge_main(&args[1..]));
+    }
+    if args.first().is_some_and(|s| s == lead_mcp::LEAD_MCP_ARG) {
+        std::process::exit(lead_mcp::lead_mcp_main(&args[1..]));
     }
     let outcome = (|| -> io::Result<()> {
         let state = state_dir()?;
@@ -136,6 +144,10 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     result
 }
 
+pub(crate) fn local_auth_path(state: &Path) -> PathBuf {
+    state.join("local-auth.token")
+}
+
 async fn serve_startup_tail(
     api: tokio::net::TcpListener,
     state: &Path,
@@ -145,7 +157,7 @@ async fn serve_startup_tail(
 ) -> io::Result<()> {
     let port = api.local_addr()?.port();
     let token = Uuid::new_v4().simple().to_string();
-    let token_file = state.join("local-auth.token");
+    let token_file = local_auth_path(state);
     remove_if_present(&token_file)?;
     write_private_file(&token_file, token.as_bytes())?;
     let app = make_app(token.clone(), port);
@@ -179,7 +191,7 @@ async fn shutdown_signal() {
     }
 }
 
-fn state_dir() -> io::Result<PathBuf> {
+pub(crate) fn state_dir() -> io::Result<PathBuf> {
     let p = if let Some(p) = std::env::var_os("POLYCLAVE_STATE_DIR") {
         PathBuf::from(p)
     } else {
