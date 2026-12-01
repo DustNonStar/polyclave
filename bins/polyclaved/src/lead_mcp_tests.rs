@@ -129,7 +129,7 @@ fn run_rpc(config: &LeadMcpConfig, lines: &[Value]) -> Vec<Value> {
     let (out_tx, out_rx) = mpsc::channel::<Value>();
     let cfg = config.clone();
     let srv = thread::spawn(move || {
-        let mut reader = ChannelBufReader {
+        let reader = ChannelBufReader {
             rx: in_rx,
             buf: Vec::new(),
             pos: 0,
@@ -138,7 +138,7 @@ fn run_rpc(config: &LeadMcpConfig, lines: &[Value]) -> Vec<Value> {
             tx: out_tx,
             pending: Vec::new(),
         };
-        serve_stdio(&cfg, &mut reader, &mut writer).expect("serve_stdio");
+        serve_stdio(&cfg, reader, &mut writer).expect("serve_stdio");
     });
     let mut replies = Vec::with_capacity(lines.len());
     for l in lines {
@@ -236,9 +236,9 @@ fn stdio_protocol_handles_initialize_list_unknown_invalid_and_parse_error() {
         json!({"jsonrpc":"2.0","method":"notifications/initialized","params":42}),
         json!([1, 2, 3]),
     );
-    let mut reader = Cursor::new(input.into_bytes());
+    let reader = Cursor::new(input.into_bytes());
     let mut out = Vec::new();
-    serve_stdio(&cfg, &mut reader, &mut out).unwrap();
+    serve_stdio(&cfg, reader, &mut out).unwrap();
     let replies: Vec<Value> = String::from_utf8(out)
         .unwrap()
         .lines()
@@ -487,7 +487,7 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     let (out_tx, out_rx) = mpsc::channel::<Value>();
     let cfg_conc = cfg.clone();
     let srv_thread = thread::spawn(move || {
-        let mut reader = ChannelBufReader {
+        let reader = ChannelBufReader {
             rx: in_rx,
             buf: Vec::new(),
             pos: 0,
@@ -496,7 +496,7 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
             tx: out_tx,
             pending: Vec::new(),
         };
-        serve_stdio(&cfg_conc, &mut reader, &mut writer).unwrap();
+        serve_stdio(&cfg_conc, reader, &mut writer).unwrap();
     });
     in_tx
         .send(format!(
@@ -643,7 +643,7 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     let (eof_out_tx, _eof_out_rx) = mpsc::channel::<Value>();
     let cfg_eof = cfg.clone();
     let eof_thread = thread::spawn(move || {
-        let mut reader = ChannelBufReader {
+        let reader = ChannelBufReader {
             rx: eof_in_rx,
             buf: Vec::new(),
             pos: 0,
@@ -652,7 +652,7 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
             tx: eof_out_tx,
             pending: Vec::new(),
         };
-        serve_stdio(&cfg_eof, &mut reader, &mut writer).unwrap();
+        serve_stdio(&cfg_eof, reader, &mut writer).unwrap();
     });
     eof_in_tx
         .send(format!(
@@ -668,6 +668,67 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
         eof_started.elapsed() < Duration::from_secs(1),
         "closing stdin must cancel active waits promptly"
     );
+
+    // Worker stdout write failure while stdin stays open must cancel active 3600s waits,
+    // skip queued mutations, and return Err promptly without waiting for stdin EOF.
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+        }
+    }
+    let (bp_body_tx, bp_body_rx) = mpsc::channel::<String>();
+    set_on_body_read_hook(Some(bp_body_tx));
+    let (bp_in_tx, bp_in_rx) = mpsc::channel::<String>();
+    let cfg_bp = cfg.clone();
+    let bp_thread = thread::spawn(move || {
+        let reader = ChannelBufReader {
+            rx: bp_in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = FailingWriter;
+        serve_stdio(&cfg_bp, reader, &mut writer)
+    });
+    bp_in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":301,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r_hold"],"timeout_secs":3600,"poll_interval_ms":100}}})
+        ))
+        .unwrap();
+    wait_for_r_hold_body_read(&bp_body_rx);
+    let calls_before_bp = seen_calls.lock().unwrap().len();
+    let bp_started = Instant::now();
+    bp_in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":302,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})
+        ))
+        .unwrap();
+    bp_in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":303,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}})
+        ))
+        .unwrap();
+    let bp_res = bp_thread.join().unwrap();
+    assert!(
+        bp_started.elapsed() < Duration::from_secs(1),
+        "worker write failure must shut down active waits even with stdin open"
+    );
+    assert_eq!(bp_res.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    let post_bp_paths: Vec<String> = seen_calls.lock().unwrap()[calls_before_bp..]
+        .iter()
+        .map(|(_, path, _, _)| path.clone())
+        .collect();
+    assert!(
+        !post_bp_paths.iter().any(|p| p == "/api/tickets/t1/extend"),
+        "queued mutation must not execute after stdout failure: {post_bp_paths:?}"
+    );
+    drop(bp_in_tx);
     drop(_body_hook_guard);
 
     *hold_release.0.lock().unwrap() = true;
@@ -839,7 +900,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     let (in_tx, in_rx) = mpsc::channel::<String>();
     let (out_tx, out_rx) = mpsc::channel::<Value>();
     let srv_stdio = tokio::task::spawn_blocking(move || {
-        let mut reader = ChannelBufReader {
+        let reader = ChannelBufReader {
             rx: in_rx,
             buf: Vec::new(),
             pos: 0,
@@ -848,7 +909,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
             tx: out_tx,
             pending: Vec::new(),
         };
-        serve_stdio(&cfg, &mut reader, &mut writer).unwrap();
+        serve_stdio(&cfg, reader, &mut writer).unwrap();
     });
 
     let call = |id: u64, name: &str, arguments: Value| -> Value {

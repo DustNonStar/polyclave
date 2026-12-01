@@ -27,10 +27,9 @@ pub fn lead_mcp_main(args: &[OsString]) -> i32 {
             return 2;
         }
     };
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
+    let reader = BufReader::new(io::stdin());
     let mut writer = io::stdout();
-    if let Err(err) = serve_stdio(&config, &mut reader, &mut writer) {
+    if let Err(err) = serve_stdio(&config, reader, &mut writer) {
         eprintln!("polyclaved {LEAD_MCP_ARG}: {err}");
         return 1;
     }
@@ -151,6 +150,33 @@ enum DispatchAction {
     },
 }
 
+enum LoopEvent {
+    Line(String),
+    Eof,
+    ReadErr(io::Error),
+    OutputFailed,
+}
+
+fn trigger_shutdown(
+    shutdown: &AtomicBool,
+    active_cancels: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+) {
+    shutdown.store(true, Ordering::SeqCst);
+    if let Ok(map) = active_cancels.lock() {
+        for flag in map.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+fn record_write_err(slot: &Mutex<Option<io::Error>>, err: io::Error) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.is_none() {
+            *guard = Some(err);
+        }
+    }
+}
+
 fn tool_outcome_reply(id: Value, outcome: Result<Value, String>, cancel: &AtomicBool) -> Value {
     match outcome {
         Ok(val) => json!({
@@ -182,23 +208,63 @@ fn tool_outcome_reply(id: Value, outcome: Result<Value, String>, cancel: &Atomic
     }
 }
 
-pub fn serve_stdio<R: BufRead, W: Write + Send>(
+pub fn serve_stdio<R: BufRead + Send + 'static, W: Write + Send>(
     config: &LeadMcpConfig,
-    reader: &mut R,
+    mut reader: R,
     writer: &mut W,
 ) -> io::Result<()> {
     let writer = Mutex::new(writer);
     let active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let shutdown = AtomicBool::new(false);
+    let write_err: Mutex<Option<io::Error>> = Mutex::new(None);
     let mut read_err: Option<io::Error> = None;
+
+    // Read stdin on a detached thread so a broken stdout pipe can immediately wake
+    // and terminate the event loop even while stdin remains open.
+    let (event_tx, event_rx) = mpsc::channel::<LoopEvent>();
+    let reader_tx = event_tx.clone();
+    let _reader_thread = std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = reader_tx.send(LoopEvent::Eof);
+                    break;
+                }
+                Ok(_) => {
+                    if reader_tx
+                        .send(LoopEvent::Line(std::mem::take(&mut line)))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = reader_tx.send(LoopEvent::ReadErr(err));
+                    break;
+                }
+            }
+        }
+    });
 
     std::thread::scope(|scope| {
         // Dedicated FIFO worker keeps non-wait tool calls ordered while ensuring the
-        // stdin loop never blocks on HTTP and remains immediately responsive to cancellation.
+        // event loop never blocks on HTTP and remains immediately responsive to cancellation.
         let (tool_tx, tool_rx) = mpsc::channel::<(Value, String, Value, String, Arc<AtomicBool>)>();
         let writer_ref = &writer;
         let active_ref = &active_cancels;
+        let shutdown_ref = &shutdown;
+        let write_err_ref = &write_err;
+        let worker_event_tx = event_tx.clone();
         scope.spawn(move || {
             while let Ok((id, name, args, key, cancel)) = tool_rx.recv() {
+                if shutdown_ref.load(Ordering::SeqCst) {
+                    if let Ok(mut map) = active_ref.lock() {
+                        map.remove(&key);
+                    }
+                    break;
+                }
                 let outcome = if cancel.load(Ordering::SeqCst) {
                     Err("request cancelled".to_owned())
                 } else {
@@ -207,22 +273,45 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
                 if let Ok(mut map) = active_ref.lock() {
                     map.remove(&key);
                 }
+                if shutdown_ref.load(Ordering::SeqCst) {
+                    break;
+                }
                 let reply = tool_outcome_reply(id, outcome, &cancel);
-                let _ = write_reply(writer_ref, &reply);
-            }
-        });
-
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(err) => {
-                    read_err = Some(err);
+                if let Err(err) = write_reply(writer_ref, &reply) {
+                    record_write_err(write_err_ref, err);
+                    trigger_shutdown(shutdown_ref, active_ref);
+                    let _ = worker_event_tx.send(LoopEvent::OutputFailed);
                     break;
                 }
             }
+        });
+
+        let register_cancel = |id: &Value| -> (String, Arc<AtomicBool>) {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let key = id.to_string();
+            if let Ok(mut map) = active_cancels.lock() {
+                if shutdown.load(Ordering::SeqCst) {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+                map.insert(key.clone(), cancel.clone());
+            } else if shutdown.load(Ordering::SeqCst) {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            (key, cancel)
+        };
+
+        while let Ok(ev) = event_rx.recv() {
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let line = match ev {
+                LoopEvent::Line(l) => l,
+                LoopEvent::Eof | LoopEvent::OutputFailed => break,
+                LoopEvent::ReadErr(err) => {
+                    read_err = Some(err);
+                    break;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -231,49 +320,53 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
                 DispatchAction::None => {}
                 DispatchAction::Reply(payload) => {
                     if let Err(err) = write_reply(&writer, &payload) {
-                        read_err = Some(err);
+                        record_write_err(&write_err, err);
+                        trigger_shutdown(&shutdown, &active_cancels);
                         break;
                     }
                 }
                 DispatchAction::SpawnTool { id, name, args } => {
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    let key = id.to_string();
-                    if let Ok(mut map) = active_cancels.lock() {
-                        map.insert(key.clone(), cancel.clone());
-                    }
+                    let (key, cancel) = register_cancel(&id);
                     let _ = tool_tx.send((id, name, args, key, cancel));
                 }
                 DispatchAction::SpawnWait { id, args } => {
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    let key = id.to_string();
-                    if let Ok(mut map) = active_cancels.lock() {
-                        map.insert(key.clone(), cancel.clone());
-                    }
+                    let (key, cancel) = register_cancel(&id);
                     let writer_ref = &writer;
                     let active_ref = &active_cancels;
+                    let shutdown_ref = &shutdown;
+                    let write_err_ref = &write_err;
+                    let wait_event_tx = event_tx.clone();
                     scope.spawn(move || {
                         let outcome =
                             crate::lead_mcp_tools::dispatch_wait_runs(config, &args, &cancel);
                         if let Ok(mut map) = active_ref.lock() {
                             map.remove(&key);
                         }
+                        if shutdown_ref.load(Ordering::SeqCst) {
+                            return;
+                        }
                         let reply = tool_outcome_reply(id, outcome, &cancel);
-                        let _ = write_reply(writer_ref, &reply);
+                        if let Err(err) = write_reply(writer_ref, &reply) {
+                            record_write_err(write_err_ref, err);
+                            trigger_shutdown(shutdown_ref, active_ref);
+                            let _ = wait_event_tx.send(LoopEvent::OutputFailed);
+                        }
                     });
                 }
             }
         }
 
-        // Client closed stdin or stream errored: cancel all in-flight waits and tool calls
-        // so the process exits promptly instead of polling until long deadlines expire.
+        // Client closed stdin, stream errored, or stdout write failed: cancel all in-flight
+        // waits and queued tool calls so the process exits promptly.
         drop(tool_tx);
-        if let Ok(map) = active_cancels.lock() {
-            for flag in map.values() {
-                flag.store(true, Ordering::SeqCst);
-            }
-        }
+        trigger_shutdown(&shutdown, &active_cancels);
     });
 
+    if let Ok(mut guard) = write_err.lock() {
+        if let Some(err) = guard.take() {
+            return Err(err);
+        }
+    }
     if let Some(err) = read_err {
         return Err(err);
     }
