@@ -152,7 +152,7 @@ impl TurnRunner {
     /// settles the Worker independently of this publication barrier.
     pub fn wait_for_cancelled_staging(&self, id: &str) -> Result<()> {
         let run = self.runs.get(id)?;
-        if matches!(run.vendor, Vendor::Codex | Vendor::Claude) {
+        if crate::runs::uses_host_staging(run.vendor) {
             self.runs
                 .git
                 .with_repo(Path::new(&run.repo_cwd), |_| Ok(()))
@@ -258,7 +258,7 @@ impl TurnRunner {
     ) -> Result<RunDto> {
         loop {
             let token = Uuid::new_v4().simple().to_string();
-            let delivery = if matches!(work.run.vendor, Vendor::Codex | Vendor::Claude) {
+            let delivery = if crate::runs::uses_host_staging(work.run.vendor) {
                 "Use the host commit_and_stage tool with a commit message and optional repository-relative paths within the Ticket scope. Then call submit_result with the SHA it returned. Pass complete: false if you stop before the requested work is finished, and list what remains in not_done. Do not commit or push with shell Git. If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
             } else {
                 let refspec = work.id.full_ref();

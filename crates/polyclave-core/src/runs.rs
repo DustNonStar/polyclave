@@ -938,8 +938,10 @@ impl HostTools for RunManager {
     }
 }
 
-fn uses_host_staging(vendor: Vendor) -> bool {
-    matches!(vendor, Vendor::Codex | Vendor::Claude)
+/// Vendors whose Workers commit through the host `commit_and_stage` tool
+/// instead of pushing with shell Git. `dsh` still pushes its own branch.
+pub(crate) fn uses_host_staging(vendor: Vendor) -> bool {
+    matches!(vendor, Vendor::Codex | Vendor::Claude | Vendor::Agy)
 }
 
 const STAGING_SCOPE_REQUIRED: Error = Error::Invalid(
