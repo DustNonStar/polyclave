@@ -74,6 +74,10 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
         - (b) 指定另一个人的 GitHub 账号作为批准与合并人：Polyclave 推送、开 PR 并向该账号请求评审。用户在 Polyclave 批准后，由该账号在 GitHub 上批准并合并；Polyclave 只观察合并结果，仅当合并的 head 等于评审过的 SHA 时记为 `merged`。
       - **唯一的例外**：仓库在 Polyclave 中仍是默认单账号，但 GitHub 上基础分支已被他人设为要求批准评审，单账号永远无法合并。开门禁前的预检会发现这种情况并拒绝，不推送也不开 PR，提示用户为该仓库开启本模式并选定 (a) 或 (b)。
     - **在 GitHub 上实际开启分支保护**：仅在用户开启该模式时作为可选的一步提供，必须单独确认，且只在仓库方案支持时可用（免费方案的私有仓库不支持）。Polyclave 从不静默修改 GitHub 设置；GitHub 拒绝时，该模式仍按 Polyclave 侧的规则生效。
+17. **Worker 使用各自 agent 自带的沙箱**（2026-12-01 用户决定）：
+    - Codex 使用 `workspace-write`，agy 使用 `agy --sandbox`。
+    - 宿主只在 agent 自带沙箱管不到文件写入时，才额外加外部隔离。Claude 因此保留宿主 Seatbelt：Claude Code 自带的沙箱只覆盖 Bash，而无人值守的 Worker 必须以 `bypassPermissions` 运行。
+    - agy 自带沙箱是否限制文件写入，需实机验证（batch 6 Task 4）。若限制不住，再作为方向问题交给用户决定。
 
 ---
 
