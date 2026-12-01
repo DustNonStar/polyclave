@@ -149,7 +149,7 @@ impl<'a> DeadlineStream<'a> {
     fn next_slice(&self) -> io::Result<Duration> {
         if self.is_cancelled() {
             return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
+                io::ErrorKind::ConnectionAborted,
                 "request cancelled",
             ));
         }
@@ -183,7 +183,7 @@ impl Read for DeadlineStream<'_> {
                 {
                     if self.is_cancelled() {
                         return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
+                            io::ErrorKind::ConnectionAborted,
                             "request cancelled",
                         ));
                     }
@@ -215,7 +215,7 @@ impl Write for DeadlineStream<'_> {
                 {
                     if self.is_cancelled() {
                         return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
+                            io::ErrorKind::ConnectionAborted,
                             "request cancelled",
                         ));
                     }
@@ -239,7 +239,7 @@ impl Write for DeadlineStream<'_> {
 }
 
 fn map_io_err(context: &str, err: io::Error) -> DaemonError {
-    if err.kind() == io::ErrorKind::Interrupted && err.to_string().contains("cancelled") {
+    if err.kind() == io::ErrorKind::ConnectionAborted && err.to_string().contains("cancelled") {
         DaemonError::Cancelled
     } else if matches!(
         err.kind(),

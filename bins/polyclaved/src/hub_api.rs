@@ -835,6 +835,57 @@ impl Hub {
     pub(crate) fn set_default_reviewers(&self, reviewers: Vec<ReviewerSpec>) {
         *self.stage2.default_reviewers.lock().unwrap() = Some(reviewers);
     }
+    #[cfg(test)]
+    pub(crate) fn spawn_test_live_turn(
+        &self,
+        session: &str,
+        provider: Arc<dyn HubModelProvider>,
+    ) -> (i64, Arc<AtomicBool>, JoinHandle<HubResult<()>>) {
+        let stop = Stop::default();
+        let stop_flag = stop.flag.clone();
+        self.lifecycle.sessions.lock().unwrap().insert(
+            session.to_owned(),
+            SessionDispatch {
+                stop: stop.clone(),
+                kicked: false,
+            },
+        );
+        self.store
+            .hub_enqueue(session, "live-provider-turn", "working")
+            .unwrap();
+        let claim = self
+            .store
+            .hub_claim(session, &self.host, &self.boot)
+            .unwrap()
+            .unwrap();
+        let turn_id = claim.id;
+        self.store.hub_authorize(turn_id, None).unwrap();
+        let hub = self.clone();
+        let sess = session.to_owned();
+        let handle = tokio::spawn(async move {
+            let (ev_tx, _ev_rx) = broadcast::channel(16);
+            let messages = vec![
+                ChatMessage::text(Role::System, SYSTEM),
+                ChatMessage::text(Role::User, "working"),
+            ];
+            let res = hub
+                .api_turn(
+                    provider.as_ref(),
+                    false,
+                    claim,
+                    "hub",
+                    messages,
+                    None,
+                    &stop,
+                    ev_tx,
+                )
+                .await;
+            hub.lifecycle.sessions.lock().unwrap().remove(&sess);
+            hub.lifecycle.drained.notify_waiters();
+            res
+        });
+        (turn_id, stop_flag, handle)
+    }
     /// The observer the daemon runs: it resolves each event's owning Hub per
     /// gate and wakes that Hub after the event is queued. Exposed so a test can
     /// drive the production wiring instead of a hand-built copy.

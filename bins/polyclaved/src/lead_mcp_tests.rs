@@ -23,6 +23,7 @@ use std::{
 };
 
 fn spawn_mock_daemon(
+    hold_entered: Option<mpsc::Sender<()>>,
     handler: impl Fn(&str, &str, &str, &str) -> (u16, String) + Send + Sync + 'static,
 ) -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
@@ -90,9 +91,15 @@ fn spawn_mock_daemon(
                 continue;
             }
             if path == "/api/runs/r_hold" {
-                // Hold the socket open on a background thread so cancellation interrupts the in-flight poll.
+                // Send headers then hold the declared body open, signalling via barrier
+                // so cancellation exercises read_exact on the body path with zero fixed sleeps.
+                let tx = hold_entered.clone();
                 thread::spawn(move || {
-                    let _keep = stream;
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                    let _ = stream.flush();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
                     thread::sleep(Duration::from_secs(5));
                 });
                 continue;
@@ -291,7 +298,8 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     let fc = flake_count.clone();
     let sc = seen_calls.clone();
 
-    let (port, handle) = spawn_mock_daemon(move |method, path, auth, body| {
+    let (hold_tx, hold_rx) = mpsc::channel::<()>();
+    let (port, handle) = spawn_mock_daemon(Some(hold_tx), move |method, path, auth, body| {
         sc.lock().unwrap().push((
             method.to_owned(),
             path.to_owned(),
@@ -496,14 +504,17 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     assert_eq!(cancelled_reply["error"]["code"], -32800);
     assert!(cancel_started.elapsed() < Duration::from_secs(2));
 
-    // In-flight stalled HTTP poll (r_hold holds TCP open for 5s) is interrupted promptly by cancellation.
+    // In-flight stalled HTTP body read (r_hold sends headers then holds body open)
+    // is synchronized via barrier and interrupted promptly by cancellation.
     in_tx
         .send(format!(
             "{}\n",
             json!({"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r_hold"],"timeout_secs":30,"poll_interval_ms":100}}})
         ))
         .unwrap();
-    thread::sleep(Duration::from_millis(80));
+    hold_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mock daemon should have accepted r_hold and sent headers");
     let hold_cancel_started = Instant::now();
     in_tx
         .send(format!(
@@ -646,13 +657,45 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     .await
     .unwrap();
 
-    // Claim and authorize an active Hub turn before create_ticket runs.
-    store.hub_enqueue("hub", "busy-turn", "working").unwrap();
-    let claim = store
-        .hub_claim("hub", "lead-router-host", "boot-1")
-        .unwrap()
+    // Run an actual controlled live Hub provider turn before create_ticket runs.
+    struct ControlledLiveProvider {
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+    impl polyclave_hub::provider::HubModelProvider for ControlledLiveProvider {
+        fn complete(
+            &self,
+            _request: polyclave_hub::provider::HubRequest,
+            events: tokio::sync::broadcast::Sender<polyclave_hub::provider::ProviderEvent>,
+        ) -> polyclave_hub::provider::ProviderFuture<'_> {
+            Box::pin(async move {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release.lock().await.take() {
+                    let _ = rx.await;
+                }
+                let _ = events.send(polyclave_hub::provider::ProviderEvent::Text("done".into()));
+                let _ = events.send(polyclave_hub::provider::ProviderEvent::Finished);
+                Ok(polyclave_hub::provider::HubReply {
+                    text: "done".into(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let provider = Arc::new(ControlledLiveProvider {
+        started: Mutex::new(Some(started_tx)),
+        release: tokio::sync::Mutex::new(Some(release_rx)),
+    });
+    let (live_turn_id, live_stop_flag, live_turn_handle) =
+        hub.spawn_test_live_turn("hub", provider);
+    tokio::time::timeout(Duration::from_secs(2), started_rx)
+        .await
+        .expect("controlled Hub provider should start executing")
         .unwrap();
-    store.hub_authorize(claim.id, None).unwrap();
 
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -727,11 +770,13 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     .unwrap();
     let ticket_id = ticket["id"].as_str().unwrap().to_owned();
 
-    // Verify exact turn identity, running status, and zero queued messages.
+    // Verify the live Hub provider turn was never cancelled, remains running, and no message was queued.
+    assert!(!live_stop_flag.load(Ordering::SeqCst));
+    assert!(!live_turn_handle.is_finished());
     assert!(store.hub_idle_sessions().unwrap().is_empty());
     let (turn_status, queued_count): (String, i64) = store
         .read({
-            let turn_id = claim.id;
+            let turn_id = live_turn_id;
             move |db| {
                 let status: String =
                     db.query_row("SELECT status FROM turns WHERE id=?1", [turn_id], |r| {
@@ -748,6 +793,14 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
         .unwrap();
     assert_eq!(turn_status, "running");
     assert_eq!(queued_count, 0);
+
+    // Release the live Hub turn and verify it completes normally without cancellation.
+    let _ = release_tx.send(());
+    let turn_res = tokio::time::timeout(Duration::from_secs(5), live_turn_handle)
+        .await
+        .expect("live Hub turn should complete")
+        .unwrap();
+    assert!(turn_res.is_ok(), "live Hub turn failed: {turn_res:?}");
 
     let list_tickets_reply = call(3, "list_tickets", json!({}));
     assert_eq!(
