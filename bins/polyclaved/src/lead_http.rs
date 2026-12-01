@@ -1,14 +1,29 @@
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) enum DaemonError {
+    TimedOut(String),
+    Other(String),
+}
+
+impl DaemonError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::TimedOut(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
 
 pub(crate) fn daemon_request(
     port: u16,
@@ -17,28 +32,42 @@ pub(crate) fn daemon_request(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, String> {
-    daemon_request_with_timeout(port, state_dir, method, path, body, DEFAULT_HTTP_TIMEOUT)
+    daemon_request_with_deadline(
+        port,
+        state_dir,
+        method,
+        path,
+        body,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+    )
+    .map_err(DaemonError::into_message)
 }
 
-pub(crate) fn daemon_request_with_timeout(
+pub(crate) fn daemon_request_with_deadline(
     port: u16,
     state_dir: &Path,
     method: &str,
     path: &str,
     body: Option<&Value>,
-    timeout: Duration,
-) -> Result<Value, String> {
+    deadline: Instant,
+) -> Result<Value, DaemonError> {
     let auth_path = crate::local_auth_path(state_dir);
     let raw_cred = std::fs::read_to_string(&auth_path).map_err(|err| {
-        format!("Could not read daemon auth file ({err}). Make sure polyclaved is running.")
+        DaemonError::Other(format!(
+            "Could not read daemon auth file ({err}). Make sure polyclaved is running."
+        ))
     })?;
     let cred = raw_cred.trim();
     if cred.is_empty() {
-        return Err("Daemon auth file is empty. Restart polyclaved.".to_owned());
+        return Err(DaemonError::Other(
+            "Daemon auth file is empty. Restart polyclaved.".to_owned(),
+        ));
     }
-    let timeout = timeout.max(Duration::from_millis(50));
-    let (status, raw_body) = http_json_call(port, method, path, cred, body, timeout)
-        .map_err(|err| scrub_text(&err, cred))?;
+    let (status, raw_body) =
+        http_json_call(port, method, path, cred, body, deadline).map_err(|err| match err {
+            DaemonError::TimedOut(msg) => DaemonError::TimedOut(scrub_text(&msg, cred)),
+            DaemonError::Other(msg) => DaemonError::Other(scrub_text(&msg, cred)),
+        })?;
     let clean_body = scrub_text(&raw_body, cred);
     if !(200..300).contains(&status) {
         let scrubbed_err = match serde_json::from_str::<Value>(&clean_body) {
@@ -48,13 +77,16 @@ pub(crate) fn daemon_request_with_timeout(
             }
             Err(_) => clean_body.trim().to_owned(),
         };
-        return Err(format!("HTTP {status}: {scrubbed_err}"));
+        return Err(DaemonError::Other(format!("HTTP {status}: {scrubbed_err}")));
     }
     if clean_body.trim().is_empty() {
         return Ok(json!({ "ok": true }));
     }
-    let mut parsed: Value = serde_json::from_str(&clean_body)
-        .map_err(|err| format!("Invalid JSON response from daemon ({err}): {clean_body}"))?;
+    let mut parsed: Value = serde_json::from_str(&clean_body).map_err(|err| {
+        DaemonError::Other(format!(
+            "Invalid JSON response from daemon ({err}): {clean_body}"
+        ))
+    })?;
     scrub_json_value(&mut parsed, cred);
     Ok(parsed)
 }
@@ -93,22 +125,79 @@ pub(crate) fn scrub_json_value(value: &mut Value, cred: &str) {
     }
 }
 
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
+        Ok(rem)
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.remaining()?;
+        self.stream.set_read_timeout(Some(rem))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.remaining()?;
+        self.stream.set_write_timeout(Some(rem))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let rem = self.remaining()?;
+        self.stream.set_write_timeout(Some(rem))?;
+        self.stream.flush()
+    }
+}
+
+fn map_io_err(context: &str, err: io::Error) -> DaemonError {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        DaemonError::TimedOut(format!("{context}: {err}"))
+    } else {
+        DaemonError::Other(format!("{context}: {err}"))
+    }
+}
+
 pub(crate) fn http_json_call(
     port: u16,
     method: &str,
     path: &str,
     cred: &str,
     body: Option<&Value>,
-    timeout: Duration,
-) -> Result<(u16, String), String> {
+    deadline: Instant,
+) -> Result<(u16, String), DaemonError> {
+    let connect_timeout = deadline.saturating_duration_since(Instant::now());
+    if connect_timeout.is_zero() {
+        return Err(DaemonError::TimedOut(
+            "HTTP request deadline exceeded before connect".to_owned(),
+        ));
+    }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|err| format!("Failed to connect to polyclaved: {err}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let stream = TcpStream::connect_timeout(&addr, connect_timeout)
+        .map_err(|err| map_io_err("Failed to connect to polyclaved", err))?;
+    let mut ds = DeadlineStream { stream, deadline };
 
     let body_bytes = match body {
-        Some(v) => serde_json::to_vec(v).map_err(|err| format!("JSON encode error: {err}"))?,
+        Some(v) => serde_json::to_vec(v)
+            .map_err(|err| DaemonError::Other(format!("JSON encode error: {err}")))?,
         None => Vec::new(),
     };
     let mut req = format!(
@@ -119,68 +208,80 @@ pub(crate) fn http_json_call(
         req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
     }
     req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.write_all(&body_bytes))
-        .and_then(|()| stream.flush())
-        .map_err(|err| format!("Failed to write request to polyclaved: {err}"))?;
+    ds.write_all(req.as_bytes())
+        .and_then(|()| ds.write_all(&body_bytes))
+        .and_then(|()| ds.flush())
+        .map_err(|err| map_io_err("Failed to write request to polyclaved", err))?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(ds);
     read_http_response(&mut reader)
 }
 
-pub(crate) fn read_http_response<R: BufRead>(reader: &mut R) -> Result<(u16, String), String> {
+pub(crate) fn read_http_response<R: BufRead>(reader: &mut R) -> Result<(u16, String), DaemonError> {
     let mut status_line = String::new();
     let n = read_bounded_line(reader, &mut status_line, MAX_HEADER_BYTES)?;
     if n == 0 {
-        return Err("Empty HTTP response from polyclaved".to_owned());
+        return Err(DaemonError::Other(
+            "Empty HTTP response from polyclaved".to_owned(),
+        ));
     }
-    let status = parse_status_line(&status_line)?;
+    let status = parse_status_line(&status_line).map_err(DaemonError::Other)?;
 
     let mut header_bytes = n;
     let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
+    let mut transfer_codings: Vec<String> = Vec::new();
 
     loop {
         let mut line = String::new();
         let read = read_bounded_line(reader, &mut line, MAX_HEADER_BYTES - header_bytes)?;
         if read == 0 {
-            return Err("Malformed HTTP response: unexpected EOF in headers".to_owned());
+            return Err(DaemonError::Other(
+                "Malformed HTTP response: unexpected EOF in headers".to_owned(),
+            ));
         }
         header_bytes = header_bytes
             .checked_add(read)
-            .ok_or_else(|| "HTTP response headers overflow".to_owned())?;
+            .ok_or_else(|| DaemonError::Other("HTTP response headers overflow".to_owned()))?;
         if header_bytes > MAX_HEADER_BYTES {
-            return Err("HTTP response headers exceed limit".to_owned());
+            return Err(DaemonError::Other(
+                "HTTP response headers exceed limit".to_owned(),
+            ));
         }
         if line == "\r\n" {
             break;
         }
-        let trimmed = line
-            .strip_suffix("\r\n")
-            .ok_or_else(|| "Malformed HTTP header line ending".to_owned())?;
-        let (name, value) = trimmed
-            .split_once(':')
-            .ok_or_else(|| format!("Malformed HTTP header: {trimmed}"))?;
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty() {
-            return Err("Empty HTTP header name".to_owned());
-        }
+        let (name, value) = parse_header_line(&line).map_err(DaemonError::Other)?;
         if name.eq_ignore_ascii_case("transfer-encoding") {
-            if value.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+            let mut saw_any = false;
+            for part in value.split(',') {
+                let coding = part.trim().to_ascii_lowercase();
+                if coding.is_empty() {
+                    return Err(DaemonError::Other(format!(
+                        "Malformed Transfer-Encoding header: {value}"
+                    )));
+                }
+                saw_any = true;
+                transfer_codings.push(coding);
+            }
+            if !saw_any {
+                return Err(DaemonError::Other(
+                    "Empty Transfer-Encoding header".to_owned(),
+                ));
             }
         } else if name.eq_ignore_ascii_case("content-length") {
-            let parsed = value
-                .parse::<usize>()
-                .map_err(|_| format!("Invalid Content-Length header: {value}"))?;
+            let parsed = value.parse::<usize>().map_err(|_| {
+                DaemonError::Other(format!("Invalid Content-Length header: {value}"))
+            })?;
             if parsed > MAX_RESPONSE_BYTES {
-                return Err("HTTP response body exceeds size limit".to_owned());
+                return Err(DaemonError::Other(
+                    "HTTP response body exceeds size limit".to_owned(),
+                ));
             }
             if let Some(prev) = content_length {
                 if prev != parsed {
-                    return Err("Conflicting Content-Length headers".to_owned());
+                    return Err(DaemonError::Other(
+                        "Conflicting Content-Length headers".to_owned(),
+                    ));
                 }
             } else {
                 content_length = Some(parsed);
@@ -188,8 +289,21 @@ pub(crate) fn read_http_response<R: BufRead>(reader: &mut R) -> Result<(u16, Str
         }
     }
 
+    let is_chunked = match transfer_codings.as_slice() {
+        [] => false,
+        [only] if only == "chunked" => true,
+        _ => {
+            return Err(DaemonError::Other(format!(
+                "Unsupported or invalid Transfer-Encoding: {}",
+                transfer_codings.join(", ")
+            )));
+        }
+    };
+
     if is_chunked && content_length.is_some() {
-        return Err("Invalid HTTP response: both Content-Length and chunked encoding".to_owned());
+        return Err(DaemonError::Other(
+            "Invalid HTTP response: both Content-Length and chunked encoding".to_owned(),
+        ));
     }
 
     let body_bytes = if is_chunked {
@@ -198,23 +312,44 @@ pub(crate) fn read_http_response<R: BufRead>(reader: &mut R) -> Result<(u16, Str
         let mut buf = vec![0u8; len];
         reader
             .read_exact(&mut buf)
-            .map_err(|err| format!("Truncated HTTP response body: {err}"))?;
+            .map_err(|err| map_io_err("Truncated HTTP response body", err))?;
         buf
     } else {
         let mut buf = Vec::new();
         let mut limited = reader.take((MAX_RESPONSE_BYTES as u64) + 1);
         limited
             .read_to_end(&mut buf)
-            .map_err(|err| format!("Failed to read HTTP response body: {err}"))?;
+            .map_err(|err| map_io_err("Failed to read HTTP response body", err))?;
         if buf.len() > MAX_RESPONSE_BYTES {
-            return Err("HTTP response body exceeds size limit".to_owned());
+            return Err(DaemonError::Other(
+                "HTTP response body exceeds size limit".to_owned(),
+            ));
         }
         buf
     };
 
-    let body = String::from_utf8(body_bytes)
-        .map_err(|_| "Non-UTF-8 HTTP response body from polyclaved".to_owned())?;
+    let body = String::from_utf8(body_bytes).map_err(|_| {
+        DaemonError::Other("Non-UTF-8 HTTP response body from polyclaved".to_owned())
+    })?;
     Ok((status, body))
+}
+
+fn parse_header_line(line: &str) -> Result<(&str, &str), String> {
+    let trimmed = line
+        .strip_suffix("\r\n")
+        .ok_or_else(|| "Malformed HTTP header line ending".to_owned())?;
+    let (name, value) = trimmed
+        .split_once(':')
+        .ok_or_else(|| format!("Malformed HTTP header: {trimmed}"))?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(format!("Invalid HTTP header name: {name}"));
+    }
+    Ok((name, value.trim()))
 }
 
 fn parse_status_line(line: &str) -> Result<u16, String> {
@@ -247,12 +382,12 @@ fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut String,
     limit: usize,
-) -> Result<usize, String> {
+) -> Result<usize, DaemonError> {
     let mut total = 0usize;
     loop {
         let available = reader
             .fill_buf()
-            .map_err(|err| format!("Failed to read from polyclaved: {err}"))?;
+            .map_err(|err| map_io_err("Failed to read from polyclaved", err))?;
         if available.is_empty() {
             return Ok(total);
         }
@@ -263,12 +398,14 @@ fn read_bounded_line<R: BufRead>(
         };
         let next_total = total
             .checked_add(take)
-            .ok_or_else(|| "HTTP line length overflow".to_owned())?;
+            .ok_or_else(|| DaemonError::Other("HTTP line length overflow".to_owned()))?;
         if next_total > limit {
-            return Err("HTTP line exceeds maximum allowed length".to_owned());
+            return Err(DaemonError::Other(
+                "HTTP line exceeds maximum allowed length".to_owned(),
+            ));
         }
         let chunk = std::str::from_utf8(&available[..take])
-            .map_err(|_| "Non-UTF-8 HTTP header bytes".to_owned())?;
+            .map_err(|_| DaemonError::Other("Non-UTF-8 HTTP header bytes".to_owned()))?;
         out.push_str(chunk);
         reader.consume(take);
         total = next_total;
@@ -278,58 +415,73 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, DaemonError> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
         let n = read_bounded_line(reader, &mut size_line, 4096)?;
         if n == 0 {
-            return Err("Truncated chunked HTTP body: missing chunk size".to_owned());
+            return Err(DaemonError::Other(
+                "Truncated chunked HTTP body: missing chunk size".to_owned(),
+            ));
         }
         let trimmed = size_line
             .strip_suffix("\r\n")
-            .ok_or_else(|| "Malformed chunk size line ending".to_owned())?;
+            .ok_or_else(|| DaemonError::Other("Malformed chunk size line ending".to_owned()))?;
         let size_hex = trimmed.split(';').next().unwrap_or("").trim();
         if size_hex.is_empty() {
-            return Err("Empty chunk size".to_owned());
+            return Err(DaemonError::Other("Empty chunk size".to_owned()));
         }
         let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("Invalid chunk size: {size_hex}"))?;
+            .map_err(|_| DaemonError::Other(format!("Invalid chunk size: {size_hex}")))?;
         if size == 0 {
-            // Consume optional trailer headers until the terminating empty CRLF line.
+            let mut trailer_bytes = 0usize;
             loop {
                 let mut trailer = String::new();
-                let tn = read_bounded_line(reader, &mut trailer, 4096)?;
+                let remaining_limit = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                if remaining_limit == 0 {
+                    return Err(DaemonError::Other(
+                        "HTTP chunked trailers exceed size limit".to_owned(),
+                    ));
+                }
+                let tn = read_bounded_line(reader, &mut trailer, remaining_limit)?;
                 if tn == 0 {
-                    return Err("Truncated chunked HTTP body: missing terminating CRLF".to_owned());
+                    return Err(DaemonError::Other(
+                        "Truncated chunked HTTP body: missing terminating CRLF".to_owned(),
+                    ));
                 }
-                if !trailer.ends_with("\r\n") {
-                    return Err("Malformed chunk trailer line ending".to_owned());
-                }
+                trailer_bytes = trailer_bytes.checked_add(tn).ok_or_else(|| {
+                    DaemonError::Other("HTTP chunked trailer overflow".to_owned())
+                })?;
                 if trailer == "\r\n" {
                     break;
                 }
+                parse_header_line(&trailer).map_err(DaemonError::Other)?;
             }
             break;
         }
         let new_len = out
             .len()
             .checked_add(size)
-            .ok_or_else(|| "Chunked HTTP body size overflow".to_owned())?;
+            .ok_or_else(|| DaemonError::Other("Chunked HTTP body size overflow".to_owned()))?;
         if new_len > MAX_RESPONSE_BYTES {
-            return Err("Chunked HTTP body exceeds size limit".to_owned());
+            return Err(DaemonError::Other(
+                "Chunked HTTP body exceeds size limit".to_owned(),
+            ));
         }
         let start = out.len();
         out.resize(new_len, 0);
         reader
             .read_exact(&mut out[start..new_len])
-            .map_err(|err| format!("Truncated chunked HTTP body: {err}"))?;
+            .map_err(|err| map_io_err("Truncated chunked HTTP body", err))?;
         let mut crlf = [0u8; 2];
         reader
             .read_exact(&mut crlf)
-            .map_err(|err| format!("Truncated chunk delimiter: {err}"))?;
+            .map_err(|err| map_io_err("Truncated chunk delimiter", err))?;
         if &crlf != b"\r\n" {
-            return Err("Malformed chunk data terminator (expected CRLF)".to_owned());
+            return Err(DaemonError::Other(
+                "Malformed chunk data terminator (expected CRLF)".to_owned(),
+            ));
         }
     }
     Ok(out)

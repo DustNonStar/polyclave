@@ -1,7 +1,14 @@
+use crate::hub_api::Hub;
 use crate::{
     lead_http::{http_json_call, read_http_response, DEFAULT_HTTP_TIMEOUT},
     lead_mcp::{parse_loopback_port, serve_stdio, LeadMcpConfig},
 };
+use polyclave_core::{
+    mirror::MirrorManager,
+    runner::{RunnerConfig, TurnRunner},
+    runs::RunManager,
+};
+use polyclave_store::Store;
 use serde_json::{json, Value};
 use std::{
     io::{BufReader, Cursor, Read, Write},
@@ -11,6 +18,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 fn spawn_mock_daemon(
@@ -69,6 +77,17 @@ fn spawn_mock_daemon(
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
                 break;
             }
+            if path == "/api/runs/r_slow" {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                for _ in 0..30 {
+                    if stream.write_all(b" ").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                    thread::sleep(Duration::from_millis(80));
+                }
+                continue;
+            }
             let (status, resp_body) = handler(method, path, &auth, &body);
             let resp = format!(
                 "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -115,13 +134,15 @@ fn stdio_protocol_handles_initialize_list_unknown_invalid_and_parse_error() {
         state_dir: tmp.path().to_path_buf(),
     };
     let input = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\nnot-json\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\nnot-json\n",
         json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         json!({"jsonrpc":"2.0","id":3,"method":"does/not_exist"}),
         json!({"jsonrpc":"1.0","id":4,"method":"ping"}),
         json!({"jsonrpc":"2.0","id":{"bad":true},"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":5,"method":"ping","params":42}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized","params":42}),
         json!([1, 2, 3]),
     );
     let mut reader = Cursor::new(input.into_bytes());
@@ -132,7 +153,7 @@ fn stdio_protocol_handles_initialize_list_unknown_invalid_and_parse_error() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(replies.len(), 7);
+    assert_eq!(replies.len(), 9);
     assert_eq!(replies[0]["id"], 1);
     assert_eq!(
         replies[0]["result"]["serverInfo"]["name"],
@@ -152,7 +173,9 @@ fn stdio_protocol_handles_initialize_list_unknown_invalid_and_parse_error() {
     assert_eq!(replies[3]["error"]["code"], -32600);
     assert_eq!(replies[4]["error"]["code"], -32600);
     assert_eq!(replies[5]["error"]["code"], -32600);
-    assert_eq!(replies[6]["error"]["code"], -32700);
+    assert_eq!(replies[6]["error"]["code"], -32600);
+    assert_eq!(replies[7]["error"]["code"], -32600);
+    assert_eq!(replies[8]["error"]["code"], -32700);
 }
 
 #[test]
@@ -163,26 +186,31 @@ fn http_response_parser_handles_chunked_and_rejects_malformed_framing() {
     assert_eq!(status, 200);
     assert_eq!(body, "{\"ok\":true}");
 
-    let both =
-        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
-    let mut r2 = BufReader::new(Cursor::new(&both[..]));
-    assert!(read_http_response(&mut r2).is_err());
-
-    let conflicting = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
-    let mut r3 = BufReader::new(Cursor::new(&conflicting[..]));
-    assert!(read_http_response(&mut r3).is_err());
-
-    let bad_status = b"HTTP/2 200 OK\r\nContent-Length: 2\r\n\r\n{}";
-    let mut r4 = BufReader::new(Cursor::new(&bad_status[..]));
-    assert!(read_http_response(&mut r4).is_err());
-
-    let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}";
-    let mut r5 = BufReader::new(Cursor::new(&truncated[..]));
-    assert!(read_http_response(&mut r5).is_err());
+    let huge_trailer = format!(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{}\r\n",
+        "X-T: 1234567890\r\n".repeat(1200)
+    );
+    let bad_cases: Vec<&[u8]> = vec![
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nMalformedTrailerWithoutColon\r\n\r\n",
+        b"HTTP/2 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}",
+        huge_trailer.as_bytes(),
+    ];
+    for raw in bad_cases {
+        let mut cursor = BufReader::new(Cursor::new(raw));
+        assert!(read_http_response(&mut cursor).is_err());
+    }
 }
 
 #[test]
-fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_and_redacts_errors() {
+fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     let tmp = tempfile::tempdir().unwrap();
     let auth_file = crate::local_auth_path(tmp.path());
     let cred_a = "unit-fixture-alpha-1111";
@@ -256,15 +284,12 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_and_redacts_errors() {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_ticket","arguments":{"session_id":"s1","title":"Task A","goal":"Wire agy","allowed_paths":["crates","bins"],"max_runs":6}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch_run","arguments":{"hub_session_id":"s1","ticket_id":"t1","vendor":"agy","model":"gemini-pro-orchestrator-neon","reasoning_effort":"medium","repo_cwd":"/tmp/repo","base_branch":"main","instructions":"Do Task A"}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r1"],"timeout_secs":5,"poll_interval_ms":50}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_run","arguments":{"run_id":"../evil"}}}),
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tickets","arguments":{"session_id":"s1","status":123}}}),
         ],
     );
-    assert_eq!(replies.len(), 6);
-    for r in &replies[..4] {
+    assert_eq!(replies.len(), 4);
+    for r in &replies {
         assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
     }
-    // Verify credential scrubbing in successful JSON responses too.
     let sessions_text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(!sessions_text.contains(cred_a));
     assert!(sessions_text.contains("[REDACTED]"));
@@ -275,16 +300,60 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_and_redacts_errors() {
     assert_eq!(wait_body["runs"][0]["status"], "done");
     assert!(poll_count.load(Ordering::SeqCst) >= 2);
 
-    // Invalid path segment and invalid optional parameter are rejected before HTTP.
-    assert_eq!(replies[4]["result"]["isError"], true);
-    assert_eq!(replies[5]["result"]["isError"], true);
+    // Every invalid call below must fail before issuing any HTTP request.
+    let calls_before_invalid = seen_calls.lock().unwrap().len();
+    let invalid = run_rpc(
+        &cfg,
+        &[
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_tickets","arguments":{"unexpected":1}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_run","arguments":{"run_id":"../evil"}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"dispatch_run","arguments":{"hub_session_id":"s1","ticket_id":"t1","vendor":"bogus","repo_cwd":"/tmp/repo","base_branch":"main","instructions":"x"}}}),
+            json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"dispatch_run","arguments":{"hub_session_id":"s1","ticket_id":"t1","vendor":"agy","reasoning_effort":"turbo","repo_cwd":"/tmp/repo","base_branch":"main","instructions":"x"}}}),
+            json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"dispatch_run","arguments":{"hub_session_id":"s1","ticket_id":"t1","vendor":"agy","model":null,"repo_cwd":"/tmp/repo","base_branch":"main","instructions":"x"}}}),
+            json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"open_pr_gate","arguments":{"run_id":"r1","reviewers":123}}}),
+            json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"open_pr_gate","arguments":{"run_id":"r1","hub_session_id":"a/b"}}}),
+            json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"approve_pr_gate","arguments":{"gate_id":"g1","expected_sha":"not-a-sha"}}}),
+            json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"ship_it","note":"n"}}}),
+        ],
+    );
+    for r in &invalid {
+        assert_eq!(r["result"]["isError"], true, "expected error: {r}");
+    }
+    assert_eq!(
+        seen_calls.lock().unwrap().len(),
+        calls_before_invalid,
+        "invalid arguments must not trigger HTTP requests"
+    );
 
+    // Trickling peer in wait_runs hits absolute deadline and preserves already-polled runs.
+    let started = Instant::now();
+    let slow_wait = run_rpc(
+        &cfg,
+        &[
+            json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r1","r_slow"],"timeout_secs":1,"poll_interval_ms":50}}}),
+        ],
+    );
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(slow_wait[0]["result"]["isError"], false);
+    let partial: Value = serde_json::from_str(
+        slow_wait[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(partial["completed"], false);
+    assert_eq!(partial["runs"][0]["id"], "r1");
+    assert_eq!(partial["runs"][0]["status"], "done");
+    assert_eq!(partial["runs"][1]["id"], "r_slow");
+    assert_eq!(partial["runs"][1]["status"], "unknown");
+
+    // Credential rotation and error redaction.
     std::fs::write(&auth_file, format!("{cred_b}\n")).unwrap();
     let rotated = run_rpc(
         &cfg,
         &[
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}}),
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}}),
+            json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}}),
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}}),
         ],
     );
     assert_eq!(rotated[0]["result"]["isError"], false);
@@ -303,37 +372,163 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_and_redacts_errors() {
         "/__shutdown",
         cred_b,
         None,
-        DEFAULT_HTTP_TIMEOUT,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
     );
     handle.join().unwrap();
 }
 
-#[test]
-fn hub_record_basis_does_not_queue_turn_for_dispatch() {
-    let tmp = tempfile::tempdir().unwrap();
-    let store = polyclave_store::Store::open(tmp.path().join("store.db")).unwrap();
+#[tokio::test]
+async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let store = Store::open(dir.path().join("hub.db")).unwrap();
     store.builtin_profiles().unwrap();
+    let repo_str = repo.to_str().unwrap().to_owned();
     store
-        .write(|db| {
+        .write(move |db| {
             db.execute(
                 "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-                 VALUES('s-basis-test','Lead Basis','hub','/tmp/repo','builtin-hub','default','2026-12-01T00:00:00Z')",
-                [],
+                 VALUES('hub','Hub','hub',?1,'builtin-hub','default','2026-12-01T00:00:00Z')",
+                [&repo_str],
             )?;
             Ok(())
         })
         .unwrap();
-    let msg = store
-        .hub_record_basis(
-            "s-basis-test",
-            "req-basis-1",
-            "External Lead recorded ticket basis",
-        )
-        .unwrap();
-    assert!(!msg.queued);
-    assert!(store.hub_idle_sessions().unwrap().is_empty());
-    assert!(store
-        .hub_claim("s-basis-test", "host-1", "boot-1")
+    let runs = RunManager::new(
+        store.clone(),
+        Arc::new(MirrorManager::new(dir.path()).unwrap()),
+    );
+    let mcp_placeholder = format!("http://{}:1/mcp", Ipv4Addr::LOCALHOST);
+    let runner = TurnRunner::new(
+        runs.clone(),
+        dir.path(),
+        "lead-router-host".into(),
+        RunnerConfig {
+            supervisor: "offline".into(),
+            mcp_url: mcp_placeholder,
+            codex: "offline".into(),
+            claude: "offline".into(),
+            claude_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream, _rx) = tokio::sync::broadcast::channel(64);
+    let hub = Hub::new(
+        store.clone(),
+        runs.clone(),
+        runner.clone(),
+        "lead-router-host".into(),
+        dir.path().to_path_buf(),
+        stream.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Simulate a live, busy Hub turn before create_ticket runs.
+    store.hub_enqueue("hub", "busy-turn", "working").unwrap();
+    let claim = store
+        .hub_claim("hub", "lead-router-host", "boot-1")
         .unwrap()
-        .is_none());
+        .unwrap();
+    store.hub_authorize(claim.id, None).unwrap();
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cred = "router-fixture-token-9999";
+    std::fs::write(crate::local_auth_path(dir.path()), format!("{cred}\n")).unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: store.clone(),
+            runs,
+            runner,
+            stream,
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store(cred.to_owned(), port, Some(store.clone())),
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let replies = tokio::task::spawn_blocking(move || {
+        run_rpc(
+            &cfg,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_ticket","arguments":{"session_id":"hub","title":"Real Router Ticket","goal":"Verify basis_only","allowed_paths":["crates"],"max_runs":3}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_tickets","arguments":{}}}),
+            ],
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
+    assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
+    let ticket: Value =
+        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let ticket_id = ticket["id"].as_str().unwrap().to_owned();
+
+    // The busy Hub turn is still running and no extra message was queued.
+    assert!(store.hub_idle_sessions().unwrap().is_empty());
+    let running_turns: i64 = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM turns WHERE session_id='hub' AND status='running'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(running_turns, 1);
+
+    // Extending the created ticket via real router works, and bad credentials return 401 without leak.
+    let cfg_ok = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let ext = tokio::task::spawn_blocking(move || {
+        run_rpc(
+            &cfg_ok,
+            &[json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":ticket_id,"add_runs":2}}})],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(ext[0]["result"]["isError"], false, "{}", ext[0]);
+
+    let wrong_cred = "wrong-token-0000";
+    std::fs::write(
+        crate::local_auth_path(dir.path()),
+        format!("{wrong_cred}\n"),
+    )
+    .unwrap();
+    let cfg_bad = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let refused = tokio::task::spawn_blocking(move || {
+        run_rpc(
+            &cfg_bad,
+            &[json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(refused[0]["result"]["isError"], true);
+    let msg = refused[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("HTTP 401"), "got {msg}");
+    assert!(!msg.contains(wrong_cred));
+
+    srv.abort();
+    hub.close().await;
 }

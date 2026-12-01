@@ -205,6 +205,15 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
             "Invalid Request: method must be a non-empty string",
         ));
     };
+    if let Some(params_val) = obj.get("params") {
+        if !(params_val.is_object() || params_val.is_array()) {
+            let id = obj.get("id").cloned().unwrap_or(Value::Null);
+            return Some(invalid_request(
+                id,
+                "Invalid Request: params must be an object or array",
+            ));
+        }
+    }
 
     // Valid JSON-RPC 2.0 notification (no id): emit no reply.
     let id = obj.get("id").cloned()?;

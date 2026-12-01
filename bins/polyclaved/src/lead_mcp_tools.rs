@@ -1,5 +1,5 @@
 use crate::{
-    lead_http::{daemon_request, daemon_request_with_timeout, DEFAULT_HTTP_TIMEOUT},
+    lead_http::{daemon_request, daemon_request_with_deadline, DaemonError, DEFAULT_HTTP_TIMEOUT},
     lead_mcp::LeadMcpConfig,
 };
 use serde_json::{json, Value};
@@ -11,6 +11,9 @@ const MAX_WAIT_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 5000;
 const MIN_POLL_INTERVAL_MS: u64 = 50;
 const MAX_POLL_INTERVAL_MS: u64 = 30_000;
+const ALLOWED_VENDORS: &[&str] = &["codex", "claude", "agy", "dsh"];
+const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+const ALLOWED_DECISIONS: &[&str] = &["accept", "fail", "allow_retry"];
 
 pub(crate) fn lead_tool_list() -> Value {
     json!([
@@ -156,7 +159,7 @@ pub(crate) fn lead_tool_list() -> Value {
         },
         {
             "name": "open_pr_gate",
-            "description": "Open a PR Gate for a verified Run (host derives branch, title, and risk from the Run).",
+            "description": "Open a PR Gate for a verified Run (host derives branch, title, and risk from the Run; intentionally exposes only review-routing overrides).",
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
@@ -171,9 +174,9 @@ pub(crate) fn lead_tool_list() -> Value {
                             "type": "object",
                             "required": ["vendor", "model"],
                             "properties": {
-                                "vendor": { "type": "string" },
+                                "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh"] },
                                 "model": { "type": "string" },
-                                "reasoning_effort": { "type": "string" }
+                                "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "max"] }
                             }
                         }
                     }
@@ -215,9 +218,11 @@ pub(crate) fn dispatch_tool(
 ) -> Result<Value, String> {
     match name {
         "list_sessions" => {
+            require_empty_object(args, "list_sessions")?;
             daemon_request(config.port, &config.state_dir, "GET", "/api/sessions", None)
         }
         "list_tickets" => {
+            require_empty_object(args, "list_tickets")?;
             daemon_request(config.port, &config.state_dir, "GET", "/api/tickets", None)
         }
         "create_ticket" => tool_create_ticket(config, args),
@@ -250,17 +255,11 @@ pub(crate) fn dispatch_tool(
         "wait_runs" => tool_wait_runs(config, args),
         "resolve_run" => {
             let id = required_id(args, "run_id")?;
-            let decision = required_str(args, "decision")?;
+            let decision = required_enum(args, "decision", ALLOWED_DECISIONS)?;
             let note = required_str(args, "note")?;
             let mut body = json!({ "decision": decision, "note": note });
-            if let Some(sha_val) = args.get("seen_sha") {
-                if !sha_val.is_null() {
-                    let sha = sha_val
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| "seen_sha must be a non-empty string".to_owned())?;
-                    body["seen_sha"] = json!(sha);
-                }
+            if let Some(sha) = optional_non_empty_str(args, "seen_sha")? {
+                body["seen_sha"] = json!(sha);
             }
             daemon_request(
                 config.port,
@@ -270,28 +269,11 @@ pub(crate) fn dispatch_tool(
                 Some(&body),
             )
         }
-        "open_pr_gate" => {
-            let run_id = required_id(args, "run_id")?;
-            let mut body = serde_json::Map::new();
-            for key in ["hub_session_id", "repo_slug", "review_mode", "reviewers"] {
-                if let Some(val) = args.get(key) {
-                    if !val.is_null() {
-                        body.insert(key.to_owned(), val.clone());
-                    }
-                }
-            }
-            daemon_request(
-                config.port,
-                &config.state_dir,
-                "POST",
-                &format!("/api/pr-gates/{run_id}/run"),
-                Some(&Value::Object(body)),
-            )
-        }
+        "open_pr_gate" => tool_open_pr_gate(config, args),
         "get_pr_gate" => {
             let gate_id = required_id(args, "gate_id")?;
             let include_diff = match args.get("include_diff") {
-                None | Some(Value::Null) => false,
+                None => false,
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err("include_diff must be a boolean".to_owned()),
             };
@@ -318,15 +300,12 @@ pub(crate) fn dispatch_tool(
         "approve_pr_gate" => {
             let gate_id = required_id(args, "gate_id")?;
             let expected_sha = required_str(args, "expected_sha")?;
+            if expected_sha.len() != 40 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("expected_sha must be a 40-character hex commit SHA".to_owned());
+            }
             let mut body = json!({ "expected_sha": expected_sha });
-            if let Some(sid_val) = args.get("hub_session_id") {
-                if !sid_val.is_null() {
-                    let sid = sid_val
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or_else(|| "hub_session_id must be a non-empty string".to_owned())?;
-                    body["hub_session_id"] = json!(sid);
-                }
+            if let Some(sid) = optional_id(args, "hub_session_id")? {
+                body["hub_session_id"] = json!(sid);
             }
             daemon_request(
                 config.port,
@@ -340,6 +319,49 @@ pub(crate) fn dispatch_tool(
     }
 }
 
+fn tool_open_pr_gate(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
+    let run_id = required_id(args, "run_id")?;
+    let mut body = serde_json::Map::new();
+    if let Some(sid) = optional_id(args, "hub_session_id")? {
+        body.insert("hub_session_id".to_owned(), json!(sid));
+    }
+    if let Some(slug) = optional_non_empty_str(args, "repo_slug")? {
+        body.insert("repo_slug".to_owned(), json!(slug));
+    }
+    if let Some(mode) = optional_non_empty_str(args, "review_mode")? {
+        body.insert("review_mode".to_owned(), json!(mode));
+    }
+    if let Some(val) = args.get("reviewers") {
+        let arr = val
+            .as_array()
+            .ok_or_else(|| "reviewers must be an array of reviewer objects".to_owned())?;
+        let mut normalized = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            if !item.is_object() {
+                return Err(format!("reviewers[{i}] must be an object"));
+            }
+            let vendor = required_enum(item, "vendor", ALLOWED_VENDORS)
+                .map_err(|e| format!("reviewers[{i}].{e}"))?;
+            let model = required_str(item, "model").map_err(|e| format!("reviewers[{i}].{e}"))?;
+            let mut rev = json!({ "vendor": vendor, "model": model });
+            if let Some(effort) = optional_enum(item, "reasoning_effort", ALLOWED_EFFORTS)
+                .map_err(|e| format!("reviewers[{i}].{e}"))?
+            {
+                rev["reasoning_effort"] = json!(effort);
+            }
+            normalized.push(rev);
+        }
+        body.insert("reviewers".to_owned(), Value::Array(normalized));
+    }
+    daemon_request(
+        config.port,
+        &config.state_dir,
+        "POST",
+        &format!("/api/pr-gates/{run_id}/run"),
+        Some(&Value::Object(body)),
+    )
+}
+
 fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
     let session_id = required_id(args, "session_id")?;
     let title = required_str(args, "title")?;
@@ -348,7 +370,7 @@ fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, Str
     let forbidden_actions = parse_optional_string_array(args, "forbidden_actions")?;
     let acceptance_criteria = parse_optional_string_array(args, "acceptance_criteria")?;
     let max_runs = match args.get("max_runs") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(v) => {
             let n = v
                 .as_u64()
@@ -359,13 +381,7 @@ fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, Str
             Some(n)
         }
     };
-    let basis_text = match args.get("basis_text") {
-        None | Some(Value::Null) => title,
-        Some(v) => v
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "basis_text must be a non-empty string".to_owned())?,
-    };
+    let basis_text = optional_non_empty_str(args, "basis_text")?.unwrap_or(title);
 
     let msg_req_id = format!("lead-ticket-{}", Uuid::new_v4().simple());
     let msg = daemon_request(
@@ -409,17 +425,13 @@ fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, Str
 fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
     let hub_session_id = required_id(args, "hub_session_id")?;
     let ticket_id = required_id(args, "ticket_id")?;
-    let vendor = required_str(args, "vendor")?;
+    let vendor = required_enum(args, "vendor", ALLOWED_VENDORS)?;
     let repo_cwd = required_str(args, "repo_cwd")?;
     let base_branch = required_str(args, "base_branch")?;
     let instructions = required_str(args, "instructions")?;
-    let request_id = match args.get("request_id") {
-        None | Some(Value::Null) => format!("lead-run-{}", Uuid::new_v4().simple()),
-        Some(v) => v
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| "request_id must be a non-empty string".to_owned())?,
+    let request_id = match optional_non_empty_str(args, "request_id")? {
+        None => format!("lead-run-{}", Uuid::new_v4().simple()),
+        Some(v) => v.to_owned(),
     };
     let mut body = json!({
         "hub_session_id": hub_session_id,
@@ -430,23 +442,11 @@ fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
         "base_branch": base_branch,
         "instructions": instructions
     });
-    if let Some(model_val) = args.get("model") {
-        if !model_val.is_null() {
-            let model = model_val
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "model must be a non-empty string".to_owned())?;
-            body["model"] = json!(model);
-        }
+    if let Some(model) = optional_non_empty_str(args, "model")? {
+        body["model"] = json!(model);
     }
-    if let Some(effort_val) = args.get("reasoning_effort") {
-        if !effort_val.is_null() {
-            let effort = effort_val
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "reasoning_effort must be a non-empty string".to_owned())?;
-            body["reasoning_effort"] = json!(effort);
-        }
+    if let Some(effort) = optional_enum(args, "reasoning_effort", ALLOWED_EFFORTS)? {
+        body["reasoning_effort"] = json!(effort);
     }
     daemon_request(
         config.port,
@@ -463,7 +463,7 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
         validate_id_segment("run_id", id)?;
     }
     let timeout_secs = match args.get("timeout_secs") {
-        None | Some(Value::Null) => DEFAULT_WAIT_TIMEOUT_SECS,
+        None => DEFAULT_WAIT_TIMEOUT_SECS,
         Some(v) => {
             let n = v
                 .as_u64()
@@ -477,7 +477,7 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
         }
     };
     let poll_ms = match args.get("poll_interval_ms") {
-        None | Some(Value::Null) => DEFAULT_POLL_INTERVAL_MS,
+        None => DEFAULT_POLL_INTERVAL_MS,
         Some(v) => {
             let n = v.as_u64().ok_or_else(|| {
                 format!(
@@ -494,27 +494,34 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
     };
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut last_results: Vec<Value> = Vec::new();
+    let mut latest: Vec<Option<Value>> = vec![None; ids.len()];
     loop {
-        let mut results = Vec::with_capacity(ids.len());
         let mut all_settled = true;
-        let mut timed_out_mid_sweep = false;
-        for id in &ids {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                timed_out_mid_sweep = true;
+        let mut timed_out = false;
+        for (idx, id) in ids.iter().enumerate() {
+            let now = Instant::now();
+            if now >= deadline {
                 all_settled = false;
+                timed_out = true;
                 break;
             }
-            let req_timeout = remaining.min(DEFAULT_HTTP_TIMEOUT);
-            let detail = daemon_request_with_timeout(
+            let req_deadline = (now + DEFAULT_HTTP_TIMEOUT).min(deadline);
+            let detail = match daemon_request_with_deadline(
                 config.port,
                 &config.state_dir,
                 "GET",
                 &format!("/api/runs/{id}"),
                 None,
-                req_timeout,
-            )?;
+                req_deadline,
+            ) {
+                Ok(v) => v,
+                Err(DaemonError::TimedOut(_)) => {
+                    all_settled = false;
+                    timed_out = true;
+                    break;
+                }
+                Err(DaemonError::Other(msg)) => return Err(msg),
+            };
             let run = detail.get("run").unwrap_or(&detail);
             let status = run
                 .get("status")
@@ -523,7 +530,7 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
             if matches!(status, "pending" | "running") {
                 all_settled = false;
             }
-            results.push(json!({
+            latest[idx] = Some(json!({
                 "id": id,
                 "status": status,
                 "result_sha": run.get("result_sha").cloned().unwrap_or(Value::Null),
@@ -531,18 +538,40 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
                 "detail": run.get("detail").cloned().unwrap_or(Value::Null)
             }));
         }
-        if !timed_out_mid_sweep {
-            last_results = results;
-        }
-        if all_settled || Instant::now() >= deadline {
+        if all_settled || timed_out || Instant::now() >= deadline {
+            let runs: Vec<Value> = ids
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| {
+                    latest[idx].clone().unwrap_or_else(|| {
+                        json!({
+                            "id": id,
+                            "status": "unknown",
+                            "result_sha": Value::Null,
+                            "observed_sha": Value::Null,
+                            "detail": "deadline exceeded before poll"
+                        })
+                    })
+                })
+                .collect();
             return Ok(json!({
                 "completed": all_settled,
-                "runs": last_results
+                "runs": runs
             }));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
     }
+}
+
+fn require_empty_object(args: &Value, tool: &str) -> Result<(), String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| format!("{tool} arguments must be an object"))?;
+    if !obj.is_empty() {
+        return Err(format!("{tool} does not accept any arguments"));
+    }
+    Ok(())
 }
 
 fn parse_string_array(args: &Value, key: &str, non_empty: bool) -> Result<Vec<String>, String> {
@@ -565,7 +594,7 @@ fn parse_string_array(args: &Value, key: &str, non_empty: bool) -> Result<Vec<St
 
 fn parse_optional_string_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(Vec::new()),
+        None => Ok(Vec::new()),
         Some(_) => parse_string_array(args, key, false),
     }
 }
@@ -577,10 +606,55 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{key} is required and must be a non-empty string"))
 }
 
+fn optional_non_empty_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-empty string")),
+    }
+}
+
+fn required_enum<'a>(args: &'a Value, key: &str, allowed: &[&str]) -> Result<&'a str, String> {
+    let val = required_str(args, key)?;
+    if !allowed.contains(&val) {
+        return Err(format!("{key} must be one of: {}", allowed.join(", ")));
+    }
+    Ok(val)
+}
+
+fn optional_enum<'a>(
+    args: &'a Value,
+    key: &str,
+    allowed: &[&str],
+) -> Result<Option<&'a str>, String> {
+    match optional_non_empty_str(args, key)? {
+        None => Ok(None),
+        Some(val) => {
+            if !allowed.contains(&val) {
+                return Err(format!("{key} must be one of: {}", allowed.join(", ")));
+            }
+            Ok(Some(val))
+        }
+    }
+}
+
 fn required_id<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     let val = required_str(args, key)?;
     validate_id_segment(key, val)?;
     Ok(val)
+}
+
+fn optional_id<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match optional_non_empty_str(args, key)? {
+        None => Ok(None),
+        Some(val) => {
+            validate_id_segment(key, val)?;
+            Ok(Some(val))
+        }
+    }
 }
 
 pub(crate) fn validate_id_segment(key: &str, val: &str) -> Result<(), String> {
