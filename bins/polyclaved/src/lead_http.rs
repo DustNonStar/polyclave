@@ -3,10 +3,12 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 pub(crate) const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -14,6 +16,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug)]
 pub(crate) enum DaemonError {
     TimedOut(String),
+    Cancelled,
     Other(String),
 }
 
@@ -21,6 +24,7 @@ impl DaemonError {
     pub(crate) fn into_message(self) -> String {
         match self {
             Self::TimedOut(msg) | Self::Other(msg) => msg,
+            Self::Cancelled => "wait_runs cancelled".to_owned(),
         }
     }
 }
@@ -39,6 +43,7 @@ pub(crate) fn daemon_request(
         path,
         body,
         Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
     )
     .map_err(DaemonError::into_message)
 }
@@ -50,7 +55,11 @@ pub(crate) fn daemon_request_with_deadline(
     path: &str,
     body: Option<&Value>,
     deadline: Instant,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, DaemonError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DaemonError::Cancelled);
+    }
     let auth_path = crate::local_auth_path(state_dir);
     let raw_cred = std::fs::read_to_string(&auth_path).map_err(|err| {
         DaemonError::Other(format!(
@@ -63,9 +72,10 @@ pub(crate) fn daemon_request_with_deadline(
             "Daemon auth file is empty. Restart polyclaved.".to_owned(),
         ));
     }
-    let (status, raw_body) =
-        http_json_call(port, method, path, cred, body, deadline).map_err(|err| match err {
+    let (status, raw_body) = http_json_call(port, method, path, cred, body, deadline, cancel)
+        .map_err(|err| match err {
             DaemonError::TimedOut(msg) => DaemonError::TimedOut(scrub_text(&msg, cred)),
+            DaemonError::Cancelled => DaemonError::Cancelled,
             DaemonError::Other(msg) => DaemonError::Other(scrub_text(&msg, cred)),
         })?;
     let clean_body = scrub_text(&raw_body, cred);
@@ -125,13 +135,24 @@ pub(crate) fn scrub_json_value(value: &mut Value, cred: &str) {
     }
 }
 
-struct DeadlineStream {
+struct DeadlineStream<'a> {
     stream: TcpStream,
     deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
 }
 
-impl DeadlineStream {
-    fn remaining(&self) -> io::Result<Duration> {
+impl<'a> DeadlineStream<'a> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|c| c.load(Ordering::SeqCst))
+    }
+
+    fn next_slice(&self) -> io::Result<Duration> {
+        if self.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request cancelled",
+            ));
+        }
         let rem = self.deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err(io::Error::new(
@@ -139,34 +160,88 @@ impl DeadlineStream {
                 "HTTP request deadline exceeded",
             ));
         }
-        Ok(rem)
+        if self.cancel.is_some() {
+            Ok(rem.min(CANCEL_POLL_SLICE))
+        } else {
+            Ok(rem)
+        }
     }
 }
 
-impl Read for DeadlineStream {
+impl Read for DeadlineStream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let rem = self.remaining()?;
-        self.stream.set_read_timeout(Some(rem))?;
-        self.stream.read(buf)
+        loop {
+            let slice = self.next_slice()?;
+            self.stream.set_read_timeout(Some(slice))?;
+            match self.stream.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "request cancelled",
+                        ));
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP request deadline exceeded",
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
-impl Write for DeadlineStream {
+impl Write for DeadlineStream<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let rem = self.remaining()?;
-        self.stream.set_write_timeout(Some(rem))?;
-        self.stream.write(buf)
+        loop {
+            let slice = self.next_slice()?;
+            self.stream.set_write_timeout(Some(slice))?;
+            match self.stream.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    if self.is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "request cancelled",
+                        ));
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP request deadline exceeded",
+                        ));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let rem = self.remaining()?;
-        self.stream.set_write_timeout(Some(rem))?;
+        let slice = self.next_slice()?;
+        self.stream.set_write_timeout(Some(slice))?;
         self.stream.flush()
     }
 }
 
 fn map_io_err(context: &str, err: io::Error) -> DaemonError {
-    if matches!(
+    if err.kind() == io::ErrorKind::Interrupted && err.to_string().contains("cancelled") {
+        DaemonError::Cancelled
+    } else if matches!(
         err.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     ) {
@@ -183,7 +258,11 @@ pub(crate) fn http_json_call(
     cred: &str,
     body: Option<&Value>,
     deadline: Instant,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(u16, String), DaemonError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DaemonError::Cancelled);
+    }
     let connect_timeout = deadline.saturating_duration_since(Instant::now());
     if connect_timeout.is_zero() {
         return Err(DaemonError::TimedOut(
@@ -193,15 +272,20 @@ pub(crate) fn http_json_call(
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let stream = TcpStream::connect_timeout(&addr, connect_timeout)
         .map_err(|err| map_io_err("Failed to connect to polyclaved", err))?;
-    let mut ds = DeadlineStream { stream, deadline };
+    let mut ds = DeadlineStream {
+        stream,
+        deadline,
+        cancel,
+    };
 
     let body_bytes = match body {
         Some(v) => serde_json::to_vec(v)
             .map_err(|err| DaemonError::Other(format!("JSON encode error: {err}")))?,
         None => Vec::new(),
     };
+    let host_ip = Ipv4Addr::LOCALHOST;
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {cred}\r\nAccept: application/json\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host_ip}:{port}\r\nAuthorization: Bearer {cred}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
     if body.is_some() {
         req.push_str("Content-Type: application/json\r\n");

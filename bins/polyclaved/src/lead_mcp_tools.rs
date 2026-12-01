@@ -561,8 +561,10 @@ pub(crate) fn wait_runs_with_poll_timeout(
                 &format!("/api/runs/{id}"),
                 None,
                 req_deadline,
+                Some(cancel),
             ) {
                 Ok(v) => v,
+                Err(DaemonError::Cancelled) => return Err("wait_runs cancelled".to_owned()),
                 Err(DaemonError::TimedOut(_)) => {
                     all_settled = false;
                     if Instant::now() >= deadline {
@@ -574,6 +576,9 @@ pub(crate) fn wait_runs_with_poll_timeout(
                 }
                 Err(DaemonError::Other(msg)) => return Err(msg),
             };
+            if cancel.load(Ordering::SeqCst) {
+                return Err("wait_runs cancelled".to_owned());
+            }
             let run = detail.get("run").unwrap_or(&detail);
             let status = run
                 .get("status")
@@ -589,6 +594,9 @@ pub(crate) fn wait_runs_with_poll_timeout(
                 "observed_sha": run.get("observed_sha").cloned().unwrap_or(Value::Null),
                 "detail": run.get("detail").cloned().unwrap_or(Value::Null)
             }));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("wait_runs cancelled".to_owned());
         }
         if all_settled || overall_expired || Instant::now() >= deadline {
             let runs: Vec<Value> = parsed

@@ -89,6 +89,14 @@ fn spawn_mock_daemon(
                 }
                 continue;
             }
+            if path == "/api/runs/r_hold" {
+                // Hold the socket open on a background thread so cancellation interrupts the in-flight poll.
+                thread::spawn(move || {
+                    let _keep = stream;
+                    thread::sleep(Duration::from_secs(5));
+                });
+                continue;
+            }
             let (status, resp_body) = handler(method, path, &auth, &body);
             let resp = format!(
                 "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
@@ -487,27 +495,59 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     assert_eq!(cancelled_reply["id"], 101);
     assert_eq!(cancelled_reply["error"]["code"], -32800);
     assert!(cancel_started.elapsed() < Duration::from_secs(2));
-    drop(in_tx);
-    srv_thread.join().unwrap();
 
-    // Credential rotation and error redaction.
-    std::fs::write(&auth_file, format!("{cred_b}\n")).unwrap();
-    let rotated = run_rpc(
-        &cfg,
-        &[
-            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}}),
-            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}}),
-        ],
+    // In-flight stalled HTTP poll (r_hold holds TCP open for 5s) is interrupted promptly by cancellation.
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r_hold"],"timeout_secs":30,"poll_interval_ms":100}}})
+        ))
+        .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    let hold_cancel_started = Instant::now();
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":103}})
+        ))
+        .unwrap();
+    let hold_cancelled = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(hold_cancelled["id"], 103);
+    assert_eq!(hold_cancelled["error"]["code"], -32800);
+    assert!(
+        hold_cancel_started.elapsed() < Duration::from_secs(1),
+        "stalled in-flight poll should cancel promptly"
     );
-    assert_eq!(rotated[0]["result"]["isError"], false);
-    assert_eq!(rotated[1]["result"]["isError"], true);
-    let err_text = rotated[1]["result"]["content"][0]["text"].as_str().unwrap();
+
+    // Same-session credential rotation and error redaction within the SAME open stdio session.
+    std::fs::write(&auth_file, format!("{cred_b}\n")).unwrap();
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}})
+        ))
+        .unwrap();
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}})
+        ))
+        .unwrap();
+    let rot_ok = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let rot_err = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(rot_ok["id"], 21);
+    assert_eq!(rot_ok["result"]["isError"], false);
+    assert_eq!(rot_err["id"], 22);
+    assert_eq!(rot_err["result"]["isError"], true);
+    let err_text = rot_err["result"]["content"][0]["text"].as_str().unwrap();
     assert!(err_text.contains("HTTP 409"), "got {err_text}");
     assert!(!err_text.contains(cred_b), "leaked credential: {err_text}");
     assert!(
         err_text.contains("[REDACTED]"),
         "missing redaction: {err_text}"
     );
+    drop(in_tx);
+    srv_thread.join().unwrap();
 
     let _ = http_json_call(
         port,
@@ -516,26 +556,63 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
         cred_b,
         None,
         Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
     );
     handle.join().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
+    let repo_raw = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_raw).unwrap();
+    let repo = polyclave_os::canonical_real_path(&repo_raw).unwrap();
+    let git_ok = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+    git_ok(&["init", "-b", "main", "--template="]);
+    git_ok(&["config", "user.name", "Fixture"]);
+    git_ok(&["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(repo.join("README.md"), "seed\n").unwrap();
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-m", "seed"]);
+
+    let fake_codex = dir.path().join(if cfg!(windows) {
+        "fake-codex.cmd"
+    } else {
+        "fake-codex"
+    });
+    let script = if cfg!(windows) {
+        "@echo off\r\nexit /b 0\r\n"
+    } else {
+        "#!/bin/sh\nexit 0\n"
+    };
+    std::fs::write(&fake_codex, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     let store = Store::open(dir.path().join("hub.db")).unwrap();
     store.builtin_profiles().unwrap();
     let repo_str = repo.to_str().unwrap().to_owned();
     store
-        .write(move |db| {
-            db.execute(
-                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-                 VALUES('hub','Hub','hub',?1,'builtin-hub','default','2026-12-01T00:00:00Z')",
-                [&repo_str],
-            )?;
-            Ok(())
+        .write({
+            let repo_str = repo_str.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub',?1,'builtin-hub','default','2026-12-01T00:00:00Z')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            }
         })
         .unwrap();
     let runs = RunManager::new(
@@ -550,7 +627,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
         RunnerConfig {
             supervisor: "offline".into(),
             mcp_url: mcp_placeholder,
-            codex: "offline".into(),
+            codex: fake_codex,
             claude: "offline".into(),
             claude_isolation: None,
         },
@@ -577,53 +654,6 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
         .unwrap();
     store.hub_authorize(claim.id, None).unwrap();
 
-    // Seed a settled Run backed by a real mirror commit so get_run + wait_runs work end-to-end.
-    let run_git = {
-        let git_ok = |args: &[&str]| {
-            let st = std::process::Command::new("git")
-                .current_dir(&repo)
-                .args(args)
-                .status()
-                .unwrap();
-            assert!(st.success(), "git {:?} failed", args);
-        };
-        git_ok(&["init", "-b", "main", "--template="]);
-        git_ok(&["config", "user.name", "Fixture"]);
-        git_ok(&["config", "user.email", "fixture@example.invalid"]);
-        std::fs::write(repo.join("README.md"), "seed\n").unwrap();
-        git_ok(&["add", "."]);
-        git_ok(&["commit", "-m", "seed"]);
-        MirrorManager::new(dir.path())
-            .unwrap()
-            .admit(&repo, "ra0000ad1", "main")
-            .unwrap()
-    };
-    store
-        .write({
-            let repo_str = repo.to_str().unwrap().to_owned();
-            let mirror_str = run_git.mirror.to_str().unwrap().to_owned();
-            let sha = run_git.base.clone();
-            move |db| {
-                db.execute(
-                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
-                     VALUES('w1','Worker','worker','codex',?1,'builtin-hub','default','2026-12-01T00:00:00Z')",
-                    [&repo_str],
-                )?;
-                db.execute(
-                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
-                     VALUES('t_seed','hub',?1,'Seed','{\"goal\":\"g\",\"allowed_paths\":[\"crates\"]}','explicit_user',4,1,'active','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
-                    [&repo_str],
-                )?;
-                db.execute(
-                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,result_sha,status,created_at,updated_at)
-                     VALUES('ra0000ad1','t_seed','hub','w1','req-seed',?1,'codex','default','check',?2,'main',?3,NULL,'failed','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
-                    rusqlite::params![repo_str, mirror_str, sha],
-                )?;
-                Ok(())
-            }
-        })
-        .unwrap();
-
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -644,37 +674,60 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
         let _ = axum::serve(listener, app).await;
     });
 
+    // Run list_sessions -> create_ticket -> list_tickets -> extend_ticket -> dispatch_run ->
+    // get_run -> wait_runs -> 401 refusal -> restored auth inside ONE open stdio session.
     let cfg = LeadMcpConfig {
         port,
         state_dir: dir.path().to_path_buf(),
     };
-    let replies = tokio::task::spawn_blocking(move || {
-        run_rpc(
-            &cfg,
-            &[
-                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}),
-                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_ticket","arguments":{"session_id":"hub","title":"Real Router Ticket","goal":"Verify basis_only","allowed_paths":["crates"],"max_runs":3}}}),
-                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_tickets","arguments":{}}}),
-                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_run","arguments":{"run_id":"ra0000ad1"}}}),
-                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["ra0000ad1"],"timeout_secs":5,"poll_interval_ms":50}}}),
-            ],
-        )
-    })
-    .await
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let srv_stdio = tokio::task::spawn_blocking(move || {
+        let mut reader = ChannelBufReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg, &mut reader, &mut writer).unwrap();
+    });
+
+    let call = |id: u64, name: &str, arguments: Value| -> Value {
+        in_tx
+            .send(format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+            ))
+            .unwrap();
+        let reply = out_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert_eq!(reply["id"], id);
+        reply
+    };
+
+    let sessions_reply = call(1, "list_sessions", json!({}));
+    assert_eq!(
+        sessions_reply["result"]["isError"], false,
+        "{sessions_reply}"
+    );
+
+    let ticket_reply = call(
+        2,
+        "create_ticket",
+        json!({"session_id":"hub","title":"Real Router Ticket","goal":"Verify basis_only","allowed_paths":["README.md"],"max_runs":3}),
+    );
+    assert_eq!(ticket_reply["result"]["isError"], false, "{ticket_reply}");
+    let ticket: Value = serde_json::from_str(
+        ticket_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
     .unwrap();
-
-    for r in &replies {
-        assert_eq!(r["result"]["isError"], false, "{r}");
-    }
-    let ticket: Value =
-        serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let ticket_id = ticket["id"].as_str().unwrap().to_owned();
-    let wait_val: Value =
-        serde_json::from_str(replies[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(wait_val["completed"], true);
-    assert_eq!(wait_val["runs"][0]["status"], "failed");
 
-    // Verify exact turn identity, status, and zero queued messages.
+    // Verify exact turn identity, running status, and zero queued messages.
     assert!(store.hub_idle_sessions().unwrap().is_empty());
     let (turn_status, queued_count): (String, i64) = store
         .read({
@@ -696,60 +749,76 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     assert_eq!(turn_status, "running");
     assert_eq!(queued_count, 0);
 
-    // Extending the created ticket via real router works.
-    let cfg_ok = LeadMcpConfig {
-        port,
-        state_dir: dir.path().to_path_buf(),
-    };
-    let ext = tokio::task::spawn_blocking(move || {
-        run_rpc(
-            &cfg_ok,
-            &[json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":ticket_id,"add_runs":2}}})],
-        )
-    })
-    .await
-    .unwrap();
-    assert_eq!(ext[0]["result"]["isError"], false, "{}", ext[0]);
+    let list_tickets_reply = call(3, "list_tickets", json!({}));
+    assert_eq!(
+        list_tickets_reply["result"]["isError"], false,
+        "{list_tickets_reply}"
+    );
 
-    // Wrong auth file -> 401 refusal without leaking credential, then restoring valid auth succeeds.
+    let ext_reply = call(
+        4,
+        "extend_ticket",
+        json!({"ticket_id":ticket_id,"add_runs":2}),
+    );
+    assert_eq!(ext_reply["result"]["isError"], false, "{ext_reply}");
+
+    // Dispatch a real Run through the router, inspect it with get_run, and wait for it to settle.
+    let dispatch_reply = call(
+        5,
+        "dispatch_run",
+        json!({
+            "hub_session_id": "hub",
+            "ticket_id": ticket_id,
+            "vendor": "codex",
+            "repo_cwd": repo_str,
+            "base_branch": "main",
+            "instructions": "Real router dispatch test"
+        }),
+    );
+    assert_eq!(
+        dispatch_reply["result"]["isError"], false,
+        "{dispatch_reply}"
+    );
+    let dispatched: Value = serde_json::from_str(
+        dispatch_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let run_id = dispatched["id"].as_str().unwrap().to_owned();
+
+    let get_reply = call(6, "get_run", json!({"run_id": run_id}));
+    assert_eq!(get_reply["result"]["isError"], false, "{get_reply}");
+
+    let wait_reply = call(
+        7,
+        "wait_runs",
+        json!({"run_ids":[run_id],"timeout_secs":10,"poll_interval_ms":50}),
+    );
+    assert_eq!(wait_reply["result"]["isError"], false, "{wait_reply}");
+    let wait_val: Value =
+        serde_json::from_str(wait_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wait_val["completed"], true);
+
+    // Same open stdio session: wrong auth file -> 401 refusal without leak, then restore valid auth -> succeeds.
     let wrong_cred = "wrong-token-0000";
     std::fs::write(
         crate::local_auth_path(dir.path()),
         format!("{wrong_cred}\n"),
     )
     .unwrap();
-    let cfg_bad = LeadMcpConfig {
-        port,
-        state_dir: dir.path().to_path_buf(),
-    };
-    let refused = tokio::task::spawn_blocking(move || {
-        run_rpc(
-            &cfg_bad,
-            &[json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})],
-        )
-    })
-    .await
-    .unwrap();
-    assert_eq!(refused[0]["result"]["isError"], true);
-    let msg = refused[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let refused = call(8, "list_sessions", json!({}));
+    assert_eq!(refused["result"]["isError"], true);
+    let msg = refused["result"]["content"][0]["text"].as_str().unwrap();
     assert!(msg.contains("HTTP 401"), "got {msg}");
     assert!(!msg.contains(wrong_cred));
 
     std::fs::write(crate::local_auth_path(dir.path()), format!("{cred}\n")).unwrap();
-    let cfg_restored = LeadMcpConfig {
-        port,
-        state_dir: dir.path().to_path_buf(),
-    };
-    let ok_again = tokio::task::spawn_blocking(move || {
-        run_rpc(
-            &cfg_restored,
-            &[json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})],
-        )
-    })
-    .await
-    .unwrap();
-    assert_eq!(ok_again[0]["result"]["isError"], false, "{}", ok_again[0]);
+    let ok_again = call(9, "list_sessions", json!({}));
+    assert_eq!(ok_again["result"]["isError"], false, "{ok_again}");
 
+    drop(in_tx);
+    srv_stdio.await.unwrap();
     srv.abort();
     hub.close().await;
 }
