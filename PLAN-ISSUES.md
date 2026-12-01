@@ -843,3 +843,16 @@ On the batch 5 branch head (`1994b4e`), native macOS CI failed once at `bins/pol
 - **The flaky SCM routing test, the completion-sink test, profile-switch reasons, and the batch 5 review nits:** batch 6 Task 2. The batch 5 Task 3 UI nits go to Task 4.
 - **Finished Tickets that stay `active`:** batch 6 Task 2 (close by hand) and Task 3 (close after the merge, user decision 18).
 - **`dsh`:** stays P2 and is not in batch 6.
+
+## [direction, open] Polyclave Runs are invisible in the vendors' own apps
+
+1. **What happened.**
+   - On 2026-11-30 the user saw new threads under "Recent" in the Codex desktop app, not under the polyclave project, and asked why. Those were older threads from other tools.
+   - Polyclave's own Runs do not appear in the Codex, Claude or agy apps at all, because each vendor runs in `isolated-homes/<vendor>/`.
+   - The pre-acceptance plan (`docs/superpowers/plans/2026-11-28-polyclave-v5-pre-acceptance-fixes.md:112`) proposed a controlled export of finished sessions into each vendor's own history directory ("方案 A"). It is not implemented: no code writes to a vendor's native session directory. It is also not in any batch.
+2. **Why it happened.** Isolation was the first priority, and the export was left as a later item without a batch.
+3. **Options.**
+   - **A. Controlled export after each turn.** Strip tokens, map `cwd` back to the repository, and write only into the vendor's history directory. Behind a Settings switch, off by default. It writes into the user's global vendor directories, so it needs care and per-vendor format work.
+   - **B. Read-only "open in vendor app" link.** No export. The Run page shows the native session id and its path in the isolated home. This is cheap, but the user's own apps still do not list the Runs.
+   - **C. Leave it.** Polyclave's own UI is the place to read Runs.
+4. **Recommendation.** A, scheduled after batch 6, starting with Codex. The user asked for it, and the plan already describes the safety rules. Needs the user's go-ahead because it writes outside Polyclave's state directory.
