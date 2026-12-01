@@ -1154,3 +1154,63 @@ fn run_reasoning_effort_persists_across_reopen_and_revision_reuses_worker_sessio
         Some("thread-abc-123")
     );
 }
+
+#[tokio::test]
+async fn an_agy_worker_gets_commit_and_stage_but_dsh_does_not() {
+    use serde_json::json;
+    use std::io::Write;
+
+    for (vendor, expected) in [
+        (polyclave_proto::Vendor::Agy, true),
+        (polyclave_proto::Vendor::Dsh, false),
+    ] {
+        let (_tmp, manager, mut request) = repository();
+        request.vendor = vendor;
+        let (run, _) = manager.accept(request).unwrap();
+        let work = manager.begin(&run.id, TurnMode::Start).unwrap();
+        let (host, key) = ("list-host", "list-fixture-token");
+        let rid = run.id.clone();
+        let worker = run.worker_session_id.clone();
+        let attempt = work.attempt.id;
+        manager.store.write(move |db| {
+            db.execute("UPDATE attempts SET status='running' WHERE id=?1", [attempt])?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                 VALUES(1,?1,?2,?3,'start','running','authorized',?4,'boot',?5,'now')",
+                rusqlite::params![worker, rid, attempt, host, key],
+            )?;
+            Ok(())
+        }).unwrap();
+        let (addr, server) = Mcp::new(manager.store.clone(), host, Arc::new(manager.clone()))
+            .listen()
+            .await
+            .unwrap();
+        let names = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string();
+            write!(stream, "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let value: serde_json::Value = serde_json::from_str(body).unwrap();
+            value["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            names.iter().any(|n| n == "commit_and_stage"),
+            expected,
+            "{vendor:?}: {names:?}"
+        );
+        assert!(names.iter().any(|n| n == "submit_result"));
+        server.abort();
+    }
+}
