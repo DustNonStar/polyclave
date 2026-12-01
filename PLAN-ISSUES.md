@@ -1,5 +1,18 @@
 # Plan issues
 
+## [detail, resolved] 2026-12-01 batch 6A Step B0 — dsh MCP injection, model overlay, permission preset, and JSONL stream
+
+Verified in an isolated `DSH_HOME` via `dsh --profile headless --dump-config` and a local HTTP MCP canary server:
+
+- **Launcher option order:** `dsh --profile headless --patch <overlay.yml> [app-args...]`. `--patch` is a launcher option and must precede headless app flags (`--json`, `--permission-mode`, `--approval-policy`, `--add-dir`, `--session-id`).
+- **HTTP MCP injection (`@deepseek-ai/dsh-mcp-client`):** `--patch` top-level `- insert:` (without an `id:` key; targeting a non-group entry fails) inserts:
+  - `id: mcp-polyclave`, `name: '@deepseek-ai/dsh-mcp-client'`
+  - `config`: `transport: streamable-http`, `serverName: polyclave`, `url`, `headers: { Authorization: Bearer <token> }`, `startupTimeoutMs: 5000`, `failOnStartupError: true`.
+  - Verified against a local canary HTTP server receiving `Authorization: Bearer <token>` on `server/discover`, `initialize`, `notifications/initialized`, and `tools/list`.
+- **Model selection:** `--patch` entry `id: agent-default-model` must specify both `provider: deepseek-official` and `model: <model>` under `config` (omitting `provider` fails schema validation because the overlay replaces `config`).
+- **Permission preset env:** set `DSH_PERMISSION_MODE` (`workspace-write` for Worker, `read-only` for Hub/Reviewer) so `@deepseek-ai/dsh-permission-presets` matches the composed sandbox/approval defaults in an isolated `DSH_HOME`.
+- **`--json` JSONL events (`@deepseek-ai/dsh-headless/lib/json-stream`):** emits `session` (`sessionId`), `status` (`turn_start`, `step_start`, `step_end`, `turn_end`), `thinking` (`text`), `text` (`text`), `tool_call`, `tool_result`, `final` (`sessionId`, `reason`, `text`), and `error` (`message`).
+
 ## [detail, resolved] 2026-12-01 batch 5 Task 3 — repository settings browser test
 
 `apps/polyclave-app/ui/tests/repo-scm-settings.mjs:74`: Task 3 item 5 authorizes replacing the native-dialog assertion and dismissal with assertions on the in-place group naming `org/repo` and `main`, followed by Cancel; Confirm now activates that group. Both versions verify the repository and branch and that cancellation sends no request. The existing awaiting-merger assertions remain, and new checks cover Escape, errors, results and gate policy lines.
