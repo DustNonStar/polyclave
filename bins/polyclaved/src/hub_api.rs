@@ -131,7 +131,27 @@ struct Lifecycle {
     mesh_probe: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     evolution_sched: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     pr_gate_tasks: tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>,
-    gate_offers: tokio::sync::Mutex<()>,
+    gate_offers: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Lifecycle {
+    fn gate_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.gate_offers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn release_gate_lock(&self, id: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+        let mut locks = self.gate_offers.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(lock) == 2
+            && locks.get(id).is_some_and(|entry| Arc::ptr_eq(entry, lock))
+        {
+            locks.remove(id);
+        }
+    }
 }
 
 struct OneShotCliModelProvider {
@@ -1285,8 +1305,13 @@ impl Hub {
         deps: PrGateDeps,
         req: RunPrGateRequest,
     ) -> HubResult<PrGateDto> {
-        let _guard = self.lifecycle.gate_offers.lock().await;
-        self.start_pr_gate_locked(deps, req).await
+        let id = req.run_id.clone();
+        let lock = self.lifecycle.gate_lock(&id);
+        let guard = lock.lock().await;
+        let result = self.start_pr_gate_locked(deps, req).await;
+        drop(guard);
+        self.lifecycle.release_gate_lock(&id, &lock);
+        result
     }
 
     async fn start_pr_gate_locked(
@@ -1392,7 +1417,14 @@ impl Hub {
     }
 
     async fn offer_pr_gate_for_done(&self, id: &str) {
-        let _guard = self.lifecycle.gate_offers.lock().await;
+        let lock = self.lifecycle.gate_lock(id);
+        let guard = lock.lock().await;
+        self.offer_pr_gate_for_done_locked(id).await;
+        drop(guard);
+        self.lifecycle.release_gate_lock(id, &lock);
+    }
+
+    async fn offer_pr_gate_for_done_locked(&self, id: &str) {
         if self.is_closed() {
             return;
         }
@@ -1442,7 +1474,17 @@ impl Hub {
         {
             self.kick(run.hub_session_id.clone());
         }
-        if !policy.auto_gate_on_done || defaults.repo_slug.is_none() {
+        let run_id = id.to_owned();
+        let has_allowed_paths = self.store.read(move |db| {
+            let mandate: String = db.query_row(
+                "SELECT t.mandate_json FROM runs r JOIN tickets t ON t.id=r.ticket_id WHERE r.id=?1",
+                [run_id], |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str::<Value>(&mandate).ok()
+                .and_then(|v| v.get("allowed_paths").and_then(Value::as_array).map(|a| !a.is_empty()))
+                .unwrap_or(false))
+        }).unwrap_or(false);
+        if !policy.auto_gate_on_done || defaults.repo_slug.is_none() || !has_allowed_paths {
             return;
         }
         let inputs = PrGateRunInputs {

@@ -1416,7 +1416,7 @@ pub async fn execute_admitted_pr_gate(
         } else {
             let escalated = deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Escalated)
                 .map_err(map_store_err)?;
             enqueue_hub_notice(
                 &deps.store,
@@ -1549,7 +1549,7 @@ pub async fn execute_admitted_pr_gate(
         // Review disabled: push & open PR, never arm auto-merge, require human approval.
         let awaiting = deps
             .store
-            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::AwaitingHumanApproval)
             .map_err(map_store_err)?;
         enqueue_hub_notice(
             &deps.store,
@@ -1578,14 +1578,17 @@ pub async fn execute_admitted_pr_gate(
         if !local && deps.store.pause_state().map_err(map_store_err)?.paused {
             return deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Paused)
+                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Paused)
                 .map_err(map_store_err);
         }
 
         gate = deps
             .store
-            .set_pr_gate_status(&gate.id, PrGateStatus::Reviewing)
+            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Reviewing)
             .map_err(map_store_err)?;
+        if gate.status != PrGateStatus::Reviewing {
+            return Ok(gate);
+        }
 
         let mut revise_comments = Vec::new();
         let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
@@ -1803,7 +1806,7 @@ pub async fn execute_admitted_pr_gate(
         if gate.revise_rounds >= max_revise_rounds {
             let escalated = deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Escalated)
                 .map_err(map_store_err)?;
             enqueue_hub_notice(
                 &deps.store,
@@ -1820,7 +1823,7 @@ pub async fn execute_admitted_pr_gate(
         let Some(ref exec) = deps.worker_revise else {
             return deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::ReviseRequested)
+                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::ReviseRequested)
                 .map_err(map_store_err);
         };
 
@@ -1828,6 +1831,9 @@ pub async fn execute_admitted_pr_gate(
             .store
             .begin_revise_round(&gate.id)
             .map_err(map_store_err)?;
+        if gate.status != PrGateStatus::ReviseRequested {
+            return Ok(gate);
+        }
         let combined = revise_comments.join("\n---\n");
         // Only an R1-verified result may reach review, push and auto-merge; a
         // revise turn without one escalates to a human.
@@ -1937,12 +1943,15 @@ pub async fn execute_admitted_pr_gate(
     // to merge anything until a person approves this same SHA.
     gate = deps
         .store
-        .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+        .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
         .map_err(map_store_err)?;
+    if gate.status != PrGateStatus::Approved {
+        return Ok(gate);
+    }
     if !local && deps.store.pause_state().map_err(map_store_err)?.paused {
         return deps
             .store
-            .set_pr_gate_status(&gate.id, PrGateStatus::Paused)
+            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Paused)
             .map_err(map_store_err);
     }
     deps.store
@@ -2053,7 +2062,18 @@ pub async fn approve_pr_gate(
         if state.head_sha != expected_head_sha || state.state != "open" || state.merged {
             return Err(Error::Policy);
         }
-        deps.scm.comment_on_pr(&waiting_gate.repo_slug, number, &format!("Approved in Polyclave for merge at {expected_head_sha}. @{login} please review and merge.")).await.map_err(map_scm_err)?;
+        if deps
+            .store
+            .merger_comment_sha(gate_id)
+            .map_err(map_store_err)?
+            .as_deref()
+            != Some(expected_head_sha)
+        {
+            deps.scm.comment_on_pr(&waiting_gate.repo_slug, number, &format!("Approved in Polyclave for merge at {expected_head_sha}. @{login} please review and merge.")).await.map_err(map_scm_err)?;
+            deps.store
+                .record_merger_comment(gate_id, expected_head_sha)
+                .map_err(map_store_err)?;
+        }
         let gate = deps
             .store
             .set_pr_gate_status(gate_id, PrGateStatus::AwaitingMerger)

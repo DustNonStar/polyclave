@@ -1592,6 +1592,30 @@ async fn unverified_done_run_has_no_gate_offer() {
 }
 
 #[tokio::test]
+async fn automatic_gate_requires_ticket_allowed_paths() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE tickets SET mandate_json='{}' WHERE id='t-gate'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            true,
+        )
+        .unwrap();
+    hub.offer_pr_gate_for_done(&run_id).await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn automatic_gate_starts_once_across_recovery() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);

@@ -386,6 +386,34 @@ impl ScmObserver {
                 continue;
             }
 
+            if gate.scm_policy != Some(ScmPolicy::LocalOnly)
+                && matches!(
+                    gate.status,
+                    PrGateStatus::Reviewing | PrGateStatus::ReviseRequested
+                )
+                && pr_state.state == "closed"
+            {
+                let _ = self
+                    .store
+                    .set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
+                let ev = ObservedEvent {
+                    gate_id: gate.id.clone(),
+                    run_id: gate.run_id.clone(),
+                    repo_slug: gate.repo_slug.clone(),
+                    pr_number,
+                    kind: ObservedEventKind::HumanReview,
+                    summary: format!(
+                        "PR #{pr_number} ({}) closed_unmerged; escalating",
+                        gate.repo_slug
+                    ),
+                };
+                if self.emit_event(policy.as_ref(), &ev, "closed_unmerged", None) {
+                    events.push(ev);
+                }
+                self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
+                continue;
+            }
+
             if gate.scm_policy == Some(ScmPolicy::DesignatedMerger)
                 && matches!(
                     gate.status,
@@ -773,6 +801,18 @@ mod tests {
         assert_eq!(status, PrGateStatus::Escalated);
         assert!(events[0].summary.contains("instead of approved head"));
     }
+    #[tokio::test]
+    async fn closed_during_review_escalates_for_each_github_policy() {
+        for policy in ["single_account", "strict", "designated_merger"] {
+            for initial in ["reviewing", "revise_requested"] {
+                let (status, events) =
+                    observe_script(policy, initial, false, "sha_abc", None).await;
+                assert_eq!(status, PrGateStatus::Escalated);
+                assert!(events[0].summary.contains("closed_unmerged"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn designated_merger_escalates_closed_pr() {
         for initial in ["awaiting_merger", "awaiting_human_approval"] {

@@ -53,6 +53,14 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_merger_login {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN merger_login TEXT;")?;
     }
+    let has_merger_comment_sha: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='merger_comment_sha')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_merger_comment_sha {
+        db.execute_batch("ALTER TABLE pr_gates ADD COLUMN merger_comment_sha TEXT;")?;
+    }
     // New states were added to the status CHECK (`awaiting_human_approval`, then
     // `awaiting_merger`). SQLite cannot add a value to a CHECK, so the table is
     // rebuilt in place when the live schema does not know the newest one. The
@@ -100,13 +108,14 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            updated_at            TEXT NOT NULL,
            review_mode           TEXT,
            scm_policy            TEXT,
-           merger_login          TEXT);
+           merger_login          TEXT,
+           merger_comment_sha    TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login)
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha)
            SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -793,6 +802,58 @@ impl Store {
         })
     }
 
+    pub fn record_merger_comment(&self, gate_id: &str, sha: &str) -> Result<()> {
+        let id = gate_id.to_owned();
+        let sha = sha.to_owned();
+        self.write(move |db| {
+            db.execute(
+                "UPDATE pr_gates SET merger_comment_sha=?2 WHERE id=?1",
+                params![id, sha],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn merger_comment_sha(&self, gate_id: &str) -> Result<Option<String>> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT merger_comment_sha FROM pr_gates WHERE id=?1",
+                [gate_id],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn set_pr_gate_status_unless_terminal(
+        &self,
+        gate_id: &str,
+        status: PrGateStatus,
+    ) -> Result<PrGateDto> {
+        ensure(
+            status != PrGateStatus::AutoMergeArmed,
+            "use arm_auto_merge to arm a pr gate",
+        )?;
+        let id = gate_id.to_owned();
+        self.write(move |db| {
+            let (current, armed, _) = gate_state(db, &id)?;
+            if matches!(
+                current,
+                PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed
+            ) {
+                return load_pr_gate(db, &id);
+            }
+            if armed && status != PrGateStatus::Merged {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status=?2 WHERE id=?1",
+                params![id, enum_value(status)?],
+            )?;
+            publish_pr_gate(db, &id)
+        })
+    }
+
     pub fn record_scope_violations(
         &self,
         gate_id: &str,
@@ -879,7 +940,11 @@ impl Store {
     pub fn begin_revise_round(&self, gate_id: &str) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
         self.write(move |db| {
-            if gate_state(db, &gate_id)?.1 {
+            let (status, armed, _) = gate_state(db, &gate_id)?;
+            if matches!(status, PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed) {
+                return load_pr_gate(db, &gate_id);
+            }
+            if armed {
                 return Err(Error::ConflictError);
             }
             db.execute(
@@ -903,6 +968,12 @@ impl Store {
         let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
         self.write(move |db| {
             let (status, armed, head) = gate_state(db, &gate_id)?;
+            if matches!(
+                status,
+                PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed
+            ) {
+                return load_pr_gate(db, &gate_id);
+            }
             if armed || head != expected || status != PrGateStatus::Approved {
                 return Err(Error::ConflictError);
             }

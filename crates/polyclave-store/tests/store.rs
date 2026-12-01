@@ -11,6 +11,43 @@ use serde_json::json;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn terminal_pr_gate_status_survives_review_updates() {
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Reviewing)
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+        .unwrap();
+    assert_eq!(
+        store
+            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
+            .unwrap()
+            .status,
+        PrGateStatus::Escalated
+    );
+    assert_eq!(
+        store.begin_revise_round(&gate.id).unwrap().status,
+        PrGateStatus::Escalated
+    );
+    store.record_merger_comment(&gate.id, "head").unwrap();
+    assert_eq!(
+        store.merger_comment_sha(&gate.id).unwrap().as_deref(),
+        Some("head")
+    );
+}
+
+#[test]
 fn awaiting_merger_blocks_a_second_gate_for_the_run() {
     let (_dir, store) = fixture();
     let input = || NewPrGate {
