@@ -93,7 +93,13 @@ pub const HOST_OBSERVATION_KIND: &str = "scm_observation";
 
 impl Store {
     pub fn hub_enqueue(&self, session: &str, intent: &str, text: &str) -> Result<HubMessage> {
-        self.enqueue_hub_message("user", None, session, intent, text)
+        self.enqueue_hub_message("user", None, session, intent, text, true)
+    }
+
+    /// Records a user-authored basis message for a Ticket without queuing it
+    /// for Hub execution, so creating a Ticket never interrupts or starts a Hub turn.
+    pub fn hub_record_basis(&self, session: &str, intent: &str, text: &str) -> Result<HubMessage> {
+        self.enqueue_hub_message("user", None, session, intent, text, false)
     }
 
     /// Queues something the host observed — an external PR comment, a review, a
@@ -115,6 +121,7 @@ impl Store {
             session,
             intent,
             text,
+            true,
         )
     }
 
@@ -138,6 +145,7 @@ impl Store {
         session: &str,
         intent: &str,
         text: &str,
+        queued: bool,
     ) -> Result<HubMessage> {
         if intent.is_empty()
             || intent.len() > 256
@@ -149,6 +157,7 @@ impl Store {
         let (session, intent, text) = (session.to_owned(), intent.to_owned(), text.to_owned());
         let source = source.to_owned();
         let metadata = metadata.map(|m| m.to_string());
+        let queued_flag = i64::from(queued);
         self.write(move|db|{
             let role:Option<String>=db.query_row("SELECT role FROM sessions WHERE id=?1",[&session],|r|r.get(0)).optional()?;
             if !matches!(role.as_deref(),Some("hub"|"manager")){return Err(Error::NotFound);}
@@ -159,8 +168,8 @@ impl Store {
                 if item.text!=text{return Err(Error::ConflictError);}
                 return Ok(item);
             }
-            db.execute("INSERT INTO messages(session_id,source,text,metadata_json,queued,created_at) VALUES(?1,?2,?3,?4,1,?5)",
-                params![session,source,text,metadata,now(db)?])?;
+            db.execute("INSERT INTO messages(session_id,source,text,metadata_json,queued,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![session,source,text,metadata,queued_flag,now(db)?])?;
             let id=db.last_insert_rowid();
             db.execute("INSERT INTO hub_input_requests(session_id,request_id,message_id) VALUES(?1,?2,?3)",params![session,intent,id])?;
             publish(db,id)?;

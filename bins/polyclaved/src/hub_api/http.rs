@@ -441,6 +441,8 @@ async fn run_blocking<T: Send + 'static>(
 struct Input {
     request_id: String,
     text: String,
+    #[serde(default)]
+    basis_only: bool,
 }
 async fn enqueue(
     State(hub): State<Hub>,
@@ -456,13 +458,22 @@ async fn enqueue(
     }
     let store = hub.store.clone();
     let session = id.clone();
+    let basis_only = input.basis_only;
     let msg = run_blocking(move || {
-        store
-            .hub_enqueue(&session, &input.request_id, &input.text)
-            .map_err(HttpError::from)
+        if basis_only {
+            store
+                .hub_record_basis(&session, &input.request_id, &input.text)
+                .map_err(HttpError::from)
+        } else {
+            store
+                .hub_enqueue(&session, &input.request_id, &input.text)
+                .map_err(HttpError::from)
+        }
     })
     .await?;
-    hub.kick(id);
+    if !basis_only {
+        hub.kick(id);
+    }
     Ok(Json(json!(msg)))
 }
 async fn messages(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {

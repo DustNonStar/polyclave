@@ -150,6 +150,14 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     Ok(())
 }
 
+fn invalid_request(id: Value, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32600, "message": message }
+    })
+}
+
 fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> {
     let input: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
@@ -161,28 +169,84 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
             }));
         }
     };
-    let id = input.get("id")?.clone();
-    let method = input.get("method").and_then(Value::as_str);
+    let Some(obj) = input.as_object() else {
+        return Some(invalid_request(
+            Value::Null,
+            "Invalid Request: expected JSON object",
+        ));
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        let id = obj
+            .get("id")
+            .filter(|v| v.is_string() || v.is_number() || v.is_null())
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Some(invalid_request(
+            id,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
+    }
+    if let Some(id_val) = obj.get("id") {
+        if !(id_val.is_string() || id_val.is_number() || id_val.is_null()) {
+            return Some(invalid_request(
+                Value::Null,
+                "Invalid Request: id must be a string, number, or null",
+            ));
+        }
+    }
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        return Some(invalid_request(
+            id,
+            "Invalid Request: method must be a non-empty string",
+        ));
+    };
+
+    // Valid JSON-RPC 2.0 notification (no id): emit no reply.
+    let id = obj.get("id").cloned()?;
+
     let result = match method {
-        Some("initialize") => json!({
+        "initialize" => json!({
             "protocolVersion": "2025-06-18",
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "polyclave-lead-mcp", "version": "0.1.0" }
         }),
-        Some("ping") => json!({}),
-        Some("tools/list") => json!({ "tools": crate::lead_mcp_tools::lead_tool_list() }),
-        Some("tools/call") => {
-            let Some(name) = input["params"]["name"].as_str() else {
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": crate::lead_mcp_tools::lead_tool_list() }),
+        "tools/call" => {
+            let Some(params) = obj.get("params").and_then(Value::as_object) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "params must be an object" }
+                }));
+            };
+            let Some(name) = params
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": -32602, "message": "Missing tool name" }
                 }));
             };
-            let args = input["params"]
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "arguments must be an object" }
+                    }));
+                }
+            };
             match crate::lead_mcp_tools::dispatch_tool(config, name, &args) {
                 Ok(val) => json!({
                     "content": [{ "type": "text", "text": val.to_string() }],

@@ -1,10 +1,10 @@
 use crate::{
-    lead_http::http_json_call,
+    lead_http::{http_json_call, read_http_response, DEFAULT_HTTP_TIMEOUT},
     lead_mcp::{parse_loopback_port, serve_stdio, LeadMcpConfig},
 };
 use serde_json::{json, Value};
 use std::{
-    io::{Cursor, Read, Write},
+    io::{BufReader, Cursor, Read, Write},
     net::{Ipv4Addr, TcpListener},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -104,21 +104,25 @@ fn loopback_url_validation_rejects_remote_and_malformed_hosts() {
     assert!(parse_loopback_port("https://localhost:4310").is_err());
     assert!(parse_loopback_port("http://remote-host:4310").is_err());
     assert!(parse_loopback_port("http://localhost:4310/api").is_err());
+    assert!(parse_loopback_port("http://localhost:0").is_err());
 }
 
 #[test]
-fn stdio_protocol_handles_initialize_list_unknown_and_parse_error() {
+fn stdio_protocol_handles_initialize_list_unknown_invalid_and_parse_error() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = LeadMcpConfig {
         port: 4310,
         state_dir: tmp.path().to_path_buf(),
     };
     let input = format!(
-        "{}\n{}\n{}\n{}\nnot-json\n",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\nnot-json\n",
         json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         json!({"jsonrpc":"2.0","id":3,"method":"does/not_exist"}),
+        json!({"jsonrpc":"1.0","id":4,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":{"bad":true},"method":"ping"}),
+        json!([1, 2, 3]),
     );
     let mut reader = Cursor::new(input.into_bytes());
     let mut out = Vec::new();
@@ -128,7 +132,7 @@ fn stdio_protocol_handles_initialize_list_unknown_and_parse_error() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(replies.len(), 4);
+    assert_eq!(replies.len(), 7);
     assert_eq!(replies[0]["id"], 1);
     assert_eq!(
         replies[0]["result"]["serverInfo"]["name"],
@@ -145,7 +149,36 @@ fn stdio_protocol_handles_initialize_list_unknown_and_parse_error() {
     assert!(names.contains(&"dispatch_run"));
     assert!(names.contains(&"wait_runs"));
     assert_eq!(replies[2]["error"]["code"], -32601);
-    assert_eq!(replies[3]["error"]["code"], -32700);
+    assert_eq!(replies[3]["error"]["code"], -32600);
+    assert_eq!(replies[4]["error"]["code"], -32600);
+    assert_eq!(replies[5]["error"]["code"], -32600);
+    assert_eq!(replies[6]["error"]["code"], -32700);
+}
+
+#[test]
+fn http_response_parser_handles_chunked_and_rejects_malformed_framing() {
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\nX-Trailer: 1\r\n\r\n";
+    let mut r = BufReader::new(Cursor::new(&chunked[..]));
+    let (status, body) = read_http_response(&mut r).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, "{\"ok\":true}");
+
+    let both =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+    let mut r2 = BufReader::new(Cursor::new(&both[..]));
+    assert!(read_http_response(&mut r2).is_err());
+
+    let conflicting = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
+    let mut r3 = BufReader::new(Cursor::new(&conflicting[..]));
+    assert!(read_http_response(&mut r3).is_err());
+
+    let bad_status = b"HTTP/2 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+    let mut r4 = BufReader::new(Cursor::new(&bad_status[..]));
+    assert!(read_http_response(&mut r4).is_err());
+
+    let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}";
+    let mut r5 = BufReader::new(Cursor::new(&truncated[..]));
+    assert!(read_http_response(&mut r5).is_err());
 }
 
 #[test]
@@ -157,21 +190,27 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_and_redacts_errors() {
     std::fs::write(&auth_file, format!("{cred_a}\n")).unwrap();
 
     let poll_count = Arc::new(AtomicUsize::new(0));
-    let seen_calls = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+    let seen_calls = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
     let pc = poll_count.clone();
     let sc = seen_calls.clone();
 
-    let (port, handle) = spawn_mock_daemon(move |method, path, auth, _body| {
-        sc.lock()
-            .unwrap()
-            .push((method.to_owned(), path.to_owned(), auth.to_owned()));
+    let (port, handle) = spawn_mock_daemon(move |method, path, auth, body| {
+        sc.lock().unwrap().push((
+            method.to_owned(),
+            path.to_owned(),
+            auth.to_owned(),
+            body.to_owned(),
+        ));
         match (method, path) {
-            ("GET", "/api/sessions") => {
-                (200, json!([{"id": "s1", "name": "polyclave"}]).to_string())
-            }
-            ("POST", "/api/sessions/s1/messages") => (200, json!({"id": 42}).to_string()),
-            ("POST", "/api/sessions/s1/cancel") => {
-                (409, json!({"message": "No active Hub turn"}).to_string())
+            ("GET", "/api/sessions") => (
+                200,
+                json!([{"id": "s1", "name": "polyclave", "echo": format!("leaked {cred_a}")}])
+                    .to_string(),
+            ),
+            ("POST", "/api/sessions/s1/messages") => {
+                let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+                assert_eq!(parsed["basis_only"], true);
+                (200, json!({"id": 42}).to_string())
             }
             ("POST", "/api/sessions/s1/tickets") => {
                 (200, json!({"id": "t1", "status": "active"}).to_string())
@@ -217,24 +256,35 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_and_redacts_errors() {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_ticket","arguments":{"session_id":"s1","title":"Task A","goal":"Wire agy","allowed_paths":["crates","bins"],"max_runs":6}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dispatch_run","arguments":{"hub_session_id":"s1","ticket_id":"t1","vendor":"agy","model":"gemini-pro-orchestrator-neon","reasoning_effort":"medium","repo_cwd":"/tmp/repo","base_branch":"main","instructions":"Do Task A"}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r1"],"timeout_secs":5,"poll_interval_ms":50}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_run","arguments":{"run_id":"../evil"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tickets","arguments":{"session_id":"s1","status":123}}}),
         ],
     );
-    assert_eq!(replies.len(), 4);
-    for r in &replies {
+    assert_eq!(replies.len(), 6);
+    for r in &replies[..4] {
         assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
     }
+    // Verify credential scrubbing in successful JSON responses too.
+    let sessions_text = replies[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!sessions_text.contains(cred_a));
+    assert!(sessions_text.contains("[REDACTED]"));
+
     let wait_body: Value =
         serde_json::from_str(replies[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(wait_body["completed"], true);
     assert_eq!(wait_body["runs"][0]["status"], "done");
     assert!(poll_count.load(Ordering::SeqCst) >= 2);
 
+    // Invalid path segment and invalid optional parameter are rejected before HTTP.
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(replies[5]["result"]["isError"], true);
+
     std::fs::write(&auth_file, format!("{cred_b}\n")).unwrap();
     let rotated = run_rpc(
         &cfg,
         &[
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}}),
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}}),
         ],
     );
     assert_eq!(rotated[0]["result"]["isError"], false);
@@ -247,6 +297,43 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_and_redacts_errors() {
         "missing redaction: {err_text}"
     );
 
-    let _ = http_json_call(port, "GET", "/__shutdown", cred_b, None);
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        cred_b,
+        None,
+        DEFAULT_HTTP_TIMEOUT,
+    );
     handle.join().unwrap();
+}
+
+#[test]
+fn hub_record_basis_does_not_queue_turn_for_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = polyclave_store::Store::open(tmp.path().join("store.db")).unwrap();
+    store.builtin_profiles().unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('s-basis-test','Lead Basis','hub','/tmp/repo','builtin-hub','default','2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let msg = store
+        .hub_record_basis(
+            "s-basis-test",
+            "req-basis-1",
+            "External Lead recorded ticket basis",
+        )
+        .unwrap();
+    assert!(!msg.queued);
+    assert!(store.hub_idle_sessions().unwrap().is_empty());
+    assert!(store
+        .hub_claim("s-basis-test", "host-1", "boot-1")
+        .unwrap()
+        .is_none());
 }

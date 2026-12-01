@@ -1,4 +1,7 @@
-use crate::{lead_http::daemon_request, lead_mcp::LeadMcpConfig};
+use crate::{
+    lead_http::{daemon_request, daemon_request_with_timeout, DEFAULT_HTTP_TIMEOUT},
+    lead_mcp::LeadMcpConfig,
+};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -31,7 +34,7 @@ pub(crate) fn lead_tool_list() -> Value {
         },
         {
             "name": "create_ticket",
-            "description": "Create a Ticket on a Hub session by posting a basis message, cancelling the Hub turn if active, and creating the Ticket with explicit allowed_paths.",
+            "description": "Create a Ticket on a Hub session by recording a non-dispatching basis message (never interrupting an active Hub turn) and creating the Ticket with explicit allowed_paths.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "title", "goal", "allowed_paths"],
@@ -42,6 +45,7 @@ pub(crate) fn lead_tool_list() -> Value {
                     "allowed_paths": {
                         "type": "array",
                         "items": { "type": "string" },
+                        "minItems": 1,
                         "description": "Repository-relative allowed path prefixes or globs."
                     },
                     "forbidden_actions": {
@@ -125,13 +129,13 @@ pub(crate) fn lead_tool_list() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 3600,
-                        "description": "Max seconds to wait (default 300)."
+                        "description": "Max seconds to wait (1-3600, default 300)."
                     },
                     "poll_interval_ms": {
                         "type": "integer",
                         "minimum": 50,
                         "maximum": 30000,
-                        "description": "Polling interval in milliseconds (default 5000)."
+                        "description": "Polling interval in milliseconds (50-30000, default 5000)."
                     }
                 }
             }
@@ -152,7 +156,7 @@ pub(crate) fn lead_tool_list() -> Value {
         },
         {
             "name": "open_pr_gate",
-            "description": "Open a PR Gate for a verified Run.",
+            "description": "Open a PR Gate for a verified Run (host derives branch, title, and risk from the Run).",
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
@@ -222,6 +226,7 @@ pub(crate) fn dispatch_tool(
             let add_runs = args
                 .get("add_runs")
                 .and_then(Value::as_u64)
+                .filter(|&n| n >= 1)
                 .ok_or_else(|| "add_runs must be a positive integer".to_owned())?;
             daemon_request(
                 config.port,
@@ -248,8 +253,14 @@ pub(crate) fn dispatch_tool(
             let decision = required_str(args, "decision")?;
             let note = required_str(args, "note")?;
             let mut body = json!({ "decision": decision, "note": note });
-            if let Some(sha) = args.get("seen_sha").and_then(Value::as_str) {
-                body["seen_sha"] = json!(sha);
+            if let Some(sha_val) = args.get("seen_sha") {
+                if !sha_val.is_null() {
+                    let sha = sha_val
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "seen_sha must be a non-empty string".to_owned())?;
+                    body["seen_sha"] = json!(sha);
+                }
             }
             daemon_request(
                 config.port,
@@ -279,6 +290,11 @@ pub(crate) fn dispatch_tool(
         }
         "get_pr_gate" => {
             let gate_id = required_id(args, "gate_id")?;
+            let include_diff = match args.get("include_diff") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("include_diff must be a boolean".to_owned()),
+            };
             let gate = daemon_request(
                 config.port,
                 &config.state_dir,
@@ -286,11 +302,7 @@ pub(crate) fn dispatch_tool(
                 &format!("/api/pr-gates/{gate_id}"),
                 None,
             )?;
-            if args
-                .get("include_diff")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
+            if include_diff {
                 let diff = daemon_request(
                     config.port,
                     &config.state_dir,
@@ -307,8 +319,14 @@ pub(crate) fn dispatch_tool(
             let gate_id = required_id(args, "gate_id")?;
             let expected_sha = required_str(args, "expected_sha")?;
             let mut body = json!({ "expected_sha": expected_sha });
-            if let Some(sid) = args.get("hub_session_id").and_then(Value::as_str) {
-                body["hub_session_id"] = json!(sid);
+            if let Some(sid_val) = args.get("hub_session_id") {
+                if !sid_val.is_null() {
+                    let sid = sid_val
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "hub_session_id must be a non-empty string".to_owned())?;
+                    body["hub_session_id"] = json!(sid);
+                }
             }
             daemon_request(
                 config.port,
@@ -326,53 +344,58 @@ fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, Str
     let session_id = required_id(args, "session_id")?;
     let title = required_str(args, "title")?;
     let goal = required_str(args, "goal")?;
-    let allowed_paths = args
-        .get("allowed_paths")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "allowed_paths must be an array of strings".to_owned())?;
-    let basis_text = args
-        .get("basis_text")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(title);
+    let allowed_paths = parse_string_array(args, "allowed_paths", true)?;
+    let forbidden_actions = parse_optional_string_array(args, "forbidden_actions")?;
+    let acceptance_criteria = parse_optional_string_array(args, "acceptance_criteria")?;
+    let max_runs = match args.get("max_runs") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "max_runs must be an integer between 1 and 20".to_owned())?;
+            if !(1..=20).contains(&n) {
+                return Err("max_runs must be between 1 and 20".to_owned());
+            }
+            Some(n)
+        }
+    };
+    let basis_text = match args.get("basis_text") {
+        None | Some(Value::Null) => title,
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "basis_text must be a non-empty string".to_owned())?,
+    };
+
     let msg_req_id = format!("lead-ticket-{}", Uuid::new_v4().simple());
     let msg = daemon_request(
         config.port,
         &config.state_dir,
         "POST",
         &format!("/api/sessions/{session_id}/messages"),
-        Some(&json!({ "request_id": msg_req_id, "text": basis_text })),
+        Some(&json!({
+            "request_id": msg_req_id,
+            "text": basis_text,
+            "basis_only": true
+        })),
     )?;
-    let _ = daemon_request(
-        config.port,
-        &config.state_dir,
-        "POST",
-        &format!("/api/sessions/{session_id}/cancel"),
-        Some(&json!({})),
-    );
     let message_id = msg
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| "daemon did not return a numeric basis message id".to_owned())?;
-    let mut mandate = json!({
+    let mandate = json!({
         "goal": goal,
         "allowed_paths": allowed_paths,
-        "forbidden_actions": args.get("forbidden_actions").cloned().unwrap_or_else(|| json!([])),
-        "acceptance_criteria": args.get("acceptance_criteria").cloned().unwrap_or_else(|| json!([]))
+        "forbidden_actions": forbidden_actions,
+        "acceptance_criteria": acceptance_criteria
     });
-    if !mandate["forbidden_actions"].is_array() {
-        mandate["forbidden_actions"] = json!([]);
-    }
-    if !mandate["acceptance_criteria"].is_array() {
-        mandate["acceptance_criteria"] = json!([]);
-    }
     let mut ticket_body = json!({
         "message_id": message_id,
         "title": title,
         "mandate": mandate
     });
-    if let Some(max_runs) = args.get("max_runs").and_then(Value::as_u64) {
-        ticket_body["max_runs"] = json!(max_runs);
+    if let Some(n) = max_runs {
+        ticket_body["max_runs"] = json!(n);
     }
     daemon_request(
         config.port,
@@ -390,12 +413,14 @@ fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
     let repo_cwd = required_str(args, "repo_cwd")?;
     let base_branch = required_str(args, "base_branch")?;
     let instructions = required_str(args, "instructions")?;
-    let request_id = args
-        .get("request_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("lead-run-{}", Uuid::new_v4().simple()));
+    let request_id = match args.get("request_id") {
+        None | Some(Value::Null) => format!("lead-run-{}", Uuid::new_v4().simple()),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "request_id must be a non-empty string".to_owned())?,
+    };
     let mut body = json!({
         "hub_session_id": hub_session_id,
         "request_id": request_id,
@@ -405,19 +430,23 @@ fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
         "base_branch": base_branch,
         "instructions": instructions
     });
-    if let Some(model) = args
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        body["model"] = json!(model);
+    if let Some(model_val) = args.get("model") {
+        if !model_val.is_null() {
+            let model = model_val
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "model must be a non-empty string".to_owned())?;
+            body["model"] = json!(model);
+        }
     }
-    if let Some(effort) = args
-        .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    {
-        body["reasoning_effort"] = json!(effort);
+    if let Some(effort_val) = args.get("reasoning_effort") {
+        if !effort_val.is_null() {
+            let effort = effort_val
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "reasoning_effort must be a non-empty string".to_owned())?;
+            body["reasoning_effort"] = json!(effort);
+        }
     }
     daemon_request(
         config.port,
@@ -429,44 +458,62 @@ fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
 }
 
 fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
-    let ids: Vec<String> = args
-        .get("run_ids")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "run_ids must be a non-empty array of strings".to_owned())?
-        .iter()
-        .map(|v| {
-            let s = v
-                .as_str()
-                .ok_or_else(|| "each run_id must be a string".to_owned())?;
-            validate_id_segment("run_id", s)?;
-            Ok(s.to_owned())
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    if ids.is_empty() {
-        return Err("run_ids must not be empty".to_owned());
+    let ids = parse_string_array(args, "run_ids", true)?;
+    for id in &ids {
+        validate_id_segment("run_id", id)?;
     }
-    let timeout_secs = args
-        .get("timeout_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS)
-        .clamp(1, MAX_WAIT_TIMEOUT_SECS);
-    let poll_ms = args
-        .get("poll_interval_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_POLL_INTERVAL_MS)
-        .clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS);
+    let timeout_secs = match args.get("timeout_secs") {
+        None | Some(Value::Null) => DEFAULT_WAIT_TIMEOUT_SECS,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "timeout_secs must be an integer between 1 and 3600".to_owned())?;
+            if !(1..=MAX_WAIT_TIMEOUT_SECS).contains(&n) {
+                return Err(format!(
+                    "timeout_secs must be between 1 and {MAX_WAIT_TIMEOUT_SECS}"
+                ));
+            }
+            n
+        }
+    };
+    let poll_ms = match args.get("poll_interval_ms") {
+        None | Some(Value::Null) => DEFAULT_POLL_INTERVAL_MS,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| {
+                format!(
+                    "poll_interval_ms must be an integer between {MIN_POLL_INTERVAL_MS} and {MAX_POLL_INTERVAL_MS}"
+                )
+            })?;
+            if !(MIN_POLL_INTERVAL_MS..=MAX_POLL_INTERVAL_MS).contains(&n) {
+                return Err(format!(
+                    "poll_interval_ms must be between {MIN_POLL_INTERVAL_MS} and {MAX_POLL_INTERVAL_MS}"
+                ));
+            }
+            n
+        }
+    };
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_results: Vec<Value> = Vec::new();
     loop {
         let mut results = Vec::with_capacity(ids.len());
         let mut all_settled = true;
+        let mut timed_out_mid_sweep = false;
         for id in &ids {
-            let detail = daemon_request(
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out_mid_sweep = true;
+                all_settled = false;
+                break;
+            }
+            let req_timeout = remaining.min(DEFAULT_HTTP_TIMEOUT);
+            let detail = daemon_request_with_timeout(
                 config.port,
                 &config.state_dir,
                 "GET",
                 &format!("/api/runs/{id}"),
                 None,
+                req_timeout,
             )?;
             let run = detail.get("run").unwrap_or(&detail);
             let status = run
@@ -484,14 +531,42 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
                 "detail": run.get("detail").cloned().unwrap_or(Value::Null)
             }));
         }
+        if !timed_out_mid_sweep {
+            last_results = results;
+        }
         if all_settled || Instant::now() >= deadline {
             return Ok(json!({
                 "completed": all_settled,
-                "runs": results
+                "runs": last_results
             }));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
+    }
+}
+
+fn parse_string_array(args: &Value, key: &str, non_empty: bool) -> Result<Vec<String>, String> {
+    let arr = args
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{key} must be an array of strings"))?;
+    if non_empty && arr.is_empty() {
+        return Err(format!("{key} must not be empty"));
+    }
+    arr.iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("each item in {key} must be a non-empty string"))
+        })
+        .collect()
+}
+
+fn parse_optional_string_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(_) => parse_string_array(args, key, false),
     }
 }
 
@@ -508,15 +583,15 @@ fn required_id<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     Ok(val)
 }
 
-fn validate_id_segment(key: &str, val: &str) -> Result<(), String> {
-    if val.contains('/')
-        || val.contains('\\')
-        || val.contains('?')
-        || val.contains('#')
-        || val.contains("..")
-        || val.chars().any(char::is_whitespace)
+pub(crate) fn validate_id_segment(key: &str, val: &str) -> Result<(), String> {
+    if val.is_empty()
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        return Err(format!("{key} contains invalid path characters"));
+        return Err(format!(
+            "{key} must contain only ASCII letters, digits, '-' or '_'"
+        ));
     }
     Ok(())
 }
