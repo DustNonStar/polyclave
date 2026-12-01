@@ -3,7 +3,10 @@ use crate::{
     lead_mcp::LeadMcpConfig,
 };
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 300;
@@ -12,8 +15,14 @@ const DEFAULT_POLL_INTERVAL_MS: u64 = 5000;
 const MIN_POLL_INTERVAL_MS: u64 = 50;
 const MAX_POLL_INTERVAL_MS: u64 = 30_000;
 const ALLOWED_VENDORS: &[&str] = &["codex", "claude", "agy", "dsh"];
-const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const ALLOWED_DECISIONS: &[&str] = &["accept", "fail", "allow_retry"];
+const ALLOWED_REVIEW_MODES: &[&str] = &[
+    "off",
+    "daily_heterogeneous",
+    "token_saver_blind",
+    "milestone_cross_review",
+];
 
 pub(crate) fn lead_tool_list() -> Value {
     json!([
@@ -98,7 +107,7 @@ pub(crate) fn lead_tool_list() -> Value {
                     "ticket_id": { "type": "string" },
                     "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh"] },
                     "model": { "type": "string" },
-                    "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "max"] },
+                    "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
                     "repo_cwd": { "type": "string" },
                     "base_branch": { "type": "string" },
                     "instructions": { "type": "string" }
@@ -167,7 +176,10 @@ pub(crate) fn lead_tool_list() -> Value {
                     "run_id": { "type": "string" },
                     "hub_session_id": { "type": "string" },
                     "repo_slug": { "type": "string" },
-                    "review_mode": { "type": "string" },
+                    "review_mode": {
+                        "type": "string",
+                        "enum": ["off", "daily_heterogeneous", "token_saver_blind", "milestone_cross_review"]
+                    },
                     "reviewers": {
                         "type": "array",
                         "items": {
@@ -176,7 +188,7 @@ pub(crate) fn lead_tool_list() -> Value {
                             "properties": {
                                 "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh"] },
                                 "model": { "type": "string" },
-                                "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "max"] }
+                                "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] }
                             }
                         }
                     }
@@ -252,7 +264,10 @@ pub(crate) fn dispatch_tool(
                 None,
             )
         }
-        "wait_runs" => tool_wait_runs(config, args),
+        "wait_runs" => {
+            let cancel = AtomicBool::new(false);
+            dispatch_wait_runs(config, args, &cancel)
+        }
         "resolve_run" => {
             let id = required_id(args, "run_id")?;
             let decision = required_enum(args, "decision", ALLOWED_DECISIONS)?;
@@ -328,7 +343,7 @@ fn tool_open_pr_gate(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
     if let Some(slug) = optional_non_empty_str(args, "repo_slug")? {
         body.insert("repo_slug".to_owned(), json!(slug));
     }
-    if let Some(mode) = optional_non_empty_str(args, "review_mode")? {
+    if let Some(mode) = optional_enum(args, "review_mode", ALLOWED_REVIEW_MODES)? {
         body.insert("review_mode".to_owned(), json!(mode));
     }
     if let Some(val) = args.get("reviewers") {
@@ -457,7 +472,13 @@ fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
     )
 }
 
-fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
+pub(crate) struct WaitRunsArgs {
+    pub(crate) ids: Vec<String>,
+    pub(crate) timeout_secs: u64,
+    pub(crate) poll_ms: u64,
+}
+
+pub(crate) fn validate_wait_runs_args(args: &Value) -> Result<WaitRunsArgs, String> {
     let ids = parse_string_array(args, "run_ids", true)?;
     for id in &ids {
         validate_id_segment("run_id", id)?;
@@ -492,20 +513,47 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
             n
         }
     };
+    Ok(WaitRunsArgs {
+        ids,
+        timeout_secs,
+        poll_ms,
+    })
+}
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-    let mut latest: Vec<Option<Value>> = vec![None; ids.len()];
+pub(crate) fn dispatch_wait_runs(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    let parsed = validate_wait_runs_args(args)?;
+    wait_runs_with_poll_timeout(config, &parsed, cancel, DEFAULT_HTTP_TIMEOUT)
+}
+
+pub(crate) fn wait_runs_with_poll_timeout(
+    config: &LeadMcpConfig,
+    parsed: &WaitRunsArgs,
+    cancel: &AtomicBool,
+    per_poll_timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(parsed.timeout_secs);
+    let mut latest: Vec<Option<Value>> = vec![None; parsed.ids.len()];
     loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("wait_runs cancelled".to_owned());
+        }
         let mut all_settled = true;
-        let mut timed_out = false;
-        for (idx, id) in ids.iter().enumerate() {
+        let mut overall_expired = false;
+        for (idx, id) in parsed.ids.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("wait_runs cancelled".to_owned());
+            }
             let now = Instant::now();
             if now >= deadline {
                 all_settled = false;
-                timed_out = true;
+                overall_expired = true;
                 break;
             }
-            let req_deadline = (now + DEFAULT_HTTP_TIMEOUT).min(deadline);
+            let req_deadline = (now + per_poll_timeout).min(deadline);
             let detail = match daemon_request_with_deadline(
                 config.port,
                 &config.state_dir,
@@ -517,8 +565,12 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
                 Ok(v) => v,
                 Err(DaemonError::TimedOut(_)) => {
                     all_settled = false;
-                    timed_out = true;
-                    break;
+                    if Instant::now() >= deadline {
+                        overall_expired = true;
+                        break;
+                    }
+                    // Only this individual poll timed out; overall wait budget remains.
+                    continue;
                 }
                 Err(DaemonError::Other(msg)) => return Err(msg),
             };
@@ -538,8 +590,9 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
                 "detail": run.get("detail").cloned().unwrap_or(Value::Null)
             }));
         }
-        if all_settled || timed_out || Instant::now() >= deadline {
-            let runs: Vec<Value> = ids
+        if all_settled || overall_expired || Instant::now() >= deadline {
+            let runs: Vec<Value> = parsed
+                .ids
                 .iter()
                 .enumerate()
                 .map(|(idx, id)| {
@@ -559,8 +612,19 @@ fn tool_wait_runs(config: &LeadMcpConfig, args: &Value) -> Result<Value, String>
                 "runs": runs
             }));
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        std::thread::sleep(remaining.min(Duration::from_millis(poll_ms)));
+        let sleep_until = (Instant::now() + Duration::from_millis(parsed.poll_ms)).min(deadline);
+        while Instant::now() < sleep_until {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("wait_runs cancelled".to_owned());
+            }
+            let slice = sleep_until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            if slice.is_zero() {
+                break;
+            }
+            std::thread::sleep(slice);
+        }
     }
 }
 

@@ -334,22 +334,42 @@ pub(crate) fn read_http_response<R: BufRead>(reader: &mut R) -> Result<(u16, Str
     Ok((status, body))
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
 fn parse_header_line(line: &str) -> Result<(&str, &str), String> {
     let trimmed = line
         .strip_suffix("\r\n")
         .ok_or_else(|| "Malformed HTTP header line ending".to_owned())?;
-    let (name, value) = trimmed
+    let (name, raw_value) = trimmed
         .split_once(':')
         .ok_or_else(|| format!("Malformed HTTP header: {trimmed}"))?;
-    let name = name.trim();
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    if name.is_empty() || !name.bytes().all(is_http_tchar) {
         return Err(format!("Invalid HTTP header name: {name}"));
     }
-    Ok((name, value.trim()))
+    let value = raw_value.trim_matches(|c| c == ' ' || c == '\t');
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(format!("Invalid control character in HTTP header: {name}"));
+    }
+    Ok((name, value))
 }
 
 fn parse_status_line(line: &str) -> Result<u16, String> {

@@ -1,7 +1,8 @@
-use crate::hub_api::Hub;
 use crate::{
+    hub_api::Hub,
     lead_http::{http_json_call, read_http_response, DEFAULT_HTTP_TIMEOUT},
     lead_mcp::{parse_loopback_port, serve_stdio, LeadMcpConfig},
+    lead_mcp_tools::{wait_runs_with_poll_timeout, WaitRunsArgs},
 };
 use polyclave_core::{
     mirror::MirrorManager,
@@ -11,11 +12,11 @@ use polyclave_core::{
 use polyclave_store::Store;
 use serde_json::{json, Value};
 use std::{
-    io::{BufReader, Cursor, Read, Write},
+    io::{self, BufRead, BufReader, Cursor, Read, Write},
     net::{Ipv4Addr, TcpListener},
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -115,6 +116,62 @@ fn run_rpc(config: &LeadMcpConfig, lines: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+struct ChannelBufReader {
+    rx: mpsc::Receiver<String>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelBufReader {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let src = self.fill_buf()?;
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for ChannelBufReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if let Ok(line) = self.rx.recv() {
+                self.buf.extend_from_slice(line.as_bytes());
+            }
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos += amt;
+    }
+}
+
+struct ChannelLineWriter {
+    tx: mpsc::Sender<Value>,
+    pending: Vec<u8>,
+}
+
+impl Write for ChannelLineWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=pos).collect();
+            let text = String::from_utf8_lossy(&line);
+            if let Ok(val) = serde_json::from_str::<Value>(text.trim()) {
+                let _ = self.tx.send(val);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[test]
 fn loopback_url_validation_rejects_remote_and_malformed_hosts() {
     let local_ip = format!("http://{}:4310", Ipv4Addr::LOCALHOST);
@@ -199,6 +256,8 @@ fn http_response_parser_handles_chunked_and_rejects_malformed_framing() {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n",
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nMalformedTrailerWithoutColon\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nName : value\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nName: val\x01ue\r\n\r\n",
         b"HTTP/2 200 OK\r\nContent-Length: 2\r\n\r\n{}",
         b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}",
         huge_trailer.as_bytes(),
@@ -218,8 +277,10 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     std::fs::write(&auth_file, format!("{cred_a}\n")).unwrap();
 
     let poll_count = Arc::new(AtomicUsize::new(0));
+    let flake_count = Arc::new(AtomicUsize::new(0));
     let seen_calls = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
     let pc = poll_count.clone();
+    let fc = flake_count.clone();
     let sc = seen_calls.clone();
 
     let (port, handle) = spawn_mock_daemon(move |method, path, auth, body| {
@@ -260,6 +321,23 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
                     )
                 }
             }
+            ("GET", "/api/runs/r_flake") => {
+                let n = fc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Exceed the 150ms per-poll timeout on attempt 1, then succeed on attempt 2.
+                    thread::sleep(Duration::from_millis(260));
+                }
+                (
+                    200,
+                    json!({"run": {"id": "r_flake", "status": "done", "result_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "observed_sha": null, "detail": null}})
+                        .to_string(),
+                )
+            }
+            ("GET", "/api/runs/r_forever") => (
+                200,
+                json!({"run": {"id": "r_forever", "status": "running", "result_sha": null, "observed_sha": null, "detail": null}})
+                    .to_string(),
+            ),
             ("POST", "/api/tickets/t1/extend") => {
                 if auth != format!("Bearer {cred_b}") {
                     (401, format!("unauthorized {cred_a}"))
@@ -312,8 +390,9 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
             json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"dispatch_run","arguments":{"hub_session_id":"s1","ticket_id":"t1","vendor":"agy","model":null,"repo_cwd":"/tmp/repo","base_branch":"main","instructions":"x"}}}),
             json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"open_pr_gate","arguments":{"run_id":"r1","reviewers":123}}}),
             json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"open_pr_gate","arguments":{"run_id":"r1","hub_session_id":"a/b"}}}),
-            json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"approve_pr_gate","arguments":{"gate_id":"g1","expected_sha":"not-a-sha"}}}),
-            json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"ship_it","note":"n"}}}),
+            json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"open_pr_gate","arguments":{"run_id":"r1","review_mode":"bogus"}}}),
+            json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"approve_pr_gate","arguments":{"gate_id":"g1","expected_sha":"not-a-sha"}}}),
+            json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"ship_it","note":"n"}}}),
         ],
     );
     for r in &invalid {
@@ -325,12 +404,29 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
         "invalid arguments must not trigger HTTP requests"
     );
 
+    // A single poll timeout does NOT end a longer wait while overall budget remains.
+    let cancel_false = AtomicBool::new(false);
+    let flaked = wait_runs_with_poll_timeout(
+        &cfg,
+        &WaitRunsArgs {
+            ids: vec!["r_flake".to_owned()],
+            timeout_secs: 3,
+            poll_ms: 50,
+        },
+        &cancel_false,
+        Duration::from_millis(150),
+    )
+    .unwrap();
+    assert_eq!(flaked["completed"], true);
+    assert_eq!(flaked["runs"][0]["status"], "done");
+    assert!(flake_count.load(Ordering::SeqCst) >= 2);
+
     // Trickling peer in wait_runs hits absolute deadline and preserves already-polled runs.
     let started = Instant::now();
     let slow_wait = run_rpc(
         &cfg,
         &[
-            json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r1","r_slow"],"timeout_secs":1,"poll_interval_ms":50}}}),
+            json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r1","r_slow"],"timeout_secs":1,"poll_interval_ms":50}}}),
         ],
     );
     assert!(started.elapsed() < Duration::from_secs(3));
@@ -347,13 +443,60 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     assert_eq!(partial["runs"][1]["id"], "r_slow");
     assert_eq!(partial["runs"][1]["status"], "unknown");
 
+    // Non-blocking stdio: a ping sent during a 30s wait_runs responds immediately,
+    // and notifications/cancelled aborts the wait promptly.
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let cfg_conc = cfg.clone();
+    let srv_thread = thread::spawn(move || {
+        let mut reader = ChannelBufReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg_conc, &mut reader, &mut writer).unwrap();
+    });
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r_forever"],"timeout_secs":30,"poll_interval_ms":100}}})
+        ))
+        .unwrap();
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":102,"method":"ping"})
+        ))
+        .unwrap();
+    let ping_reply = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(ping_reply["id"], 102);
+    assert_eq!(ping_reply["result"], json!({}));
+
+    let cancel_started = Instant::now();
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":101}})
+        ))
+        .unwrap();
+    let cancelled_reply = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(cancelled_reply["id"], 101);
+    assert_eq!(cancelled_reply["error"]["code"], -32800);
+    assert!(cancel_started.elapsed() < Duration::from_secs(2));
+    drop(in_tx);
+    srv_thread.join().unwrap();
+
     // Credential rotation and error redaction.
     std::fs::write(&auth_file, format!("{cred_b}\n")).unwrap();
     let rotated = run_rpc(
         &cfg,
         &[
-            json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}}),
-            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}}),
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":"t1","add_runs":4}}}),
+            json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"resolve_run","arguments":{"run_id":"r1","decision":"fail","note":"test"}}}),
         ],
     );
     assert_eq!(rotated[0]["result"]["isError"], false);
@@ -426,13 +569,60 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     .await
     .unwrap();
 
-    // Simulate a live, busy Hub turn before create_ticket runs.
+    // Claim and authorize an active Hub turn before create_ticket runs.
     store.hub_enqueue("hub", "busy-turn", "working").unwrap();
     let claim = store
         .hub_claim("hub", "lead-router-host", "boot-1")
         .unwrap()
         .unwrap();
     store.hub_authorize(claim.id, None).unwrap();
+
+    // Seed a settled Run backed by a real mirror commit so get_run + wait_runs work end-to-end.
+    let run_git = {
+        let git_ok = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        git_ok(&["init", "-b", "main", "--template="]);
+        git_ok(&["config", "user.name", "Fixture"]);
+        git_ok(&["config", "user.email", "fixture@example.invalid"]);
+        std::fs::write(repo.join("README.md"), "seed\n").unwrap();
+        git_ok(&["add", "."]);
+        git_ok(&["commit", "-m", "seed"]);
+        MirrorManager::new(dir.path())
+            .unwrap()
+            .admit(&repo, "ra0000ad1", "main")
+            .unwrap()
+    };
+    store
+        .write({
+            let repo_str = repo.to_str().unwrap().to_owned();
+            let mirror_str = run_git.mirror.to_str().unwrap().to_owned();
+            let sha = run_git.base.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w1','Worker','worker','codex',?1,'builtin-hub','default','2026-12-01T00:00:00Z')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES('t_seed','hub',?1,'Seed','{\"goal\":\"g\",\"allowed_paths\":[\"crates\"]}','explicit_user',4,1,'active','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,result_sha,status,created_at,updated_at)
+                     VALUES('ra0000ad1','t_seed','hub','w1','req-seed',?1,'codex','default','check',?2,'main',?3,NULL,'failed','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                    rusqlite::params![repo_str, mirror_str, sha],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
 
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -465,33 +655,48 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
                 json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}),
                 json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_ticket","arguments":{"session_id":"hub","title":"Real Router Ticket","goal":"Verify basis_only","allowed_paths":["crates"],"max_runs":3}}}),
                 json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_tickets","arguments":{}}}),
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_run","arguments":{"run_id":"ra0000ad1"}}}),
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["ra0000ad1"],"timeout_secs":5,"poll_interval_ms":50}}}),
             ],
         )
     })
     .await
     .unwrap();
 
-    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
-    assert_eq!(replies[1]["result"]["isError"], false, "{}", replies[1]);
-    assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
+    for r in &replies {
+        assert_eq!(r["result"]["isError"], false, "{r}");
+    }
     let ticket: Value =
         serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     let ticket_id = ticket["id"].as_str().unwrap().to_owned();
+    let wait_val: Value =
+        serde_json::from_str(replies[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wait_val["completed"], true);
+    assert_eq!(wait_val["runs"][0]["status"], "failed");
 
-    // The busy Hub turn is still running and no extra message was queued.
+    // Verify exact turn identity, status, and zero queued messages.
     assert!(store.hub_idle_sessions().unwrap().is_empty());
-    let running_turns: i64 = store
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT COUNT(*) FROM turns WHERE session_id='hub' AND status='running'",
-                [],
-                |r| r.get(0),
-            )?)
+    let (turn_status, queued_count): (String, i64) = store
+        .read({
+            let turn_id = claim.id;
+            move |db| {
+                let status: String =
+                    db.query_row("SELECT status FROM turns WHERE id=?1", [turn_id], |r| {
+                        r.get(0)
+                    })?;
+                let queued: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE session_id='hub' AND queued=1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((status, queued))
+            }
         })
         .unwrap();
-    assert_eq!(running_turns, 1);
+    assert_eq!(turn_status, "running");
+    assert_eq!(queued_count, 0);
 
-    // Extending the created ticket via real router works, and bad credentials return 401 without leak.
+    // Extending the created ticket via real router works.
     let cfg_ok = LeadMcpConfig {
         port,
         state_dir: dir.path().to_path_buf(),
@@ -499,13 +704,14 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     let ext = tokio::task::spawn_blocking(move || {
         run_rpc(
             &cfg_ok,
-            &[json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":ticket_id,"add_runs":2}}})],
+            &[json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"extend_ticket","arguments":{"ticket_id":ticket_id,"add_runs":2}}})],
         )
     })
     .await
     .unwrap();
     assert_eq!(ext[0]["result"]["isError"], false, "{}", ext[0]);
 
+    // Wrong auth file -> 401 refusal without leaking credential, then restoring valid auth succeeds.
     let wrong_cred = "wrong-token-0000";
     std::fs::write(
         crate::local_auth_path(dir.path()),
@@ -519,7 +725,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     let refused = tokio::task::spawn_blocking(move || {
         run_rpc(
             &cfg_bad,
-            &[json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})],
+            &[json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})],
         )
     })
     .await
@@ -528,6 +734,21 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     let msg = refused[0]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(msg.contains("HTTP 401"), "got {msg}");
     assert!(!msg.contains(wrong_cred));
+
+    std::fs::write(crate::local_auth_path(dir.path()), format!("{cred}\n")).unwrap();
+    let cfg_restored = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let ok_again = tokio::task::spawn_blocking(move || {
+        run_rpc(
+            &cfg_restored,
+            &[json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})],
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok_again[0]["result"]["isError"], false, "{}", ok_again[0]);
 
     srv.abort();
     hub.close().await;

@@ -1,8 +1,13 @@
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     io::{self, BufRead, BufReader, Write},
     path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 pub const LEAD_MCP_ARG: &str = "mcp-lead";
@@ -23,9 +28,8 @@ pub fn lead_mcp_main(args: &[OsString]) -> i32 {
         }
     };
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    let mut writer = io::stdout();
     if let Err(err) = serve_stdio(&config, &mut reader, &mut writer) {
         eprintln!("polyclaved {LEAD_MCP_ARG}: {err}");
         return 1;
@@ -124,45 +128,126 @@ pub(crate) fn parse_loopback_port(raw: &str) -> Result<u16, String> {
     Ok(port)
 }
 
-pub fn serve_stdio<R: BufRead, W: Write>(
+fn write_reply<W: Write>(writer: &Mutex<&mut W>, payload: &Value) -> io::Result<()> {
+    let mut guard = writer
+        .lock()
+        .map_err(|_| io::Error::other("stdout lock poisoned"))?;
+    serde_json::to_writer(&mut **guard, payload)?;
+    guard.write_all(b"\n")?;
+    guard.flush()
+}
+
+enum DispatchAction {
+    Reply(Value),
+    None,
+    SpawnWait { id: Value, args: Value },
+}
+
+pub fn serve_stdio<R: BufRead, W: Write + Send>(
     config: &LeadMcpConfig,
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<()> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
+    let writer = Mutex::new(writer);
+    let active_waits: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let mut read_err: Option<io::Error> = None;
+
+    std::thread::scope(|scope| {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    read_err = Some(err);
+                    break;
+                }
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match handle_json_rpc_line(config, trimmed, &active_waits) {
+                DispatchAction::None => {}
+                DispatchAction::Reply(payload) => {
+                    if let Err(err) = write_reply(&writer, &payload) {
+                        read_err = Some(err);
+                        break;
+                    }
+                }
+                DispatchAction::SpawnWait { id, args } => {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let key = id.to_string();
+                    if let Ok(mut map) = active_waits.lock() {
+                        map.insert(key.clone(), cancel.clone());
+                    }
+                    let writer_ref = &writer;
+                    let active_ref = &active_waits;
+                    scope.spawn(move || {
+                        let reply =
+                            match crate::lead_mcp_tools::dispatch_wait_runs(config, &args, &cancel)
+                            {
+                                Ok(val) => json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": val.to_string() }],
+                                        "isError": false
+                                    }
+                                }),
+                                Err(msg) => {
+                                    if cancel.load(Ordering::SeqCst) {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "error": { "code": -32800, "message": msg }
+                                        })
+                                    } else {
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": {
+                                                "content": [{ "type": "text", "text": msg }],
+                                                "isError": true
+                                            }
+                                        })
+                                    }
+                                }
+                            };
+                        if let Ok(mut map) = active_ref.lock() {
+                            map.remove(&key);
+                        }
+                        let _ = write_reply(writer_ref, &reply);
+                    });
+                }
+            }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let reply = handle_json_rpc_line(config, trimmed);
-        if let Some(payload) = reply {
-            serde_json::to_writer(&mut *writer, &payload)?;
-            writer.write_all(b"\n")?;
-            writer.flush()?;
-        }
+    });
+
+    if let Some(err) = read_err {
+        return Err(err);
     }
     Ok(())
 }
 
-fn invalid_request(id: Value, message: &str) -> Value {
-    json!({
+fn invalid_request(id: Value, message: &str) -> DispatchAction {
+    DispatchAction::Reply(json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": { "code": -32600, "message": message }
-    })
+    }))
 }
 
-fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> {
+fn handle_json_rpc_line(
+    config: &LeadMcpConfig,
+    trimmed: &str,
+    active_waits: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+) -> DispatchAction {
     let input: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
         Err(_) => {
-            return Some(json!({
+            return DispatchAction::Reply(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": { "code": -32700, "message": "Parse error" }
@@ -170,10 +255,7 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
         }
     };
     let Some(obj) = input.as_object() else {
-        return Some(invalid_request(
-            Value::Null,
-            "Invalid Request: expected JSON object",
-        ));
+        return invalid_request(Value::Null, "Invalid Request: expected JSON object");
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         let id = obj
@@ -181,17 +263,14 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
             .filter(|v| v.is_string() || v.is_number() || v.is_null())
             .cloned()
             .unwrap_or(Value::Null);
-        return Some(invalid_request(
-            id,
-            "Invalid Request: jsonrpc must be \"2.0\"",
-        ));
+        return invalid_request(id, "Invalid Request: jsonrpc must be \"2.0\"");
     }
     if let Some(id_val) = obj.get("id") {
         if !(id_val.is_string() || id_val.is_number() || id_val.is_null()) {
-            return Some(invalid_request(
+            return invalid_request(
                 Value::Null,
                 "Invalid Request: id must be a string, number, or null",
-            ));
+            );
         }
     }
     let Some(method) = obj
@@ -200,23 +279,33 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
         .filter(|m| !m.is_empty())
     else {
         let id = obj.get("id").cloned().unwrap_or(Value::Null);
-        return Some(invalid_request(
-            id,
-            "Invalid Request: method must be a non-empty string",
-        ));
+        return invalid_request(id, "Invalid Request: method must be a non-empty string");
     };
     if let Some(params_val) = obj.get("params") {
         if !(params_val.is_object() || params_val.is_array()) {
             let id = obj.get("id").cloned().unwrap_or(Value::Null);
-            return Some(invalid_request(
-                id,
-                "Invalid Request: params must be an object or array",
-            ));
+            return invalid_request(id, "Invalid Request: params must be an object or array");
         }
     }
 
-    // Valid JSON-RPC 2.0 notification (no id): emit no reply.
-    let id = obj.get("id").cloned()?;
+    // Valid JSON-RPC 2.0 notification (no id): handle cancellation and emit no reply.
+    let Some(id) = obj.get("id").cloned() else {
+        if method == "notifications/cancelled" {
+            if let Some(req_id) = obj
+                .get("params")
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("requestId"))
+            {
+                let key = req_id.to_string();
+                if let Ok(map) = active_waits.lock() {
+                    if let Some(flag) = map.get(&key) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        return DispatchAction::None;
+    };
 
     let result = match method {
         "initialize" => json!({
@@ -228,7 +317,7 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
         "tools/list" => json!({ "tools": crate::lead_mcp_tools::lead_tool_list() }),
         "tools/call" => {
             let Some(params) = obj.get("params").and_then(Value::as_object) else {
-                return Some(json!({
+                return DispatchAction::Reply(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": -32602, "message": "params must be an object" }
@@ -239,7 +328,7 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             else {
-                return Some(json!({
+                return DispatchAction::Reply(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": -32602, "message": "Missing tool name" }
@@ -249,33 +338,44 @@ fn handle_json_rpc_line(config: &LeadMcpConfig, trimmed: &str) -> Option<Value> 
                 None | Some(Value::Null) => json!({}),
                 Some(v) if v.is_object() => v.clone(),
                 Some(_) => {
-                    return Some(json!({
+                    return DispatchAction::Reply(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": { "code": -32602, "message": "arguments must be an object" }
                     }));
                 }
             };
-            match crate::lead_mcp_tools::dispatch_tool(config, name, &args) {
-                Ok(val) => json!({
-                    "content": [{ "type": "text", "text": val.to_string() }],
-                    "isError": false
-                }),
-                Err(msg) => json!({
-                    "content": [{ "type": "text", "text": msg }],
-                    "isError": true
-                }),
+            if name == "wait_runs" {
+                if let Err(msg) = crate::lead_mcp_tools::validate_wait_runs_args(&args) {
+                    json!({
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    })
+                } else {
+                    return DispatchAction::SpawnWait { id, args };
+                }
+            } else {
+                match crate::lead_mcp_tools::dispatch_tool(config, name, &args) {
+                    Ok(val) => json!({
+                        "content": [{ "type": "text", "text": val.to_string() }],
+                        "isError": false
+                    }),
+                    Err(msg) => json!({
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }),
+                }
             }
         }
         _ => {
-            return Some(json!({
+            return DispatchAction::Reply(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": { "code": -32601, "message": "Unknown method" }
             }));
         }
     };
-    Some(json!({
+    DispatchAction::Reply(json!({
         "jsonrpc": "2.0",
         "id": id,
         "result": result
