@@ -24,16 +24,16 @@
 
 ---
 
-Polyclave 作为外部控制与核证层，接入你现有的电脑、编辑器、Git 仓库和各家编码 CLI（`codex`、`claude`、`agy`、`dsh`）：**Hub** 负责规划与派发，**Worker** 在独立 Attempt worktree 中编码，**宿主**通过独占裸镜像对每次交付进行客观核证（R1），通过后才进入跨厂商只读审查与人工按精确 SHA 批准合并。
+Polyclave 作为外部控制与核证层，接入你现有的电脑、编辑器、Git 仓库和各家编码 CLI（`codex`、`claude`、`agy`、`dsh`）：**Hub** 负责规划与派发，**Worker** 在独立隔离的 worktree 中编码，**宿主**通过独占裸镜像对每次交付进行客观核证（R1），通过后才进入跨厂商只读审查与人工按精确 SHA 批准合并。
 
 > 当前为 **v5** 版本（Rust 守护进程 `polyclaved` + Tauri v2 桌面壳 + TypeScript 页面）。Node v4 原型已于 `01c8645` 移除，核心设计见 [v5 设计规范](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md)。
 
 ## 核心能力
 
 - **不是 IDE，无缝接入现有工作流**：没有内置编辑器、终端或浏览器，不抢占日常开发习惯；同时驱动你已登录的多家 CLI 与 API。
-- **对 Agent 自报完成零信任（R1）**：Run 绝不因 Agent 口头声称完成就标为 `done`。宿主将一次性 MCP 回执（`submit_result`）与独占的只追加裸镜像（`receive.denyDeletes`、`receive.denyNonFastForwards`）逐项核对：校验提交 SHA、base 祖先关系、区间内每个提交的 `Run-Id` trailer 与 `allowed_paths` 授权范围；任何未知状态绝不升级为 `done`。
+- **对 Agent 自报完成零信任（R1）**：Run 绝不因 Agent 口头声称完成就标为 `done`。宿主将一次性 MCP 回执（`submit_result`）与独占的只追加裸镜像（`receive.denyDeletes`、`receive.denyNonFastForwards`）逐项核对：校验提交 SHA、base 祖先关系与区间内每个提交的 `Run-Id` trailer；`allowed_paths` 授权范围则在宿主暂存提交（`commit_and_stage`）与 PR Gate 范围检查时强制校验；任何未知状态绝不升级为 `done`。
 - **跨厂商交叉验证与精确 SHA 合并**：前置检查（Preflight）、一次性只读 Review worktree 全区间审查、可配置审查模式（`Off` / `DailyHeterogeneous` / `TokenSaverBlind` / `MilestoneCrossReview`）、三层证据隔离（R1 交付 / 同 SHA CI / 人类判断），以及绑定 `expectedHeadOid` 的人工合并锁和全局 Pause 一键撤回 Auto-Merge。
-- **Attempt 世代隔离，告别脏现场重试**：每次 Attempt 拥有独立 worktree 与裸暂存仓。若 Worker 取消或崩溃时可能仍有写入，该 Attempt 标为 `cancelled`/`superseded`，下次重试从干净 base 开启新世代 Attempt；仅受影响的 Run 挂起，其余任务照常运行。
+- **隔离重试，告别脏现场**：每次执行拥有独立 worktree 与裸暂存仓。若 Worker 取消或崩溃时可能仍有写入，该轮次标为 `cancelled`/`superseded`，下次重试从干净 base 重新开启；仅受影响的 Run 挂起，其余任务照常运行。
 - **本地优先、私网遥控与跨机 Mesh**：守护进程仅监听 `127.0.0.1`、隔离各厂商主目录、将外部 GitHub/CI 事件标记为不可信宿主观察信息；支持通过 Tailscale Serve 扫码在手机端审批并即时撤销设备，以及受 `google/agentmesh` 与衰减能力令牌启发的默认拒绝跨机 Mesh 派发。
 - **本地记忆与日志驱动演进**：基于 SQLite (WAL) + FTS5 持久化会话、账本与本地记忆检索，并在积累真实运行日志后触发工作流复盘与优化。
 
@@ -41,9 +41,10 @@ Polyclave 作为外部控制与核证层，接入你现有的电脑、编辑器�
 
 ```mermaid
 flowchart LR
-  Hub["Hub 规划与派发<br/>(API / CLI)"] --> Attempt["Attempt 独立 Worktree<br/>+ 代理暂存"]
-  Attempt --> R1["宿主裸镜像 R1 核证<br/>(SHA / 祖先 / Run-Id / 路径)"]
-  R1 --> Review["跨厂商只读 Review<br/>(全区间 Diff + 同 SHA CI)"]
+  Hub["Hub 规划与派发<br/>(API / CLI)"] --> Work["独立隔离 Worktree<br/>+ 宿主暂存"]
+  Work --> R1["宿主裸镜像 R1 核证<br/>(SHA / 祖先 / Run-Id)"]
+  R1 -->|通过| Review["跨厂商只读 Review<br/>(全区间 Diff + 同 SHA CI)"]
+  R1 -->|失败 / 未知| NeedsReview["needs_review<br/>(人工确认 / 重试 / 终止)"]
   Review --> Gate["桌面 / 手机人工批准<br/>(绑定 expectedHeadOid 合并)"]
 ```
 
@@ -85,7 +86,21 @@ cargo build --locked -p polyclaved -p polyclave-app
 |---|---|---|
 | **Worker / CLI Hub** | `codex`、`claude`、`agy`、`dsh` | 通过 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`AGY_HOME`（或 `GEMINI_HOME`）、`DSH_HOME` 读取登录态，默认回退到 `~/.codex` 等 |
 | **API Hub** | DeepSeek 等 OpenAI-compatible 端点 | 支持流式工具调用与推理过程持久化重放 |
-| **宿主机平台** | **macOS**、**Windows** | 双平台原生 CI（`.github/workflows/check.yml`）；Linux 不在支持范围（Claude Worker 强制要求 Seatbelt 等已验证写入隔离） |
+| **宿主机平台** | **macOS**、**Windows** | 双平台原生 CI（`.github/workflows/check.yml`）；Linux 不在支持范围；macOS 使用 Seatbelt 隔离 Claude Worker，Windows 无 Claude Seatbelt 隔离 |
+
+## PR Gate 模式
+
+PR Gate 通过 `/api/settings/review-policy`（全局默认与 `auto_gate_on_done`）与 `/api/settings/repo-scm`（按仓库覆盖）配置以下合并模式：
+
+- **`single_account`（默认）**：仅使用一个 GitHub Token（`bot_token`），推送分支、创建 PR 并发表 `COMMENT` 审查意见；经你批准后，在 `expectedHeadOid` 锁定的精确提交上执行合并。
+  - **前置审查阻断**：若目标分支规则要求至少 1 个批准审查（approving review），单账号模式无法自审批准，会在推送前于预检阶段直接拒绝，并提示为该仓库开启受保护分支模式。
+  - **免费版私有仓库**：免费计划私有仓库读取分支保护与规则时 GitHub 返回 `403`，预检将其视为未知状态并放行后续流程。
+- **受保护分支模式（按仓库配置）**：
+  - **双账号模式（`strict` / `second_account`）**：使用独立的 `reviewer_token` 在精确提交上提交 `APPROVED` 审查，经你批准后以 `expectedHeadOid` 合并。
+  - **指定合并人模式（`designated_merger`）**：向配置的 GitHub 用户（`merger_login`）请求审查；你在 Polyclave 批准后发表一条确认评论并将 Gate 置为 `awaiting_merger`，由该合并人在 GitHub 上完成合并，SCM 观察器持续核对合并提交是否与已审查 SHA 一致。
+- **`local_only`（纯本地模式）**：适用于无 GitHub 远端的仓库（或显式设为纯本地）。无需 GitHub 凭据，直接从宿主镜像发起审查，绝不推送远端也不创建 PR。
+- **按需开启 GitHub 分支保护**：在设置页显式二次确认后，通过 `POST /api/settings/repo-scm/apply-protection`（需 `confirm: true`，不向 MCP 暴露）为受保护分支开启或更新至少 1 人的审查保护。
+- **`auto_gate_on_done`**：默认关闭；开启后，当带 Ticket 的 Run 经宿主核证为 `done` 时自动发起至多一次 PR Gate（无 Ticket 的 Run 仅发送发起提醒）。
 
 ---
 
@@ -123,7 +138,7 @@ tailscale serve --bg 4310
 ```
 
 守护进程在服务端强制执行三条安全边界（不依赖前端）：
-1. 非回环 `Host` 请求必须携带受信任的身份请求头及匹配同一身份的设备令牌（Mesh 路由使用 `x-agentmesh-node`）。
+1. 非回环 `Host` 请求必须携带受信任的身份请求头（`Tailscale-User-Login`）及匹配同一身份的设备令牌。
 2. 浏览器 `Origin` 仅允许守护进程自身页面、Tauri 桌面壳，或携带受信任身份请求头时与请求目标一致的 `https://<host>`；跨站页面即使携带有效令牌也会被拒绝。
 3. `POST /api/pairing/exchange` 仅接受回环 `Host` 或经代理标记的请求，绝不从请求体读取身份信息。
 
@@ -174,7 +189,7 @@ tailscale serve --bg 4310
 - `running`：某个 Attempt 正在执行。
 - `interrupted`：已停止且可安全重试（尚未推送，或镜像不可读）。
 - `needs_review`：宿主无法自行裁决，等待你确认 `accept`（核对你看到的 SHA）、`fail` 或 `allow_retry`。
-- `done`：已核证。Agent 签收回执中给出的 SHA 与宿主镜像中对应 Attempt 分支 tip 一致，Run base 为其祖先，且区间内每个提交都带有 `Run-Id: <runId>` trailer（`done` 仅代表分支与回执一致，不代表满足所有业务需求）。
+- `done`：已结束并产生结果，来源有二：**宿主核证**（`result_source = host`：Agent 签收的 `submit_result` SHA 与宿主镜像中对应 Attempt 分支 tip 一致，Run base 为其祖先，且区间内每个提交都带有 `Run-Id: <runId>` trailer）或**人工 `accept`**（`result_source = user`：在 `needs_review` / `interrupted` 状态下由你核对 SHA 后手动确认接收）。`done` 仅代表分支与回执一致，不代表满足所有业务需求。
 - `failed`：无有效结果并关闭。
 
 每个 Run 通过编号递增的 Attempt 推进（独立 worktree、暂存仓与分支 `agent/<runId>/a<n>`）。当 Turn 被取消或宿主崩溃时：
@@ -192,14 +207,14 @@ tailscale serve --bg 4310
 
 | 能力 | 离线测试与 CI | 真机 / 实环境验收情况 |
 |---|---|---|
-| Worker Run（Codex） | 适配器、握手、暂存导入、R1 与恢复测试；macOS 与 Windows 原生 CI | 已在 Stage 2 / Stage 3A 实跑真实 `codex` Worker |
-| Worker Run（Claude Code） | 适配器与流解析测试；无隔离拒绝启动；macOS Seatbelt 已放行 `/private/tmp/claude-<uid>`（`9537db6`）并附真机 `sandbox-exec` 回归测试 | 已在 Stage 2 / Stage 3A 实跑真实 `claude` Worker；`9537db6` 后实环境 `Bash` 工具待复测 |
-| Worker Run（`agy`、`dsh`） | 基于假脚本的适配器与协议测试 | `agy` 已实跑推送分支至 Mirror，但 `agy -p` 未加载 `host` MCP（待迁移 `agy acp`）；`dsh headless` 无 `--model` 参数 |
+| Worker Run（Codex） | 适配器、握手、暂存导入、R1 与恢复测试；macOS 与 Windows 原生 CI | 已实跑真实 `codex` Worker |
+| Worker Run（Claude Code） | 适配器与流解析测试；无隔离拒绝启动；macOS Seatbelt 放行 `CLAUDE_CODE_TMPDIR` 私有临时目录并附 `sandbox-exec` 回归测试 | macOS 上真实 `claude` Worker 及 Seatbelt 内 `Bash` 工具已通过真机验收（`ls ~/.ssh` 与回环访问被正确阻断）；Windows 无 Seatbelt 隔离，拒绝启动 Claude Worker |
+| Worker Run（`agy`、`dsh`） | 基于假脚本的适配器与协议测试（含 `polyclaved __agy-acp-bridge` ACP 桥接测试） | `agy` 通过 `polyclaved __agy-acp-bridge` 走 ACP 并仅加载宿主 MCP、经宿主暂存提交，已于 2026-12-01 真机验收；`dsh` 无 `--model` 参数，仍自行推送分支 |
 | CLI Hub（Codex、Claude） | 线程续接、增量续传与双写测试 | 已在真实 CLI Hub 实跑 |
 | API Hub（DeepSeek） | 对接本地假端点的流式与工具调用解析、推理重放 | 实时调用 `deepseek-flash` 与 `deepseek-v4-pro` |
-| 桌面端与页面 | 1440×900 与 375×812 离线 Chrome 检查（仅同 SHA CI 结果标绿测试行） | Stage 2 真机验收已覆盖审批流程 |
-| PR Gate & 跨厂商审查 | 精确 SHA 推送、全区间审查、`9537db6` 强化 `REVIEWER_SYSTEM_PROMPT` 不可信数据边界、一次性令牌 | Stage 2（V3/V4）已在真实双账号 GitHub 仓库跑通 |
-| 手机配对与 SCM 观察器 | 二维码往返、同源 `https://<host>` 校验、外部评论/审查 `source='host'` 隔离 | Stage 2（V5）已在真机 Tailscale 与真实 GitHub 仓库跑通 |
+| 桌面端与页面 | 1440×900 与 375×812 离线 Chrome 检查（仅同 SHA CI 结果标绿测试行） | 真机验收已覆盖审批流程与设置页 |
+| PR Gate & 跨厂商审查 | 精确 SHA 推送、全区间审查、`REVIEWER_SYSTEM_PROMPT` 不可信数据边界、一次性令牌及各模式预检测试 | 已实环境跑通：`single_account` 合并（含 403 免费版私有仓与受保护分支预检拒绝）、`strict` 双账号合并及 `local_only` 本地 Gate；`designated_merger` 已通过假环境测试，待人工 GitHub 合并实测 |
+| 手机配对与 SCM 观察器 | 二维码往返、同源 `https://<host>` 校验、外部评论/审查 `source='host'` 隔离 | 已在真机 Tailscale 与真实 GitHub 仓库跑通 |
 | Mesh 派发 | 守护进程内验证 `worker_run` / `run_status`、令牌范围、按会话隔离幂等与并发上限 | 仅完成单进程回环测试，尚未双机实跑 |
 | 本地记忆 | FTS5 检索、候选/已核证状态及 128 维哈希字节三元组本地向量融合打分 | 暂无长期真实使用记录 |
 

@@ -24,16 +24,16 @@
 
 ---
 
-Polyclave acts as an external control and verification layer over your machine, editor, Git repositories, and coding CLIs (`codex`, `claude`, `agy`, `dsh`): a **Hub** session plans and delegates, **Workers** execute in isolated per-Attempt worktrees, and the **host** verifies every delivery against its own bare Git mirror (R1) before cross-vendor read-only review and exact-SHA human merge approval.
+Polyclave acts as an external control and verification layer over your machine, editor, Git repositories, and coding CLIs (`codex`, `claude`, `agy`, `dsh`): a **Hub** session plans and delegates, **Workers** execute in isolated per-task worktrees, and the **host** verifies every delivery against its own bare Git mirror (R1) before cross-vendor read-only review and exact-SHA human merge approval.
 
 > This is **v5** (Rust daemon `polyclaved` + Tauri v2 desktop shell + TypeScript UI). The Node v4 prototype was removed in `01c8645`; see [the v5 design spec](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md).
 
 ## Core Capabilities
 
 - **Not an IDE — plugs into your existing setup:** No built-in code editor, terminal emulator, or browser. It drives the vendor CLIs and APIs you already use without replacing your local workflow.
-- **Zero trust in agent self-reports (R1):** A Run is never marked `done` just because an agent claims completion. The host checks the one-shot MCP receipt (`submit_result`) against its append-only bare mirror (`receive.denyDeletes`, `receive.denyNonFastForwards`), verifying exact SHA, base ancestry, `Run-Id` trailers on every commit, and `allowed_paths` scope. Unknown states never upgrade to `done`.
+- **Zero trust in agent self-reports (R1):** A Run is never marked `done` just because an agent claims completion. The host checks the one-shot MCP receipt (`submit_result`) against its append-only bare mirror (`receive.denyDeletes`, `receive.denyNonFastForwards`), verifying exact SHA, base ancestry, and `Run-Id` trailers on every commit; `allowed_paths` scope is enforced at host staging commit (`commit_and_stage`) and the PR Gate scope check. Unknown states never upgrade to `done`.
 - **Cross-vendor review & exact-SHA merge lock:** Automated preflight, disposable read-only review worktrees inspecting full-range diffs, configurable review modes (`Off`, `DailyHeterogeneous`, `TokenSaverBlind`, `MilestoneCrossReview`), three-tier evidence separation (R1 delivery vs. same-SHA CI vs. human judgment), `expectedHeadOid` merge locking, and instant global Pause auto-merge revocation.
-- **Attempt isolation over dirty retries:** Each Attempt gets its own worktree and bare staging repo. If a Worker is cancelled or crashes while writes may still be in flight, that Attempt is marked `cancelled` or `superseded` and the next retry starts fresh from a clean base; only the affected Run is held.
+- **Isolated retries over dirty restarts:** Each execution gets its own worktree and bare staging repo. If a Worker is cancelled or crashes while writes may still be in flight, that run attempt is marked `cancelled` or `superseded` and the next retry starts fresh from a clean base; only the affected Run is held.
 - **Local-first privacy, mobile approval & cross-machine Mesh:** The daemon binds to `127.0.0.1` only, isolates vendor homes, and marks external GitHub/CI events as untrusted host observations. Supports Tailscale Serve QR pairing with instant device revocation, plus deny-by-default cross-machine Mesh dispatch using attenuated capability tokens inspired by `google/agentmesh`.
 - **Durable local memory & log-driven evolution:** SQLite (WAL) + FTS5 local memory and session ledger, with workflow review and evolution triggered once real run logs accumulate.
 
@@ -41,9 +41,10 @@ Polyclave acts as an external control and verification layer over your machine, 
 
 ```mermaid
 flowchart LR
-  Hub["Hub Planning & Dispatch<br/>(API / CLI)"] --> Attempt["Isolated Attempt Worktree<br/>+ Brokered Staging"]
-  Attempt --> R1["Host Bare-Mirror R1<br/>(SHA / Ancestry / Run-Id / Paths)"]
-  R1 --> Review["Cross-Vendor Read-Only Review<br/>(Full Diff + Same-SHA CI)"]
+  Hub["Hub Planning & Dispatch<br/>(API / CLI)"] --> Work["Isolated Worktree<br/>+ Host Staging"]
+  Work --> R1["Host Bare-Mirror R1<br/>(SHA / Ancestry / Run-Id)"]
+  R1 -->|Pass| Review["Cross-Vendor Read-Only Review<br/>(Full Diff + Same-SHA CI)"]
+  R1 -->|Failed / Unknown| NeedsReview["needs_review<br/>(Accept / Retry / Fail)"]
   Review --> Gate["Desktop / Phone Approval<br/>(Locked to expectedHeadOid)"]
 ```
 
@@ -85,7 +86,21 @@ cargo build --locked -p polyclaved -p polyclave-app
 |---|---|---|
 | **Worker / CLI Hub** | `codex`, `claude`, `agy`, `dsh` | Reads auth from `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `AGY_HOME` (or `GEMINI_HOME`), `DSH_HOME`, falling back to `~/.codex`, etc. |
 | **API Hub** | DeepSeek & OpenAI-compatible endpoints | Supports streaming tool calls and durable reasoning replay |
-| **Host Platforms** | **macOS**, **Windows** | Dual-platform native CI (`.github/workflows/check.yml`); Linux is unsupported (Claude Workers require verified write confinement such as Seatbelt) |
+| **Host Platforms** | **macOS**, **Windows** | Dual-platform native CI (`.github/workflows/check.yml`); Linux is unsupported; macOS uses Seatbelt to confine Claude Workers, while Windows has no Claude Seatbelt confinement |
+
+## PR Gate Modes
+
+PR Gate policies are configured via `/api/settings/review-policy` (global default and `auto_gate_on_done`) and `/api/settings/repo-scm` (per-repository overrides):
+
+- **`single_account` (default):** Uses one GitHub token (`bot_token`) to push the branch, open a PR, and post a `COMMENT` review; after your approval, it merges at the `expectedHeadOid` lock.
+  - **Preflight refusal when approving review is required:** If the target branch's protection or rules require at least one approving review, `single_account` refuses in preflight before any push and directs you to enable protected-branch mode for that repository.
+  - **Free-plan private repositories:** GitHub returns `403` when reading classic branch protection and branch rules on free-plan private repositories; preflight treats `403` as unknown and proceeds.
+- **Protected-branch mode (per-repository):**
+  - **Second account (`strict` / `second_account`):** Uses a separate `reviewer_token` to submit an `APPROVED` review at the exact head, then merges at `expectedHeadOid` after your approval.
+  - **Designated merger (`designated_merger`):** Requests a review from the configured GitHub user (`merger_login`); your approval posts one comment and sets the gate to `awaiting_merger`, and that person merges on GitHub while the SCM observer verifies the merge against the reviewed head.
+- **`local_only`:** For repositories without a GitHub origin (or explicitly set to `local_only`). Reviews directly from the host mirror without GitHub credentials, never pushes, and never opens a PR.
+- **Apply branch protection on GitHub:** After explicit in-UI confirmation, `POST /api/settings/repo-scm/apply-protection` (requires `confirm: true`, not exposed to MCP) enables or updates at least 1 required approving review on the base branch.
+- **`auto_gate_on_done`:** Off by default; when enabled, the daemon automatically starts at most one PR Gate when a Ticketed Run is verified `done` (a Run without a Ticket receives an offer notice only).
 
 ---
 
@@ -123,7 +138,7 @@ tailscale serve --bg 4310
 ```
 
 Three server-side rules are enforced regardless of frontend code:
-1. Any non-loopback `Host` request must carry a trusted identity header and a device token matching that identity (`x-agentmesh-node` for Mesh routes).
+1. Any non-loopback `Host` request must carry a trusted identity header (`Tailscale-User-Login`) and a device token matching that identity.
 2. Browser `Origin` is accepted only for the daemon's own loopback page, the Tauri shell, or — with a trusted identity header — the exact `https://<host>` target.
 3. `POST /api/pairing/exchange` accepts only loopback `Host` or proxy-tagged requests and never reads an identity from the request body.
 
@@ -174,7 +189,7 @@ A Run represents one coding task on one repository:
 - `running`: an Attempt is active.
 - `interrupted`: stopped and safe to retry (nothing pushed, or mirror unreadable).
 - `needs_review`: host cannot decide automatically; awaits `accept` (confirming the SHA you saw), `fail`, or `allow_retry`.
-- `done`: verified. The agent's signed receipt SHA matches the Attempt branch tip in the host mirror, the Run base is an ancestor, and every commit in the range carries a `Run-Id: <runId>` trailer (`done` verifies branch integrity, not business correctness).
+- `done`: completed with a result from one of two sources: **host-verified** (`result_source = host`: the agent's signed `submit_result` SHA matches the Attempt branch tip in the host mirror, the Run base is an ancestor, and every commit in the range carries a `Run-Id: <runId>` trailer) or **human `accept`** (`result_source = user`: manually confirmed by you after checking the SHA in `needs_review` or `interrupted`). `done` verifies branch integrity, not business correctness.
 - `failed`: closed without a valid result.
 
 Each Run advances through numbered Attempts (`agent/<runId>/a<n>`). On cancel or crash:
@@ -192,14 +207,14 @@ Once `done`, the host fetches the verified SHA into `refs/heads/polyclave/<runId
 
 | Capability | Offline Tests & CI | Real-Environment Acceptance |
 |---|---|---|
-| Worker Run (`codex`) | Adapter, handshake, staging import, R1 & recovery tests; macOS & Windows native CI | Verified in Stage 2 / Stage 3A with real `codex` Workers |
-| Worker Run (`claude`) | Adapter & stream tests; refusal without confinement; macOS Seatbelt allows `/private/tmp/claude-<uid>` (`9537db6`) with `sandbox-exec` regression test | Verified in Stage 2 / Stage 3A with real `claude` Workers; live `Bash` tool probe post-`9537db6` pending |
-| Worker Run (`agy`, `dsh`) | Fake-script adapter & protocol tests | `agy` pushed to Mirror in live run, but `agy -p` misses `host` MCP (queued for `agy acp` migration); `dsh headless` lacks `--model` |
+| Worker Run (`codex`) | Adapter, handshake, staging import, R1 & recovery tests; macOS & Windows native CI | Verified with real `codex` Workers |
+| Worker Run (`claude`) | Adapter & stream tests; refusal without confinement; macOS Seatbelt allows `CLAUDE_CODE_TMPDIR` private temp with `sandbox-exec` regression test | Verified on macOS with real `claude` Workers and `Bash` tool inside Seatbelt (`ls ~/.ssh` and loopback access denied); Windows has no Seatbelt confinement and refuses to start Claude Workers |
+| Worker Run (`agy`, `dsh`) | Fake-script adapter & protocol tests (including `polyclaved __agy-acp-bridge` ACP bridge tests) | `agy` runs over ACP via `polyclaved __agy-acp-bridge` with only the host MCP server and commits through host staging (live-verified 2026-12-01); `dsh` has no `--model` flag and still pushes its own branch |
 | CLI Hub (`codex`, `claude`) | Thread resume, delta continuation, dual-write tests | Verified in real CLI Hub runs |
 | API Hub (DeepSeek) | Streaming, tool-call parsing & reasoning replay against fake endpoint | Live calls with `deepseek-flash` and `deepseek-v4-pro` |
-| Desktop & Web UI | Offline Chrome checks at `1440×900` and `375×812` (only same-SHA CI turns test row green) | Covered in Stage 2 real-device acceptance |
-| PR Gate & Cross-Review | Exact-SHA push, full-range review, `REVIEWER_SYSTEM_PROMPT` untrusted-data boundary (`9537db6`), one-shot token helper | Stage 2 (V3/V4) verified on a real dual-account GitHub repo |
-| Phone Pairing & SCM Observer | QR roundtrip, same-origin `https://<host>` check, `source='host'` isolation for external reviews/comments | Stage 2 (V5) verified on real Tailscale + GitHub repo |
+| Desktop & Web UI | Offline Chrome checks at `1440×900` and `375×812` (only same-SHA CI turns test row green) | Real-device acceptance covers approval flows and settings |
+| PR Gate & Cross-Review | Exact-SHA push, full-range review, `REVIEWER_SYSTEM_PROMPT` untrusted-data boundary, one-shot token helper & policy preflight tests | Live-verified: `single_account` merges (including `403` on free-plan private repos and preflight refusal on protected branches), `strict` second-account merge, and `local_only` gates; `designated_merger` verified with fakes (live hand-merge pending) |
+| Phone Pairing & SCM Observer | QR roundtrip, same-origin `https://<host>` check, `source='host'` isolation for external reviews/comments | Verified on real Tailscale + GitHub repo |
 | Mesh Dispatch | Daemon tests for `worker_run` / `run_status`, token scoping, session-scoped `request_id` idempotency & concurrency cap | Single-process loopback only; two-machine run pending |
 | Local Memory | FTS5 search, candidate/verified states, 128-dim hashed byte-trigram vector fusion | No long-term real usage record yet |
 
