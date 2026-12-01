@@ -826,3 +826,7 @@ In both live repositories the Hub agent (Codex) could not open a gate itself: it
 - **The completion-sink test** proves the sink offers after a real settle, but not that the sink fires only once, because the offer request id already deduplicates (Task 2 tests review A1).
 - **Review nits:** Task 1 nits 1–7, Task 3 nits 1–6, and Task 2 review nits 1–3, all in `docs/superpowers/reviews/2026-12-01-batch5/`.
 - **`dsh`** still pushes its own branch and has no model flag; this is P2.
+
+## [detail, open] Batch 5 CI — `scm_events_route_to_the_owning_hub_and_wake_it` is flaky under load
+
+On the batch 5 branch head (`1994b4e`), native macOS CI failed once at `bins/polyclaved/src/hub_api/tests.rs:2260`: "hub-b has only its own event", left 2, right 1. A rerun of the failed job passed, and 15 local runs passed. The test waits until its own Hub's message is claimed, then counts the other Hub's messages, which by then may include that Hub's reply to its own event. The count should exclude replies: count only `source == "host"` messages, or wait for both Hubs before counting. No batch 5 change touches this path: the mock PR state is `open`, so `closed_unmerged` does not fire.
