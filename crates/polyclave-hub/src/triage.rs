@@ -73,17 +73,7 @@ impl Triage {
         mandate: Mandate,
         max: u32,
     ) -> Result<TicketIntent> {
-        self.explicit_inner(hub, message, title, mandate, max, false)
-    }
-    pub fn explicit_from_http(
-        &self,
-        hub: &str,
-        message: i64,
-        title: &str,
-        mandate: Mandate,
-        max: u32,
-    ) -> Result<TicketIntent> {
-        self.explicit_inner(hub, message, title, mandate, max, true)
+        self.explicit_inner(hub, message, title, mandate, max)
     }
     fn explicit_inner(
         &self,
@@ -92,7 +82,6 @@ impl Triage {
         title: &str,
         mandate: Mandate,
         max: u32,
-        from_http: bool,
     ) -> Result<TicketIntent> {
         if !(1..=20).contains(&max) {
             return Err(Error::Refused("max_runs must be between 1 and 20".into()));
@@ -100,22 +89,15 @@ impl Triage {
         if !mandate.valid() {
             return Err(Error::Refused("provide a valid ticket mandate".into()));
         }
-        let result = if from_http {
-            self.store
-                .hub_ticket_from_http(hub, message, title, json!(mandate), max)
-        } else {
-            self.store
-                .hub_ticket_precise(hub, message, title, json!(mandate), max)
-        };
+        let result = self
+            .store
+            .hub_ticket_precise(hub, message, title, json!(mandate), max);
         result.map_err(|err| match err {
             polyclave_store::Error::TicketMessageNotFound => {
                 Error::Refused("message not found in this session".into())
             }
             polyclave_store::Error::TicketMessageUsed => {
                 Error::Refused("this message already has a ticket".into())
-            }
-            polyclave_store::Error::BusyError => {
-                Error::Refused("stop the Hub turn before creating a ticket".into())
             }
             polyclave_store::Error::Invalid(_) => {
                 Error::Refused("provide a valid ticket title and mandate".into())

@@ -505,7 +505,7 @@ struct Ticket {
 async fn ticket(State(hub): State<Hub>, Path(id): Path<String>, Json(req): Json<Ticket>) -> Reply {
     let created = run_blocking(move || {
         hub.triage
-            .explicit_from_http(
+            .explicit(
                 &id,
                 req.message_id,
                 &req.title,
@@ -1101,13 +1101,17 @@ async fn run_pr_gate(
                 PrGatePrepError::Paused => {
                     HttpError(StatusCode::CONFLICT, "paused", "Host is globally paused")
                 }
-                PrGatePrepError::NotFound => map_hub_err(Error::Refused("run not found".into())),
+                PrGatePrepError::NotFound => {
+                    HttpError(StatusCode::NOT_FOUND, "not_found", "run not found")
+                }
                 PrGatePrepError::ScmUnconfigured => HttpError(
                     StatusCode::CONFLICT,
                     "scm_unconfigured",
                     "GitHub credentials are not configured",
                 ),
-                PrGatePrepError::Invalid(detail) => map_hub_err(Error::Refused(detail.to_owned())),
+                PrGatePrepError::Invalid(detail) => {
+                    HttpError(StatusCode::BAD_REQUEST, "invalid_request", detail)
+                }
                 PrGatePrepError::Internal => HttpError(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",

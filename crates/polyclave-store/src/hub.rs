@@ -525,17 +525,7 @@ impl Store {
         mandate: Value,
         max: u32,
     ) -> Result<TicketIntent> {
-        self.hub_ticket_inner(hub, source, title, mandate, max, false)
-    }
-    pub fn hub_ticket_from_http(
-        &self,
-        hub: &str,
-        source: i64,
-        title: &str,
-        mandate: Value,
-        max: u32,
-    ) -> Result<TicketIntent> {
-        self.hub_ticket_inner(hub, source, title, mandate, max, true)
+        self.hub_ticket_inner(hub, source, title, mandate, max)
     }
     fn hub_ticket_inner(
         &self,
@@ -544,7 +534,6 @@ impl Store {
         title: &str,
         mandate: Value,
         max: u32,
-        require_idle: bool,
     ) -> Result<TicketIntent> {
         if !(1..=20).contains(&max)
             || title.trim().is_empty()
@@ -557,7 +546,6 @@ impl Store {
         self.write(move|db|{
             let repo:String=db.query_row("SELECT s.repo_cwd FROM sessions s JOIN messages m ON m.session_id=s.id
                 WHERE s.id=?1 AND s.role='hub' AND m.id=?2 AND m.source='user'",params![hub,source],|r|r.get(0)).optional()?.ok_or(Error::TicketMessageNotFound)?;
-            if require_idle && db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running')", [&hub], |r| r.get::<_, bool>(0))? { return Err(Error::BusyError); }
             let existing:Option<(String,String,String,u32)>=db.query_row("SELECT id,title,mandate_json,max_runs FROM tickets WHERE basis_msg_id=?1",
                 [source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let data=mandate.to_string();

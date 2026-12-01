@@ -6674,26 +6674,6 @@ async fn ticket_and_gate_http_refusals_explain_the_cause() {
     let value: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(value["message"], "this message already has a ticket");
-    let claim = hub
-        .store
-        .hub_claim("hub", "fixture-host", &hub.boot)
-        .unwrap()
-        .unwrap();
-    hub.store.hub_authorize(claim.id, None).unwrap();
-    let response = app
-        .clone()
-        .oneshot(authed_post(
-            "/api/sessions/hub/tickets",
-            request(message, 1, "one"),
-        ))
-        .await
-        .unwrap();
-    let value: Value =
-        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(
-        value["message"],
-        "stop the Hub turn before creating a ticket"
-    );
     let response = app
         .oneshot(authed_post(
             &format!("/api/pr-gates/{run_id}/run"),
@@ -6701,7 +6681,7 @@ async fn ticket_and_gate_http_refusals_explain_the_cause() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let value: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(
