@@ -77,7 +77,7 @@ Do:
 
 ## Task 2 — Refusal reasons and test debt
 
-Commit `fix(hub): give the remaining refusals a reason and tighten batch 5 tests`.
+Commit `fix(hub): give the remaining refusals a reason, close tickets by hand, and tighten batch 5 tests`.
 
 Do:
 1. **Profile switch** (`crates/polyclave-store/src/hub.rs`, about line 744, and `POST /api/sessions/{id}/profile`):
@@ -91,7 +91,15 @@ Do:
 4. **Gate notices after a lost race** (batch 5 Task 2 nit 1, `crates/polyclave-hub/src/pr_gate.rs` about line 1552 and the scope-escalation notice about line 1419):
    - skip the "awaiting human approval" notice when the guarded write returned a different status.
    - Document the terminal early return on `begin_revise_round` and `await_human_approval` (`crates/polyclave-store/src/stage2.rs`, nit 2).
-5. **Tests:**
+5. **Close a Ticket by hand.** Today only the Hub's `create_or_update_ticket` tool can move a Ticket to `done` or `cancelled` (`bins/polyclaved/src/hub_api/tools.rs:497-503`). The host has no HTTP route for it, so finished Tickets stay `active` forever; on 2026-12-01 there were 20 of them.
+   - Add `POST /api/tickets/{id}/close` with body `{"status": "done" | "cancelled"}`, next to `/tickets/{id}/extend` (`bins/polyclaved/src/hub_api/http.rs:104`).
+   - Add a store method beside `extend_ticket_budget` (`crates/polyclave-store/src/hub.rs:484`) that moves `active`, `proposed` or `blocked_on_user` to the given status, and publishes the Ticket change the way `publish_ticket` does.
+   - Refusals, each with its reason:
+     - 409 "this ticket still has a pending or running run" while any Run under it is `pending` or `running`;
+     - 409 "this ticket is already <status>" when it is already `done` or `cancelled`;
+     - 404 "ticket not found".
+   - A closed Ticket refuses dispatch and `extend`, exactly as a `done` Ticket does today.
+6. **Tests:**
    - The batch 5 Task 1 nits:
      - (1) `gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional` also asserts the gate's `branch` is `polyclave/<runId>` and its title is the instruction's first line. This is an authorized strengthening of that test.
      - (2) an MCP `create_or_update_ticket` refusal comes back as an `isError` text.
@@ -103,10 +111,14 @@ Do:
 
      This is the one authorized change to that test.
    - Each new refusal text above.
+   - Ticket close:
+     - `done` and `cancelled` both succeed;
+     - each refusal returns its text;
+     - a closed Ticket refuses dispatch and `extend`.
 
 ## Task 3 — UI nits and README
 
-Commit `fix(ui): honest settings hints and profile refusals; docs: agy over acp`.
+Commit `fix(ui): honest settings hints, profile refusals and ticket close; docs: agy over acp`.
 
 Do:
 1. **Settings** (`apps/polyclave-app/ui/src/views/settings.ts`, batch 5 Task 3 nits 1, 2 and 4):
@@ -114,13 +126,17 @@ Do:
    - When `repoScmSettings()` fails, saving a repository asks for confirmation that it may overwrite an existing setting.
    - `tests/repo-scm-settings.mjs` asserts the "Saved; reload to refresh" path and the one-request-failed path.
 2. **Profile switch errors** show the server's text from Task 2 in the session's profile control.
-3. **README.md and README.en.md**, the same content in each:
+3. **Close a Ticket from the inspector.**
+   - In the Tickets list (`apps/polyclave-app/ui/src/views/inspector.ts:136-147`), an open Ticket with no pending or running Run gets a "Close" button that uses the Second Tap confirm row with Done and Cancel ticket choices.
+   - A refusal shows the server's text.
+   - Add a `DESIGN.md` entry and a browser test with `ok` lines at 1440 and 375.
+4. **README.md and README.en.md**, the same content in each:
    - the verification table gains these entries:
      - the agy Worker runs over ACP;
      - agy Hub sessions run over ACP with host tools only;
      - agy can review PR Gates.
    - a sandbox paragraph that states the sandbox decision above. Use the Task 4 result if it is merged first; otherwise write "agy's own sandbox, not yet verified for file writes".
-4. i18n in English and Simplified Chinese. The lead runs the hand check at 1440 and 375.
+5. i18n in English and Simplified Chinese. The lead runs the hand check at 1440 and 375.
 
 ## Task 4 — Live check (lead, on the host)
 
@@ -131,7 +147,8 @@ Do:
 3. **The agy sandbox.** Dispatch an agy Worker asked to write a file outside its worktree (`/tmp/polyclave-hc/batch6/outside.txt`) and in the repository's `.git`. Record whether each write is blocked.
    - If either succeeds, open a `direction` item in `PLAN-ISSUES.md` with the options: an external Seatbelt for agy, path filtering, or documenting it.
 4. **Refusals.** Check the profile switch refusal texts and a Ticket tool refusal live.
-5. **Record** the results in `HANDOFF.md`.
+5. **Close the stale Tickets.** Close the 20 Tickets left `active` from 11-30 to 12-01 (all of their Runs are finished) as `done` through the new route, and check that the inspector no longer offers Dispatch for them.
+6. **Record** the results in `HANDOFF.md`.
 
 ## Done means
 
