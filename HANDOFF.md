@@ -2243,3 +2243,12 @@ Live checks (lead, daemon built from this branch):
 - **Real batch work on agy:** batch 5's own Task 2 tests (`r6e0b06f3`) and README (`r8eb2d9d6`) were written by agy Workers, and two reviews ran on agy `claude-sonnet-5-5-medium`. All reached `done` through host staging and R1.
 
 Verified only with fakes: the bridge's resume replay suppression, the refusal of non-permission requests and the token scrubbing (fake `agy acp`), and every UI item (fake API). Task 5 (the Hub opening a gate by itself, and the designated merger end to end) follows the merge.
+
+### Batch 5, Task 5: live checks (lead, daemon built from `main` at `8e5b6a9`)
+
+- **Ticket refusal:** `max_runs: 24` gets 409 "max_runs must be between 1 and 20".
+- **The Hub opens a gate by itself:**
+  - Codex was over the workspace spend cap, so the free-plan scratch Hub session was switched to the `claude-cli` profile (`default` model). The first switch attempt, with a model id not in the profile's list, was refused with the generic "Not permitted in the current state". That is one more generic refusal to give a reason.
+  - Asked "Open the PR gate for run r5d1bed1c. Use only the run id", the Hub called `run_pr_gate` with just the Run id, and the host filled in the repository, branch, title and reviewer.
+  - Gate `g163c3af5` (single account) opened PR #2 on the scratch repository. Its Claude review approved, and the gate waits in `awaiting_human_approval`.
+- **Designated merger end to end: not run yet.** It needs the user to merge on GitHub as the second account.

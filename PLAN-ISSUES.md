@@ -830,3 +830,7 @@ In both live repositories the Hub agent (Codex) could not open a gate itself: it
 ## [detail, open] Batch 5 CI — `scm_events_route_to_the_owning_hub_and_wake_it` is flaky under load
 
 On the batch 5 branch head (`1994b4e`), native macOS CI failed once at `bins/polyclaved/src/hub_api/tests.rs:2260`: "hub-b has only its own event", left 2, right 1. A rerun of the failed job passed, and 15 local runs passed. The test waits until its own Hub's message is claimed, then counts the other Hub's messages, which by then may include that Hub's reply to its own event. The count should exclude replies: count only `source == "host"` messages, or wait for both Hubs before counting. No batch 5 change touches this path: the mock PR state is `open`, so `closed_unmerged` does not fire.
+
+## [detail, open] Batch 5 live check — switching a Hub profile with an unknown model gives no reason
+
+`POST /api/sessions/{id}/profile` with a model that is not in the profile's `models_json` returns 409 "Not permitted in the current state" (`hub_switch_profile` returns `ConflictError`). It should say "model <m> is not offered by profile <p>; choose one of …". A running turn (`BusyError`) should say "stop the Hub turn first".
