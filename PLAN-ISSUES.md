@@ -2,10 +2,20 @@
 
 ## [detail, resolved] 2026-12-01 batch 6A Task B1 — authorized `dsh` adapter test updates
 
-Lifting `Error::DshModelUnsupported` and passing `--patch <overlay>` in `dsh_worker` requires updating two existing tests in `crates/polyclave-adapters/tests/worker.rs` (authorized for Task B1 alongside `bins/polyclaved/src/hub_api/tests.rs:2444,2461` and `crates/polyclave-core/tests/worker.rs:1165`):
+Lifting `Error::DshModelUnsupported`, injecting MCP + model via `--patch`, and wiring host staging / CLI reviewer for `Vendor::Dsh` requires updating four existing tests (authorized for Task B1 in `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a.md:79` and this entry):
 
-- `worker_reasoning_effort_preserves_existing_arguments` (`crates/polyclave-adapters/tests/worker.rs:49-55,68-81`): replace the `Err(Error::DshModelUnsupported)` assertion for `model: Some("custom")` with verifying `dsh_worker` succeeds using `--patch <overlay>` (`agent-default-model` with `provider: deepseek-official`, `model: custom`), and remove the `dsh` overlay file between loop calls with the same `turn_id`.
-- `dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused` (`crates/polyclave-adapters/tests/worker.rs:832-897`) and helpers (`:764-814`, `REAL_DSH_HEADLESS_OPTIONS`, `STRICT_FAKE_DSH`): verify `dsh_worker(&ctx(Some("deepseek-v4")))` succeeds via `--patch <overlay>` without passing `--model` on the CLI, and teach the strict flag validator/fake to accept launcher option `--patch <file>` before headless app flags.
+- `worker_reasoning_effort_preserves_existing_arguments` (`crates/polyclave-adapters/tests/worker.rs:49-55,68-81`):
+  - **Old:** asserted `dsh_worker(&WorkerContext { model: Some("custom"), ..ctx })` returned `Err(Error::DshModelUnsupported)` and removed only `tmp/mcp-turn-21.json` between loop calls.
+  - **New:** asserts `dsh_worker(&WorkerContext { model: Some("custom"), ..ctx })` succeeds with `--profile headless --patch <overlay>` before `--json`, no `--model` in argv, overlay containing `agent-default-model` (`provider: deepseek-official`, `model: "custom"`) and `mcp-polyclave`; removes both `tmp/mcp-turn-21.json` and `tmp/dsh-patch-turn-21.yml` between loop calls.
+- `dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused` (`crates/polyclave-adapters/tests/worker.rs:832-897`) and helpers (`:764-814`, `REAL_DSH_HEADLESS_OPTIONS`, `STRICT_FAKE_DSH`):
+  - **Old:** asserted `dsh_worker(&ctx(Some("deepseek-v4")))` failed with `Err(Error::DshModelUnsupported)` and rejected `--patch` in `REAL_DSH_HEADLESS_OPTIONS` / `STRICT_FAKE_DSH`.
+  - **New:** accepts launcher option `--patch <file>` before headless app flags (still rejecting `--patch` after app flags and unknown `--model`), and verifies `dsh_worker(&ctx(Some("deepseek-v4")))` succeeds via `0600` `--patch <overlay>` without passing `--model` or the token on argv.
+- `an_agy_worker_gets_commit_and_stage_but_dsh_does_not` (`crates/polyclave-core/tests/worker.rs:1165`):
+  - **Old:** `(polyclave_proto::Vendor::Dsh, false)` (expected `commit_and_stage` absent from `tools/list`).
+  - **New:** `(polyclave_proto::Vendor::Dsh, true)` (host staging enabled for all four vendors).
+- `host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile` (`bins/polyclaved/src/hub_api/tests.rs:2433,2444,2461`):
+  - **Old:** asserted `host.check_available(&spec(Vendor::Dsh))` unconditionally failed with `Err(Error::Credential)` because `Dsh` had no one-shot CLI reviewer.
+  - **New:** asserts `Err(Error::Credential)` when `Dsh` has no resolving CLI/API profile (using `HostReviewerExecutor::with_cli_override` pointing at a missing binary so host `PATH` never causes flakiness) and asserts `Ok(())` when a `dsh` executable resolves.
 
 ## [detail, resolved] 2026-12-01 batch 6A Step B0 — dsh MCP injection, model overlay, permission preset, and JSONL stream
 

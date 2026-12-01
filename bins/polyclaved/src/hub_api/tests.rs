@@ -2430,17 +2430,16 @@ async fn pr_gate_refuses_a_hand_accepted_tip_that_r1_never_receipted() {
 #[tokio::test]
 async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
     let (dir, hub, _rx) = test_hub().await;
-    let host = HostReviewerExecutor {
-        store: hub.store.clone(),
-        state: dir.path().to_path_buf(),
-    };
+    let host = HostReviewerExecutor::new(hub.store.clone(), dir.path().to_path_buf())
+        .with_cli_override(Vendor::Dsh, dir.path().join("missing-dsh"));
     let spec = |vendor| ReviewerSpec {
         reasoning_effort: None,
         vendor,
         model: "m1".into(),
     };
-    // Agy and DeepSeek have no one-shot CLI reviewer, and the fixture's only API
-    // profile has no endpoint or keyring account, so neither resolves.
+    // Agy has no one-shot CLI reviewer and Dsh's CLI override is missing, and
+    // the fixture's only API profile has no endpoint or keyring account, so
+    // neither resolves.
     for vendor in [Vendor::Agy, Vendor::Dsh] {
         assert!(matches!(
             host.check_available(&spec(vendor)),
@@ -2459,6 +2458,26 @@ async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
         .unwrap();
     host.check_available(&spec(Vendor::Agy)).unwrap();
     assert!(host.check_available(&spec(Vendor::Dsh)).is_err());
+
+    // When a `dsh` executable resolves, Dsh becomes available as a one-shot CLI reviewer.
+    let fake_dsh = dir.path().join(if cfg!(windows) {
+        "fake-dsh.cmd"
+    } else {
+        "fake-dsh"
+    });
+    let script = if cfg!(windows) {
+        "@echo off\r\n"
+    } else {
+        "#!/bin/sh\nexit 0\n"
+    };
+    std::fs::write(&fake_dsh, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let host_with_dsh = host.with_cli_override(Vendor::Dsh, fake_dsh);
+    host_with_dsh.check_available(&spec(Vendor::Dsh)).unwrap();
     hub.close().await;
 }
 

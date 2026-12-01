@@ -1,7 +1,8 @@
 use polyclave_adapters::{
     agy_args, agy_worker, claude_args, claude_worker, codex_args, codex_worker, dsh_args,
-    dsh_worker, parse_agy, parse_claude, parse_codex, parse_dsh, prepare_isolated_home_from,
-    ClaudeIsolation, Error, WorkerContext,
+    dsh_args_with_patch, dsh_worker, parse_agy, parse_claude, parse_codex, parse_dsh,
+    prepare_isolated_home_from, render_dsh_patch_yaml, tmp_dsh_patch_path, vendor_capabilities,
+    ClaudeIsolation, Error, McpInjection, WorkerContext, ALL_VENDORS,
 };
 use polyclave_proto::{AgentEvent, Vendor};
 use std::ffi::OsString;
@@ -46,13 +47,26 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
         reasoning_effort: Some(ReasoningEffort::Max),
         thread: None,
     };
-    assert!(matches!(
-        dsh_worker(&WorkerContext {
-            model: Some("custom"),
-            ..ctx
-        }),
-        Err(Error::DshModelUnsupported)
-    ));
+    let dsh_custom = dsh_worker(&WorkerContext {
+        model: Some("custom"),
+        ..ctx
+    })
+    .unwrap();
+    let dsh_custom_strs: Vec<_> = dsh_custom
+        .args
+        .iter()
+        .map(|s| s.to_str().unwrap())
+        .collect();
+    assert!(!dsh_custom_strs.contains(&"--model"));
+    assert_eq!(&dsh_custom_strs[..3], ["--profile", "headless", "--patch"]);
+    let patch_path = tmp_dsh_patch_path(&state, 21);
+    assert_eq!(dsh_custom_strs[3], patch_path.to_str().unwrap());
+    let patch_yaml = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(patch_yaml.contains("id: agent-default-model"));
+    assert!(patch_yaml.contains("provider: deepseek-official"));
+    assert!(patch_yaml.contains("model: \"custom\""));
+    assert!(patch_yaml.contains("id: mcp-polyclave"));
+    std::fs::remove_file(&patch_path).unwrap();
     for (build, effort_flag) in [
         (
             codex_worker as fn(&WorkerContext<'_>) -> Result<_, Error>,
@@ -66,9 +80,12 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
         (dsh_worker, None),
     ] {
         let config = state.join("tmp/mcp-turn-21.json");
+        let dsh_patch = tmp_dsh_patch_path(&state, 21);
         let mut actual = build(&ctx).unwrap().args;
-        if config.exists() {
-            std::fs::remove_file(&config).unwrap();
+        for tmp_file in [&config, &dsh_patch] {
+            if tmp_file.exists() {
+                std::fs::remove_file(tmp_file).unwrap();
+            }
         }
         let expected = build(&WorkerContext {
             reasoning_effort: None,
@@ -76,8 +93,10 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
         })
         .unwrap()
         .args;
-        if config.exists() {
-            std::fs::remove_file(&config).unwrap();
+        for tmp_file in [&config, &dsh_patch] {
+            if tmp_file.exists() {
+                std::fs::remove_file(tmp_file).unwrap();
+            }
         }
         if let Some(flag) = effort_flag {
             let index = actual.windows(2).position(|pair| pair == flag).unwrap();
@@ -757,32 +776,42 @@ fn macos_seatbelt_isolation_allows_worktree_writes_and_blocks_outside_writes() {
 }
 
 /// Options of the real `dsh --profile headless`, taken from `dsh --help` and
-/// `dsh --profile headless --help` (launcher flag `--profile <name>`; app flags
-/// `--json`, `--session-id <id>`, `--permission-mode <preset>`,
-/// `--approval-policy <ask|never>`, `--add-dir <path>`, `-h`). Anything else is
-/// rejected, as the real CLI does. `true` means the option takes a value.
-const REAL_DSH_HEADLESS_OPTIONS: &[(&str, bool)] = &[
-    ("--profile", true),
-    ("--json", false),
-    ("--session-id", true),
-    ("--permission-mode", true),
-    ("--approval-policy", true),
-    ("--add-dir", true),
-    ("-h", false),
-    ("--help", false),
+/// `dsh --profile headless --help` (launcher flags `--profile <name>`,
+/// `--patch <path>`; app flags `--json`, `--session-id <id>`,
+/// `--permission-mode <preset>`, `--approval-policy <ask|never>`,
+/// `--add-dir <path>`, `-h`). Launcher options must precede app flags.
+const REAL_DSH_HEADLESS_OPTIONS: &[(&str, bool, bool)] = &[
+    ("--profile", true, true),
+    ("--patch", true, true),
+    ("--json", false, false),
+    ("--session-id", true, false),
+    ("--permission-mode", true, false),
+    ("--approval-policy", true, false),
+    ("--add-dir", true, false),
+    ("-h", false, false),
+    ("--help", false, false),
 ];
 
 fn assert_real_dsh_headless_flags(args: &[&str]) {
+    let mut app_started = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if *arg == "-" || !arg.starts_with('-') {
+            app_started = true;
             continue;
         }
-        let takes_value = REAL_DSH_HEADLESS_OPTIONS
+        let (_, takes_value, is_launcher) = *REAL_DSH_HEADLESS_OPTIONS
             .iter()
-            .find(|(name, _)| name == arg)
-            .unwrap_or_else(|| panic!("real dsh headless rejects unknown option {arg}"))
-            .1;
+            .find(|(name, _, _)| name == arg)
+            .unwrap_or_else(|| panic!("real dsh headless rejects unknown option {arg}"));
+        if is_launcher {
+            assert!(
+                !app_started,
+                "real dsh requires launcher option {arg} before headless app flags: {args:?}"
+            );
+        } else {
+            app_started = true;
+        }
         if takes_value {
             assert!(it.next().is_some(), "{arg} needs a value");
         }
@@ -790,27 +819,40 @@ fn assert_real_dsh_headless_flags(args: &[&str]) {
 }
 
 /// A fake `dsh` that accepts only the options the real `dsh --profile headless`
-/// accepts and exits non-zero on anything else, so an invented flag fails.
+/// accepts in their valid launcher-before-app order, checks `--patch` files
+/// exist, and exits non-zero on anything else.
 #[cfg(unix)]
 const STRICT_FAKE_DSH: &str = r#"#!/bin/sh
 profile=""
+app_started=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --profile|--session-id|--permission-mode|--add-dir)
+    --profile)
       [ $# -ge 2 ] || { echo "error: option '$1' argument missing" >&2; exit 1; }
-      [ "$1" = "--profile" ] && profile="$2"
+      [ "$app_started" -eq 0 ] || { echo "error: launcher option '$1' must precede app flags" >&2; exit 1; }
+      profile="$2"
+      shift 2 ;;
+    --patch)
+      [ $# -ge 2 ] || { echo "error: option '$1' argument missing" >&2; exit 1; }
+      [ "$app_started" -eq 0 ] || { echo "error: launcher option '$1' must precede app flags" >&2; exit 1; }
+      [ -f "$2" ] || { echo "error: patch file '$2' missing" >&2; exit 1; }
+      shift 2 ;;
+    --session-id|--permission-mode|--add-dir)
+      [ $# -ge 2 ] || { echo "error: option '$1' argument missing" >&2; exit 1; }
+      app_started=1
       shift 2 ;;
     --approval-policy)
+      [ $# -ge 2 ] || { echo "error: option '$1' argument missing" >&2; exit 1; }
       case "$2" in ask|never) ;; *) echo "error: option '--approval-policy' argument '$2' is invalid" >&2; exit 1 ;; esac
+      app_started=1
       shift 2 ;;
-    --json) shift ;;
-    -) shift ;;
+    --json|-) app_started=1; shift ;;
     -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
-    *) shift ;;
+    *) app_started=1; shift ;;
   esac
 done
 [ "$profile" = "headless" ] || { echo "error: --profile headless is required" >&2; exit 1; }
-echo '{"type":"turn.completed"}'
+echo '{"type":"final","sessionId":"dsh-strict-1","reason":"completed","text":"ok"}'
 "#;
 
 #[cfg(unix)]
@@ -865,35 +907,82 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
         thread: Some("dsh-session-9"),
     };
 
-    let refused = dsh_worker(&ctx(Some("deepseek-v4")));
-    assert!(matches!(refused, Err(Error::DshModelUnsupported)));
-    assert!(refused
-        .err()
-        .unwrap()
-        .to_string()
-        .contains("no way to choose a model"));
+    let with_model = dsh_worker(&ctx(Some("deepseek-v4"))).unwrap();
+    let model_strs: Vec<_> = with_model
+        .args
+        .iter()
+        .map(|s| s.to_str().unwrap())
+        .collect();
+    assert!(!model_strs.contains(&"--model"));
+    assert!(!model_strs.iter().any(|a| a.contains("fixture-turn-key")));
+    assert_eq!(
+        &model_strs[..4],
+        [
+            "--profile",
+            "headless",
+            "--patch",
+            tmp_dsh_patch_path(&state, 12).to_str().unwrap()
+        ]
+    );
+    assert!(with_model
+        .env
+        .iter()
+        .any(|(k, v)| k == "DSH_PERMISSION_MODE" && v == "workspace-write"));
+    assert_real_dsh_headless_flags(&model_strs);
 
-    let cmd = dsh_worker(&ctx(None)).unwrap();
-    let strs: Vec<_> = cmd.args.iter().map(|s| s.to_str().unwrap()).collect();
-    assert!(!strs.contains(&"--model"));
-    assert_real_dsh_headless_flags(&strs);
+    let patch_path = tmp_dsh_patch_path(&state, 12);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&patch_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let patch_body = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(patch_body.contains("- id: agent-default-model"));
+    assert!(patch_body.contains("provider: deepseek-official"));
+    assert!(patch_body.contains("model: \"deepseek-v4\""));
+    assert!(patch_body.contains("- insert:\n    - id: mcp-polyclave"));
+    assert!(patch_body.contains("name: '@deepseek-ai/dsh-mcp-client'"));
+    assert!(patch_body.contains("transport: streamable-http"));
+    assert!(patch_body.contains("serverName: polyclave"));
+    assert!(patch_body.contains("url: \"http://127.0.0.1:4310/mcp\""));
+    assert!(patch_body.contains("Authorization: \"Bearer fixture-turn-key\""));
+    assert!(patch_body.contains("startupTimeoutMs: 5000"));
+    assert!(patch_body.contains("failOnStartupError: true"));
 
     #[cfg(unix)]
     {
-        let ok = run_strict_fake_dsh(dir.path(), &cmd.args);
+        let ok = run_strict_fake_dsh(dir.path(), &with_model.args);
         assert!(
             ok.status.success(),
             "strict fake dsh rejected the worker args: {}",
             String::from_utf8_lossy(&ok.stderr)
         );
         // The strict fake must have teeth: the old `--model` argument fails.
-        let mut with_model = cmd.args.clone();
-        with_model.insert(with_model.len() - 1, "--model".into());
-        with_model.insert(with_model.len() - 1, "deepseek-v4".into());
-        let rejected = run_strict_fake_dsh(dir.path(), &with_model);
+        let mut invented_model = with_model.args.clone();
+        invented_model.insert(invented_model.len() - 1, "--model".into());
+        invented_model.insert(invented_model.len() - 1, "deepseek-v4".into());
+        let rejected = run_strict_fake_dsh(dir.path(), &invented_model);
         assert!(!rejected.status.success());
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("unknown option '--model'"));
+
+        // Passing `--patch` after headless app flags must also fail.
+        let bad_order = dsh_args(&[work.clone(), stage.clone()], Some("dsh-session-9"))
+            .into_iter()
+            .chain(["--patch".into(), patch_path.as_os_str().to_owned()])
+            .collect::<Vec<_>>();
+        let rejected_order = run_strict_fake_dsh(dir.path(), &bad_order);
+        assert!(!rejected_order.status.success());
     }
+
+    std::fs::remove_file(&patch_path).unwrap();
+    let cmd = dsh_worker(&ctx(None)).unwrap();
+    let strs: Vec<_> = cmd.args.iter().map(|s| s.to_str().unwrap()).collect();
+    assert!(!strs.contains(&"--model"));
+    assert_real_dsh_headless_flags(&strs);
+    let mcp_only_body = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(!mcp_only_body.contains("agent-default-model"));
+    assert!(mcp_only_body.contains("- insert:\n    - id: mcp-polyclave"));
 }
 #[cfg(target_os = "macos")]
 #[test]
@@ -1221,5 +1310,168 @@ fn claude_worker_seatbelt_allows_claude_uid_tmp_and_blocks_sibling_tmp() {
     assert!(
         !denied_out.status.success(),
         "expected sibling /private/tmp write to be blocked"
+    );
+}
+
+#[test]
+fn vendor_capabilities_matrix_covers_all_four_vendors() {
+    let expected = [
+        (
+            Vendor::Codex,
+            "codex",
+            "codex_cli",
+            true,
+            McpInjection::CodexCliConfig,
+            true,
+            false,
+        ),
+        (
+            Vendor::Claude,
+            "claude",
+            "claude_cli",
+            true,
+            McpInjection::ClaudeMcpConfigFile,
+            true,
+            true,
+        ),
+        (
+            Vendor::Agy,
+            "agy",
+            "agy_cli",
+            true,
+            McpInjection::AcpBridge,
+            false,
+            false,
+        ),
+        (
+            Vendor::Dsh,
+            "dsh",
+            "dsh_cli",
+            true,
+            McpInjection::DshPatchOverlay,
+            false,
+            false,
+        ),
+    ];
+    assert_eq!(ALL_VENDORS.len(), expected.len());
+    for (
+        vendor,
+        cli_name,
+        hub_provider_kind,
+        uses_host_staging,
+        mcp_injection,
+        supports_reasoning_effort,
+        requires_external_isolation,
+    ) in expected
+    {
+        assert!(ALL_VENDORS.contains(&vendor));
+        let cap = vendor_capabilities(vendor);
+        assert_eq!(cap.vendor, vendor);
+        assert_eq!(cap.cli_name, cli_name);
+        assert_eq!(cap.hub_provider_kind, hub_provider_kind);
+        assert_eq!(cap.uses_host_staging, uses_host_staging);
+        assert_eq!(cap.mcp_injection, mcp_injection);
+        assert_eq!(cap.supports_reasoning_effort, supports_reasoning_effort);
+        assert_eq!(cap.requires_external_isolation, requires_external_isolation);
+    }
+}
+
+#[test]
+fn dsh_patch_yaml_escapes_special_chars_and_rejects_control_chars() {
+    assert!(matches!(
+        render_dsh_patch_yaml(None, None),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        render_dsh_patch_yaml(None, Some("   ")),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        render_dsh_patch_yaml(None, Some("bad\nmodel")),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        render_dsh_patch_yaml(Some(("http://127.0.0.1:4310/mcp", "tok\r\n")), None),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        render_dsh_patch_yaml(Some(("", "tok")), None),
+        Err(Error::Invalid)
+    ));
+
+    let model_only = render_dsh_patch_yaml(None, Some("deepseek-\"v4\": pro")).unwrap();
+    assert!(model_only.contains("provider: deepseek-official"));
+    assert!(model_only.contains(r#"model: "deepseek-\"v4\": pro""#));
+    assert!(!model_only.contains("mcp-polyclave"));
+
+    let mcp_only =
+        render_dsh_patch_yaml(Some(("http://127.0.0.1:9999/mcp", "tok-\"1")), None).unwrap();
+    assert!(!mcp_only.contains("agent-default-model"));
+    assert!(mcp_only.contains("- insert:\n    - id: mcp-polyclave"));
+    assert!(mcp_only.contains(r#"Authorization: "Bearer tok-\"1""#));
+
+    let patched_args = dsh_args_with_patch(
+        Some(Path::new("/tmp/overlay.yml")),
+        &[PathBuf::from("wt")],
+        None,
+    );
+    let patched_strs: Vec<_> = patched_args.iter().map(|s| s.to_str().unwrap()).collect();
+    assert_eq!(
+        &patched_strs[..4],
+        ["--profile", "headless", "--patch", "/tmp/overlay.yml"]
+    );
+    assert_real_dsh_headless_flags(&patched_strs);
+}
+
+#[test]
+fn parse_dsh_handles_real_headless_json_events() {
+    assert_eq!(
+        parse_dsh(r#"{"type":"session","sessionId":"sess-42"}"#),
+        Some(AgentEvent::Session {
+            id: "sess-42".into()
+        })
+    );
+    assert_eq!(parse_dsh(r#"{"type":"session","sessionId":""}"#), None);
+    assert_eq!(
+        parse_dsh(r#"{"type":"status","status":"turn_start"}"#),
+        None
+    );
+    assert_eq!(
+        parse_dsh(r#"{"type":"thinking","text":"analyzing"}"#),
+        Some(AgentEvent::ReasoningDelta {
+            text: "analyzing".into()
+        })
+    );
+    assert_eq!(parse_dsh(r#"{"type":"thinking","text":""}"#), None);
+    assert_eq!(
+        parse_dsh(r#"{"type":"text","text":"answer"}"#),
+        Some(AgentEvent::TextDelta {
+            text: "answer".into()
+        })
+    );
+    assert_eq!(parse_dsh(r#"{"type":"text","text":""}"#), None);
+    assert_eq!(
+        parse_dsh(r#"{"type":"tool_call","name":"commit_and_stage"}"#),
+        None
+    );
+    assert_eq!(
+        parse_dsh(r#"{"type":"tool_result","name":"commit_and_stage"}"#),
+        None
+    );
+    assert_eq!(
+        parse_dsh(r#"{"type":"final","sessionId":"sess-42","reason":"completed","text":"done"}"#),
+        Some(AgentEvent::Finished { success: true })
+    );
+    assert_eq!(
+        parse_dsh(r#"{"type":"final","sessionId":"sess-42","reason":"error","text":"boom"}"#),
+        Some(AgentEvent::Finished { success: false })
+    );
+    assert_eq!(
+        parse_dsh(r#"{"type":"final","reason":"aborted"}"#),
+        Some(AgentEvent::Finished { success: false })
+    );
+    assert_eq!(
+        parse_dsh(r#"{"type":"error","message":"bad request"}"#),
+        Some(AgentEvent::Finished { success: false })
     );
 }

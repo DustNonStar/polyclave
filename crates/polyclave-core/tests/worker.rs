@@ -1162,7 +1162,7 @@ async fn an_agy_worker_gets_commit_and_stage_but_dsh_does_not() {
 
     for (vendor, expected) in [
         (polyclave_proto::Vendor::Agy, true),
-        (polyclave_proto::Vendor::Dsh, false),
+        (polyclave_proto::Vendor::Dsh, true),
     ] {
         let (_tmp, manager, mut request) = repository();
         request.vendor = vendor;
@@ -1213,4 +1213,234 @@ async fn an_agy_worker_gets_commit_and_stage_but_dsh_does_not() {
         assert!(names.iter().any(|n| n == "submit_result"));
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn all_four_vendors_host_staging_and_mcp_can_stage_matrix() {
+    use serde_json::json;
+    use std::io::Write;
+
+    for vendor in polyclave_adapters::ALL_VENDORS {
+        assert!(
+            polyclave_core::runs::uses_host_staging(vendor),
+            "expected uses_host_staging=true for {vendor:?}"
+        );
+        let (_tmp, manager, mut request) = repository();
+        request.vendor = vendor;
+        let (run, _) = manager.accept(request).unwrap();
+        let work = manager.begin(&run.id, TurnMode::Start).unwrap();
+        let (host, key) = ("matrix-host", "matrix-fixture-token");
+        let rid = run.id.clone();
+        let worker = run.worker_session_id.clone();
+        let attempt = work.attempt.id;
+        manager
+            .store
+            .write(move |db| {
+                db.execute("UPDATE attempts SET status='running' WHERE id=?1", [attempt])?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(1,?1,?2,?3,'start','running','authorized',?4,'boot',?5,'now')",
+                    rusqlite::params![worker, rid, attempt, host, key],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (addr, server) = Mcp::new(manager.store.clone(), host, Arc::new(manager.clone()))
+            .listen()
+            .await
+            .unwrap();
+        let names = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let body =
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string();
+            write!(
+                stream,
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let value: serde_json::Value = serde_json::from_str(body).unwrap();
+            value["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        assert!(
+            names.iter().any(|n| n == "commit_and_stage"),
+            "{vendor:?}: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "submit_result"),
+            "{vendor:?}: {names:?}"
+        );
+        server.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dsh_worker_end_to_end_stages_and_submits_with_strict_fake() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = fixture().await;
+    let fake_dsh = f._temp.path().join("strict-e2e-dsh");
+    let script = r#"#!/usr/bin/env python3
+import json, os, re, stat, sys, urllib.request
+
+argv = sys.argv[1:]
+assert argv[:3] == ["--profile", "headless", "--patch"], argv
+patch_path = argv[3]
+assert "--model" not in argv, argv
+rest = argv[4:]
+assert rest[:5] == ["--json", "--permission-mode", "workspace-write", "--approval-policy", "never"], rest
+assert rest[-1] == "-", rest
+assert "--add-dir" in rest, rest
+
+assert os.environ.get("DSH_PERMISSION_MODE") == "workspace-write", os.environ
+assert os.environ.get("DSH_HOME", "").endswith("isolated-homes/dsh"), os.environ
+assert stat.S_IMODE(os.stat(patch_path).st_mode) == 0o600
+
+patch_text = open(patch_path, "r", encoding="utf-8").read()
+assert "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: \"deepseek-reasoner\"" in patch_text, patch_text
+assert "- insert:\n    - id: mcp-polyclave\n      name: '@deepseek-ai/dsh-mcp-client'" in patch_text, patch_text
+
+url = json.loads(re.search(r'^\s+url:\s+(".*")$', patch_text, re.M).group(1))
+auth = json.loads(re.search(r'^\s+Authorization:\s+(".*")$', patch_text, re.M).group(1))
+assert auth.startswith("Bearer "), auth
+token = auth[len("Bearer "):]
+assert token not in " ".join(argv), argv
+
+prompt = sys.stdin.read()
+run_id = next(l[len("Run: "):] for l in prompt.splitlines() if l.startswith("Run: "))
+branch = next(l[len("Attempt branch: "):] for l in prompt.splitlines() if l.startswith("Attempt branch: "))
+assert "commit_and_stage" in prompt, prompt
+
+def rpc(name, arguments):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}).encode(),
+        headers={"Authorization": auth, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req) as resp:
+        assert resp.status == 200
+        return json.loads(resp.read().decode())
+
+print(json.dumps({"type": "session", "sessionId": "dsh-e2e-thread"}), flush=True)
+print(json.dumps({"type": "status", "status": "turn_start"}), flush=True)
+print(json.dumps({"type": "thinking", "text": "planning dsh edit"}), flush=True)
+print(json.dumps({"type": "text", "text": "leaked " + token}), flush=True)
+
+with open("allowed.txt", "w", encoding="utf-8") as fh:
+    fh.write("dsh staged change\n")
+
+staged = rpc("commit_and_stage", {"message": "dsh host stage", "paths": ["allowed.txt"]})
+assert staged["result"]["isError"] is False, staged
+sha = staged["result"]["structuredContent"]["sha"]
+
+receipt = rpc("submit_result", {"run_id": run_id, "branch": branch, "sha": sha, "tests": "cargo test dsh", "tests_status": "passed"})
+assert receipt["result"]["isError"] is False, receipt
+
+print(json.dumps({"type": "text", "text": "staged ok"}), flush=True)
+print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": "completed", "text": "staged ok"}), flush=True)
+"#;
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.runner = f.runner.clone().with_dsh(fake_dsh);
+
+    let msg = f
+        .manager
+        .store
+        .hub_enqueue("hub", "m-dsh", "stage allowed.txt")
+        .unwrap();
+    let ticket = f
+        .manager
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "DSH staging scope",
+            json!({
+                "goal": "edit allowed.txt",
+                "allowed_paths": ["allowed.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": []
+            }),
+            2,
+        )
+        .unwrap();
+
+    let mut req = f.request.clone();
+    req.request_id = "dsh-e2e-r1".into();
+    req.vendor = polyclave_proto::Vendor::Dsh;
+    req.model = Some("deepseek-reasoner".into());
+    req.instructions = "edit allowed.txt".into();
+    req.ticket_id = Some(ticket.id);
+    let (admitted, _) = f.manager.accept(req).unwrap();
+    let job = f
+        .runner
+        .schedule(&admitted.id, TurnMode::Start, "edit allowed.txt".into())
+        .unwrap();
+    let result = finished(job).await;
+    assert_eq!(result.status, RunStatus::Done, "{result:?}");
+
+    let mirror: String = f
+        .manager
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT mirror_remote FROM runs WHERE id=?1",
+                [&result.id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let tip = git(
+        std::path::Path::new(&mirror),
+        &["rev-parse", &format!("refs/heads/agent/{}/a1", result.id)],
+    );
+    assert_eq!(result.result_sha.as_deref(), Some(tip.as_str()));
+    assert_eq!(
+        git(
+            std::path::Path::new(&mirror),
+            &["show", &format!("{tip}:allowed.txt")]
+        ),
+        "dsh staged change"
+    );
+    let events = f.events.lock().unwrap();
+    assert!(events.contains(&AgentEvent::Session {
+        id: "dsh-e2e-thread".into()
+    }));
+    assert!(events.contains(&AgentEvent::ReasoningDelta {
+        text: "planning dsh edit".into()
+    }));
+    assert!(events.contains(&AgentEvent::TextDelta {
+        text: "staged ok".into()
+    }));
+    assert!(!events.iter().any(|ev| match ev {
+        AgentEvent::TextDelta { text } | AgentEvent::ReasoningDelta { text } => {
+            text.contains("leaked ")
+        }
+        _ => false,
+    }));
+    drop(events);
+    assert!(f
+        ._temp
+        .path()
+        .join("state/tmp")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(f._temp.path().join("state/isolated-homes/dsh").is_dir());
 }

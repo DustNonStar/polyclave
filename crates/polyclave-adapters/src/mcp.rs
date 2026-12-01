@@ -463,18 +463,26 @@ pub fn memory_tool_result(
 
 fn active(db: &Connection, token: &str, host: &str) -> Result<Option<ActiveTurn>> {
     Ok(db.query_row(
-        "SELECT t.id,t.mode,a.id,r.id,r.repo_cwd,a.branch,r.mirror_remote,r.base_sha,a.attempt_no,
-                COALESCE(r.vendor IN ('codex','claude','agy') AND t.mode IN ('start','retry','correction','worker_chat'),0)
+        "SELECT t.id,t.mode,a.id,r.id,r.repo_cwd,a.branch,r.mirror_remote,r.base_sha,a.attempt_no,r.vendor
          FROM turns t LEFT JOIN runs r ON r.id=t.run_id LEFT JOIN attempts a ON a.id=t.attempt_id AND a.run_id=r.id
          WHERE t.mcp_token=?1 AND t.host_instance_id=?2 AND t.status='running' AND t.phase='authorized' AND t.mcp_revoked=0
            AND (t.run_id IS NULL OR (a.attempt_no=r.current_attempt AND a.status NOT IN ('superseded','cancelled')
                                     AND r.status NOT IN ('done','failed')))",
         [token,host], |r| {
+            let mode: String = r.get(1)?;
+            let vendor: Option<String> = r.get(9)?;
+            let can_stage = vendor
+                .as_deref()
+                .and_then(|v| polyclave_store::decode_enum::<polyclave_proto::Vendor>(v).ok())
+                .is_some_and(|v| {
+                    crate::vendor_capabilities(v).uses_host_staging
+                        && matches!(mode.as_str(), "start" | "retry" | "correction" | "worker_chat")
+                });
             let attempt=match r.get::<_,Option<i64>>(2)? {
                 Some(id)=>Some(AttemptScope{id,run:r.get(3)?,repo:r.get(4)?,branch:r.get(5)?,mirror:r.get(6)?,base:r.get(7)?,number:r.get(8)?}),
                 None=>None,
             };
-            Ok(ActiveTurn{id:r.get(0)?,mode:r.get(1)?,attempt,can_stage:r.get(9)?})
+            Ok(ActiveTurn{id:r.get(0)?,mode,attempt,can_stage})
         }
     ).optional()?)
 }

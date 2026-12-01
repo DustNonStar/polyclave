@@ -173,19 +173,17 @@ fn args_with_effort(
             a
         }
         Vendor::Dsh => {
-            let mut a = [
-                "--profile",
-                "headless",
-                "--json",
-                "--permission-mode",
-                "read-only",
-                "--approval-policy",
-                "never",
-            ]
-            .map(OsString::from)
-            .to_vec();
-            // The real `dsh --profile headless` has no model flag; `execute`
-            // refuses a non-default model for dsh before spawning.
+            let mut a = vec![
+                "--profile".into(),
+                "headless".into(),
+                "--patch".into(),
+                config.into(),
+                "--json".into(),
+                "--permission-mode".into(),
+                "read-only".into(),
+                "--approval-policy".into(),
+                "never".into(),
+            ];
             if let Some(t) = thread {
                 a.extend(["--session-id".into(), t.into()]);
             }
@@ -431,10 +429,6 @@ impl CliTransport for SupervisedCli {
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::CancelledBeforeStart);
         }
-        if self.vendor == Vendor::Dsh && claim.model != "default" {
-            // `dsh headless` cannot choose a model; refuse rather than run another one.
-            return Err(Error::Profile);
-        }
         let url = reqwest::Url::parse(&self.mcp_url).map_err(|_| Error::NotStarted)?;
         if url.scheme() != "http"
             || url.host_str() != Some("127.0.0.1")
@@ -454,7 +448,11 @@ impl CliTransport for SupervisedCli {
         if scratch.starts_with(&repo) || repo.starts_with(&scratch) {
             return Err(Error::NotStarted);
         }
-        let config = self.tmp.join(format!("mcp-turn-{}.json", claim.id));
+        let config = if self.vendor == Vendor::Dsh {
+            self.tmp.join(format!("dsh-patch-turn-{}.yml", claim.id))
+        } else {
+            self.tmp.join(format!("mcp-turn-{}.json", claim.id))
+        };
         let marker = self.tmp.join(format!("turn-{}.released", claim.id));
         let cleanup = Cleanup::new(config.clone());
         if matches!(self.vendor, Vendor::Claude | Vendor::Agy) {
@@ -465,6 +463,16 @@ impl CliTransport for SupervisedCli {
                 &serde_json::to_vec(&data).map_err(|_| Error::NotStarted)?,
             )
             .map_err(|_| Error::NotStarted)?;
+        } else if self.vendor == Vendor::Dsh {
+            let model = (!claim.model.trim().is_empty() && claim.model.trim() != "default")
+                .then_some(claim.model.trim());
+            let yaml = polyclave_adapters::render_dsh_patch_yaml(
+                Some((&self.mcp_url, claim.turn_credential())),
+                model,
+            )
+            .map_err(|_| Error::Profile)?;
+            polyclave_os::write_private_file(&config, yaml.as_bytes())
+                .map_err(|_| Error::NotStarted)?;
         }
         let mut env = polyclave_adapters::base_environment();
         let mut secrets = vec![claim.turn_credential().to_owned()];
@@ -496,6 +504,7 @@ impl CliTransport for SupervisedCli {
             }
             Vendor::Dsh => {
                 env.push(("DSH_HOME".into(), self.home.clone().into_os_string()));
+                env.push(("DSH_PERMISSION_MODE".into(), "read-only".into()));
                 env.push(("POLYCLAVE_MCP_TOKEN".into(), claim.turn_credential().into()));
             }
         }
@@ -588,12 +597,14 @@ impl CliTransport for SupervisedCli {
                 continue;
             }
             let mut is_assistant_line = false;
+            let mut dsh_final_session: Option<String> = None;
+            let mut dsh_final_text: Option<String> = None;
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 if v["type"] == "error"
-                    && matches!(
+                    && (matches!(
                         v["code"].as_str(),
                         Some("session_not_found" | "thread_not_found")
-                    )
+                    ) || v["message"].as_str().is_some_and(is_missing_thread_text))
                 {
                     refused_thread = true;
                 }
@@ -603,15 +614,41 @@ impl CliTransport for SupervisedCli {
                         refused_thread = true;
                     }
                 }
+                if self.vendor == Vendor::Dsh
+                    && v["type"] == "final"
+                    && v["text"].as_str().is_some_and(is_missing_thread_text)
+                {
+                    refused_thread = true;
+                }
                 if v["type"] == "stream_event" {
                     saw_stream_delta = true;
                 }
                 is_assistant_line = v["type"] == "assistant";
                 if matches!(
                     v["type"].as_str(),
-                    Some("item.started" | "item.completed" | "assistant" | "stream_event")
+                    Some(
+                        "item.started"
+                            | "item.completed"
+                            | "assistant"
+                            | "stream_event"
+                            | "thinking"
+                            | "text"
+                            | "tool_call"
+                            | "tool_result"
+                    )
                 ) {
                     saw_activity = true;
+                }
+                if self.vendor == Vendor::Dsh && v["type"] == "final" {
+                    dsh_final_session = v["sessionId"]
+                        .as_str()
+                        .or_else(|| v["session_id"].as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    dsh_final_text = v["text"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
                 }
                 if v["type"] == "result"
                     && !v["is_error"].as_bool().unwrap_or(false)
@@ -622,7 +659,10 @@ impl CliTransport for SupervisedCli {
                         let _ = events.send(ProviderEvent::Text(text.to_owned()));
                     }
                 }
-                if matches!(v["type"].as_str(), Some("result" | "turn.completed")) {
+                if matches!(
+                    v["type"].as_str(),
+                    Some("result" | "turn.completed" | "final")
+                ) {
                     if let Some(usage) = extract_cli_usage(&v) {
                         result.usage = Some(usage);
                     }
@@ -654,7 +694,33 @@ impl CliTransport for SupervisedCli {
                     result.reasoning.push_str(&text);
                     let _ = events.send(ProviderEvent::Reasoning(text));
                 }
-                Some(AgentEvent::Finished { success }) => done = success,
+                Some(AgentEvent::Finished { success }) => {
+                    done = success;
+                    if success {
+                        if result.native_thread.is_none() {
+                            if let Some(id) = dsh_final_session {
+                                if id.len() > 128 {
+                                    return Err(Error::Protocol);
+                                }
+                                self.store
+                                    .hub_record_handle(
+                                        &claim.session,
+                                        &claim.profile,
+                                        claim.id,
+                                        &id,
+                                    )
+                                    .map_err(|_| Error::Store)?;
+                                result.native_thread = Some(id);
+                            }
+                        }
+                        if result.text.is_empty() {
+                            if let Some(text) = dsh_final_text {
+                                result.text.push_str(&text);
+                                let _ = events.send(ProviderEvent::Text(text));
+                            }
+                        }
+                    }
+                }
                 _ => (),
             }
         }
@@ -692,6 +758,8 @@ impl CliTransport for SupervisedCli {
     }
     fn terminal(&self, turn: i64) {
         let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
+        let _ = std::fs::remove_file(self.tmp.join(format!("dsh-patch-turn-{turn}.yml")));
+        let _ = std::fs::remove_file(self.tmp.join(format!("mcp-turn-{turn}.json")));
     }
 }
 const CLI_TIMEOUT: Duration = Duration::from_secs(600);
@@ -953,6 +1021,22 @@ mod tests {
         // The real `dsh --profile headless --help` lists no model flag.
         assert!(!dsh.iter().any(|a| a == "--model" || a == "deepseek-chat"));
         assert_eq!(dsh.last().unwrap(), "-");
+
+        let dsh_strs: Vec<_> = dsh.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            &dsh_strs[..9],
+            [
+                "--profile",
+                "headless",
+                "--patch",
+                "unused.json",
+                "--json",
+                "--permission-mode",
+                "read-only",
+                "--approval-policy",
+                "never",
+            ]
+        );
     }
 }
 
