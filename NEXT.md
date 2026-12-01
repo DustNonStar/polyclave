@@ -1,16 +1,17 @@
-# Next job: batch 6 — agy everywhere over ACP, refusal and test debt, merge modes, Ticket closing, UI nits
+# Next job: batch 6A — full vendor integration (`agy`, `dsh`) and external lead stdio MCP
 
-The work list is `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`. Batch 5 is closed and live-checked, including the designated merger end to end; see the last sections of `HANDOFF.md`.
+The work list is `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a.md`. Batch 5 is closed and live-checked; original batch 6 Tasks 2–4 (refusal reasons, manual Ticket close, per-repository merge modes, UI & README) are deferred to **batch 6B** (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`) so they can run on the new 4-vendor + external-lead MCP workflow.
 
-1. Task 1: Hub sessions and PR Gate reviews run on agy over the ACP bridge (permission policies per mode, no token on disk), plus the bridge review leftovers.
-2. Task 2: the remaining refusals get reasons (profile switch, ticket tool), one Ticket budget constant, a route to close a Ticket by hand, gate notices after a lost race, and the batch 5 test debt (flaky SCM routing test, completion sink count).
-3. Task 3: per-repository merge modes (human, direct, by risk) with a safety floor and new risk rules, and Tickets that close themselves after the merge (spec decision 18).
-4. Task 4: settings hints that do not guess, profile switch errors, a Ticket close button and the merge mode choice in the UI; README for agy over ACP, the sandbox decision and merge modes.
-5. Task 5: a live check by the lead (agy Hub, agy reviewer, agy sandbox writes, the three merge modes, closing the 20 stale Tickets).
+1. Task A (from Batch 6 Task 1): Hub sessions and PR Gate reviews run on `agy` over the ACP bridge (permission policies per mode, no token on disk), plus bridge review leftovers.
+2. Task B: isolated live probe for `dsh` (Step B0), then full `dsh` Worker (host staging + MCP injection + model selection), Hub, and PR Gate Reviewer integration (Task B1).
+3. Task C: local stdio MCP server (`polyclaved mcp-lead`) so Gemini App and other external lead clients can orchestrate Polyclave directly (including `wait_runs`).
+4. Task D: live check by the lead (`agy` Hub/Reviewer/sandbox, `dsh` canary/R1/Reviewer, Gemini App via `polyclaved mcp-lead`).
 
 Dispatch order:
-- Tasks 1 and 2 run in parallel from `main`.
-- Task 3 runs after Task 2 is merged.
-- Task 4 runs after Tasks 1–3 are merged.
+- Task A, Task C, and Step B0 (`dsh` probe) run in parallel from `main`.
+- Task B1 runs after Step B0 locks `dsh`'s MCP and model config keys.
+- Task D runs after Tasks A–C are merged and the daemon is rebuilt.
 
-Workers: Polyclave Runs (`codex` / `gpt-6.1-terra` / `medium`). Reviewer: `agy` / `claude-sonnet-5-5-medium` / `medium`.
+Models (user, 2026-12-01):
+- Workers: `agy` / Orchestrator Neon / `medium` (must run 5-question adversarial self-review before committing).
+- Reviewers: `codex` / `gpt-6.1-terra` / `medium` (fallback: `claude` / `claude-sonnet-5-5` / `medium` if Codex hits spend cap).
