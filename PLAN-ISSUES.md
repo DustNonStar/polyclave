@@ -856,3 +856,75 @@ On the batch 5 branch head (`1994b4e`), native macOS CI failed once at `bins/pol
    - **B. Read-only "open in vendor app" link.** No export. The Run page shows the native session id and its path in the isolated home. This is cheap, but the user's own apps still do not list the Runs.
    - **C. Leave it.** Polyclave's own UI is the place to read Runs.
 4. **Recommendation.** A, scheduled after batch 6, starting with Codex. The user asked for it, and the plan already describes the safety rules. Needs the user's go-ahead because it writes outside Polyclave's state directory.
+
+## [direction, open] Polyclave's own development bypasses the Hub and the PR Gate
+
+1. **What happened.** From 11-30 to 12-01 (P0 batches 1–5 and the agy adapter), the lead role was an external agent (Claude Code) calling the HTTP API. It created Tickets and dispatched Runs. Each review was a separate review Run, and the lead relayed review findings to fix Runs by hand. Results were merged through `dot/*` branches, GitHub CI and a manual fast-forward. Polyclave's own Hub only ran during live checks. Its PR Gate (review, revise round, approval, merge) was never used for Polyclave's own changes.
+2. **Why, and what it exposes.**
+   - The external lead was faster to start, and the gate's GitHub path needs a PR per Task.
+   - So the two paths the product is built around have the least real use: the Hub driving a Ticket on its own, and the gate's review–revise–approve loop.
+   - The bugs found in live checks (the Hub asking for a branch, generic refusals, Tickets never closing) all sat on exactly those paths.
+3. **Options.**
+   - **A.** From batch 7, run at least one Task per batch fully inside Polyclave: the Hub plans and dispatches it, a gate reviews and revises it, and the person approves it. The external lead only observes and records friction.
+   - **B.** Move all development onto the Hub and PR Gate at once. This gives the most coverage, but every friction then blocks real work.
+   - **C.** Keep the external lead, and test the Hub and the gate only in live checks.
+4. **Recommendation.** A. It tests the core paths with real work, without betting the whole batch on them.
+
+## [direction, open] The lead's job runs outside Polyclave
+
+1. **What happened.** Planning, splitting Tasks, ordering parallel work, relaying review findings into fix Runs, running gates and merging are all done by the external lead from its own context. `scripts/lead/README.md` now writes the procedure down. Polyclave itself does not hold that procedure, so it does not survive a change of lead without that file.
+2. **Why, and what it exposes.** The spec makes the Hub the lead (decisions 5 and 6). In practice the Hub has no tool to:
+   - read a work list;
+   - split it into Runs;
+   - chain a review into a fix round outside a PR Gate;
+   - wait on a set of Runs.
+3. **Options.**
+   - **A.** Give the Hub those tools step by step: a `wait_runs` tool, "dispatch a review of Run X" and "dispatch a fix from review Y". Then the Hub can run a batch the way `scripts/lead/README.md` describes.
+   - **B.** Keep the lead external, and make the HTTP API friendlier for it: completion notifications, and a batch dispatch call.
+   - **C.** Keep it as it is.
+4. **Recommendation.** A, starting with the waiting and the review-to-fix chaining. B's notifications are useful either way; see the waiting item below.
+
+## [detail, open] Workers cannot run the full gates, so the lead runs them by hand
+
+Inside the Worker sandbox there is no `node_modules`, no loopback binding and no identity read, so Workers run only `fmt` and `clippy`. For every Run, the lead runs `scripts/lead/gate.sh` on the host and then accepts the result by hand. `host_run` exists only as a test-result source (`crates/polyclave-store/src/test_results.rs`); nothing runs it.
+
+**Proposed fix:**
+- When a Run reaches `done`, the host runs the configured gate commands in a fresh worktree at the exact `result_sha` and records them as `host_run` results.
+- A failure goes back to the Worker as a correction, with the failing output.
+- The commands come from a per-repository setting.
+
+## [detail, open] Ticket `allowed_paths` are copied by hand and go wrong
+
+The lead types `allowed_paths` from the work list into each Ticket, and it went wrong three times:
+- the wrong Ticket gave no test paths;
+- batch 4 left out `DESIGN.md`;
+- a live check asked for a README edit under a notes-only Ticket.
+
+Each time a Worker was refused and the Run had to be dispatched again.
+
+**Proposed fix:**
+- Work lists carry a machine-readable header with the Ticket's `allowed_paths` and its authorized test changes, and the Ticket is created from it.
+- At dispatch time, the host warns when the instructions name a path outside the Ticket.
+
+## [detail, open] Splitting Tasks and ordering parallel work are done by hand
+
+- Codex stopped part-way on large Tasks. The temp dir fix helped, but the lead still pre-splits Tasks (1a/1b, 2a/2b).
+- When two Tasks touch the same file (`pr_gate.rs`), the lead orders them by hand to avoid conflicts.
+
+**Proposed fix:** at dispatch, the host shows which files the open Runs on the same repository have touched. A Run whose Ticket paths overlap another running Run's changes gets a warning, or is queued behind it.
+
+## [detail, open] Worker commits carry a placeholder author
+
+`commit_and_stage` commits as `worker@example.invalid` (`crates/polyclave-core/src/stage.rs:204`). That address fails `scripts/privacy-scan.sh`, so every merge needs `git rebase --exec 'git commit --amend --reset-author'`. `docs/LESSONS.md` lesson 19 proposed using the repository's own `user.name` and `user.email`, with the `Run-Id` trailer marking Worker output. It is not done.
+
+**Proposed fix:** take the author from the repository's git config. If it is not set, refuse with a reason instead of using a placeholder.
+
+## [detail, open] An external lead can only poll for Run completion
+
+The host does not notify anyone outside the Hub when a Run finishes, so the lead polls. One polling loop silently ran for hours: zsh does not split `$left`, so it queried a joined id that never resolves.
+
+**Proposed fix:**
+- a long-poll endpoint, `GET /api/runs/wait?ids=…&timeout=…`, that returns as soon as any listed Run leaves `pending` or `running`;
+- or a completion entry on the existing SSE stream that a script can follow.
+
+The same call could back a Hub `wait_runs` tool.

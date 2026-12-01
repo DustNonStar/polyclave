@@ -2298,3 +2298,16 @@ The lead role passes from Claude to Gemini because Claude's quota is nearly used
 1. Read `scripts/lead/README.md`, then `NEXT.md` and the batch 6 work list.
 2. Build, sign and start the daemon.
 3. Ask the user before dispatching batch 6. The last answer was "later".
+
+**Addendum (same day): workflow problems.** The user asked for a review of the workflow problems in this period: the agents' interaction and Polyclave's own flow. Seven are still open; they are recorded at the end of `PLAN-ISSUES.md`.
+- **Two direction items:**
+  - the Hub and the PR Gate are bypassed in Polyclave's own development;
+  - the lead's job runs outside Polyclave.
+- **Five detail items:**
+  - Workers cannot run the full gates;
+  - Ticket paths are copied by hand;
+  - Tasks are split and ordered by hand;
+  - Worker commits carry a placeholder author;
+  - an external lead can only poll.
+
+The lessons behind them are `docs/LESSONS.md` 27–30. They are not in batch 6. Ask the user which of them go into batch 7.
