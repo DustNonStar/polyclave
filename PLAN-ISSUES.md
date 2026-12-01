@@ -1,5 +1,12 @@
 # Plan issues
 
+## [detail, resolved] 2026-12-01 batch 6A Task B1 — authorized `dsh` adapter test updates
+
+Lifting `Error::DshModelUnsupported` and passing `--patch <overlay>` in `dsh_worker` requires updating two existing tests in `crates/polyclave-adapters/tests/worker.rs` (authorized for Task B1 alongside `bins/polyclaved/src/hub_api/tests.rs:2444,2461` and `crates/polyclave-core/tests/worker.rs:1165`):
+
+- `worker_reasoning_effort_preserves_existing_arguments` (`crates/polyclave-adapters/tests/worker.rs:49-55,68-81`): replace the `Err(Error::DshModelUnsupported)` assertion for `model: Some("custom")` with verifying `dsh_worker` succeeds using `--patch <overlay>` (`agent-default-model` with `provider: deepseek-official`, `model: custom`), and remove the `dsh` overlay file between loop calls with the same `turn_id`.
+- `dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused` (`crates/polyclave-adapters/tests/worker.rs:832-897`) and helpers (`:764-814`, `REAL_DSH_HEADLESS_OPTIONS`, `STRICT_FAKE_DSH`): verify `dsh_worker(&ctx(Some("deepseek-v4")))` succeeds via `--patch <overlay>` without passing `--model` on the CLI, and teach the strict flag validator/fake to accept launcher option `--patch <file>` before headless app flags.
+
 ## [detail, resolved] 2026-12-01 batch 6A Step B0 — dsh MCP injection, model overlay, permission preset, and JSONL stream
 
 Verified in an isolated `DSH_HOME` via `dsh --profile headless --dump-config` and a local HTTP MCP canary server:
