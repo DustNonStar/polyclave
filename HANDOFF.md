@@ -2252,3 +2252,12 @@ Verified only with fakes: the bridge's resume replay suppression, the refusal of
   - Asked "Open the PR gate for run r5d1bed1c. Use only the run id", the Hub called `run_pr_gate` with just the Run id, and the host filled in the repository, branch, title and reviewer.
   - Gate `g163c3af5` (single account) opened PR #2 on the scratch repository. Its Claude review approved, and the gate waits in `awaiting_human_approval`.
 - **Designated merger end to end: not run yet.** It needs the user to merge on GitHub as the second account.
+
+### Batch 5, Task 5: designated merger end to end (lead, daemon from `main` at `8e5b6a9`)
+
+- The protected sandbox repository (main requires one approval and the `check` status) was set to `designated_merger` with the second account as merger, through `PUT /api/settings/repo-scm`. No GitHub setting changed.
+- The first agy Run (`rcab85da0`) was told to edit README. `commit_and_stage` refused it as outside the Ticket's `allowed_paths`, and the Run ended in `needs_review` with that reason. The Ticket scope works as designed.
+- Run `r7b94696a` (agy `gemini-4-hydrogen-medium`) edited the allowed notes file and reached `done`.
+- Gate `ga6811fe0` (`scm_policy: designated_merger`) pushed the branch, opened PR #5, and its Claude review approved. It then waited in `awaiting_human_approval`.
+- Approval at the exact head SHA moved the gate to `awaiting_merger`. The PR got one comment asking the merger to review and merge, plus a review request to the merger. The comment SHA was recorded in `merger_comment_sha`.
+- The user approved and merged PR #5 on GitHub as the second account. Within one 30-second observer poll, the gate became `merged` and the change log recorded "merged by" the merger. The owning Hub was woken and reported the merge.
