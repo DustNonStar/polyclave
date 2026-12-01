@@ -2350,3 +2350,32 @@ The lead role hands over mid-Batch 6A (`docs/superpowers/plans/2026-12-01-polycl
 2. Ask the user before pushing `main`, `dot/batch6a-lead-mcp`, and `dot/batch6a-agy-acp` to GitHub to run native macOS + Windows CI (verifying the new Windows `ManagedChild` Job Object and batch-launch tests on `windows-latest`).
 3. Finish **Step B0** (`dsh` external MCP config probe) and dispatch **Task B1** (`dsh` Worker/Hub/Reviewer integration) to an `agy` / `gemini-pro-orchestrator-neon` / `medium` Worker.
 4. After Tasks A–C pass dual-platform CI and merge into `main`, rebuild, sign (`scripts/dev-sign-macos.sh`), and restart `polyclaved`, run **Task D** live checks, record results in `HANDOFF.md`, and proceed to **Batch 6B** (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`).
+
+## Batch 6A Task C — `polyclaved mcp-lead` stdio MCP server for external lead clients
+
+Commits:
+- d9ed9c6 feat(daemon): add stdio mcp-lead server for external lead clients
+- a98d590 docs(review): review batch 6A Task C lead-mcp
+- 16c6787 fix(daemon): address lead-mcp review findings
+- 671c0eb docs(review): round-2 review batch 6A Task C lead-mcp
+- f3c26fd fix(daemon): address lead-mcp round-2 review findings
+- 3f98d92 docs(review): round-3 review batch 6A Task C lead-mcp
+- ca4fae6 fix(daemon): address lead-mcp round-3 review findings
+- 6ef8903 docs(review): round-4 review batch 6A Task C lead-mcp
+- 0647471 fix(daemon): interrupt in-flight polls on cancel and cover full router dispatch flow
+- aab6651 docs(review): round-5 review batch 6A Task C lead-mcp
+- cb0ac94 fix(daemon): use non-retrying cancel error and live Hub provider test
+- 8f5fadd docs(review): round-6 review batch 6A Task C lead-mcp
+- a198ae3 fix(daemon): keep stdio loop non-blocking for cancellation and cancel on EOF
+- 7e0e259 docs(review): round-7 review batch 6A Task C lead-mcp
+- 19da5ec fix(daemon): propagate stdout write failures to cancel active and queued work
+- 5a6abe1 docs(review): round-8 review batch 6A Task C lead-mcp
+
+Tests: written by `agy` Workers (Orchestrator Neon) under lead Gemini, eight Codex (`gpt-6.1-terra`) review rounds; round 8 is APPROVE WITH NITS (0 High, 0 Medium, 1 Low). Native CI on the pre-rebase head `52da524` (run 46756807434): macOS and Windows green. The branch was rebased onto `main` (docs-only commits in between, no file overlap) as `dot/batch6a-lead-mcp-v2` to avoid a force push; native CI on this exact head is required before the fast-forward. No existing test changed.
+Hand check: none (no UI change). Live use from an external MCP client is Task D.
+Issues: none opened. Known Low (round 8, accepted): `bins/polyclaved/src/lead_mcp_tests.rs` broken-pipe test does not synchronize on the mutation being queued, so it may not exercise the queued-work shutdown check. Follow-up for batch 6B.
+Cleanup: no processes started for this merge.
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
+Not done: Task D live check of `mcp-lead` with a real MCP client.
+
+Merge verdict (lead: Claude, 2026-12-01): merged on the user's instruction after native CI on the rebased head.
