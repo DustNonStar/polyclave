@@ -870,7 +870,9 @@ On the batch 5 branch head (`1994b4e`), native macOS CI failed once at `bins/pol
    - **C.** Keep the external lead, and test the Hub and the gate only in live checks.
 4. **Recommendation.** A. It tests the core paths with real work, without betting the whole batch on them.
 
-## [direction, open] The lead's job runs outside Polyclave
+## [direction, owned by the user] The lead's job runs outside Polyclave
+
+**Status (user, 2026-12-01):** the user will solve this part next, personally. Do not plan or dispatch work for it, and do not choose among the options below. Leave it to the user.
 
 1. **What happened.** Planning, splitting Tasks, ordering parallel work, relaying review findings into fix Runs, running gates and merging are all done by the external lead from its own context. `scripts/lead/README.md` now writes the procedure down. Polyclave itself does not hold that procedure, so it does not survive a change of lead without that file.
 2. **Why, and what it exposes.** The spec makes the Hub the lead (decisions 5 and 6). In practice the Hub has no tool to:

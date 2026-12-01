@@ -2310,4 +2310,4 @@ The lead role passes from Claude to Gemini because Claude's quota is nearly used
   - Worker commits carry a placeholder author;
   - an external lead can only poll.
 
-The lessons behind them are `docs/LESSONS.md` 27–30. They are not in batch 6. Ask the user which of them go into batch 7.
+The lessons behind them are `docs/LESSONS.md` 27–30. They are not in batch 6. Ask the user which of them go into batch 7. The user owns the direction item on the lead's job and will solve it personally next; do not plan work for it.
