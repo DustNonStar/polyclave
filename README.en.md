@@ -99,7 +99,7 @@ PR Gate policies are configured via `/api/settings/review-policy` (global defaul
   - **Second account (`strict` / `second_account`):** Uses a separate `reviewer_token` to submit an `APPROVED` review at the exact head, then merges at `expectedHeadOid` after your approval.
   - **Designated merger (`designated_merger`):** Requests a review from the configured GitHub user (`merger_login`); your approval posts one comment and sets the gate to `awaiting_merger`, and that person merges on GitHub while the SCM observer verifies the merge against the reviewed head.
 - **`local_only`:** For repositories without a GitHub origin (or explicitly set to `local_only`). Reviews directly from the host mirror without GitHub credentials, never pushes, and never opens a PR.
-- **Apply branch protection on GitHub:** After explicit in-UI confirmation, `POST /api/settings/repo-scm/apply-protection` (requires `confirm: true`, not exposed to MCP) enables or updates at least 1 required approving review on the base branch.
+- **Apply branch protection on GitHub:** After explicit in-UI confirmation, `POST /api/settings/repo-scm/apply-protection` (requires protected-branch mode to be on for the repository and `confirm: true`; not exposed to MCP) enables or updates at least 1 required approving review on the base branch.
 - **`auto_gate_on_done`:** Off by default; when enabled, the daemon starts at most one PR Gate when a Run is verified `done` and its Ticket declares at least one `allowed_paths` entry; a Run without declared paths (such as a direct request) receives an offer notice only.
 
 ---
@@ -189,7 +189,7 @@ A Run represents one coding task on one repository:
 - `running`: an Attempt is active.
 - `interrupted`: stopped and safe to retry (nothing pushed, or mirror unreadable).
 - `needs_review`: host cannot decide automatically; awaits `accept` (confirming the SHA you saw), `fail`, or `allow_retry`.
-- `done`: completed with a result from one of two sources: **host-verified** (`result_source = host`: the agent's signed `submit_result` SHA matches the Attempt branch tip in the host mirror, the Run base is an ancestor, and every commit in the range carries a `Run-Id: <runId>` trailer) or **human `accept`** (`result_source = user`: manually confirmed by you after checking the SHA in `needs_review` or `interrupted`). `done` verifies branch integrity, not business correctness.
+- `done`: completed with a result from one of two sources: **host-verified** (`result_source = agent`: the agent's signed `submit_result` SHA matches the Attempt branch tip in the host mirror, the Run base is an ancestor, and every commit in the range carries a `Run-Id: <runId>` trailer) or **human `accept`** (`result_source = user`: manually confirmed by you after checking the SHA in `needs_review` or `interrupted`). `done` verifies branch integrity, not business correctness.
 - `failed`: closed without a valid result.
 
 Each Run advances through numbered Attempts (`agent/<runId>/a<n>`). On cancel or crash:

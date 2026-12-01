@@ -6757,12 +6757,12 @@ async fn completion_sink_offers_gate_once_per_settled_run() {
     let done = run_turn(&hub, &run_id, TurnMode::Start, "Fixture: first delivery").await;
     assert_eq!(done.status, polyclave_proto::RunStatus::Done, "{done:?}");
 
+    // Wait for the offer itself: each hub event is a chance to re-check the
+    // store, so an earlier, unrelated hub event cannot end the wait.
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
+        while gate_offer_counts(&hub, &run_id).0 == 0 {
             match stream.recv().await {
-                Ok((session, _)) if session == "hub" => break,
-                Ok(_) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(err) => panic!("hub stream closed before gate offer drained: {err}"),
             }
         }

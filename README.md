@@ -99,7 +99,7 @@ PR Gate 通过 `/api/settings/review-policy`（全局默认与 `auto_gate_on_don
   - **双账号模式（`strict` / `second_account`）**：使用独立的 `reviewer_token` 在精确提交上提交 `APPROVED` 审查，经你批准后以 `expectedHeadOid` 合并。
   - **指定合并人模式（`designated_merger`）**：向配置的 GitHub 用户（`merger_login`）请求审查；你在 Polyclave 批准后发表一条确认评论并将 Gate 置为 `awaiting_merger`，由该合并人在 GitHub 上完成合并，SCM 观察器持续核对合并提交是否与已审查 SHA 一致。
 - **`local_only`（纯本地模式）**：适用于无 GitHub 远端的仓库（或显式设为纯本地）。无需 GitHub 凭据，直接从宿主镜像发起审查，绝不推送远端也不创建 PR。
-- **按需开启 GitHub 分支保护**：在设置页显式二次确认后，通过 `POST /api/settings/repo-scm/apply-protection`（需 `confirm: true`，不向 MCP 暴露）为受保护分支开启或更新至少 1 人的审查保护。
+- **按需开启 GitHub 分支保护**：在设置页显式二次确认后，通过 `POST /api/settings/repo-scm/apply-protection`（需该仓库已开启受保护分支模式，并带 `confirm: true`；不向 MCP 暴露）为受保护分支开启或更新至少 1 人的审查保护。
 - **`auto_gate_on_done`**：默认关闭；开启后，当 Run 经宿主核证为 `done` 且其 Ticket 声明了至少一个 `allowed_paths` 时，自动发起至多一次 PR Gate；没有声明授权路径的 Run（例如直接派发产生的 Direct request）仅发送发起提醒。
 
 ---
@@ -189,7 +189,7 @@ tailscale serve --bg 4310
 - `running`：某个 Attempt 正在执行。
 - `interrupted`：已停止且可安全重试（尚未推送，或镜像不可读）。
 - `needs_review`：宿主无法自行裁决，等待你确认 `accept`（核对你看到的 SHA）、`fail` 或 `allow_retry`。
-- `done`：已结束并产生结果，来源有二：**宿主核证**（`result_source = host`：Agent 签收的 `submit_result` SHA 与宿主镜像中对应 Attempt 分支 tip 一致，Run base 为其祖先，且区间内每个提交都带有 `Run-Id: <runId>` trailer）或**人工 `accept`**（`result_source = user`：在 `needs_review` / `interrupted` 状态下由你核对 SHA 后手动确认接收）。`done` 仅代表分支与回执一致，不代表满足所有业务需求。
+- `done`：已结束并产生结果，来源有二：**宿主核证**（`result_source = agent`：Agent 签收的 `submit_result` SHA 与宿主镜像中对应 Attempt 分支 tip 一致，Run base 为其祖先，且区间内每个提交都带有 `Run-Id: <runId>` trailer）或**人工 `accept`**（`result_source = user`：在 `needs_review` / `interrupted` 状态下由你核对 SHA 后手动确认接收）。`done` 仅代表分支与回执一致，不代表满足所有业务需求。
 - `failed`：无有效结果并关闭。
 
 每个 Run 通过编号递增的 Attempt 推进（独立 worktree、暂存仓与分支 `agent/<runId>/a<n>`）。当 Turn 被取消或宿主崩溃时：
