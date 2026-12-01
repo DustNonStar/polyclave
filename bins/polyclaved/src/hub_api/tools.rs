@@ -143,9 +143,9 @@ impl Hub {
                             target_id: req_input.run_id,
                             hub_session_id: Some(caller_clone.session.clone()),
                             repo_slug: req_input.repo_slug,
-                            branch: Some(req_input.branch),
+                            branch: req_input.branch,
                             head_sha: req_input.head_sha,
-                            pr_title: Some(req_input.pr_title),
+                            pr_title: req_input.pr_title,
                             pr_body: req_input.pr_body,
                             is_high_risk: req_input.is_high_risk,
                             reviewers,
@@ -521,9 +521,10 @@ impl Hub {
                 )?)
             })
             .map_err(|_| Error::Policy)?;
-        if req.message_id.is_some_and(|id| id != basis)
-            || req.status.as_deref().is_some_and(|s| s != "active")
-        {
+        if req.message_id.is_some_and(|id| id != basis) {
+            return Err(Error::Refused("message not found in this session".into()));
+        }
+        if req.status.as_deref().is_some_and(|s| s != "active") {
             return Err(Error::Policy);
         }
         let ticket = self.triage.explicit(
@@ -553,9 +554,9 @@ struct StartCouncilTool {
 struct RunPrGateTool {
     run_id: String,
     repo_slug: Option<String>,
-    branch: String,
+    branch: Option<String>,
     head_sha: Option<String>,
-    pr_title: String,
+    pr_title: Option<String>,
     pr_body: Option<String>,
     is_high_risk: Option<bool>,
     reviewers: Option<Vec<super::http::ReviewerInput>>,
@@ -689,7 +690,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
             ),
             tool(
                 "run_pr_gate",
-                "Run preflight, 3-layer touched_paths check, PR creation, and heterogeneous disposable worktree review for a completed run. The reviewed base and the authorized path scope come from the persisted Run and its Ticket mandate; a caller cannot override them.",
+                "Run preflight, 3-layer touched_paths check, PR creation, and heterogeneous disposable worktree review for a completed run. The host fills the repository, branch, title and reviewer when omitted. The reviewed base and the authorized path scope come from the persisted Run and its Ticket mandate; a caller cannot override them.",
                 json!({
                     "run_id": string,
                     "repo_slug": string,
@@ -702,7 +703,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                     "reviewers": {"type": "array", "items": {"type": "object", "properties": {"vendor": string, "model": string, "reasoning_effort":string}, "required": ["vendor", "model"], "additionalProperties": false}},
                     "repo_cwd": string
                 }),
-                &["run_id", "branch", "pr_title"],
+                &["run_id"],
             ),
             tool(
                 "dispatch_remote",

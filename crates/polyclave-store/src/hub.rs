@@ -511,6 +511,41 @@ impl Store {
         mandate: Value,
         max: u32,
     ) -> Result<TicketIntent> {
+        self.hub_ticket_precise(hub, source, title, mandate, max)
+            .map_err(|err| match err {
+                Error::TicketMessageNotFound | Error::TicketMessageUsed => Error::ConflictError,
+                other => other,
+            })
+    }
+    pub fn hub_ticket_precise(
+        &self,
+        hub: &str,
+        source: i64,
+        title: &str,
+        mandate: Value,
+        max: u32,
+    ) -> Result<TicketIntent> {
+        self.hub_ticket_inner(hub, source, title, mandate, max, false)
+    }
+    pub fn hub_ticket_from_http(
+        &self,
+        hub: &str,
+        source: i64,
+        title: &str,
+        mandate: Value,
+        max: u32,
+    ) -> Result<TicketIntent> {
+        self.hub_ticket_inner(hub, source, title, mandate, max, true)
+    }
+    fn hub_ticket_inner(
+        &self,
+        hub: &str,
+        source: i64,
+        title: &str,
+        mandate: Value,
+        max: u32,
+        require_idle: bool,
+    ) -> Result<TicketIntent> {
         if !(1..=20).contains(&max)
             || title.trim().is_empty()
             || title.len() > 256
@@ -521,12 +556,13 @@ impl Store {
         let (hub, title) = (hub.to_owned(), title.to_owned());
         self.write(move|db|{
             let repo:String=db.query_row("SELECT s.repo_cwd FROM sessions s JOIN messages m ON m.session_id=s.id
-                WHERE s.id=?1 AND s.role='hub' AND m.id=?2 AND m.source='user'",params![hub,source],|r|r.get(0)).optional()?.ok_or(Error::ConflictError)?;
+                WHERE s.id=?1 AND s.role='hub' AND m.id=?2 AND m.source='user'",params![hub,source],|r|r.get(0)).optional()?.ok_or(Error::TicketMessageNotFound)?;
+            if require_idle && db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running')", [&hub], |r| r.get::<_, bool>(0))? { return Err(Error::BusyError); }
             let existing:Option<(String,String,String,u32)>=db.query_row("SELECT id,title,mandate_json,max_runs FROM tickets WHERE basis_msg_id=?1",
                 [source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let data=mandate.to_string();
             if let Some((id,prior_title,prior_data,prior_budget))=existing{
-                if prior_title!=title || prior_data!=data || prior_budget<max{return Err(Error::ConflictError);}
+                if prior_title!=title || prior_data!=data || prior_budget<max{return Err(Error::TicketMessageUsed);}
                 return load_ticket(db,&id);
             }
             let id=crate::new_id('t');

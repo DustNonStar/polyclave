@@ -73,12 +73,55 @@ impl Triage {
         mandate: Mandate,
         max: u32,
     ) -> Result<TicketIntent> {
-        if !mandate.valid() {
-            return Err(Error::Policy);
+        self.explicit_inner(hub, message, title, mandate, max, false)
+    }
+    pub fn explicit_from_http(
+        &self,
+        hub: &str,
+        message: i64,
+        title: &str,
+        mandate: Mandate,
+        max: u32,
+    ) -> Result<TicketIntent> {
+        self.explicit_inner(hub, message, title, mandate, max, true)
+    }
+    fn explicit_inner(
+        &self,
+        hub: &str,
+        message: i64,
+        title: &str,
+        mandate: Mandate,
+        max: u32,
+        from_http: bool,
+    ) -> Result<TicketIntent> {
+        if !(1..=20).contains(&max) {
+            return Err(Error::Refused("max_runs must be between 1 and 20".into()));
         }
-        self.store
-            .hub_ticket(hub, message, title, json!(mandate), max)
-            .map_err(|_| Error::Policy)
+        if !mandate.valid() {
+            return Err(Error::Refused("provide a valid ticket mandate".into()));
+        }
+        let result = if from_http {
+            self.store
+                .hub_ticket_from_http(hub, message, title, json!(mandate), max)
+        } else {
+            self.store
+                .hub_ticket_precise(hub, message, title, json!(mandate), max)
+        };
+        result.map_err(|err| match err {
+            polyclave_store::Error::TicketMessageNotFound => {
+                Error::Refused("message not found in this session".into())
+            }
+            polyclave_store::Error::TicketMessageUsed => {
+                Error::Refused("this message already has a ticket".into())
+            }
+            polyclave_store::Error::BusyError => {
+                Error::Refused("stop the Hub turn before creating a ticket".into())
+            }
+            polyclave_store::Error::Invalid(_) => {
+                Error::Refused("provide a valid ticket title and mandate".into())
+            }
+            _ => Error::Store,
+        })
     }
     pub fn worker_receipt(&self, run: &str) -> Result<Option<String>> {
         self.store.hub_worker_receipt(run).map_err(|_| Error::Store)
@@ -282,6 +325,39 @@ mod tests {
             Some("hub")
         );
         assert!(triage.worker_receipt(&r.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn explicit_ticket_refusals_identify_invalid_budget_and_message() {
+        let (_t, store, triage, _req) = fixture();
+        let message = store
+            .hub_enqueue("hub", "reasons", "make ticket")
+            .unwrap()
+            .id;
+        assert_eq!(
+            triage
+                .explicit("hub", message, "title", mandate(), 21)
+                .unwrap_err()
+                .to_string(),
+            "max_runs must be between 1 and 20"
+        );
+        assert_eq!(
+            triage
+                .explicit("hub", -1, "title", mandate(), 1)
+                .unwrap_err()
+                .to_string(),
+            "message not found in this session"
+        );
+        triage
+            .explicit("hub", message, "title", mandate(), 1)
+            .unwrap();
+        assert_eq!(
+            triage
+                .explicit("hub", message, "different", mandate(), 1)
+                .unwrap_err()
+                .to_string(),
+            "this message already has a ticket"
+        );
     }
 
     #[test]

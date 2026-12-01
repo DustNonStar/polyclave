@@ -6586,3 +6586,127 @@ fn local_slug_fallback_uses_repository_directory() {
     assert_eq!(local_repo_slug("/work/my repo"), "local/my_repo");
     assert_eq!(local_repo_slug("/"), "local/repository");
 }
+
+#[tokio::test]
+async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    let tools = tool_list(true);
+    let gate = tools.iter().find(|t| t["name"] == "run_pr_gate").unwrap();
+    let required = gate["inputSchema"]["required"].as_array().unwrap();
+    assert_eq!(required, &vec![json!("run_id")]);
+    hub.store
+        .hub_enqueue("hub", "gate-default-only", "gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    assert!(hub
+        .call_tool(&scope, "run_pr_gate", json!({"run_id":run_id}))
+        .await
+        .is_ok());
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn ticket_and_gate_http_refusals_explain_the_cause() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let message = hub
+        .store
+        .hub_enqueue("hub", "ticket-reasons", "make a ticket")
+        .unwrap()
+        .id;
+    let app = daemon_router(&hub);
+    let mandate = json!({"goal":"fix", "allowed_paths":["hello.txt"], "forbidden_actions":[], "acceptance_criteria":[]});
+    let request = |message_id, max_runs, title| json!({"message_id":message_id,"title":title,"mandate":mandate,"max_runs":max_runs});
+    for (body, expected) in [
+        (
+            request(message, 21, "one"),
+            "max_runs must be between 1 and 20",
+        ),
+        (request(-1, 1, "one"), "message not found in this session"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(authed_post("/api/sessions/hub/tickets", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], expected);
+    }
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/sessions/hub/tickets",
+            request(message, 1, "one"),
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/sessions/hub/tickets",
+            request(message, 1, "different"),
+        ))
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["message"], "this message already has a ticket");
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/sessions/hub/tickets",
+            request(message, 1, "one"),
+        ))
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        value["message"],
+        "stop the Hub turn before creating a ticket"
+    );
+    let response = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({"head_sha":"wrong"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        value["message"],
+        "head_sha must equal the run's R1-verified result_sha"
+    );
+    hub.close().await;
+}

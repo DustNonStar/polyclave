@@ -33,6 +33,10 @@ pub enum Error {
     BusyError,
     #[error("state conflicts with the request")]
     ConflictError,
+    #[error("message not found in this session")]
+    TicketMessageNotFound,
+    #[error("this message already has a ticket")]
+    TicketMessageUsed,
     #[error("ticket budget is exhausted")]
     BudgetExceededError,
     #[error("mesh node is at its concurrency limit of {0} Runs")]

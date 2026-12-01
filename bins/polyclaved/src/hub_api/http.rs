@@ -505,20 +505,14 @@ struct Ticket {
 async fn ticket(State(hub): State<Hub>, Path(id): Path<String>, Json(req): Json<Ticket>) -> Reply {
     let created = run_blocking(move || {
         hub.triage
-            .explicit(
+            .explicit_from_http(
                 &id,
                 req.message_id,
                 &req.title,
                 req.mandate,
                 req.max_runs.unwrap_or(4),
             )
-            .map_err(|_| {
-                HttpError(
-                    StatusCode::CONFLICT,
-                    "conflict",
-                    "Could not create ticket in the current state",
-                )
-            })
+            .map_err(map_hub_err)
     })
     .await?;
     Ok(Json(json!(created)))
@@ -734,11 +728,8 @@ fn map_hub_err(err: Error) -> HttpError {
             "policy",
             "reviewer vendor must differ from the author vendor",
         ),
-        Error::Policy
-        | Error::Refused(_)
-        | Error::Profile
-        | Error::Publish
-        | Error::ReviewCoverage => HttpError(
+        Error::Refused(msg) => HttpError(StatusCode::CONFLICT, "conflict", msg),
+        Error::Policy | Error::Profile | Error::Publish | Error::ReviewCoverage => HttpError(
             StatusCode::CONFLICT,
             "conflict",
             "Request refused in the current state",
@@ -1110,17 +1101,13 @@ async fn run_pr_gate(
                 PrGatePrepError::Paused => {
                     HttpError(StatusCode::CONFLICT, "paused", "Host is globally paused")
                 }
-                PrGatePrepError::NotFound => {
-                    HttpError(StatusCode::NOT_FOUND, "not_found", "Not found")
-                }
+                PrGatePrepError::NotFound => map_hub_err(Error::Refused("run not found".into())),
                 PrGatePrepError::ScmUnconfigured => HttpError(
                     StatusCode::CONFLICT,
                     "scm_unconfigured",
                     "GitHub credentials are not configured",
                 ),
-                PrGatePrepError::Invalid(detail) => {
-                    HttpError(StatusCode::BAD_REQUEST, "invalid_request", detail)
-                }
+                PrGatePrepError::Invalid(detail) => map_hub_err(Error::Refused(detail.to_owned())),
                 PrGatePrepError::Internal => HttpError(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
