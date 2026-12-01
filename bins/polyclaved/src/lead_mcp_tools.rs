@@ -1,5 +1,7 @@
 use crate::{
-    lead_http::{daemon_request, daemon_request_with_deadline, DaemonError, DEFAULT_HTTP_TIMEOUT},
+    lead_http::{
+        daemon_request_with_cancel, daemon_request_with_deadline, DaemonError, DEFAULT_HTTP_TIMEOUT,
+    },
     lead_mcp::LeadMcpConfig,
 };
 use serde_json::{json, Value};
@@ -223,21 +225,36 @@ pub(crate) fn lead_tool_list() -> Value {
     ])
 }
 
-pub(crate) fn dispatch_tool(
+pub(crate) fn dispatch_tool_with_cancel(
     config: &LeadMcpConfig,
     name: &str,
     args: &Value,
+    cancel: &AtomicBool,
 ) -> Result<Value, String> {
     match name {
         "list_sessions" => {
             require_empty_object(args, "list_sessions")?;
-            daemon_request(config.port, &config.state_dir, "GET", "/api/sessions", None)
+            daemon_request_with_cancel(
+                config.port,
+                &config.state_dir,
+                "GET",
+                "/api/sessions",
+                None,
+                Some(cancel),
+            )
         }
         "list_tickets" => {
             require_empty_object(args, "list_tickets")?;
-            daemon_request(config.port, &config.state_dir, "GET", "/api/tickets", None)
+            daemon_request_with_cancel(
+                config.port,
+                &config.state_dir,
+                "GET",
+                "/api/tickets",
+                None,
+                Some(cancel),
+            )
         }
-        "create_ticket" => tool_create_ticket(config, args),
+        "create_ticket" => tool_create_ticket(config, args, cancel),
         "extend_ticket" => {
             let id = required_id(args, "ticket_id")?;
             let add_runs = args
@@ -245,29 +262,28 @@ pub(crate) fn dispatch_tool(
                 .and_then(Value::as_u64)
                 .filter(|&n| n >= 1)
                 .ok_or_else(|| "add_runs must be a positive integer".to_owned())?;
-            daemon_request(
+            daemon_request_with_cancel(
                 config.port,
                 &config.state_dir,
                 "POST",
                 &format!("/api/tickets/{id}/extend"),
                 Some(&json!({ "add_runs": add_runs })),
+                Some(cancel),
             )
         }
-        "dispatch_run" => tool_dispatch_run(config, args),
+        "dispatch_run" => tool_dispatch_run(config, args, cancel),
         "get_run" => {
             let id = required_id(args, "run_id")?;
-            daemon_request(
+            daemon_request_with_cancel(
                 config.port,
                 &config.state_dir,
                 "GET",
                 &format!("/api/runs/{id}"),
                 None,
+                Some(cancel),
             )
         }
-        "wait_runs" => {
-            let cancel = AtomicBool::new(false);
-            dispatch_wait_runs(config, args, &cancel)
-        }
+        "wait_runs" => dispatch_wait_runs(config, args, cancel),
         "resolve_run" => {
             let id = required_id(args, "run_id")?;
             let decision = required_enum(args, "decision", ALLOWED_DECISIONS)?;
@@ -276,15 +292,16 @@ pub(crate) fn dispatch_tool(
             if let Some(sha) = optional_non_empty_str(args, "seen_sha")? {
                 body["seen_sha"] = json!(sha);
             }
-            daemon_request(
+            daemon_request_with_cancel(
                 config.port,
                 &config.state_dir,
                 "POST",
                 &format!("/api/runs/{id}/resolve"),
                 Some(&body),
+                Some(cancel),
             )
         }
-        "open_pr_gate" => tool_open_pr_gate(config, args),
+        "open_pr_gate" => tool_open_pr_gate(config, args, cancel),
         "get_pr_gate" => {
             let gate_id = required_id(args, "gate_id")?;
             let include_diff = match args.get("include_diff") {
@@ -292,20 +309,22 @@ pub(crate) fn dispatch_tool(
                 Some(Value::Bool(b)) => *b,
                 Some(_) => return Err("include_diff must be a boolean".to_owned()),
             };
-            let gate = daemon_request(
+            let gate = daemon_request_with_cancel(
                 config.port,
                 &config.state_dir,
                 "GET",
                 &format!("/api/pr-gates/{gate_id}"),
                 None,
+                Some(cancel),
             )?;
             if include_diff {
-                let diff = daemon_request(
+                let diff = daemon_request_with_cancel(
                     config.port,
                     &config.state_dir,
                     "GET",
                     &format!("/api/pr-gates/{gate_id}/diff"),
                     None,
+                    Some(cancel),
                 )?;
                 Ok(json!({ "gate": gate, "diff": diff }))
             } else {
@@ -322,19 +341,24 @@ pub(crate) fn dispatch_tool(
             if let Some(sid) = optional_id(args, "hub_session_id")? {
                 body["hub_session_id"] = json!(sid);
             }
-            daemon_request(
+            daemon_request_with_cancel(
                 config.port,
                 &config.state_dir,
                 "POST",
                 &format!("/api/pr-gates/{gate_id}/approve"),
                 Some(&body),
+                Some(cancel),
             )
         }
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
 
-fn tool_open_pr_gate(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
+fn tool_open_pr_gate(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
     let run_id = required_id(args, "run_id")?;
     let mut body = serde_json::Map::new();
     if let Some(sid) = optional_id(args, "hub_session_id")? {
@@ -368,16 +392,21 @@ fn tool_open_pr_gate(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
         }
         body.insert("reviewers".to_owned(), Value::Array(normalized));
     }
-    daemon_request(
+    daemon_request_with_cancel(
         config.port,
         &config.state_dir,
         "POST",
         &format!("/api/pr-gates/{run_id}/run"),
         Some(&Value::Object(body)),
+        Some(cancel),
     )
 }
 
-fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
+fn tool_create_ticket(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
     let session_id = required_id(args, "session_id")?;
     let title = required_str(args, "title")?;
     let goal = required_str(args, "goal")?;
@@ -399,7 +428,7 @@ fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, Str
     let basis_text = optional_non_empty_str(args, "basis_text")?.unwrap_or(title);
 
     let msg_req_id = format!("lead-ticket-{}", Uuid::new_v4().simple());
-    let msg = daemon_request(
+    let msg = daemon_request_with_cancel(
         config.port,
         &config.state_dir,
         "POST",
@@ -409,6 +438,7 @@ fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, Str
             "text": basis_text,
             "basis_only": true
         })),
+        Some(cancel),
     )?;
     let message_id = msg
         .get("id")
@@ -428,16 +458,21 @@ fn tool_create_ticket(config: &LeadMcpConfig, args: &Value) -> Result<Value, Str
     if let Some(n) = max_runs {
         ticket_body["max_runs"] = json!(n);
     }
-    daemon_request(
+    daemon_request_with_cancel(
         config.port,
         &config.state_dir,
         "POST",
         &format!("/api/sessions/{session_id}/tickets"),
         Some(&ticket_body),
+        Some(cancel),
     )
 }
 
-fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, String> {
+fn tool_dispatch_run(
+    config: &LeadMcpConfig,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
     let hub_session_id = required_id(args, "hub_session_id")?;
     let ticket_id = required_id(args, "ticket_id")?;
     let vendor = required_enum(args, "vendor", ALLOWED_VENDORS)?;
@@ -463,12 +498,13 @@ fn tool_dispatch_run(config: &LeadMcpConfig, args: &Value) -> Result<Value, Stri
     if let Some(effort) = optional_enum(args, "reasoning_effort", ALLOWED_EFFORTS)? {
         body["reasoning_effort"] = json!(effort);
     }
-    daemon_request(
+    daemon_request_with_cancel(
         config.port,
         &config.state_dir,
         "POST",
         "/api/runs",
         Some(&body),
+        Some(cancel),
     )
 }
 

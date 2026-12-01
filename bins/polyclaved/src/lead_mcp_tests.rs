@@ -1,6 +1,6 @@
 use crate::{
     hub_api::Hub,
-    lead_http::{http_json_call, read_http_response, DEFAULT_HTTP_TIMEOUT},
+    lead_http::{http_json_call, read_http_response, set_on_body_read_hook, DEFAULT_HTTP_TIMEOUT},
     lead_mcp::{parse_loopback_port, serve_stdio, LeadMcpConfig},
     lead_mcp_tools::{wait_runs_with_poll_timeout, WaitRunsArgs},
 };
@@ -16,14 +16,22 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 
+struct BodyReadHookGuard;
+
+impl Drop for BodyReadHookGuard {
+    fn drop(&mut self) {
+        set_on_body_read_hook(None);
+    }
+}
+
 fn spawn_mock_daemon(
-    hold_entered: Option<mpsc::Sender<()>>,
+    hold_release: Arc<(Mutex<bool>, Condvar)>,
     handler: impl Fn(&str, &str, &str, &str) -> (u16, String) + Send + Sync + 'static,
 ) -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
@@ -91,16 +99,17 @@ fn spawn_mock_daemon(
                 continue;
             }
             if path == "/api/runs/r_hold" {
-                // Send headers then hold the declared body open, signalling via barrier
-                // so cancellation exercises read_exact on the body path with zero fixed sleeps.
-                let tx = hold_entered.clone();
+                // Send headers then hold the declared body open until the test releases
+                // the Condvar gate (zero fixed sleeps).
+                let gate = hold_release.clone();
                 thread::spawn(move || {
                     let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
                     let _ = stream.flush();
-                    if let Some(tx) = tx {
-                        let _ = tx.send(());
+                    let (lock, cvar) = &*gate;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = cvar.wait(released).unwrap();
                     }
-                    thread::sleep(Duration::from_secs(5));
                 });
                 continue;
             }
@@ -116,19 +125,29 @@ fn spawn_mock_daemon(
 }
 
 fn run_rpc(config: &LeadMcpConfig, lines: &[Value]) -> Vec<Value> {
-    let mut input = String::new();
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let cfg = config.clone();
+    let srv = thread::spawn(move || {
+        let mut reader = ChannelBufReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg, &mut reader, &mut writer).expect("serve_stdio");
+    });
+    let mut replies = Vec::with_capacity(lines.len());
     for l in lines {
-        input.push_str(&l.to_string());
-        input.push('\n');
+        in_tx.send(format!("{l}\n")).unwrap();
+        replies.push(out_rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
-    let mut reader = Cursor::new(input.into_bytes());
-    let mut out = Vec::new();
-    serve_stdio(config, &mut reader, &mut out).expect("serve_stdio");
-    String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    drop(in_tx);
+    srv.join().unwrap();
+    replies
 }
 
 struct ChannelBufReader {
@@ -298,15 +317,17 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     let fc = flake_count.clone();
     let sc = seen_calls.clone();
 
-    let (hold_tx, hold_rx) = mpsc::channel::<()>();
-    let (port, handle) = spawn_mock_daemon(Some(hold_tx), move |method, path, auth, body| {
-        sc.lock().unwrap().push((
-            method.to_owned(),
-            path.to_owned(),
-            auth.to_owned(),
-            body.to_owned(),
-        ));
-        match (method, path) {
+    let hold_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(
+        hold_release.clone(),
+        move |method, path, auth, body| {
+            sc.lock().unwrap().push((
+                method.to_owned(),
+                path.to_owned(),
+                auth.to_owned(),
+                body.to_owned(),
+            ));
+            match (method, path) {
             ("GET", "/api/sessions") => (
                 200,
                 json!([{"id": "s1", "name": "polyclave", "echo": format!("leaked {cred_a}")}])
@@ -364,7 +385,8 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
             ("POST", "/api/runs/r1/resolve") => (409, format!("refused with {auth}")),
             _ => (404, "not found".to_owned()),
         }
-    });
+        },
+    );
 
     let cfg = LeadMcpConfig {
         port,
@@ -504,17 +526,31 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     assert_eq!(cancelled_reply["error"]["code"], -32800);
     assert!(cancel_started.elapsed() < Duration::from_secs(2));
 
-    // In-flight stalled HTTP body read (r_hold sends headers then holds body open)
-    // is synchronized via barrier and interrupted promptly by cancellation.
+    let wait_for_r_hold_body_read = |rx: &mpsc::Receiver<String>| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let path = rx
+                .recv_timeout(rem)
+                .expect("client should have parsed r_hold headers and entered body read");
+            if path == "/api/runs/r_hold" {
+                return;
+            }
+        }
+    };
+
+    // Synchronize directly on the client entering the post-header body-read path.
+    let (body_tx, body_rx) = mpsc::channel::<String>();
+    let _body_hook_guard = BodyReadHookGuard;
+    set_on_body_read_hook(Some(body_tx));
+
     in_tx
         .send(format!(
             "{}\n",
             json!({"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r_hold"],"timeout_secs":30,"poll_interval_ms":100}}})
         ))
         .unwrap();
-    hold_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("mock daemon should have accepted r_hold and sent headers");
+    wait_for_r_hold_body_read(&body_rx);
     let hold_cancel_started = Instant::now();
     in_tx
         .send(format!(
@@ -527,10 +563,50 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     assert_eq!(hold_cancelled["error"]["code"], -32800);
     assert!(
         hold_cancel_started.elapsed() < Duration::from_secs(1),
-        "stalled in-flight poll should cancel promptly"
+        "stalled in-flight post-header body read should cancel promptly"
     );
 
+    // A stalled non-wait tool call (get_run on r_hold) must NOT block notifications/cancelled
+    // for a concurrent wait_runs, and the stalled non-wait call itself can be cancelled.
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r_forever"],"timeout_secs":30,"poll_interval_ms":100}}})
+        ))
+        .unwrap();
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"get_run","arguments":{"run_id":"r_hold"}}})
+        ))
+        .unwrap();
+    wait_for_r_hold_body_read(&body_rx);
+    let conc_cancel_started = Instant::now();
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":104}})
+        ))
+        .unwrap();
+    let conc_wait_cancelled = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(conc_wait_cancelled["id"], 104);
+    assert_eq!(conc_wait_cancelled["error"]["code"], -32800);
+    assert!(
+        conc_cancel_started.elapsed() < Duration::from_secs(1),
+        "wait_runs must cancel promptly even while a non-wait tool call is stalled"
+    );
+    in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":105}})
+        ))
+        .unwrap();
+    let conc_tool_cancelled = out_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(conc_tool_cancelled["id"], 105);
+    assert_eq!(conc_tool_cancelled["error"]["code"], -32800);
+
     // Same-session credential rotation and error redaction within the SAME open stdio session.
+    set_on_body_read_hook(None);
     std::fs::write(&auth_file, format!("{cred_b}\n")).unwrap();
     in_tx
         .send(format!(
@@ -559,6 +635,43 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     );
     drop(in_tx);
     srv_thread.join().unwrap();
+
+    // Closing stdin (EOF) cancels an active long wait promptly instead of blocking until deadline.
+    let (eof_body_tx, eof_body_rx) = mpsc::channel::<String>();
+    set_on_body_read_hook(Some(eof_body_tx));
+    let (eof_in_tx, eof_in_rx) = mpsc::channel::<String>();
+    let (eof_out_tx, _eof_out_rx) = mpsc::channel::<Value>();
+    let cfg_eof = cfg.clone();
+    let eof_thread = thread::spawn(move || {
+        let mut reader = ChannelBufReader {
+            rx: eof_in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: eof_out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg_eof, &mut reader, &mut writer).unwrap();
+    });
+    eof_in_tx
+        .send(format!(
+            "{}\n",
+            json!({"jsonrpc":"2.0","id":201,"method":"tools/call","params":{"name":"wait_runs","arguments":{"run_ids":["r_hold"],"timeout_secs":3600,"poll_interval_ms":100}}})
+        ))
+        .unwrap();
+    wait_for_r_hold_body_read(&eof_body_rx);
+    let eof_started = Instant::now();
+    drop(eof_in_tx);
+    eof_thread.join().unwrap();
+    assert!(
+        eof_started.elapsed() < Duration::from_secs(1),
+        "closing stdin must cancel active waits promptly"
+    );
+    drop(_body_hook_guard);
+
+    *hold_release.0.lock().unwrap() = true;
+    hold_release.1.notify_all();
 
     let _ = http_json_call(
         port,

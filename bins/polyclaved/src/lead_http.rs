@@ -24,17 +24,38 @@ impl DaemonError {
     pub(crate) fn into_message(self) -> String {
         match self {
             Self::TimedOut(msg) | Self::Other(msg) => msg,
-            Self::Cancelled => "wait_runs cancelled".to_owned(),
+            Self::Cancelled => "request cancelled".to_owned(),
         }
     }
 }
 
-pub(crate) fn daemon_request(
+#[cfg(test)]
+static ON_BODY_READ: std::sync::Mutex<Option<std::sync::mpsc::Sender<String>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_on_body_read_hook(tx: Option<std::sync::mpsc::Sender<String>>) {
+    *ON_BODY_READ.lock().unwrap_or_else(|e| e.into_inner()) = tx;
+}
+
+#[cfg(test)]
+fn notify_body_read_entered(path: &str) {
+    if let Some(tx) = ON_BODY_READ
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        let _ = tx.send(path.to_owned());
+    }
+}
+
+pub(crate) fn daemon_request_with_cancel(
     port: u16,
     state_dir: &Path,
     method: &str,
     path: &str,
     body: Option<&Value>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     daemon_request_with_deadline(
         port,
@@ -43,7 +64,7 @@ pub(crate) fn daemon_request(
         path,
         body,
         Instant::now() + DEFAULT_HTTP_TIMEOUT,
-        None,
+        cancel,
     )
     .map_err(DaemonError::into_message)
 }
@@ -298,10 +319,18 @@ pub(crate) fn http_json_call(
         .map_err(|err| map_io_err("Failed to write request to polyclaved", err))?;
 
     let mut reader = BufReader::new(ds);
-    read_http_response(&mut reader)
+    read_http_response_for_path(&mut reader, path)
 }
 
+#[cfg(test)]
 pub(crate) fn read_http_response<R: BufRead>(reader: &mut R) -> Result<(u16, String), DaemonError> {
+    read_http_response_for_path(reader, "")
+}
+
+fn read_http_response_for_path<R: BufRead>(
+    reader: &mut R,
+    #[allow(unused_variables)] path: &str,
+) -> Result<(u16, String), DaemonError> {
     let mut status_line = String::new();
     let n = read_bounded_line(reader, &mut status_line, MAX_HEADER_BYTES)?;
     if n == 0 {
@@ -389,6 +418,9 @@ pub(crate) fn read_http_response<R: BufRead>(reader: &mut R) -> Result<(u16, Str
             "Invalid HTTP response: both Content-Length and chunked encoding".to_owned(),
         ));
     }
+
+    #[cfg(test)]
+    notify_body_read_entered(path);
 
     let body_bytes = if is_chunked {
         read_chunked_body(reader)?

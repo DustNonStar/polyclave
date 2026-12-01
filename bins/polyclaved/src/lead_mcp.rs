@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
 };
 
@@ -140,7 +140,46 @@ fn write_reply<W: Write>(writer: &Mutex<&mut W>, payload: &Value) -> io::Result<
 enum DispatchAction {
     Reply(Value),
     None,
-    SpawnWait { id: Value, args: Value },
+    SpawnTool {
+        id: Value,
+        name: String,
+        args: Value,
+    },
+    SpawnWait {
+        id: Value,
+        args: Value,
+    },
+}
+
+fn tool_outcome_reply(id: Value, outcome: Result<Value, String>, cancel: &AtomicBool) -> Value {
+    match outcome {
+        Ok(val) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": val.to_string() }],
+                "isError": false
+            }
+        }),
+        Err(msg) => {
+            if cancel.load(Ordering::SeqCst) {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32800, "message": msg }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": msg }],
+                        "isError": true
+                    }
+                })
+            }
+        }
+    }
 }
 
 pub fn serve_stdio<R: BufRead, W: Write + Send>(
@@ -149,10 +188,30 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
     writer: &mut W,
 ) -> io::Result<()> {
     let writer = Mutex::new(writer);
-    let active_waits: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+    let active_cancels: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
     let mut read_err: Option<io::Error> = None;
 
     std::thread::scope(|scope| {
+        // Dedicated FIFO worker keeps non-wait tool calls ordered while ensuring the
+        // stdin loop never blocks on HTTP and remains immediately responsive to cancellation.
+        let (tool_tx, tool_rx) = mpsc::channel::<(Value, String, Value, String, Arc<AtomicBool>)>();
+        let writer_ref = &writer;
+        let active_ref = &active_cancels;
+        scope.spawn(move || {
+            while let Ok((id, name, args, key, cancel)) = tool_rx.recv() {
+                let outcome = if cancel.load(Ordering::SeqCst) {
+                    Err("request cancelled".to_owned())
+                } else {
+                    crate::lead_mcp_tools::dispatch_tool_with_cancel(config, &name, &args, &cancel)
+                };
+                if let Ok(mut map) = active_ref.lock() {
+                    map.remove(&key);
+                }
+                let reply = tool_outcome_reply(id, outcome, &cancel);
+                let _ = write_reply(writer_ref, &reply);
+            }
+        });
+
         let mut line = String::new();
         loop {
             line.clear();
@@ -168,7 +227,7 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
             if trimmed.is_empty() {
                 continue;
             }
-            match handle_json_rpc_line(config, trimmed, &active_waits) {
+            match handle_json_rpc_line(trimmed, &active_cancels) {
                 DispatchAction::None => {}
                 DispatchAction::Reply(payload) => {
                     if let Err(err) = write_reply(&writer, &payload) {
@@ -176,51 +235,41 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
                         break;
                     }
                 }
+                DispatchAction::SpawnTool { id, name, args } => {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let key = id.to_string();
+                    if let Ok(mut map) = active_cancels.lock() {
+                        map.insert(key.clone(), cancel.clone());
+                    }
+                    let _ = tool_tx.send((id, name, args, key, cancel));
+                }
                 DispatchAction::SpawnWait { id, args } => {
                     let cancel = Arc::new(AtomicBool::new(false));
                     let key = id.to_string();
-                    if let Ok(mut map) = active_waits.lock() {
+                    if let Ok(mut map) = active_cancels.lock() {
                         map.insert(key.clone(), cancel.clone());
                     }
                     let writer_ref = &writer;
-                    let active_ref = &active_waits;
+                    let active_ref = &active_cancels;
                     scope.spawn(move || {
-                        let reply =
-                            match crate::lead_mcp_tools::dispatch_wait_runs(config, &args, &cancel)
-                            {
-                                Ok(val) => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "content": [{ "type": "text", "text": val.to_string() }],
-                                        "isError": false
-                                    }
-                                }),
-                                Err(msg) => {
-                                    if cancel.load(Ordering::SeqCst) {
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "error": { "code": -32800, "message": msg }
-                                        })
-                                    } else {
-                                        json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "result": {
-                                                "content": [{ "type": "text", "text": msg }],
-                                                "isError": true
-                                            }
-                                        })
-                                    }
-                                }
-                            };
+                        let outcome =
+                            crate::lead_mcp_tools::dispatch_wait_runs(config, &args, &cancel);
                         if let Ok(mut map) = active_ref.lock() {
                             map.remove(&key);
                         }
+                        let reply = tool_outcome_reply(id, outcome, &cancel);
                         let _ = write_reply(writer_ref, &reply);
                     });
                 }
+            }
+        }
+
+        // Client closed stdin or stream errored: cancel all in-flight waits and tool calls
+        // so the process exits promptly instead of polling until long deadlines expire.
+        drop(tool_tx);
+        if let Ok(map) = active_cancels.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::SeqCst);
             }
         }
     });
@@ -240,9 +289,8 @@ fn invalid_request(id: Value, message: &str) -> DispatchAction {
 }
 
 fn handle_json_rpc_line(
-    config: &LeadMcpConfig,
     trimmed: &str,
-    active_waits: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_cancels: &Mutex<HashMap<String, Arc<AtomicBool>>>,
 ) -> DispatchAction {
     let input: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
@@ -297,7 +345,7 @@ fn handle_json_rpc_line(
                 .and_then(|p| p.get("requestId"))
             {
                 let key = req_id.to_string();
-                if let Ok(map) = active_waits.lock() {
+                if let Ok(map) = active_cancels.lock() {
                     if let Some(flag) = map.get(&key) {
                         flag.store(true, Ordering::SeqCst);
                     }
@@ -355,16 +403,11 @@ fn handle_json_rpc_line(
                     return DispatchAction::SpawnWait { id, args };
                 }
             } else {
-                match crate::lead_mcp_tools::dispatch_tool(config, name, &args) {
-                    Ok(val) => json!({
-                        "content": [{ "type": "text", "text": val.to_string() }],
-                        "isError": false
-                    }),
-                    Err(msg) => json!({
-                        "content": [{ "type": "text", "text": msg }],
-                        "isError": true
-                    }),
-                }
+                return DispatchAction::SpawnTool {
+                    id,
+                    name: name.to_owned(),
+                    args,
+                };
             }
         }
         _ => {
