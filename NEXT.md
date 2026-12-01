@@ -14,4 +14,4 @@ Dispatch order:
 
 Models (user, 2026-12-01):
 - Workers: `agy` / Orchestrator Neon / `medium` (must run 5-question adversarial self-review before committing).
-- Reviewers: `codex` / `gpt-6.1-terra` / `medium` (fallback: `claude` / `claude-sonnet-5-5` / `medium` if Codex hits spend cap).
+- Reviewers (user, 2026-12-01, replaces Codex): `agy` / `gemini-4-hydrogen-high` (effort is part of the model id). If it hits its quota, stop and ask the user.

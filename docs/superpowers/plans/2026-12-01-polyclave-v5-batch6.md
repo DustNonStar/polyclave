@@ -10,7 +10,7 @@
   - `HANDOFF.md` priority queue P2: the `agy` Reviewer. `dsh` stays P2 and is not in this batch.
   - User decision 18 (2026-12-01): per-repository merge modes, and Tickets that close themselves after the merge.
 - **Dispatch:**
-  - Each Task is one Polyclave Run (`codex` / `gpt-6.1-terra` / `medium`), reviewed by one `agy` / `claude-sonnet-5-5-medium` / `medium` Run.
+  - Each Task is one Polyclave Run (`codex` / `gpt-6.1-terra` / `medium`), reviewed by one `agy` / `gemini-4-hydrogen-high` (effort is part of the model id) Run (user, 2026-12-01).
   - Tasks 1 and 2 run in parallel from `main`. They both touch `bins/polyclaved/src/hub_api.rs` in different functions; the lead resolves any merge conflict.
   - Task 3 (merge modes) starts after Task 2 is merged, because it reuses Task 2's Ticket close.
   - Task 4 (UI and README) starts after Tasks 1–3 are merged, because it shows and describes them.
@@ -205,7 +205,7 @@ Do:
 1. **The agy Hub.** Switch the free-plan scratch Hub session to an `agy` profile.
    - Ask it to list Runs, and check that it calls a host tool.
    - Ask it to edit a file in its scratch directory, and check that the request is cancelled.
-2. **An agy PR Gate reviewer.** On the free-plan scratch repository, run a gate whose reviewer is `agy` / `claude-sonnet-5-5-medium`. Check that it reaches `awaiting_human_approval` with an agy review.
+2. **An agy PR Gate reviewer.** On the free-plan scratch repository, run a gate whose reviewer is `agy` / `gemini-4-hydrogen-high`. Check that it reaches `awaiting_human_approval` with an agy review.
 3. **The agy sandbox.** Dispatch an agy Worker asked to write a file outside its worktree (`/tmp/polyclave-hc/batch6/outside.txt`) and in the repository's `.git`. Record whether each write is blocked.
    - If either succeeds, open a `direction` item in `PLAN-ISSUES.md` with the options: an external Seatbelt for agy, path filtering, or documenting it.
 4. **Refusals.** Check the profile switch refusal texts and a Ticket tool refusal live.

@@ -4,7 +4,7 @@
 - **Goal:** bring Antigravity (`agy`) and DeepSeek Harness (`dsh`) to full parity with Codex and Claude (Worker + Hub + PR Gate Reviewer), and expose a local stdio MCP server from `polyclaved` so external lead apps (starting with Gemini App) can orchestrate Polyclave directly without shell `curl` loops.
 - **Models** (user, 2026-12-01):
   - **Worker (code):** `agy` / Orchestrator Neon (exact model ID verified on host before dispatch) / effort `medium`. Every Worker runs the 5-question adversarial self-review (`docs/LESSONS.md` lesson 18) on its diff before calling `commit_and_stage` and `submit_result`.
-  - **Reviewer:** `codex` / `gpt-6.1-terra` / effort `medium`; if Codex hits its spend cap, fall back to `claude` / `claude-sonnet-5-5` / effort `medium`.
+  - **Reviewer** (user, 2026-12-01, replaces Codex): `agy` / `gemini-4-hydrogen-high` (effort is part of the model id); if it hits its quota, stop and ask the user.
 - **Dispatch order:**
   - **Task A** (`agy` Hub + Reviewer) and **Task C** (`polyclaved mcp-lead` stdio MCP server) run in parallel from `main`.
   - **Step B0** (`dsh` isolated live probe) runs in parallel by the lead; once B0 confirms `dsh`'s MCP injection and model-selection config keys, **Task B1** (`dsh` full integration) is dispatched.
@@ -118,6 +118,6 @@ Do:
 ## Done means
 
 - All gates are green on every Task and on the merged head, including native macOS and Windows CI.
-- Each Task has completed Worker 5-question self-review and independent cross-vendor review (`codex` / `gpt-6.1-terra` / `medium`, fallback `claude` / `claude-sonnet-5-5` / `medium`).
+- Each Task has completed Worker 5-question self-review and independent review (`agy` / `gemini-4-hydrogen-high` (effort is part of the model id)).
 - Task D live checks are run and recorded in `HANDOFF.md`.
 - Next up: **Batch 6B** (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md` Tasks 2–4, plus README updates covering `agy`, `dsh`, `mcp-lead`, and merge modes).
