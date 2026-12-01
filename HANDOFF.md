@@ -2182,3 +2182,64 @@ These ran against the daemon built from `main` at `d7bd436`, signed, on this hos
   - re-approving returned 200.
 - **Designated merger: not run live yet.** It needs the second account to merge on GitHub by hand; the user decides when.
 - **New finding:** the Hub's own `run_pr_gate` tool still requires `branch` and `pr_title`. In both live repositories the Hub agent stalled asking which branch the Worker pushed. They should default like `repo_slug`. Next batch.
+
+## 2026-12-01 — Batch 5: Hub opens gates by itself, refusals say why, gate hardening, UI follow-ups, README, and the agy adapter (lead: Claude, via Polyclave)
+
+Commits: see `git log` for this merge. There are 13 commits:
+- **Codex:** Tasks 1, 2 and 3.
+- **agy `gemini-4-hydrogen-medium`:** the Task 2 tests and the Task 4 README.
+- **Lead:**
+  - the Task 1 follow-up;
+  - the agy ACP adapter (3 commits) and its review fix;
+  - the README auto-gate rule;
+  - the review-fix commit.
+
+Tests:
+- Host gate at the branch head: fmt, clippy, protocol and tsc pass, and the build succeeds. Workspace: 394 passed, 0 failed, including the Seatbelt tests. Browser: 33 passed.
+- Existing tests changed: none, except tests added in this batch and the authorized `pr-gate-defaults.mjs` text (no edit needed).
+- Native macOS and Windows CI: see the merge.
+
+Reviews (`docs/superpowers/reviews/2026-12-01-batch5/`):
+- **`claude-sonnet-5-5` via the Claude CLI:** Task 1, Task 2 and Task 3, each approve with nits.
+- **`claude-sonnet-5-5-medium` via Antigravity:**
+  - agy ACP adapter: approve with nits, fixed;
+  - Task 2 tests and Task 4: revise, fixed (README result source, the apply-protection precondition, and the completion-sink wait).
+
+What changed:
+- **The Hub `run_pr_gate` tool needs only `run_id`.** Ticket creation and HTTP gate refusals state their cause:
+  - `max_runs` range;
+  - message not found;
+  - message already used;
+  - the prepare reason.
+- **Gate hardening:**
+  - the merger comment is recorded (`pr_gates.merger_comment_sha`), so a retry posts no second comment;
+  - review and revise writes never overwrite `Escalated`, `Merged` or `Failed`;
+  - a PR closed while reviewing escalates as `closed_unmerged`;
+  - an automatic gate requires declared `allowed_paths`;
+  - the gate-start lock is per Run.
+- **UI:**
+  - an in-place confirm row replaces the native confirm;
+  - the gate dialog shows the merge mode, including on a re-run;
+  - the read-only field uses `.field--readonly`;
+  - server refusal texts are shown;
+  - repository-merge edge cases are handled.
+- **README (Chinese and English):**
+  - a PR Gate modes section;
+  - the stale `x-agentmesh-node` sentence removed;
+  - the verification table updated;
+  - the two sources of `done`;
+  - the R1 failure path in the diagram.
+- **The agy Worker runs over ACP.** The bridge `polyclaved __agy-acp-bridge` starts `agy acp --gemini-dir <isolated home> --sandbox`.
+  - It offers only the host MCP server, with the turn's bearer token, in `session/new` or `session/load`.
+  - It sets the model, allows each permission request once (never "always"), and does not print replayed history.
+  - The token stays out of argv, stdout and agy's environment.
+  - `agy` now commits through host staging (`commit_and_stage`, with the Ticket scope check and the Run-Id trailer).
+  - `parse_agy` also reads print-mode `step_update` text.
+
+Live checks (lead, daemon built from this branch):
+- **agy before the fix:** an agy Run (`r1b700668`) ended with no events, no commit and no receipt. In print mode, agy 1.5.20 listed the user's global MCP servers (`hindsight`, `pencil`) and not the host's.
+- **ACP probe:** `agy acp` with `--gemini-dir` pointing at an empty directory kept the sign-in, listed only the host server, and called its tool with the bearer header.
+- **agy after the fix:** Run `r5d1bed1c` (`agy`, `gemini-4-hydrogen-medium`, on the free-plan scratch repository) edited the file, called `commit_and_stage`, submitted, and reached `done` with the R1-verified `bb6328a`.
+- **Real batch work on agy:** batch 5's own Task 2 tests (`r6e0b06f3`) and README (`r8eb2d9d6`) were written by agy Workers, and two reviews ran on agy `claude-sonnet-5-5-medium`. All reached `done` through host staging and R1.
+
+Verified only with fakes: the bridge's resume replay suppression, the refusal of non-permission requests and the token scrubbing (fake `agy acp`), and every UI item (fake API). Task 5 (the Hub opening a gate by itself, and the designated merger end to end) follows the merge.

@@ -685,7 +685,7 @@ The standing authorization adds neutral values only: reviewer credentials are wr
    - **Low finding fixed.** A failed automatic start now sends a `pr_gate_auto_failed:<runId>` Hub notice with the reason, instead of failing silently.
    - **New test:** `offer_recovery_never_back_fills_old_or_already_offered_runs`.
 
-## [detail, open] P0 batch 3 Part 4b — review nits left for a later batch
+## [detail, resolved] P0 batch 3 Part 4b — review nits left for a later batch
 
 1. **What happened.** Part 4b review round 1 said revise: the dialog opened asynchronously with no guard. The Codex fix `fix(ui): open the pr gate dialog once and only for the current run` closed it; round 2 said approve with nits. The hand check also showed one wording gap.
 2. **Open nits (none blocks the merge).**
@@ -717,7 +717,7 @@ The standing authorization adds neutral values only: reviewer credentials are wr
    - **(c) Fall back to strict.** When a reviewer token exists, switch to strict automatically. Cons: changes the policy silently.
 4. **Recommendation:** (a), with (b) as a backstop. Both belong in the next hardening batch.
 
-## [detail, open] P0 batch 3 — re-approving a merged GitHub gate returns a generic 409
+## [detail, resolved] P0 batch 3 — re-approving a merged GitHub gate returns a generic 409
 
 A merged local gate re-approved returns 200. A merged GitHub gate (`gc7d197e5`) re-approved returns 409 "The host refused this operation". The two kinds of gate should match: an idempotent 200 when the gate is already merged at that head.
 
@@ -776,7 +776,7 @@ Under the standing authorization, existing `PrState` literals in `bins/polyclave
 - **Task 6 test.** The new second-Run case clicked a sidebar run that the 375 px layout keeps behind the Workspace tab. Fixed in `test(ui): open the workspace tab before picking a run at phone width`, which changes only that new case.
 - **Task 6 review.** The lead reviewed Task 6 directly, and the host gates are green. It had no separate reviewer Run.
 
-## [detail, open] P0 batch 4 — review nits left for a later batch
+## [detail, resolved] P0 batch 4 — review nits left for a later batch
 
 - **Native confirm.** The "apply protection" confirmation uses the native `confirm`. This is recorded as an exception in `DESIGN.md`; replace it with the Second Tap pattern.
 - **`awaiting_merger` attention.** An `awaiting_merger` gate is not in "Needs you". This is consistent with having no approve button; reconsider it with the next UI batch.
@@ -791,6 +791,38 @@ Under the standing authorization, existing `PrState` literals in `bins/polyclave
   - **N6:** a PR closed while still `Reviewing` is not escalated for any policy.
 - **Hub refusals without a reason.** A Ticket over the 20-Run limit is refused with the generic "Could not create ticket in the current state". So are other Hub and HTTP refusals; give each its reason.
 
-## [detail, open] P0 batch 4 live check — the Hub's `run_pr_gate` tool requires `branch` and `pr_title`
+## [detail, resolved] P0 batch 4 live check — the Hub's `run_pr_gate` tool requires `branch` and `pr_title`
 
 In both live repositories the Hub agent (Codex) could not open a gate itself: it asked which branch the Worker had pushed. `RunPrGateTool` makes `branch` and `pr_title` mandatory (`bins/polyclaved/src/hub_api/tools.rs`), although `prepare_pr_gate_run` already falls back to the defaults (`polyclave/<runId>` and the instruction's first line). Make both optional in the tool schema, and update the tool description to say that the host fills them. Next batch.
+
+**Resolution (batch 5, 2026-12-01):**
+- The four items above are closed by batch 5 Tasks 1–3, or were already closed in batch 4 Task 6:
+  - the Hub tool takes only a Run id;
+  - refusals carry their causes;
+  - the merger comment is recorded before the status write;
+  - observer escalations stick;
+  - a PR closed while it is reviewing escalates;
+  - the auto-gate lock is per Run;
+  - the native confirm became an in-place confirm row;
+  - the gate dialog names its mode on a re-run;
+  - `repo-scm-settings.mjs` prints ok lines and asserts the listed cases.
+- What stays open is listed below.
+
+## [detail, resolved] Batch 5 — lead decisions
+
+- **Task 1:** the work list named a "stop the Hub turn" ticket refusal that did not exist. Adding it broke `cancel_http_drains_paused_broker_push_before_acknowledging`, which creates a ticket while a turn runs. The lead removed it, and kept the HTTP gate route's 404 (missing Run) and 400 (invalid input, with the reason) instead of the 409 Codex used.
+- **Task 2:** the work list said "a Run with no Ticket", but every Run has a Ticket: a direct request gets a synthetic "Direct request" Ticket with mandate `{}`. Lead decision: an automatic gate starts only when the Run's Ticket declares at least one `allowed_paths` entry.
+- **Codex hit the workspace spend cap twice.** At the user's direction, the remaining work ran on Antigravity: `gemini-4-hydrogen-medium` for code, `claude-sonnet-5-5-medium` for reviews.
+- **agy adapter.** That required fixing the `agy` adapter first (user decision). The lead wrote it:
+  - `agy acp` runs behind `polyclaved __agy-acp-bridge`, with `--gemini-dir` set to the isolated home and only the host MCP server;
+  - `commit_and_stage` and host staging are extended to `agy`.
+
+  It was reviewed by agy/Sonnet (approve with nits; M1, M2, L1 and L2 fixed).
+
+## [detail, open] Batch 5 — items left for a later batch
+
+- **The Hub's own `agy` CLI provider** (`crates/polyclave-hub/src/cli_provider.rs`) still uses print mode. A Hub session on `agy` therefore loads the user's global MCP servers. Move it to the ACP bridge as well.
+- **`agy` permissions:** every permission request is allowed once. `agy --sandbox` is agy's own terminal sandbox, not an external Seatbelt like the Claude Worker's, and there is no `ClaudeIsolation` counterpart for `agy` (agy ACP review, "allow-once" section). Decide whether to filter permission requests by path or to require an external sandbox.
+- **The completion-sink test** proves the sink offers after a real settle, but not that the sink fires only once, because the offer request id already deduplicates (Task 2 tests review A1).
+- **Review nits:** Task 1 nits 1–7, Task 3 nits 1–6, and Task 2 review nits 1–3, all in `docs/superpowers/reviews/2026-12-01-batch5/`.
+- **`dsh`** still pushes its own branch and has no model flag; this is P2.
