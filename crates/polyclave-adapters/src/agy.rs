@@ -38,6 +38,9 @@ pub fn agy_args(
     args
 }
 
+/// Legacy print-mode Worker. agy 1.5 ignores its MCP file and loads the user's
+/// global servers instead, so the runner uses [`agy_acp_worker`]; this stays
+/// only for its existing tests.
 pub fn agy_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     let paths = roots(ctx)?;
     let config = tmp_config_path(ctx.state_dir, ctx.turn_id);
@@ -94,6 +97,14 @@ pub fn agy_acp_worker(ctx: &WorkerContext<'_>, bridge: &Path) -> Result<WorkerCo
         mcp_url: ctx.mcp_url.to_owned(),
     };
     let mut env = base_environment();
+    // `--gemini-dir` is what keeps the user's global MCP servers out (verified
+    // live: only `host` is listed). The home variables point at the same
+    // isolated directory as a second guard.
+    env.push((
+        "GEMINI_HOME".into(),
+        opts.gemini_dir.clone().into_os_string(),
+    ));
+    env.push(("AGY_HOME".into(), opts.gemini_dir.clone().into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
     Ok(WorkerCommand {
         executable: bridge.to_path_buf(),

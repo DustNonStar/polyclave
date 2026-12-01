@@ -108,13 +108,13 @@ pub fn translate_update(update: &Value) -> Option<Value> {
     }
 }
 
-/// The answer to a `session/request_permission` request: allow this call once.
+/// The answer to a `session/request_permission` request: allow this call once,
+/// or cancel when the agent offers no one-time allow.
 pub fn permission_answer(params: &Value) -> Value {
     let options = params["options"].as_array().cloned().unwrap_or_default();
-    let chosen = options
-        .iter()
-        .find(|o| o["kind"] == "allow_once")
-        .or_else(|| options.iter().find(|o| o["kind"] == "allow_always"));
+    // Never "allow always": that would persist in the isolated home, which
+    // every later Run shares.
+    let chosen = options.iter().find(|o| o["kind"] == "allow_once");
     match chosen.and_then(|o| o["optionId"].as_str()) {
         Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
@@ -141,6 +141,19 @@ impl Session {
     /// Sends a request and serves the agent's own requests and updates until
     /// the matching response arrives.
     fn call(&mut self, method: &str, params: Value, out: &mut impl Write) -> Result<Value, String> {
+        self.call_with(method, params, out, true)
+    }
+
+    /// `session/load` replays the whole conversation as updates before it
+    /// answers; those are history, not this turn's output, so they are not
+    /// printed (`print_updates == false`).
+    fn call_with(
+        &mut self,
+        method: &str,
+        params: Value,
+        out: &mut impl Write,
+        print_updates: bool,
+    ) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
@@ -168,7 +181,7 @@ impl Session {
                     };
                     self.send(&reply)?;
                 }
-                (None, Some("session/update")) => {
+                (None, Some("session/update")) if print_updates => {
                     if let Some(event) = translate_update(&message["params"]["update"]) {
                         emit(out, &event);
                     }
@@ -247,10 +260,11 @@ fn drive(
         let mcp = host_mcp_servers(&opts.mcp_url, token);
         let loaded = match &opts.resume {
             Some(id) => session
-                .call(
+                .call_with(
                     "session/load",
                     json!({"sessionId": id, "cwd": cwd, "mcpServers": mcp}),
                     out,
+                    false,
                 )
                 .ok()
                 .map(|_| id.clone()),
@@ -309,6 +323,7 @@ pub fn agy_acp_bridge_main(args: &[OsString]) -> i32 {
 pub fn run_bridge(opts: &BridgeOptions, prompt: &str, token: &str, out: &mut impl Write) -> i32 {
     match drive(opts, prompt, token, out) {
         Ok(()) => finish(out, None),
-        Err(message) => finish(out, Some(&message)),
+        // An agent error message could echo the request that carried the token.
+        Err(message) => finish(out, Some(&message.replace(token, "[REDACTED]"))),
     }
 }
