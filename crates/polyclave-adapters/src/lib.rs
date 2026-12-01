@@ -1,11 +1,12 @@
 //! Vendor protocol adapters. Git verification is supplied by the host, not a vendor.
+pub mod acp;
 mod agy;
 mod claude;
 mod codex;
 mod dsh;
 pub mod mcp;
 
-pub use agy::{agy_args, agy_worker, parse_agy};
+pub use agy::{agy_acp_worker, agy_args, agy_worker, parse_agy};
 #[cfg(target_os = "macos")]
 pub use claude::MacosSeatbeltIsolation;
 pub use claude::{

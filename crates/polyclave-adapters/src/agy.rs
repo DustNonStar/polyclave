@@ -73,6 +73,36 @@ pub fn agy_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     })
 }
 
+/// The Antigravity Worker as an ACP session behind the host bridge.
+///
+/// `bridge` is the `polyclaved` executable; it runs `agy acp` with the isolated
+/// Antigravity home as `--gemini-dir`, so only the host MCP server is loaded.
+/// The prompt goes to the bridge on stdin and the token in
+/// `POLYCLAVE_MCP_TOKEN`. No MCP configuration is written to disk.
+pub fn agy_acp_worker(ctx: &WorkerContext<'_>, bridge: &Path) -> Result<WorkerCommand, Error> {
+    let paths = roots(ctx)?;
+    let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Agy)?;
+    // The print-mode Worker left a token-bearing MCP file here; never keep one.
+    let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
+    let opts = crate::acp::BridgeOptions {
+        agy: resolve_cli_binary(ctx.executable)?,
+        gemini_dir: isolated_home,
+        cwd: paths[0].clone(),
+        add_dirs: paths[1..].to_vec(),
+        model: ctx.model.map(str::to_owned),
+        resume: ctx.thread.map(str::to_owned),
+        mcp_url: ctx.mcp_url.to_owned(),
+    };
+    let mut env = base_environment();
+    env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
+    Ok(WorkerCommand {
+        executable: bridge.to_path_buf(),
+        args: crate::acp::bridge_args(&opts),
+        env,
+        cwd: paths[0].clone(),
+    })
+}
+
 pub fn parse_agy(line: &str) -> Option<AgentEvent> {
     let v: Value = serde_json::from_str(line).ok()?;
     if let Some(event) = v["event"].as_str() {
@@ -96,6 +126,16 @@ pub fn parse_agy(line: &str) -> Option<AgentEvent> {
                     .or_else(|| v["content"].as_str())?
                     .to_owned();
                 (!text.is_empty()).then_some(AgentEvent::ReasoningDelta { text })
+            }
+            // agy 1.5 print mode: an agent step carries its text as `text_delta`,
+            // and the step's DONE update carries the last piece.
+            "step_update" => {
+                let step = &v["step_update"];
+                if step["step_type"] != "agent_response" {
+                    return None;
+                }
+                let text = step["text_delta"].as_str()?.to_owned();
+                (!text.is_empty()).then_some(AgentEvent::TextDelta { text })
             }
             "text" | "content" | "delta" => {
                 let text = v["text"]

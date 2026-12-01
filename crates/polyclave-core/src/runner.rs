@@ -1,6 +1,6 @@
 use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
 use polyclave_adapters::{
-    agy_worker, claude_worker, codex_worker, dsh_worker, parse_agy, parse_claude, parse_codex,
+    agy_acp_worker, claude_worker, codex_worker, dsh_worker, parse_agy, parse_claude, parse_codex,
     parse_dsh, tmp_config_path, ClaudeIsolation, WorkerCommand, WorkerContext,
 };
 use polyclave_os::{
@@ -408,16 +408,12 @@ impl TurnRunner {
         if cancel.load(Ordering::Acquire) {
             return Exit::cancelled();
         }
-        let mut command=match self.command(work,turn,token){
+        let command=match self.command(work,turn,token){
             Ok(c)=>c,
             Err(polyclave_adapters::Error::ClaudeIsolationUnavailable)=>return Exit::error("Claude worker not started: no verified external filesystem and network sandbox is available"),
             Err(polyclave_adapters::Error::DshModelUnsupported)=>return Exit::error("DeepSeek Harness worker not started: `dsh headless` has no way to choose a model; leave the model unset for dsh"),
             Err(_)=>return Exit::error("worker configuration unavailable"),
         };
-        if work.run.vendor == Vendor::Agy {
-            command.args.push("-p".into());
-            command.args.push(prompt.clone().into());
-        }
         let mut secrets = vec![token.to_owned()];
         if matches!(work.run.vendor, Vendor::Claude) {
             for (key, value) in &command.env {
@@ -468,11 +464,7 @@ impl TurnRunner {
                 Exit::cancelled()
             };
         }
-        let stdin_input = if work.run.vendor == Vendor::Agy {
-            &[][..]
-        } else {
-            prompt.as_bytes()
-        };
+        let stdin_input = prompt.as_bytes();
         if wrapper.go(stdin_input).is_err() {
             let _ = wrapper.cancel();
             let _ = wrapper.wait();
@@ -665,7 +657,9 @@ impl TurnRunner {
                 }
                 claude_worker(&ctx, Uuid::new_v4(), self.confinement.as_deref())
             }
-            Vendor::Agy => agy_worker(&ctx),
+            // The ACP bridge is this daemon's own executable, the same one that
+            // supervises Workers.
+            Vendor::Agy => agy_acp_worker(&ctx, &self.supervisor),
             Vendor::Dsh => dsh_worker(&ctx),
         }
     }

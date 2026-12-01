@@ -26,6 +26,12 @@ fn main() {
     if args.first().is_some_and(|s| is_supervisor_argument(s)) {
         std::process::exit(supervisor_exec_entry(&args[1..]).unwrap_or(125));
     }
+    if args
+        .first()
+        .is_some_and(|s| s == polyclave_adapters::acp::AGY_ACP_BRIDGE_ARG)
+    {
+        std::process::exit(polyclave_adapters::acp::agy_acp_bridge_main(&args[1..]));
+    }
     let outcome = (|| -> io::Result<()> {
         let state = state_dir()?;
         let _lock = lock_host(&state)?;
