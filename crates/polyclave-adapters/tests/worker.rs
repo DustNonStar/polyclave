@@ -716,6 +716,8 @@ fn prepare_isolated_home_links_only_credentials_and_skills_for_agy_and_dsh() {
 
     let dsh_iso = prepare_isolated_home_from(&state, Vendor::Dsh, Some(&src_dsh)).unwrap();
     assert!(dsh_iso.join(".credentials.yaml").exists());
+    // Unix links the login file; Windows copies it as a private file.
+    #[cfg(unix)]
     assert!(std::fs::symlink_metadata(dsh_iso.join(".credentials.yaml"))
         .unwrap()
         .file_type()
@@ -1905,6 +1907,8 @@ fn dsh_worker_links_credentials_yaml_layers_user_headless_patch_and_hides_secret
     let cmd = dsh_worker_from(&ctx, Some(&MockWorkerIsolation), Some(&user_dsh)).unwrap();
     let isolated_creds = state.join("isolated-homes/dsh/.credentials.yaml");
     assert!(isolated_creds.exists());
+    // Unix links the login file; Windows copies it as a private file.
+    #[cfg(unix)]
     assert!(std::fs::symlink_metadata(&isolated_creds)
         .unwrap()
         .file_type()

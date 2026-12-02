@@ -2464,4 +2464,6 @@ Cleanup: no host processes started for the merge.
 Privacy scan: see the merge verdict.
 Not done: Task D re-run on the host (agy Worker confined, dsh canary R1, agy and dsh PR Gate reviewers).
 
-Merge verdict (lead: Claude, 2026-12-02): ready to fast-forward after native CI on this head and a review of the lead's merge resolution.
+CI follow-ups by the lead: run 46794508996 failed Windows clippy on a macOS-only import in `crates/polyclave-adapters/src/claude.rs` (fixed), and macOS once in the pre-existing `scm_events_route_to_the_owning_hub_and_wake_it`, which counts the other Hub's agent reply when that Hub's turn finishes first (flaky; passed on the next run; follow-up: count only host messages). Run 46795807239 failed two new D3 tests on Windows that asserted a symlink: Windows copies vendor login files into the isolated home as private files (existing behaviour for every vendor), so the symlink assertions are now Unix-only. Consequence for decision 20: "Polyclave never copies the login file" holds on macOS; on Windows the dsh Hub and reviewer paths copy it like codex and claude do (dsh Workers are refused on Windows).
+Merge review of the lead's D3 merge (Sonnet): approve, 2 nits.
+Merge verdict (lead: Claude, 2026-12-02): ready to fast-forward after native CI on this head.
