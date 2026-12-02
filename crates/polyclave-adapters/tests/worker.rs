@@ -1366,8 +1366,20 @@ fn dsh_worker_normalizes_blank_and_default_models_to_no_model_entry() {
     for d in [&state, &work, &stage, &primary, &mirror] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let fake_cli = dir.path().join("fake-cli");
-    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    let fake_cli = dir.path().join(if cfg!(windows) {
+        "fake-cli.cmd"
+    } else {
+        "fake-cli"
+    });
+    std::fs::write(
+        &fake_cli,
+        if cfg!(windows) {
+            "@echo off\r\nexit /b 0\r\n"
+        } else {
+            "#!/bin/sh\nexit 0\n"
+        },
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

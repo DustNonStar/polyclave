@@ -2430,4 +2430,5 @@ Cleanup: no host processes started for the merge; the Task A gate worktree and t
 Privacy scan: `privacy-scan: clean (origin/main..HEAD)` after the author reset.
 Not done: Task D live checks (`dsh` canary, R1 `done`, `dsh` PR Gate reviewer).
 
-Merge verdict (lead: Claude, 2026-12-01): ready to fast-forward after native CI on this head; the user asked the lead to do the merge.
+Windows CI on `ae53554` (run 46780085547) failed in `dsh_worker_normalizes_blank_and_default_models_to_no_model_entry`: the new test's fake CLI had no `.cmd` name on Windows. The lead fixed the fixture (one test, added in this batch) in `test(dsh): use a .cmd fake cli on windows in the model normalization test`; macOS was green.
+Merge verdict (lead: Claude, 2026-12-01): ready to fast-forward after native CI on the fixed head; the user asked the lead to do the merge.
