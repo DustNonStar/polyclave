@@ -1,5 +1,12 @@
 # Plan issues
 
+## [detail, resolved] 2026-12-02 batch 6A Task D7 — agy Workers run without agy's own `--sandbox`
+
+1. **What happened.** Live check (Run `r03c4fb44`): an agy Worker's shell tool failed with `failed to chmod sandbox profiles directory: chmod ~/.gemini/sandbox/profiles: operation not permitted`. agy's own `--sandbox` writes profiles into the user's real home and starts a nested `sandbox-exec`; neither is possible under the host Seatbelt profile.
+2. **Why.** Decision 17 relied on `agy --sandbox`; decision 19 replaced it with the host Seatbelt profile for Workers, but the bridge still passed `--sandbox`.
+3. **Resolution (lead).** The bridge passes `--sandbox` only when the permission policy is not `worker`; the `worker` policy is used only by Worker launches, which always run under the host profile. Hub (`host_tools_only`) and reviewer (`deny_all`) launches keep `--sandbox`.
+4. **Test edit (lead-authorized).** `crates/polyclave-adapters/tests/acp_bridge.rs` (bridge test using `PermissionPolicy::Worker`): old `assert!(argv.contains(&"--sandbox".to_owned()));`, new `assert!(!argv.contains(&"--sandbox".to_owned()));`. The reviewer test in `bins/polyclaved/src/hub_api.rs` (`deny_all`) still asserts `--sandbox`, unchanged.
+
 ## [detail, recorded] 2026-12-01 batch 6A Task D1 — authorized existing-test updates for `WorkerIsolation` and `agy`/`dsh` confinement
 
 Per `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a-taskd-fixes.md` Hard Rule 2(c) and 2(d), the following existing-test references and assertions were updated:

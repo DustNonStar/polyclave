@@ -1195,11 +1195,14 @@ fn spawn_with_control(
         ));
     }
     let mut command = Command::new(&opts.agy);
-    command
-        .arg("acp")
-        .arg("--gemini-dir")
-        .arg(&opts.gemini_dir)
-        .arg("--sandbox");
+    command.arg("acp").arg("--gemini-dir").arg(&opts.gemini_dir);
+    // A Worker (the `worker` policy) always runs under the host Seatbelt
+    // profile (decision 19). agy's own `--sandbox` cannot nest inside it and
+    // writes profiles into the user's real home, which the host profile
+    // denies, so its shell tool would fail. Hub and reviewer launches keep it.
+    if opts.permission_policy != PermissionPolicy::Worker {
+        command.arg("--sandbox");
+    }
     for dir in &opts.add_dirs {
         command.arg("--add-dir").arg(dir);
     }

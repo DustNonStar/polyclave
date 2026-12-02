@@ -194,7 +194,9 @@ for line in sys.stdin:
         .collect();
     let argv: Vec<String> = serde_json::from_value(records[0]["argv"].clone()).unwrap();
     assert_eq!(&argv[..2], ["acp", "--gemini-dir"]);
-    assert!(argv.contains(&"--sandbox".to_owned()));
+    // Worker policy: the host Seatbelt profile confines agy (decision 19), so
+    // agy's own sandbox is not requested.
+    assert!(!argv.contains(&"--sandbox".to_owned()));
     assert!(argv
         .windows(2)
         .any(|w| w[0] == "--add-dir" && w[1].ends_with("stage")));

@@ -89,3 +89,7 @@ Do:
 Commit `fix(os): let confined agy and dsh workers use their own pty`.
 
 Facts (lead, 2026-12-02): the D5 agy Worker (Run `r306843cf`) committed its change but could not run any shell command (`run_command failed to create PTY: operation not permitted`), so it could not run the gates. Reproduced with the agy profile: `script` fails with `openpty: Operation not permitted`. Allowing `pseudo-tty`, `/dev/ptmx`, and `/dev/ttys*` only with the `com.apple.sandbox.pty` extension (terminals the sandboxed process allocates) makes `script` work, while writing to another session's terminal (`/dev/ttys000`) stays denied. Written by the lead, because agy Workers cannot run commands until this lands.
+
+## Task D7 — agy Workers run without agy's own `--sandbox`
+
+Commit `fix(agy): drop agy's own sandbox for host-confined workers`. Written by the lead; see the D7 entry in `PLAN-ISSUES.md` (agy's `--sandbox` writes into the user's real home and nests `sandbox-exec`, both impossible under the host profile, so the agy shell tool failed).
