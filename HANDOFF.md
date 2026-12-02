@@ -2379,3 +2379,35 @@ Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
 Not done: Task D live check of `mcp-lead` with a real MCP client.
 
 Merge verdict (lead: Claude, 2026-12-01): merged on the user's instruction after native CI on the rebased head.
+
+## Batch 6A Task A — `agy` over ACP for the Hub and the PR Gate reviewer
+
+Commits:
+- 23e6dc3 feat(agy): run hub sessions and pr gate reviews over acp
+- 538879c docs(review): review batch 6A Task A agy-acp
+- 0655d87 fix(agy): address batch 6A Task A review findings
+- aa620b6 docs(review): round-2 review batch 6A Task A agy-acp
+- 1f86d87 fix(agy): tighten session-load classification and process-tree cleanup
+- 73872ce docs(review): round-3 review batch 6A Task A agy-acp
+- 67c92d5 fix(os): create Windows ManagedChild suspended and assign Job Object before resume
+- 1048ed4 docs(review): round-4 review batch 6A Task A agy-acp
+- 35127ee fix(os): reject percent and quote characters fail-closed on Windows batch launch
+- 9d16b81 docs(review): round-5 review batch 6A Task A agy-acp
+- c0918a3 fix(os): disable delayed expansion with /v:off on Windows batch launch
+- fdafb4d docs(review): round-6 review batch 6A Task A agy-acp
+- 0723014 fix(os): wait on Windows Job Object descendant handles in ManagedChild::kill_and_wait
+- 62306a2 docs(review): round-7 review batch 6A Task A agy-acp
+- 1d68ca7 fix(os): preserve errors and handle waits in ManagedChild::try_kill_and_wait
+- 97a0979 docs(review): round-8 review batch 6A Task A agy-acp
+- effe81e docs(review): round-8 hydrogen review batch 6A Task A agy-acp
+- 9d72e73 fix(os): make ManagedChild teardown logging panic-free and drain test deterministic
+- 94376a2 docs(review): round-9 review batch 6A Task A agy-acp
+
+Tests: written by `agy` Workers (Orchestrator Neon) under lead Gemini through Codex review round 7; after the agy quota ran out, the round-7 fix and the round-8 follow-ups were written by DeepSeek (`dsh`) as a local implementer, with the agy Workers' unfinished diff as the starting point. Reviews: Codex rounds 1–8, Antigravity `gemini-4-hydrogen-high` rounds 8–9. Round 9 (Hydrogen high): APPROVE WITH NITS (0 High, 0 Medium, 0 Low, 2 Nits). Host gates on `5760d80` (before the rebase onto `main`): fmt OK, clippy OK, workspace tests 414 passed / 0 failed, proto consistent, tsc OK, build OK, browser 33 ok. Rebased onto `main` as `dot/batch6a-agy-acp-v2` (only conflict: both sides added entries at the top of `PLAN-ISSUES.md`; both kept) to avoid a force push. Native macOS and Windows CI on this exact head is required before the fast-forward. Existing test changes are the ones recorded in `PLAN-ISSUES.md` for Task A.
+Hand check: none in the browser (no UI change). Live checks are Task D.
+Issues: none opened in this round. Accepted nits: the drain test still uses a wall-clock deadline (now 60 s); the panic-free stderr logging path has no direct test; the 2 s handle-wait and 2 s drain budgets are separate.
+Cleanup: no host processes started for the merge.
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)` after the author reset.
+Not done: Task D live checks of the `agy` Hub, reviewer and sandbox.
+
+Merge verdict (lead: Claude, 2026-12-01): ready to fast-forward after native CI on the rebased head.
