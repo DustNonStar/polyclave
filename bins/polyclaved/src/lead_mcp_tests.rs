@@ -25,6 +25,33 @@ use std::{
 
 struct BodyReadHookGuard;
 
+#[test]
+fn mcp_setup_parses_arguments_and_formats_config() {
+    use crate::lead_mcp::{mcp_setup_config, parse_mcp_setup_args};
+    use std::ffi::OsString;
+    for flag in ["--help", "-h"] {
+        assert!(parse_mcp_setup_args(&[OsString::from(flag)])
+            .unwrap()
+            .is_none());
+    }
+    assert!(parse_mcp_setup_args(&[OsString::from("--label")]).is_err());
+    assert!(parse_mcp_setup_args(&[OsString::from("--unknown")]).is_err());
+    let options = parse_mcp_setup_args(&["--label", "my lead", "--json"].map(OsString::from))
+        .unwrap()
+        .unwrap();
+    assert_eq!(options.label, "my lead");
+    assert!(options.json_output);
+    let config = mcp_setup_config("/bin/polyclaved", "token", Some("4321"), Some("/state"));
+    assert_eq!(
+        config,
+        json!({"command":"/bin/polyclaved", "args":["mcp-lead"], "env":{"POLYCLAVE_TOKEN":"token", "POLYCLAVE_PORT":"4321", "POLYCLAVE_STATE_DIR":"/state"}})
+    );
+    assert_eq!(
+        mcp_setup_config("polyclaved", "token", None, None)["env"],
+        json!({"POLYCLAVE_TOKEN":"token"})
+    );
+}
+
 impl Drop for BodyReadHookGuard {
     fn drop(&mut self) {
         set_on_body_read_hook(None);

@@ -10,6 +10,12 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct AuthenticatedDeviceId(pub String, pub bool);
 
+impl AuthenticatedDeviceId {
+    pub fn is_remote(&self) -> bool {
+        self.1
+    }
+}
+
 #[derive(Clone)]
 pub struct LocalAuth {
     token: Arc<str>,

@@ -81,19 +81,18 @@ pub(crate) fn daemon_request_with_deadline(
     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Err(DaemonError::Cancelled);
     }
-    let raw_cred = resolve_credential(state_dir, std::env::var("POLYCLAVE_TOKEN").ok().as_deref())?;
-    let cred = raw_cred.trim();
-    let (status, raw_body) = http_json_call(port, method, path, cred, body, deadline, cancel)
+    let cred = resolve_credential(state_dir, std::env::var("POLYCLAVE_TOKEN").ok().as_deref())?;
+    let (status, raw_body) = http_json_call(port, method, path, &cred, body, deadline, cancel)
         .map_err(|err| match err {
-            DaemonError::TimedOut(msg) => DaemonError::TimedOut(scrub_text(&msg, cred)),
+            DaemonError::TimedOut(msg) => DaemonError::TimedOut(scrub_text(&msg, &cred)),
             DaemonError::Cancelled => DaemonError::Cancelled,
-            DaemonError::Other(msg) => DaemonError::Other(scrub_text(&msg, cred)),
+            DaemonError::Other(msg) => DaemonError::Other(scrub_text(&msg, &cred)),
         })?;
-    let clean_body = scrub_text(&raw_body, cred);
+    let clean_body = scrub_text(&raw_body, &cred);
     if !(200..300).contains(&status) {
         let scrubbed_err = match serde_json::from_str::<Value>(&clean_body) {
             Ok(mut v) => {
-                scrub_json_value(&mut v, cred);
+                scrub_json_value(&mut v, &cred);
                 v.to_string()
             }
             Err(_) => clean_body.trim().to_owned(),
@@ -108,7 +107,7 @@ pub(crate) fn daemon_request_with_deadline(
             "Invalid JSON response from daemon ({err}): {clean_body}"
         ))
     })?;
-    scrub_json_value(&mut parsed, cred);
+    scrub_json_value(&mut parsed, &cred);
     Ok(parsed)
 }
 

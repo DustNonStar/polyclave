@@ -592,7 +592,7 @@ async fn close_ticket(
     Path(id): Path<String>,
     Json(req): Json<CloseTicket>,
 ) -> Reply {
-    if device.is_some_and(|d| d.0 .1) {
+    if device.is_some_and(|d| d.0.is_remote()) {
         return Err(HttpError(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -613,7 +613,7 @@ async fn extend_ticket(
     Path(id): Path<String>,
     Json(req): Json<ExtendTicket>,
 ) -> Reply {
-    if device.is_some_and(|d| d.0 .1) {
+    if device.is_some_and(|d| d.0.is_remote()) {
         return Err(HttpError(
             StatusCode::FORBIDDEN,
             "forbidden",
