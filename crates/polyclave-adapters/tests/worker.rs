@@ -1975,3 +1975,112 @@ fn dsh_worker_links_credentials_yaml_layers_user_headless_patch_and_hides_secret
     let layered_strs: Vec<_> = layered.iter().map(|s| s.to_str().unwrap()).collect();
     assert_eq!(&layered_strs[..6], &args[..6]);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopback_and_keychain() {
+    use polyclave_adapters::MacosSeatbeltIsolation;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let home = root.join("home");
+    let work = state.join("worktrees").join("r1-a1");
+    let stage = state.join("staging").join("r1-a1.git");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let fake_cli = root.join("fake-cli");
+    for d in [&state.join("tmp"), &home, &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let sibling = state.join("tmp").join("mcp-turn-99.json");
+    std::fs::write(&sibling, b"secret-mcp").unwrap();
+
+    let ctx = WorkerContext {
+        executable: &fake_cli,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 41,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(home.clone());
+    let keychain = format!(
+        "(subpath \"{}\")",
+        home.join("Library").join("Keychains").display()
+    );
+    let metadata_for = |profile: &str, dir: &Path| {
+        let literal = format!("(literal \"{}\")", dir.display());
+        profile
+            .lines()
+            .any(|l| l.starts_with("(allow file-read-metadata") && l.contains(&literal))
+    };
+
+    let agy = agy_acp_worker(&ctx, Path::new("polyclaved"), Some(&iso)).unwrap();
+    let dsh = dsh_worker(&ctx, Some(&iso)).unwrap();
+    for (name, cmd) in [("agy", &agy), ("dsh", &dsh)] {
+        let profile = cmd.args[1].to_str().unwrap();
+        for ancestor in [
+            state.clone(),
+            state.join("tmp"),
+            state.join("worktrees"),
+            state.join("staging"),
+            state.join("isolated-homes"),
+        ] {
+            assert!(
+                metadata_for(profile, &ancestor),
+                "{name}: no metadata allowance for {}",
+                ancestor.display()
+            );
+        }
+        // Metadata only: the state root can be stat'ed but not listed, and a
+        // sibling turn's file stays unreadable.
+        let run = |args: &[&str], path: &Path| {
+            Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", profile])
+                .args(args)
+                .arg(path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(run(&["/usr/bin/stat"], &state), "{name}: cannot stat state");
+        assert!(!run(&["/bin/ls"], &state), "{name}: can list state");
+        assert!(
+            !run(&["/bin/cat"], &sibling),
+            "{name}: can read a sibling turn file"
+        );
+    }
+
+    let agy_profile = agy.args[1].to_str().unwrap();
+    assert!(agy_profile.contains("(allow network-bind (local ip \"localhost:*\"))"));
+    assert!(agy_profile.contains("(allow network-inbound (local ip \"localhost:*\"))"));
+    assert!(agy_profile.contains("(remote tcp \"localhost:*\")"));
+    assert!(
+        !agy_profile.contains(&keychain),
+        "agy must read its login keychain"
+    );
+
+    let dsh_profile = dsh.args[1].to_str().unwrap();
+    assert!(
+        dsh_profile.contains(&keychain),
+        "dsh keeps the keychain denial"
+    );
+    assert!(!dsh_profile.contains("network-bind"));
+    assert!(!dsh_profile.contains("(remote tcp \"localhost:*\")"));
+}

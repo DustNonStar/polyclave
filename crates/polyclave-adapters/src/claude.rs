@@ -228,6 +228,8 @@ impl MacosSeatbeltIsolation {
             write_roots.push_str(&format!(" (subpath \"{escaped}\")"));
         }
         let mut state_read_exceptions = write_roots.clone();
+        let mut allowed_paths: Vec<PathBuf> = vec![self.isolated_home_for(vendor)];
+        allowed_paths.extend(roots.iter().cloned());
         if let Some(config) = config {
             let canon_config = canonical_real_path(config).ok().or_else(|| {
                 Some(
@@ -236,22 +238,26 @@ impl MacosSeatbeltIsolation {
                         .join(config.file_name()?),
                 )
             });
-            let config = Self::escape_sbpl_path(canon_config.as_deref().unwrap_or(config))?;
+            let config_path = canon_config.clone().unwrap_or_else(|| config.to_path_buf());
+            let config = Self::escape_sbpl_path(&config_path)?;
             state_read_exceptions.push_str(&format!(" (literal \"{config}\")"));
+            allowed_paths.push(config_path);
         }
+        // Runtimes resolve real paths and stat every parent directory, so the
+        // directories between the state root and each allowed path must be
+        // stat-able. Only metadata: their contents and listings stay denied.
+        let state_metadata = self.state_ancestor_literals(&allowed_paths)?;
         let mut sensitive_reads = String::from(
             "(subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\")",
         );
         if let Some(home) = &self.home_dir {
-            for rel in [
-                "Library/Keychains",
-                ".ssh",
-                ".codex",
-                ".config/gh",
-                ".aws",
-                ".gnupg",
-                ".kube",
-            ] {
+            // agy keeps its login in the user's login keychain, so an agy
+            // Worker must be able to read it; every other vendor is denied.
+            if vendor != Vendor::Agy {
+                let path = Self::escape_sbpl_path(&home.join("Library").join("Keychains"))?;
+                sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
+            }
+            for rel in [".ssh", ".codex", ".config/gh", ".aws", ".gnupg", ".kube"] {
                 let path = Self::escape_sbpl_path(&home.join(rel))?;
                 sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
             }
@@ -272,6 +278,15 @@ impl MacosSeatbeltIsolation {
                 }
             }
         }
+        // agy's language server listens on an ephemeral loopback port and the
+        // CLI connects back to it, so agy gets loopback bind, accept and connect.
+        let agy_loopback = if vendor == Vendor::Agy {
+            loopback_rules.push("(remote tcp \"localhost:*\")".to_owned());
+            "(allow network-bind (local ip \"localhost:*\"))\n\
+             (allow network-inbound (local ip \"localhost:*\"))\n"
+        } else {
+            ""
+        };
         let loopback = if loopback_rules.is_empty() {
             String::new()
         } else {
@@ -301,13 +316,39 @@ impl MacosSeatbeltIsolation {
              (allow file-read*)\n\
              (deny file-read* (require-all (subpath \"{state}\")\n\
                   (require-not (require-any {state_read_exceptions}))))\n\
+             (allow file-read-metadata {state_metadata})\n\
              (deny file-read* {sensitive_reads})\n\
+             {agy_loopback}\
              (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") {write_roots})\n\
              (allow network-outbound{loopback}{proxies}\n\
                   (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
                   (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\")))\n\
                   (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))"
         ))
+    }
+
+    /// `(literal ...)` rules for the state directory and every directory between
+    /// it and each allowed path, so those directories can be stat'ed.
+    fn state_ancestor_literals(&self, allowed: &[PathBuf]) -> Result<String, Error> {
+        let mut dirs: Vec<PathBuf> = vec![self.state_dir.clone()];
+        for path in allowed {
+            let Ok(rest) = path.strip_prefix(&self.state_dir) else {
+                continue;
+            };
+            let mut current = self.state_dir.clone();
+            let components: Vec<_> = rest.components().collect();
+            for component in components.iter().take(components.len().saturating_sub(1)) {
+                current.push(component);
+                if !dirs.contains(&current) {
+                    dirs.push(current.clone());
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(dirs.len());
+        for dir in &dirs {
+            out.push(format!("(literal \"{}\")", Self::escape_sbpl_path(dir)?));
+        }
+        Ok(out.join(" "))
     }
 
     fn wrap(&self, worker: &Path, args: &[OsString], profile: String) -> (PathBuf, Vec<OsString>) {
