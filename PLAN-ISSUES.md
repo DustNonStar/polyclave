@@ -16,7 +16,7 @@ Per `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a-taskd-fixes.md` Hard
 - `crates/polyclave-core/tests/worker.rs`:
   - `fixture()` (line 53): `claude_isolation: None` -> `worker_isolation: None`; `default_claude_isolation` (line 583) -> `default_worker_isolation`.
   - `dsh_worker_end_to_end_stages_commit_via_patch_overlay` (line 1386) and `dsh_worker_cleans_up_patch_overlay_when_release_evidence_fails` (line 1461): attach `PassThroughIsolation` via `.with_isolation(Some(Arc::new(PassThroughIsolation)))` (previously ran `Vendor::Dsh` with `None` isolation).
-- `crates/polyclave-core/tests/recovery.rs` and `bins/polyclaved/src/hub_api/tests.rs`:
+- `crates/polyclave-core/tests/recovery.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `bins/polyclaved/src/hub_api.rs` (lines 2945, 3370), `bins/polyclaved/src/lead_mcp_tests.rs` (line 817), and `bins/polyclaved/src/routes.rs` (line 514):
   - `claude_isolation: None` -> `worker_isolation: None` in `RunnerConfig` struct literals.
 
 ## [direction, resolved] 2026-12-01 batch 6A Task D — `agy --sandbox` does not confine an agy Worker

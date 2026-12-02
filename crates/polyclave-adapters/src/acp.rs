@@ -383,50 +383,36 @@ fn format_denied_tool_call(params: &Value) -> String {
     format!("{title} ({kind})")
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+fn resolve_path_for_containment(path: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(component.as_os_str()),
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
                 if !matches!(
-                    out.components().next_back(),
+                    resolved.components().next_back(),
                     None | Some(Component::RootDir | Component::Prefix(_))
                 ) {
-                    out.pop();
+                    resolved.pop();
                 }
             }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    out
-}
-
-fn resolve_path_for_containment(path: &Path) -> PathBuf {
-    let lexical = normalize_lexical(path);
-    let mut suffix: Vec<OsString> = Vec::new();
-    let mut probe = lexical.as_path();
-    loop {
-        if probe.exists() {
-            if let Ok(canon) = canonical_real_path(probe) {
-                let mut resolved = canon;
-                for part in suffix.into_iter().rev() {
-                    resolved.push(part);
+            Component::Normal(part) => {
+                resolved.push(part);
+                if let Ok(canon) = canonical_real_path(&resolved) {
+                    resolved = canon;
+                } else if std::fs::symlink_metadata(&resolved)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    // Broken or cyclic symlink: fail closed rather than letting a
+                    // subsequent `..` pop back into the worktree.
+                    return None;
                 }
-                return resolved;
             }
         }
-        let Some(name) = probe.file_name() else {
-            return lexical;
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = probe.parent() else {
-            return lexical;
-        };
-        probe = parent;
     }
+    Some(resolved)
 }
 
 fn is_raw_input_path_key(key: &str) -> bool {
@@ -493,7 +479,9 @@ fn is_outside_worktree_edit(params: &Value, worktree: &Path) -> bool {
     ) {
         return false;
     }
-    let resolved_worktree = resolve_path_for_containment(worktree);
+    let Some(resolved_worktree) = resolve_path_for_containment(worktree) else {
+        return true;
+    };
     collect_edit_paths(params).into_iter().any(|raw| {
         let candidate = Path::new(raw);
         let joined = if candidate.is_relative() {
@@ -501,7 +489,8 @@ fn is_outside_worktree_edit(params: &Value, worktree: &Path) -> bool {
         } else {
             candidate.to_path_buf()
         };
-        !resolve_path_for_containment(&joined).starts_with(&resolved_worktree)
+        !resolve_path_for_containment(&joined)
+            .is_some_and(|resolved| resolved.starts_with(&resolved_worktree))
     })
 }
 

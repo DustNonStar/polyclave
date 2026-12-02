@@ -183,6 +183,17 @@ pub fn tmp_dsh_patch_path(state_dir: &Path, turn_id: i64) -> PathBuf {
         .join(format!("dsh-patch-turn-{turn_id}.yml"))
 }
 
+pub fn tmp_worker_scratch_dir(state_dir: &Path, turn_id: i64) -> PathBuf {
+    state_dir.join("tmp").join(format!("worker-{turn_id}"))
+}
+
+pub(crate) fn prepare_worker_scratch_dir(state_dir: &Path, turn_id: i64) -> Result<PathBuf, Error> {
+    private_dir(&state_dir.join("tmp"))?;
+    let scratch = tmp_worker_scratch_dir(state_dir, turn_id);
+    private_dir(&scratch)?;
+    Ok(canonical_real_path(&scratch)?)
+}
+
 fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -487,8 +498,17 @@ pub(crate) fn apply_staging_temp_env(
     env: &mut Vec<(OsString, OsString)>,
     extra_keys: &[&str],
 ) -> Result<(), Error> {
-    let temp = staging.join("polyclave-tmp");
-    private_dir(&temp)?;
+    apply_temp_dir_env(&staging.join("polyclave-tmp"), env, extra_keys)
+}
+
+/// Ensures `temp` exists (`0700`) and sets `TMPDIR`, `TMP`, `TEMP` (plus any
+/// extra vendor temp vars) in `env` to `temp`.
+pub(crate) fn apply_temp_dir_env(
+    temp: &Path,
+    env: &mut Vec<(OsString, OsString)>,
+    extra_keys: &[&str],
+) -> Result<(), Error> {
+    private_dir(temp)?;
     env.retain(|(key, _)| {
         key != "TMPDIR"
             && key != "TMP"

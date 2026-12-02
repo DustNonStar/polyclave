@@ -804,3 +804,18 @@ fn recover_removes_stale_dsh_patch_overlay() {
     assert_eq!(runner.recover().unwrap(), 1);
     assert!(!patch.exists());
 }
+
+#[test]
+fn recover_removes_stale_worker_scratch_dir() {
+    let (tmp, rm, runner, mut req) = fixture();
+    req.vendor = polyclave_proto::Vendor::Dsh;
+    let (run, _) = rm.accept(req).unwrap();
+    let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &work, "previous-boot".into());
+    let scratch = polyclave_adapters::tmp_worker_scratch_dir(&tmp.path().join("state"), turn);
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("temp.txt"), "scratch-data").unwrap();
+    assert!(scratch.is_dir());
+    assert_eq!(runner.recover().unwrap(), 1);
+    assert!(!scratch.exists());
+}

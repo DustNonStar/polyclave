@@ -1,6 +1,6 @@
 //! Crash recovery never restarts a Worker or discards release evidence early.
 use crate::{
-    runner::{remove, TurnRunner},
+    runner::{remove, remove_dir, TurnRunner},
     runs::{change, load_run, Result},
 };
 use polyclave_os::{exclude_old_supervisor, hard_stop_excludes_writers, ProcessIdentity};
@@ -200,12 +200,18 @@ impl TurnRunner {
                 .or_else(|| {
                     name.strip_prefix("dsh-patch-turn-")
                         .and_then(|s| s.strip_suffix(".yml"))
-                });
+                })
+                .or_else(|| name.strip_prefix("worker-"));
             if id
                 .and_then(|n| n.parse::<i64>().ok())
                 .is_some_and(|id| id >= 0 && !current.contains(&id))
             {
-                remove(&entry.path())?;
+                let path = entry.path();
+                if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+                    remove_dir(&path)?;
+                } else {
+                    remove(&path)?;
+                }
             }
         }
         Ok(stale.len())

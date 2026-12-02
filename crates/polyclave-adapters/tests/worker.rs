@@ -1632,9 +1632,22 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
             .expect("sandbox-exec on macOS")
             .with_dsh_home(dsh_home);
 
+        let scratch = state.join("tmp/worker-31");
+        let tmp_subpath = format!("(subpath \"{}\")", state.join("tmp").display());
+
         let agy_cmd = agy_acp_worker(&ctx, Path::new("polyclaved"), Some(&iso)).unwrap();
         assert_eq!(agy_cmd.executable, Path::new("/usr/bin/sandbox-exec"));
         assert_eq!(agy_cmd.args[0], "-p");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&scratch).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        assert!(agy_cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "TMPDIR" && Path::new(v) == scratch));
         let agy_profile = agy_cmd.args[1].to_str().unwrap();
         for expected in [
             format!(
@@ -1643,7 +1656,7 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
             ),
             format!("(subpath \"{}\")", work.display()),
             format!("(subpath \"{}\")", stage.display()),
-            format!("(subpath \"{}\")", state.join("tmp").display()),
+            format!("(subpath \"{}\")", scratch.display()),
             format!(
                 "(deny file-write* (subpath \"{}\"))",
                 work.join(".git").display()
@@ -1655,12 +1668,20 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
                 "agy profile missing {expected}: {agy_profile}"
             );
         }
+        assert!(!agy_profile.contains(&tmp_subpath));
+        assert!(!agy_profile.contains("mcp-turn-"));
+        assert!(!agy_profile.contains("dsh-patch-turn-"));
         assert!(!agy_profile.contains("localhost:1234"));
 
         let dsh_cmd = dsh_worker(&ctx, Some(&iso)).unwrap();
         assert_eq!(dsh_cmd.executable, Path::new("/usr/bin/sandbox-exec"));
         assert_eq!(dsh_cmd.args[0], "-p");
+        assert!(dsh_cmd
+            .env
+            .iter()
+            .any(|(k, v)| k == "TMPDIR" && Path::new(v) == scratch));
         let dsh_profile = dsh_cmd.args[1].to_str().unwrap();
+        let own_patch = tmp_dsh_patch_path(&state, 31);
         for expected in [
             format!(
                 "(subpath \"{}\")",
@@ -1668,7 +1689,8 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
             ),
             format!("(subpath \"{}\")", work.display()),
             format!("(subpath \"{}\")", stage.display()),
-            format!("(subpath \"{}\")", state.join("tmp").display()),
+            format!("(subpath \"{}\")", scratch.display()),
+            format!("(literal \"{}\")", own_patch.display()),
             format!(
                 "(deny file-write* (subpath \"{}\"))",
                 work.join(".git").display()
@@ -1682,6 +1704,9 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
                 "dsh profile missing {expected}: {dsh_profile}"
             );
         }
+        assert!(!dsh_profile.contains(&tmp_subpath));
+        assert!(!dsh_profile.contains("mcp-turn-"));
+        assert!(!dsh_profile.contains("dsh-patch-turn-32"));
         assert!(!dsh_profile.contains("8443"));
 
         let _ = std::fs::remove_file(tmp_dsh_patch_path(&state, 31));
@@ -1693,5 +1718,84 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
         assert!(absent_profile.contains("(remote tcp \"localhost:4310\")"));
         assert!(!absent_profile.contains("localhost:1234"));
         assert!(!absent_profile.contains("localhost:8000"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_turn_scratch_blocks_other_turns_files() {
+    use polyclave_adapters::MacosSeatbeltIsolation;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let fake_cli = root.join("fake-cli");
+    for d in [&state, &state.join("tmp"), &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let other_mcp = state.join("tmp/mcp-turn-99.json");
+    let other_dsh = state.join("tmp/dsh-patch-turn-99.yml");
+    let other_scratch = state.join("tmp/worker-99");
+    std::fs::create_dir_all(&other_scratch).unwrap();
+    std::fs::write(&other_mcp, b"secret-mcp").unwrap();
+    std::fs::write(&other_dsh, b"secret-dsh").unwrap();
+    std::fs::write(other_scratch.join("secret.txt"), b"secret-scratch").unwrap();
+
+    let ctx = WorkerContext {
+        executable: &fake_cli,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 31,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+    let iso = MacosSeatbeltIsolation::detect(&state).unwrap();
+    for cmd in [
+        agy_acp_worker(&ctx, Path::new("polyclaved"), Some(&iso)).unwrap(),
+        dsh_worker(&ctx, Some(&iso)).unwrap(),
+    ] {
+        let profile = cmd.args[1].to_str().unwrap();
+        let can_read = |path: &Path| {
+            Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", profile, "/bin/cat"])
+                .arg(path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let can_write = |path: &Path| {
+            Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", profile, "/usr/bin/touch"])
+                .arg(path)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!can_read(&other_mcp));
+        assert!(!can_read(&other_dsh));
+        assert!(!can_read(&other_scratch.join("secret.txt")));
+        assert!(!can_write(&other_mcp));
+        assert!(!can_write(&other_dsh));
+        assert!(!can_write(&state.join("tmp/injected")));
+        assert!(can_write(&state.join("tmp/worker-31/ok")));
     }
 }

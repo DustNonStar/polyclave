@@ -1,6 +1,6 @@
 use crate::{
-    apply_staging_temp_env, base_environment, prepare_isolated_home, private_dir, push_option,
-    roots, tmp_dsh_patch_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
+    apply_temp_dir_env, base_environment, prepare_isolated_home, prepare_worker_scratch_dir,
+    push_option, roots, tmp_dsh_patch_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{resolve_cli_binary, write_private_file};
 use polyclave_proto::{AgentEvent, Vendor};
@@ -110,22 +110,23 @@ pub fn dsh_worker(
         dsh_model_override(ctx.model),
     )?;
     let executable = resolve_cli_binary(ctx.executable)?;
+    let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
     let patch = tmp_dsh_patch_path(ctx.state_dir, ctx.turn_id);
     let args = dsh_args_with_patch(Some(&patch), &paths, ctx.thread);
+    let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
     let (executable, args) = isolation.verified_worker_command_for(
         Vendor::Dsh,
         &executable,
         &args,
-        &paths,
+        &isolation_roots,
         Some(&patch),
         ctx.mcp_url,
     )?;
     let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Dsh)?;
     // Only write the token-bearing overlay once the run can actually start.
-    private_dir(&ctx.state_dir.join("tmp"))?;
     write_private_file(&patch, yaml.as_bytes())?;
     let mut env = base_environment();
-    apply_staging_temp_env(&paths[1], &mut env, &[])?;
+    apply_temp_dir_env(&scratch, &mut env, &[])?;
     env.push(("DSH_HOME".into(), isolated_home.into_os_string()));
     // `dsh` authenticates MCP through the overlay's Authorization header, so the
     // token never reaches the environment of the tools it runs.

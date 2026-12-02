@@ -1,8 +1,8 @@
 use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
 use polyclave_adapters::{
     agy_acp_worker, claude_worker, codex_worker, dsh_worker, parse_agy, parse_claude, parse_codex,
-    parse_dsh, tmp_config_path, tmp_dsh_patch_path, vendor_capabilities, WorkerCommand,
-    WorkerContext, WorkerIsolation,
+    parse_dsh, tmp_config_path, tmp_dsh_patch_path, tmp_worker_scratch_dir, vendor_capabilities,
+    WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{
     boot_epoch, canonical_real_path, create_private_dir, hard_stop_excludes_writers,
@@ -793,6 +793,7 @@ impl TurnRunner {
     pub(crate) fn remove_turn_files(&self, turn: i64) -> Result<()> {
         remove(&tmp_config_path(&self.state, turn))?;
         remove(&tmp_dsh_patch_path(&self.state, turn))?;
+        remove_dir(&tmp_worker_scratch_dir(&self.state, turn))?;
         remove(&self.marker(turn))
     }
 }
@@ -905,6 +906,16 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(Error::Invalid("could not remove a temporary turn file")),
+    }
+}
+
+pub(crate) fn remove_dir(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Error::Invalid(
+            "could not remove a temporary turn directory",
+        )),
     }
 }
 

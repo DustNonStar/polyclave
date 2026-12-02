@@ -1,6 +1,6 @@
 use crate::{
-    apply_staging_temp_env, base_environment, prepare_isolated_home, roots, Error, WorkerCommand,
-    WorkerContext, WorkerIsolation,
+    apply_temp_dir_env, base_environment, prepare_isolated_home, prepare_worker_scratch_dir, roots,
+    Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{AgentEvent, Vendor};
@@ -38,16 +38,18 @@ pub fn agy_acp_worker(
         strict_resume: false,
     };
     let bridge_args = crate::acp::bridge_args(&opts);
+    let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
+    let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
     let (executable, args) = isolation.verified_worker_command_for(
         Vendor::Agy,
         bridge,
         &bridge_args,
-        &paths,
+        &isolation_roots,
         None,
         ctx.mcp_url,
     )?;
     let mut env = base_environment();
-    apply_staging_temp_env(&paths[1], &mut env, &[])?;
+    apply_temp_dir_env(&scratch, &mut env, &[])?;
     // `--gemini-dir` is what keeps the user's global MCP servers out (verified
     // live: only `host` is listed). The home variables point at the same
     // isolated directory as a second guard.

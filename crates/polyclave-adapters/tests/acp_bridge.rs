@@ -1843,7 +1843,7 @@ fn worker_permission_policy_rejects_outside_worktree_edits_and_allows_inside_and
         json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
     );
 
-    // Symlink inside worktree pointing outside -> reject_once
+    // Symlink inside worktree pointing outside -> reject_once, including `..` after symlink.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside, worktree.join("escape-link")).unwrap();
@@ -1854,6 +1854,37 @@ fn worker_permission_policy_rejects_outside_worktree_edits_and_allows_inside_and
         assert_eq!(
             permission_answer_for_worktree(
                 &symlink_escape,
+                PermissionPolicy::Worker,
+                Some(&worktree)
+            ),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-1"}})
+        );
+
+        let outside_sub = outside.join("sub");
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::os::unix::fs::symlink(&outside_sub, worktree.join("link")).unwrap();
+        let parent_after_symlink = json!({
+            "toolCall": {"kind": "edit", "locations": [{"path": "link/../x"}]},
+            "options": options,
+        });
+        assert_eq!(
+            permission_answer_for_worktree(
+                &parent_after_symlink,
+                PermissionPolicy::Worker,
+                Some(&worktree)
+            ),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-1"}})
+        );
+
+        std::os::unix::fs::symlink(outside.join("missing-sub"), worktree.join("broken-link"))
+            .unwrap();
+        let parent_after_broken_symlink = json!({
+            "toolCall": {"kind": "edit", "locations": [{"path": "broken-link/../x"}]},
+            "options": options,
+        });
+        assert_eq!(
+            permission_answer_for_worktree(
+                &parent_after_broken_symlink,
                 PermissionPolicy::Worker,
                 Some(&worktree)
             ),

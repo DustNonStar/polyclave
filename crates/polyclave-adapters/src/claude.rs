@@ -230,7 +230,14 @@ impl MacosSeatbeltIsolation {
         }
         let mut state_read_exceptions = write_roots.clone();
         if let Some(config) = config {
-            let config = Self::escape_sbpl_path(config)?;
+            let canon_config = canonical_real_path(config).ok().or_else(|| {
+                Some(
+                    canonical_real_path(config.parent()?)
+                        .ok()?
+                        .join(config.file_name()?),
+                )
+            });
+            let config = Self::escape_sbpl_path(canon_config.as_deref().unwrap_or(config))?;
             state_read_exceptions.push_str(&format!(" (literal \"{config}\")"));
         }
         let mut sensitive_reads = String::from(
@@ -340,10 +347,10 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
             .and_then(|port| port.parse::<u16>().ok())
             .filter(|port| *port != 0)
             .ok_or(Error::Invalid)?;
-        let [worktree, staging] = roots else {
-            return Err(Error::Invalid);
-        };
         let write_roots = if vendor == Vendor::Claude {
+            let [worktree, staging] = roots else {
+                return Err(Error::Invalid);
+            };
             let isolated_home = self.isolated_home_for(vendor);
             let uid = std::fs::metadata(&isolated_home)
                 .or_else(|_| std::fs::metadata(&self.state_dir))
@@ -358,14 +365,13 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
                 claude_uid_tmp,
             ]
         } else {
-            vec![
-                worktree.clone(),
-                staging.clone(),
-                self.state_dir.join("tmp"),
-            ]
+            let [worktree, staging, scratch] = roots else {
+                return Err(Error::Invalid);
+            };
+            vec![worktree.clone(), staging.clone(), scratch.clone()]
         };
         let mut profile = self.profile_for_vendor(vendor, &write_roots, config, Some(port))?;
-        let git = Self::escape_sbpl_path(&worktree.join(".git"))?;
+        let git = Self::escape_sbpl_path(&roots[0].join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
         Ok(self.wrap(worker, args, profile))
     }

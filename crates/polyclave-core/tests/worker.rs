@@ -1566,3 +1566,66 @@ async fn runner_refuses_agy_and_dsh_without_isolation_but_allows_codex() {
     let codex_settled = finished(codex_job).await;
     assert_eq!(codex_settled.status, RunStatus::Done, "{codex_settled:?}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dsh_worker_cleans_up_scratch_dir_on_normal_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = fixture().await;
+    let fake_dsh = f._temp.path().join("fake-dsh-scratch");
+    let script = r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+sys.stdin.read()
+tmpdir = pathlib.Path(os.environ["TMPDIR"])
+assert tmpdir.name.startswith("worker-"), tmpdir
+(tmpdir / "probe.txt").write_text("scratch")
+print(json.dumps({"type": "session", "sessionId": "dsh-scratch-1"}), flush=True)
+print(json.dumps({"type": "text", "text": "done"}), flush=True)
+print(json.dumps({"type": "final", "sessionId": "dsh-scratch-1", "reason": {"kind": "completed"}, "text": "done"}), flush=True)
+"#;
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    struct PassThroughIsolation;
+    impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _roots: &[std::path::PathBuf],
+        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error>
+        {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+    f.runner = f
+        .runner
+        .clone()
+        .with_dsh(fake_dsh)
+        .with_isolation(Some(Arc::new(PassThroughIsolation)));
+
+    let mut req = f.request.clone();
+    req.request_id = "dsh-scratch-cleanup".into();
+    req.vendor = polyclave_proto::Vendor::Dsh;
+    let (admitted, _) = f.manager.accept(req).unwrap();
+    let job = f
+        .runner
+        .schedule(&admitted.id, TurnMode::Start, "write scratch".into())
+        .unwrap();
+    let settled = finished(job).await;
+    assert_eq!(settled.status, RunStatus::Interrupted);
+
+    let leftovers: Vec<String> = std::fs::read_dir(f._temp.path().join("state/tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with("worker-")
+                || name.starts_with("dsh-patch-turn-")
+                || name.starts_with("mcp-turn-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "normal turn end left turn scratch/config files behind: {leftovers:?}"
+    );
+}
