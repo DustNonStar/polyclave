@@ -2531,3 +2531,18 @@ The user hands all further work to Gemini as lead. Start with `scripts/lead/READ
 1. Read `scripts/lead/README.md`, `NEXT.md`, the batch 6B work list and `docs/LESSONS.md` 31–36.
 2. Check the daemon is up (`GET /api/sessions` with the local token) instead of restarting it.
 3. Revise the batch 6B work list per `NEXT.md` (drop Task 1, update models and the sandbox section), then ask the user before dispatching.
+
+## Batch 6B Task 2 — refusal reasons, manual Ticket close, gate failure detail, profile models and test debt
+
+Commits:
+- dd4b4f1 fix(hub): give remaining refusals a reason, close tickets by hand, and tighten batch 5 tests
+- b49c941 fix(os): deny .config/gcloud in seatbelt and clean up batch 6A test nits
+- 5959bc4 fix(os): deny reading other sessions' ttys in seatbelt profile
+- d5e1065 feat(hub): record pr gate failure detail and discover agy/dsh profile models
+
+Tests: code by `codex` / `gpt-6.1-terra` / `medium` Workers (`r98fcecca`, `r03840259`, `re5ca52f5`, `rd91a3187`, `ra480ae91`, `r05f7f5a7`, `r06cbc3d1`, `r21f0c1b3`) under lead Gemini; 1-line `builtin_profiles()` setup added by the lead in the new `cli_model_discovery_routes_use_fixtures_and_user_patch` test, and flagged test-literal history squashed into `d5e1065` with authorship reset. Blind reviews by `codex` / `gpt-6.2-sol` / `medium` (`r28aeba87`, `r56fad66c`); all round-1 and round-2 findings addressed. Host gates on `d5e1065`: `FMT_OK`, `CLIPPY_OK`, workspace tests `466 passed / 0 failed`, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, `browser exit=0 ok=33`. Existing test changes are recorded in `PLAN-ISSUES.md` (item 9 entries, `PassThroughIsolation` deduplication, PTY negative tty assertion, and `status_detail: None` in `crates/polyclave-proto/src/lib.rs`).
+Hand check: none in the browser (no UI change; UI rendering of `status_detail`, Ticket close, and profile errors is Task 4, and live checks of refusals/model selection/closing the 32 stale Tickets are Task 5).
+Issues: `PLAN-ISSUES.md` updated with the authorized existing-test records.
+Cleanup: no host processes started for this branch; `gate-batch6b-*` worktrees and logs to be removed after merge.
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
+Not done: native macOS and Windows CI on this branch head (running on push); Task 5 live checks (profile switch refusals, `agy-cli`/`dsh-cli` live model selection, `status_detail`, closing the 32 finished `active` Tickets).
