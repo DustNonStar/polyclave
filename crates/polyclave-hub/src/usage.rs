@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::{io::AsyncReadExt, sync::Mutex};
 
 #[derive(Clone, Default)]
 struct Quota {
@@ -69,7 +69,7 @@ fn parse_quotas(v: &Value) -> Quota {
                     let k = key.to_lowercase();
                     let w = window(&k).or(own);
                     let n = number(val).and_then(|n| {
-                        if k.contains("percent") || k == "utilization" {
+                        if k.contains("percent") || k.contains("utilization") {
                             Some(n)
                         } else if k.contains("fraction") {
                             Some(n * 100.0)
@@ -125,9 +125,22 @@ fn merge(mut rows: Vec<Value>, quotas: Vec<(&str, Quota)>) -> Vec<Value> {
     rows
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct UsageCollector {
     cache: Arc<Mutex<Option<CachedUsage>>>,
+    client: Option<reqwest::Client>,
+}
+impl Default for UsageCollector {
+    fn default() -> Self {
+        Self {
+            cache: Arc::default(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .ok(),
+        }
+    }
 }
 type CachedUsage = (Instant, Vec<(&'static str, Quota)>);
 fn expired(at: Instant, now: Instant) -> bool {
@@ -138,7 +151,7 @@ impl UsageCollector {
         self.merge_with(rows, Duration::from_secs(6), || async move {
             let (agy, deepseek, codex, claude) = tokio::join!(
                 probe_cli("agy"),
-                probe_deepseek(store),
+                probe_deepseek(store, self.client.as_ref()),
                 probe_cli("codex"),
                 probe_cli("claude")
             );
@@ -182,18 +195,30 @@ async fn probe_cli(name: &str) -> Quota {
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
         .kill_on_drop(true);
-    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
+    let work = async {
+        let mut child = cmd.spawn().ok()?;
+        let mut buf = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take((1024 * 1024 + 1) as u64)
+            .read_to_end(&mut buf)
+            .await
+            .ok()?;
+        if buf.len() > 1024 * 1024 || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        Some(buf)
+    };
+    let Ok(Some(output)) = tokio::time::timeout(Duration::from_secs(5), work).await else {
         return Quota::default();
     };
-    if !output.status.success() || output.stdout.len() > 1024 * 1024 {
-        return Quota::default();
-    }
-    serde_json::from_slice::<Value>(&output.stdout)
+    serde_json::from_slice::<Value>(&output)
         .map(|v| parse_quotas(&v))
         .unwrap_or_default()
 }
-async fn probe_deepseek(store: Store) -> Quota {
-    probe_deepseek_with_url(store, "https://api.deepseek.com/user/balance").await
+async fn probe_deepseek(store: Store, client: Option<&reqwest::Client>) -> Quota {
+    probe_deepseek_with_url(store, client, "https://api.deepseek.com/user/balance").await
 }
 const MAX_BALANCE_BODY: usize = 64 * 1024;
 fn parse_balance_body(body: &[u8]) -> Option<f64> {
@@ -202,8 +227,13 @@ fn parse_balance_body(body: &[u8]) -> Option<f64> {
     }
     parse_balance(&serde_json::from_slice(body).ok()?)
 }
-async fn probe_deepseek_with_url(store: Store, url: &str) -> Quota {
+async fn probe_deepseek_with_url(
+    store: Store,
+    client: Option<&reqwest::Client>,
+    url: &str,
+) -> Quota {
     let work = async move {
+        let client = client?;
         let secret = tokio::task::spawn_blocking(move || {
             let provider =
                 crate::api_provider::ApiHubProvider::from_registered(&store, "deepseek-api")
@@ -218,11 +248,6 @@ async fn probe_deepseek_with_url(store: Store, url: &str) -> Quota {
         })
         .await
         .ok()??;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .ok()?;
         let mut response = client
             .get(url)
             .bearer_auth(secret.as_str())
@@ -271,6 +296,10 @@ mod tests {
         );
         assert_eq!(q.five_hour, Some(75.0));
         assert_eq!(q.weekly, Some(42.0));
+        assert_eq!(
+            parse_quotas(&json!({"five_hour_utilization":42})).five_hour,
+            Some(42.0)
+        );
         let q = parse_quotas(&json!({"5h":{"used":5,"limit":0},"7d":{"used_fraction":"NaN"}}));
         assert!(q.five_hour.is_none() && q.weekly.is_none());
     }
