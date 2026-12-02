@@ -29,7 +29,26 @@ fn parse_balance(v: &Value) -> Option<f64> {
     number(&entry["total_balance"]).filter(|v| *v >= 0.0)
 }
 fn parse_quotas(v: &Value) -> Quota {
-    fn visit(v: &Value, window: Option<&str>, q: &mut Quota) {
+    fn window(s: &str) -> Option<&'static str> {
+        let s = s.to_lowercase().replace(['_', '-', ' '], "");
+        if s.contains("fivehour") || s.contains("5hour") || s.contains("5h") {
+            Some("five")
+        } else if s.contains("week") || s.contains("sevenday") || s.contains("7d") {
+            Some("week")
+        } else {
+            None
+        }
+    }
+    fn set(q: &mut Quota, w: Option<&str>, n: f64) {
+        if (0.0..=100.0).contains(&n) {
+            match w {
+                Some("five") => q.five_hour = Some(n),
+                Some("week") => q.weekly = Some(n),
+                _ => (),
+            }
+        }
+    }
+    fn visit(v: &Value, context: Option<&str>, q: &mut Quota) {
         match v {
             Value::Object(m) => {
                 let name = ["name", "label", "window", "period", "type"]
@@ -38,26 +57,19 @@ fn parse_quotas(v: &Value) -> Quota {
                     .collect::<Vec<_>>()
                     .join(" ")
                     .to_lowercase();
-                let own =
-                    if name.contains("5h") || name.contains("5 hour") || name.contains("five_hour")
-                    {
-                        Some("five")
-                    } else if name.contains("week") || name.contains("7d") {
-                        Some("week")
-                    } else {
-                        window
-                    };
+                let own = window(&name).or(context);
+                if let Some(limit) = m.get("limit").and_then(number).filter(|n| *n > 0.0) {
+                    if let Some(used) = m.get("used").and_then(number) {
+                        set(q, own, used / limit * 100.0);
+                    } else if let Some(remaining) = m.get("remaining").and_then(number) {
+                        set(q, own, 100.0 - remaining / limit * 100.0);
+                    }
+                }
                 for (key, val) in m {
                     let k = key.to_lowercase();
-                    let w = if k.contains("five_hour") || k.contains("5_hour") || k == "fivehour" {
-                        Some("five")
-                    } else if k.contains("week") || k.contains("seven_day") {
-                        Some("week")
-                    } else {
-                        own
-                    };
+                    let w = window(&k).or(own);
                     let n = number(val).and_then(|n| {
-                        if k.contains("percent") || k.contains("percentage") {
+                        if k.contains("percent") || k == "utilization" {
                             Some(n)
                         } else if k.contains("fraction") {
                             Some(n * 100.0)
@@ -74,11 +86,7 @@ fn parse_quotas(v: &Value) -> Quota {
                             None
                         };
                         if let Some(used) = used.filter(|x| (0.0..=100.0).contains(x)) {
-                            if w == "five" {
-                                q.five_hour = Some(used);
-                            } else {
-                                q.weekly = Some(used);
-                            }
+                            set(q, Some(w), used);
                         }
                     }
                     visit(val, w, q);
@@ -86,7 +94,7 @@ fn parse_quotas(v: &Value) -> Quota {
             }
             Value::Array(a) => {
                 for x in a {
-                    visit(x, window, q);
+                    visit(x, context, q);
                 }
             }
             _ => (),
@@ -127,16 +135,36 @@ fn expired(at: Instant, now: Instant) -> bool {
 }
 impl UsageCollector {
     pub async fn merge(&self, store: Store, rows: Vec<Value>) -> Vec<Value> {
+        self.merge_with(rows, Duration::from_secs(6), || async move {
+            let (agy, deepseek, codex, claude) = tokio::join!(
+                probe_cli("agy"),
+                probe_deepseek(store),
+                probe_cli("codex"),
+                probe_cli("claude")
+            );
+            vec![
+                ("Antigravity", agy),
+                ("DeepSeek", deepseek),
+                ("Codex", codex),
+                ("Claude", claude),
+            ]
+        })
+        .await
+    }
+    async fn merge_with<F, Fut>(&self, rows: Vec<Value>, timeout: Duration, probe: F) -> Vec<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<(&'static str, Quota)>>,
+    {
         let mut cache = self.cache.lock().await;
         if cache
             .as_ref()
             .is_none_or(|(at, _)| expired(*at, Instant::now()))
         {
-            let (agy, deepseek) = tokio::join!(probe_agy(), probe_deepseek(store));
-            *cache = Some((
-                Instant::now(),
-                vec![("Antigravity", agy), ("DeepSeek", deepseek)],
-            ));
+            let quotas = tokio::time::timeout(timeout, probe())
+                .await
+                .unwrap_or_default();
+            *cache = Some((Instant::now(), quotas));
         }
         merge(
             rows,
@@ -144,8 +172,8 @@ impl UsageCollector {
         )
     }
 }
-async fn probe_agy() -> Quota {
-    let Ok(binary) = polyclave_os::resolve_cli_binary(Path::new("agy")) else {
+async fn probe_cli(name: &str) -> Quota {
+    let Ok(binary) = polyclave_os::resolve_cli_binary(Path::new(name)) else {
         return Quota::default();
     };
     let mut cmd = tokio::process::Command::new(binary);
@@ -165,6 +193,16 @@ async fn probe_agy() -> Quota {
         .unwrap_or_default()
 }
 async fn probe_deepseek(store: Store) -> Quota {
+    probe_deepseek_with_url(store, "https://api.deepseek.com/user/balance").await
+}
+const MAX_BALANCE_BODY: usize = 64 * 1024;
+fn parse_balance_body(body: &[u8]) -> Option<f64> {
+    if body.len() > MAX_BALANCE_BODY {
+        return None;
+    }
+    parse_balance(&serde_json::from_slice(body).ok()?)
+}
+async fn probe_deepseek_with_url(store: Store, url: &str) -> Quota {
     let work = async move {
         let secret = tokio::task::spawn_blocking(move || {
             let provider =
@@ -185,16 +223,28 @@ async fn probe_deepseek(store: Store) -> Quota {
             .timeout(Duration::from_secs(5))
             .build()
             .ok()?;
-        let response = client
-            .get("https://api.deepseek.com/user/balance")
+        let mut response = client
+            .get(url)
             .bearer_auth(secret.as_str())
             .send()
             .await
             .ok()?
             .error_for_status()
             .ok()?;
-        let v: Value = response.json().await.ok()?;
-        parse_balance(&v)
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_BALANCE_BODY as u64)
+        {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > MAX_BALANCE_BODY - body.len() {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        parse_balance_body(&body)
     };
     Quota {
         balance: tokio::time::timeout(Duration::from_secs(5), work)
@@ -209,6 +259,79 @@ async fn probe_deepseek(store: Store) -> Quota {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn parses_ratio_and_window_aliases() {
+        let q = parse_quotas(
+            &json!({"windows":[{"window":"5h","used":2,"limit":4},{"period":"7d","remaining_fraction":0.25}]}),
+        );
+        assert_eq!(q.five_hour, Some(50.0));
+        assert_eq!(q.weekly, Some(75.0));
+        let q = parse_quotas(
+            &json!({"fiveHour":{"remaining":1,"limit":4},"seven_day":{"utilization":42}}),
+        );
+        assert_eq!(q.five_hour, Some(75.0));
+        assert_eq!(q.weekly, Some(42.0));
+        let q = parse_quotas(&json!({"5h":{"used":5,"limit":0},"7d":{"used_fraction":"NaN"}}));
+        assert!(q.five_hour.is_none() && q.weekly.is_none());
+    }
+    #[test]
+    fn rejects_bad_balances_and_oversized_body() {
+        assert_eq!(
+            parse_balance(&json!({"balance_infos":[{"currency":"CNY","total_balance":"-1"}]})),
+            None
+        );
+        assert_eq!(
+            parse_balance(&json!({"balance_infos":[{"total_balance":"NaN"}]})),
+            None
+        );
+        assert_eq!(parse_balance_body(&vec![b' '; MAX_BALANCE_BODY + 1]), None);
+        assert_eq!(
+            parse_balance_body(br#"{"balance_infos":[{"currency":"USD","total_balance":"2"}]}"#),
+            Some(2.0)
+        );
+    }
+    #[tokio::test]
+    async fn cache_coalesces_and_expires() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let collector = UsageCollector::default();
+        let calls = AtomicUsize::new(0);
+        let probe = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            vec![(
+                "Codex",
+                Quota {
+                    five_hour: Some(12.0),
+                    ..Default::default()
+                },
+            )]
+        };
+        let (a, b) = tokio::join!(
+            collector.merge_with(vec![], Duration::from_secs(6), probe),
+            collector.merge_with(vec![], Duration::from_secs(6), probe)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(a[0]["turns"], 0);
+        assert_eq!(b[0]["five_hour"], 12.0);
+        collector.cache.lock().await.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(60);
+        collector
+            .merge_with(vec![], Duration::from_secs(6), probe)
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn timeout_is_fail_soft() {
+        let collector = UsageCollector::default();
+        let rows = collector
+            .merge_with(
+                vec![json!({"vendor":"Codex","turns":1})],
+                Duration::ZERO,
+                || async { std::future::pending::<Vec<(&'static str, Quota)>>().await },
+            )
+            .await;
+        assert_eq!(rows[0]["turns"], 1);
+        assert_eq!(rows.len(), 1);
+    }
     #[test]
     fn merges_live_usage_and_preserves_ledger() {
         let rows = merge(
