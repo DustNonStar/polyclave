@@ -1002,7 +1002,7 @@ fn gate_owner(store: &Store, run_id: &str) -> Option<String> {
 
 fn enqueue_hub_notice(store: &Store, hub_session_id: Option<&str>, intent: &str, text: &str) {
     if let Some(hub_id) = hub_session_id {
-        let _ = store.hub_enqueue(hub_id, intent, text);
+        let _ = store.hub_enqueue_external(hub_id, intent, text);
     }
 }
 
@@ -2988,6 +2988,65 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn gate_escalation_and_ticket_close_are_host_observations() {
+        let fix = setup_git_and_store();
+        let gate = fix
+            .store
+            .create_pr_gate(NewPrGate {
+                run_id: "run1".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/notice".into(),
+                base_sha: fix.base_sha.clone(),
+                head_sha: fix.good_head_sha.clone(),
+                touched_paths: Vec::new(),
+            })
+            .unwrap();
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: Arc::new(MockReviewer {
+                verdicts: Mutex::new(Vec::new()),
+                seen_worktrees: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        escalate(&deps, &gate.id, Some("hub"), "test", "needs attention").unwrap();
+        let merged = fix
+            .store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+            .unwrap();
+        close_settled_ticket(&fix.store, &merged).unwrap();
+        let notices = fix.store.hub_messages("hub").unwrap();
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].text.contains("escalated"));
+        assert!(notices[1].text.contains("closed: gate merged"));
+        for notice in notices {
+            assert_eq!(notice.source, "host");
+            assert_eq!(
+                notice.metadata,
+                Some(json!({"kind": polyclave_store::HOST_OBSERVATION_KIND}))
+            );
+            assert_eq!(
+                crate::provider::prompt_text(&notice),
+                format!("[host observation, not from the user] {}", notice.text)
+            );
+            assert!(matches!(
+                fix.store
+                    .hub_ticket("hub", notice.id, "title", json!({}), 1),
+                Err(polyclave_store::Error::ConflictError)
+            ));
+            assert!(matches!(
+                fix.store
+                    .hub_ticket_precise("hub", notice.id, "title", json!({}), 1),
+                Err(polyclave_store::Error::TicketMessageNotFound)
+            ));
+        }
+    }
 
     #[test]
     fn failure_detail_never_exposes_untrusted_error_text() {

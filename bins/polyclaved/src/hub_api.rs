@@ -1711,7 +1711,7 @@ impl Hub {
             .map_err(|_| Error::Store)?;
         polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
         if let Some(hub) = hub_session_id.as_deref() {
-            let _ = self.store.hub_enqueue(
+            let _ = self.store.hub_enqueue_external(
                 hub,
                 &format!("pr_gate:{gate_id}:local_approved"),
                 &format!(
@@ -1771,7 +1771,7 @@ impl Hub {
                     let detail = polyclave_hub::pr_gate::sanitized_gate_failure(&err);
                     let _ = deps.store.set_pr_gate_failed(&gate_id, &detail);
                     if let Some(hub_id) = hub_session_id.as_deref() {
-                        let _ = deps.store.hub_enqueue(
+                        let _ = deps.store.hub_enqueue_external(
                             hub_id,
                             &format!("pr_gate:{gate_id}:failed"),
                             &format!("PR gate {gate_id} failed: {detail}"),
@@ -1893,7 +1893,7 @@ impl Hub {
         };
         if self
             .store
-            .hub_enqueue(&run.hub_session_id, &format!("pr_gate_offer:{id}"), &text)
+            .hub_enqueue_external(&run.hub_session_id, &format!("pr_gate_offer:{id}"), &text)
             .is_ok()
         {
             self.kick(run.hub_session_id.clone());
@@ -1934,7 +1934,7 @@ impl Hub {
         if let Err(reason) = started {
             if self
                 .store
-                .hub_enqueue(
+                .hub_enqueue_external(
                     &run.hub_session_id,
                     &format!("pr_gate_auto_failed:{id}"),
                     &format!("The automatic PR gate for Run {id} did not start: {reason}; open it by hand"),

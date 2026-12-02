@@ -558,7 +558,9 @@ The batch was re-read against the diff rather than the test output. Three real p
 
 Two coverage gaps were also closed: `a_ledger_with_rows_upgrades_to_the_check_id_key_without_losing_them` exercises the `test_results` rebuild **with rows in it** (the earlier test only counted columns on an empty table), and the 2.6 daemon test now drives the production `Hub::scm_observer` wiring instead of a hand-built observer, waiting for the owning Hub to claim the queued message. Removing `.with_wake(Hub::kick)` makes it fail with "hub-a was not woken".
 
-## [detail] Host gate notices still reach the Hub as `source='user'`
+## [detail, resolved] Host gate notices still reach the Hub as `source='user'`
+
+**Resolution:** PR gate notices now use the host observation channel; regression coverage verifies their provenance and rejects them as Ticket bases.
 
 Every PR-gate notice in `crates/polyclave-hub/src/pr_gate.rs` (`escalate`, the auto-merge warnings from this batch, the pause reconciliation) is written with `Store::hub_enqueue`, which stores `source='user'`. `docs/LESSONS.md` §10 records that only the person's own input may be `source='user'`, and this batch added the host-observation channel for SCM data (`hub_enqueue_external` + `{"kind":"scm_observation"}` + the prompt prefix).
 
