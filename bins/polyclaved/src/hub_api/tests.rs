@@ -6563,6 +6563,49 @@ async fn removed_cua_routes_return_not_found() {
 }
 
 #[tokio::test]
+async fn local_gate_merge_closes_settled_ticket() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, head_sha) = setup_git_run_fixture(dir.path(), &hub);
+    let snapshot_run_id = run_id.clone();
+    hub.store.write(move |db| {
+        db.execute("UPDATE run_publish_origins SET urls_json = '[]', push_urls_json = '[]' WHERE run_id = ?1", [&snapshot_run_id])?;
+        Ok(())
+    }).unwrap();
+    let (req, deps, _) = hub
+        .prepare_pr_gate_run(PrGateRunInputs {
+            target_id: run_id,
+            hub_session_id: Some("hub".into()),
+            repo_slug: None,
+            branch: None,
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: Some(ReviewMode::Off),
+        })
+        .ok()
+        .unwrap();
+    let gate = hub.start_pr_gate_async(deps, req).await.unwrap();
+    hub.wait_pr_gate(&gate.id).await;
+    hub.approve_pr_gate(&gate.id, &head_sha, None)
+        .await
+        .unwrap();
+    let status: String = hub
+        .store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT status FROM tickets WHERE id='t-gate'", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(status, "done");
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, base_sha, head_sha) = setup_git_run_fixture(dir.path(), &hub);

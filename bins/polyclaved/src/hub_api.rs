@@ -1679,7 +1679,10 @@ impl Hub {
             return Err(Error::Policy);
         }
         match gate.status {
-            PrGateStatus::Merged => return Ok(gate),
+            PrGateStatus::Merged => {
+                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &gate)?;
+                return Ok(gate);
+            }
             PrGateStatus::AwaitingHumanApproval => {}
             _ => return Err(Error::Policy),
         }
@@ -1704,6 +1707,7 @@ impl Hub {
             .store
             .set_pr_gate_status(gate_id, PrGateStatus::Merged)
             .map_err(|_| Error::Store)?;
+        polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
         if let Some(hub) = hub_session_id.as_deref() {
             let _ = self.store.hub_enqueue(
                 hub,

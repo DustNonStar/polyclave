@@ -993,7 +993,7 @@ fn enqueue_hub_notice(store: &Store, hub_session_id: Option<&str>, intent: &str,
     }
 }
 
-pub(crate) fn close_settled_ticket(store: &Store, gate: &PrGateDto) -> Result<()> {
+pub fn close_settled_ticket(store: &Store, gate: &PrGateDto) -> Result<()> {
     if store
         .auto_close_ticket_if_settled(&gate.ticket_id)
         .map_err(map_store_err)?
