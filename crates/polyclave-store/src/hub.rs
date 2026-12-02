@@ -100,7 +100,7 @@ impl Store {
                 "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND status IN ('active','proposed','blocked_on_user'))
                  AND NOT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running'))
                  AND NOT EXISTS(SELECT 1 FROM remote_dispatches WHERE ticket_id=?1 AND outcome='reserved')
-                 AND NOT EXISTS(SELECT 1 FROM pr_gates WHERE ticket_id=?1 AND status NOT IN ('merged','failed','escalated','scope_violation','paused'))",
+                 AND NOT EXISTS(SELECT 1 FROM pr_gates WHERE ticket_id=?1 AND status NOT IN ('merged','failed','escalated','scope_violation'))",
                 [&ticket], |r| r.get(0),
             )?;
             if !eligible { return Ok(None); }

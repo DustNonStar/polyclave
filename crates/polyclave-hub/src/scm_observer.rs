@@ -389,7 +389,7 @@ impl ScmObserver {
             }
 
             if gate.status == PrGateStatus::AwaitingChecks {
-                crate::pr_gate::auto_merge_checked_gate(
+                if crate::pr_gate::auto_merge_checked_gate(
                     &self.store,
                     self.scm.as_ref(),
                     &gate,
@@ -397,7 +397,11 @@ impl ScmObserver {
                     &details,
                     true,
                 )
-                .await?;
+                .await
+                .is_err()
+                {
+                    eprintln!("automatic merge failed for gate {}", gate.id);
+                }
                 self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
                 continue;
             }
@@ -813,6 +817,162 @@ mod tests {
             assert_eq!(store.pr_gate(&id).unwrap().status, PrGateStatus::Merged);
             assert_eq!(scm.merges.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn unapproved_automatic_gate_returns_to_human_with_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let id = create_gate(&store);
+        store
+            .set_pr_gate_status(&id, PrGateStatus::AwaitingChecks)
+            .unwrap();
+        let gate = store.pr_gate(&id).unwrap();
+        let scm = ScriptedScm(PrState {
+            number: 42,
+            node_id: "node".into(),
+            state: "open".into(),
+            merged: false,
+            merged_by: None,
+            mergeable: Some(true),
+            mergeable_state: None,
+            merge_state_status: Some("CLEAN".into()),
+            head_sha: "sha_abc".into(),
+            auto_merge_enabled: false,
+            html_url: "url".into(),
+        });
+        let details = PrChecksAndComments {
+            check_runs: vec![],
+            checks_complete: true,
+            comments: vec![],
+            reviews: vec![],
+        };
+        let result = crate::pr_gate::auto_merge_checked_gate(
+            &store,
+            &scm,
+            &gate,
+            &gate.head_sha,
+            &details,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(result.status_detail.as_deref().unwrap().contains("approv"));
+        assert!(!store.hub_messages("hub").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observer_falls_back_for_unmergeable_single_account_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let id = create_gate(&store);
+        store
+            .record_pr_review(
+                &id,
+                polyclave_store::NewPrReview {
+                    coverage: None,
+                    reviewer_vendor: polyclave_proto::Vendor::Claude,
+                    reviewer_model: "test".into(),
+                    reviewed_sha: "sha_abc".into(),
+                    verdict: polyclave_proto::ReviewVerdict::Approve,
+                    comments: String::new(),
+                    github_review_id: None,
+                },
+            )
+            .unwrap();
+        store.write({ let id = id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='single_account' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
+        let scm = Arc::new(AutoScm {
+            state: PrState {
+                number: 42,
+                node_id: "node".into(),
+                state: "open".into(),
+                merged: false,
+                merged_by: None,
+                mergeable: Some(false),
+                mergeable_state: None,
+                merge_state_status: Some("DIRTY".into()),
+                head_sha: "sha_abc".into(),
+                auto_merge_enabled: false,
+                html_url: "url".into(),
+            },
+            checks: std::sync::Mutex::new(vec![]),
+            merges: AtomicUsize::new(0),
+        });
+        ScmObserver::new(store.clone(), scm)
+            .poll_once()
+            .await
+            .unwrap();
+        let gate = store.pr_gate(&id).unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(gate.status_detail.as_deref().unwrap().contains("DIRTY"));
+        assert!(!store.hub_messages("hub").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn observer_continues_after_automatic_merge_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let later = create_gate(&store);
+        store
+            .set_pr_gate_status(&later, PrGateStatus::AwaitingChecks)
+            .unwrap();
+        store.write(|db| {
+            db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('w2','w2','worker','/tmp/repo','p','gpt-5','now')", [])?;
+            db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('run2','t1','hub','w2','req2','/tmp/repo','codex','gpt-5','do it','origin','main','base','done','now','now')", [])?;
+            Ok(())
+        }).unwrap();
+        let first = store
+            .create_pr_gate(NewPrGate {
+                run_id: "run2".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/y".into(),
+                base_sha: "base".into(),
+                head_sha: "sha_abc".into(),
+                touched_paths: vec![],
+            })
+            .unwrap();
+        store.record_pr_opened(&first.id, 43, "url").unwrap();
+        store
+            .record_pr_review(
+                &first.id,
+                polyclave_store::NewPrReview {
+                    coverage: None,
+                    reviewer_vendor: polyclave_proto::Vendor::Claude,
+                    reviewer_model: "test".into(),
+                    reviewed_sha: "sha_abc".into(),
+                    verdict: polyclave_proto::ReviewVerdict::Approve,
+                    comments: String::new(),
+                    github_review_id: None,
+                },
+            )
+            .unwrap();
+        store.write({ let id = first.id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='local_only' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
+        let scm = Arc::new(AutoScm {
+            state: PrState {
+                number: 42,
+                node_id: "node".into(),
+                state: "open".into(),
+                merged: false,
+                merged_by: None,
+                mergeable: Some(true),
+                mergeable_state: None,
+                merge_state_status: Some("CLEAN".into()),
+                head_sha: "sha_abc".into(),
+                auto_merge_enabled: false,
+                html_url: "url".into(),
+            },
+            checks: std::sync::Mutex::new(vec![]),
+            merges: AtomicUsize::new(0),
+        });
+        ScmObserver::new(store.clone(), scm)
+            .poll_once()
+            .await
+            .unwrap();
+        assert_eq!(
+            store.pr_gate(&later).unwrap().status,
+            PrGateStatus::AwaitingHumanApproval
+        );
     }
 
     #[tokio::test]

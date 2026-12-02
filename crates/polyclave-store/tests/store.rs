@@ -279,6 +279,45 @@ fn auto_close_waits_for_runs_and_open_gates_and_refuses_new_gates() {
 }
 
 #[test]
+fn paused_gate_keeps_ticket_open_until_settled() {
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Paused)
+        .unwrap();
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+        .unwrap();
+    assert_eq!(
+        store
+            .auto_close_ticket_if_settled("ticket")
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+}
+
+#[test]
 fn auto_close_waits_for_reserved_dispatch_and_preserves_cancelled_tickets() {
     let (_dir, store) = fixture();
     store

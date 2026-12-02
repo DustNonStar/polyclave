@@ -2211,6 +2211,20 @@ pub(crate) async fn auto_merge_checked_gate(
             .map_err(map_store_err)?
             .as_deref()
             != Some("off");
+    if !approved {
+        let reason = "automatic merge requires approving reviews for the current PR head";
+        let waiting = store
+            .await_human_approval_with_detail(&gate.id, &gate.head_sha, Some(reason))
+            .map_err(map_store_err)?;
+        let hub = store.run_hub_session(&gate.run_id).map_err(map_store_err)?;
+        enqueue_hub_notice(
+            store,
+            hub.as_deref(),
+            &format!("pr_gate:{}:auto_floor", gate.id),
+            reason,
+        );
+        return Ok(waiting);
+    }
     let complete = details.checks_complete
         && if details.check_runs.is_empty() {
             allow_empty
@@ -2224,7 +2238,7 @@ pub(crate) async fn auto_merge_checked_gate(
                     .filter(|row| row.source == TestResultSource::Ci)
                     .all(|row| row.status == TestStatus::Passed)
         };
-    if !approved || !complete || store.pause_state().map_err(map_store_err)?.paused {
+    if !complete || store.pause_state().map_err(map_store_err)?.paused {
         return Ok(gate.clone());
     }
     let hub = store.run_hub_session(&gate.run_id).map_err(map_store_err)?;
@@ -2583,19 +2597,33 @@ pub(crate) async fn merge_or_arm_approved_gate(
         .await;
     }
     if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
+        let detail = blocked_detail(
+            deps.scm,
+            gate.scm_policy,
+            &gate.repo_slug,
+            &pr_state.node_id,
+            merge_state.as_deref(),
+        )
+        .await;
+        if actor == "host:auto" {
+            let waiting = deps
+                .store
+                .await_human_approval_with_detail(&gate.id, expected_head_sha, Some(&detail))
+                .map_err(map_store_err)?;
+            enqueue_hub_notice(
+                deps.store,
+                hub_session_id,
+                &format!("pr_gate:{}:auto_floor", gate.id),
+                &detail,
+            );
+            return Ok(waiting);
+        }
         let _ = deps
             .store
             .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
         return Err(Error::Http {
             status: 409,
-            detail: blocked_detail(
-                deps.scm,
-                gate.scm_policy,
-                &gate.repo_slug,
-                &pr_state.node_id,
-                merge_state.as_deref(),
-            )
-            .await,
+            detail,
         });
     }
     arm_and_enable(
