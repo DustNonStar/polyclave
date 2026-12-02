@@ -122,6 +122,84 @@ fn normalize_rel_path(raw: &str) -> String {
         .to_owned()
 }
 
+pub fn extract_out_of_scope_instruction_paths(
+    repo_cwd: &Path,
+    instructions: &str,
+    allowed_paths: &[String],
+) -> Vec<String> {
+    if allowed_paths.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for token in instructions.split(|c: char| c.is_whitespace() || "'\"`()[]{}<>,;".contains(c)) {
+        let mut path = token.trim_end_matches(['.', ',', ':', ';']);
+        for _ in 0..2 {
+            if let Some((prefix, suffix)) = path.rsplit_once(':') {
+                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    path = prefix;
+                } else {
+                    break;
+                }
+            }
+        }
+        while let Some(rest) = path.strip_prefix("./") {
+            path = rest;
+        }
+        if path.is_empty()
+            || path.starts_with(['/', '-'])
+            || path.contains("..")
+            || path.contains(['\0', '\\'])
+            || path.contains("://")
+        {
+            continue;
+        }
+        let extensions = [
+            ".rs", ".ts", ".mjs", ".js", ".md", ".toml", ".json", ".yml", ".yaml", ".sh", ".sql",
+            ".css", ".html", ".lock",
+        ];
+        if !path.contains('/') && !extensions.iter().any(|ext| path.ends_with(ext)) {
+            continue;
+        }
+        let first = path.split('/').next().unwrap_or("");
+        if !repo_cwd.join(path).exists()
+            && !(path.contains('/')
+                && ![".git", "target", "node_modules"].contains(&first)
+                && repo_cwd.join(first).is_dir())
+        {
+            continue;
+        }
+        if !candidates.iter().any(|p| p == path) {
+            candidates.push(path.to_owned());
+        }
+    }
+    validate_touched_paths(&candidates, allowed_paths).violations
+}
+
+pub fn rules_overlap(rule_a: &str, rule_b: &str) -> bool {
+    fn prefix(rule: &str) -> String {
+        let rule = normalize_rel_path(rule);
+        let rule = rule
+            .strip_suffix("/**")
+            .or_else(|| rule.strip_suffix("/*"))
+            .or_else(|| rule.strip_suffix('*'))
+            .unwrap_or(&rule);
+        rule.trim_end_matches('/').to_owned()
+    }
+    if ["*", "**"].contains(&rule_a) || ["*", "**"].contains(&rule_b) {
+        return true;
+    }
+    let a = prefix(rule_a);
+    let b = prefix(rule_b);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    matches_touched_rule(&a, rule_b)
+        || matches_touched_rule(&b, rule_a)
+        || a == b
+        || a.starts_with(&format!("{b}/"))
+        || b.starts_with(&format!("{a}/"))
+}
+
 pub(crate) fn matches_touched_rule(path: &str, rule: &str) -> bool {
     let path = normalize_rel_path(path);
     let rule = normalize_rel_path(rule);
@@ -230,4 +308,34 @@ fn match_char_class(pat: &[u8], ch: u8) -> Option<(bool, usize)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod dispatch_warning_tests {
+    use super::*;
+    #[test]
+    fn instruction_paths_and_rule_overlap() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let allowed = vec!["crates/polyclave-core/**".to_owned()];
+        assert_eq!(extract_out_of_scope_instruction_paths(repo, "DESIGN.md crates/polyclave-hub/src/lib.rs:10 dot/batch7 origin/main crates/polyclave-core/src/lib.rs", &allowed), vec!["DESIGN.md", "crates/polyclave-hub/src/lib.rs"]);
+        assert!(rules_overlap(
+            "crates/polyclave-core/**",
+            "crates/polyclave-core/src/*"
+        ));
+        assert!(!rules_overlap(
+            "crates/polyclave-core/**",
+            "crates/polyclave-hub/**"
+        ));
+        assert!(rules_overlap("**", "anything"));
+        assert!(rules_overlap(
+            "crates/polyclave-core",
+            "crates/polyclave-core/src/lib.rs"
+        ));
+        assert!(extract_out_of_scope_instruction_paths(repo, "DESIGN.md", &[]).is_empty());
+        assert_eq!(extract_out_of_scope_instruction_paths(repo, "'./DESIGN.md:42:7', DESIGN.md; https://example.com/a.rs ../DESIGN.md /DESIGN.md -DESIGN.md foo\\bar.rs", &allowed), vec!["DESIGN.md"]);
+    }
 }

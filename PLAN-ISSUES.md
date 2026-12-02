@@ -1066,12 +1066,16 @@ Each time a Worker was refused and the Run had to be dispatched again.
 - Work lists carry a machine-readable header with the Ticket's `allowed_paths` and its authorized test changes, and the Ticket is created from it.
 - At dispatch time, the host warns when the instructions name a path outside the Ticket.
 
+**Implemented:** Dispatch responses include advisory warnings for recognizable repository paths outside the Ticket scope. Machine-readable work-list headers remain open.
+
 ## [detail, open] Splitting Tasks and ordering parallel work are done by hand
 
 - Codex stopped part-way on large Tasks. The temp dir fix helped, but the lead still pre-splits Tasks (1a/1b, 2a/2b).
 - When two Tasks touch the same file (`pr_gate.rs`), the lead orders them by hand to avoid conflicts.
 
 **Proposed fix:** at dispatch, the host shows which files the open Runs on the same repository have touched. A Run whose Ticket paths overlap another running Run's changes gets a warning, or is queued behind it.
+
+**Implemented:** Dispatch responses warn about overlapping touched files or Ticket path scopes of open Runs on the same repository. Automatic splitting and ordering remain open.
 
 ## [detail, resolved] Worker commits carry a placeholder author
 

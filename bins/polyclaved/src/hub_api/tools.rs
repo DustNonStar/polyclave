@@ -464,7 +464,12 @@ impl Hub {
                         .map_err(|_| Error::Store)?;
                     self.track(run.id.clone(), launch);
                 }
-                Ok(json!(run))
+                let mut out = serde_json::to_value(&run).expect("run json");
+                let warnings = self.runs.dispatch_warnings(&run);
+                if !warnings.is_empty() {
+                    out["warnings"] = json!(warnings);
+                }
+                Ok(out)
             }
             "memory_commit" | "memory_supersede" | "memory_archive" => {
                 let curate =

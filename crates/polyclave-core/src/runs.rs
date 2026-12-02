@@ -107,6 +107,96 @@ impl RunManager {
         })
     }
 
+    pub fn dispatch_warnings(&self, run: &RunDto) -> Vec<String> {
+        let allowed = |id: &str| -> Vec<String> {
+            self.store
+                .hub_ticket_mandate(id)
+                .ok()
+                .and_then(|(_, value)| value.get("allowed_paths").cloned())
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default()
+        };
+        let rules = allowed(&run.ticket_id);
+        let mut warnings = Vec::new();
+        let violations = crate::scope::extract_out_of_scope_instruction_paths(
+            Path::new(&run.repo_cwd),
+            &run.instructions,
+            &rules,
+        );
+        if !violations.is_empty() {
+            warnings.push(format!(
+                "instructions mention path(s) outside ticket allowed_paths: {}",
+                violations.join(", ")
+            ));
+        }
+        for other in self.list().unwrap_or_default().into_iter().filter(|other| {
+            other.id != run.id
+                && other.repo_cwd == run.repo_cwd
+                && matches!(
+                    other.status,
+                    RunStatus::Pending
+                        | RunStatus::Running
+                        | RunStatus::NeedsReview
+                        | RunStatus::Interrupted
+                )
+        }) {
+            let touched = other
+                .result_sha
+                .as_deref()
+                .or(other.observed_sha.as_deref())
+                .and_then(|sha| {
+                    crate::scope::read_touched_paths(
+                        &self.git.mirror_path(Path::new(&other.repo_cwd)),
+                        &other.base_sha,
+                        sha,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            let overlapping: Vec<_> = touched
+                .into_iter()
+                .filter(|file| {
+                    rules.is_empty()
+                        || rules
+                            .iter()
+                            .any(|rule| crate::scope::matches_touched_rule(file, rule))
+                })
+                .collect();
+            let status = serde_json::to_value(other.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if !overlapping.is_empty() {
+                warnings.push(format!(
+                    "overlaps active run {} ({}) on touched file(s): {}",
+                    other.id,
+                    status,
+                    overlapping.join(", ")
+                ));
+            } else {
+                let other_rules = allowed(&other.ticket_id);
+                let overlapping: Vec<_> = rules
+                    .iter()
+                    .filter(|a| {
+                        other_rules
+                            .iter()
+                            .any(|b| crate::scope::rules_overlap(a, b))
+                    })
+                    .cloned()
+                    .collect();
+                if !overlapping.is_empty() {
+                    warnings.push(format!(
+                        "overlaps active run {} ({}) on ticket path scope: {}",
+                        other.id,
+                        status,
+                        overlapping.join(", ")
+                    ));
+                }
+            }
+        }
+        warnings
+    }
+
     /// Returns the original Run when a client repeats the same admission key.
     pub fn accept(&self, request: RunRequest) -> Result<(RunDto, bool)> {
         self.accept_guarded(request, None)

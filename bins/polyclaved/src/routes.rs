@@ -300,7 +300,7 @@ async fn accept(State(app): State<App>, Json(req): Json<RunRequest>) -> Reply {
             "Host is globally paused",
         ));
     }
-    Ok(Json(json!(
+    Ok(Json(
         blocking(move || {
             let (run, new) = app.runs.accept_local_worker(req)?;
             if new {
@@ -311,10 +311,15 @@ async fn accept(State(app): State<App>, Json(req): Json<RunRequest>) -> Reply {
                     hub.track(run.id.clone(), attempt);
                 }
             }
-            Ok(run)
+            let mut out = serde_json::to_value(&run).expect("run json");
+            let warnings = app.runs.dispatch_warnings(&run);
+            if !warnings.is_empty() {
+                out["warnings"] = json!(warnings);
+            }
+            Ok(out)
         })
-        .await?
-    )))
+        .await?,
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -768,6 +773,30 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_response_warns_for_open_overlapping_scope() {
+        let (_dir, store, app) = fixture();
+        store.write(|db| {
+            db.execute_batch("INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('p','Test','codex_cli','[]','now');
+                INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('hub','Hub','hub','repo','p','fixture','now'),('worker','Worker','worker','repo','p','fixture','now');
+                INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('t1','hub','repo','Test','{\"allowed_paths\":[\"crates/core/**\"]}','explicit_user','active','now','now'),('t2','hub','repo','Test','{\"allowed_paths\":[\"crates/core/src/**\"]}','explicit_user','active','now','now');
+                INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('r00000001','t1','hub','worker','first','repo','codex','edit','mirror','main','base','pending','now','now'),('r00000002','t2','hub','worker','second','repo','codex','edit','mirror','main','base','running','now','now');")?;
+            Ok(())
+        }).unwrap();
+        for (overlap, expected) in [(true, true), (false, false)] {
+            if !overlap {
+                store.write(|db| { db.execute("UPDATE tickets SET mandate_json='{\"allowed_paths\":[\"other/**\"]}' WHERE id='t1'", [])?; Ok(()) }).unwrap();
+            }
+            let response = app.clone().oneshot(Request::post("/api/runs").header("host", "127.0.0.1:4310").header("authorization", "Bearer test-only").header("content-type", "application/json").body(Body::from(json!({"hub_session_id":"hub","request_id":"second","vendor":"codex","repo_cwd":"repo","instructions":"edit","base_branch":"main","ticket_id":"t2"}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(value.get("warnings").is_some(), expected);
+            let _: polyclave_proto::RunDto = serde_json::from_value(value).unwrap();
+        }
     }
 
     #[tokio::test]
