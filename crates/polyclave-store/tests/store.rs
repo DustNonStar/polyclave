@@ -2384,3 +2384,39 @@ fn awaiting_checks_upgrade_preserves_existing_gate_detail() {
         PrGateStatus::AwaitingChecks
     );
 }
+
+#[test]
+fn awaiting_checks_approval_is_exact_and_fallback_keeps_detail() {
+    use polyclave_proto::PrGateStatus;
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(polyclave_store::NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+    assert!(store
+        .approve_pr_gate_from(&gate.id, "wrong", PrGateStatus::AwaitingChecks)
+        .is_err());
+    let waiting = store
+        .await_human_approval_with_detail(&gate.id, "head", Some("check failed"))
+        .unwrap();
+    assert_eq!(waiting.status_detail.as_deref(), Some("check failed"));
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+    assert_eq!(
+        store
+            .approve_pr_gate_from(&gate.id, "head", PrGateStatus::AwaitingChecks)
+            .unwrap()
+            .status,
+        PrGateStatus::Approved
+    );
+}

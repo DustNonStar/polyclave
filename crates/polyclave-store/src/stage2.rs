@@ -995,7 +995,17 @@ impl Store {
         gate_id: &str,
         expected_head_sha: &str,
     ) -> Result<PrGateDto> {
+        self.await_human_approval_with_detail(gate_id, expected_head_sha, None)
+    }
+
+    pub fn await_human_approval_with_detail(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        detail: Option<&str>,
+    ) -> Result<PrGateDto> {
         let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
+        let detail = detail.map(str::to_owned);
         self.write(move |db| {
             let (status, armed, head) = gate_state(db, &gate_id)?;
             if matches!(
@@ -1004,12 +1014,18 @@ impl Store {
             ) {
                 return load_pr_gate(db, &gate_id);
             }
-            if armed || head != expected || status != PrGateStatus::Approved {
+            if armed
+                || head != expected
+                || !matches!(
+                    status,
+                    PrGateStatus::Approved | PrGateStatus::AwaitingChecks
+                )
+            {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET status='awaiting_human_approval',status_detail=NULL WHERE id=?1",
-                [&gate_id],
+                "UPDATE pr_gates SET status='awaiting_human_approval',status_detail=?2 WHERE id=?1",
+                rusqlite::params![gate_id, detail],
             )?;
             publish_pr_gate(db, &gate_id)
         })
@@ -1020,10 +1036,29 @@ impl Store {
     /// The comparison happens inside this write, so an approval for an older SHA
     /// is refused rather than applied to the SHA the gate carries now.
     pub fn approve_pr_gate(&self, gate_id: &str, expected_head_sha: &str) -> Result<PrGateDto> {
+        self.approve_pr_gate_from(
+            gate_id,
+            expected_head_sha,
+            PrGateStatus::AwaitingHumanApproval,
+        )
+    }
+
+    pub fn approve_pr_gate_from(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        allowed_status: PrGateStatus,
+    ) -> Result<PrGateDto> {
+        if !matches!(
+            allowed_status,
+            PrGateStatus::AwaitingHumanApproval | PrGateStatus::AwaitingChecks
+        ) {
+            return Err(Error::ConflictError);
+        }
         let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
         self.write(move |db| {
             let (status, armed, head) = gate_state(db, &gate_id)?;
-            if armed || head != expected || status != PrGateStatus::AwaitingHumanApproval {
+            if armed || head != expected || status != allowed_status {
                 return Err(Error::ConflictError);
             }
             db.execute(
