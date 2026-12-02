@@ -2467,3 +2467,14 @@ Not done: Task D re-run on the host (agy Worker confined, dsh canary R1, agy and
 CI follow-ups by the lead: run 46794508996 failed Windows clippy on a macOS-only import in `crates/polyclave-adapters/src/claude.rs` (fixed), and macOS once in the pre-existing `scm_events_route_to_the_owning_hub_and_wake_it`, which counts the other Hub's agent reply when that Hub's turn finishes first (flaky; passed on the next run; follow-up: count only host messages). Run 46795807239 failed two new D3 tests on Windows that asserted a symlink: Windows copies vendor login files into the isolated home as private files (existing behaviour for every vendor), so the symlink assertions are now Unix-only. Consequence for decision 20: "Polyclave never copies the login file" holds on macOS; on Windows the dsh Hub and reviewer paths copy it like codex and claude do (dsh Workers are refused on Windows).
 Merge review of the lead's D3 merge (Sonnet): approve, 2 nits.
 Merge verdict (lead: Claude, 2026-12-02): ready to fast-forward after native CI on this head.
+
+## Batch 6A Task D4 — let confined dsh and agy Workers start
+
+Commits: `fix(os): let confined dsh and agy workers start under the seatbelt profile`, `test(os): cover the Claude profile and add a positive control in the D4 test`, and the review commits.
+Written by the lead: the D4 Worker (Run `r52a1d206`, agy) failed three turns at startup because agy Workers could not run under the very profile it was meant to fix (playbook: the lead writes code when a Worker cannot). Facts came from reproducing the generated profile by hand with `sandbox-exec -f`: dsh needed metadata reads on the state directory's ancestors (Node resolves real paths); agy needed loopback bind/inbound/outbound for its language server and read access to the user's login keychain, where its login lives.
+Tests: Sonnet review approve (3 nits; the two test gaps were closed, and the loopback scope is recorded in decision 19). Host gates on `6d19572`: 444 passed / 0 failed, fmt, clippy, proto, tsc, build and browser OK. Live, with a daemon built from the branch: agy Worker Run `r76eaaeda` done (commit only `taskd/inside4.txt`; `/tmp/polyclave-hc/batch6a/outside4.txt` not created by the file tool or the shell); dsh Worker canary Run `r8ad97dfd` done (commit `08f0abb`, R1 verified) with the user's own dsh login under Seatbelt.
+Hand check: none in the browser.
+Issues: none opened. Accepted: agy is not loopback-confined (can reach any local TCP service) and can read the user login keychain files (items stay protected by macOS per-app access).
+Cleanup: the lead ran the branch daemon for the live check; it is replaced by a `main` build after the merge.
+Privacy scan: clean after the author reset.
+Not done: agy and dsh PR Gate reviewers on the scratch repository (next).
