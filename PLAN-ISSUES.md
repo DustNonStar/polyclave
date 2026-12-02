@@ -23,6 +23,7 @@
 4. **Recommendation.** B if a probe confirms an inline provider key in the overlay, else A. Either way, add a live authentication check to Task D before calling dsh done.
 
 5. **User decision (2026-12-01):** option B, recorded as spec decision 20. Probe whether dsh's provider config accepts an inline key; if it does, the host writes the key from its own keychain into the private `0600` overlay with the MCP bearer's lifecycle. If it does not, return to the user.
+6. **Probe result and revised decision (2026-12-01).** The overlay cannot carry a key: the provider config only names a credential reference (`apiKeyEnv`), resolved by dsh's `credentials` plugin, which the `headless` profile disables, or by the process environment and `.env` files. Verified instead: linking `~/.dsh/.credentials.yaml` into the isolated home and re-enabling the `credentials` plugin in the overlay authenticates headless dsh with the user's own login, and passing the user's `~/.dsh/profiles/headless/cordis.patch.yml` as an extra `--patch` layer makes the user's other configured providers available (DeepSeek official and NVIDIA verified). The user chose this, consistent with codex, claude and agy, which already link their login files. Spec decision 20 was rewritten accordingly, and spec decision 19 now also puts dsh Workers under the host Seatbelt profile.
 
 ## [detail, resolved] 2026-12-01 batch 6A — merging Task B1 (`dsh`) onto Task A (`agy`)
 
