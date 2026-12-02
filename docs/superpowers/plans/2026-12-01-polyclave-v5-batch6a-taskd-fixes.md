@@ -58,3 +58,18 @@ Do:
 ## Done means
 
 Both Runs pass the gates and a `claude` / `claude-sonnet-5-5` / `medium` review; the lead then re-runs the Task D live checks: agy Worker cannot write outside its worktree; dsh Worker canary reaches R1 `done`; agy and dsh PR Gate reviewers on the scratch repository.
+
+## Task D4 — Let confined dsh and agy Workers start (found in the Task D re-run)
+
+Commit `fix(os): let confined dsh and agy workers start under the seatbelt profile`.
+
+Facts (lead, 2026-12-02, reproduced with the exact profile Polyclave generated, run by hand with `sandbox-exec -f`):
+- After D1–D3 merged, both live Workers failed under the profile: dsh with `No usable native binding found for node-addon-require-builtin-darwin-arm64`, agy with `language server failed to start: listen tcp 127.0.0.1:0: bind: operation not permitted`, then `session/new: Authentication required`.
+- dsh: the cause is the state-directory read denial. With it removed dsh completes; keeping it and adding only `(allow file-read-metadata (literal "<state>") (literal "<state>/isolated-homes") (literal "<state>/worktrees") (literal "<state>/staging") (literal "<state>/tmp"))` also completes (`final.reason.kind == "completed"`), while `ls <state>` and reading another file in `<state>/tmp` stay `Operation not permitted`.
+- agy: needs `(allow network-bind (local ip "localhost:*"))`, `(allow network-inbound (local ip "localhost:*"))` and outbound TCP to any loopback port (its language server listens on an ephemeral port), and needs read access to the user's login keychain (`~/Library/Keychains`), where agy keeps its login. With these, the real bridge under the profile completes a host MCP tool call, and an attempt to write outside the worktree is still refused and no file is created.
+
+Do:
+1. For every confined vendor, add a `file-read-metadata` allowance for the literal ancestors, inside the state directory, of every allowed root and config literal (the state directory itself and each intermediate directory). Do not allow `file-read-data` or directory listing on them.
+2. For `agy` only: allow loopback `network-bind` and `network-inbound`, and outbound TCP to any loopback port; and do not deny reads of `~/Library/Keychains` (keep the system keychain denials and every other sensitive-read denial).
+3. Keep Claude and dsh network rules as they are; keep dsh's sensitive-read denials including `~/Library/Keychains`.
+4. Tests: profile text for all three vendors (metadata literals present; agy loopback bind/inbound/outbound and no user-keychain denial; dsh and Claude unchanged otherwise); a real `sandbox-exec` test on macOS that a profile can `stat` the state directory but cannot list it or read a sibling file in `<state>/tmp`.
