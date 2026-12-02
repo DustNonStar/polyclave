@@ -775,6 +775,59 @@ fn lead_mcp_runs_ticket_dispatch_wait_auth_rotation_validation_and_deadline() {
     handle.join().unwrap();
 }
 
+#[test]
+fn lead_mcp_wait_runs_uses_long_poll_and_falls_back_on_404() {
+    for fallback in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(crate::local_auth_path(tmp.path()), "test-token\n").unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let (port, handle) = spawn_mock_daemon(
+            Arc::new((Mutex::new(false), Condvar::new())),
+            move |_, path, _, _| {
+                recorded.lock().unwrap().push(path.to_owned());
+                if path.starts_with("/api/runs/wait?") {
+                    if fallback {
+                        (404, "not found".into())
+                    } else {
+                        (200, json!({"timed_out":false,"runs":[{"id":"r00000001","status":"done"}],"missing_ids":[]}).to_string())
+                    }
+                } else {
+                    (
+                        200,
+                        json!({"run":{"id":"r00000001","status":"done"}}).to_string(),
+                    )
+                }
+            },
+        );
+        let config = LeadMcpConfig {
+            port,
+            state_dir: tmp.path().to_owned(),
+        };
+        let result = crate::lead_mcp_tools::dispatch_wait_runs(
+            &config,
+            &json!({"run_ids":["r00000001"],"timeout_secs":5,"poll_interval_ms":1000}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result["completed"], true);
+        assert_eq!(result["runs"][0]["status"], "done");
+        let paths = calls.lock().unwrap().clone();
+        assert!(paths[0].starts_with("/api/runs/wait?ids=r00000001&timeout="));
+        assert_eq!(paths.iter().any(|p| p == "/api/runs/r00000001"), fallback);
+        let _ = http_json_call(
+            port,
+            "GET",
+            "/__shutdown",
+            "test-token",
+            None,
+            Instant::now() + DEFAULT_HTTP_TIMEOUT,
+            None,
+        );
+        handle.join().unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     let dir = tempfile::tempdir().unwrap();

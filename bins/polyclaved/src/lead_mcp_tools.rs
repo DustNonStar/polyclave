@@ -659,7 +659,95 @@ pub(crate) fn dispatch_wait_runs(
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
     let parsed = validate_wait_runs_args(args)?;
-    wait_runs_with_poll_timeout(config, &parsed, cancel, DEFAULT_HTTP_TIMEOUT)
+    match wait_runs_long_poll(config, &parsed, cancel)? {
+        Some(result) => Ok(result),
+        None => wait_runs_with_poll_timeout(config, &parsed, cancel, DEFAULT_HTTP_TIMEOUT),
+    }
+}
+
+fn wait_runs_long_poll(
+    config: &LeadMcpConfig,
+    parsed: &WaitRunsArgs,
+    cancel: &AtomicBool,
+) -> Result<Option<Value>, String> {
+    let unique: std::collections::HashSet<_> = parsed.ids.iter().collect();
+    if parsed.ids.len() > 64 || unique.len() != parsed.ids.len() {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + Duration::from_secs(parsed.timeout_secs);
+    let mut latest: Vec<Option<Value>> = vec![None; parsed.ids.len()];
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("wait_runs cancelled".into());
+        }
+        let active: Vec<_> = parsed
+            .ids
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                latest[*i]
+                    .as_ref()
+                    .is_none_or(|r| matches!(r["status"].as_str(), Some("pending" | "running")))
+            })
+            .collect();
+        if active.is_empty() || Instant::now() >= deadline {
+            let completed = active.is_empty();
+            let runs: Vec<_> = parsed.ids.iter().enumerate().map(|(i, id)| latest[i].clone().unwrap_or_else(|| json!({"id":id,"status":"unknown","result_sha":null,"observed_sha":null,"detail":"deadline exceeded before poll"}))).collect();
+            return Ok(Some(json!({"completed": completed, "runs": runs})));
+        }
+        let ids = active
+            .iter()
+            .take(64)
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .clamp(1, 300);
+        let path = format!("/api/runs/wait?ids={ids}&timeout={remaining}");
+        let response = match daemon_request_with_deadline(
+            config.port,
+            &config.state_dir,
+            "GET",
+            &path,
+            None,
+            deadline,
+            Some(cancel),
+        ) {
+            Ok(value) => value,
+            Err(DaemonError::Cancelled) => return Err("wait_runs cancelled".into()),
+            Err(DaemonError::TimedOut(_)) => continue,
+            Err(DaemonError::Other(msg)) if msg.starts_with("HTTP 404:") => return Ok(None),
+            Err(DaemonError::Other(msg)) => return Err(msg),
+        };
+        let missing = response
+            .get("missing_ids")
+            .and_then(Value::as_array)
+            .ok_or("invalid runs wait response")?;
+        if !missing.is_empty() {
+            return Err(format!("Runs not found: {missing:?}"));
+        }
+        let runs = response
+            .get("runs")
+            .and_then(Value::as_array)
+            .ok_or("invalid runs wait response")?;
+        for run in runs {
+            let id = run
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or("invalid run in wait response")?;
+            let status = run
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if let Some(index) = parsed.ids.iter().position(|candidate| candidate == id) {
+                latest[index] = Some(
+                    json!({"id": id, "status": status, "result_sha": run.get("result_sha").cloned().unwrap_or(Value::Null), "observed_sha": run.get("observed_sha").cloned().unwrap_or(Value::Null), "detail": run.get("detail").cloned().unwrap_or(Value::Null)}),
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn wait_runs_with_poll_timeout(

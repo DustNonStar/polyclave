@@ -1,6 +1,6 @@
 use crate::auth::{self, LocalAuth};
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     middleware,
     response::{
@@ -41,6 +41,7 @@ pub fn router(app: App, auth: LocalAuth) -> Router {
     let api = Router::new()
         .route("/sessions", get(sessions).post(register))
         .route("/runs", get(runs).post(accept))
+        .route("/runs/wait", get(runs_wait))
         .route("/runs/{id}", get(run))
         .route("/runs/{id}/worker-chat", post(chat))
         .route("/runs/{id}/cancel", post(cancel))
@@ -188,6 +189,83 @@ async fn blocking<T: Send + 'static>(
 }
 async fn runs(State(app): State<App>) -> Reply {
     Ok(Json(json!(blocking(move || app.runs.list()).await?)))
+}
+#[derive(Deserialize)]
+struct RunsWaitQuery {
+    ids: Option<String>,
+    timeout: Option<String>,
+}
+
+async fn runs_wait(State(app): State<App>, Query(query): Query<RunsWaitQuery>) -> Reply {
+    let invalid = || {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid wait parameters",
+        )
+    };
+    let ids = query
+        .ids
+        .ok_or_else(invalid)?
+        .split(',')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut unique = std::collections::HashSet::new();
+    if ids.is_empty()
+        || ids.len() > 64
+        || ids.iter().any(|id| {
+            id.len() != 9
+                || !id.starts_with('r')
+                || !id[1..]
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                || !unique.insert(id.clone())
+        })
+    {
+        return Err(invalid());
+    }
+    let timeout = match query.timeout {
+        Some(t) => t
+            .parse::<u64>()
+            .ok()
+            .filter(|t| (1..=300).contains(t))
+            .ok_or_else(invalid)?,
+        None => 15,
+    };
+    let mut changes = app.stream.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
+    let mut ticks = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        let manager = app.runs.clone();
+        let requested = ids.clone();
+        let (found, missing) = blocking(move || {
+            let mut found = Vec::new();
+            let mut missing = Vec::new();
+            for id in requested {
+                match manager.get(&id) {
+                    Ok(run) => found.push(run),
+                    Err(Error::NotFound) => missing.push(id),
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok((found, missing))
+        })
+        .await?;
+        let settled = found
+            .iter()
+            .any(|run| !matches!(run.status, RunStatus::Pending | RunStatus::Running));
+        let expired = tokio::time::Instant::now() >= deadline;
+        if settled || found.is_empty() || expired {
+            return Ok(Json(
+                json!({"timed_out": expired && !settled && !found.is_empty(), "runs": found, "missing_ids": missing}),
+            ));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {},
+            _ = ticks.tick() => {},
+            _ = changes.recv() => {},
+        }
+    }
 }
 async fn run(State(app): State<App>, Path(id): Path<String>) -> Reply {
     Ok(Json(
@@ -533,6 +611,94 @@ mod tests {
             LocalAuth::new(token, port),
         );
         (dir, store, app)
+    }
+
+    #[tokio::test]
+    async fn runs_wait_validates_and_reports_missing() {
+        let (_dir, _store, app) = fixture();
+        let many = (0..65)
+            .map(|i| format!("r{i:08x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for query in [
+            "".to_owned(),
+            "?ids=".to_owned(),
+            format!("?ids={many}"),
+            "?ids=r00000001&timeout=0".to_owned(),
+            "?ids=r00000001&timeout=301".to_owned(),
+            "?ids=r00000001&timeout=no".to_owned(),
+        ] {
+            let req = Request::get(format!("/api/runs/wait{query}"))
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", "Bearer test-only")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+        let req = Request::get("/api/runs/wait?ids=r00000001")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["missing_ids"], json!(["r00000001"]));
+        assert_eq!(value["timed_out"], false);
+    }
+
+    #[tokio::test]
+    async fn runs_wait_settled_transition_and_timeout() {
+        let (_dir, store, app) = fixture();
+        store.write(|db| {
+            db.execute_batch("INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('p','Test','codex_cli','[]','now');
+                INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('hub','Hub','hub','repo','p','fixture','now'),('worker','Worker','worker','repo','p','fixture','now');
+                INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('ticket','hub','repo','Test','{}','explicit_user','active','now','now');
+                INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('r00000001','ticket','hub','worker','request','repo','codex','test','mirror','main','base','pending','now','now');")?;
+            Ok(())
+        }).unwrap();
+        let request = || {
+            Request::get("/api/runs/wait?ids=r00000001&timeout=1")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", "Bearer test-only")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request()).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["timed_out"], true);
+        assert_eq!(body["runs"][0]["status"], "pending");
+        let waiter = tokio::spawn(app.clone().oneshot(request()));
+        tokio::task::yield_now().await;
+        store
+            .write(|db| {
+                db.execute("UPDATE runs SET status='done' WHERE id='r00000001'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_millis(900), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["timed_out"], false);
+        assert_eq!(body["runs"][0]["status"], "done");
+        let response = app.oneshot(request()).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["timed_out"], false);
     }
 
     #[tokio::test]
