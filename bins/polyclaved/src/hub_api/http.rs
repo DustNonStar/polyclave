@@ -963,7 +963,9 @@ async fn repo_file(
     Ok(Json(json!({"text": text})))
 }
 async fn usage(State(hub): State<Hub>) -> Reply {
-    let rows = run_blocking(move || hub.store.hub_local_usage().map_err(HttpError::from)).await?;
+    let store = hub.store.clone();
+    let rows = run_blocking(move || store.hub_local_usage().map_err(HttpError::from)).await?;
+    let rows = hub.usage_collector.merge(hub.store.clone(), rows).await;
     Ok(Json(json!(rows)))
 }
 

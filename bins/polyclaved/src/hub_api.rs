@@ -1018,6 +1018,7 @@ impl Stage2Deps {
 #[derive(Clone)]
 pub struct Hub {
     pub store: Store,
+    usage_collector: polyclave_hub::usage::UsageCollector,
     pub runs: RunManager,
     triage: Triage,
     runner: TurnRunner,
@@ -1126,6 +1127,7 @@ impl Hub {
             runner.clone(),
         ));
         let hub = Self {
+            usage_collector: Default::default(),
             triage: Triage::new(store.clone(), runs.clone()),
             store,
             runs,

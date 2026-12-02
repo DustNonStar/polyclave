@@ -12,6 +12,7 @@ pub mod repo_tools;
 pub mod scm;
 pub mod scm_observer;
 pub mod triage;
+pub mod usage;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
