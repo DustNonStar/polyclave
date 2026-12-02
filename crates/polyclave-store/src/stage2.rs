@@ -753,6 +753,13 @@ impl Store {
                 )
                 .optional()?;
             let ticket = ticket.ok_or(Error::NotFound)?;
+            let closed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND status IN ('done','cancelled'))",
+                [&ticket], |r| r.get(0),
+            )?;
+            if closed {
+                return Err(Error::Refused("cannot open a PR gate for a closed ticket".into()));
+            }
             let sibling_active: bool = db.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM pr_gates

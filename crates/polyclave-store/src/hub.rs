@@ -92,6 +92,22 @@ fn publish(db: &Connection, id: i64) -> Result<()> {
 pub const HOST_OBSERVATION_KIND: &str = "scm_observation";
 
 impl Store {
+    /// Close an open ticket only when all work and gates have settled.
+    pub fn auto_close_ticket_if_settled(&self, ticket: &str) -> Result<Option<TicketIntent>> {
+        let ticket = ticket.to_owned();
+        self.write(move |db| {
+            let eligible: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND status IN ('active','proposed','blocked_on_user'))
+                 AND NOT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running'))
+                 AND NOT EXISTS(SELECT 1 FROM remote_dispatches WHERE ticket_id=?1 AND outcome='reserved')
+                 AND NOT EXISTS(SELECT 1 FROM pr_gates WHERE ticket_id=?1 AND status NOT IN ('merged','failed','escalated','scope_violation','paused'))",
+                [&ticket], |r| r.get(0),
+            )?;
+            if !eligible { return Ok(None); }
+            db.execute("UPDATE tickets SET status='done',updated_at=?2 WHERE id=?1", params![ticket, now(db)?])?;
+            publish_ticket(db, &ticket).map(Some)
+        })
+    }
     pub fn hub_enqueue(&self, session: &str, intent: &str, text: &str) -> Result<HubMessage> {
         self.enqueue_hub_message("user", None, session, intent, text, true)
     }

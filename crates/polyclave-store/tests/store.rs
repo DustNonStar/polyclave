@@ -232,6 +232,97 @@ fn manual_close_refuses_running_and_closes_after_settle() {
 }
 
 #[test]
+fn auto_close_waits_for_runs_and_open_gates_and_refuses_new_gates() {
+    let (_dir, store) = fixture();
+    let input = || NewPrGate {
+        run_id: "run".into(),
+        repo_slug: "org/repo".into(),
+        branch: "feature".into(),
+        base_sha: "base".into(),
+        head_sha: "head".into(),
+        touched_paths: vec![],
+    };
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    let gate = store.create_pr_gate(input()).unwrap();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+        .unwrap();
+    assert_eq!(
+        store
+            .auto_close_ticket_if_settled("ticket")
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        store.create_pr_gate(input()),
+        Err(Error::Refused(_))
+    ));
+}
+
+#[test]
+fn auto_close_waits_for_reserved_dispatch_and_preserves_cancelled_tickets() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .charge_remote_dispatch("hub", "request", "node", "ticket", "repo")
+        .unwrap();
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    store
+        .record_remote_dispatch_outcome(
+            "hub",
+            "request",
+            polyclave_store::remote_dispatch::RemoteOutcome::AtLimit,
+            None,
+            None,
+        )
+        .unwrap();
+    store.close_ticket("ticket", "cancelled").unwrap();
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    let input = NewPrGate {
+        run_id: "run".into(),
+        repo_slug: "org/repo".into(),
+        branch: "feature".into(),
+        base_sha: "base".into(),
+        head_sha: "head".into(),
+        touched_paths: vec![],
+    };
+    assert!(matches!(
+        store.create_pr_gate(input),
+        Err(Error::Refused(_))
+    ));
+}
+
+#[test]
 fn pr_gate_failure_detail_is_persisted_and_cleared_on_reset() {
     let (_dir, store) = fixture();
     let gate = store
