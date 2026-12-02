@@ -73,3 +73,13 @@ Do:
 2. For `agy` only: allow loopback `network-bind` and `network-inbound`, and outbound TCP to any loopback port; and do not deny reads of `~/Library/Keychains` (keep the system keychain denials and every other sensitive-read denial).
 3. Keep Claude and dsh network rules as they are; keep dsh's sensitive-read denials including `~/Library/Keychains`.
 4. Tests: profile text for all three vendors (metadata literals present; agy loopback bind/inbound/outbound and no user-keychain denial; dsh and Claude unchanged otherwise); a real `sandbox-exec` test on macOS that a profile can `stat` the state directory but cannot list it or read a sibling file in `<state>/tmp`.
+
+## Task D5 — The requested model decides between a vendor's API profile and its CLI reviewer
+
+Commit `fix(daemon): route a reviewer to the vendor cli unless its model belongs to an api profile`.
+
+Facts (lead, 2026-12-02, Task D live check): a PR Gate with reviewer `dsh` / `default` (gate `g5175b1df`) failed with `provider credential is unavailable`. `HostReviewerExecutor::resolve_provider` and `check_available` (`bins/polyclaved/src/hub_api.rs`) prefer any registered `openai_compat` profile whose vendor is inferred as the requested vendor; the built-in `deepseek-api` profile is inferred as `Dsh`, so the review went to the DeepSeek API, whose key is not in Polyclave's keychain, instead of the user's logged-in dsh CLI. The same gate with reviewer `agy` (no API profile) reached `awaiting_human_approval`.
+
+Do:
+1. In `check_available` and `resolve_provider` (pass the requested model through; `ReviewWorktreeRequest` already carries it): use a vendor's API profile only when the requested model is listed in that profile's `models_json`; otherwise use the vendor's CLI reviewer when it resolves; else `Error::Credential` as today.
+2. Tests: a `deepseek-api`-style profile registered and reviewer `dsh` with model `default` → the CLI path is chosen (`check_available` succeeds when a fake `dsh` resolves; `resolve_provider` returns the one-shot CLI provider); with model `deepseek-flash` → the API profile is chosen. The existing agy API-profile assertion (profile models `["m1"]`, spec model `m1`) must keep passing unchanged.

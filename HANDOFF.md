@@ -2478,3 +2478,14 @@ Issues: none opened. Accepted: agy is not loopback-confined (can reach any local
 Cleanup: the lead ran the branch daemon for the live check; it is replaced by a `main` build after the merge.
 Privacy scan: clean after the author reset.
 Not done: agy and dsh PR Gate reviewers on the scratch repository (next).
+
+## Batch 6A Task D — live check results (lead: Claude, 2026-12-02)
+
+After the Task D fixes (Seatbelt for agy and dsh, denied-tool reply, dsh login and models) and D4 merged, with the daemon on `main` `3b2f5cb`:
+- **agy Worker under Seatbelt:** Run `r76eaaeda` `done`; only `taskd/inside4.txt` committed; `/tmp/polyclave-hc/batch6a/outside4.txt` not created by the file tool or the shell. Before D4, Runs `racf33366`/`rce127bd3` failed at startup; cause found and fixed in D4.
+- **dsh Worker canary:** Run `r8ad97dfd` `done`, commit `08f0abb` through `commit_and_stage` + `submit_result`, R1 verified, using the user's own dsh login under Seatbelt.
+- **agy PR Gate reviewer:** gate `g318c9d22` (dsh-authored run, scratch repository PR #4) reached `awaiting_human_approval` with an agy `gemini-4-hydrogen-medium` review.
+- **dsh PR Gate reviewer:** gate `g5175b1df` (agy-authored run, PR #3) failed with `provider credential is unavailable`: the reviewer preferred the built-in `deepseek-api` API profile over the dsh CLI. Fix: work list Task D5.
+- **Earlier in Task D:** agy ACP permission payload pinned (`mcp_host_<tool>`, kind `other`); `host_tools_only` verified on real agy; `polyclaved mcp-lead` verified end to end over stdio.
+- **Gaps for batch 6B:** a failed PR Gate records no reason on the gate (only a Hub notice); Hub `agy-cli`/`dsh-cli` profiles list only `default`, so a Hub session cannot pick a model; the flaky `scm_events_route_to_the_owning_hub_and_wake_it` test should count only host messages.
+- **Scratch repository state:** PRs #3 and #4 are open on the free-plan scratch repository; gate `g318c9d22` waits for the user's approval.
