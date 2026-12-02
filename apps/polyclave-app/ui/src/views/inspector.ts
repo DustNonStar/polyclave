@@ -62,6 +62,8 @@ function displayStatus(value: string): string {
 }
 
 const PANELS: readonly [Panel, IconName][] = [['Topology', 'topology'], ['Review', 'review'], ['Files', 'file'], ['Memory', 'memory']];
+let closingTicketId: string | null = null;
+let closingTicketPending: string | null = null;
 
 export function renderTabs(act: Actions): void {
   const tabs = byId('inspect-tabs');
@@ -91,6 +93,7 @@ export function renderTabs(act: Actions): void {
 export async function renderInspector(api: Api, act: Actions): Promise<void> {
   renderTabs(act);
   const which = S.panel;
+  if (which !== 'Topology') closingTicketId = null;
   const panel = byId('inspect');
   panel.setAttribute('aria-labelledby', 'tab-' + which.toLowerCase());
   let nodes: Node[];
@@ -106,6 +109,9 @@ export async function renderInspector(api: Api, act: Actions): Promise<void> {
 /* ---------- Topology ---------- */
 function topology(api: Api, act: Actions): Node[] {
   const s = selectedSession();
+  if (closingTicketId && (S.global || !s || !S.tickets.slice().filter(ticket => ticket.hub === s.id).slice(-6).some(ticket =>
+    ticket.id === closingTicketId && ticket.status !== 'done' && ticket.status !== 'cancelled' &&
+    !S.runs.some(r => r.ticket_id === ticket.id && (r.status === 'pending' || r.status === 'running'))))) closingTicketId = null;
   const runs = visibleRuns().slice(-8);
   const head = h('header', { class: 'panel-head' },
     h('h2', { text: S.global ? t('inspector.networkAll') : t('inspector.network') }),
@@ -139,19 +145,31 @@ function topology(api: Api, act: Actions): Node[] {
       const open = ticket.status !== 'done' && ticket.status !== 'cancelled';
       const closeSlot = h('div');
       const close = button(t('inspector.closeTicket'), () => {
-        const restore = () => { closeSlot.replaceChildren(close); close.focus(); };
-        const run = (status: 'done' | 'cancelled') => {
-          done.disabled = true; cancelTicket.disabled = true; back.disabled = true;
-          void api.closeTicket(ticket.id, status).then(() => act.refresh()).catch(e => { act.problem(e); restore(); });
+        closingTicketId = ticket.id;
+        void renderInspector(api, act).then(() => document.querySelector<HTMLElement>('[data-focus-key="close-done-' + ticket.id + '"]')?.focus());
+      }, 'btn-ghost', { 'data-focus-key': 'close-' + ticket.id });
+      if (open && !S.runs.some(r => r.ticket_id === ticket.id && (r.status === 'pending' || r.status === 'running'))) {
+        const restore = () => {
+          closingTicketId = null;
+          void renderInspector(api, act).then(() => document.querySelector<HTMLElement>('[data-focus-key="close-' + ticket.id + '"]')?.focus());
         };
-        const done = button(t('inspector.closeDone'), () => run('done'), 'btn-primary');
-        const cancelTicket = button(t('inspector.cancelTicket'), () => run('cancelled'), 'btn-ghost');
-        const back = button(t('flows.cancel'), restore, 'btn-ghost');
+        const run = (status: 'done' | 'cancelled') => {
+          closingTicketPending = ticket.id;
+          done.disabled = true; cancelTicket.disabled = true; back.disabled = true;
+          void api.closeTicket(ticket.id, status).then(() => {
+            if (closingTicketId === ticket.id) closingTicketId = null;
+            closingTicketPending = null;
+            return act.refresh();
+          }).catch(e => { closingTicketPending = null; act.problem(e); if (closingTicketId === ticket.id) restore(); });
+        };
+        const disabled = closingTicketPending === ticket.id;
+        const done = button(t('inspector.closeDone'), () => run('done'), 'btn-primary', { 'data-focus-key': 'close-done-' + ticket.id, disabled });
+        const cancelTicket = button(t('inspector.cancelTicket'), () => run('cancelled'), 'btn-ghost', { 'data-focus-key': 'close-cancel-ticket-' + ticket.id, disabled });
+        const back = button(t('flows.cancel'), restore, 'btn-ghost', { 'data-focus-key': 'close-back-' + ticket.id, disabled });
         const row = h('div', { class: 'actions', role: 'group', 'aria-label': t('inspector.closeTicket') }, done, cancelTicket, back);
         row.addEventListener('keydown', e => { if (e.key === 'Escape' && !back.disabled) restore(); });
-        closeSlot.replaceChildren(row); done.focus();
-      }, 'btn-ghost');
-      if (open && !S.runs.some(r => r.ticket_id === ticket.id && (r.status === 'pending' || r.status === 'running'))) closeSlot.append(close);
+        closeSlot.append(closingTicketId === ticket.id ? row : close);
+      }
       list.append(h('div', { class: 'ticket-row' },
         icon('ticket', 'ic--sm'), h('span', { class: 'id', text: ticket.id }),
         h('span', { class: 'grow ellipsis', text: t('inspector.ticketRuns', { status: displayStatus(ticket.status), used: ticket.used, limit: ticket.limit }) }),

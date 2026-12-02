@@ -50,7 +50,7 @@ try {
     assert.equal(calls.length, 0);
     await row('t1').getByRole('button', { name: 'Close', exact: true }).click();
     await row('t1').getByRole('button', { name: 'Done', exact: true }).click();
-    await page.getByText(/A dispatch is still reserved/).waitFor();
+    await page.locator('#notice').getByText(/A dispatch is still reserved/).waitFor();
     refuse = false;
     await row('t1').getByRole('button', { name: 'Close', exact: true }).click();
     await row('t1').getByRole('button', { name: 'Done', exact: true }).click();
