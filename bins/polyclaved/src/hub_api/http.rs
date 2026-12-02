@@ -17,6 +17,47 @@ use polyclave_proto::{
 use polyclave_store::stage3::{NewMeshNode, NewNotificationChannel};
 use polyclave_store::stage4::NewLocalSkill;
 
+#[cfg(test)]
+mod model_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn parses_agy_tabular_models() {
+        assert_eq!(
+            parse_agy_models_output("Fetching...\n a \t A\na\tAgain\n\tbad\nb\t B\n"),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn parses_dsh_config_models() {
+        let input = "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: 'deepseek/chat'\n- id: other\n    providers:\n      nvidia:\n        models:\n          - id: google/gemma-3-12b-it\n          - id: \"other\"\n      deepseek-official:\n        models:\n          - id: deepseek-chat\n";
+        assert_eq!(
+            parse_dsh_dump_config_models(input),
+            vec![
+                "deepseek-official/deepseek/chat",
+                "nvidia/google/gemma-3-12b-it",
+                "nvidia/other",
+                "deepseek-official/deepseek-chat"
+            ]
+        );
+        for model in parse_dsh_dump_config_models(input) {
+            let (provider, id) = polyclave_adapters::dsh_split_provider_model(&model).unwrap();
+            let overlay = polyclave_adapters::render_dsh_patch_yaml(None, Some(&model)).unwrap();
+            assert!(overlay.contains(&format!("    provider: {provider}\n")));
+            assert!(overlay.contains(&format!("    model: \"{id}\"\n")));
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_falls_back_for_missing_binary() {
+        assert_eq!(
+            discover_models("polyclave-no-such-executable", &[], parse_agy_models_output).await,
+            vec!["default"]
+        );
+    }
+}
+
 pub(super) async fn mcp(
     State(hub): State<Hub>,
     headers: HeaderMap,
@@ -636,8 +677,136 @@ async fn memory(State(hub): State<Hub>, Path(id): Path<String>, Json(req): Json<
     Ok(Json(json!(result)))
 }
 
+fn push_model(models: &mut Vec<String>, model: String) {
+    if !model.is_empty() && !models.contains(&model) {
+        models.push(model);
+    }
+}
+
+fn parse_agy_models_output(output: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    for line in output.lines() {
+        if let Some((id, _)) = line.split_once('\t') {
+            push_model(&mut models, id.trim().to_owned());
+        }
+    }
+    models
+}
+
+fn yaml_scalar(value: &str) -> &str {
+    let value = value.trim();
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+fn parse_dsh_dump_config_models(output: &str) -> Vec<String> {
+    let mut models = Vec::new();
+    let (mut default_block, mut providers, mut in_models) = (false, false, false);
+    let (mut default_provider, mut default_model, mut provider) =
+        (String::new(), String::new(), String::new());
+    for line in output.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let content = line.trim();
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        if indent == 0 && content.starts_with('-') {
+            default_block = content
+                .strip_prefix("- id:")
+                .is_some_and(|id| yaml_scalar(id) == "agent-default-model");
+        }
+        if default_block && (indent == 2 || indent == 4) {
+            if let Some(v) = content.strip_prefix("provider:") {
+                default_provider = yaml_scalar(v).to_owned();
+            }
+            if let Some(v) = content.strip_prefix("model:") {
+                default_model = yaml_scalar(v).to_owned();
+            }
+        }
+        if indent <= 4 {
+            providers = indent == 4 && content == "providers:";
+            in_models = false;
+        }
+        if providers && indent == 6 {
+            provider = content
+                .strip_suffix(':')
+                .map(yaml_scalar)
+                .unwrap_or("")
+                .to_owned();
+            in_models = false;
+        } else if providers && indent == 8 {
+            in_models = content == "models:";
+        } else if providers && in_models && indent == 10 {
+            if let Some(id) = content.strip_prefix("- id:") {
+                let id = yaml_scalar(id);
+                if !provider.is_empty() && !id.is_empty() {
+                    push_model(&mut models, format!("{provider}/{id}"));
+                }
+            }
+        }
+    }
+    if !default_provider.is_empty() && !default_model.is_empty() {
+        let model = format!("{default_provider}/{default_model}");
+        models.retain(|m| m != &model);
+        models.insert(0, model);
+    }
+    models
+}
+
+async fn discover_models(
+    binary: &str,
+    args: &[std::ffi::OsString],
+    parse: fn(&str) -> Vec<String>,
+) -> Vec<String> {
+    let mut result = vec!["default".to_owned()];
+    let Ok(binary) = polyclave_os::resolve_cli_binary(std::path::Path::new(binary)) else {
+        return result;
+    };
+    let mut command = tokio::process::Command::new(binary);
+    command.args(args).kill_on_drop(true);
+    if let Ok(Ok(output)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await
+    {
+        if output.status.success() {
+            for model in parse(&String::from_utf8_lossy(&output.stdout)) {
+                push_model(&mut result, model);
+            }
+        }
+    }
+    result
+}
+
+async fn profile_models(profile: &str) -> Option<Vec<String>> {
+    match profile {
+        "agy-cli" => {
+            Some(discover_models("agy", &["models".into()], parse_agy_models_output).await)
+        }
+        "dsh-cli" => {
+            let patch = polyclave_adapters::dsh_user_headless_patch();
+            let mut args = vec!["--profile".into(), "headless".into()];
+            if let Some(path) = patch {
+                args.extend(["--patch".into(), path.into_os_string()]);
+            }
+            args.push("--dump-config".into());
+            Some(discover_models("dsh", &args, parse_dsh_dump_config_models).await)
+        }
+        _ => None,
+    }
+}
+
 async fn profiles(State(hub): State<Hub>) -> Reply {
-    let list = run_blocking(move || hub.store.hub_profiles().map_err(HttpError::from)).await?;
+    let mut list = run_blocking(move || hub.store.hub_profiles().map_err(HttpError::from)).await?;
+    for profile in &mut list {
+        if let Some(models) = profile_models(profile["id"].as_str().unwrap_or_default()).await {
+            profile["models"] = json!(models);
+        }
+    }
     Ok(Json(json!(list)))
 }
 #[derive(Deserialize)]
@@ -647,11 +816,12 @@ struct Profile {
     model: String,
 }
 async fn profile(State(hub): State<Hub>, Path(id): Path<String>, Json(p): Json<Profile>) -> Reply {
+    let models = profile_models(&p.profile_id).await;
     let store = hub.store.clone();
     let session = id.clone();
     run_blocking(move || {
         store
-            .hub_switch_profile(&session, &p.profile_id, &p.model)
+            .hub_switch_profile_with_models(&session, &p.profile_id, &p.model, models)
             .map_err(HttpError::from)?;
         store
             .write(move |db| {

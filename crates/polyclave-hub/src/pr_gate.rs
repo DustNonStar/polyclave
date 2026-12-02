@@ -25,6 +25,28 @@ use std::{
 
 const MAX_REVISE_ROUNDS: u32 = 3;
 
+/// Only expose fixed descriptions; upstream error text may contain credentials or paths.
+pub fn sanitized_gate_failure(error: &Error) -> String {
+    match error {
+        Error::Http { status, .. } => format!("provider returned HTTP {status}"),
+        Error::Refused(_) => "PR gate request was refused".to_owned(),
+        Error::Profile => "provider profile is invalid or unavailable".into(),
+        Error::Credential => "provider credential is unavailable".into(),
+        Error::MissingThread => "the provider thread is unavailable".into(),
+        Error::Cancelled => "the user stopped the Hub turn".into(),
+        Error::CancelledBeforeStart => "the user stopped the Hub turn before release".into(),
+        Error::NotStarted => "the provider did not start".into(),
+        Error::Transport => "provider could not complete the request".into(),
+        Error::Protocol => "provider returned an invalid or incomplete stream".into(),
+        Error::Limit => "provider response exceeded the configured bound".into(),
+        Error::Store => "the local conversation ledger could not be accessed".into(),
+        Error::Policy => "requested action is outside the registered scope".into(),
+        Error::ReviewCoverage => "review coverage could not be verified".into(),
+        Error::ReviewerVendor => "reviewer vendor must differ from the author vendor".into(),
+        Error::Publish => "the destination branch is not this gate's to publish".into(),
+    }
+}
+
 pub const REVIEW_CHUNK_BYTES: usize = 48_000;
 pub const MAX_REVIEW_CHUNKS: usize = 24;
 
@@ -1336,16 +1358,17 @@ pub async fn execute_admitted_pr_gate(
         } {
             Ok(report) => report,
             Err(err) => {
+                let err = map_scm_err(err);
                 let _ = deps
                     .store
-                    .set_pr_gate_status(&gate.id, PrGateStatus::Failed);
-                return Err(map_scm_err(err));
+                    .set_pr_gate_failed(&gate.id, &sanitized_gate_failure(&err));
+                return Err(err);
             }
         };
         if !preflight.passed {
             let _ = deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Failed);
+                .set_pr_gate_failed(&gate.id, "PR preflight failed");
             let summary = if preflight.issues.is_empty() {
                 "PR preflight failed".to_owned()
             } else {
@@ -1975,7 +1998,7 @@ fn designated_login<'a>(
         Some(login) => Ok(login),
         None => {
             deps.store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Failed)
+                .set_pr_gate_failed(&gate.id, "designated merger login is missing")
                 .map_err(map_store_err)?;
             enqueue_hub_notice(
                 &deps.store,
@@ -2583,6 +2606,23 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn failure_detail_never_exposes_untrusted_error_text() {
+        let error = Error::Http {
+            status: 403,
+            detail: "upstream-secret-canary".into(),
+        };
+        assert_eq!(sanitized_gate_failure(&error), "provider returned HTTP 403");
+        assert_eq!(
+            sanitized_gate_failure(&Error::Refused("token=secret".into())),
+            "PR gate request was refused"
+        );
+        assert_eq!(
+            sanitized_gate_failure(&Error::Credential),
+            "provider credential is unavailable"
+        );
+    }
 
     #[test]
     fn host_risk_identifies_each_path_rule() {
@@ -5518,6 +5558,24 @@ mod tests {
                 assert!(scm.ops().is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn designated_merger_failure_records_detail() {
+        let fix = setup_git_and_store();
+        let head = extend_good_head(&fix, "src/missing.rs", "missing");
+        let mut req = range_request(&fix, &head, "polyclave/missing");
+        req.scm_policy = ScmPolicy::DesignatedMerger;
+        req.hub_session_id = Some("hub".into());
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let deps = arming_deps(&fix, scm).await;
+        assert!(matches!(run_pr_gate(&deps, req).await, Err(Error::Policy)));
+        let gates = fix.store.list_pr_gates().unwrap();
+        assert_eq!(gates[0].status, PrGateStatus::Failed);
+        assert_eq!(
+            gates[0].status_detail.as_deref(),
+            Some("designated merger login is missing")
+        );
     }
 
     #[tokio::test]

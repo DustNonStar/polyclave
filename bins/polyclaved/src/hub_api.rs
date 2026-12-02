@@ -1762,14 +1762,13 @@ impl Hub {
                     })
                     .unwrap_or(false);
                 if transitioned_to_failed {
-                    let _ = deps
-                        .store
-                        .set_pr_gate_status(&gate_id, polyclave_proto::PrGateStatus::Failed);
+                    let detail = polyclave_hub::pr_gate::sanitized_gate_failure(&err);
+                    let _ = deps.store.set_pr_gate_failed(&gate_id, &detail);
                     if let Some(hub_id) = hub_session_id.as_deref() {
                         let _ = deps.store.hub_enqueue(
                             hub_id,
                             &format!("pr_gate:{gate_id}:failed"),
-                            &format!("PR gate {gate_id} failed: {err}"),
+                            &format!("PR gate {gate_id} failed: {detail}"),
                         );
                     }
                 }

@@ -153,6 +153,15 @@ impl Store {
                 {
                     return Err(Error::ConflictError);
                 }
+                let row = if matches!(row.outcome.as_str(), "at_limit" | "refused" | "unreachable") {
+                    db.execute(
+                        "UPDATE remote_dispatches SET outcome='reserved',updated_at=?3 WHERE hub_session_id=?1 AND request_id=?2",
+                        params![hub, request_id, now(db)?],
+                    )?;
+                    load(db, &hub, &request_id)?.ok_or(Error::NotFound)?
+                } else {
+                    row
+                };
                 return Ok(Some(RemoteCharge::Existing(row)));
             }
             let owner: Option<String> = db

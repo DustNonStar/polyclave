@@ -75,8 +75,8 @@ pub(crate) fn lead_tool_list() -> Value {
                     "max_runs": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 20,
-                        "description": "Maximum Runs for this Ticket (1-20, default 4)."
+                        "maximum": polyclave_store::MAX_TICKET_RUNS,
+                        "description": format!("Maximum Runs for this Ticket (1-{}, default 4).", polyclave_store::MAX_TICKET_RUNS)
                     },
                     "basis_text": {
                         "type": "string",
@@ -416,11 +416,17 @@ fn tool_create_ticket(
     let max_runs = match args.get("max_runs") {
         None => None,
         Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "max_runs must be an integer between 1 and 20".to_owned())?;
-            if !(1..=20).contains(&n) {
-                return Err("max_runs must be between 1 and 20".to_owned());
+            let n = v.as_u64().ok_or_else(|| {
+                format!(
+                    "max_runs must be an integer between 1 and {}",
+                    polyclave_store::MAX_TICKET_RUNS
+                )
+            })?;
+            if !(1..=u64::from(polyclave_store::MAX_TICKET_RUNS)).contains(&n) {
+                return Err(format!(
+                    "max_runs must be between 1 and {}",
+                    polyclave_store::MAX_TICKET_RUNS
+                ));
             }
             Some(n)
         }

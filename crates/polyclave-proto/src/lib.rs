@@ -137,6 +137,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
                 pr_number: None,
                 pr_url: None,
                 status: PrGateStatus::AwaitingHumanApproval,
+                status_detail: None,
                 scope_violations: vec![],
                 revise_rounds: 0,
                 auto_merge_armed: false,

@@ -670,7 +670,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
             "required":["goal","allowed_paths","forbidden_actions","acceptance_criteria"],"additionalProperties":false});
         tools.extend([
             tool("create_or_update_ticket","Create a ticket from this turn's explicit user request with title and mandate. Supply ticket_id to update its title or close it within its original budget.",
-                json!({"ticket_id":string,"message_id":line,"title":string,"mandate":mandate,"max_runs":{"type":"integer","minimum":1,"maximum":20},
+                json!({"ticket_id":string,"message_id":line,"title":string,"mandate":mandate,"max_runs":{"type":"integer","minimum":1,"maximum":polyclave_store::MAX_TICKET_RUNS},
                     "status":{"enum":["active","blocked_on_user","done","cancelled"]}}),&[]),
             tool("dispatch_task","Dispatch only under an approved Ticket",json!({"ticket_id":string,"hub_session_id":string,"request_id":string,"vendor":string,
                 "model":string,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"repo_cwd":string,"base_branch":string,"instructions":string}),&["ticket_id","hub_session_id","request_id","repo_cwd","base_branch","instructions"]),

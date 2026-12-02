@@ -13,6 +13,7 @@ use tower::ServiceExt;
 async fn manual_ticket_close_refuses_missing_and_closed_tickets() {
     let (_dir, hub, _rx) = test_hub().await;
     insert_ticket(&hub.store, "close-me", "hub", "repo", 1, "active");
+    insert_ticket(&hub.store, "close-done", "hub", "repo", 1, "active");
     insert_ticket(&hub.store, "close-busy", "hub", "repo", 1, "active");
     hub.store.write(|db| {
         db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('close-worker','worker','worker','repo','api','gpt-5','now')", [])?;
@@ -20,6 +21,15 @@ async fn manual_ticket_close_refuses_missing_and_closed_tickets() {
         Ok(())
     }).unwrap();
     let app = daemon_router(&hub);
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/close-done/close",
+            json!({"status":"done"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     let response = app
         .clone()
         .oneshot(authed_post(
@@ -170,6 +180,163 @@ async fn ticket_tool_refusals_explain_invalid_inputs_and_updates() {
             expected
         );
     }
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn async_gate_failure_persists_sanitized_notice_and_detail() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    let state = Arc::new(MockScmState::default());
+    *state.open_error.lock().unwrap() = Some("upstream-secret-canary".into());
+    hub.set_scm(Arc::new(MockScmClient {
+        state,
+        polled: None,
+    }));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    hub.store.hub_enqueue("hub", "gate-canary", "gate").unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let gate = hub.call_tool(&scope, "run_pr_gate", json!({"run_id":run_id,"repo_slug":"org/repo","branch":"feat/canary","pr_title":"Canary"})).await.unwrap();
+    let gate_id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(gate_id).await;
+    let gate = hub.store.pr_gate(gate_id).unwrap();
+    assert_eq!(gate.status, polyclave_proto::PrGateStatus::Failed);
+    let detail = gate.status_detail.unwrap();
+    assert!(!detail.contains("upstream-secret-canary"));
+    let notice = hub
+        .store
+        .hub_messages("hub")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.text.contains(&format!("PR gate {gate_id} failed:")))
+        .unwrap();
+    assert!(!notice.text.contains("upstream-secret-canary"));
+    assert!(notice.text.contains(&detail));
+    hub.close().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn cli_model_discovery_routes_use_fixtures_and_user_patch() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let patch = dir
+            .path()
+            .join("profiles")
+            .join("headless")
+            .join("cordis.patch.yml");
+        std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+        std::fs::write(&patch, "fixture").unwrap();
+        for (name, script) in [
+            ("agy", "#!/bin/sh\nprintf 'agy-model\\tAgy model\\n'\n"),
+            ("dsh", "#!/bin/sh\n[ \"$1\" = --profile ] && [ \"$2\" = headless ] && [ \"$3\" = --patch ] && [ \"$4\" = \"$DSH_HOME/profiles/headless/cordis.patch.yml\" ] && [ \"$5\" = --dump-config ] || exit 1\nprintf '%s\\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'\n"),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hub_api::tests::cli_model_discovery_routes_use_fixtures_and_user_patch",
+                "--nocapture",
+            ])
+            .env("POLYCLAVE_DISCOVERY_CHILD", "1")
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    bin.as_path(),
+                    std::path::Path::new("/usr/bin"),
+                    std::path::Path::new("/bin"),
+                ])
+                .unwrap(),
+            )
+            .env("DSH_HOME", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store.builtin_profiles().unwrap();
+    let app = daemon_router(&hub);
+    let response = app
+        .clone()
+        .oneshot(authed_get("/api/profiles"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let profiles: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    for (id, model) in [("agy-cli", "agy-model"), ("dsh-cli", "beta/second")] {
+        let profile = profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap();
+        assert!(profile["models"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(model)));
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/sessions/hub/profile",
+                json!({"profile_id":id,"model":model}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/sessions/hub/profile",
+                json!({"profile_id":id,"model":"not-offered"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(body["message"].as_str().unwrap().contains("not offered"));
+    }
+    let selected: String = hub
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT provider_model FROM sessions WHERE id='hub'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(selected, "beta/second");
+    let overlay = polyclave_adapters::render_dsh_patch_yaml(None, Some(&selected)).unwrap();
+    assert!(overlay.contains("    provider: beta\n"));
+    assert!(overlay.contains("    model: \"second\"\n"));
     hub.close().await;
 }
 
@@ -1362,6 +1529,7 @@ impl HubModelProvider for MockCouncilProvider {
 
 #[derive(Default)]
 struct MockScmState {
+    open_error: Mutex<Option<String>>,
     protection_error: Mutex<Option<bool>>,
     protection_without_reviews: Mutex<bool>,
     disabled_nodes: Mutex<Vec<String>>,
@@ -1427,6 +1595,13 @@ impl ScmClient for MockScmClient {
         req: OpenPrRequest,
     ) -> BoxFuture<'a, std::result::Result<PullRequestInfo, ScmError>> {
         Box::pin(async move {
+            if let Some(message) = self.state.open_error.lock().unwrap().clone() {
+                return Err(ScmError::Http {
+                    op: "open",
+                    status: 500,
+                    message,
+                });
+            }
             Ok(PullRequestInfo {
                 number: 42,
                 node_id: "PR_node_42".into(),

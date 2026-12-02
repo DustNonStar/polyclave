@@ -1089,13 +1089,13 @@ The same call could back a Hub `wait_runs` tool.
 
 ## Batch 6B Task 2 — authorized test edits
 
-- `gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional`: previously checked the schema and successful call; now also checks the default branch and first-line title, and the returned gate branch.
-- `scm_events_route_to_the_owning_hub_and_wake_it`: previously counted all messages in the other Hub; now counts only host messages for that assertion.
-- `completion_sink_offers_gate_once_per_settled_run`: previously asserted the idempotent offer row count and waited for that row; now also counts completion sink invocations and asserts one for the settle. The existing wait already checks the offer row on each event.
+- `gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional` (`bins/polyclaved/src/hub_api/tests.rs:7081`): previously checked the schema and successful call; now also checks the default branch and first-line title, and the returned gate branch.
+- `scm_events_route_to_the_owning_hub_and_wake_it` (`bins/polyclaved/src/hub_api/tests.rs:2575`): previously counted all messages in the other Hub; now counts only host messages for that assertion.
+- `completion_sink_offers_gate_once_per_settled_run` (`bins/polyclaved/src/hub_api/tests.rs:7209`): previously asserted the idempotent offer row count and waited for that row; now also counts completion sink invocations and asserts one for the settle. The existing wait already checks the offer row on each event.
 
 ## Batch 6B Task 2 item 8 — authorized existing test changes
 
-- `macos_seatbelt_allows_mdns_resolution_and_denies_sensitive_home_paths`: the sensitive-file list additionally checks `.config/gcloud/credentials.db`; the existing denial assertions are unchanged.
-- `seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile`: the profile path list additionally checks `.config/gcloud`; the existing assertions are unchanged.
-- `macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopback_and_keychain`: the existing positive PTY assertion is retained; an additional assertion denies opening a separately allocated session's tty, with an unconfined positive control.
-- The three core worker tests retain their assertions and use the same shared `PassThroughIsolation` implementation instead of three identical local definitions.
+- `seatbelt_profile_denies_gcloud_home_subpath` in `crates/polyclave-adapters/tests/worker.rs:1250` provides dedicated gcloud coverage; the two existing sensitive-path tests retain their original inputs.
+- The proto round-trip fixture in `crates/polyclave-proto/src/lib.rs:140` adds the neutral `status_detail: None` field; its round-trip expectation is unchanged.
+- `macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopback_and_keychain` (`crates/polyclave-adapters/tests/worker.rs:2002`): the existing positive PTY assertion is retained; an additional assertion denies opening a separately allocated session's tty, with an unconfined positive control.
+- `dsh_worker_end_to_end_stages_and_submits_with_strict_fake` (`crates/polyclave-core/tests/worker.rs:1306`), `a_turn_that_fails_during_finalization_leaves_no_dsh_overlay` (`crates/polyclave-core/tests/worker.rs:1478`), and `dsh_worker_cleans_up_scratch_dir_on_normal_end` (`crates/polyclave-core/tests/worker.rs:1568`) retain their assertions and use the same shared `PassThroughIsolation` implementation instead of three identical local definitions.

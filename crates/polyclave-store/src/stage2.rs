@@ -61,6 +61,14 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_merger_comment_sha {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN merger_comment_sha TEXT;")?;
     }
+    let has_status_detail: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='status_detail')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_status_detail {
+        db.execute_batch("ALTER TABLE pr_gates ADD COLUMN status_detail TEXT;")?;
+    }
     // New states were added to the status CHECK (`awaiting_human_approval`, then
     // `awaiting_merger`). SQLite cannot add a value to a CHECK, so the table is
     // rebuilt in place when the live schema does not know the newest one. The
@@ -109,13 +117,14 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            review_mode           TEXT,
            scm_policy            TEXT,
            merger_login          TEXT,
-           merger_comment_sha    TEXT);
+           merger_comment_sha    TEXT,
+           status_detail         TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha)
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail)
            SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -183,6 +192,7 @@ CREATE TABLE IF NOT EXISTS pr_gates (
   pr_url                TEXT,
   status                TEXT NOT NULL CHECK (status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
                           'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
+  status_detail         TEXT,
   touched_paths_json    TEXT NOT NULL DEFAULT '[]',
   scope_violations_json TEXT NOT NULL DEFAULT '[]',
   revise_rounds         INTEGER NOT NULL DEFAULT 0 CHECK (revise_rounds >= 0),
@@ -359,7 +369,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
     let row = db
         .query_row(
             "SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
-                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy,merger_login
+                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy,merger_login,status_detail
              FROM pr_gates WHERE id=?1",
             [id],
             |r| {
@@ -374,6 +384,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     pr_number: r.get(7)?,
                     pr_url: r.get(8)?,
                     status: decode_enum(&r.get::<_, String>(9)?)?,
+                    status_detail: r.get(17)?,
                     scope_violations: parse_json(r.get(10)?, 10)?,
                     revise_rounds: r.get(11)?,
                     auto_merge_armed: r.get(12)?,
@@ -794,9 +805,26 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET status=?2,
+                "UPDATE pr_gates SET status=?2, status_detail=CASE WHEN ?2='failed' THEN status_detail ELSE NULL END,
                     auto_merge_armed=CASE WHEN ?2='merged' THEN 0 ELSE auto_merge_armed END WHERE id=?1",
                 params![gate_id, enum_value(status)?],
+            )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// Records a sanitized explanation alongside the failed status atomically.
+    pub fn set_pr_gate_failed(&self, gate_id: &str, detail: &str) -> Result<PrGateDto> {
+        let gate_id = gate_id.to_owned();
+        let detail = detail.to_owned();
+        self.write(move |db| {
+            let (_, armed, _) = gate_state(db, &gate_id)?;
+            if armed {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status='failed', status_detail=?2 WHERE id=?1",
+                params![gate_id, detail],
             )?;
             publish_pr_gate(db, &gate_id)
         })
@@ -847,7 +875,7 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET status=?2 WHERE id=?1",
+                "UPDATE pr_gates SET status=?2, status_detail=CASE WHEN ?2='failed' THEN status_detail ELSE NULL END WHERE id=?1",
                 params![id, enum_value(status)?],
             )?;
             publish_pr_gate(db, &id)
@@ -870,7 +898,7 @@ impl Store {
                 PrGateStatus::ScopeViolation
             };
             db.execute(
-                "UPDATE pr_gates SET scope_violations_json=?2,status=?3 WHERE id=?1",
+                "UPDATE pr_gates SET scope_violations_json=?2,status=?3,status_detail=NULL WHERE id=?1",
                 params![
                     gate_id,
                     serde_json::to_string(&violations)?,
@@ -949,7 +977,7 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET revise_rounds=revise_rounds+1,status='revise_requested' WHERE id=?1",
+                "UPDATE pr_gates SET revise_rounds=revise_rounds+1,status='revise_requested',status_detail=NULL WHERE id=?1",
                 [&gate_id],
             )?;
             publish_pr_gate(db, &gate_id)
@@ -980,7 +1008,7 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET status='awaiting_human_approval' WHERE id=?1",
+                "UPDATE pr_gates SET status='awaiting_human_approval',status_detail=NULL WHERE id=?1",
                 [&gate_id],
             )?;
             publish_pr_gate(db, &gate_id)
@@ -999,7 +1027,7 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET status='approved' WHERE id=?1",
+                "UPDATE pr_gates SET status='approved',status_detail=NULL WHERE id=?1",
                 [&gate_id],
             )?;
             publish_pr_gate(db, &gate_id)
@@ -1035,7 +1063,7 @@ impl Store {
             // crash between here and GitHub's answer leaves a record that an
             // enable may be live on the remote.
             db.execute(
-                "UPDATE pr_gates SET auto_merge_armed=1,status='auto_merge_armed',remote_intent='enable'
+                "UPDATE pr_gates SET auto_merge_armed=1,status='auto_merge_armed',status_detail=NULL,remote_intent='enable'
                  WHERE id=?1",
                 [&gate_id],
             )?;
@@ -1082,7 +1110,7 @@ impl Store {
         self.write(move |db| {
             gate_state(db, &gate_id)?;
             db.execute(
-                "UPDATE pr_gates SET auto_merge_armed=0,remote_intent=NULL,status=?2 WHERE id=?1",
+                "UPDATE pr_gates SET auto_merge_armed=0,remote_intent=NULL,status=?2,status_detail=NULL WHERE id=?1",
                 params![gate_id, enum_value(next)?],
             )?;
             publish_pr_gate(db, &gate_id)

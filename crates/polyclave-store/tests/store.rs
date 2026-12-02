@@ -11,6 +11,22 @@ use serde_json::json;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn profile_switch_uses_discovered_models() {
+    let (_dir, store) = fixture();
+    let models = vec!["default".to_owned(), "vendor/model".to_owned()];
+    store
+        .hub_switch_profile_with_models("hub", "profile", "vendor/model", Some(models.clone()))
+        .unwrap();
+    assert_eq!(
+        store
+            .hub_switch_profile_with_models("hub", "profile", "missing", Some(models))
+            .unwrap_err()
+            .to_string(),
+        "model missing is not offered by profile profile; choose one of: default, vendor/model"
+    );
+}
+
+#[test]
 fn profile_switch_explains_missing_and_unoffered_model() {
     let (_dir, store) = fixture();
     store
@@ -47,6 +63,101 @@ fn profile_switch_explains_missing_and_unoffered_model() {
             .to_string(),
         "stop the Hub turn before switching profile"
     );
+}
+
+#[test]
+fn remote_reservation_prevents_close_and_closed_ticket_rejects_charge() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .charge_remote_dispatch("hub", "request", "node", "ticket", "repo")
+        .unwrap();
+    assert_eq!(
+        store
+            .close_ticket("ticket", "done")
+            .unwrap_err()
+            .to_string(),
+        "this ticket still has a pending or running run"
+    );
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE remote_dispatches SET outcome='unreachable' WHERE request_id='request'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.close_ticket("ticket", "done").unwrap();
+    assert!(store
+        .charge_remote_dispatch("hub", "another", "node", "ticket", "repo")
+        .is_err());
+    assert!(store
+        .charge_remote_dispatch("hub", "request", "node", "ticket", "repo")
+        .is_err());
+    let source = store
+        .hub_enqueue("hub", "cancel-remote", "request")
+        .unwrap();
+    let cancelled = store
+        .hub_ticket("hub", source.id, "cancel", json!({"goal":"work"}), 1)
+        .unwrap();
+    store.close_ticket(&cancelled.id, "cancelled").unwrap();
+    assert!(store
+        .charge_remote_dispatch("hub", "cancel-request", "node", &cancelled.id, "repo")
+        .is_err());
+}
+
+#[test]
+fn retry_reserves_remote_dispatch_before_ticket_close() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .charge_remote_dispatch("hub", "retry", "node", "ticket", "repo")
+        .unwrap();
+    store
+        .record_remote_dispatch_outcome(
+            "hub",
+            "retry",
+            polyclave_store::remote_dispatch::RemoteOutcome::AtLimit,
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .charge_remote_dispatch("hub", "retry", "node", "ticket", "repo")
+        .unwrap();
+    assert_eq!(
+        store
+            .remote_dispatch("hub", "retry")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        "reserved"
+    );
+    assert!(store.close_ticket("ticket", "done").is_err());
+    store
+        .record_remote_dispatch_outcome(
+            "hub",
+            "retry",
+            polyclave_store::remote_dispatch::RemoteOutcome::AtLimit,
+            None,
+            None,
+        )
+        .unwrap();
+    store.close_ticket("ticket", "done").unwrap();
+    assert!(store
+        .charge_remote_dispatch("hub", "retry", "node", "ticket", "repo")
+        .is_err());
 }
 
 #[test]
@@ -118,6 +229,36 @@ fn manual_close_refuses_running_and_closes_after_settle() {
         }).unwrap();
         assert_eq!(store.close_ticket(&id, target).unwrap().status, target);
     }
+}
+
+#[test]
+fn pr_gate_failure_detail_is_persisted_and_cleared_on_reset() {
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    let failed = store
+        .set_pr_gate_failed(&gate.id, "preflight failed")
+        .unwrap();
+    assert_eq!(failed.status_detail.as_deref(), Some("preflight failed"));
+    assert_eq!(
+        store.pr_gate(&gate.id).unwrap().status_detail,
+        failed.status_detail
+    );
+    assert_eq!(
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Pending)
+            .unwrap()
+            .status_detail,
+        None
+    );
 }
 
 #[test]
@@ -1554,6 +1695,25 @@ fn attempt_from_sha_upgrades_an_existing_ledger_without_moving_the_schema_versio
 }
 
 #[test]
+fn pr_gate_status_detail_column_upgrades_existing_ledger() {
+    let (dir, store) = fixture();
+    let path = dir.path().join("state.sqlite");
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE pr_gates DROP COLUMN status_detail;")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let store = Store::open(&path).unwrap();
+        let (count, version): (i64, i64) = store.read(|db| Ok((
+            db.query_row("SELECT count(*) FROM pragma_table_info('pr_gates') WHERE name='status_detail'", [], |r| r.get(0))?,
+            db.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+        ))).unwrap();
+        assert_eq!((count, version), (1, 10));
+    }
+}
+
+#[test]
 fn remote_intent_column_upgrades_an_existing_ledger_without_moving_the_schema_version() {
     let (dir, store) = fixture();
     let path = dir.path().join("state.sqlite");
@@ -2049,6 +2209,104 @@ fn pr_gates_gains_the_awaiting_merger_state_and_keeps_every_column() {
         .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
         .unwrap();
     assert_eq!(waiting.status, PrGateStatus::AwaitingMerger);
+    // Opening the ledger again does not rebuild or lose anything.
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingMerger
+    );
+}
+
+#[test]
+fn rebuild_preserves_existing_failure_detail() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+
+    let (dir, store) = fixture();
+    let path = dir.path().join("state.sqlite");
+    let gate = store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id: "run".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/merger".into(),
+                base_sha: "base".into(),
+                head_sha: "head".into(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("token_saver_blind".into()),
+            Some(ScmPolicy::DesignatedMerger),
+            Some("merger".into()),
+        )
+        .unwrap();
+    store
+        .record_pr_opened(&gate.id, 7, "https://example.invalid/7")
+        .unwrap();
+    store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: polyclave_proto::Vendor::Claude,
+                reviewer_model: "sonnet".into(),
+                reviewed_sha: "head".into(),
+                verdict: polyclave_proto::ReviewVerdict::Approve,
+                comments: "Clean".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    store
+        .set_pr_gate_failed(&gate.id, "credential unavailable")
+        .unwrap();
+    drop(store);
+
+    // Rewrite the ledger the way batch 3 left it: the CHECK knows
+    // `awaiting_human_approval` but not `awaiting_merger`, and the later columns
+    // sit at the end as ALTER TABLE added them.
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE pr_gates_old (
+               id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id),
+               ticket_id TEXT NOT NULL REFERENCES tickets(id), repo_slug TEXT NOT NULL,
+               branch TEXT NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT NOT NULL,
+               pr_number INTEGER, pr_url TEXT,
+               status TEXT NOT NULL CHECK (status IN ('pending','scope_violation','reviewing','revise_requested',
+                    'awaiting_human_approval','approved','auto_merge_armed','merged','escalated','paused','failed')),
+               touched_paths_json TEXT NOT NULL DEFAULT '[]',
+               scope_violations_json TEXT NOT NULL DEFAULT '[]',
+               revise_rounds INTEGER NOT NULL DEFAULT 0,
+               auto_merge_armed INTEGER NOT NULL DEFAULT 0,
+               remote_intent TEXT,
+               created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+               review_mode TEXT, scm_policy TEXT, merger_login TEXT, merger_comment_sha TEXT, status_detail TEXT);
+             INSERT INTO pr_gates_old SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail FROM pr_gates;
+             CREATE TEMP TABLE reviews_parked AS SELECT * FROM pr_reviews;
+             DELETE FROM pr_reviews;
+             DROP TABLE pr_gates;
+             ALTER TABLE pr_gates_old RENAME TO pr_gates;
+             INSERT INTO pr_reviews SELECT * FROM reviews_parked;
+             DROP TABLE reviews_parked;",
+        )
+        .unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    let kept = store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        kept.status_detail.as_deref(),
+        Some("credential unavailable")
+    );
+    assert_eq!(kept.reviews.len(), 1, "{kept:?}");
+    assert_eq!(kept.pr_number, Some(7));
+    assert_eq!(kept.scm_policy, Some(ScmPolicy::DesignatedMerger));
+    assert_eq!(kept.merger_login.as_deref(), Some("merger"));
+    assert_eq!(kept.review_mode, gate.review_mode);
+    let waiting = store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
+        .unwrap();
+    assert_eq!(waiting.status, PrGateStatus::AwaitingMerger);
+    assert_eq!(waiting.status_detail, None);
     // Opening the ledger again does not rebuild or lose anything.
     drop(store);
     let store = Store::open(&path).unwrap();

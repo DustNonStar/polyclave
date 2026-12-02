@@ -671,6 +671,7 @@ pub struct PrGateDto {
     pub pr_number: Option<u32>,
     pub pr_url: Option<String>,
     pub status: PrGateStatus,
+    pub status_detail: Option<String>,
     pub scope_violations: Vec<String>,
     pub revise_rounds: u32,
     pub auto_merge_armed: bool,

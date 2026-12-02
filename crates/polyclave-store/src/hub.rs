@@ -503,7 +503,7 @@ impl Store {
             if matches!(t.status.as_str(), "done" | "cancelled") {
                 return Err(Error::Refused(format!("this ticket is already {}", t.status)));
             }
-            let running: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running'))", [&ticket], |r| r.get(0))?;
+            let running: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running') UNION ALL SELECT 1 FROM remote_dispatches WHERE ticket_id=?1 AND outcome='reserved')", [&ticket], |r| r.get(0))?;
             if running {
                 return Err(Error::Refused("this ticket still has a pending or running run".into()));
             }
@@ -772,11 +772,20 @@ impl Store {
         })
     }
     pub fn hub_switch_profile(&self, session: &str, profile: &str, model: &str) -> Result<()> {
+        self.hub_switch_profile_with_models(session, profile, model, None)
+    }
+    pub fn hub_switch_profile_with_models(
+        &self,
+        session: &str,
+        profile: &str,
+        model: &str,
+        effective: Option<Vec<String>>,
+    ) -> Result<()> {
         let (session, profile, model) = (session.to_owned(), profile.to_owned(), model.to_owned());
         self.write(move|db|{
             let models:String=db.query_row("SELECT models_json FROM provider_profiles WHERE id=?1",[&profile],|r|r.get(0))
                 .optional()?.ok_or_else(|| Error::Missing("profile not found".into()))?;
-            let offered = serde_json::from_str::<Vec<String>>(&models)?;
+            let offered = match effective { Some(models) => models, None => serde_json::from_str::<Vec<String>>(&models)? };
             if !offered.contains(&model){return Err(Error::Refused(format!("model {model} is not offered by profile {profile}; choose one of: {}", offered.join(", "))));}
             let running=db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
                 [&session],|r|r.get::<_,bool>(0))?;
