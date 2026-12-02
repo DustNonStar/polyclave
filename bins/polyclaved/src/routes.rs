@@ -780,9 +780,9 @@ mod tests {
         let (_dir, store, app) = fixture();
         store.write(|db| {
             db.execute_batch("INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('p','Test','codex_cli','[]','now');
-                INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('hub','Hub','hub','repo','p','fixture','now'),('worker','Worker','worker','repo','p','fixture','now');
+                INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('hub','Hub','hub','repo','p','fixture','now'),('worker1','Worker','worker','repo','p','fixture','now'),('worker2','Worker','worker','repo','p','fixture','now');
                 INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('t1','hub','repo','Test','{\"allowed_paths\":[\"crates/core/**\"]}','explicit_user','active','now','now'),('t2','hub','repo','Test','{\"allowed_paths\":[\"crates/core/src/**\"]}','explicit_user','active','now','now');
-                INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('r00000001','t1','hub','worker','first','repo','codex','edit','mirror','main','base','pending','now','now'),('r00000002','t2','hub','worker','second','repo','codex','edit','mirror','main','base','running','now','now');")?;
+                INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('r00000001','t1','hub','worker1','first','repo','codex','edit','mirror','main','base','pending','now','now'),('r00000002','t2','hub','worker2','second','repo','codex','edit','mirror','main','base','running','now','now');")?;
             Ok(())
         }).unwrap();
         for (overlap, expected) in [(true, true), (false, false)] {

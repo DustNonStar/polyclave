@@ -133,6 +133,11 @@ pub fn extract_out_of_scope_instruction_paths(
     let mut candidates = Vec::new();
     for token in instructions.split(|c: char| c.is_whitespace() || "'\"`()[]{}<>,;".contains(c)) {
         let mut path = token.trim_end_matches(['.', ',', ':', ';']);
+        if let Some((before, frag)) = path.split_once("#L") {
+            if !frag.is_empty() {
+                path = before;
+            }
+        }
         for _ in 0..2 {
             if let Some((prefix, suffix)) = path.rsplit_once(':') {
                 if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
@@ -149,7 +154,7 @@ pub fn extract_out_of_scope_instruction_paths(
             || path.starts_with(['/', '-'])
             || path.contains("..")
             || path.contains(['\0', '\\'])
-            || path.contains("://")
+            || path.contains(':')
         {
             continue;
         }
@@ -185,16 +190,22 @@ pub fn rules_overlap(rule_a: &str, rule_b: &str) -> bool {
             .unwrap_or(&rule);
         rule.trim_end_matches('/').to_owned()
     }
-    if ["*", "**"].contains(&rule_a) || ["*", "**"].contains(&rule_b) {
+    let norm_a = normalize_rel_path(rule_a);
+    let norm_b = normalize_rel_path(rule_b);
+    let norm_a = norm_a.trim_end_matches('/');
+    let norm_b = norm_b.trim_end_matches('/');
+    if ["*", "**"].contains(&norm_a) || ["*", "**"].contains(&norm_b) {
         return true;
     }
-    let a = prefix(rule_a);
-    let b = prefix(rule_b);
+    let a = prefix(norm_a);
+    let b = prefix(norm_b);
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    matches_touched_rule(&a, rule_b)
-        || matches_touched_rule(&b, rule_a)
+    matches_touched_rule(&a, norm_b)
+        || matches_touched_rule(&a, &b)
+        || matches_touched_rule(&b, norm_a)
+        || matches_touched_rule(&b, &a)
         || a == b
         || a.starts_with(&format!("{b}/"))
         || b.starts_with(&format!("{a}/"))
@@ -313,6 +324,35 @@ fn match_char_class(pat: &[u8], ch: u8) -> Option<(bool, usize)> {
 #[cfg(test)]
 mod dispatch_warning_tests {
     use super::*;
+    #[test]
+    fn normalized_and_globbed_rules_overlap() {
+        for (a, b) in [
+            ("./*", "DESIGN.md"),
+            ("/**", "a"),
+            ("crates/*/src/**", "crates/polyclave-core/src/**"),
+        ] {
+            assert!(rules_overlap(a, b), "{a} vs {b}");
+            assert!(rules_overlap(b, a), "{b} vs {a}");
+        }
+    }
+
+    #[test]
+    fn instruction_paths_strip_anchors_and_reject_colons() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let allowed = vec!["crates/polyclave-core/**".to_owned()];
+        assert_eq!(
+            extract_out_of_scope_instruction_paths(
+                repo,
+                "DESIGN.md#L10 C:/Windows/System32/file.rs C:foo.rs crates/foo:bar.rs",
+                &allowed
+            ),
+            vec!["DESIGN.md"]
+        );
+    }
     #[test]
     fn instruction_paths_and_rule_overlap() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
