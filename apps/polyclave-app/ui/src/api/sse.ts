@@ -75,7 +75,7 @@ export async function request<T>(c:Connection,path:string,body?:unknown,method?:
   if(res.status===401)throw new Unauthorized();
   if(!res.ok){
     let detail='';
-    try{const body=await res.json() as {message?:unknown};if(typeof body.message==='string')detail=': '+body.message.slice(0,200);}catch{/* no JSON body */}
+    try{const body=await res.json() as {message?:unknown};if(typeof body.message==='string')detail=': '+body.message;}catch{/* no JSON body */}
     throw Error('Local daemon returned '+res.status+detail);
   }
   return await res.json() as T;

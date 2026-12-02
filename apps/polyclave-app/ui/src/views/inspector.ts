@@ -136,11 +136,26 @@ function topology(api: Api, act: Actions): Node[] {
     const tickets = S.tickets.filter(t => t.hub === s.id);
     const list = h('div', { class: 'ticket-list' });
     for (const ticket of tickets.slice(-6).reverse()) {
-      const open = ticket.status === 'active' || ticket.status === 'proposed';
+      const open = ticket.status !== 'done' && ticket.status !== 'cancelled';
+      const closeSlot = h('div');
+      const close = button(t('inspector.closeTicket'), () => {
+        const restore = () => { closeSlot.replaceChildren(close); close.focus(); };
+        const run = (status: 'done' | 'cancelled') => {
+          done.disabled = true; cancelTicket.disabled = true; back.disabled = true;
+          void api.closeTicket(ticket.id, status).then(() => act.refresh()).catch(e => { act.problem(e); restore(); });
+        };
+        const done = button(t('inspector.closeDone'), () => run('done'), 'btn-primary');
+        const cancelTicket = button(t('inspector.cancelTicket'), () => run('cancelled'), 'btn-ghost');
+        const back = button(t('flows.cancel'), restore, 'btn-ghost');
+        const row = h('div', { class: 'actions', role: 'group', 'aria-label': t('inspector.closeTicket') }, done, cancelTicket, back);
+        row.addEventListener('keydown', e => { if (e.key === 'Escape' && !back.disabled) restore(); });
+        closeSlot.replaceChildren(row); done.focus();
+      }, 'btn-ghost');
+      if (open && !S.runs.some(r => r.ticket_id === ticket.id && (r.status === 'pending' || r.status === 'running'))) closeSlot.append(close);
       list.append(h('div', { class: 'ticket-row' },
         icon('ticket', 'ic--sm'), h('span', { class: 'id', text: ticket.id }),
         h('span', { class: 'grow ellipsis', text: t('inspector.ticketRuns', { status: displayStatus(ticket.status), used: ticket.used, limit: ticket.limit }) }),
-        open && ticket.used < ticket.limit ? button(t('inspector.dispatch'), () => dispatchWorker(api, act, ticket.id), undefined, { 'data-focus-key': 'disp-' + ticket.id }) : null));
+        open && ticket.used < ticket.limit ? button(t('inspector.dispatch'), () => dispatchWorker(api, act, ticket.id), undefined, { 'data-focus-key': 'disp-' + ticket.id }) : null, closeSlot));
     }
     nodes.push(h('header', { class: 'panel-head' }, h('h2', { text: t('inspector.tickets') }),
       button([icon('bolt', 'ic--sm'), t('inspector.dispatchWorker')], () => dispatchWorker(api, act, null), 'btn-ghost', { 'data-focus-key': 'disp-free' })));
@@ -467,6 +482,8 @@ function prGatesSection(api: Api, act: Actions): Node[] {
           ...active.scope_violations.map(v => h('div', { class: 'diff-row' }, h('span', { class: 'path', text: v }))))
       : null,
     active.status === 'awaiting_merger' ? h('p', { class: 'field-hint', text: t('inspector.waitingMerger', { login: active.merger_login ?? '' }) }) : null,
+    active.status === 'awaiting_checks' ? h('p', { class: 'field-hint', text: t('inspector.waitingChecks') }) : null,
+    active.status_detail ? h('p', { class: 'field-hint', text: active.status_detail }) : null,
     prGateEvidenceSlot(active),
     // Exactly the SHA a person is being asked to approve, and what it contains.
     active.status === 'awaiting_human_approval'

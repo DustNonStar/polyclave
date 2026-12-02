@@ -90,17 +90,27 @@ cargo build --locked -p polyclaved -p polyclave-app
 
 ## PR Gate 模式
 
+每个仓库还可选择 `merge_mode`：`human`（默认）请求批准，`direct` 在检查通过后合并，`by_risk` 自动合并低风险变更并询问高风险变更。自动合并的安全底线是所有审查批准、合并与审查一致的 R1 核验 SHA、没有越界、GitHub 检查全部完成并通过且宿主未暂停。高风险包括超出 Ticket 授权路径、修改已有测试、仓库敏感路径，以及现有的文件数量、自动化、配置、依赖和敏感目录规则。指定合并人始终在 GitHub 合并；纯本地自动合并尚未实现。Gate 合并后，若没有排队或运行中的 Run，也没有其他未结束的 Gate，Ticket 自动关闭为 done。
+
+
 PR Gate 通过 `/api/settings/review-policy`（全局默认与 `auto_gate_on_done`）与 `/api/settings/repo-scm`（按仓库覆盖）配置以下合并模式：
 
-- **`single_account`（默认）**：仅使用一个 GitHub Token（`bot_token`），推送分支、创建 PR 并发表 `COMMENT` 审查意见；经你批准后，在 `expectedHeadOid` 锁定的精确提交上执行合并。
+- **`single_account`（默认）**：仅使用一个 GitHub Token（`bot_token`），推送分支、创建 PR 并发表 `COMMENT` 审查意见；合并遵循所选模式并锁定 `expectedHeadOid`。
   - **前置审查阻断**：若目标分支规则要求至少 1 个批准审查（approving review），单账号模式无法自审批准，会在推送前于预检阶段直接拒绝，并提示为该仓库开启受保护分支模式。
   - **免费版私有仓库**：免费计划私有仓库读取分支保护与规则时 GitHub 返回 `403`，预检将其视为未知状态并放行后续流程。
 - **受保护分支模式（按仓库配置）**：
-  - **双账号模式（`strict` / `second_account`）**：使用独立的 `reviewer_token` 在精确提交上提交 `APPROVED` 审查，经你批准后以 `expectedHeadOid` 合并。
+  - **双账号模式（`strict` / `second_account`）**：使用独立的 `reviewer_token` 在精确提交上提交 `APPROVED` 审查，按所选模式以 `expectedHeadOid` 合并。
   - **指定合并人模式（`designated_merger`）**：向配置的 GitHub 用户（`merger_login`）请求审查；你在 Polyclave 批准后发表一条确认评论并将 Gate 置为 `awaiting_merger`，由该合并人在 GitHub 上完成合并，SCM 观察器持续核对合并提交是否与已审查 SHA 一致。
 - **`local_only`（纯本地模式）**：适用于无 GitHub 远端的仓库（或显式设为纯本地）。无需 GitHub 凭据，直接从宿主镜像发起审查，绝不推送远端也不创建 PR。
 - **按需开启 GitHub 分支保护**：在设置页显式二次确认后，通过 `POST /api/settings/repo-scm/apply-protection`（需该仓库已开启受保护分支模式，并带 `confirm: true`；不向 MCP 暴露）为受保护分支开启或更新至少 1 人的审查保护。
 - **`auto_gate_on_done`**：默认关闭；开启后，当 Run 经宿主核证为 `done` 且其 Ticket 声明了至少一个 `allowed_paths` 时，自动发起至多一次 PR Gate；没有声明授权路径的 Run（例如直接派发产生的 Direct request）仅发送发起提醒。
+
+
+## Worker 沙箱与 lead MCP
+
+Codex Worker 使用 `workspace-write`。Claude、`agy` 和 `dsh` Worker 需要宿主 macOS Seatbelt 配置，写入限于 worktree、隔离的厂商 home 和 state 临时目录；`.config/gcloud` 禁止读取。`agy` 需要读取钥匙串和不受限的回环网络以运行语言服务器，也因此可以访问其他本地服务。`dsh` 使用用户登录，并将用户的 headless 模型配置与启用凭据的私有 patch 分层；宿主不复制密钥值。`agy` 可作为 Worker、`host_tools_only` Hub 和 ACP PR Gate 审查者；`dsh` 可使用用户登录和已配置模型作为 Worker、Hub 和 PR Gate 审查者。
+
+外部 lead 客户端可通过 stdio 连接 `polyclaved mcp-lead`。运行 `polyclaved mcp-setup --json` 生成包含 `POLYCLAVE_TOKEN` 的客户端配置；桥接器连接回环守护进程，可选配置端口和状态目录。生成的令牌属于凭据。
 
 ---
 
@@ -209,7 +219,8 @@ tailscale serve --bg 4310
 |---|---|---|
 | Worker Run（Codex） | 适配器、握手、暂存导入、R1 与恢复测试；macOS 与 Windows 原生 CI | 已实跑真实 `codex` Worker |
 | Worker Run（Claude Code） | 适配器与流解析测试；无隔离拒绝启动；macOS Seatbelt 放行 `CLAUDE_CODE_TMPDIR` 私有临时目录并附 `sandbox-exec` 回归测试 | macOS 上真实 `claude` Worker 及 Seatbelt 内 `Bash` 工具已通过真机验收（`ls ~/.ssh` 与回环访问被正确阻断）；Windows 无 Seatbelt 隔离，拒绝启动 Claude Worker |
-| Worker Run（`agy`、`dsh`） | 基于假脚本的适配器与协议测试（含 `polyclaved __agy-acp-bridge` ACP 桥接测试） | `agy` 通过 `polyclaved __agy-acp-bridge` 走 ACP 并仅加载宿主 MCP、经宿主暂存提交，已于 2026-12-01 真机验收；`dsh` 无 `--model` 参数，仍自行推送分支 |
+| `agy` / `dsh` Worker、Hub 与 PR Gate 审查者 | 假脚本适配器、ACP 桥接、Provider 与审查者测试 | `agy` ACP Worker 已真机验收；`dsh` 使用用户登录与已配置模型。并非每个角色都已真机验收 |
+| `polyclaved mcp-lead` | stdio 工具、配置生成与守护进程 HTTP 派发测试 | 使用令牌将 lead 客户端连接到本地守护进程 |
 | CLI Hub（Codex、Claude） | 线程续接、增量续传与双写测试 | 已在真实 CLI Hub 实跑 |
 | API Hub（DeepSeek） | 对接本地假端点的流式与工具调用解析、推理重放 | 实时调用 `deepseek-flash` 与 `deepseek-v4-pro` |
 | 桌面端与页面 | 1440×900 与 375×812 离线 Chrome 检查（仅同 SHA CI 结果标绿测试行） | 真机验收已覆盖审批流程与设置页 |

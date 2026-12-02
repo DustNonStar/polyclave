@@ -47,7 +47,7 @@
 .topo-empty { position: relative; padding: 18px; color: var(--mute); font-size: var(--fs-sm); text-align: center; }
 
 .ticket-list { display: grid; gap: 6px; }
-.ticket-row { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: var(--r-sm); background: var(--card); border: 1px solid var(--line-soft); font-size: var(--fs-sm); min-width: 0; }
+.ticket-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-radius: var(--r-sm); background: var(--card); border: 1px solid var(--line-soft); font-size: var(--fs-sm); min-width: 0; }
 .ticket-row .id { font: 600 var(--fs-xs) var(--mono); color: var(--ink-2); }
 .ticket-row .grow { color: var(--mute); }
 .ticket-row button { min-height: 26px; height: 26px; padding: 0 9px; font-size: var(--fs-xs); border-radius: var(--r-pill); }

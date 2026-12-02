@@ -57,6 +57,7 @@ export function api(connection: () => Connection | null) {
     send: (id: string, text: string) => call<HubMessage>(s(id) + '/messages', { request_id: crypto.randomUUID(), text }),
     cancelTurn: (id: string) => call<{ accepted: boolean }>(s(id) + '/cancel', {}),
     tickets: () => call<TicketIntent[]>('/api/tickets'),
+    closeTicket: (id: string, status: 'done' | 'cancelled') => call<TicketIntent>('/api/tickets/' + encodeURIComponent(id) + '/close', { status }),
     createTicket: (id: string, message_id: number, title: string, mandate: Mandate, max_runs: number) =>
       call<TicketIntent>(s(id) + '/tickets', { message_id, title, mandate, max_runs }),
     runs: () => call<RunDto[]>('/api/runs'),

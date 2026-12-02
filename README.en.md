@@ -90,17 +90,27 @@ cargo build --locked -p polyclaved -p polyclave-app
 
 ## PR Gate Modes
 
+Each repository also selects `merge_mode`: `human` (default) asks for approval, `direct` merges after checks, and `by_risk` merges low-risk changes and asks about high-risk ones. Automatic merge requires all reviews to approve, the exact R1-verified reviewed SHA, no scope violation, passing completed GitHub checks, and an unpaused host. High-risk rules include changes outside the Ticket's allowed paths, changes to an existing test, repository sensitive paths, and the host's existing size, automation, configuration, dependency and sensitive-directory rules. A designated merger always merges on GitHub; local-only automatic merging is not yet implemented. After a gate merges, its Ticket closes as done if no Run is pending or running and no other gate remains open.
+
+
 PR Gate policies are configured via `/api/settings/review-policy` (global default and `auto_gate_on_done`) and `/api/settings/repo-scm` (per-repository overrides):
 
-- **`single_account` (default):** Uses one GitHub token (`bot_token`) to push the branch, open a PR, and post a `COMMENT` review; after your approval, it merges at the `expectedHeadOid` lock.
+- **`single_account` (default):** Uses one GitHub token (`bot_token`) to push the branch, open a PR, and post a `COMMENT` review; merging uses the `expectedHeadOid` lock and the selected merge mode.
   - **Preflight refusal when approving review is required:** If the target branch's protection or rules require at least one approving review, `single_account` refuses in preflight before any push and directs you to enable protected-branch mode for that repository.
   - **Free-plan private repositories:** GitHub returns `403` when reading classic branch protection and branch rules on free-plan private repositories; preflight treats `403` as unknown and proceeds.
 - **Protected-branch mode (per-repository):**
-  - **Second account (`strict` / `second_account`):** Uses a separate `reviewer_token` to submit an `APPROVED` review at the exact head, then merges at `expectedHeadOid` after your approval.
+  - **Second account (`strict` / `second_account`):** Uses a separate `reviewer_token` to submit an `APPROVED` review at the exact head, then merges at `expectedHeadOid` under the selected merge mode.
   - **Designated merger (`designated_merger`):** Requests a review from the configured GitHub user (`merger_login`); your approval posts one comment and sets the gate to `awaiting_merger`, and that person merges on GitHub while the SCM observer verifies the merge against the reviewed head.
 - **`local_only`:** For repositories without a GitHub origin (or explicitly set to `local_only`). Reviews directly from the host mirror without GitHub credentials, never pushes, and never opens a PR.
 - **Apply branch protection on GitHub:** After explicit in-UI confirmation, `POST /api/settings/repo-scm/apply-protection` (requires protected-branch mode to be on for the repository and `confirm: true`; not exposed to MCP) enables or updates at least 1 required approving review on the base branch.
 - **`auto_gate_on_done`:** Off by default; when enabled, the daemon starts at most one PR Gate when a Run is verified `done` and its Ticket declares at least one `allowed_paths` entry; a Run without declared paths (such as a direct request) receives an offer notice only.
+
+
+## Worker sandbox and lead MCP
+
+Codex Workers use `workspace-write`. Claude, `agy` and `dsh` Workers require the host macOS Seatbelt profile, which limits writes to the worktree, isolated vendor home and state temporary directory; `.config/gcloud` is denied. `agy` needs keychain reads and unrestricted loopback for its language server, including access to other local services. `dsh` uses the user's login and layers the user's headless model profile with a private patch that enables credentials; the host does not copy key values. `agy` serves as Worker, `host_tools_only` Hub and ACP PR Gate reviewer. `dsh` serves as Worker, Hub and PR Gate reviewer using the user's login and configured models.
+
+External lead clients can connect over stdio with `polyclaved mcp-lead`. Run `polyclaved mcp-setup --json` to generate client configuration with `POLYCLAVE_TOKEN`; the bridge connects to the loopback daemon, with optional port and state directory configuration. Treat the generated token as a credential.
 
 ---
 
@@ -209,7 +219,8 @@ Once `done`, the host fetches the verified SHA into `refs/heads/polyclave/<runId
 |---|---|---|
 | Worker Run (`codex`) | Adapter, handshake, staging import, R1 & recovery tests; macOS & Windows native CI | Verified with real `codex` Workers |
 | Worker Run (`claude`) | Adapter & stream tests; refusal without confinement; macOS Seatbelt allows `CLAUDE_CODE_TMPDIR` private temp with `sandbox-exec` regression test | Verified on macOS with real `claude` Workers and `Bash` tool inside Seatbelt (`ls ~/.ssh` and loopback access denied); Windows has no Seatbelt confinement and refuses to start Claude Workers |
-| Worker Run (`agy`, `dsh`) | Fake-script adapter & protocol tests (including `polyclaved __agy-acp-bridge` ACP bridge tests) | `agy` runs over ACP via `polyclaved __agy-acp-bridge` with only the host MCP server and commits through host staging (live-verified 2026-12-01); `dsh` has no `--model` flag and still pushes its own branch |
+| `agy` / `dsh` Worker, Hub and PR Gate reviewer | Fake-script adapter, ACP bridge, provider and reviewer tests | `agy` ACP Worker was live-verified; `dsh` uses the user's login and configured models. Live results for every role are not established here |
+| `polyclaved mcp-lead` | Stdio tools, setup and daemon HTTP dispatch tests | Connects a lead client to the local daemon using its token |
 | CLI Hub (`codex`, `claude`) | Thread resume, delta continuation, dual-write tests | Verified in real CLI Hub runs |
 | API Hub (DeepSeek) | Streaming, tool-call parsing & reasoning replay against fake endpoint | Live calls with `deepseek-flash` and `deepseek-v4-pro` |
 | Desktop & Web UI | Offline Chrome checks at `1440×900` and `375×812` (only same-SHA CI turns test row green) | Real-device acceptance covers approval flows and settings |

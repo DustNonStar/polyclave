@@ -372,7 +372,8 @@ function repoMergeSection(api: Api): HTMLElement {
   const message = h('p', { class: 'field-hint', role: 'status' });
   const list = h('div', { style: 'display:grid;gap:10px;min-width:0' });
   wrap.append(message, list);
-  let reviewer = false;
+  let reviewer: boolean | null = null;
+  let settingsUnavailable = false;
   const draw = (settings: RepoScmSettingDto[]) => {
     list.replaceChildren();
     const editor = (setting?: RepoScmSettingDto) => {
@@ -384,19 +385,36 @@ function repoMergeSection(api: Api): HTMLElement {
       const choice = h('select', { class: 'field', 'aria-label': t('settings.mergeChoice') });
       choice.add(new Option(t('settings.chooseMode'), ''));
       const second = new Option(t('settings.secondAccount'), 'second_account');
-      second.disabled = !reviewer; choice.add(second);
+      second.disabled = reviewer === false; choice.add(second);
       choice.add(new Option(t('settings.designatedMerger'), 'designated_merger'));
       choice.value = setting?.protected_mode ?? '';
       const [loginL, login] = textField(t('settings.mergerLogin'), { value: setting?.merger_login ?? '', mono: true });
       const [branchL, branch] = textField(t('settings.protectionBranch'), { value: 'main', mono: true });
       const hint = h('p', { class: 'field-hint', text: t('settings.reviewerFirst') });
+      const merge = h('select', { class: 'field', 'aria-label': t('settings.automaticMerge') });
+      merge.add(new Option(t('settings.mergeHuman'), 'human'));
+      merge.add(new Option(t('settings.mergeDirect'), 'direct'));
+      merge.add(new Option(t('settings.mergeByRisk'), 'by_risk'));
+      merge.value = setting?.merge_mode ?? 'human';
+      const mergeHint = h('p', { class: 'field-hint', text: t('settings.designatedMergeHint') });
+      const [pathsL, paths] = textField(t('settings.sensitivePaths'), { value: (setting?.extra_sensitive_paths ?? []).join(', '), mono: true });
       const result = h('p', { class: 'field-hint', role: 'status' });
-      const save = button(t('settings.saveRepoMerge'), () => {
+      const saveNow = () => {
         save.disabled = true;
-        void api.saveRepoScmSetting({ repo_slug: slug.value.trim(), protected_mode: toggle.checked ? choice.value as 'second_account' | 'designated_merger' : null, merger_login: toggle.checked && choice.value === 'designated_merger' ? login.value.trim() : null }).then(() => {
-          void api.repoScmSettings().then(draw).catch(() => { result.textContent = t('settings.savedReload'); save.disabled = true; });
+        void api.saveRepoScmSetting({ repo_slug: slug.value.trim(), protected_mode: toggle.checked ? choice.value as 'second_account' | 'designated_merger' : null, merger_login: toggle.checked && choice.value === 'designated_merger' ? login.value.trim() : null, merge_mode: merge.value as 'human' | 'direct' | 'by_risk', extra_sensitive_paths: paths.value.split(',').map(p => p.trim()).filter(Boolean) }).then(() => {
+          void api.repoScmSettings().then(settings => { settingsUnavailable = false; draw(settings); }).catch(() => { result.textContent = t('settings.savedReload'); save.disabled = true; });
         }).catch(e => { result.textContent = e instanceof Error ? e.message : String(e); sync(); });
+      };
+      const save = button(t('settings.saveRepoMerge'), () => {
+        if (!settingsUnavailable) { saveNow(); return; }
+        const restore = () => { saveSlot.replaceChildren(save); sync(); save.focus(); };
+        const confirm = button(t('settings.confirm'), () => { restore(); saveNow(); }, 'btn-primary');
+        const cancel = button(t('flows.cancel'), restore, 'btn-ghost');
+        const row = h('div', { class: 'actions', role: 'group', 'aria-label': t('settings.overwriteWarning') }, h('span', { text: t('settings.overwriteWarning') }), confirm, cancel);
+        row.addEventListener('keydown', e => { if (e.key === 'Escape') restore(); });
+        saveSlot.replaceChildren(row); confirm.focus();
       }, 'btn-primary');
+      const saveSlot = h('div', { class: 'actions' }, save);
       const applySlot = h('div');
       const apply = button(t('settings.applyProtection'), () => {
         const repo = slug.value.trim(), base = branch.value.trim();
@@ -415,22 +433,26 @@ function repoMergeSection(api: Api): HTMLElement {
       const sync = () => {
         choice.disabled = !toggle.checked;
         loginL.hidden = !toggle.checked || choice.value !== 'designated_merger';
-        hint.hidden = !toggle.checked || reviewer;
+        hint.hidden = reviewer === null ? false : (!toggle.checked || reviewer);
+        hint.textContent = t(reviewer === null ? 'settings.reviewerUnavailable' : 'settings.reviewerFirst');
+        merge.disabled = toggle.checked && choice.value === 'designated_merger';
+        mergeHint.hidden = !merge.disabled;
         branchL.hidden = !setting?.protected_mode || !toggle.checked;
         applySlot.hidden = !setting?.protected_mode || !toggle.checked;
         const validLogin = /^(?=.{1,39}$)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*$/.test(login.value.trim());
-        save.disabled = (!setting && !toggle.checked) || !/^[^/\s]+\/[^/\s]+$/.test(slug.value.trim()) || (toggle.checked && (!choice.value || (choice.value === 'second_account' && !reviewer) || (choice.value === 'designated_merger' && !validLogin)));
+        save.disabled = !/^[^/\s]+\/[^/\s]+$/.test(slug.value.trim()) || (toggle.checked && (!choice.value || (choice.value === 'second_account' && reviewer === false) || (choice.value === 'designated_merger' && !validLogin)));
         apply.disabled = !setting?.protected_mode || !toggle.checked || !branch.value.trim();
       };
       for (const el of [slug, toggle, choice, login, branch]) { el.addEventListener('input', sync); el.addEventListener('change', sync); }
       sync();
-      return h('div', { class: 'card', style: 'display:grid;gap:10px;min-width:0' }, slugL, toggleL, choice, hint, loginL, h('div', { class: 'actions' }, save), branchL, applySlot, result);
+      return h('div', { class: 'card', style: 'display:grid;gap:10px;min-width:0' }, slugL, toggleL, choice, hint, loginL, merge, mergeHint, pathsL, saveSlot, branchL, applySlot, result);
     };
     for (const setting of settings) list.append(editor(setting));
     list.append(editor());
   };
   void Promise.allSettled([api.repoScmSettings(), api.scmAccounts()]).then(([settings, accounts]) => {
     if (accounts.status === 'fulfilled') reviewer = accounts.value.reviewer_account;
+    settingsUnavailable = settings.status === 'rejected';
     const failures = [settings, accounts].filter(r => r.status === 'rejected');
     message.textContent = failures.map(r => r.status === 'rejected' ? (r.reason instanceof Error ? r.reason.message : String(r.reason)) : '').join(' · ');
     draw(settings.status === 'fulfilled' ? settings.value : []);
