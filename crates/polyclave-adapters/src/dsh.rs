@@ -1,6 +1,6 @@
 use crate::{
-    base_environment, prepare_isolated_home, private_dir, push_option, roots, tmp_dsh_patch_path,
-    Error, WorkerCommand, WorkerContext,
+    apply_staging_temp_env, base_environment, prepare_isolated_home, private_dir, push_option,
+    roots, tmp_dsh_patch_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{resolve_cli_binary, write_private_file};
 use polyclave_proto::{AgentEvent, Vendor};
@@ -99,26 +99,40 @@ pub fn dsh_args_with_patch(
     args
 }
 
-pub fn dsh_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
+pub fn dsh_worker(
+    ctx: &WorkerContext<'_>,
+    isolation: Option<&dyn WorkerIsolation>,
+) -> Result<WorkerCommand, Error> {
+    let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Dsh))?;
     let paths = roots(ctx)?;
     let yaml = render_dsh_patch_yaml(
         Some((ctx.mcp_url, ctx.token)),
         dsh_model_override(ctx.model),
     )?;
     let executable = resolve_cli_binary(ctx.executable)?;
+    let patch = tmp_dsh_patch_path(ctx.state_dir, ctx.turn_id);
+    let args = dsh_args_with_patch(Some(&patch), &paths, ctx.thread);
+    let (executable, args) = isolation.verified_worker_command_for(
+        Vendor::Dsh,
+        &executable,
+        &args,
+        &paths,
+        Some(&patch),
+        ctx.mcp_url,
+    )?;
     let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Dsh)?;
     // Only write the token-bearing overlay once the run can actually start.
     private_dir(&ctx.state_dir.join("tmp"))?;
-    let patch = tmp_dsh_patch_path(ctx.state_dir, ctx.turn_id);
     write_private_file(&patch, yaml.as_bytes())?;
     let mut env = base_environment();
+    apply_staging_temp_env(&paths[1], &mut env, &[])?;
     env.push(("DSH_HOME".into(), isolated_home.into_os_string()));
     // `dsh` authenticates MCP through the overlay's Authorization header, so the
     // token never reaches the environment of the tools it runs.
     env.push(("DSH_PERMISSION_MODE".into(), "workspace-write".into()));
     Ok(WorkerCommand {
         executable,
-        args: dsh_args_with_patch(Some(&patch), &paths, ctx.thread),
+        args,
         env,
         cwd: paths[0].clone(),
     })

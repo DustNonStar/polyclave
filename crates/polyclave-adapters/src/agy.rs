@@ -1,4 +1,7 @@
-use crate::{base_environment, prepare_isolated_home, roots, Error, WorkerCommand, WorkerContext};
+use crate::{
+    apply_staging_temp_env, base_environment, prepare_isolated_home, roots, Error, WorkerCommand,
+    WorkerContext, WorkerIsolation,
+};
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{AgentEvent, Vendor};
 use serde_json::Value;
@@ -8,15 +11,23 @@ use std::path::Path;
 ///
 /// `bridge` is the `polyclaved` executable; it runs `agy acp` with the isolated
 /// Antigravity home as `--gemini-dir`, so only the host MCP server is loaded.
+/// The bridge launch itself is wrapped by `isolation` (Seatbelt on macOS), so
+/// both the bridge and its `agy acp` child inherit the profile.
 /// The prompt goes to the bridge on stdin and the token in
 /// `POLYCLAVE_MCP_TOKEN`. No MCP configuration is written to disk.
-pub fn agy_acp_worker(ctx: &WorkerContext<'_>, bridge: &Path) -> Result<WorkerCommand, Error> {
+pub fn agy_acp_worker(
+    ctx: &WorkerContext<'_>,
+    bridge: &Path,
+    isolation: Option<&dyn WorkerIsolation>,
+) -> Result<WorkerCommand, Error> {
+    let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Agy))?;
     let paths = roots(ctx)?;
+    let agy = resolve_cli_binary(ctx.executable)?;
     let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Agy)?;
     // The print-mode Worker left a token-bearing MCP file here; never keep one.
     let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
     let opts = crate::acp::BridgeOptions {
-        agy: resolve_cli_binary(ctx.executable)?,
+        agy,
         gemini_dir: isolated_home,
         cwd: paths[0].clone(),
         add_dirs: paths[1..].to_vec(),
@@ -26,7 +37,17 @@ pub fn agy_acp_worker(ctx: &WorkerContext<'_>, bridge: &Path) -> Result<WorkerCo
         permission_policy: crate::acp::PermissionPolicy::Worker,
         strict_resume: false,
     };
+    let bridge_args = crate::acp::bridge_args(&opts);
+    let (executable, args) = isolation.verified_worker_command_for(
+        Vendor::Agy,
+        bridge,
+        &bridge_args,
+        &paths,
+        None,
+        ctx.mcp_url,
+    )?;
     let mut env = base_environment();
+    apply_staging_temp_env(&paths[1], &mut env, &[])?;
     // `--gemini-dir` is what keeps the user's global MCP servers out (verified
     // live: only `host` is listed). The home variables point at the same
     // isolated directory as a second guard.
@@ -37,8 +58,8 @@ pub fn agy_acp_worker(ctx: &WorkerContext<'_>, bridge: &Path) -> Result<WorkerCo
     env.push(("AGY_HOME".into(), opts.gemini_dir.clone().into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
     Ok(WorkerCommand {
-        executable: bridge.to_path_buf(),
-        args: crate::acp::bridge_args(&opts),
+        executable,
+        args,
         env,
         cwd: paths[0].clone(),
     })

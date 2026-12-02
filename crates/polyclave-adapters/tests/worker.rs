@@ -2,7 +2,7 @@ use polyclave_adapters::{
     agy_acp_worker, claude_args, claude_worker, codex_args, codex_worker, dsh_args,
     dsh_args_with_patch, dsh_worker, parse_agy, parse_claude, parse_codex, parse_dsh,
     prepare_isolated_home_from, render_dsh_patch_yaml, tmp_dsh_patch_path, vendor_capabilities,
-    ClaudeIsolation, Error, McpInjection, WorkerContext, ALL_VENDORS,
+    Error, McpInjection, WorkerContext, WorkerIsolation, ALL_VENDORS,
 };
 use polyclave_proto::{AgentEvent, Vendor};
 use std::ffi::OsString;
@@ -47,10 +47,13 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
         reasoning_effort: Some(ReasoningEffort::Max),
         thread: None,
     };
-    let dsh_custom = dsh_worker(&WorkerContext {
-        model: Some("custom"),
-        ..ctx
-    })
+    let dsh_custom = dsh_worker(
+        &WorkerContext {
+            model: Some("custom"),
+            ..ctx
+        },
+        Some(&MockWorkerIsolation),
+    )
     .unwrap();
     let dsh_custom_strs: Vec<_> = dsh_custom
         .args
@@ -73,11 +76,14 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
             Some(["-c", r#"model_reasoning_effort="xhigh""#]),
         ),
         (
-            |ctx| claude_worker(ctx, Uuid::nil(), Some(&MockClaudeIsolation)),
+            |ctx| claude_worker(ctx, Uuid::nil(), Some(&MockWorkerIsolation)),
             Some(["--effort", "max"]),
         ),
-        (|ctx| agy_acp_worker(ctx, Path::new("polyclaved")), None),
-        (dsh_worker, None),
+        (
+            |ctx| agy_acp_worker(ctx, Path::new("polyclaved"), Some(&MockWorkerIsolation)),
+            None,
+        ),
+        (|ctx| dsh_worker(ctx, Some(&MockWorkerIsolation)), None),
     ] {
         let config = state.join("tmp/mcp-turn-21.json");
         let dsh_patch = tmp_dsh_patch_path(&state, 21);
@@ -224,7 +230,7 @@ fn unverified_claude_launch_fails_before_any_config_write_or_cli_resolution() {
     };
     assert!(matches!(
         claude_worker(&ctx, Uuid::nil(), None),
-        Err(Error::ClaudeIsolationUnavailable)
+        Err(Error::IsolationUnavailable(Vendor::Claude))
     ));
     assert!(dir.path().read_dir().unwrap().next().is_none());
 }
@@ -315,8 +321,8 @@ fn worker_write_roots_cannot_overlap_host_paths() {
     assert!(matches!(codex_worker(&ctx), Err(Error::Invalid)));
 }
 
-struct MockClaudeIsolation;
-impl ClaudeIsolation for MockClaudeIsolation {
+struct MockWorkerIsolation;
+impl WorkerIsolation for MockWorkerIsolation {
     fn verified_command(
         &self,
         worker: &Path,
@@ -424,7 +430,7 @@ fn claude_worker_uses_private_temp_for_claude_code() {
         reasoning_effort: None,
         thread: None,
     };
-    let worker = claude_worker(&ctx, Uuid::nil(), Some(&MockClaudeIsolation)).unwrap();
+    let worker = claude_worker(&ctx, Uuid::nil(), Some(&MockWorkerIsolation)).unwrap();
     let values: Vec<_> = worker
         .env
         .iter()
@@ -473,7 +479,7 @@ fn claude_worker_sets_secure_storage_dir_when_isolated() {
         reasoning_effort: None,
         thread: None,
     };
-    let cmd = claude_worker(&ctx, Uuid::nil(), Some(&MockClaudeIsolation)).unwrap();
+    let cmd = claude_worker(&ctx, Uuid::nil(), Some(&MockWorkerIsolation)).unwrap();
     assert!(cmd.env.iter().any(|(k, _)| k == "CLAUDE_CONFIG_DIR"));
     assert!(cmd
         .env
@@ -563,10 +569,17 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         thread: None,
     };
     assert!(matches!(
-        agy_acp_worker(&overlap_ctx, Path::new("polyclaved")),
+        agy_acp_worker(
+            &overlap_ctx,
+            Path::new("polyclaved"),
+            Some(&MockWorkerIsolation)
+        ),
         Err(Error::Invalid)
     ));
-    assert!(matches!(dsh_worker(&overlap_ctx), Err(Error::Invalid)));
+    assert!(matches!(
+        dsh_worker(&overlap_ctx, Some(&MockWorkerIsolation)),
+        Err(Error::Invalid)
+    ));
 
     let valid_ctx = WorkerContext {
         executable: &fake_cli,
@@ -582,7 +595,12 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         reasoning_effort: None,
         thread: None,
     };
-    let agy_cmd = agy_acp_worker(&valid_ctx, Path::new("polyclaved")).unwrap();
+    let agy_cmd = agy_acp_worker(
+        &valid_ctx,
+        Path::new("polyclaved"),
+        Some(&MockWorkerIsolation),
+    )
+    .unwrap();
     assert!(!state.join("tmp/mcp-turn-11.json").exists());
     assert!(!state.join("isolated-homes/agy/mcp_config.json").exists());
     assert!(agy_cmd
@@ -594,7 +612,7 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         .iter()
         .any(|(k, v)| k == "GEMINI_HOME" && Path::new(v).ends_with("isolated-homes/agy")));
 
-    let dsh_cmd = dsh_worker(&valid_ctx).unwrap();
+    let dsh_cmd = dsh_worker(&valid_ctx, Some(&MockWorkerIsolation)).unwrap();
     // `dsh` carries the token in the overlay's Authorization header instead.
     assert!(!dsh_cmd.env.iter().any(|(k, _)| k == "POLYCLAVE_MCP_TOKEN"));
     assert!(dsh_cmd
@@ -694,7 +712,7 @@ fn prepare_isolated_home_links_only_credentials_and_skills_for_agy_and_dsh() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_seatbelt_isolation_allows_worktree_writes_and_blocks_outside_writes() {
-    use polyclave_adapters::{ClaudeIsolation, MacosSeatbeltIsolation};
+    use polyclave_adapters::{MacosSeatbeltIsolation, WorkerIsolation};
     use std::ffi::OsString;
 
     let dir = tempfile::tempdir().unwrap();
@@ -880,7 +898,7 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
         thread: Some("dsh-session-9"),
     };
 
-    let with_model = dsh_worker(&ctx(Some("deepseek-v4"))).unwrap();
+    let with_model = dsh_worker(&ctx(Some("deepseek-v4")), Some(&MockWorkerIsolation)).unwrap();
     let model_strs: Vec<_> = with_model
         .args
         .iter()
@@ -955,7 +973,7 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
     }
 
     std::fs::remove_file(&patch_path).unwrap();
-    let cmd = dsh_worker(&ctx(None)).unwrap();
+    let cmd = dsh_worker(&ctx(None), Some(&MockWorkerIsolation)).unwrap();
     let strs: Vec<_> = cmd.args.iter().map(|s| s.to_str().unwrap()).collect();
     assert!(!strs.contains(&"--model"));
     assert_real_dsh_headless_flags(&strs);
@@ -1067,7 +1085,7 @@ fn claude_worker_seatbelt_isolates_host_state_and_allows_only_its_mcp_port() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_seatbelt_allows_mdns_resolution_and_denies_sensitive_home_paths() {
-    use polyclave_adapters::{ClaudeIsolation, MacosSeatbeltIsolation};
+    use polyclave_adapters::{MacosSeatbeltIsolation, WorkerIsolation};
     use std::{ffi::OsStr, process::Command};
 
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -1320,7 +1338,7 @@ fn vendor_capabilities_matrix_covers_all_four_vendors() {
             true,
             McpInjection::AcpBridge,
             false,
-            false,
+            true,
         ),
         (
             Vendor::Dsh,
@@ -1329,7 +1347,7 @@ fn vendor_capabilities_matrix_covers_all_four_vendors() {
             true,
             McpInjection::DshPatchOverlay,
             false,
-            false,
+            true,
         ),
     ];
     assert_eq!(ALL_VENDORS.len(), expected.len());
@@ -1407,7 +1425,7 @@ fn dsh_worker_normalizes_blank_and_default_models_to_no_model_entry() {
         Some(" default "),
         None,
     ] {
-        let command = dsh_worker(&ctx(model)).unwrap();
+        let command = dsh_worker(&ctx(model), Some(&MockWorkerIsolation)).unwrap();
         let patch = tmp_dsh_patch_path(&state, 7);
         assert!(
             command.args.iter().any(|a| a == "--patch"),
@@ -1424,7 +1442,7 @@ fn dsh_worker_normalizes_blank_and_default_models_to_no_model_entry() {
     }
 
     // A real model is still pinned.
-    dsh_worker(&ctx(Some("deepseek-v4"))).unwrap();
+    dsh_worker(&ctx(Some("deepseek-v4")), Some(&MockWorkerIsolation)).unwrap();
     let patch = tmp_dsh_patch_path(&state, 7);
     let body = std::fs::read_to_string(&patch).unwrap();
     assert!(body.contains("model: \"deepseek-v4\""), "{body}");
@@ -1548,4 +1566,132 @@ fn parse_dsh_handles_real_headless_json_events() {
         parse_dsh(r#"{"type":"error","message":"bad request"}"#),
         Some(AgentEvent::Finished { success: false })
     );
+}
+
+#[test]
+fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_roots_and_dsh_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    for d in [&state, &state.join("tmp"), &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let fake_cli = root.join(if cfg!(windows) {
+        "fake-cli.cmd"
+    } else {
+        "fake-cli"
+    });
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ctx = WorkerContext {
+        executable: &fake_cli,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 31,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+
+    assert!(matches!(
+        agy_acp_worker(&ctx, Path::new("polyclaved"), None),
+        Err(Error::IsolationUnavailable(Vendor::Agy))
+    ));
+    assert!(matches!(
+        dsh_worker(&ctx, None),
+        Err(Error::IsolationUnavailable(Vendor::Dsh))
+    ));
+
+    #[cfg(target_os = "macos")]
+    {
+        use polyclave_adapters::MacosSeatbeltIsolation;
+
+        let dsh_home = root.join("user-dsh");
+        let patch_dir = dsh_home.join("profiles/headless");
+        std::fs::create_dir_all(&patch_dir).unwrap();
+        std::fs::write(
+            patch_dir.join("cordis.patch.yml"),
+            "- id: providers\n  config:\n    lmstudio:\n      baseURL: http://localhost:1234/v1\n    mtplx:\n      baseURL: \"http://127.0.0.1:8000/v1\" # local\n    remote:\n      baseURL: https://api.example.com:8443/v1\n",
+        )
+        .unwrap();
+
+        let iso = MacosSeatbeltIsolation::detect(&state)
+            .expect("sandbox-exec on macOS")
+            .with_dsh_home(dsh_home);
+
+        let agy_cmd = agy_acp_worker(&ctx, Path::new("polyclaved"), Some(&iso)).unwrap();
+        assert_eq!(agy_cmd.executable, Path::new("/usr/bin/sandbox-exec"));
+        assert_eq!(agy_cmd.args[0], "-p");
+        let agy_profile = agy_cmd.args[1].to_str().unwrap();
+        for expected in [
+            format!(
+                "(subpath \"{}\")",
+                state.join("isolated-homes/agy").display()
+            ),
+            format!("(subpath \"{}\")", work.display()),
+            format!("(subpath \"{}\")", stage.display()),
+            format!("(subpath \"{}\")", state.join("tmp").display()),
+            format!(
+                "(deny file-write* (subpath \"{}\"))",
+                work.join(".git").display()
+            ),
+            "(remote tcp \"localhost:4310\")".to_owned(),
+        ] {
+            assert!(
+                agy_profile.contains(&expected),
+                "agy profile missing {expected}: {agy_profile}"
+            );
+        }
+        assert!(!agy_profile.contains("localhost:1234"));
+
+        let dsh_cmd = dsh_worker(&ctx, Some(&iso)).unwrap();
+        assert_eq!(dsh_cmd.executable, Path::new("/usr/bin/sandbox-exec"));
+        assert_eq!(dsh_cmd.args[0], "-p");
+        let dsh_profile = dsh_cmd.args[1].to_str().unwrap();
+        for expected in [
+            format!(
+                "(subpath \"{}\")",
+                state.join("isolated-homes/dsh").display()
+            ),
+            format!("(subpath \"{}\")", work.display()),
+            format!("(subpath \"{}\")", stage.display()),
+            format!("(subpath \"{}\")", state.join("tmp").display()),
+            format!(
+                "(deny file-write* (subpath \"{}\"))",
+                work.join(".git").display()
+            ),
+            "(remote tcp \"localhost:4310\")".to_owned(),
+            "(remote tcp \"localhost:1234\")".to_owned(),
+            "(remote tcp \"localhost:8000\")".to_owned(),
+        ] {
+            assert!(
+                dsh_profile.contains(&expected),
+                "dsh profile missing {expected}: {dsh_profile}"
+            );
+        }
+        assert!(!dsh_profile.contains("8443"));
+
+        let _ = std::fs::remove_file(tmp_dsh_patch_path(&state, 31));
+        let absent_dsh_iso = MacosSeatbeltIsolation::detect(&state)
+            .unwrap()
+            .with_dsh_home(root.join("missing-dsh-home"));
+        let absent_cmd = dsh_worker(&ctx, Some(&absent_dsh_iso)).unwrap();
+        let absent_profile = absent_cmd.args[1].to_str().unwrap();
+        assert!(absent_profile.contains("(remote tcp \"localhost:4310\")"));
+        assert!(!absent_profile.contains("localhost:1234"));
+        assert!(!absent_profile.contains("localhost:8000"));
+    }
 }

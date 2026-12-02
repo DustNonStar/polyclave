@@ -19,7 +19,7 @@ fn fixture() -> (tempfile::TempDir, RunManager, TurnRunner, RunRequest) {
             mcp_url: "http://127.0.0.1:4310/mcp".into(),
             codex: "fixture-only".into(),
             claude: "fixture-only".into(),
-            claude_isolation: None,
+            worker_isolation: None,
         },
         |_, _| {},
     )

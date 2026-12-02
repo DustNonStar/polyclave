@@ -296,7 +296,18 @@ for line in sys.stdin:
 
 #[test]
 fn the_acp_worker_command_runs_the_bridge_without_a_token_on_disk_or_argv() {
-    use polyclave_adapters::{agy_acp_worker, WorkerContext};
+    use polyclave_adapters::{agy_acp_worker, Error, WorkerContext, WorkerIsolation};
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _roots: &[std::path::PathBuf],
+        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let work = dir.path().join("work");
@@ -330,7 +341,7 @@ fn the_acp_worker_command_runs_the_bridge_without_a_token_on_disk_or_argv() {
         thread: Some("thread-1"),
     };
     let bridge = dir.path().join("polyclaved");
-    let cmd = agy_acp_worker(&ctx, &bridge).unwrap();
+    let cmd = agy_acp_worker(&ctx, &bridge, Some(&PassThroughIsolation)).unwrap();
     assert_eq!(cmd.executable, bridge);
     assert_eq!(cmd.args[0], AGY_ACP_BRIDGE_ARG);
     let opts = parse_bridge_args(&cmd.args[1..]).unwrap();
@@ -1737,4 +1748,116 @@ for line in sys.stdin:
         !pid_is_alive(desc_pid),
         "cancelled descendant {desc_pid} must be killed"
     );
+}
+
+#[test]
+fn worker_permission_policy_rejects_outside_worktree_edits_and_allows_inside_and_non_edit() {
+    use polyclave_adapters::acp::{permission_answer_for_worktree, PermissionPolicy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let worktree = root.join("worktree");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(worktree.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let options = json!([
+        {"optionId": "allow-1", "kind": "allow_once"},
+        {"optionId": "reject-1", "kind": "reject_once"},
+    ]);
+
+    // Inside worktree edit -> allow_once
+    let inside = json!({
+        "toolCall": {
+            "kind": "edit",
+            "locations": [{"path": "src/lib.rs"}],
+            "rawInput": {"file_path": "./src/main.rs"}
+        },
+        "options": options,
+    });
+    assert_eq!(
+        permission_answer_for_worktree(&inside, PermissionPolicy::Worker, Some(&worktree)),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
+    );
+
+    // Outside worktree edit/delete/move -> reject_once
+    for (kind, params) in [
+        (
+            "edit",
+            json!({
+                "toolCall": {"kind": "edit", "locations": [{"path": outside.join("a.txt")}]},
+                "options": options,
+            }),
+        ),
+        (
+            "delete",
+            json!({
+                "toolCall": {"kind": "delete", "locations": [{"path": "../outside/b.txt"}]},
+                "options": options,
+            }),
+        ),
+        (
+            "move",
+            json!({
+                "toolCall": {"kind": "move", "rawInput": {"target_file": "/etc/passwd"}},
+                "options": options,
+            }),
+        ),
+    ] {
+        assert_eq!(
+            permission_answer_for_worktree(&params, PermissionPolicy::Worker, Some(&worktree)),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-1"}}),
+            "expected reject_once for outside {kind}"
+        );
+    }
+
+    // Outside edit without reject_once option -> cancelled
+    let no_reject_opt = json!({
+        "toolCall": {"kind": "edit", "locations": [{"path": "../outside/c.txt"}]},
+        "options": [{"optionId": "allow-1", "kind": "allow_once"}],
+    });
+    assert_eq!(
+        permission_answer_for_worktree(&no_reject_opt, PermissionPolicy::Worker, Some(&worktree)),
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+
+    // Non-edit kind with missing or outside path -> allowed as today
+    let non_edit = json!({
+        "toolCall": {"kind": "execute", "locations": [{"path": outside.join("script.sh")}]},
+        "options": options,
+    });
+    assert_eq!(
+        permission_answer_for_worktree(&non_edit, PermissionPolicy::Worker, Some(&worktree)),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
+    );
+    let missing_path_non_edit = json!({
+        "toolCall": {"kind": "read"},
+        "options": options,
+    });
+    assert_eq!(
+        permission_answer_for_worktree(
+            &missing_path_non_edit,
+            PermissionPolicy::Worker,
+            Some(&worktree)
+        ),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
+    );
+
+    // Symlink inside worktree pointing outside -> reject_once
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, worktree.join("escape-link")).unwrap();
+        let symlink_escape = json!({
+            "toolCall": {"kind": "edit", "locations": [{"path": "escape-link/secret.txt"}]},
+            "options": options,
+        });
+        assert_eq!(
+            permission_answer_for_worktree(
+                &symlink_escape,
+                PermissionPolicy::Worker,
+                Some(&worktree)
+            ),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-1"}})
+        );
+    }
 }

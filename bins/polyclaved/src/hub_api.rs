@@ -2942,7 +2942,7 @@ mod stage2_host_executors_tests {
                 mcp_url: "http://127.0.0.1:1/mcp".into(),
                 codex: PathBuf::from("codex"),
                 claude: PathBuf::from("claude"),
-                claude_isolation: None,
+                worker_isolation: None,
             },
             |_, _| {},
         )
@@ -3367,7 +3367,7 @@ for line in sys.stdin:
                 mcp_url: "http://127.0.0.1:1/mcp".into(),
                 codex: PathBuf::from("codex"),
                 claude: PathBuf::from("claude"),
-                claude_isolation: None,
+                worker_isolation: None,
             },
             |_, _| {},
         )

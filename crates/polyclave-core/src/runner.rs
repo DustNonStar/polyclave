@@ -1,7 +1,8 @@
 use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
 use polyclave_adapters::{
     agy_acp_worker, claude_worker, codex_worker, dsh_worker, parse_agy, parse_claude, parse_codex,
-    parse_dsh, tmp_config_path, tmp_dsh_patch_path, ClaudeIsolation, WorkerCommand, WorkerContext,
+    parse_dsh, tmp_config_path, tmp_dsh_patch_path, vendor_capabilities, WorkerCommand,
+    WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{
     boot_epoch, canonical_real_path, create_private_dir, hard_stop_excludes_writers,
@@ -40,7 +41,7 @@ pub struct TurnRunner {
     claude: PathBuf,
     agy: PathBuf,
     dsh: PathBuf,
-    confinement: Option<Arc<dyn ClaudeIsolation>>,
+    confinement: Option<Arc<dyn WorkerIsolation>>,
     active: Arc<Mutex<Active>>,
     idle: Arc<Condvar>,
     events: Arc<EventSink>,
@@ -52,7 +53,7 @@ pub struct RunnerConfig {
     pub mcp_url: String,
     pub codex: PathBuf,
     pub claude: PathBuf,
-    pub claude_isolation: Option<Arc<dyn ClaudeIsolation>>,
+    pub worker_isolation: Option<Arc<dyn WorkerIsolation>>,
 }
 
 impl TurnRunner {
@@ -90,7 +91,7 @@ impl TurnRunner {
             claude: config.claude,
             agy: PathBuf::from("agy"),
             dsh: PathBuf::from("dsh"),
-            confinement: config.claude_isolation,
+            confinement: config.worker_isolation,
             active: Arc::new(Mutex::new(HashMap::new())),
             idle: Arc::new(Condvar::new()),
             events: Arc::new(events),
@@ -129,6 +130,11 @@ impl TurnRunner {
 
     pub fn with_dsh(mut self, path: PathBuf) -> Self {
         self.dsh = path;
+        self
+    }
+
+    pub fn with_isolation(mut self, isolation: Option<Arc<dyn WorkerIsolation>>) -> Self {
+        self.confinement = isolation;
         self
     }
 
@@ -411,10 +417,12 @@ impl TurnRunner {
         if cancel.load(Ordering::Acquire) {
             return Exit::cancelled();
         }
-        let command=match self.command(work,turn,token){
-            Ok(c)=>c,
-            Err(polyclave_adapters::Error::ClaudeIsolationUnavailable)=>return Exit::error("Claude worker not started: no verified external filesystem and network sandbox is available"),
-            Err(_)=>return Exit::error("worker configuration unavailable"),
+        let command = match self.command(work, turn, token) {
+            Ok(c) => c,
+            Err(err @ polyclave_adapters::Error::IsolationUnavailable(_)) => {
+                return Exit::error(err.to_string());
+            }
+            Err(_) => return Exit::error("worker configuration unavailable"),
         };
         let mut secrets = vec![token.to_owned()];
         if matches!(work.run.vendor, Vendor::Claude) {
@@ -647,6 +655,12 @@ impl TurnRunner {
             reasoning_effort: worker_effort(work.run.vendor, work.reasoning_effort),
             thread: work.attempt.agent_thread_id.as_deref(),
         };
+        let isolation = self.confinement.as_deref();
+        if vendor_capabilities(work.run.vendor).requires_external_isolation && isolation.is_none() {
+            return Err(polyclave_adapters::Error::IsolationUnavailable(
+                work.run.vendor,
+            ));
+        }
         match work.run.vendor {
             Vendor::Codex => codex_worker(&ctx),
             Vendor::Claude => {
@@ -657,12 +671,12 @@ impl TurnRunner {
                         thread_id,
                     );
                 }
-                claude_worker(&ctx, Uuid::new_v4(), self.confinement.as_deref())
+                claude_worker(&ctx, Uuid::new_v4(), isolation)
             }
             // The ACP bridge is this daemon's own executable, the same one that
             // supervises Workers.
-            Vendor::Agy => agy_acp_worker(&ctx, &self.supervisor),
-            Vendor::Dsh => dsh_worker(&ctx),
+            Vendor::Agy => agy_acp_worker(&ctx, &self.supervisor, isolation),
+            Vendor::Dsh => dsh_worker(&ctx, isolation),
         }
     }
 

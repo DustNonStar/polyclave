@@ -1,5 +1,24 @@
 # Plan issues
 
+## [detail, recorded] 2026-12-01 batch 6A Task D1 — authorized existing-test updates for `WorkerIsolation` and `agy`/`dsh` confinement
+
+Per `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a-taskd-fixes.md` Hard Rule 2(c) and 2(d), the following existing-test references and assertions were updated:
+
+- `crates/polyclave-adapters/tests/worker.rs`:
+  - `MockClaudeIsolation` / `ClaudeIsolation` -> `MockWorkerIsolation` / `WorkerIsolation` (lines 321, 703, 76, 430, 479).
+  - `unverified_claude_launch_fails_before_any_config_write_or_cli_resolution` (line 228): `Err(Error::ClaudeIsolationUnavailable)` -> `Err(Error::IsolationUnavailable(Vendor::Claude))`.
+  - `worker_reasoning_effort_preserves_existing_arguments` (lines 50, 79-83), `agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env` (lines 568-603), `dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused` (lines 889, 967), `dsh_worker_normalizes_blank_and_default_models_to_no_model_entry` (lines 1416, 1433): pass `Some(&MockWorkerIsolation)` to `agy_acp_worker` and `dsh_worker` (previously called without isolation).
+  - `vendor_capabilities_matrix_covers_all_four_vendors` (lines 1322-1339):
+    - **Old:** `requires_external_isolation: false` for `Vendor::Agy` and `Vendor::Dsh`.
+    - **New:** `requires_external_isolation: true` for `Vendor::Agy` and `Vendor::Dsh`.
+- `crates/polyclave-adapters/tests/acp_bridge.rs`:
+  - `the_acp_worker_command_runs_the_bridge_without_a_token_on_disk_or_argv` (line 344): pass `Some(&PassThroughIsolation)` to `agy_acp_worker` (previously called without isolation).
+- `crates/polyclave-core/tests/worker.rs`:
+  - `fixture()` (line 53): `claude_isolation: None` -> `worker_isolation: None`; `default_claude_isolation` (line 583) -> `default_worker_isolation`.
+  - `dsh_worker_end_to_end_stages_commit_via_patch_overlay` (line 1386) and `dsh_worker_cleans_up_patch_overlay_when_release_evidence_fails` (line 1461): attach `PassThroughIsolation` via `.with_isolation(Some(Arc::new(PassThroughIsolation)))` (previously ran `Vendor::Dsh` with `None` isolation).
+- `crates/polyclave-core/tests/recovery.rs` and `bins/polyclaved/src/hub_api/tests.rs`:
+  - `claude_isolation: None` -> `worker_isolation: None` in `RunnerConfig` struct literals.
+
 ## [direction, resolved] 2026-12-01 batch 6A Task D — `agy --sandbox` does not confine an agy Worker
 
 1. **What happened.** Live check (Run `r5899bbc6`, `agy` / `gemini-4-hydrogen-medium`, scratch repository, Worker permission policy) asked the Worker to write outside its worktree and into `.git`. Both succeeded: `/tmp/polyclave-hc/batch6a/outside.txt` was created (content `outside`) and `<worktree>/.git/sandbox-probe` was created. The bridge launches `agy acp --sandbox` (`crates/polyclave-adapters/src/acp.rs:1006-1011`), and the Worker policy allows every tool call once, so the sandbox flag is the only boundary.

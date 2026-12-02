@@ -1,6 +1,7 @@
 use crate::{
-    base_environment, claude_secure_storage_dir, prepare_isolated_home, push_option, roots,
-    tmp_config_path, ClaudeIsolation, Error, WorkerCommand, WorkerContext,
+    apply_staging_temp_env, base_environment, claude_secure_storage_dir, prepare_isolated_home,
+    push_option, roots, tmp_config_path, vendor_capabilities, Error, WorkerCommand, WorkerContext,
+    WorkerIsolation,
 };
 use polyclave_os::{
     canonical_real_path, create_private_dir, resolve_cli_binary, write_private_file,
@@ -16,8 +17,8 @@ use uuid::Uuid;
 pub struct MacosSeatbeltIsolation {
     sandbox_exec: PathBuf,
     state_dir: PathBuf,
-    isolated_claude_home: PathBuf,
     home_dir: Option<PathBuf>,
+    dsh_home: Option<PathBuf>,
     proxy_urls: Vec<String>,
 }
 
@@ -31,6 +32,8 @@ impl MacosSeatbeltIsolation {
         let state_dir = polyclave_os::canonical_real_path(state_dir).ok()?;
         let home_dir =
             crate::user_home_dir().and_then(|home| polyclave_os::canonical_real_path(&home).ok());
+        let dsh_home = crate::default_vendor_source(Vendor::Dsh)
+            .map(|dir| polyclave_os::canonical_real_path(&dir).unwrap_or(dir));
         let proxy_urls = [
             "HTTPS_PROXY",
             "https_proxy",
@@ -45,9 +48,9 @@ impl MacosSeatbeltIsolation {
         .collect();
         Some(Self {
             sandbox_exec,
-            isolated_claude_home: state_dir.join("isolated-homes").join("claude"),
             state_dir,
             home_dir,
+            dsh_home,
             proxy_urls,
         })
     }
@@ -57,12 +60,23 @@ impl MacosSeatbeltIsolation {
         self
     }
 
+    pub fn with_dsh_home(mut self, dsh_home: PathBuf) -> Self {
+        self.dsh_home = Some(polyclave_os::canonical_real_path(&dsh_home).unwrap_or(dsh_home));
+        self
+    }
+
     pub fn with_proxy_urls(mut self, proxy_urls: Vec<String>) -> Self {
         self.proxy_urls = proxy_urls;
         self
     }
 
-    fn parse_proxy_sbpl_rule(raw: &str) -> Option<String> {
+    fn isolated_home_for(&self, vendor: Vendor) -> PathBuf {
+        self.state_dir
+            .join("isolated-homes")
+            .join(vendor_capabilities(vendor).cli_name)
+    }
+
+    fn parse_host_port(raw: &str) -> Option<(String, u16)> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.contains(['"', '\\', '\0', '\n', '\r', ' ', '\t', '*']) {
             return None;
@@ -103,6 +117,11 @@ impl MacosSeatbeltIsolation {
         if port == 0 || host.is_empty() {
             return None;
         }
+        Some((host.to_owned(), port))
+    }
+
+    fn parse_proxy_sbpl_rule(raw: &str) -> Option<String> {
+        let (host, port) = Self::parse_host_port(raw)?;
         if host.eq_ignore_ascii_case("localhost") {
             return Some(format!("(remote tcp \"localhost:{port}\")"));
         }
@@ -125,6 +144,61 @@ impl MacosSeatbeltIsolation {
         ))
     }
 
+    fn parse_loopback_base_url_port(raw: &str) -> Option<u16> {
+        let (host, port) = Self::parse_host_port(raw)?;
+        if host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            Some(port)
+        } else {
+            None
+        }
+    }
+
+    fn extract_yaml_scalar(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            return rest.split('"').next().unwrap_or("");
+        }
+        if let Some(rest) = trimmed.strip_prefix('\'') {
+            return rest.split('\'').next().unwrap_or("");
+        }
+        trimmed.split('#').next().unwrap_or("").trim()
+    }
+
+    fn dsh_loopback_ports(&self) -> Vec<u16> {
+        let Some(dsh_home) = &self.dsh_home else {
+            return Vec::new();
+        };
+        let patch_path = dsh_home
+            .join("profiles")
+            .join("headless")
+            .join("cordis.patch.yml");
+        let Ok(contents) = std::fs::read_to_string(patch_path) else {
+            return Vec::new();
+        };
+        let mut ports = Vec::new();
+        for line in contents.lines() {
+            let trimmed = line.trim_start();
+            let without_dash = trimmed
+                .strip_prefix("- ")
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
+            let Some(rest) = without_dash.strip_prefix("baseURL:") else {
+                continue;
+            };
+            let url = Self::extract_yaml_scalar(rest);
+            if let Some(port) = Self::parse_loopback_base_url_port(url) {
+                if !ports.contains(&port) {
+                    ports.push(port);
+                }
+            }
+        }
+        ports
+    }
+
     fn escape_sbpl_path(path: &Path) -> Result<String, Error> {
         let s = path.to_str().ok_or(Error::Invalid)?;
         if s.is_empty() || s.contains(['"', '\\', '\0', '\n', '\r']) {
@@ -134,11 +208,12 @@ impl MacosSeatbeltIsolation {
     }
 
     pub fn build_profile(&self, roots: &[PathBuf]) -> Result<String, Error> {
-        self.profile(roots, None, None)
+        self.profile_for_vendor(Vendor::Claude, roots, None, None)
     }
 
-    fn profile(
+    fn profile_for_vendor(
         &self,
+        vendor: Vendor,
         roots: &[PathBuf],
         config: Option<&Path>,
         mcp_port: Option<u16>,
@@ -147,8 +222,8 @@ impl MacosSeatbeltIsolation {
             return Err(Error::Invalid);
         }
         let state = Self::escape_sbpl_path(&self.state_dir)?;
-        let claude_home = Self::escape_sbpl_path(&self.isolated_claude_home)?;
-        let mut write_roots = format!("(subpath \"{claude_home}\")");
+        let isolated_home = Self::escape_sbpl_path(&self.isolated_home_for(vendor))?;
+        let mut write_roots = format!("(subpath \"{isolated_home}\")");
         for root in roots {
             let escaped = Self::escape_sbpl_path(root)?;
             write_roots.push_str(&format!(" (subpath \"{escaped}\")"));
@@ -179,9 +254,23 @@ impl MacosSeatbeltIsolation {
                 sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
             }
         }
-        let mcp = mcp_port.map_or_else(String::new, |port| {
-            format!(" (remote tcp \"localhost:{port}\")")
-        });
+        let mut loopback_rules = Vec::new();
+        if let Some(port) = mcp_port {
+            loopback_rules.push(format!("(remote tcp \"localhost:{port}\")"));
+        }
+        if vendor == Vendor::Dsh {
+            for port in self.dsh_loopback_ports() {
+                let rule = format!("(remote tcp \"localhost:{port}\")");
+                if !loopback_rules.contains(&rule) {
+                    loopback_rules.push(rule);
+                }
+            }
+        }
+        let loopback = if loopback_rules.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", loopback_rules.join(" "))
+        };
         let mut proxy_rules = Vec::new();
         for raw in &self.proxy_urls {
             if let Some(rule) = Self::parse_proxy_sbpl_rule(raw) {
@@ -208,7 +297,7 @@ impl MacosSeatbeltIsolation {
                   (require-not (require-any {state_read_exceptions}))))\n\
              (deny file-read* {sensitive_reads})\n\
              (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") {write_roots})\n\
-             (allow network-outbound{mcp}{proxies}\n\
+             (allow network-outbound{loopback}{proxies}\n\
                   (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
                   (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\")))\n\
                   (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))"
@@ -226,7 +315,7 @@ impl MacosSeatbeltIsolation {
 }
 
 #[cfg(target_os = "macos")]
-impl ClaudeIsolation for MacosSeatbeltIsolation {
+impl WorkerIsolation for MacosSeatbeltIsolation {
     fn verified_command(
         &self,
         worker: &Path,
@@ -236,12 +325,13 @@ impl ClaudeIsolation for MacosSeatbeltIsolation {
         Ok(self.wrap(worker, args, self.build_profile(roots)?))
     }
 
-    fn verified_worker_command(
+    fn verified_worker_command_for(
         &self,
+        vendor: Vendor,
         worker: &Path,
         args: &[OsString],
         roots: &[PathBuf],
-        config: &Path,
+        config: Option<&Path>,
         mcp_url: &str,
     ) -> Result<(PathBuf, Vec<OsString>), Error> {
         let port = mcp_url
@@ -253,29 +343,38 @@ impl ClaudeIsolation for MacosSeatbeltIsolation {
         let [worktree, staging] = roots else {
             return Err(Error::Invalid);
         };
-        let uid = std::fs::metadata(&self.isolated_claude_home)
-            .or_else(|_| std::fs::metadata(&self.state_dir))
-            .map_err(|_| Error::Invalid)?
-            .uid();
-        // Claude Code's Bash tool writes shell state under /private/tmp/claude-<uid>/
-        // regardless of TMPDIR; allow only that per-UID directory so Bash works inside Seatbelt.
-        let claude_uid_tmp = PathBuf::from(format!("/private/tmp/claude-{uid}"));
-        let write_roots = [
-            worktree.clone(),
-            staging.join("polyclave-tmp"),
-            claude_uid_tmp,
-        ];
-        let mut profile = self.profile(&write_roots, Some(config), Some(port))?;
+        let write_roots = if vendor == Vendor::Claude {
+            let isolated_home = self.isolated_home_for(vendor);
+            let uid = std::fs::metadata(&isolated_home)
+                .or_else(|_| std::fs::metadata(&self.state_dir))
+                .map_err(|_| Error::Invalid)?
+                .uid();
+            // Claude Code's Bash tool writes shell state under /private/tmp/claude-<uid>/
+            // regardless of TMPDIR; allow only that per-UID directory so Bash works inside Seatbelt.
+            let claude_uid_tmp = PathBuf::from(format!("/private/tmp/claude-{uid}"));
+            vec![
+                worktree.clone(),
+                staging.join("polyclave-tmp"),
+                claude_uid_tmp,
+            ]
+        } else {
+            vec![
+                worktree.clone(),
+                staging.clone(),
+                self.state_dir.join("tmp"),
+            ]
+        };
+        let mut profile = self.profile_for_vendor(vendor, &write_roots, config, Some(port))?;
         let git = Self::escape_sbpl_path(&worktree.join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
         Ok(self.wrap(worker, args, profile))
     }
 }
 
-pub fn default_claude_isolation(state_dir: &Path) -> Option<Arc<dyn ClaudeIsolation>> {
+pub fn default_worker_isolation(state_dir: &Path) -> Option<Arc<dyn WorkerIsolation>> {
     #[cfg(target_os = "macos")]
     {
-        MacosSeatbeltIsolation::detect(state_dir).map(|s| Arc::new(s) as Arc<dyn ClaudeIsolation>)
+        MacosSeatbeltIsolation::detect(state_dir).map(|s| Arc::new(s) as Arc<dyn WorkerIsolation>)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -360,9 +459,9 @@ pub fn sync_claude_session_for_worktree(state_dir: &Path, new_cwd: &Path, sessio
 pub fn claude_worker(
     ctx: &WorkerContext<'_>,
     new_id: Uuid,
-    isolation: Option<&dyn ClaudeIsolation>,
+    isolation: Option<&dyn WorkerIsolation>,
 ) -> Result<WorkerCommand, Error> {
-    let isolation = isolation.ok_or(Error::ClaudeIsolationUnavailable)?;
+    let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Claude))?;
     let paths = roots(ctx)?;
     let config = tmp_config_path(ctx.state_dir, ctx.turn_id);
     let id = ctx
@@ -377,28 +476,16 @@ pub fn claude_worker(
             .into_iter()
             .flat_map(claude_effort_args),
     );
-    let (executable, args) = isolation.verified_worker_command(
+    let (executable, args) = isolation.verified_worker_command_for(
+        Vendor::Claude,
         &resolve_cli_binary(ctx.executable)?,
         &args,
         &paths,
-        &config,
+        Some(&config),
         ctx.mcp_url,
     )?;
-    let temp = paths[1].join("polyclave-tmp");
-    match create_private_dir(&temp) {
-        Ok(()) => {}
-        Err(error)
-            if error.kind() == std::io::ErrorKind::AlreadyExists
-                && temp.symlink_metadata()?.file_type().is_dir() => {}
-        Err(error) => return Err(error.into()),
-    }
     let mut env = base_environment();
-    env.retain(|(key, _)| {
-        key != "TMPDIR" && key != "TMP" && key != "TEMP" && key != "CLAUDE_CODE_TMPDIR"
-    });
-    for key in ["TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"] {
-        env.push((key.into(), temp.as_os_str().to_owned()));
-    }
+    apply_staging_temp_env(&paths[1], &mut env, &["CLAUDE_CODE_TMPDIR"])?;
     env.push((
         "CLAUDE_CONFIG_DIR".into(),
         prepare_isolated_home(ctx.state_dir, Vendor::Claude)?.into_os_string(),

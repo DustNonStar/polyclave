@@ -830,7 +830,7 @@ async fn test_hub() -> (
             mcp_url: "http://127.0.0.1:1/mcp".into(),
             codex: "offline".into(),
             claude: "offline".into(),
-            claude_isolation: None,
+            worker_isolation: None,
         },
         |_, _| {},
     )
@@ -1948,7 +1948,7 @@ async fn worker_hub() -> (
             mcp_url: format!("http://{addr}/mcp"),
             codex: fake,
             claude: "unavailable".into(),
-            claude_isolation: None,
+            worker_isolation: None,
         },
         |_, _| {},
     )
@@ -3792,7 +3792,7 @@ async fn mesh_worker_hub(dir: &FsPath) -> Hub {
             mcp_url: "http://127.0.0.1:1/mcp".into(),
             codex: fake_codex,
             claude: "offline".into(),
-            claude_isolation: None,
+            worker_isolation: None,
         },
         |_, _| {},
     )

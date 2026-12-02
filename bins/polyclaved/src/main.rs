@@ -88,7 +88,7 @@ async fn serve(state: PathBuf) -> io::Result<()> {
                 .unwrap_or_else(|_| PathBuf::from("codex")),
             claude: resolve_cli_binary(Path::new("claude"))
                 .unwrap_or_else(|_| PathBuf::from("claude")),
-            claude_isolation: polyclave_adapters::default_claude_isolation(&state),
+            worker_isolation: polyclave_adapters::default_worker_isolation(&state),
         },
         move |run, ev| {
             let _ = stream_writer.send((run.to_owned(), ev.into()));

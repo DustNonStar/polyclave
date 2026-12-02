@@ -50,7 +50,7 @@ async fn fixture() -> Fixture {
             mcp_url: format!("http://{addr}/mcp"),
             codex: fake,
             claude: "unavailable".into(),
-            claude_isolation: None,
+            worker_isolation: None,
         },
         move |_, event| event_log.lock().unwrap().push(event),
     )
@@ -363,7 +363,7 @@ async fn burst_at_worker_exit_drains_stdout_and_releases_turn() {
             mcp_url: format!("http://{addr}/mcp"),
             codex: fake,
             claude: "unavailable".into(),
-            claude_isolation: None,
+            worker_isolation: None,
         },
         move |run_id, event| match event {
             AgentEvent::Session { .. } => {
@@ -580,7 +580,7 @@ async fn commit_and_stage_uses_only_the_authorized_attempt_and_preserves_r1() {
     #[cfg(target_os = "macos")]
     {
         polyclave_adapters::set_claude_keychain_disabled(true);
-        let isolation = polyclave_adapters::default_claude_isolation(&state).unwrap();
+        let isolation = polyclave_adapters::default_worker_isolation(&state).unwrap();
         let cmd =
             polyclave_adapters::claude_worker(&ctx, uuid::Uuid::new_v4(), Some(isolation.as_ref()))
                 .unwrap();
@@ -1357,7 +1357,23 @@ print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": {"ki
 "#;
     std::fs::write(&fake_dsh, script).unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    f.runner = f.runner.clone().with_dsh(fake_dsh);
+    struct PassThroughIsolation;
+    impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _roots: &[std::path::PathBuf],
+        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error>
+        {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+    f.runner = f
+        .runner
+        .clone()
+        .with_dsh(fake_dsh)
+        .with_isolation(Some(Arc::new(PassThroughIsolation)));
 
     let msg = f
         .manager
@@ -1458,7 +1474,23 @@ async fn a_turn_that_fails_during_finalization_leaves_no_dsh_overlay() {
     let fake_dsh = f._temp.path().join("overlay-cleanup-dsh");
     std::fs::write(&fake_dsh, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    f.runner = f.runner.clone().with_dsh(fake_dsh);
+    struct PassThroughIsolation;
+    impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[std::ffi::OsString],
+            _roots: &[std::path::PathBuf],
+        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error>
+        {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+    f.runner = f
+        .runner
+        .clone()
+        .with_dsh(fake_dsh)
+        .with_isolation(Some(Arc::new(PassThroughIsolation)));
 
     // A directory where the release marker belongs makes `release_present` fail
     // after the Worker command (and its overlay) already exists.
@@ -1494,4 +1526,43 @@ async fn a_turn_that_fails_during_finalization_leaves_no_dsh_overlay() {
         leftovers.is_empty(),
         "a failed turn left its turn files behind: {leftovers:?}"
     );
+}
+
+#[tokio::test]
+async fn runner_refuses_agy_and_dsh_without_isolation_but_allows_codex() {
+    let f = fixture().await;
+    for (vendor, expected_msg) in [
+        (
+            polyclave_proto::Vendor::Agy,
+            "agy worker not started: no verified external filesystem and network sandbox is available",
+        ),
+        (
+            polyclave_proto::Vendor::Dsh,
+            "dsh worker not started: no verified external filesystem and network sandbox is available",
+        ),
+    ] {
+        let mut req = f.request.clone();
+        req.request_id = format!("no-iso-{vendor:?}");
+        req.vendor = vendor;
+        let (admitted, _) = f.manager.accept(req).unwrap();
+        let job = f
+            .runner
+            .schedule(&admitted.id, TurnMode::Start, "refused".into())
+            .unwrap();
+        let settled = finished(job).await;
+        assert_eq!(settled.status, RunStatus::Interrupted);
+        assert_eq!(settled.detail.as_deref(), Some(expected_msg));
+    }
+
+    // Codex does not require external isolation and still runs with worker_isolation: None.
+    let mut codex_req = f.request.clone();
+    codex_req.request_id = "no-iso-codex".into();
+    codex_req.vendor = polyclave_proto::Vendor::Codex;
+    let (codex_admitted, _) = f.manager.accept(codex_req).unwrap();
+    let codex_job = f
+        .runner
+        .schedule(&codex_admitted.id, TurnMode::Start, "codex ok".into())
+        .unwrap();
+    let codex_settled = finished(codex_job).await;
+    assert_eq!(codex_settled.status, RunStatus::Done, "{codex_settled:?}");
 }

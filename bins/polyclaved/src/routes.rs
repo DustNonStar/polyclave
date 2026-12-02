@@ -511,7 +511,7 @@ mod tests {
                 mcp_url: "http://127.0.0.1:1/mcp".into(),
                 codex: "offline".into(),
                 claude: "offline".into(),
-                claude_isolation: None,
+                worker_isolation: None,
             },
             |_, _| {},
         )

@@ -814,7 +814,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
             mcp_url: mcp_placeholder,
             codex: fake_codex,
             claude: "offline".into(),
-            claude_isolation: None,
+            worker_isolation: None,
         },
         |_, _| {},
     )

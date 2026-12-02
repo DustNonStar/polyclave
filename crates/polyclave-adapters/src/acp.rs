@@ -17,12 +17,12 @@
 //! The bridge runs as `polyclaved __agy-acp-bridge ...` (or in-process via
 //! [`run_bridge`] for one-shot reviews). The prompt arrives on stdin and any
 //! host token in `POLYCLAVE_MCP_TOKEN`; neither is ever put on a command line.
-use polyclave_os::ManagedChild;
+use polyclave_os::{canonical_real_path, ManagedChild};
 use serde_json::{json, Value};
 use std::{
     ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -326,19 +326,155 @@ pub fn is_host_mcp_tool_call(params: &Value) -> bool {
     true
 }
 
-fn allow_once_or_cancel(params: &Value) -> Value {
+fn select_option_by_kind_or_cancel(params: &Value, kind: &str) -> Value {
     let options = params["options"].as_array().cloned().unwrap_or_default();
-    // Never "allow always": that would persist in the isolated home, which
-    // every later Run shares.
-    let chosen = options.iter().find(|o| o["kind"] == "allow_once");
+    let chosen = options.iter().find(|o| o["kind"] == kind);
     match chosen.and_then(|o| o["optionId"].as_str()) {
         Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
         None => json!({"outcome": {"outcome": "cancelled"}}),
     }
 }
 
-/// The answer to a `session/request_permission` request under `policy`.
-pub fn permission_answer_with_policy(params: &Value, policy: PermissionPolicy) -> Value {
+fn allow_once_or_cancel(params: &Value) -> Value {
+    // Never "allow always": that would persist in the isolated home, which
+    // every later Run shares.
+    select_option_by_kind_or_cancel(params, "allow_once")
+}
+
+fn reject_once_or_cancel(params: &Value) -> Value {
+    select_option_by_kind_or_cancel(params, "reject_once")
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn resolve_path_for_containment(path: &Path) -> PathBuf {
+    let lexical = normalize_lexical(path);
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut probe = lexical.as_path();
+    loop {
+        if probe.exists() {
+            if let Ok(canon) = canonical_real_path(probe) {
+                let mut resolved = canon;
+                for part in suffix.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return resolved;
+            }
+        }
+        let Some(name) = probe.file_name() else {
+            return lexical;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            return lexical;
+        };
+        probe = parent;
+    }
+}
+
+fn is_raw_input_path_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "path"
+            | "file_path"
+            | "filepath"
+            | "target_file"
+            | "targetfile"
+            | "destination"
+            | "dest"
+            | "source"
+            | "src"
+            | "old_path"
+            | "oldpath"
+            | "new_path"
+            | "newpath"
+            | "from"
+            | "to"
+            | "file"
+            | "dir"
+            | "directory"
+    )
+}
+
+fn collect_edit_paths(params: &Value) -> Vec<&str> {
+    let mut paths = Vec::new();
+    let tool_call = &params["toolCall"];
+    if let Some(locations) = tool_call["locations"].as_array() {
+        for loc in locations {
+            if let Some(path) = loc["path"].as_str().filter(|p| !p.trim().is_empty()) {
+                paths.push(path);
+            }
+        }
+    }
+    if let Some(raw_input) = tool_call["rawInput"].as_object() {
+        for (key, value) in raw_input {
+            if is_raw_input_path_key(key) {
+                if let Some(path) = value.as_str().filter(|p| !p.trim().is_empty()) {
+                    paths.push(path);
+                }
+            } else if matches!(key.to_ascii_lowercase().as_str(), "paths" | "files") {
+                if let Some(arr) = value.as_array() {
+                    for item in arr {
+                        if let Some(path) = item.as_str().filter(|p| !p.trim().is_empty()) {
+                            paths.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn is_outside_worktree_edit(params: &Value, worktree: &Path) -> bool {
+    let Some(kind) = params["toolCall"]["kind"].as_str() else {
+        return false;
+    };
+    if !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "edit" | "delete" | "move"
+    ) {
+        return false;
+    }
+    let resolved_worktree = resolve_path_for_containment(worktree);
+    collect_edit_paths(params).into_iter().any(|raw| {
+        let candidate = Path::new(raw);
+        let joined = if candidate.is_relative() {
+            worktree.join(candidate)
+        } else {
+            candidate.to_path_buf()
+        };
+        !resolve_path_for_containment(&joined).starts_with(&resolved_worktree)
+    })
+}
+
+/// The answer to a `session/request_permission` request under `policy`,
+/// enforcing worktree containment for `edit`/`delete`/`move` tool calls when
+/// `worktree` is provided.
+pub fn permission_answer_for_worktree(
+    params: &Value,
+    policy: PermissionPolicy,
+    worktree: Option<&Path>,
+) -> Value {
     match policy {
         PermissionPolicy::DenyAll => json!({"outcome": {"outcome": "cancelled"}}),
         PermissionPolicy::HostToolsOnly => {
@@ -348,8 +484,19 @@ pub fn permission_answer_with_policy(params: &Value, policy: PermissionPolicy) -
                 json!({"outcome": {"outcome": "cancelled"}})
             }
         }
-        PermissionPolicy::Worker => allow_once_or_cancel(params),
+        PermissionPolicy::Worker => {
+            if worktree.is_some_and(|wt| is_outside_worktree_edit(params, wt)) {
+                reject_once_or_cancel(params)
+            } else {
+                allow_once_or_cancel(params)
+            }
+        }
     }
+}
+
+/// The answer to a `session/request_permission` request under `policy`.
+pub fn permission_answer_with_policy(params: &Value, policy: PermissionPolicy) -> Value {
+    permission_answer_for_worktree(params, policy, None)
 }
 
 /// The answer to a `session/request_permission` request: allow this call once,
@@ -775,6 +922,7 @@ struct Session {
     join_threads: bool,
     next_id: u64,
     permission_policy: PermissionPolicy,
+    worktree: PathBuf,
     token: Option<String>,
     text_redactor: StreamRedactor,
     thought_redactor: StreamRedactor,
@@ -921,7 +1069,7 @@ impl Session {
                 }
                 (Some(request_id), Some(request)) => {
                     let reply = if request == "session/request_permission" {
-                        json!({"jsonrpc": "2.0", "id": request_id, "result": permission_answer_with_policy(&message["params"], self.permission_policy)})
+                        json!({"jsonrpc": "2.0", "id": request_id, "result": permission_answer_for_worktree(&message["params"], self.permission_policy, Some(&self.worktree))})
                     } else {
                         json!({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "not supported by the Polyclave host"}})
                     };
@@ -1085,6 +1233,7 @@ fn spawn_with_control(
         join_threads,
         next_id: 0,
         permission_policy: effective_policy,
+        worktree: opts.cwd.clone(),
         token: token.filter(|t| !t.is_empty()).map(str::to_owned),
         text_redactor: StreamRedactor::new(token),
         thought_redactor: StreamRedactor::new(token),

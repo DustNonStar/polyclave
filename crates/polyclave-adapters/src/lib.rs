@@ -10,7 +10,7 @@ pub use agy::{agy_acp_worker, parse_agy};
 #[cfg(target_os = "macos")]
 pub use claude::MacosSeatbeltIsolation;
 pub use claude::{
-    claude_args, claude_effort_args, claude_worker, default_claude_isolation, parse_claude,
+    claude_args, claude_effort_args, claude_worker, default_worker_isolation, parse_claude,
     sync_claude_session_for_worktree,
 };
 pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
@@ -72,7 +72,7 @@ pub const fn vendor_capabilities(vendor: Vendor) -> VendorCapabilities {
             uses_host_staging: true,
             mcp_injection: McpInjection::AcpBridge,
             supports_reasoning_effort: false,
-            requires_external_isolation: false,
+            requires_external_isolation: true,
         },
         Vendor::Dsh => VendorCapabilities {
             vendor,
@@ -81,8 +81,17 @@ pub const fn vendor_capabilities(vendor: Vendor) -> VendorCapabilities {
             uses_host_staging: true,
             mcp_injection: McpInjection::DshPatchOverlay,
             supports_reasoning_effort: false,
-            requires_external_isolation: false,
+            requires_external_isolation: true,
         },
+    }
+}
+
+const fn isolation_vendor_label(vendor: Vendor) -> &'static str {
+    match vendor {
+        Vendor::Codex => "Codex",
+        Vendor::Claude => "Claude",
+        Vendor::Agy => "agy",
+        Vendor::Dsh => "dsh",
     }
 }
 
@@ -90,15 +99,15 @@ pub const fn vendor_capabilities(vendor: Vendor) -> VendorCapabilities {
 pub enum Error {
     #[error("invalid worker configuration")]
     Invalid,
-    #[error("Claude worker not started: no verified external filesystem and network sandbox is available")]
-    ClaudeIsolationUnavailable,
+    #[error("{} worker not started: no verified external filesystem and network sandbox is available", isolation_vendor_label(*.0))]
+    IsolationUnavailable(Vendor),
     #[error("worker setup failed")]
     Io(#[from] std::io::Error),
 }
 
 /// Added backend implementations must return the actually confined launch command,
 /// not merely assert that some sandbox is available.
-pub trait ClaudeIsolation: Send + Sync {
+pub trait WorkerIsolation: Send + Sync {
     fn verified_command(
         &self,
         worker: &Path,
@@ -111,7 +120,19 @@ pub trait ClaudeIsolation: Send + Sync {
         worker: &Path,
         args: &[OsString],
         roots: &[PathBuf],
-        _config: &Path,
+        config: &Path,
+        mcp_url: &str,
+    ) -> Result<(PathBuf, Vec<OsString>), Error> {
+        self.verified_worker_command_for(Vendor::Claude, worker, args, roots, Some(config), mcp_url)
+    }
+
+    fn verified_worker_command_for(
+        &self,
+        _vendor: Vendor,
+        worker: &Path,
+        args: &[OsString],
+        roots: &[PathBuf],
+        _config: Option<&Path>,
         _mcp_url: &str,
     ) -> Result<(PathBuf, Vec<OsString>), Error> {
         self.verified_command(worker, args, roots)
@@ -457,4 +478,28 @@ pub fn claude_auth_environment() -> Vec<(OsString, OsString)> {
 fn push_option(args: &mut Vec<OsString>, flag: &str, value: impl AsRef<OsStr>) {
     args.push(flag.into());
     args.push(value.as_ref().to_owned());
+}
+
+/// Creates `<staging>/polyclave-tmp` and sets `TMPDIR`, `TMP`, `TEMP` (plus any
+/// extra vendor temp vars) in `env` so worker temp files stay inside staging.
+pub(crate) fn apply_staging_temp_env(
+    staging: &Path,
+    env: &mut Vec<(OsString, OsString)>,
+    extra_keys: &[&str],
+) -> Result<(), Error> {
+    let temp = staging.join("polyclave-tmp");
+    private_dir(&temp)?;
+    env.retain(|(key, _)| {
+        key != "TMPDIR"
+            && key != "TMP"
+            && key != "TEMP"
+            && !extra_keys.iter().any(|extra| key == *extra)
+    });
+    for key in ["TMPDIR", "TMP", "TEMP"]
+        .into_iter()
+        .chain(extra_keys.iter().copied())
+    {
+        env.push((key.into(), temp.as_os_str().to_owned()));
+    }
+    Ok(())
 }
