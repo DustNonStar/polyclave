@@ -2106,4 +2106,33 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
     assert!(metadata_for(claude_profile, &state.join("worktrees")));
     assert!(claude_profile.contains(&keychain));
     assert!(!claude_profile.contains("network-bind"));
+    assert!(!claude_profile.contains("pseudo-tty"));
+
+    // agy and dsh run shell tools through a pseudo-terminal they allocate
+    // themselves; other sessions' terminals stay out of reach.
+    for (name, cmd) in [("agy", &agy), ("dsh", &dsh)] {
+        let profile = cmd.args[1].to_str().unwrap();
+        assert!(profile.contains("(allow pseudo-tty)"), "{name}");
+        assert!(
+            profile.contains("(extension \"com.apple.sandbox.pty\")"),
+            "{name}: tty access must be scoped to its own ptys"
+        );
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                profile,
+                "/usr/bin/script",
+                "-q",
+                "/dev/null",
+                "/bin/echo",
+                "pty-ok",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("pty-ok"),
+            "{name}: cannot open its own pty: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

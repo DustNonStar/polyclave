@@ -83,3 +83,9 @@ Facts (lead, 2026-12-02, Task D live check): a PR Gate with reviewer `dsh` / `de
 Do:
 1. In `check_available` and `resolve_provider` (pass the requested model through; `ReviewWorktreeRequest` already carries it): use a vendor's API profile only when the requested model is listed in that profile's `models_json`; otherwise use the vendor's CLI reviewer when it resolves; else `Error::Credential` as today.
 2. Tests: a `deepseek-api`-style profile registered and reviewer `dsh` with model `default` → the CLI path is chosen (`check_available` succeeds when a fake `dsh` resolves; `resolve_provider` returns the one-shot CLI provider); with model `deepseek-flash` → the API profile is chosen. The existing agy API-profile assertion (profile models `["m1"]`, spec model `m1`) must keep passing unchanged.
+
+## Task D6 — Let confined agy and dsh Workers use their own pseudo-terminal
+
+Commit `fix(os): let confined agy and dsh workers use their own pty`.
+
+Facts (lead, 2026-12-02): the D5 agy Worker (Run `r306843cf`) committed its change but could not run any shell command (`run_command failed to create PTY: operation not permitted`), so it could not run the gates. Reproduced with the agy profile: `script` fails with `openpty: Operation not permitted`. Allowing `pseudo-tty`, `/dev/ptmx`, and `/dev/ttys*` only with the `com.apple.sandbox.pty` extension (terminals the sandboxed process allocates) makes `script` work, while writing to another session's terminal (`/dev/ttys000`) stays denied. Written by the lead, because agy Workers cannot run commands until this lands.

@@ -287,6 +287,16 @@ impl MacosSeatbeltIsolation {
         } else {
             ""
         };
+        // agy and dsh run shell commands through a pseudo-terminal. Allow only
+        // terminals the sandboxed process allocates itself (the pty extension),
+        // never another session's /dev/ttys*.
+        let pty = if matches!(vendor, Vendor::Agy | Vendor::Dsh) {
+            "(allow pseudo-tty)\n\
+             (allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n\
+             (allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n"
+        } else {
+            ""
+        };
         let loopback = if loopback_rules.is_empty() {
             String::new()
         } else {
@@ -319,6 +329,7 @@ impl MacosSeatbeltIsolation {
              (allow file-read-metadata {state_metadata})\n\
              (deny file-read* {sensitive_reads})\n\
              {agy_loopback}\
+             {pty}\
              (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") {write_roots})\n\
              (allow network-outbound{loopback}{proxies}\n\
                   (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
