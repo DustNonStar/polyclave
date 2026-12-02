@@ -1861,3 +1861,104 @@ fn worker_permission_policy_rejects_outside_worktree_edits_and_allows_inside_and
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn bridge_reports_denied_tool_calls_when_turn_ends_without_text() {
+    use polyclave_adapters::acp::run_bridge;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let worktree = root.join("worktree");
+    let outside = root.join("outside.txt");
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let fake = root.join("agy");
+    std::fs::write(
+        &fake,
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+prompt_id = None
+prompt_text = ""
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "s-deny"}})
+    elif method == "session/prompt":
+        prompt_id = m["id"]
+        prompt_text = m["params"]["prompt"][0]["text"]
+        outside_path = prompt_text.split(" ", 1)[1]
+        send({"jsonrpc": "2.0", "id": 101, "method": "session/request_permission", "params": {
+            "options": [{"kind": "reject_once", "optionId": "deny"}, {"kind": "allow_once", "optionId": "allow"}],
+            "toolCall": {"toolCallId": "e1", "kind": "edit", "title": "write_file", "locations": [{"path": outside_path}]}
+        }})
+    elif m.get("id") == 101:
+        assert m["result"]["outcome"]["optionId"] == "deny"
+        if prompt_text.startswith("with-reply "):
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-deny", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Blocked by host."}}}})
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let opts = BridgeOptions {
+        agy: fake,
+        gemini_dir: root.join("home"),
+        cwd: worktree,
+        add_dirs: vec![],
+        model: None,
+        resume: None,
+        mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+        permission_policy: PermissionPolicy::Worker,
+        strict_resume: false,
+    };
+
+    let mut silent_out = Vec::new();
+    let silent_code = run_bridge(
+        &opts,
+        &format!("silent {}", outside.display()),
+        Some("tok"),
+        &mut silent_out,
+    );
+    assert_eq!(silent_code, 0);
+    let silent_lines: Vec<serde_json::Value> = String::from_utf8(silent_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(silent_lines.len(), 3, "{silent_lines:?}");
+    assert_eq!(silent_lines[0]["event"], "init");
+    assert_eq!(silent_lines[1]["event"], "text");
+    assert_eq!(
+        silent_lines[1]["text"],
+        "Polyclave denied: write_file (edit). The agent ended its turn without a reply."
+    );
+    assert_eq!(silent_lines[2]["event"], "result");
+    assert_eq!(silent_lines[2]["result"]["status"], "SUCCESS");
+
+    let mut reply_out = Vec::new();
+    let reply_code = run_bridge(
+        &opts,
+        &format!("with-reply {}", outside.display()),
+        Some("tok"),
+        &mut reply_out,
+    );
+    assert_eq!(reply_code, 0);
+    let reply_lines: Vec<serde_json::Value> = String::from_utf8(reply_out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(reply_lines.len(), 3, "{reply_lines:?}");
+    assert_eq!(reply_lines[1]["event"], "text");
+    assert_eq!(reply_lines[1]["text"], "Blocked by host.");
+    assert_eq!(reply_lines[2]["event"], "result");
+    assert_eq!(reply_lines[2]["result"]["status"], "SUCCESS");
+}

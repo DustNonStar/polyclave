@@ -345,6 +345,44 @@ fn reject_once_or_cancel(params: &Value) -> Value {
     select_option_by_kind_or_cancel(params, "reject_once")
 }
 
+fn is_denied_permission_answer(params: &Value, answer: &Value) -> bool {
+    let outcome = &answer["outcome"];
+    match outcome["outcome"].as_str() {
+        Some("cancelled") => true,
+        Some("selected") => {
+            let Some(option_id) = outcome["optionId"].as_str() else {
+                return false;
+            };
+            params["options"]
+                .as_array()
+                .and_then(|opts| {
+                    opts.iter()
+                        .find(|o| o["optionId"].as_str() == Some(option_id))
+                })
+                .and_then(|o| o["kind"].as_str())
+                .is_some_and(|kind| kind.starts_with("reject"))
+        }
+        _ => false,
+    }
+}
+
+fn format_denied_tool_call(params: &Value) -> String {
+    let tool_call = &params["toolCall"];
+    let title = tool_call["title"]
+        .as_str()
+        .or_else(|| tool_call["name"].as_str())
+        .or_else(|| tool_call["toolName"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tool call");
+    let kind = tool_call["kind"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    format!("{title} ({kind})")
+}
+
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -923,6 +961,8 @@ struct Session {
     next_id: u64,
     permission_policy: PermissionPolicy,
     worktree: PathBuf,
+    denied_tools: Vec<String>,
+    emitted_agent_text: bool,
     token: Option<String>,
     text_redactor: StreamRedactor,
     thought_redactor: StreamRedactor,
@@ -1050,6 +1090,7 @@ impl Session {
                     if print_updates {
                         let text_tail = self.text_redactor.flush();
                         if !text_tail.is_empty() {
+                            self.emitted_agent_text = true;
                             emit(
                                 out,
                                 &json!({"event": "text", "text": text_tail}),
@@ -1069,7 +1110,19 @@ impl Session {
                 }
                 (Some(request_id), Some(request)) => {
                     let reply = if request == "session/request_permission" {
-                        json!({"jsonrpc": "2.0", "id": request_id, "result": permission_answer_for_worktree(&message["params"], self.permission_policy, Some(&self.worktree))})
+                        let answer = permission_answer_for_worktree(
+                            &message["params"],
+                            self.permission_policy,
+                            Some(&self.worktree),
+                        );
+                        if print_updates && is_denied_permission_answer(&message["params"], &answer)
+                        {
+                            let label = format_denied_tool_call(&message["params"]);
+                            if !self.denied_tools.contains(&label) {
+                                self.denied_tools.push(label);
+                            }
+                        }
+                        json!({"jsonrpc": "2.0", "id": request_id, "result": answer})
                     } else {
                         json!({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "not supported by the Polyclave host"}})
                     };
@@ -1083,6 +1136,7 @@ impl Session {
                             Some("agent_message_chunk") => {
                                 let clean = self.text_redactor.push(text);
                                 if !clean.is_empty() {
+                                    self.emitted_agent_text = true;
                                     emit(
                                         out,
                                         &json!({"event": "text", "text": clean}),
@@ -1234,6 +1288,8 @@ fn spawn_with_control(
         next_id: 0,
         permission_policy: effective_policy,
         worktree: opts.cwd.clone(),
+        denied_tools: Vec::new(),
+        emitted_agent_text: false,
         token: token.filter(|t| !t.is_empty()).map(str::to_owned),
         text_redactor: StreamRedactor::new(token),
         thought_redactor: StreamRedactor::new(token),
@@ -1329,7 +1385,22 @@ fn drive_with_control(
         out,
     )?;
     match done["stopReason"].as_str() {
-        Some("end_turn") => Ok(()),
+        Some("end_turn") => {
+            if !session.emitted_agent_text && !session.denied_tools.is_empty() {
+                let denied = session.denied_tools.join(", ");
+                emit(
+                    out,
+                    &json!({
+                        "event": "text",
+                        "text": format!(
+                            "Polyclave denied: {denied}. The agent ended its turn without a reply."
+                        )
+                    }),
+                    token,
+                );
+            }
+            Ok(())
+        }
         Some(other) => Err(BridgeError::Other(format!("agy stopped: {other}"))),
         None => Err(BridgeError::Other("agy returned no stop reason".to_owned())),
     }
