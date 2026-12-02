@@ -399,25 +399,27 @@ impl HubModelProvider for OneShotCliModelProvider {
             }
             // The overlay and the child slot belong to this side of the call, so
             // cancelling the future can take both of them down.
-            let patch_path = match polyclave_adapters::dsh_model_override(Some(&model)) {
-                Some(model) if vendor == Vendor::Dsh => {
-                    let yaml = polyclave_adapters::render_dsh_patch_yaml(None, Some(model))
-                        .map_err(|_| Error::Profile)?;
-                    // `prepare_isolated_home` lays homes out as
-                    // `<state>/isolated-homes/<vendor>`; private per-run files
-                    // belong in `<state>/tmp`.
-                    let dir = isolated_home
-                        .parent()
-                        .and_then(FsPath::parent)
-                        .ok_or(Error::NotStarted)?
-                        .join("tmp");
-                    ensure_private(&dir)?;
-                    let path = dir.join(format!("dsh-oneshot-{}.yml", uuid::Uuid::new_v4()));
-                    polyclave_os::write_private_file(&path, yaml.as_bytes())
-                        .map_err(|_| Error::NotStarted)?;
-                    Some(path)
-                }
-                _ => None,
+            let patch_path = if vendor == Vendor::Dsh {
+                let yaml = polyclave_adapters::render_dsh_patch_yaml(
+                    None,
+                    polyclave_adapters::dsh_model_override(Some(&model)),
+                )
+                .map_err(|_| Error::Profile)?;
+                // `prepare_isolated_home` lays homes out as
+                // `<state>/isolated-homes/<vendor>`; private per-run files
+                // belong in `<state>/tmp`.
+                let dir = isolated_home
+                    .parent()
+                    .and_then(FsPath::parent)
+                    .ok_or(Error::NotStarted)?
+                    .join("tmp");
+                ensure_private(&dir)?;
+                let path = dir.join(format!("dsh-oneshot-{}.yml", uuid::Uuid::new_v4()));
+                polyclave_os::write_private_file(&path, yaml.as_bytes())
+                    .map_err(|_| Error::NotStarted)?;
+                Some(path)
+            } else {
+                None
             };
             let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> = Default::default();
             let guard = KillReviewOnDrop {
@@ -614,6 +616,10 @@ fn one_shot_cli_args_with_patch(
         Vendor::Dsh => {
             args.push("--profile".into());
             args.push("headless".into());
+            if let Some(user_patch) = polyclave_adapters::dsh_user_headless_patch() {
+                args.push("--patch".into());
+                args.push(user_patch.into_os_string());
+            }
             if let Some(patch) = patch_path {
                 args.push("--patch".into());
                 args.push(patch.as_os_str().to_owned());
@@ -3410,8 +3416,16 @@ for line in sys.stdin:
 echo "$*" >> "{args_log}"
 echo "DSH_PERMISSION_MODE=$DSH_PERMISSION_MODE" >> "{args_log}"
 echo "HAS_TOKEN=${{POLYCLAVE_MCP_TOKEN:-none}}" >> "{args_log}"
-if [ "$3" = "--patch" ] && [ -f "$4" ]; then
-  cat "$4" > "{patch_capture}"
+last_patch=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--patch" ]; then
+    last_patch="$arg"
+  fi
+  prev="$arg"
+done
+if [ -n "$last_patch" ] && [ -f "$last_patch" ]; then
+  cat "$last_patch" > "{patch_capture}"
 fi
 echo '{{"type":"thinking","text":"dsh thoughts"}}'
 echo '{{"type":"text","text":"{{\"verdict\":\"approve\",\"comments\":\"dsh ok\"}}"}}'
@@ -3461,20 +3475,66 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"
             assert!(recorded.contains("HAS_TOKEN=none"));
 
             let captured = std::fs::read_to_string(&patch_capture).unwrap();
+            assert!(captured.contains("- id: credentials\n  disabled: false\n"));
             assert!(captured.contains("id: agent-default-model"));
             assert!(captured.contains("provider: deepseek-official"));
             assert!(captured.contains("model: \"deepseek-reasoner\""));
             assert!(!captured.contains("mcp-polyclave"));
         }
 
-        // Default model runs without `--patch`.
+        // Default model still passes the credentials-only overlay (no agent-default-model).
+        let (tx, _) = broadcast::channel(16);
+        provider
+            .complete(
+                HubRequest {
+                    model: "default".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        assert!(tmp.read_dir().unwrap().next().is_none());
+        #[cfg(unix)]
+        {
+            let captured = std::fs::read_to_string(&patch_capture).unwrap();
+            assert!(captured.contains("- id: credentials\n  disabled: false\n"));
+            assert!(!captured.contains("agent-default-model"));
+            assert!(!captured.contains("mcp-polyclave"));
+        }
+
+        // Provider-qualified model splits on the first '/'.
+        let (tx, _) = broadcast::channel(16);
+        provider
+            .complete(
+                HubRequest {
+                    model: "nvidia/z-ai/glm-5.3-flash".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        assert!(tmp.read_dir().unwrap().next().is_none());
+        #[cfg(unix)]
+        {
+            let captured = std::fs::read_to_string(&patch_capture).unwrap();
+            assert!(captured.contains("- id: credentials\n  disabled: false\n"));
+            assert!(captured.contains("provider: nvidia\n"));
+            assert!(captured.contains("model: \"z-ai/glm-5.3-flash\"\n"));
+        }
+
         let default_args = one_shot_cli_args(Vendor::Dsh, "default", None).unwrap();
         let default_strs: Vec<_> = default_args.iter().map(|s| s.to_str().unwrap()).collect();
+        let json_idx = default_strs.iter().position(|a| *a == "--json").unwrap();
+        assert_eq!(&default_strs[..2], ["--profile", "headless"]);
         assert_eq!(
-            default_strs,
+            &default_strs[json_idx..],
             [
-                "--profile",
-                "headless",
                 "--json",
                 "--permission-mode",
                 "read-only",

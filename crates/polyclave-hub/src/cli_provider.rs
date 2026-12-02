@@ -175,9 +175,12 @@ fn args_with_effort(
             a
         }
         Vendor::Dsh => {
-            let mut a = vec![
-                "--profile".into(),
-                "headless".into(),
+            let mut a = vec!["--profile".into(), "headless".into()];
+            if let Some(user_patch) = polyclave_adapters::dsh_user_headless_patch() {
+                a.push("--patch".into());
+                a.push(user_patch.into_os_string());
+            }
+            a.extend([
                 "--patch".into(),
                 config.into(),
                 "--json".into(),
@@ -185,7 +188,7 @@ fn args_with_effort(
                 "read-only".into(),
                 "--approval-policy".into(),
                 "never".into(),
-            ];
+            ]);
             if let Some(t) = thread {
                 a.extend(["--session-id".into(), t.into()]);
             }
@@ -1139,11 +1142,11 @@ mod tests {
         assert_eq!(dsh.last().unwrap(), "-");
 
         let dsh_strs: Vec<_> = dsh.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(&dsh_strs[..3], ["--profile", "headless", "--patch"]);
+        let json_idx = dsh_strs.iter().position(|a| *a == "--json").unwrap();
         assert_eq!(
-            &dsh_strs[..9],
+            &dsh_strs[json_idx - 2..json_idx + 5],
             [
-                "--profile",
-                "headless",
                 "--patch",
                 "unused.json",
                 "--json",

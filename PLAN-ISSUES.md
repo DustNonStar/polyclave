@@ -44,6 +44,38 @@ Per `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a-taskd-fixes.md` Hard
 5. **User decision (2026-12-01):** option B, recorded as spec decision 20. Probe whether dsh's provider config accepts an inline key; if it does, the host writes the key from its own keychain into the private `0600` overlay with the MCP bearer's lifecycle. If it does not, return to the user.
 6. **Probe result and revised decision (2026-12-01).** The overlay cannot carry a key: the provider config only names a credential reference (`apiKeyEnv`), resolved by dsh's `credentials` plugin, which the `headless` profile disables, or by the process environment and `.env` files. Verified instead: linking `~/.dsh/.credentials.yaml` into the isolated home and re-enabling the `credentials` plugin in the overlay authenticates headless dsh with the user's own login, and passing the user's `~/.dsh/profiles/headless/cordis.patch.yml` as an extra `--patch` layer makes the user's other configured providers available (DeepSeek official and NVIDIA verified). The user chose this, consistent with codex, claude and agy, which already link their login files. Spec decision 20 was rewritten accordingly, and spec decision 19 now also puts dsh Workers under the host Seatbelt profile.
 
+## [detail, resolved] 2026-12-01 batch 6A Task D3 — authorized `dsh` test assertion updates
+
+Hard rule 2(a) and 2(b) of `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a-taskd-fixes.md` authorize updating existing tests where they assert the dsh isolated-home file list, `--patch` argument list, or overlay contents:
+
+- `prepare_isolated_home_links_only_credentials_and_skills_for_agy_and_dsh` (`crates/polyclave-adapters/tests/worker.rs:680-699`):
+  - **Old:** wrote only `credentials.json` and `config.toml` into `user-dsh` and asserted `dsh_iso.join("credentials.json").exists()`.
+  - **New:** also writes `.credentials.yaml` into `user-dsh` and asserts `dsh_iso.join(".credentials.yaml")` exists as a symlink while `auth.json` is not created.
+- `worker_reasoning_effort_preserves_existing_arguments` (`crates/polyclave-adapters/tests/worker.rs:60-69`):
+  - **Old:** asserted `dsh_custom_strs[3] == patch_path` (assuming exactly one `--patch`).
+  - **New:** asserts `&dsh_custom_strs[json_idx - 2..json_idx] == ["--patch", patch_path]` (allowing an optional preceding `--patch <user>`) and asserts `patch_yaml.contains("- id: credentials\n  disabled: false\n")`.
+- `dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused` (`crates/polyclave-adapters/tests/worker.rs:902-910`):
+  - **Old:** asserted `&model_strs[..4] == ["--profile", "headless", "--patch", tmp_dsh_patch_path]`.
+  - **New:** asserts `&model_strs[..3] == ["--profile", "headless", "--patch"]` and `&model_strs[json_idx - 2..json_idx] == ["--patch", tmp_dsh_patch_path]`.
+- `dsh_worker_normalizes_blank_and_default_models_to_no_model_entry` (`crates/polyclave-adapters/tests/worker.rs:1428-1434`):
+  - **Old:** asserted `!body.contains("agent-default-model")` and `body.contains("- insert:\n    - id: mcp-polyclave")`.
+  - **New:** also asserts `body.contains("- id: credentials\n  disabled: false\n")`.
+- `dsh_patch_yaml_escapes_special_chars_and_rejects_control_chars` (`crates/polyclave-adapters/tests/worker.rs:1448-1479`):
+  - **Old:** asserted `render_dsh_patch_yaml(None, None)` returned `Err(Error::Invalid)`.
+  - **New:** asserts `render_dsh_patch_yaml(None, None).unwrap() == "- id: credentials\n  disabled: false\n"`, and asserts `model_only` and `mcp_only` also contain `- id: credentials\n  disabled: false\n`.
+- `dsh_worker_end_to_end_stages_and_submits_with_strict_fake` (`crates/polyclave-core/tests/worker.rs:1301-1324`):
+  - **Old:** fake script required `patch_path = argv[3]` and `rest = argv[4:]`.
+  - **New:** fake script consumes 1 or 2 `--patch <path>` pairs (taking the last as `patch_path`), sets `rest = argv[idx:]`, and asserts `"- id: credentials\n  disabled: false\n" in patch_text`.
+- `cli_hub_args_match_expected_flags` (`crates/polyclave-hub/src/cli_provider.rs:1144-1158`):
+  - **Old:** asserted `&dsh_strs[..9] == ["--profile", "headless", "--patch", "unused.json", "--json", "--permission-mode", "read-only", "--approval-policy", "never"]`.
+  - **New:** asserts `&dsh_strs[..3] == ["--profile", "headless", "--patch"]` and `&dsh_strs[json_idx - 2..json_idx + 5] == ["--patch", "unused.json", "--json", "--permission-mode", "read-only", "--approval-policy", "never"]`.
+- `dsh_supervised_cli_hub_runs_read_only_with_mcp_overlay_and_real_jsonl` (`bins/polyclaved/tests/dsh_hub.rs:102-125`):
+  - **Old:** fake script required `patch_path = argv[3]` and `rest = argv[4:]`.
+  - **New:** fake script consumes 1 or 2 `--patch <path>` pairs (taking the last as `patch_path`), sets `rest = argv[idx:]`, and asserts `"- id: credentials\n  disabled: false\n" in patch_text`.
+- `one_shot_cli_provider_dsh_uses_read_only_and_model_only_patch` (`bins/polyclaved/src/hub_api.rs:3413-3530`):
+  - **Old:** shell fake captured `$4` when `$3 == "--patch"`, and asserted `one_shot_cli_args(Vendor::Dsh, "default", None)` had no `--patch`.
+  - **New:** shell fake captures the last `--patch` argument, asserts `- id: credentials\n  disabled: false\n` on `"deepseek-reasoner"`, `"default"`, and `"nvidia/z-ai/glm-5.3-flash"` runs, and asserts `default_args` has `["--profile", "headless"]` before any optional user `--patch` and `["--json", "--permission-mode", "read-only", "--approval-policy", "never", "-"]` from `--json` onward.
+
 ## [detail, resolved] 2026-12-01 batch 6A — merging Task B1 (`dsh`) onto Task A (`agy`)
 
 1. **What happened.** Task B1 was written against the `main` before Task A. Both wire a new vendor into the same reviewer, Hub, store and test code, so `git merge dot/batch6a-dsh` onto the Task A head conflicted in `PLAN-ISSUES.md`, `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `crates/polyclave-adapters/tests/worker.rs`, `crates/polyclave-hub/src/cli_provider.rs` and `crates/polyclave-store/src/hub.rs`. The lead resolved them (the user asked the lead to do the merge).

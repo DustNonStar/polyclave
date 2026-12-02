@@ -101,8 +101,13 @@ import json, os, stat, sys
 
 argv = sys.argv[1:]
 assert argv[:3] == ["--profile", "headless", "--patch"], argv
-patch_path = argv[3]
-rest = argv[4:]
+idx = 2
+patch_path = None
+while idx < len(argv) and argv[idx] == "--patch":
+    patch_path = argv[idx + 1]
+    idx += 2
+assert patch_path is not None, argv
+rest = argv[idx:]
 assert rest[:5] == ["--json", "--permission-mode", "read-only", "--approval-policy", "never"], rest
 assert rest[-1] == "-", rest
 assert "--model" not in argv, argv
@@ -114,6 +119,7 @@ assert os.getcwd() == {scratch:?}, (os.getcwd(), {scratch:?})
 assert stat.S_IMODE(os.stat(patch_path).st_mode) == 0o600
 
 patch_text = open(patch_path, "r", encoding="utf-8").read()
+assert "- id: credentials\n  disabled: false\n" in patch_text, patch_text
 assert "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: \"deepseek-reasoner\"" in patch_text, patch_text
 assert "- insert:\n    - id: mcp-polyclave" in patch_text, patch_text
 assert "url: \"http://127.0.0.1:4310/mcp\"" in patch_text, patch_text

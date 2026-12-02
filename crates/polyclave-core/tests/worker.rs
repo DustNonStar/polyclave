@@ -1300,9 +1300,14 @@ import json, os, re, stat, sys, urllib.request
 
 argv = sys.argv[1:]
 assert argv[:3] == ["--profile", "headless", "--patch"], argv
-patch_path = argv[3]
+idx = 2
+patch_path = None
+while idx < len(argv) and argv[idx] == "--patch":
+    patch_path = argv[idx + 1]
+    idx += 2
+assert patch_path is not None, argv
 assert "--model" not in argv, argv
-rest = argv[4:]
+rest = argv[idx:]
 assert rest[:5] == ["--json", "--permission-mode", "workspace-write", "--approval-policy", "never"], rest
 assert rest[-1] == "-", rest
 assert "--add-dir" in rest, rest
@@ -1313,6 +1318,7 @@ assert os.environ.get("DSH_HOME", "").endswith("isolated-homes/dsh"), os.environ
 assert stat.S_IMODE(os.stat(patch_path).st_mode) == 0o600
 
 patch_text = open(patch_path, "r", encoding="utf-8").read()
+assert "- id: credentials\n  disabled: false\n" in patch_text, patch_text
 assert "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: \"deepseek-reasoner\"" in patch_text, patch_text
 assert "- insert:\n    - id: mcp-polyclave\n      name: '@deepseek-ai/dsh-mcp-client'" in patch_text, patch_text
 
