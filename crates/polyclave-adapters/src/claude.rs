@@ -1,7 +1,6 @@
 use crate::{
     apply_staging_temp_env, base_environment, claude_secure_storage_dir, prepare_isolated_home,
-    push_option, roots, tmp_config_path, vendor_capabilities, Error, WorkerCommand, WorkerContext,
-    WorkerIsolation,
+    push_option, roots, tmp_config_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{
     canonical_real_path, create_private_dir, resolve_cli_binary, write_private_file,
@@ -73,7 +72,7 @@ impl MacosSeatbeltIsolation {
     fn isolated_home_for(&self, vendor: Vendor) -> PathBuf {
         self.state_dir
             .join("isolated-homes")
-            .join(vendor_capabilities(vendor).cli_name)
+            .join(crate::vendor_capabilities(vendor).cli_name)
     }
 
     fn parse_host_port(raw: &str) -> Option<(String, u16)> {
