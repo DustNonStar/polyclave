@@ -1613,7 +1613,9 @@ print(json.dumps({"type": "final", "sessionId": "dsh-scratch-1", "reason": {"kin
         .schedule(&admitted.id, TurnMode::Start, "write scratch".into())
         .unwrap();
     let settled = finished(job).await;
-    assert_eq!(settled.status, RunStatus::Interrupted);
+    // The fake runs to completion without submitting, so the Run ends Failed
+    // after its corrections; every turn must still remove its own files.
+    assert_eq!(settled.status, RunStatus::Failed);
 
     let leftovers: Vec<String> = std::fs::read_dir(f._temp.path().join("state/tmp"))
         .unwrap()
