@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(crate) struct ManagedChild {
@@ -38,12 +38,18 @@ impl ManagedChild {
             })
     }
 
-    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.as_mut().and_then(|c| c.stdin.take())
+    pub(crate) fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.child
+            .as_mut()
+            .and_then(|c| c.stdin.take())
+            .map(|s| Box::new(s) as Box<dyn Write + Send>)
     }
 
-    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.as_mut().and_then(|c| c.stdout.take())
+    pub(crate) fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+        self.child
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .map(|s| Box::new(s) as Box<dyn Read + Send>)
     }
 
     pub(crate) fn kill_tree(&mut self) {
@@ -518,7 +524,10 @@ mod managed_child_tests {
     use super::*;
 
     fn pid_alive(pid: i32) -> bool {
-        unsafe { libc::kill(pid, 0) == 0 }
+        u32::try_from(pid)
+            .ok()
+            .and_then(|p| process_identity(p).ok().flatten())
+            .is_some()
     }
 
     struct KillOnDrop(Vec<i32>);

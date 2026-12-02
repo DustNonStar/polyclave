@@ -2,13 +2,13 @@ use super::{wrapper_arguments, Pipes, ProcessIdentity, SpawnSpec};
 use std::collections::BTreeMap;
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{
@@ -49,33 +49,148 @@ fn ok(rc: i32) -> io::Result<()> {
 }
 
 pub(crate) struct ManagedChild {
-    child: Option<Child>,
+    child: Option<OwnedHandle>,
     job: Option<OwnedHandle>,
+    stdin: Option<File>,
+    stdout: Option<File>,
+}
+
+fn inheritable_stderr() -> io::Result<OwnedHandle> {
+    let current = std::io::stderr().as_raw_handle();
+    if !current.is_null() && current != INVALID_HANDLE_VALUE {
+        let process = unsafe { GetCurrentProcess() };
+        let mut dup = null_mut();
+        if ok(unsafe {
+            DuplicateHandle(
+                process,
+                current,
+                process,
+                &mut dup,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            )
+        })
+        .is_ok()
+        {
+            return owned(dup);
+        }
+    }
+    let nul = File::options().write(true).open("NUL")?;
+    inheritable_handle(&nul)
+}
+
+fn is_windows_batch_script(program: &OsStr) -> bool {
+    Path::new(program)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn build_command_line(command: &Command) -> io::Result<Vec<u16>> {
+    let mut line = Vec::new();
+    let program = command.get_program();
+    if is_windows_batch_script(program) {
+        let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+        quote(&comspec, &mut line)?;
+        for flag in ["/d", "/s", "/c"] {
+            line.push(b' ' as u16);
+            line.extend(OsStr::new(flag).encode_wide());
+        }
+        line.push(b' ' as u16);
+        line.push(b'"' as u16);
+        quote(program, &mut line)?;
+        for arg in command.get_args() {
+            line.push(b' ' as u16);
+            quote(arg, &mut line)?;
+        }
+        line.push(b'"' as u16);
+    } else {
+        quote(program, &mut line)?;
+        for arg in command.get_args() {
+            line.push(b' ' as u16);
+            quote(arg, &mut line)?;
+        }
+    }
+    line.push(0);
+    Ok(line)
+}
+
+fn command_environment_block(command: &Command) -> io::Result<Vec<u16>> {
+    let mut pairs: BTreeMap<_, _> = std::env::vars_os()
+        .map(|(key, value)| (key.to_string_lossy().to_uppercase(), (key, value)))
+        .collect();
+    for (key, value) in command.get_envs() {
+        let folded = key.to_string_lossy().to_uppercase();
+        if let Some(value) = value {
+            pairs.insert(folded, (key.to_owned(), value.to_owned()));
+        } else {
+            pairs.remove(&folded);
+        }
+    }
+    environment_block(pairs.values().map(|(k, v)| (k.as_os_str(), v.as_os_str())))
 }
 
 impl ManagedChild {
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+        let (stdin_child, stdin_host) = pipe(true)?;
+        let (stdout_host, stdout_child) = pipe(false)?;
+        let stderr_child = inheritable_stderr()?;
+        let handles = [raw(&stdin_child), raw(&stdout_child), raw(&stderr_child)];
+        let mut attrs = Attributes::new(&handles)?;
+        let mut si: STARTUPINFOEXW = unsafe { zeroed() };
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        [
+            si.StartupInfo.hStdInput,
+            si.StartupInfo.hStdOutput,
+            si.StartupInfo.hStdError,
+        ] = handles;
+        si.lpAttributeList = attrs.ptr();
+
+        let mut line = build_command_line(command)?;
+        let env = command_environment_block(command)?;
+        let cwd = command.get_current_dir().map(|dir| w(dir.as_os_str()));
         let job = kill_on_close_job()?;
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-        if let Err(err) = ok(unsafe { AssignProcessToJobObject(raw(&job), child.as_raw_handle()) })
-        {
-            if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == WAIT_SIGNALED {
-                return Ok(Self {
-                    child: Some(child),
-                    job: None,
-                });
+
+        // Start suspended so no child instruction or descendant spawn can run
+        // before the process is assigned to the Job Object.
+        let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+        ok(unsafe {
+            CreateProcessW(
+                null(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                env.as_ptr().cast(),
+                cwd.as_ref().map_or(null(), |dir| dir.as_ptr()),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        })?;
+        let child = owned(pi.hProcess)?;
+        let thread = owned(pi.hThread)?;
+        let launch = (|| {
+            ok(unsafe { AssignProcessToJobObject(raw(&job), raw(&child)) })?;
+            if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
+                return Err(io::Error::last_os_error());
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            Ok(())
+        })();
+        if let Err(err) = launch {
+            unsafe {
+                TerminateProcess(raw(&child), 125);
+                WaitForSingleObject(raw(&child), 2000);
+            }
             return Err(err);
         }
         Ok(Self {
             child: Some(child),
             job: Some(job),
+            stdin: Some(File::from(stdin_host)),
+            stdout: Some(File::from(stdout_host)),
         })
     }
 
@@ -83,27 +198,33 @@ impl ManagedChild {
         Self::spawn(command)
     }
 
-    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.as_mut().and_then(|c| c.stdin.take())
+    pub(crate) fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.stdin
+            .take()
+            .map(|f| Box::new(f) as Box<dyn Write + Send>)
     }
 
-    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.as_mut().and_then(|c| c.stdout.take())
+    pub(crate) fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
+        self.stdout
+            .take()
+            .map(|f| Box::new(f) as Box<dyn Read + Send>)
     }
 
     pub(crate) fn kill_tree(&mut self) {
         if let Some(job) = self.job.as_ref() {
             let _ = ok(unsafe { TerminateJobObject(raw(job), 125) });
         }
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.kill();
+        if let Some(child) = self.child.as_ref() {
+            let _ = ok(unsafe { TerminateProcess(raw(child), 125) });
         }
     }
 
     pub(crate) fn kill_and_wait(&mut self) {
+        self.stdin.take();
+        self.stdout.take();
         self.kill_tree();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            let _ = unsafe { WaitForSingleObject(raw(&child), 2000) };
         }
         if let Some(job) = self.job.take() {
             let _ = ok(unsafe { TerminateJobObject(raw(&job), 125) });

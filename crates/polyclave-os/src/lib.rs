@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,12 +40,12 @@ impl ManagedChild {
     }
 
     /// Takes the child's stdin pipe handle.
-    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+    pub fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
         self.0.take_stdin()
     }
 
     /// Takes the child's stdout pipe handle.
-    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+    pub fn take_stdout(&mut self) -> Option<Box<dyn Read + Send>> {
         self.0.take_stdout()
     }
 

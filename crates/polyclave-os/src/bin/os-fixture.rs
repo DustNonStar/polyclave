@@ -60,6 +60,16 @@ fn main() {
             let _ = leaf.id();
             std::process::exit(0);
         }
+        "pipe-orphan" => {
+            // Spawn a descendant that directly inherits stdin and stdout, then exit
+            // immediately so the descendant retains both pipes without a parent.
+            let leaf = Command::new(std::env::current_exe().unwrap())
+                .arg("leaf")
+                .spawn()
+                .unwrap();
+            let _ = leaf.id();
+            std::process::exit(0);
+        }
         "leaf" => {
             #[cfg(unix)]
             unsafe {
