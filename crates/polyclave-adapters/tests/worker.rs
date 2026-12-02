@@ -2001,6 +2001,8 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
     }
     let sibling = state.join("tmp").join("mcp-turn-99.json");
     std::fs::write(&sibling, b"secret-mcp").unwrap();
+    let own = work.join("own.txt");
+    std::fs::write(&own, b"own").unwrap();
 
     let ctx = WorkerContext {
         executable: &fake_cli,
@@ -2059,6 +2061,11 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
                 .status
                 .success()
         };
+        // Positive control: the harness can read inside an allowed root.
+        assert!(
+            run(&["/bin/cat"], &own),
+            "{name}: cannot read its own worktree"
+        );
         assert!(run(&["/usr/bin/stat"], &state), "{name}: cannot stat state");
         assert!(!run(&["/bin/ls"], &state), "{name}: can list state");
         assert!(
@@ -2075,6 +2082,12 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
         !agy_profile.contains(&keychain),
         "agy must read its login keychain"
     );
+    assert!(agy_profile.contains("(subpath \"/Library/Keychains\")"));
+    assert!(agy_profile.contains("(subpath \"/System/Library/Keychains\")"));
+    // The metadata allowance comes after the state read denial, so it applies.
+    let deny_at = agy_profile.find("(deny file-read* (require-all").unwrap();
+    let meta_at = agy_profile.find("(allow file-read-metadata").unwrap();
+    assert!(meta_at > deny_at);
 
     let dsh_profile = dsh.args[1].to_str().unwrap();
     assert!(
@@ -2083,4 +2096,14 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
     );
     assert!(!dsh_profile.contains("network-bind"));
     assert!(!dsh_profile.contains("(remote tcp \"localhost:*\")"));
+
+    // Claude: the same metadata allowance, keychain still denied, no agy loopback.
+    let (_, claude_args) =
+        WorkerIsolation::verified_command(&iso, &fake_cli, &[], &[work.clone(), stage.clone()])
+            .unwrap();
+    let claude_profile = claude_args[1].to_str().unwrap();
+    assert!(metadata_for(claude_profile, &state));
+    assert!(metadata_for(claude_profile, &state.join("worktrees")));
+    assert!(claude_profile.contains(&keychain));
+    assert!(!claude_profile.contains("network-bind"));
 }

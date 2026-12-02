@@ -102,7 +102,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 用户原则：让已登录的 agent 干活，其进程必然能读到自己的登录凭据，这是所有同类工具共有的风险；Polyclave 按现有设计尽量收紧限制。
     - agy 与 dsh Worker 都与 Claude 一样运行在宿主 Seatbelt 配置中，只允许写入 worktree、该厂商的隔离 home 和 state 的 `tmp`（dsh 使用本机模型服务时允许访问本机回环端口）；`requires_external_isolation` 对 agy 与 dsh 设为 `true`，并由宿主据此执行：无法提供该隔离的主机拒绝派发这两家的 Worker。
     - 额外在 agy 的 ACP 权限回答中拒绝路径落在 worktree 之外的编辑类调用，作为纵深防御。
-    - 实测补充（2026-12-02）：agy 需读取用户登录钥匙串（其登录存于此）并在回环地址上监听与连接（其 language server 使用随机端口），因此 agy 的配置放行 `~/Library/Keychains` 读取与回环网络；所有受隔离厂商可读取 state 目录及其中间目录的元数据（不含内容与目录列表）。写入边界不变。
+    - 实测补充（2026-12-02）：agy 需读取用户登录钥匙串（其登录存于此）并在回环地址上监听与连接（其 language server 使用随机端口），因此 agy 的配置放行 `~/Library/Keychains` 读取与回环网络（任意回环端口，即 agy Worker 不受回环限制，可访问本机其他服务；已接受的风险）；所有受隔离厂商可读取 state 目录及其中间目录的元数据（不含内容与目录列表）。写入边界不变。
 20. **dsh 使用自己的登录与已配置的全部模型**（2026-12-01 用户决定；取代同日“经私有 overlay 传入 key”的方案，因实测 overlay 不接受内联 key）：
     - 与 codex、claude、agy 一致：把 dsh 的登录文件 `~/.dsh/.credentials.yaml` 链接进隔离 home，并在私有 `--patch` overlay 中重新启用 headless 关闭的 `credentials` 插件。Polyclave 不读取、不复制密钥内容。
     - 尽量支持用户在 dsh 中已配置的所有模型：把用户自己的 `~/.dsh/profiles/headless/cordis.patch.yml`（只含模型与提供商定义、key 名称，不含 key 值）作为额外一层 `--patch` 传给 dsh；模型选择改为“提供商 + 模型”两部分（模型 ID 本身可能含 `/`），写入 overlay 的 `agent-default-model`。
