@@ -27,6 +27,7 @@ mod tests {
             ReviewMode,
             ScmPolicy,
             ProtectedMode,
+            MergeMode,
             RepoScmSettingDto,
             RolePresetDto,
             ReviewPolicyDto,

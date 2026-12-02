@@ -2065,6 +2065,8 @@ fn repo_scm_settings_round_trip_and_delete() {
         repo_slug: "org/repo".into(),
         protected_mode: Some(ProtectedMode::DesignatedMerger),
         merger_login: Some("reviewer-1".into()),
+        merge_mode: None,
+        extra_sensitive_paths: vec![],
         updated_at: String::new(),
     };
     let saved = store.set_repo_scm_setting(dto).unwrap();
@@ -2092,6 +2094,25 @@ fn repo_scm_settings_round_trip_and_delete() {
 }
 
 #[test]
+fn repo_scm_merge_settings_survive_reopen() {
+    use polyclave_proto::{MergeMode, RepoScmSettingDto};
+    let (dir, store) = fixture();
+    let saved = store
+        .set_repo_scm_setting(RepoScmSettingDto {
+            repo_slug: "org/repo".into(),
+            protected_mode: None,
+            merger_login: None,
+            merge_mode: Some(MergeMode::ByRisk),
+            extra_sensitive_paths: vec!["private/".into()],
+            updated_at: String::new(),
+        })
+        .unwrap();
+    drop(store);
+    let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+    assert_eq!(store.get_repo_scm_setting("org/repo").unwrap(), Some(saved));
+}
+
+#[test]
 fn repo_scm_settings_match_case_insensitively() {
     use polyclave_proto::{ProtectedMode, RepoScmSettingDto};
     let (_dir, store) = fixture();
@@ -2099,6 +2120,8 @@ fn repo_scm_settings_match_case_insensitively() {
         repo_slug: slug.into(),
         protected_mode: Some(ProtectedMode::DesignatedMerger),
         merger_login: Some("merger".into()),
+        merge_mode: None,
+        extra_sensitive_paths: vec![],
         updated_at: String::new(),
     };
     store.set_repo_scm_setting(make("Org/Repo")).unwrap();
@@ -2117,6 +2140,8 @@ fn repo_scm_setting_refuses_an_unconfigured_or_inconsistent_mode() {
         repo_slug: "org/repo".into(),
         protected_mode: mode,
         merger_login: login.map(str::to_owned),
+        merge_mode: None,
+        extra_sensitive_paths: vec![],
         updated_at: String::new(),
     };
     assert!(store

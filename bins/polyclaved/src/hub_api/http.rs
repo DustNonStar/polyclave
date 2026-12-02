@@ -269,6 +269,16 @@ struct RepoScmBody {
     repo_slug: String,
     protected_mode: Option<polyclave_proto::ProtectedMode>,
     merger_login: Option<String>,
+    #[serde(default, deserialize_with = "present_value")]
+    merge_mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present_value")]
+    extra_sensitive_paths: Option<Option<Vec<String>>>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
 async fn save_repo_scm_setting(State(hub): State<Hub>, Json(body): Json<RepoScmBody>) -> Reply {
@@ -321,14 +331,59 @@ async fn save_repo_scm_setting(State(hub): State<Hub>, Json(body): Json<RepoScmB
             "merger_login is only for a designated merger",
         ));
     }
+    let merge_mode = match body.merge_mode {
+        Some(Some(ref mode)) => Some(Some(match mode.as_str() {
+            "human" => polyclave_proto::MergeMode::Human,
+            "direct" => polyclave_proto::MergeMode::Direct,
+            "by_risk" => polyclave_proto::MergeMode::ByRisk,
+            _ => {
+                return Err(HttpError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "unknown merge_mode; choose human, direct, or by_risk",
+                ))
+            }
+        })),
+        Some(None) => Some(None),
+        None => None,
+    };
+    let paths = match body.extra_sensitive_paths {
+        Some(Some(paths)) => Some(paths),
+        Some(None) => {
+            return Err(HttpError(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "extra_sensitive_paths must be an array",
+            ))
+        }
+        None => None,
+    };
+    if let Some(paths) = &paths {
+        if paths.iter().any(|path| {
+            path.is_empty()
+                || path.starts_with('/')
+                || path.contains("..")
+                || path.contains('\\')
+                || path.chars().any(char::is_control)
+                || path.as_bytes().get(1) == Some(&b':')
+        }) {
+            return Err(HttpError(StatusCode::BAD_REQUEST, "invalid_request", "sensitive path prefixes must be nonempty relative paths without .., backslashes, or control characters"));
+        }
+    }
     let dto = polyclave_proto::RepoScmSettingDto {
         repo_slug: body.repo_slug,
         protected_mode: body.protected_mode,
         merger_login: body.merger_login,
+        merge_mode: None,
+        extra_sensitive_paths: Vec::new(),
         updated_at: String::new(),
     };
-    let saved =
-        run_blocking(move || hub.store.set_repo_scm_setting(dto).map_err(HttpError::from)).await?;
+    let saved = run_blocking(move || {
+        hub.store
+            .patch_repo_scm_setting(dto, merge_mode, paths)
+            .map_err(HttpError::from)
+    })
+    .await?;
     Ok(Json(json!(saved)))
 }
 

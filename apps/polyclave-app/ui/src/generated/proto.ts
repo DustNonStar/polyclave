@@ -15,7 +15,9 @@ export type ScmPolicy = "single_account" | "designated_merger" | "strict" | "loc
 
 export type ProtectedMode = "second_account" | "designated_merger";
 
-export type RepoScmSettingDto = { repo_slug: string, protected_mode: ProtectedMode | null, merger_login: string | null, updated_at: string, };
+export type MergeMode = "human" | "direct" | "by_risk";
+
+export type RepoScmSettingDto = { repo_slug: string, protected_mode: ProtectedMode | null, merger_login: string | null, merge_mode: MergeMode | null, extra_sensitive_paths: Array<string>, updated_at: string, };
 
 export type RolePresetDto = { role: AgentRole, vendor: Vendor, model: string | null, reasoning_effort: ReasoningEffort | null, updated_at: string, };
 

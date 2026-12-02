@@ -894,6 +894,8 @@ async fn repository_override_defaults_and_local_fallback() {
             repo_slug: "Org/Repo".into(),
             protected_mode: Some(ProtectedMode::DesignatedMerger),
             merger_login: Some("reviewer".into()),
+            merge_mode: None,
+            extra_sensitive_paths: vec![],
             updated_at: String::new(),
         })
         .unwrap();
@@ -6730,6 +6732,8 @@ async fn apply_protection_reports_existing_protection_without_reviews() {
             repo_slug: "org/repo".into(),
             protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
             merger_login: Some("merger".into()),
+            merge_mode: None,
+            extra_sensitive_paths: vec![],
             updated_at: String::new(),
         })
         .unwrap();
@@ -6759,6 +6763,8 @@ async fn apply_protection_rejects_invalid_inputs_and_missing_client() {
             repo_slug: "org/repo".into(),
             protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
             merger_login: Some("merger".into()),
+            merge_mode: None,
+            extra_sensitive_paths: vec![],
             updated_at: String::new(),
         })
         .unwrap();
@@ -6887,6 +6893,8 @@ async fn apply_protection_route_requires_confirmation_and_mode() {
             repo_slug: "Org/Repo".into(),
             protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
             merger_login: Some("merger".into()),
+            merge_mode: None,
+            extra_sensitive_paths: vec![],
             updated_at: String::new(),
         })
         .unwrap();
@@ -6922,6 +6930,64 @@ async fn scm_accounts_reports_only_reviewer_presence() {
     let value: Value =
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(value, json!({"reviewer_account": false}));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn repo_scm_merge_fields_preserve_and_validate() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let put = |body: Value| {
+        Request::builder()
+            .method("PUT")
+            .uri("/api/settings/repo-scm")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = app.clone().oneshot(put(json!({"repo_slug":"org/repo", "merge_mode":"by_risk", "extra_sensitive_paths":["private/"]}))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(put(json!({"repo_slug":"org/repo"})))
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["merge_mode"], "by_risk");
+    assert_eq!(value["extra_sensitive_paths"], json!(["private/"]));
+    for bad in [
+        json!({"merge_mode":"unknown"}),
+        json!({"extra_sensitive_paths":[""]}),
+        json!({"extra_sensitive_paths":["/absolute"]}),
+        json!({"extra_sensitive_paths":["C:/absolute"]}),
+        json!({"extra_sensitive_paths":["../escape"]}),
+        json!({"extra_sensitive_paths":["a\\b"]}),
+        json!({"extra_sensitive_paths":["a\nb"]}),
+    ] {
+        let mut body = bad;
+        body["repo_slug"] = json!("org/repo");
+        let response = app.clone().oneshot(put(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(value["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()));
+    }
+    let response = app
+        .oneshot(put(
+            json!({"repo_slug":"org/repo", "merge_mode":null, "extra_sensitive_paths":[]}),
+        ))
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(value["merge_mode"].is_null());
+    assert_eq!(value["extra_sensitive_paths"], json!([]));
     hub.close().await;
 }
 

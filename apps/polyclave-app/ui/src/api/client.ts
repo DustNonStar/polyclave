@@ -47,7 +47,7 @@ export function api(connection: () => Connection | null) {
     saveReviewPolicy: (body: { mode: ReviewMode; blind_seats: RolePresetDto[]; max_revise_rounds?: number }) => { const c = connection(); return c ? request<ReviewPolicyDto>(c, '/api/settings/review-policy', body, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
     repoScmSettings: () => call<RepoScmSettingDto[]>('/api/settings/repo-scm'),
     scmAccounts: () => call<{ reviewer_account: boolean }>('/api/settings/scm-accounts'),
-    saveRepoScmSetting: (body: Omit<RepoScmSettingDto, 'updated_at'>) => { const c = connection(); return c ? request<RepoScmSettingDto>(c, '/api/settings/repo-scm', body, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
+    saveRepoScmSetting: (body: Omit<RepoScmSettingDto, 'updated_at' | 'merge_mode' | 'extra_sensitive_paths'> & Partial<Pick<RepoScmSettingDto, 'merge_mode' | 'extra_sensitive_paths'>>) => { const c = connection(); return c ? request<RepoScmSettingDto>(c, '/api/settings/repo-scm', body, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
     applyProtection: (repo_slug: string, base_branch: string) => call<{ required_approving_review_count: number }>('/api/settings/repo-scm/apply-protection', { repo_slug, base_branch, confirm: true }),
     sessions: () => call<SessionDto[]>('/api/sessions'),
     register: (name: string, repo_cwd: string) => call<SessionDto>('/api/sessions', { name, repo_cwd }),

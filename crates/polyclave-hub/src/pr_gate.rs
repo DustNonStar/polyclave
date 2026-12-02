@@ -1147,6 +1147,43 @@ pub fn host_high_risk_reason(touched_paths: &[String]) -> Option<&'static str> {
     None
 }
 
+/// Apply repository and scope rules to paths read from the authoritative mirror.
+pub fn repository_high_risk_reason(
+    mirror: &Path,
+    base: &str,
+    paths: &[String],
+    allowed: &[String],
+    sensitive: &[String],
+) -> Result<Option<&'static str>> {
+    if !polyclave_core::scope::validate_touched_paths(paths, allowed).allowed {
+        return Ok(Some("outside the ticket's allowed paths"));
+    }
+    for path in paths {
+        let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+        if path.split('/').any(|part| part == "tests")
+            || name.contains("test")
+            || name.contains("spec")
+        {
+            let git =
+                polyclave_os::resolve_cli_binary(Path::new("git")).map_err(|_| Error::Policy)?;
+            let output = clean_git(&git, mirror)
+                .args(["ls-tree", "-z", base, "--", &format!(":(literal){path}")])
+                .output()
+                .map_err(|_| Error::Policy)?;
+            if !output.status.success() {
+                return Err(Error::Policy);
+            }
+            if !output.stdout.is_empty() {
+                return Ok(Some("changes an existing test"));
+            }
+        }
+        if sensitive.iter().any(|prefix| path.starts_with(prefix)) {
+            return Ok(Some("repository sensitive path"));
+        }
+    }
+    Ok(host_high_risk_reason(paths))
+}
+
 /// Admits a PR gate synchronously: checks global pause, heterogeneous reviewer
 /// selection, non-empty diff range, and creates the `pending` PR gate row
 /// (enforcing I1: at most one active/armed gate per Run).
@@ -2655,6 +2692,42 @@ mod tests {
         assert!(
             host_high_risk_reason(&(0..40).map(|i| format!("src/{i}.rs")).collect::<Vec<_>>())
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn repository_risk_uses_base_tree_and_scope() {
+        let fix = setup_git_and_store();
+        let existing = commit_paths(&fix, &["tests/check.rs".into()]);
+        let allowed = vec!["**".into()];
+        let check = |base: &str, paths: &[String], rules: &[String], sensitive: &[String]| {
+            repository_high_risk_reason(&fix.mirror, base, paths, rules, sensitive).unwrap()
+        };
+        assert_eq!(
+            check(&existing, &["tests/check.rs".into()], &allowed, &[]),
+            Some("changes an existing test")
+        );
+        assert_eq!(
+            check(&fix.base_sha, &["tests/check.rs".into()], &allowed, &[]),
+            None
+        );
+        assert_eq!(
+            check(
+                &existing,
+                &["tests/check.rs".into()],
+                &["src/**".into()],
+                &[]
+            ),
+            Some("outside the ticket's allowed paths")
+        );
+        assert_eq!(
+            check(
+                &existing,
+                &["private/file.rs".into()],
+                &allowed,
+                &["private/".into()]
+            ),
+            Some("repository sensitive path")
         );
     }
 

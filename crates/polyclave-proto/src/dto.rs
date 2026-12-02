@@ -64,11 +64,23 @@ pub enum ProtectedMode {
     DesignatedMerger,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    Human,
+    Direct,
+    ByRisk,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 pub struct RepoScmSettingDto {
     pub repo_slug: String,
     pub protected_mode: Option<ProtectedMode>,
     pub merger_login: Option<String>,
+    #[serde(default)]
+    pub merge_mode: Option<MergeMode>,
+    #[serde(default)]
+    pub extra_sensitive_paths: Vec<String>,
     pub updated_at: String,
 }
 
