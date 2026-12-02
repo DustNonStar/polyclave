@@ -81,18 +81,8 @@ pub(crate) fn daemon_request_with_deadline(
     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Err(DaemonError::Cancelled);
     }
-    let auth_path = crate::local_auth_path(state_dir);
-    let raw_cred = std::fs::read_to_string(&auth_path).map_err(|err| {
-        DaemonError::Other(format!(
-            "Could not read daemon auth file ({err}). Make sure polyclaved is running."
-        ))
-    })?;
+    let raw_cred = resolve_credential(state_dir, std::env::var("POLYCLAVE_TOKEN").ok().as_deref())?;
     let cred = raw_cred.trim();
-    if cred.is_empty() {
-        return Err(DaemonError::Other(
-            "Daemon auth file is empty. Restart polyclaved.".to_owned(),
-        ));
-    }
     let (status, raw_body) = http_json_call(port, method, path, cred, body, deadline, cancel)
         .map_err(|err| match err {
             DaemonError::TimedOut(msg) => DaemonError::TimedOut(scrub_text(&msg, cred)),
@@ -120,6 +110,27 @@ pub(crate) fn daemon_request_with_deadline(
     })?;
     scrub_json_value(&mut parsed, cred);
     Ok(parsed)
+}
+
+pub(crate) fn resolve_credential(
+    state_dir: &Path,
+    env_token: Option<&str>,
+) -> Result<String, DaemonError> {
+    let raw_cred = match env_token.filter(|s| !s.trim().is_empty()) {
+        Some(token) => token.to_owned(),
+        None => std::fs::read_to_string(crate::local_auth_path(state_dir)).map_err(|err| {
+            DaemonError::Other(format!(
+                "Could not read daemon auth file ({err}). Make sure polyclaved is running."
+            ))
+        })?,
+    };
+    let cred = raw_cred.trim();
+    if cred.is_empty() {
+        return Err(DaemonError::Other(
+            "Daemon auth file is empty. Restart polyclaved.".to_owned(),
+        ));
+    }
+    Ok(cred.to_owned())
 }
 
 pub(crate) fn scrub_text(text: &str, cred: &str) -> String {

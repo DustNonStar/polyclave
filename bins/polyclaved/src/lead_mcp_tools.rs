@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 15;
 const MAX_WAIT_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 5000;
 const MIN_POLL_INTERVAL_MS: u64 = 50;
@@ -122,6 +122,19 @@ pub(crate) fn lead_tool_list() -> Value {
             }
         },
         {
+            "name": "close_ticket",
+            "description": "Close an existing Ticket.",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "required": ["ticket_id", "status"],
+                "properties": {
+                    "ticket_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["done", "cancelled"] }
+                }
+            }
+        },
+        {
             "name": "dispatch_run",
             "description": "Dispatch a Polyclave Worker Run under an active Ticket.",
             "annotations": {
@@ -185,7 +198,7 @@ pub(crate) fn lead_tool_list() -> Value {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 3600,
-                        "description": "Max seconds to wait (1-3600, default 300)."
+                        "description": "Max seconds to wait (1-3600, default 15)."
                     },
                     "poll_interval_ms": {
                         "type": "integer",
@@ -334,6 +347,18 @@ pub(crate) fn dispatch_tool_with_cancel(
                 "POST",
                 &format!("/api/tickets/{id}/extend"),
                 Some(&json!({ "add_runs": add_runs })),
+                Some(cancel),
+            )
+        }
+        "close_ticket" => {
+            let id = required_id(args, "ticket_id")?;
+            let status = required_enum(args, "status", &["done", "cancelled"])?;
+            daemon_request_with_cancel(
+                config.port,
+                &config.state_dir,
+                "POST",
+                &format!("/api/tickets/{id}/close"),
+                Some(&json!({ "status": status })),
                 Some(cancel),
             )
         }

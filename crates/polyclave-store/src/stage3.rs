@@ -173,6 +173,11 @@ fn read_channel(db: &Connection, id: &str) -> Result<NotificationChannelDto> {
 }
 
 impl Store {
+    pub fn issue_local_cli_device_token(&self, label: &str) -> Result<(PairedDeviceDto, String)> {
+        let (_, secret) = self.create_pairing_ticket(ClientKind::Cli, label, 60)?;
+        self.exchange_pairing_ticket(&secret, None)
+    }
+
     /// Creates a single-use pairing ticket valid for `ttl_secs` (clamped 60..=600)
     /// and returns `(dto, one_time_plaintext_secret)`. Only the SHA-256 hash is stored.
     pub fn create_pairing_ticket(

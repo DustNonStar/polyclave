@@ -40,6 +40,9 @@ fn main() {
     if args.first().is_some_and(|s| s == lead_mcp::LEAD_MCP_ARG) {
         std::process::exit(lead_mcp::lead_mcp_main(&args[1..]));
     }
+    if args.first().is_some_and(|s| s == "mcp-setup") {
+        std::process::exit(lead_mcp::mcp_setup_main(&args[1..]));
+    }
     let outcome = (|| -> io::Result<()> {
         let state = state_dir()?;
         let _lock = lock_host(&state)?;

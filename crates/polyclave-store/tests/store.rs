@@ -11,6 +11,27 @@ use serde_json::json;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn local_cli_token_is_persistent_and_peer_unbound() {
+    let (dir, store) = fixture();
+    let (device, token) = store.issue_local_cli_device_token("lead").unwrap();
+    assert_eq!(device.client_kind, polyclave_proto::ClientKind::Cli);
+    assert_eq!(device.peer_identity, None);
+    assert!(store
+        .verify_device_token(&token, Some("remote"))
+        .unwrap()
+        .is_none());
+    drop(store);
+    let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+    assert_eq!(
+        reopened
+            .verify_device_token(&token, None)
+            .unwrap()
+            .map(|d| d.id),
+        Some(device.id)
+    );
+}
+
+#[test]
 fn profile_switch_uses_discovered_models() {
     let (_dir, store) = fixture();
     let models = vec!["default".to_owned(), "vendor/model".to_owned()];

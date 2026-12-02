@@ -13,6 +13,52 @@ use std::{
 pub const LEAD_MCP_ARG: &str = "mcp-lead";
 const DEFAULT_PORT: u16 = 4310;
 
+pub fn mcp_setup_main(args: &[OsString]) -> i32 {
+    let result = (|| -> Result<(), String> {
+        let mut label = "MCP lead".to_owned();
+        let mut json_output = false;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.to_str() {
+                Some("--label") => {
+                    label = iter
+                        .next()
+                        .and_then(|v| v.to_str())
+                        .ok_or("--label requires a value")?
+                        .to_owned()
+                }
+                Some("--json") => json_output = true,
+                _ => return Err("usage: polyclaved mcp-setup [--label <label>] [--json]".into()),
+            }
+        }
+        let state = crate::state_dir().map_err(|e| e.to_string())?;
+        let store = polyclave_store::Store::open(state.join("polyclave.sqlite"))
+            .map_err(|e| e.to_string())?;
+        let (_, token) = store
+            .issue_local_cli_device_token(&label)
+            .map_err(|e| e.to_string())?;
+        let command = std::env::current_exe().map_err(|e| e.to_string())?;
+        let config =
+            json!({"command": command, "args": ["mcp-lead"], "env": {"POLYCLAVE_TOKEN": token}});
+        if json_output {
+            println!("{config}");
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?
+            );
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("polyclaved mcp-setup: {err}");
+            1
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LeadMcpConfig {
     pub port: u16,

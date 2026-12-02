@@ -415,6 +415,60 @@ async fn profile_switch_http_explains_refusals() {
 }
 
 #[tokio::test]
+async fn local_cli_can_extend_and_close_but_remote_device_cannot() {
+    let (_dir, hub, _rx) = test_hub().await;
+    insert_ticket(&hub.store, "local-ticket", "hub", "repo", 1, "active");
+    let (_, local) = hub.store.issue_local_cli_device_token("lead").unwrap();
+    let (_, secret) = hub
+        .store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Cli, "remote", 60)
+        .unwrap();
+    let (_, remote) = hub
+        .store
+        .exchange_pairing_ticket(&secret, Some("peer".into()))
+        .unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: hub.store.clone(),
+            runs: hub.runs.clone(),
+            runner: hub.runner.clone(),
+            stream: hub.stream.clone(),
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store("owner".into(), 4310, Some(hub.store.clone())),
+    );
+    for (action, body) in [
+        ("extend", json!({"add_runs":1})),
+        ("close", json!({"status":"done"})),
+    ] {
+        let request = Request::post(format!("/api/tickets/local-ticket/{action}"))
+            .header("host", "remote.example")
+            .header("Tailscale-User-Login", "peer")
+            .header("authorization", format!("Bearer {remote}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let result: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(result["message"], "Owner token required");
+        let request = Request::post(format!("/api/tickets/local-ticket/{action}"))
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", format!("Bearer {local}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn ticket_extension_rejects_device_and_missing_credentials() {
     let (_dir, hub, _rx) = test_hub().await;
     insert_ticket(&hub.store, "owner-only", "hub", "repo", 1, "active");

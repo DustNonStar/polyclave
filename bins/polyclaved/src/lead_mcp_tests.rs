@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::{
     io::{self, BufRead, BufReader, Cursor, Read, Write},
     net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Condvar, Mutex,
@@ -251,6 +252,7 @@ fn stdio_protocol_handles_initialize_list_unknown_invalid_and_parse_error() {
         "polyclave-lead-mcp"
     );
     assert_eq!(replies[1]["id"], 2);
+    assert!(replies[1]["result"]["tools"][0]["annotations"].is_object());
     let names: Vec<&str> = replies[1]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -1054,7 +1056,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
 fn lead_tool_list_sets_mcp_annotations() {
     let tools = crate::lead_mcp_tools::lead_tool_list();
     let arr = tools.as_array().expect("lead_tool_list must return array");
-    assert_eq!(arr.len(), 11);
+    assert_eq!(arr.len(), 12);
 
     let read_only = [
         "list_sessions",
@@ -1066,6 +1068,7 @@ fn lead_tool_list_sets_mcp_annotations() {
     let orchestration = [
         "create_ticket",
         "extend_ticket",
+        "close_ticket",
         "dispatch_run",
         "resolve_run",
         "open_pr_gate",
@@ -1076,6 +1079,17 @@ fn lead_tool_list_sets_mcp_annotations() {
         let ann = tool["annotations"]
             .as_object()
             .unwrap_or_else(|| panic!("{name} missing annotations object"));
+        assert_eq!(ann.len(), 4, "{name}");
+        assert_eq!(
+            ann.get("idempotentHint").and_then(Value::as_bool),
+            Some(read_only.contains(&name)),
+            "{name}"
+        );
+        assert_eq!(
+            ann.get("openWorldHint").and_then(Value::as_bool),
+            Some(["open_pr_gate", "approve_pr_gate"].contains(&name)),
+            "{name}"
+        );
         if read_only.contains(&name) {
             assert_eq!(
                 ann.get("readOnlyHint").and_then(Value::as_bool),
@@ -1113,4 +1127,90 @@ fn lead_tool_list_sets_mcp_annotations() {
             panic!("unexpected tool in lead_tool_list: {name}");
         }
     }
+}
+
+#[test]
+fn wait_runs_defaults_to_fifteen_seconds() {
+    let args = crate::lead_mcp_tools::validate_wait_runs_args(&json!({"run_ids": ["r1"]})).unwrap();
+    assert_eq!(args.timeout_secs, 15);
+}
+
+#[test]
+fn credential_selection_and_redaction_use_the_active_token() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(dir.path()), "file-token\n").unwrap();
+    let selected = crate::lead_http::resolve_credential(dir.path(), Some(" env-token ")).unwrap();
+    assert_eq!(selected, "env-token");
+    let mut value = json!({"env-token": ["prefix env-token"]});
+    crate::lead_http::scrub_json_value(&mut value, &selected);
+    assert_eq!(value, json!({"[REDACTED]": ["prefix [REDACTED]"]}));
+    assert_eq!(
+        crate::lead_http::resolve_credential(dir.path(), Some(" ")).unwrap(),
+        "file-token"
+    );
+    std::fs::write(crate::local_auth_path(dir.path()), "rotated-token").unwrap();
+    let rotated = crate::lead_http::resolve_credential(dir.path(), None).unwrap();
+    assert_eq!(
+        crate::lead_http::scrub_text("rotated-token", &rotated),
+        "[REDACTED]"
+    );
+}
+
+#[test]
+fn close_ticket_rejects_invalid_arguments_before_dispatch() {
+    let cfg = LeadMcpConfig {
+        port: 4310,
+        state_dir: PathBuf::new(),
+    };
+    let cancel = AtomicBool::new(false);
+    for args in [
+        json!({"ticket_id":"../bad", "status":"done"}),
+        json!({"ticket_id":"t1", "status":"active"}),
+        json!({"ticket_id":"t1"}),
+    ] {
+        assert!(crate::lead_mcp_tools::dispatch_tool_with_cancel(
+            &cfg,
+            "close_ticket",
+            &args,
+            &cancel
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn close_ticket_dispatches_status_to_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(dir.path()), "test-credential").unwrap();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(release, |method, path, _auth, body| {
+        assert_eq!((method, path), ("POST", "/api/tickets/t1/close"));
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"status":"cancelled"})
+        );
+        (200, json!({"status":"cancelled"}).to_string())
+    });
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let response = crate::lead_mcp_tools::dispatch_tool_with_cancel(
+        &cfg,
+        "close_ticket",
+        &json!({"ticket_id":"t1", "status":"cancelled"}),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(response["status"], "cancelled");
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        "test-credential",
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
 }

@@ -8,7 +8,7 @@ use polyclave_store::Store;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub struct AuthenticatedDeviceId(pub String);
+pub struct AuthenticatedDeviceId(pub String, pub bool);
 
 #[derive(Clone)]
 pub struct LocalAuth {
@@ -160,7 +160,9 @@ pub async fn require(State(auth): State<LocalAuth>, mut request: Request, next: 
             return r;
         }
         if let Some(id) = device_id {
-            request.extensions_mut().insert(AuthenticatedDeviceId(id));
+            request
+                .extensions_mut()
+                .insert(AuthenticatedDeviceId(id, peer_identity.is_some()));
         }
     }
     let mut response = if preflight {
