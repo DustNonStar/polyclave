@@ -1,5 +1,4 @@
 #![cfg(windows)]
-#![cfg(windows)]
 
 use polyclave_os::{cancellable_output, process_identity, ManagedChild};
 use std::{
@@ -94,4 +93,35 @@ fn managed_child_kills_immediately_spawned_descendant_holding_pipes() {
         .expect("stdout pipe stayed open after ManagedChild drop")
         .unwrap();
     assert_eq!(eof, 0);
+}
+
+#[test]
+fn managed_child_batch_launch_handles_spaces_and_rejects_percent_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let spaced_dir = dir.path().join("with spaces");
+    std::fs::create_dir_all(&spaced_dir).unwrap();
+    let script = spaced_dir.join("echo arg.cmd");
+    std::fs::write(&script, "@echo off\r\necho ARG=%~1\r\n").unwrap();
+
+    let mut ok_cmd = Command::new(&script);
+    ok_cmd.arg("hello world path");
+    let mut managed = ManagedChild::spawn(&mut ok_cmd).unwrap();
+    let mut stdout = managed.take_stdout().unwrap();
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).unwrap();
+    assert_eq!(out.trim(), "ARG=hello world path");
+    drop(managed);
+
+    let mut bad_arg_cmd = Command::new(&script);
+    bad_arg_cmd.arg("C:\\Users\\%TEMP%\\isolated");
+    let err = ManagedChild::spawn(&mut bad_arg_cmd).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    let percent_dir = dir.path().join("dir%TEMP%name");
+    std::fs::create_dir_all(&percent_dir).unwrap();
+    let percent_script = percent_dir.join("run.cmd");
+    std::fs::write(&percent_script, "@echo off\r\necho ok\r\n").unwrap();
+    let mut bad_prog_cmd = Command::new(&percent_script);
+    let err = ManagedChild::spawn(&mut bad_prog_cmd).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }

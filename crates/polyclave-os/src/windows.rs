@@ -87,10 +87,26 @@ fn is_windows_batch_script(program: &OsStr) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+fn validate_batch_arg(arg: &OsStr) -> io::Result<()> {
+    for c in arg.encode_wide() {
+        if matches!(c, 0 | 0x0a | 0x0d) || c == b'%' as u16 || c == b'"' as u16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows batch launch rejects '%', '\"', CR, LF, and NUL in paths/arguments",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn build_command_line(command: &Command) -> io::Result<Vec<u16>> {
     let mut line = Vec::new();
     let program = command.get_program();
     if is_windows_batch_script(program) {
+        validate_batch_arg(program)?;
+        for arg in command.get_args() {
+            validate_batch_arg(arg)?;
+        }
         let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
         quote(&comspec, &mut line)?;
         for flag in ["/d", "/s", "/c"] {
