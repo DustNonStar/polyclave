@@ -10,6 +10,244 @@ use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn manual_ticket_close_refuses_missing_and_closed_tickets() {
+    let (_dir, hub, _rx) = test_hub().await;
+    insert_ticket(&hub.store, "close-me", "hub", "repo", 1, "active");
+    insert_ticket(&hub.store, "close-busy", "hub", "repo", 1, "active");
+    hub.store.write(|db| {
+        db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('close-worker','worker','worker','repo','api','gpt-5','now')", [])?;
+        db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('close-run','close-busy','hub','close-worker','close-request','repo','codex','work','mirror','main','base','pending','now','now')", [])?;
+        Ok(())
+    }).unwrap();
+    let app = daemon_router(&hub);
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/close-busy/close",
+            json!({"status":"done"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["message"],
+        "this ticket still has a pending or running run"
+    );
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/close-me/close",
+            json!({"status":"cancelled"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/close-me/close",
+            json!({"status":"done"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["message"], "this ticket is already cancelled");
+    let response = app
+        .oneshot(authed_post(
+            "/api/tickets/missing/close",
+            json!({"status":"done"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["message"], "ticket not found");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn ticket_tool_mcp_reports_missing_title() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .hub_enqueue("hub", "ticket-refusal", "create ticket")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let request = Request::post("/mcp")
+        .header("authorization", format!("Bearer {}", claim.turn_credential()))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_or_update_ticket","arguments":{}}}).to_string())).unwrap();
+    let response = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["result"]["isError"], true);
+    assert_eq!(body["result"]["content"][0]["text"], "title is required");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn ticket_tool_refusals_explain_invalid_inputs_and_updates() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .hub_enqueue("hub", "ticket-inputs", "create ticket")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    for (args, expected) in [
+        (json!({}), "title is required"),
+        (json!({"title":"test"}), "mandate is required"),
+        (
+            json!({"status":"done"}),
+            "new tickets must have active status",
+        ),
+        (
+            json!({"ticket_id":"missing"}),
+            "ticket not found in this session",
+        ),
+    ] {
+        assert_eq!(
+            hub.call_tool(&scope, "create_or_update_ticket", args)
+                .await
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+    insert_ticket(
+        &hub.store,
+        "update-refusal",
+        "hub",
+        &claim.repo,
+        1,
+        "active",
+    );
+    for (args, expected) in [
+        (
+            json!({"ticket_id":"update-refusal", "title":""}),
+            "ticket title must be non-empty and at most 256 bytes",
+        ),
+        (
+            json!({"ticket_id":"update-refusal", "max_runs":2}),
+            "ticket budget cannot be increased by this tool",
+        ),
+        (
+            json!({"ticket_id":"update-refusal", "status":"proposed"}),
+            "cannot change ticket status from active to proposed",
+        ),
+        (
+            json!({"ticket_id":"update-refusal", "message_id":999}),
+            "ticket message cannot be changed",
+        ),
+        (
+            json!({"ticket_id":"update-refusal", "mandate":{"goal":"x","allowed_paths":["a"],"forbidden_actions":[],"acceptance_criteria":[]}}),
+            "ticket mandate cannot be changed",
+        ),
+    ] {
+        assert_eq!(
+            hub.call_tool(&scope, "create_or_update_ticket", args)
+                .await
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn missing_gate_run_has_specific_http_reason() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let response = daemon_router(&hub)
+        .oneshot(authed_post("/api/pr-gates/missing/run", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["message"], "run not found");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn profile_switch_http_explains_refusals() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[\"a\",\"b\"]' WHERE id='api'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let app = daemon_router(&hub);
+    for (profile, model, code, message) in [
+        ("missing", "a", StatusCode::NOT_FOUND, "profile not found"),
+        (
+            "api",
+            "z",
+            StatusCode::CONFLICT,
+            "model z is not offered by profile api; choose one of: a, b",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/sessions/hub/profile",
+                json!({"profile_id":profile,"model":model}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), code);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["message"], message);
+    }
+    hub.store
+        .hub_enqueue("hub", "profile-busy", "request")
+        .unwrap();
+    hub.store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let response = app
+        .oneshot(authed_post(
+            "/api/sessions/hub/profile",
+            json!({"profile_id":"api","model":"a"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        body["message"],
+        "stop the Hub turn before switching profile"
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn ticket_extension_rejects_device_and_missing_credentials() {
     let (_dir, hub, _rx) = test_hub().await;
     insert_ticket(&hub.store, "owner-only", "hub", "repo", 1, "active");
@@ -2258,7 +2496,12 @@ async fn scm_events_route_to_the_owning_hub_and_wake_it() {
             .iter()
             .all(|m| !m.text.contains(slug)));
         assert_eq!(
-            hub.store.hub_messages(other).unwrap().len(),
+            hub.store
+                .hub_messages(other)
+                .unwrap()
+                .iter()
+                .filter(|m| m.source == "host")
+                .count(),
             1,
             "{other} has only its own event"
         );
@@ -6690,10 +6933,34 @@ async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
         .unwrap();
     hub.store.hub_authorize(claim.id, None).unwrap();
     let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
-    assert!(hub
+    let run = hub.runs.get(&run_id).unwrap();
+    let defaults = hub
+        .pr_gate_defaults(&run, polyclave_proto::ScmPolicy::SingleAccount)
+        .ok()
+        .unwrap();
+    assert_eq!(defaults.branch, format!("polyclave/{run_id}"));
+    assert_eq!(defaults.pr_title, run.instructions.lines().next().unwrap());
+    let (prepared, _, _) = hub
+        .prepare_pr_gate_run(PrGateRunInputs {
+            target_id: run_id.clone(),
+            hub_session_id: Some("hub".into()),
+            repo_slug: None,
+            branch: None,
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: None,
+        })
+        .ok()
+        .unwrap();
+    assert_eq!(prepared.pr_title, run.instructions.lines().next().unwrap());
+    let gate = hub
         .call_tool(&scope, "run_pr_gate", json!({"run_id":run_id}))
         .await
-        .is_ok());
+        .unwrap();
+    assert_eq!(gate["branch"], defaults.branch);
     hub.close().await;
 }
 
@@ -6767,6 +7034,15 @@ async fn ticket_and_gate_http_refusals_explain_the_cause() {
 #[tokio::test]
 async fn completion_sink_offers_gate_once_per_settled_run() {
     let (_dir, hub, repo, server) = worker_hub().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completion_hub = hub.clone();
+    let count = calls.clone();
+    let runtime = tokio::runtime::Handle::current();
+    hub.runner.set_completion_sink(Some(Arc::new(move |id| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hub = completion_hub.clone();
+        runtime.spawn(async move { hub.offer_pr_gate_for_done(&id).await });
+    })));
     let message = hub
         .store
         .hub_enqueue("hub", "req-completion-sink", "deliver once")
@@ -6820,6 +7096,7 @@ async fn completion_sink_offers_gate_once_per_settled_run() {
     .expect("completion sink offered gate");
 
     assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // A second settle/offer for the same Run sends no second offer.
     hub.offer_pr_gate_for_done(&run_id).await;

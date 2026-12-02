@@ -147,6 +147,8 @@ impl From<Error> for HttpError {
     fn from(error: Error) -> Self {
         match error {
             Error::NotFound => HttpError(StatusCode::NOT_FOUND, "not_found", "Not found"),
+            Error::Missing(detail) => HttpError(StatusCode::NOT_FOUND, "not_found", detail),
+            Error::Refused(detail) => HttpError(StatusCode::CONFLICT, "conflict", detail),
             Error::BusyError => HttpError(StatusCode::CONFLICT, "busy", "The run is busy"),
             Error::BudgetExceededError => HttpError(
                 StatusCode::CONFLICT,
@@ -159,6 +161,9 @@ impl From<Error> for HttpError {
                 "Not permitted in the current state",
             ),
             Error::Invalid(detail) => HttpError(StatusCode::BAD_REQUEST, "invalid_request", detail),
+            Error::InvalidDetail(detail) => {
+                HttpError(StatusCode::BAD_REQUEST, "invalid_request", detail)
+            }
             _ => HttpError(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",

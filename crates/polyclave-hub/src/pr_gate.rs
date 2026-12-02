@@ -1551,6 +1551,9 @@ pub async fn execute_admitted_pr_gate(
             .store
             .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::AwaitingHumanApproval)
             .map_err(map_store_err)?;
+        if awaiting.status != PrGateStatus::AwaitingHumanApproval {
+            return Ok(awaiting);
+        }
         enqueue_hub_notice(
             &deps.store,
             req.hub_session_id.as_deref(),

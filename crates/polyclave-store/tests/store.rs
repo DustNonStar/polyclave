@@ -11,6 +11,116 @@ use serde_json::json;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn profile_switch_explains_missing_and_unoffered_model() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[\"a\",\"b\"]' WHERE id='profile'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .hub_switch_profile("hub", "missing", "a")
+            .unwrap_err()
+            .to_string(),
+        "profile not found"
+    );
+    assert_eq!(
+        store
+            .hub_switch_profile("hub", "profile", "z")
+            .unwrap_err()
+            .to_string(),
+        "model z is not offered by profile profile; choose one of: a, b"
+    );
+    store.write(|db| {
+        db.execute("INSERT INTO turns(session_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES('hub','hub','running','authorized','host','boot','token','now')", [])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        store
+            .hub_switch_profile("hub", "profile", "a")
+            .unwrap_err()
+            .to_string(),
+        "stop the Hub turn before switching profile"
+    );
+}
+
+#[test]
+fn manual_close_refuses_running_and_closes_after_settle() {
+    let (_dir, store) = fixture();
+    assert_eq!(
+        store
+            .close_ticket("ticket", "done")
+            .unwrap_err()
+            .to_string(),
+        "this ticket still has a pending or running run"
+    );
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='pending' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .close_ticket("ticket", "done")
+            .unwrap_err()
+            .to_string(),
+        "this ticket still has a pending or running run"
+    );
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.close_ticket("ticket", "done").unwrap().status, "done");
+    assert_eq!(
+        store
+            .close_ticket("ticket", "cancelled")
+            .unwrap_err()
+            .to_string(),
+        "this ticket is already done"
+    );
+    assert!(store.extend_ticket_budget("ticket", 1).is_err());
+    assert!(store
+        .hub_ticket_for_dispatch("hub", "ticket", "repo")
+        .is_err());
+    let source = store.hub_enqueue("hub", "close-cancel", "request").unwrap();
+    let other = store
+        .hub_ticket("hub", source.id, "other", json!({"goal":"work"}), 1)
+        .unwrap();
+    assert_eq!(
+        store.close_ticket(&other.id, "cancelled").unwrap().status,
+        "cancelled"
+    );
+    assert!(store.extend_ticket_budget(&other.id, 1).is_err());
+    assert!(store
+        .hub_ticket_for_dispatch("hub", &other.id, "repo")
+        .is_err());
+    assert_eq!(
+        store
+            .close_ticket("missing", "done")
+            .unwrap_err()
+            .to_string(),
+        "ticket not found"
+    );
+    for (index, initial, target) in [(1, "proposed", "done"), (2, "blocked_on_user", "cancelled")] {
+        let id = format!("close-state-{index}");
+        let row_id = id.clone();
+        store.write(move |db| {
+            db.execute("INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at) VALUES(?1,'hub','repo','title','{}','explicit_user',1,?2,'now','now')", rusqlite::params![row_id, initial])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.close_ticket(&id, target).unwrap().status, target);
+    }
+}
+
+#[test]
 fn terminal_pr_gate_status_survives_review_updates() {
     let (_dir, store) = fixture();
     let gate = store

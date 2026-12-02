@@ -27,12 +27,18 @@ pub use stage4::local_embedding;
 pub use test_results::{record_test_result, test_results_for_sha, NewTestResult, TestResultChange};
 pub use writer::{Changes, Store};
 
+pub const MAX_TICKET_RUNS: u32 = 20;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the execution slot is busy")]
     BusyError,
     #[error("state conflicts with the request")]
     ConflictError,
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Missing(String),
     #[error("message not found in this session")]
     TicketMessageNotFound,
     #[error("this message already has a ticket")]
@@ -45,6 +51,8 @@ pub enum Error {
     NotFound,
     #[error("invalid request: {0}")]
     Invalid(&'static str),
+    #[error("invalid request: {0}")]
+    InvalidDetail(String),
     #[error("the SQLite writer stopped")]
     Closed,
     #[error("invalid data serialization")]

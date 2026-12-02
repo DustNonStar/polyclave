@@ -490,9 +490,33 @@ pub struct TicketIntent {
     pub status: String,
 }
 impl Store {
+    pub fn close_ticket(&self, ticket: &str, status: &str) -> Result<TicketIntent> {
+        if !matches!(status, "done" | "cancelled") {
+            return Err(Error::Invalid("status must be done or cancelled"));
+        }
+        let (ticket, status) = (ticket.to_owned(), status.to_owned());
+        self.write(move |db| {
+            let t = load_ticket(db, &ticket).map_err(|e| match e {
+                Error::NotFound => Error::Missing("ticket not found".into()),
+                other => other,
+            })?;
+            if matches!(t.status.as_str(), "done" | "cancelled") {
+                return Err(Error::Refused(format!("this ticket is already {}", t.status)));
+            }
+            let running: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running'))", [&ticket], |r| r.get(0))?;
+            if running {
+                return Err(Error::Refused("this ticket still has a pending or running run".into()));
+            }
+            db.execute("UPDATE tickets SET status=?2,updated_at=?3 WHERE id=?1", params![ticket, status, now(db)?])?;
+            publish_ticket(db, &ticket)
+        })
+    }
     pub fn extend_ticket_budget(&self, ticket: &str, add: u32) -> Result<TicketIntent> {
-        if !(1..=20).contains(&add) {
-            return Err(Error::Invalid("add_runs must be between 1 and 20"));
+        if !(1..=crate::MAX_TICKET_RUNS).contains(&add) {
+            return Err(Error::InvalidDetail(format!(
+                "add_runs must be between 1 and {}",
+                crate::MAX_TICKET_RUNS
+            )));
         }
         let ticket = ticket.to_owned();
         self.write(move |db| {
@@ -544,7 +568,7 @@ impl Store {
         mandate: Value,
         max: u32,
     ) -> Result<TicketIntent> {
-        if !(1..=20).contains(&max)
+        if !(1..=crate::MAX_TICKET_RUNS).contains(&max)
             || title.trim().is_empty()
             || title.len() > 256
             || mandate.to_string().len() > 16_384
@@ -751,11 +775,12 @@ impl Store {
         let (session, profile, model) = (session.to_owned(), profile.to_owned(), model.to_owned());
         self.write(move|db|{
             let models:String=db.query_row("SELECT models_json FROM provider_profiles WHERE id=?1",[&profile],|r|r.get(0))
-                .optional()?.ok_or(Error::NotFound)?;
-            if !serde_json::from_str::<Vec<String>>(&models)?.contains(&model){return Err(Error::ConflictError);}
+                .optional()?.ok_or_else(|| Error::Missing("profile not found".into()))?;
+            let offered = serde_json::from_str::<Vec<String>>(&models)?;
+            if !offered.contains(&model){return Err(Error::Refused(format!("model {model} is not offered by profile {profile}; choose one of: {}", offered.join(", "))));}
             let running=db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
                 [&session],|r|r.get::<_,bool>(0))?;
-            if running {return Err(Error::BusyError);}
+            if running {return Err(Error::Refused("stop the Hub turn before switching profile".into()));}
             if db.execute("UPDATE sessions SET profile_id=?2,provider_model=?3 WHERE id=?1 AND role IN ('hub','manager')",
                 params![session,profile,model])?!=1{return Err(Error::NotFound);}
             Ok(())

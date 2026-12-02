@@ -1086,3 +1086,9 @@ The host does not notify anyone outside the Hub when a Run finishes, so the lead
 - or a completion entry on the existing SSE stream that a script can follow.
 
 The same call could back a Hub `wait_runs` tool.
+
+## Batch 6B Task 2 — authorized test edits
+
+- `gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional`: previously checked the schema and successful call; now also checks the default branch and first-line title, and the returned gate branch.
+- `scm_events_route_to_the_owning_hub_and_wake_it`: previously counted all messages in the other Hub; now counts only host messages for that assertion.
+- `completion_sink_offers_gate_once_per_settled_run`: previously asserted the idempotent offer row count and waited for that row; now also counts completion sink invocations and asserts one for the settle. The existing wait already checks the offer row on each event.

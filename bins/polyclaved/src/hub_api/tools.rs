@@ -488,17 +488,16 @@ impl Hub {
                     "SELECT basis_msg_id,title,mandate_json,max_runs,status FROM tickets
                      WHERE id=?1 AND hub_session_id=?2 AND repo_cwd=?3",
                     params![id,caller.session,caller.repo], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))
-                    .optional()?.ok_or(StoreError::NotFound)?;
+                    .optional()?.ok_or_else(|| StoreError::Missing("ticket not found in this session".into()))?;
                 let saved_mandate:Value = serde_json::from_str(&mandate)?;
-                if req.message_id.is_some_and(|b| Some(b)!=basis) || req.max_runs.is_some_and(|v|v>budget)
-                    || req.mandate.as_ref().is_some_and(|v|json!(v)!=saved_mandate) {
-                    return Err(StoreError::ConflictError);
-                }
+                if req.message_id.is_some_and(|b| Some(b)!=basis) { return Err(StoreError::Refused("ticket message cannot be changed".into())); }
+                if req.max_runs.is_some_and(|v|v>budget) { return Err(StoreError::Refused("ticket budget cannot be increased by this tool".into())); }
+                if req.mandate.as_ref().is_some_and(|v|json!(v)!=saved_mandate) { return Err(StoreError::Refused("ticket mandate cannot be changed".into())); }
                 let next = req.status.unwrap_or_else(||status.clone());
                 let title = req.title.unwrap_or(title);
-                if title.trim().is_empty() || title.len()>256 || (status!=next &&
-                    (status!="active" || !matches!(next.as_str(),"done"|"cancelled"|"blocked_on_user"))) {
-                    return Err(StoreError::ConflictError);
+                if title.trim().is_empty() || title.len()>256 { return Err(StoreError::Refused("ticket title must be non-empty and at most 256 bytes".into())); }
+                if status!=next && (status!="active" || !matches!(next.as_str(),"done"|"cancelled"|"blocked_on_user")) {
+                    return Err(StoreError::Refused(format!("cannot change ticket status from {status} to {next}")));
                 }
                 db.execute("UPDATE tickets SET title=?2,status=?3,updated_at=?4 WHERE id=?1",
                     params![id,title,next,now(db)?])?;
@@ -506,7 +505,10 @@ impl Hub {
                     "status":next,"limit":budget,"used":db.query_row("SELECT runs_used FROM tickets WHERE id=?1",[&id],|r|r.get::<_,u32>(0))?});
                 Store::append_change(db,ChangeTopic::Ticket,&id,&value)?;
                 Ok(value)
-            }).map_err(|_|Error::Policy);
+            }).map_err(|err| match err {
+                StoreError::Refused(reason) | StoreError::Missing(reason) => Error::Refused(reason),
+                other => Error::Refused(format!("ticket update failed: {other}")),
+            });
         }
         // Only the explicit user input claimed by this turn can authorize a new budget.
         let basis: i64 = self
@@ -525,13 +527,15 @@ impl Hub {
             return Err(Error::Refused("message not found in this session".into()));
         }
         if req.status.as_deref().is_some_and(|s| s != "active") {
-            return Err(Error::Policy);
+            return Err(Error::Refused("new tickets must have active status".into()));
         }
         let ticket = self.triage.explicit(
             &caller.session,
             basis,
-            &req.title.ok_or(Error::Policy)?,
-            req.mandate.ok_or(Error::Policy)?,
+            &req.title
+                .ok_or_else(|| Error::Refused("title is required".into()))?,
+            req.mandate
+                .ok_or_else(|| Error::Refused("mandate is required".into()))?,
             req.max_runs.unwrap_or(4),
         )?;
         Ok(json!(ticket))

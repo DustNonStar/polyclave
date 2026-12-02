@@ -937,6 +937,7 @@ impl Store {
         })
     }
 
+    /// Returns a terminal gate unchanged if another writer settled it first.
     pub fn begin_revise_round(&self, gate_id: &str) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
         self.write(move |db| {
@@ -960,6 +961,7 @@ impl Store {
     /// Nothing is armed here, so no merge can happen from this state. The head is
     /// checked inside the write, so a gate whose verified SHA moved is never left
     /// waiting for an approval that was about a different commit.
+    /// A terminal gate is returned unchanged if another writer settled it first.
     pub fn await_human_approval(
         &self,
         gate_id: &str,

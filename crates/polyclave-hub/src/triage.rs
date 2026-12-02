@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use polyclave_core::runs::{RunManager, RunRequest};
 use polyclave_proto::RunDto;
-use polyclave_store::{Store, TicketIntent};
+use polyclave_store::{Store, TicketIntent, MAX_TICKET_RUNS};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Component, Path};
@@ -83,8 +83,10 @@ impl Triage {
         mandate: Mandate,
         max: u32,
     ) -> Result<TicketIntent> {
-        if !(1..=20).contains(&max) {
-            return Err(Error::Refused("max_runs must be between 1 and 20".into()));
+        if !(1..=MAX_TICKET_RUNS).contains(&max) {
+            return Err(Error::Refused(format!(
+                "max_runs must be between 1 and {MAX_TICKET_RUNS}"
+            )));
         }
         if !mandate.valid() {
             return Err(Error::Refused("provide a valid ticket mandate".into()));
