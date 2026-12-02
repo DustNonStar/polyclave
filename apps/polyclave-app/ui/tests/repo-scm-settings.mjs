@@ -91,11 +91,21 @@ try {
       await card.getByText('Required approving reviews: 1').waitFor();
       assert.deepEqual(applies[0], { repo_slug: 'org/repo', base_branch: 'main', confirm: true });
       assert.deepEqual(await section.evaluate(el => [...el.querySelectorAll('*')].filter(e => e.scrollWidth > e.clientWidth && getComputedStyle(e).overflowX === 'visible').map(e => e.tagName)), []);
+      if (available) {
+        await card.getByLabel('Automatic merge mode').selectOption('direct');
+        const oldCard = await card.elementHandle();
+        const directSaved = page.waitForResponse(r => r.url().endsWith('/api/settings/repo-scm') && r.request().method() === 'PUT');
+        await card.getByRole('button', { name: 'Save', exact: true }).click();
+        await directSaved;
+        assert.equal(puts[1].merge_mode, 'direct');
+        await oldCard.waitForElementState('hidden');
+        await card.getByLabel('Automatic merge mode').waitFor();
+      }
       await card.getByLabel('Protected branch').uncheck();
       const removed = page.waitForResponse(r => r.url().endsWith('/api/settings/repo-scm') && r.request().method() === 'PUT');
       await card.getByRole('button', { name: 'Save', exact: true }).click();
       await removed;
-      assert.deepEqual(puts[1], { repo_slug: 'org/repo', protected_mode: null, merger_login: null, merge_mode: available ? 'by_risk' : 'human', extra_sensitive_paths: ['private/', 'secrets/'] });
+      assert.deepEqual(puts[available ? 2 : 1], { repo_slug: 'org/repo', protected_mode: null, merger_login: null, merge_mode: available ? 'direct' : 'human', extra_sensitive_paths: ['private/', 'secrets/'] });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       await page.locator('#modal').evaluate(d => d.close());
       if (width === 375) await page.getByRole('button', { name: 'Inspect', exact: true }).click();

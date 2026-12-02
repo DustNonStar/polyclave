@@ -44,6 +44,11 @@ try {
     await row('t1').getByRole('button', { name: 'Cancel', exact: true }).click();
     assert.equal(calls.length, 0);
     await row('t1').getByRole('button', { name: 'Close', exact: true }).click();
+    await row('t1').getByRole('button', { name: 'Done', exact: true }).press('Escape');
+    assert.equal(await row('t1').getByRole('button', { name: 'Close', exact: true }).isVisible(), true);
+    assert.equal(await row('t1').getByRole('button', { name: 'Done', exact: true }).count(), 0);
+    assert.equal(calls.length, 0);
+    await row('t1').getByRole('button', { name: 'Close', exact: true }).click();
     await row('t1').getByRole('button', { name: 'Done', exact: true }).click();
     await page.getByText(/A dispatch is still reserved/).waitFor();
     refuse = false;

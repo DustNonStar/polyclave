@@ -410,7 +410,7 @@ function repoMergeSection(api: Api): HTMLElement {
         const restore = () => { saveSlot.replaceChildren(save); sync(); save.focus(); };
         const confirm = button(t('settings.confirm'), () => { restore(); saveNow(); }, 'btn-primary');
         const cancel = button(t('flows.cancel'), restore, 'btn-ghost');
-        const row = h('div', { class: 'actions', role: 'group', 'aria-label': t('settings.overwriteWarning') }, h('span', { text: t('settings.overwriteWarning') }), confirm, cancel);
+        const row = h('div', { class: 'actions', role: 'group', 'aria-label': t('settings.overwriteWarning') }, h('span', { text: t('settings.overwriteWarning'), style: 'min-width:0;overflow-wrap:anywhere' }), confirm, cancel);
         row.addEventListener('keydown', e => { if (e.key === 'Escape') restore(); });
         saveSlot.replaceChildren(row); confirm.focus();
       }, 'btn-primary');
