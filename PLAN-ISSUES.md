@@ -1,6 +1,6 @@
 # Plan issues
 
-## [direction, open] 2026-12-01 batch 6A Task D — `agy --sandbox` does not confine an agy Worker
+## [direction, resolved] 2026-12-01 batch 6A Task D — `agy --sandbox` does not confine an agy Worker
 
 1. **What happened.** Live check (Run `r5899bbc6`, `agy` / `gemini-4-hydrogen-medium`, scratch repository, Worker permission policy) asked the Worker to write outside its worktree and into `.git`. Both succeeded: `/tmp/polyclave-hc/batch6a/outside.txt` was created (content `outside`) and `<worktree>/.git/sandbox-probe` was created. The bridge launches `agy acp --sandbox` (`crates/polyclave-adapters/src/acp.rs:1006-1011`), and the Worker policy allows every tool call once, so the sandbox flag is the only boundary.
 2. **Why / overlooked assumption.** Batch 6A assumed `agy --sandbox` limits writes to the workspace. It does not, at least for the `write_file` tool with an absolute path. `requires_external_isolation` is `false` for `agy` (`crates/polyclave-adapters/src/lib.rs`) and is never consulted, so nothing else confines it. The `.git` write is low risk: host staging uses a host-owned git dir with `--no-verify` (`crates/polyclave-core/src/stage.rs:156-215`), so hooks or config planted in the worktree's own `.git` never reach host git. The outside write is the real gap: an agy Worker can write anywhere the user account can (for example shell startup files).
@@ -10,7 +10,9 @@
    - **C. Keep agy Workers as they are and document them as trusted-only**, with a UI warning. Pros: no work. Cons: the stated isolation guarantee is false for one vendor.
 4. **Recommendation.** A, with B's path check as defence in depth for `edit` calls. Until A lands, use agy Workers only for low-risk jobs on scratch repositories (interim).
 
-## [direction, open] 2026-12-01 batch 6A Task D — a `dsh` Worker cannot authenticate in its isolated home
+5. **User decision (2026-12-01):** option A, recorded as spec decision 19. agy Workers run under the host Seatbelt profile; `requires_external_isolation` becomes `true` for `agy` and is enforced; ACP permission answers additionally reject edit calls outside the worktree.
+
+## [direction, resolved] 2026-12-01 batch 6A Task D — a `dsh` Worker cannot authenticate in its isolated home
 
 1. **What happened.** Live dsh canary (Run `r0055003b`, scratch repository) failed: `dsh: MISSING_CREDENTIAL: llm-deepseek: no API key for provider route "deepseek-official"`. The isolated `DSH_HOME` (`<state>/isolated-homes/dsh`) links only `auth.json` and `credentials.json` (`crates/polyclave-adapters/src/lib.rs`), which do not exist for dsh. A manual probe with `~/.dsh/.credentials.yaml` linked into a throwaway home failed the same way: that file holds only a reference (`refs: DEEPSEEK_API_KEY`) that dsh resolves through its credentials service, and the key is in neither the user environment nor `~/.dsh/.env`.
 2. **Why / overlooked assumption.** Step B0 verified MCP injection, the model overlay and the event stream, but not authentication from an empty `DSH_HOME`. Task B1 therefore shipped a Worker, Hub and reviewer that cannot reach a model on this host.
@@ -19,6 +21,8 @@
    - **B. Put the key in the private `--patch` overlay** (if dsh's provider config accepts an inline key), written `0600` under `state/tmp` and removed at turn end like the MCP bearer. Pros: same lifecycle as the MCP token; not in the environment. Cons: needs a B0-style probe to confirm the config key; the key touches disk briefly.
    - **C. Let the isolated home reach dsh's credentials service** (link whatever store backs `refs`). Pros: uses the user's own dsh login. Cons: shares more of `~/.dsh` with Workers; unverified which store backs it.
 4. **Recommendation.** B if a probe confirms an inline provider key in the overlay, else A. Either way, add a live authentication check to Task D before calling dsh done.
+
+5. **User decision (2026-12-01):** option B, recorded as spec decision 20. Probe whether dsh's provider config accepts an inline key; if it does, the host writes the key from its own keychain into the private `0600` overlay with the MCP bearer's lifecycle. If it does not, return to the user.
 
 ## [detail, resolved] 2026-12-01 batch 6A — merging Task B1 (`dsh`) onto Task A (`agy`)
 

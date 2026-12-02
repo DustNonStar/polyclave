@@ -97,6 +97,14 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
         - 仓库自定义的敏感路径。
     - **适用范围：** 只在 Polyclave 自己合并时生效，即单账号、`strict` 和 `local_only`。`designated_merger` 始终由指定的人在 GitHub 上合并。
     - **工单自动关闭：** 门禁记为 `merged` 后，若该 Ticket 下没有排队或运行中的 Run，也没有其他未结束的门禁，宿主自动将 Ticket 关为 `done` 并通知 Hub。
+19. **agy Worker 改由宿主 Seatbelt 隔离**（2026-12-01 用户决定，修订第 17 条中 agy 的部分）：
+    - batch 6A Task D 实机验证：`agy acp --sandbox` 下的 agy Worker 能写入 worktree 之外的路径和 worktree 的 `.git`，自带沙箱限制不住文件写入。
+    - agy Worker 与 Claude 一样运行在宿主 Seatbelt 配置中，只允许写入 worktree、agy 隔离 home 和 state 的 `tmp`；`requires_external_isolation` 对 agy 设为 `true`，并由宿主据此执行：无法提供该隔离的主机拒绝派发 agy Worker。
+    - 额外在 ACP 权限回答中拒绝路径落在 worktree 之外的编辑类调用，作为纵深防御。
+20. **dsh 的 DeepSeek 凭据经私有 `--patch` overlay 传入**（2026-12-01 用户决定）：
+    - batch 6A Task D 实机验证：隔离的 `DSH_HOME` 取不到 DeepSeek API key（`~/.dsh/.credentials.yaml` 只存引用，key 由 dsh 的凭据服务解析）。
+    - 先做 B0 式探测，确认 dsh 的 provider 配置是否接受内联 key；若接受，宿主从自身钥匙串取 key，写入现有的 `0600` 私有 overlay，与 MCP bearer 同一生命周期（回合结束即删除，恢复时清理残留），不进入环境变量、命令行或日志。
+    - 若探测表明不接受内联 key，回到用户决定（候选：经环境变量注入）。
 
 ---
 
