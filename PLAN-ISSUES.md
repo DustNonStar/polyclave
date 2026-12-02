@@ -1110,6 +1110,7 @@ The same call could back a Hub `wait_runs` tool.
 
 ## Batch 6B Tasks 3–4 — standing test-literal additions and authorized browser test extension
 
+- `pr_gate_is_async_enforces_i1_recovers_stalled_and_merges_clean_pr` uses a separate open Ticket and Run for stalled-gate recovery because the preceding merge legitimately auto-closes the first Ticket; existing assertions remain unchanged.
 - `pr_gate_review_mode_round_trips` (`crates/polyclave-proto/src/lib.rs:146`): adds the neutral fields `merge_mode: RepoMergeMode::Human` and `extra_sensitive_paths: Vec::new()` to `RepoScmSettingDto` under the standing test-literal authorization; its round-trip assertion is unchanged.
 - `repository_override_defaults_and_local_fallback` (`bins/polyclaved/src/hub_api/tests.rs:6921`): adds neutral `merge_mode: None` and `extra_sensitive_paths: None` to `PutRepoScmSettingReq` under the standing test-literal authorization; its assertions are unchanged.
 - `apps/polyclave-app/ui/tests/repo-scm-settings.mjs`: extended as authorized by Batch 6B Task 4 item 13 to cover the 3-way `merge_mode` selector (`human`, `direct`, `by_risk`), `extra_sensitive_paths`, `designated_merger` disablement, and honest error rendering when `scmAccounts()` or `repoScmSettings()` fails, while preserving all existing assertions.

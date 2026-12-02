@@ -6118,10 +6118,30 @@ async fn pr_gate_is_async_enforces_i1_recovers_stalled_and_merges_clean_pr() {
     );
 
     // Startup recovery escalates stalled reviewing gates.
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 SELECT 't-stalled',hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,1,'active','now','now' FROM tickets WHERE id='t-gate'",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 SELECT 'worker-stalled','Worker Stalled',role,repo_cwd,profile_id,provider_model,'now' FROM sessions WHERE id=(SELECT worker_session_id FROM runs WHERE id=?1)",
+                [&run_id],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                 SELECT 'r-stalled','t-stalled',hub_session_id,'worker-stalled','req-stalled',repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,'done','now','now' FROM runs WHERE id=?1",
+                [&run_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let stalled = hub
         .store
         .create_pr_gate(polyclave_store::NewPrGate {
-            run_id: run_id.clone(),
+            run_id: "r-stalled".into(),
             repo_slug: "org/repo".into(),
             branch: "feat/stalled".into(),
             base_sha: "base".into(),
