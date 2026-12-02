@@ -2572,4 +2572,5 @@ Not done: native macOS and Windows CI on this branch head (running on push); Tas
 
 **First steps for the next lead:**
 1. Confirm `polyclaved` is up on `127.0.0.1:4310` (re-read `local-auth.token` before calls).
-2. Ask the user before dispatching **Batch 6B Task 3** (per-repository merge modes `human`/`direct`/`by_risk` and automatic Ticket close, spec decision 18) in `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`, followed by Task 4 (UI, `status_detail` rendering, i18n, README) and Task 5 (live checks + closing the 32 stale Tickets).
+2. **Immediate next item (user, 2026-12-02):** probe and implement **vendor quota / balance queries** for `agy` (`agy usage --json`), `dsh` (`deepseek-account`), `claude`, and `codex`, exposing a unified host endpoint and UI display without leaking credentials. Ask the user before dispatching.
+3. Then continue **Batch 6B Task 3** (per-repository merge modes `human`/`direct`/`by_risk` and automatic Ticket close, spec decision 18) in `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`, followed by Task 4 (UI, `status_detail` rendering, i18n, README) and Task 5 (live checks + closing the 32 stale Tickets).

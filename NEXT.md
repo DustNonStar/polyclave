@@ -1,6 +1,8 @@
-# Next job: batch 6B — refusal reasons, Ticket close, merge modes, 6A carry-overs, UI and README
+# Next job: vendor quota/balance queries, then batch 6B (merge modes, UI and README)
 
-Batch 6A is closed (see `HANDOFF.md`, "Lead handover: Claude → Gemini (after batch 6A)"). The batch 6B work list (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`) has been revised for Batch 6B:
+**Immediate next item (user, 2026-12-02):** **Vendor quota / balance queries** for `agy`, `dsh`, `claude`, and `codex` (probe each CLI/adapter's exact non-interactive quota/balance mechanism — `agy usage --json`, `dsh` `deepseek-account`, `claude`, `codex` — then expose a unified host endpoint and UI display without leaking credentials). Ask the user to confirm the probe/plan before dispatching.
+
+Batch 6A and Batch 6B Task 2 are closed (see `HANDOFF.md`, "Lead handover: Gemini → Mac Gemini (after batch 6B Task 2)"). The batch 6B work list (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`) has been revised for Batch 6B:
 
 1. **Task 1 dropped** (agy over ACP for the Hub and the PR Gate reviewer): completed in batch 6A Task A.
 2. **Sandbox section replaced** with spec decisions 19 and 20 (`agy` and `dsh` Workers run under the host Seatbelt profile; `dsh` uses its own login and configured models).
