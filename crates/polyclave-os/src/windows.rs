@@ -109,7 +109,7 @@ fn build_command_line(command: &Command) -> io::Result<Vec<u16>> {
         }
         let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
         quote(&comspec, &mut line)?;
-        for flag in ["/d", "/s", "/c"] {
+        for flag in ["/d", "/s", "/v:off", "/c"] {
             line.push(b' ' as u16);
             line.extend(OsStr::new(flag).encode_wide());
         }
@@ -957,4 +957,179 @@ pub fn desktop_idle_secs() -> Option<u32> {
     }
     let tick = unsafe { GetTickCount() };
     Some(tick.wrapping_sub(info.dw_time) / 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::process::CommandExt;
+
+    fn decode_wide_command_line(wide: &[u16]) -> String {
+        assert_eq!(
+            wide.last().copied(),
+            Some(0),
+            "command line must be NUL-terminated"
+        );
+        String::from_utf16(&wide[..wide.len() - 1]).expect("valid UTF-16 command line")
+    }
+
+    fn batch_command_tail(command: &Command) -> (OsString, String) {
+        let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+        let mut quoted_comspec = Vec::new();
+        quote(&comspec, &mut quoted_comspec).unwrap();
+        let quoted_comspec = String::from_utf16(&quoted_comspec).unwrap();
+        let full = decode_wide_command_line(&build_command_line(command).unwrap());
+        let prefix = format!("{quoted_comspec} ");
+        let tail = full
+            .strip_prefix(&prefix)
+            .expect("batch command line should start with quoted COMSPEC");
+        (comspec, tail.to_owned())
+    }
+
+    #[test]
+    fn build_command_line_disables_delayed_expansion_for_batch_scripts() {
+        let mut cmd = Command::new(r"C:\tmp\bang!dir\!TEMP!\echo.cmd");
+        cmd.arg("!TEMP!").arg("unmatched!arg");
+        let (_, tail) = batch_command_tail(&cmd);
+        assert_eq!(
+            tail,
+            r#"/d /s /v:off /c ""C:\tmp\bang!dir\!TEMP!\echo.cmd" "!TEMP!" "unmatched!arg"""#
+        );
+
+        let mut bat_cmd = Command::new(r"C:\tmp\bang!dir\run.BAT");
+        bat_cmd.arg("unmatched!arg");
+        let (_, bat_tail) = batch_command_tail(&bat_cmd);
+        assert_eq!(
+            bat_tail,
+            r#"/d /s /v:off /c ""C:\tmp\bang!dir\run.BAT" "unmatched!arg"""#
+        );
+
+        let mut exe_cmd = Command::new(r"C:\tmp\tool.exe");
+        exe_cmd.arg("%TEMP%").arg(r#"a"b"#);
+        let exe_line = decode_wide_command_line(&build_command_line(&exe_cmd).unwrap());
+        assert!(!exe_line.contains("/v:off"));
+    }
+
+    #[test]
+    fn validate_batch_arg_rejects_quotes_percent_and_control_chars() {
+        for ok_arg in [
+            r"C:\tmp\bang!dir\!TEMP!\echo.cmd",
+            "!TEMP!",
+            "unmatched!arg",
+            "with spaces",
+        ] {
+            validate_batch_arg(OsStr::new(ok_arg)).unwrap();
+        }
+
+        for bad_arg in [
+            r#"C:\bad"dir\run.cmd"#,
+            r#"arg"with"quotes"#,
+            r"C:\Work\%TEMP%\isolated",
+            "line1\nline2",
+            "line1\rline2",
+            "nul\0byte",
+        ] {
+            let err = validate_batch_arg(OsStr::new(bad_arg))
+                .err()
+                .unwrap_or_else(|| panic!("expected InvalidInput for {bad_arg:?}"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        let bad_cmd_prog = Command::new(r#"C:\bad"dir\run.cmd"#);
+        assert_eq!(
+            build_command_line(&bad_cmd_prog).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let bad_bat_prog = Command::new(r#"C:\bad"dir\run.bat"#);
+        assert_eq!(
+            build_command_line(&bad_bat_prog).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let mut bad_batch_arg = Command::new(r"C:\tmp\run.cmd");
+        bad_batch_arg.arg(r#"bad"arg"#);
+        assert_eq!(
+            build_command_line(&bad_batch_arg).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn batch_command_line_v_off_overrides_enabled_delayed_expansion() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_script = dir.path().join("plain.cmd");
+        std::fs::write(
+            &plain_script,
+            "@echo off\r\necho ARG1=%~1\r\necho ARG2=%~2\r\n",
+        )
+        .unwrap();
+
+        let mut plain_cmd = Command::new(&plain_script);
+        plain_cmd.arg("!POLYCLAVE_BANG_PROBE!").arg("unmatched!arg");
+        let (comspec, plain_tail) = batch_command_tail(&plain_cmd);
+        let without_v_off = plain_tail.replacen("/v:off ", "", 1);
+        assert_ne!(without_v_off, plain_tail);
+
+        let expanded_out = Command::new(&comspec)
+            .arg("/v:on")
+            .raw_arg(&without_v_off)
+            .env("POLYCLAVE_BANG_PROBE", "EXPANDED")
+            .output()
+            .unwrap();
+        assert!(expanded_out.status.success());
+        let expanded_stdout = String::from_utf8(expanded_out.stdout).unwrap();
+        assert_eq!(
+            expanded_stdout.lines().collect::<Vec<_>>(),
+            vec!["ARG1=EXPANDED", "ARG2=unmatchedarg"]
+        );
+
+        let protected_out = Command::new(&comspec)
+            .arg("/v:on")
+            .raw_arg(&plain_tail)
+            .env("POLYCLAVE_BANG_PROBE", "EXPANDED")
+            .output()
+            .unwrap();
+        assert!(protected_out.status.success());
+        let protected_stdout = String::from_utf8(protected_out.stdout).unwrap();
+        assert_eq!(
+            protected_stdout.lines().collect::<Vec<_>>(),
+            vec!["ARG1=!POLYCLAVE_BANG_PROBE!", "ARG2=unmatched!arg"]
+        );
+
+        let bang_dir = dir.path().join("bang!dir").join("!TEMP!");
+        std::fs::create_dir_all(&bang_dir).unwrap();
+        let bang_script = bang_dir.join("echo.cmd");
+        std::fs::write(
+            &bang_script,
+            "@echo off\r\nset LOCAL_PROBE=EXPANDED\r\necho SCRIPT=%~0\r\necho ARG1=%~1\r\necho ARG2=%~2\r\necho ARG3=%~3\r\necho LITERAL=!LOCAL_PROBE!\r\n",
+        )
+        .unwrap();
+
+        let mut bang_cmd = Command::new(&bang_script);
+        bang_cmd
+            .arg("!TEMP!")
+            .arg("unmatched!arg")
+            .arg(r"dir\!POLYCLAVE_BANG_PROBE!\bang!dir");
+        let (comspec, bang_tail) = batch_command_tail(&bang_cmd);
+        let bang_out = Command::new(&comspec)
+            .arg("/v:on")
+            .raw_arg(&bang_tail)
+            .env("POLYCLAVE_BANG_PROBE", "EXPANDED")
+            .output()
+            .unwrap();
+        assert!(bang_out.status.success());
+        let bang_stdout = String::from_utf8(bang_out.stdout).unwrap();
+        assert_eq!(
+            bang_stdout.lines().collect::<Vec<_>>(),
+            vec![
+                format!("SCRIPT={}", bang_script.display()),
+                "ARG1=!TEMP!".to_owned(),
+                "ARG2=unmatched!arg".to_owned(),
+                r"ARG3=dir\!POLYCLAVE_BANG_PROBE!\bang!dir".to_owned(),
+                "LITERAL=!LOCAL_PROBE!".to_owned(),
+            ]
+        );
+    }
 }

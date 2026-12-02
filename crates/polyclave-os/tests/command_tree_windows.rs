@@ -114,7 +114,9 @@ fn managed_child_batch_launch_handles_spaces_and_rejects_percent_paths() {
 
     let mut bad_arg_cmd = Command::new(&script);
     bad_arg_cmd.arg("C:\\Users\\%TEMP%\\isolated");
-    let err = ManagedChild::spawn(&mut bad_arg_cmd).unwrap_err();
+    let err = ManagedChild::spawn(&mut bad_arg_cmd)
+        .err()
+        .expect("percent argument should be rejected");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
     let percent_dir = dir.path().join("dir%TEMP%name");
@@ -122,6 +124,67 @@ fn managed_child_batch_launch_handles_spaces_and_rejects_percent_paths() {
     let percent_script = percent_dir.join("run.cmd");
     std::fs::write(&percent_script, "@echo off\r\necho ok\r\n").unwrap();
     let mut bad_prog_cmd = Command::new(&percent_script);
-    let err = ManagedChild::spawn(&mut bad_prog_cmd).unwrap_err();
+    let err = ManagedChild::spawn(&mut bad_prog_cmd)
+        .err()
+        .expect("percent script path should be rejected");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn managed_child_batch_launch_preserves_bang_paths_and_args() {
+    let dir = tempfile::tempdir().unwrap();
+    let bang_dir = dir.path().join("bang!dir").join("!TEMP!");
+    std::fs::create_dir_all(&bang_dir).unwrap();
+    let script = bang_dir.join("echo.cmd");
+    std::fs::write(
+        &script,
+        "@echo off\r\nset LOCAL_PROBE=EXPANDED\r\necho SCRIPT=%~0\r\necho ARG1=%~1\r\necho ARG2=%~2\r\necho ARG3=%~3\r\necho LITERAL=!LOCAL_PROBE!\r\n",
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(&script);
+    cmd.env("POLYCLAVE_BANG_PROBE", "EXPANDED")
+        .arg("!TEMP!")
+        .arg("unmatched!arg")
+        .arg(r"dir\!POLYCLAVE_BANG_PROBE!\bang!dir");
+    let mut managed = ManagedChild::spawn(&mut cmd).unwrap();
+    let mut stdout = managed.take_stdout().unwrap();
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).unwrap();
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec![
+            format!("SCRIPT={}", script.display()),
+            "ARG1=!TEMP!".to_owned(),
+            "ARG2=unmatched!arg".to_owned(),
+            r"ARG3=dir\!POLYCLAVE_BANG_PROBE!\bang!dir".to_owned(),
+            "LITERAL=!LOCAL_PROBE!".to_owned(),
+        ]
+    );
+    drop(managed);
+}
+
+#[test]
+fn managed_child_batch_launch_rejects_embedded_double_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("echo.cmd");
+    std::fs::write(&script, "@echo off\r\necho ok\r\n").unwrap();
+
+    let mut bad_arg_cmd = Command::new(&script);
+    bad_arg_cmd.arg(r#"C:\Work\bad"arg\isolated"#);
+    let err = ManagedChild::spawn(&mut bad_arg_cmd)
+        .err()
+        .expect("embedded quote argument should be rejected");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // NTFS rejects `"` in filenames on disk, so validate_batch_arg must fail closed
+    // before spawning using the in-memory script paths.
+    for ext in ["run.cmd", "run.bat"] {
+        let bad_script = dir.path().join(r#"bad"dir"#).join(ext);
+        let mut bad_prog_cmd = Command::new(&bad_script);
+        let err = ManagedChild::spawn(&mut bad_prog_cmd)
+            .err()
+            .expect("embedded quote script path should be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 }
