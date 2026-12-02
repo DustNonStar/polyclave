@@ -790,3 +790,17 @@ fn failed_directory_preparation_has_a_durable_attempt_reservation() {
     assert_eq!(next.attempt.attempt_no, 2);
     assert_ne!(next.workspace.staging, residual);
 }
+
+#[test]
+fn recover_removes_stale_dsh_patch_overlay() {
+    let (tmp, rm, runner, mut req) = fixture();
+    req.vendor = polyclave_proto::Vendor::Dsh;
+    let (run, _) = rm.accept(req).unwrap();
+    let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &work, "previous-boot".into());
+    let patch = polyclave_adapters::tmp_dsh_patch_path(&tmp.path().join("state"), turn);
+    std::fs::write(&patch, "secret-yaml").unwrap();
+    assert!(patch.is_file());
+    assert_eq!(runner.recover().unwrap(), 1);
+    assert!(!patch.exists());
+}

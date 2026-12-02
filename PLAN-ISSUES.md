@@ -1,5 +1,28 @@
 # Plan issues
 
+## [detail, resolved] 2026-12-01 batch 6A — merging Task B1 (`dsh`) onto Task A (`agy`)
+
+1. **What happened.** Task B1 was written against the `main` before Task A. Both wire a new vendor into the same reviewer, Hub, store and test code, so `git merge dot/batch6a-dsh` onto the Task A head conflicted in `PLAN-ISSUES.md`, `bins/polyclaved/src/hub_api.rs`, `bins/polyclaved/src/hub_api/tests.rs`, `crates/polyclave-adapters/tests/worker.rs`, `crates/polyclave-hub/src/cli_provider.rs` and `crates/polyclave-store/src/hub.rs`. The lead resolved them (the user asked the lead to do the merge).
+2. **Why.** Each branch assumed the other vendor was still unwired: Task A's tests expected `dsh` to have no one-shot CLI reviewer, and Task B1's tests expected `agy` to have none.
+3. **Resolution (no behaviour change beyond both features).**
+   - Reviewer: one override mechanism (`cli_overrides` with `override_for` / `resolve_cli`, plus B1's `new` and test-only `with_cli_override`); `reviewer_cli_name` returns `agy` and `dsh`; `agy` keeps its ACP-bridge early return in `OneShotCliModelProvider::complete`, and `dsh`/Codex/Claude keep B1's overlay and cancellation guard.
+   - Hub: B1's `dsh` line handling (missing-thread on `error.message` and `final.text`, activity on `thinking`/`text`/`tool_call`/`tool_result`, usage on `final`, `final` session/text fallback only on a completed `final`) moved into Task A's `CliOutputCollector::push_line`; `terminal` removes the `dsh` overlay and MCP config as in B1; session kinds `codex_cli`, `claude_cli`, `agy_cli`, `dsh_cli`.
+   - Store: both `agy_cli` and `dsh_cli` session vendors and built-in profiles; the usage `CASE` maps `dsh` to DeepSeek and `agy` to Antigravity.
+4. **Test edits (both already authorized for this test by the Task A and Task B1 entries; recorded here):**
+   - `host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile` (`bins/polyclaved/src/hub_api/tests.rs`): both executors also override `dsh` to a missing path, so `dsh` still refuses where Task A expected it; B1's final step (a fake `dsh` makes `dsh` available) is kept, applied to `host_missing`.
+   - `agy_reviewer_availability_and_cli_name_work_without_loopback` (new in Task A, `bins/polyclaved/src/hub_api.rs`): `reviewer_cli_name(Dsh)` is now `Some("dsh")` and a fake `dsh` override makes `dsh` available; a missing `dsh` override still refuses.
+   - `vendor_daemon_reviewer_and_profile_matrix_covers_all_four_vendors` (new in Task B1): `agy` now has reviewer CLI `agy` and its built-in profile is asserted for all four vendors.
+
+## [detail, resolved] 2026-12-01 batch 6A Task B1 round 2 — removing the dsh MCP token from the environment
+
+Round-2 item 6 (lead) requires `POLYCLAVE_MCP_TOKEN` to leave the `dsh` Worker and Hub environments, because `dsh` authenticates through the overlay's `Authorization` header. One pre-existing test asserted the opposite for `dsh`:
+
+- `agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env` (`crates/polyclave-adapters/tests/worker.rs:619-622`):
+  - **Old:** `assert!(dsh_cmd.env.iter().any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == "fixture-turn-key"));`
+  - **New:** `assert!(!dsh_cmd.env.iter().any(|(k, _)| k == "POLYCLAVE_MCP_TOKEN"));`
+
+The `agy` assertion in the same test is unchanged, as item 6 requires. Recorded here instead of stopping, because the alternative is a branch whose test contradicts the instruction; revert this entry and the assertion if the lead prefers a separate authorization round for it.
+
 ## [detail, recorded] 2026-12-01 batch 6A Task A — `agy` ACP bridge policies and authorized test edits
 
 1. **`host_tools_only` permission payload inspection & offline sandbox boundary (`crates/polyclave-adapters/src/acp.rs` `is_host_mcp_tool_call`):**
@@ -22,10 +45,20 @@
 
 ## [detail, resolved] 2026-12-01 batch 6A Task B1 — authorized `dsh` adapter test updates
 
-Lifting `Error::DshModelUnsupported` and passing `--patch <overlay>` in `dsh_worker` requires updating two existing tests in `crates/polyclave-adapters/tests/worker.rs` (authorized for Task B1 alongside `bins/polyclaved/src/hub_api/tests.rs:2444,2461` and `crates/polyclave-core/tests/worker.rs:1165`):
+Lifting `Error::DshModelUnsupported`, injecting MCP + model via `--patch`, and wiring host staging / CLI reviewer for `Vendor::Dsh` requires updating four existing tests (authorized for Task B1 in `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a.md:79` and this entry):
 
-- `worker_reasoning_effort_preserves_existing_arguments` (`crates/polyclave-adapters/tests/worker.rs:49-55,68-81`): replace the `Err(Error::DshModelUnsupported)` assertion for `model: Some("custom")` with verifying `dsh_worker` succeeds using `--patch <overlay>` (`agent-default-model` with `provider: deepseek-official`, `model: custom`), and remove the `dsh` overlay file between loop calls with the same `turn_id`.
-- `dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused` (`crates/polyclave-adapters/tests/worker.rs:832-897`) and helpers (`:764-814`, `REAL_DSH_HEADLESS_OPTIONS`, `STRICT_FAKE_DSH`): verify `dsh_worker(&ctx(Some("deepseek-v4")))` succeeds via `--patch <overlay>` without passing `--model` on the CLI, and teach the strict flag validator/fake to accept launcher option `--patch <file>` before headless app flags.
+- `worker_reasoning_effort_preserves_existing_arguments` (`crates/polyclave-adapters/tests/worker.rs:49-55,68-81`):
+  - **Old:** asserted `dsh_worker(&WorkerContext { model: Some("custom"), ..ctx })` returned `Err(Error::DshModelUnsupported)` and removed only `tmp/mcp-turn-21.json` between loop calls.
+  - **New:** asserts `dsh_worker(&WorkerContext { model: Some("custom"), ..ctx })` succeeds with `--profile headless --patch <overlay>` before `--json`, no `--model` in argv, overlay containing `agent-default-model` (`provider: deepseek-official`, `model: "custom"`) and `mcp-polyclave`; removes both `tmp/mcp-turn-21.json` and `tmp/dsh-patch-turn-21.yml` between loop calls.
+- `dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused` (`crates/polyclave-adapters/tests/worker.rs:832-897`) and helpers (`:764-814`, `REAL_DSH_HEADLESS_OPTIONS`, `STRICT_FAKE_DSH`):
+  - **Old:** asserted `dsh_worker(&ctx(Some("deepseek-v4")))` failed with `Err(Error::DshModelUnsupported)` and rejected `--patch` in `REAL_DSH_HEADLESS_OPTIONS` / `STRICT_FAKE_DSH`.
+  - **New:** accepts launcher option `--patch <file>` before headless app flags (still rejecting `--patch` after app flags and unknown `--model`), and verifies `dsh_worker(&ctx(Some("deepseek-v4")))` succeeds via `0600` `--patch <overlay>` without passing `--model` or the token on argv.
+- `an_agy_worker_gets_commit_and_stage_but_dsh_does_not` (`crates/polyclave-core/tests/worker.rs:1165`):
+  - **Old:** `(polyclave_proto::Vendor::Dsh, false)` (expected `commit_and_stage` absent from `tools/list`).
+  - **New:** `(polyclave_proto::Vendor::Dsh, true)` (host staging enabled for all four vendors).
+- `host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile` (`bins/polyclaved/src/hub_api/tests.rs:2433,2444,2461`):
+  - **Old:** asserted `host.check_available(&spec(Vendor::Dsh))` unconditionally failed with `Err(Error::Credential)` because `Dsh` had no one-shot CLI reviewer.
+  - **New:** asserts `Err(Error::Credential)` when `Dsh` has no resolving CLI/API profile (using `HostReviewerExecutor::with_cli_override` pointing at a missing binary so host `PATH` never causes flakiness) and asserts `Ok(())` when a `dsh` executable resolves.
 
 ## [detail, resolved] 2026-12-01 batch 6A Step B0 — dsh MCP injection, model overlay, permission preset, and JSONL stream
 

@@ -196,6 +196,10 @@ impl TurnRunner {
                 .or_else(|| {
                     name.strip_prefix("mcp-turn-")
                         .and_then(|s| s.strip_suffix(".json"))
+                })
+                .or_else(|| {
+                    name.strip_prefix("dsh-patch-turn-")
+                        .and_then(|s| s.strip_suffix(".yml"))
                 });
             if id
                 .and_then(|n| n.parse::<i64>().ok())

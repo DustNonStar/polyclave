@@ -14,12 +14,77 @@ pub use claude::{
     sync_claude_session_for_worktree,
 };
 pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
-pub use dsh::{dsh_args, dsh_worker, parse_dsh};
+pub use dsh::{
+    dsh_args, dsh_args_with_patch, dsh_final_completed, dsh_final_failure_text, dsh_model_override,
+    dsh_worker, parse_dsh, render_dsh_patch_yaml,
+};
 
 use polyclave_os::{canonical_real_path, create_private_dir, prepare_isolated_link};
 use polyclave_proto::{ReasoningEffort, Vendor};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+pub const ALL_VENDORS: [Vendor; 4] = [Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpInjection {
+    CodexCliConfig,
+    ClaudeMcpConfigFile,
+    AcpBridge,
+    DshPatchOverlay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VendorCapabilities {
+    pub vendor: Vendor,
+    pub cli_name: &'static str,
+    pub hub_provider_kind: &'static str,
+    pub uses_host_staging: bool,
+    pub mcp_injection: McpInjection,
+    pub supports_reasoning_effort: bool,
+    pub requires_external_isolation: bool,
+}
+
+pub const fn vendor_capabilities(vendor: Vendor) -> VendorCapabilities {
+    match vendor {
+        Vendor::Codex => VendorCapabilities {
+            vendor,
+            cli_name: "codex",
+            hub_provider_kind: "codex_cli",
+            uses_host_staging: true,
+            mcp_injection: McpInjection::CodexCliConfig,
+            supports_reasoning_effort: true,
+            requires_external_isolation: false,
+        },
+        Vendor::Claude => VendorCapabilities {
+            vendor,
+            cli_name: "claude",
+            hub_provider_kind: "claude_cli",
+            uses_host_staging: true,
+            mcp_injection: McpInjection::ClaudeMcpConfigFile,
+            supports_reasoning_effort: true,
+            requires_external_isolation: true,
+        },
+        Vendor::Agy => VendorCapabilities {
+            vendor,
+            cli_name: "agy",
+            hub_provider_kind: "agy_cli",
+            uses_host_staging: true,
+            mcp_injection: McpInjection::AcpBridge,
+            supports_reasoning_effort: false,
+            requires_external_isolation: false,
+        },
+        Vendor::Dsh => VendorCapabilities {
+            vendor,
+            cli_name: "dsh",
+            hub_provider_kind: "dsh_cli",
+            uses_host_staging: true,
+            mcp_injection: McpInjection::DshPatchOverlay,
+            supports_reasoning_effort: false,
+            requires_external_isolation: false,
+        },
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -27,8 +92,6 @@ pub enum Error {
     Invalid,
     #[error("Claude worker not started: no verified external filesystem and network sandbox is available")]
     ClaudeIsolationUnavailable,
-    #[error("DeepSeek Harness worker not started: `dsh headless` has no way to choose a model; leave the model unset for dsh")]
-    DshModelUnsupported,
     #[error("worker setup failed")]
     Io(#[from] std::io::Error),
 }
@@ -93,6 +156,12 @@ pub fn tmp_config_path(state_dir: &Path, turn_id: i64) -> PathBuf {
         .join(format!("mcp-turn-{turn_id}.json"))
 }
 
+pub fn tmp_dsh_patch_path(state_dir: &Path, turn_id: i64) -> PathBuf {
+    state_dir
+        .join("tmp")
+        .join(format!("dsh-patch-turn-{turn_id}.yml"))
+}
+
 fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -123,6 +192,20 @@ pub fn claude_secure_storage_dir() -> OsString {
     std::env::var_os("CLAUDE_CONFIG_DIR").unwrap_or_default()
 }
 
+/// Creates a private directory, tolerating one that already exists as a real directory.
+fn private_dir(path: &Path) -> Result<(), Error> {
+    match create_private_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::symlink_metadata(path)?.file_type().is_dir() =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Prepares `<state_dir>/isolated-homes/<vendor>` and links only credentials and `skills`.
 pub fn prepare_isolated_home(state_dir: &Path, vendor: Vendor) -> Result<PathBuf, Error> {
     prepare_isolated_home_from(state_dir, vendor, default_vendor_source(vendor).as_deref())
@@ -134,12 +217,7 @@ pub fn prepare_isolated_home_from(
     vendor: Vendor,
     source_dir: Option<&Path>,
 ) -> Result<PathBuf, Error> {
-    let vendor_name = match vendor {
-        Vendor::Codex => "codex",
-        Vendor::Claude => "claude",
-        Vendor::Agy => "agy",
-        Vendor::Dsh => "dsh",
-    };
+    let vendor_name = vendor_capabilities(vendor).cli_name;
     let entries: &[&str] = match vendor {
         Vendor::Codex => &["auth.json"],
         Vendor::Claude => &[".credentials.json"],
@@ -149,13 +227,7 @@ pub fn prepare_isolated_home_from(
     let parent = state_dir.join("isolated-homes");
     let isolated = parent.join(vendor_name);
     for p in [&parent, &isolated] {
-        match create_private_dir(p) {
-            Ok(()) => {}
-            Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && std::fs::symlink_metadata(p)?.file_type().is_dir() => {}
-            Err(e) => return Err(e.into()),
-        }
+        private_dir(p)?;
     }
     let isolated = canonical_real_path(&isolated)?;
     let dst_skills = isolated.join("skills");
@@ -164,13 +236,7 @@ pub fn prepare_isolated_home_from(
             remove_isolated_entry(&dst_skills, &meta)?;
         }
     }
-    match create_private_dir(&dst_skills) {
-        Ok(()) => {}
-        Err(e)
-            if e.kind() == std::io::ErrorKind::AlreadyExists
-                && std::fs::symlink_metadata(&dst_skills)?.file_type().is_dir() => {}
-        Err(e) => return Err(e.into()),
-    }
+    private_dir(&dst_skills)?;
     if let Some(src_root) = source_dir {
         if canonical_real_path(src_root).ok().as_deref() == Some(isolated.as_path()) {
             return Ok(isolated);

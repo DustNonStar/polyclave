@@ -289,9 +289,51 @@ struct OneShotCliModelProvider {
     workdir: PathBuf,
 }
 
+/// Stops a one-shot review CLI when the provider future is dropped.
+///
+/// `spawn_blocking` keeps running after its future is dropped, so a cancelled
+/// review would otherwise leave a hung CLI (and, for `dsh`, its token-bearing
+/// overlay) alive. Dropping this guard kills the child, which closes stdout, so
+/// the blocking reader sees EOF and returns.
+struct KillReviewOnDrop {
+    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    overlay: Option<PathBuf>,
+}
+
+impl Drop for KillReviewOnDrop {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        take_and_kill(&self.child);
+        if let Some(path) = self.overlay.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Kills and reaps whatever child the shared slot still holds.
+fn take_and_kill(slot: &std::sync::Mutex<Option<std::process::Child>>) {
+    let child = slot.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
 impl OneShotCliModelProvider {
     fn from_vendor(vendor: Vendor, state: &FsPath, workdir: &FsPath) -> HubResult<Self> {
         Self::from_vendor_with_executable(vendor, None, state, workdir)
+    }
+
+    #[cfg(test)]
+    fn from_vendor_with_bin(
+        vendor: Vendor,
+        executable: &FsPath,
+        state: &FsPath,
+        workdir: &FsPath,
+    ) -> HubResult<Self> {
+        Self::from_vendor_with_executable(vendor, Some(executable), state, workdir)
     }
 
     fn from_vendor_with_executable(
@@ -355,13 +397,48 @@ impl HubModelProvider for OneShotCliModelProvider {
                 )
                 .await;
             }
+            // The overlay and the child slot belong to this side of the call, so
+            // cancelling the future can take both of them down.
+            let patch_path = match polyclave_adapters::dsh_model_override(Some(&model)) {
+                Some(model) if vendor == Vendor::Dsh => {
+                    let yaml = polyclave_adapters::render_dsh_patch_yaml(None, Some(model))
+                        .map_err(|_| Error::Profile)?;
+                    // `prepare_isolated_home` lays homes out as
+                    // `<state>/isolated-homes/<vendor>`; private per-run files
+                    // belong in `<state>/tmp`.
+                    let dir = isolated_home
+                        .parent()
+                        .and_then(FsPath::parent)
+                        .ok_or(Error::NotStarted)?
+                        .join("tmp");
+                    ensure_private(&dir)?;
+                    let path = dir.join(format!("dsh-oneshot-{}.yml", uuid::Uuid::new_v4()));
+                    polyclave_os::write_private_file(&path, yaml.as_bytes())
+                        .map_err(|_| Error::NotStarted)?;
+                    Some(path)
+                }
+                _ => None,
+            };
+            let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> = Default::default();
+            let guard = KillReviewOnDrop {
+                child: child_slot.clone(),
+                cancelled: Default::default(),
+                overlay: patch_path.clone(),
+            };
+            let slot = child_slot.clone();
+            let cancelled = guard.cancelled.clone();
             let (text, reasoning, success) = spawn_blocking(move || {
                 use std::io::{BufRead, BufReader, Write};
                 use std::process::{Command, Stdio};
 
                 let resolved =
                     polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
-                let args = one_shot_cli_args(vendor, &model, reasoning_effort)?;
+                let args = one_shot_cli_args_with_patch(
+                    vendor,
+                    &model,
+                    reasoning_effort,
+                    patch_path.as_deref(),
+                )?;
                 let mut cmd = Command::new(&resolved);
                 cmd.current_dir(&workdir)
                     .stdin(Stdio::piped())
@@ -377,20 +454,41 @@ impl HubModelProvider for OneShotCliModelProvider {
                             polyclave_adapters::claude_secure_storage_dir(),
                         );
                     }
+                    Vendor::Dsh => {
+                        cmd.env("DSH_HOME", &isolated_home)
+                            .env("DSH_PERMISSION_MODE", "read-only")
+                            .env_remove("POLYCLAVE_MCP_TOKEN");
+                    }
                     _ => return Err(Error::Profile),
                 }
                 cmd.args(args);
                 let mut child = cmd.spawn().map_err(|_| Error::NotStarted)?;
-                if let Some(mut stdin) = child.stdin.take() {
+                let stdout = child.stdout.take().ok_or(Error::NotStarted)?;
+                let stdin = child.stdin.take();
+                // Publish the child before writing the prompt, so a cancellation
+                // in either window still reaches it.
+                *slot.lock().map_err(|_| Error::NotStarted)? = Some(child);
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    take_and_kill(&slot);
+                    return Err(Error::NotStarted);
+                }
+                if let Some(mut stdin) = stdin {
                     let _ = stdin.write_all(prompt.as_bytes());
                 }
-                let stdout = child.stdout.take().ok_or(Error::NotStarted)?;
                 let mut text = String::new();
                 let mut reasoning = String::new();
+                let mut saw_error = false;
+                let mut saw_final_success = false;
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let dsh_final_text = (vendor == Vendor::Dsh)
+                        .then(|| serde_json::from_str::<Value>(&line).ok())
+                        .flatten()
+                        .filter(|v| v["type"] == "final")
+                        .and_then(|v| v["text"].as_str().map(str::to_owned));
                     let ev = match vendor {
                         Vendor::Codex => polyclave_adapters::parse_codex(&line),
                         Vendor::Claude => polyclave_adapters::parse_claude(&line),
+                        Vendor::Dsh => polyclave_adapters::parse_dsh(&line),
                         _ => None,
                     };
                     if let Some(ev) = ev {
@@ -403,17 +501,41 @@ impl HubModelProvider for OneShotCliModelProvider {
                                 reasoning.push_str(&r);
                                 let _ = events.send(ProviderEvent::Reasoning(r));
                             }
-                            _ => {}
+                            AgentEvent::Finished { success: true } => {
+                                saw_final_success = true;
+                                if text.is_empty() {
+                                    if let Some(fallback) =
+                                        dsh_final_text.filter(|s| !s.trim().is_empty())
+                                    {
+                                        text.push_str(&fallback);
+                                        let _ = events.send(ProviderEvent::Text(fallback));
+                                    }
+                                }
+                            }
+                            AgentEvent::Finished { success: false } => {
+                                saw_error = true;
+                            }
+                            AgentEvent::Session { .. } => {}
                         }
                     }
                 }
-                let status = child.wait().map_err(|_| Error::NotStarted)?;
+                let status = match slot.lock().map_err(|_| Error::NotStarted)?.take() {
+                    Some(mut child) => child.wait().map_err(|_| Error::NotStarted)?,
+                    // A cancellation reaped the child; the reply is discarded anyway.
+                    None => return Err(Error::NotStarted),
+                };
                 let _ = events.send(ProviderEvent::Finished);
-                Ok((text, reasoning, status.success()))
+                // A `dsh` review needs a completed terminal event: exited-zero with
+                // streamed text can be a truncated or unrecognised stream.
+                let success =
+                    status.success() && !saw_error && (vendor != Vendor::Dsh || saw_final_success);
+                Ok((text, reasoning, success))
             })
             .await
             .map_err(|_| Error::NotStarted)??;
-            if !success && text.trim().is_empty() {
+            // Also removes the overlay when the review fails.
+            drop(guard);
+            if !success && (vendor == Vendor::Dsh || text.trim().is_empty()) {
                 return Err(Error::NotStarted);
             }
             Ok(HubReply {
@@ -427,10 +549,20 @@ impl HubModelProvider for OneShotCliModelProvider {
     }
 }
 
+#[cfg(test)]
 fn one_shot_cli_args(
     vendor: Vendor,
     model: &str,
     reasoning_effort: Option<ReasoningEffort>,
+) -> HubResult<Vec<std::ffi::OsString>> {
+    one_shot_cli_args_with_patch(vendor, model, reasoning_effort, None)
+}
+
+fn one_shot_cli_args_with_patch(
+    vendor: Vendor,
+    model: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+    patch_path: Option<&FsPath>,
 ) -> HubResult<Vec<std::ffi::OsString>> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     match vendor {
@@ -479,6 +611,26 @@ fn one_shot_cli_args(
                 args.extend(polyclave_adapters::claude_effort_args(effort));
             }
         }
+        Vendor::Dsh => {
+            args.push("--profile".into());
+            args.push("headless".into());
+            if let Some(patch) = patch_path {
+                args.push("--patch".into());
+                args.push(patch.as_os_str().to_owned());
+            }
+            args.extend(
+                [
+                    "--json",
+                    "--permission-mode",
+                    "read-only",
+                    "--approval-policy",
+                    "never",
+                    "-",
+                ]
+                .into_iter()
+                .map(Into::into),
+            );
+        }
         _ => return Err(Error::Profile),
     }
     Ok(args)
@@ -513,6 +665,24 @@ struct HostReviewerExecutor {
 }
 
 impl HostReviewerExecutor {
+    fn new(store: Store, state: PathBuf) -> Self {
+        Self {
+            store,
+            state,
+            cli_overrides: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_cli_override(mut self, vendor: Vendor, path: PathBuf) -> Self {
+        if let Some((_, existing)) = self.cli_overrides.iter_mut().find(|(v, _)| *v == vendor) {
+            *existing = path;
+        } else {
+            self.cli_overrides.push((vendor, path));
+        }
+        self
+    }
+
     fn override_for(&self, vendor: Vendor) -> Option<&FsPath> {
         self.cli_overrides
             .iter()
@@ -586,7 +756,7 @@ fn reviewer_cli_name(vendor: Vendor) -> Option<&'static str> {
         Vendor::Codex => Some("codex"),
         Vendor::Claude => Some("claude"),
         Vendor::Agy => Some("agy"),
-        _ => None,
+        Vendor::Dsh => Some("dsh"),
     }
 }
 
@@ -822,11 +992,7 @@ impl Stage2Deps {
     fn new(store: Store, state: PathBuf, runner: TurnRunner) -> Self {
         Self {
             scm: Mutex::new(None),
-            reviewer: Mutex::new(Arc::new(HostReviewerExecutor {
-                store,
-                state,
-                cli_overrides: Vec::new(),
-            })),
+            reviewer: Mutex::new(Arc::new(HostReviewerExecutor::new(store, state))),
             pusher: Mutex::new(Arc::new(GitMirrorPusher::default())),
             worker_revise: Mutex::new(Some(Arc::new(HostWorkerReviseExecutor { runner }))),
             council_participants: Mutex::new(None),
@@ -1320,6 +1486,11 @@ impl Hub {
                 )?),
                 "agy_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
                     Vendor::Agy,
+                    &self.state,
+                    FsPath::new(repo_cwd),
+                )?),
+                "dsh_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                    Vendor::Dsh,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
@@ -2283,16 +2454,21 @@ impl Hub {
             Ok((claim, role, kind, memory, hub_preset))
         })
         .await?;
-        if matches!(kind.as_str(), "codex_cli" | "claude_cli" | "agy_cli") {
+        if matches!(
+            kind.as_str(),
+            "codex_cli" | "claude_cli" | "agy_cli" | "dsh_cli"
+        ) {
             let hub = self.clone();
             let flag = stop.flag.clone();
             return blocking(move || {
-                let (vendor, binary) = match kind.as_str() {
-                    "codex_cli" => (Vendor::Codex, "codex"),
-                    "claude_cli" => (Vendor::Claude, "claude"),
-                    "agy_cli" => (Vendor::Agy, "agy"),
+                let vendor = match kind.as_str() {
+                    "codex_cli" => Vendor::Codex,
+                    "claude_cli" => Vendor::Claude,
+                    "agy_cli" => Vendor::Agy,
+                    "dsh_cli" => Vendor::Dsh,
                     _ => return Err(Error::Profile),
                 };
+                let binary = polyclave_adapters::vendor_capabilities(vendor).cli_name;
                 let effort = hub_preset
                     .as_ref()
                     .filter(|p| p.vendor == vendor)
@@ -2484,6 +2660,8 @@ fn finish_error(
     })?;
     store.hub_end_without_reply(turn, reason)?;
     let _ = std::fs::remove_file(tmp.join(format!("turn-{turn}.released")));
+    let _ = std::fs::remove_file(tmp.join(format!("dsh-patch-turn-{turn}.yml")));
+    let _ = std::fs::remove_file(tmp.join(format!("mcp-turn-{turn}.json")));
     Ok(())
 }
 fn record_usage(store: &Store, turn: i64, usage: Value) -> HubResult<()> {
@@ -2782,7 +2960,7 @@ mod stage2_host_executors_tests {
     #[test]
     fn agy_reviewer_availability_and_cli_name_work_without_loopback() {
         assert_eq!(reviewer_cli_name(Vendor::Agy), Some("agy"));
-        assert_eq!(reviewer_cli_name(Vendor::Dsh), None);
+        assert_eq!(reviewer_cli_name(Vendor::Dsh), Some("dsh"));
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("rev.sqlite")).unwrap();
@@ -2806,7 +2984,10 @@ mod stage2_host_executors_tests {
         let host_missing = HostReviewerExecutor {
             store: store.clone(),
             state: dir.path().to_path_buf(),
-            cli_overrides: vec![(Vendor::Agy, dir.path().join("missing-agy"))],
+            cli_overrides: vec![
+                (Vendor::Agy, dir.path().join("missing-agy")),
+                (Vendor::Dsh, dir.path().join("missing-dsh")),
+            ],
         };
         assert!(matches!(
             host_missing.check_available(&spec(Vendor::Agy)),
@@ -2823,10 +3004,7 @@ mod stage2_host_executors_tests {
             cli_overrides: vec![(Vendor::Agy, fake_agy.clone()), (Vendor::Dsh, fake_agy)],
         };
         host_ok.check_available(&spec(Vendor::Agy)).unwrap();
-        assert!(matches!(
-            host_ok.check_available(&spec(Vendor::Dsh)),
-            Err(Error::Credential)
-        ));
+        host_ok.check_available(&spec(Vendor::Dsh)).unwrap();
     }
 
     #[cfg(unix)]
@@ -3144,5 +3322,379 @@ for line in sys.stdin:
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn council_participants_include_a_dsh_manager() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let store = Store::open(dir.path().join("dsh-council.sqlite")).unwrap();
+        store.builtin_profiles().unwrap();
+        let repo_str = work.to_string_lossy().into_owned();
+        let repo_for_db = repo_str.clone();
+        store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('s-hub','Hub','hub',?1,'deepseek-api','deepseek-flash','now')",
+                    [&repo_for_db],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        for (profile, name) in [
+            ("builtin-hub", "Codex Advisor"),
+            ("claude-cli", "Claude Advisor"),
+            ("dsh-cli", "DSH Advisor"),
+        ] {
+            store
+                .register_manager("s-hub", profile, "default", name)
+                .unwrap();
+        }
+
+        let (stream, _) = broadcast::channel(16);
+        let mirror = Arc::new(polyclave_core::mirror::MirrorManager::new(&state).unwrap());
+        let runs = RunManager::new(store.clone(), mirror);
+        let runner = TurnRunner::new(
+            runs.clone(),
+            &state,
+            "host".into(),
+            polyclave_core::runner::RunnerConfig {
+                supervisor: PathBuf::from("polyclaved"),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex: PathBuf::from("codex"),
+                claude: PathBuf::from("claude"),
+                claude_isolation: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let hub = Hub::new(store, runs, runner, "host".into(), state, stream)
+            .await
+            .unwrap();
+        let participants = hub.resolve_council_participants(&repo_str).unwrap();
+        assert_eq!(participants.len(), 3);
+        assert!(participants.iter().any(|p| p.vendor == Vendor::Dsh));
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn one_shot_cli_provider_dsh_uses_read_only_and_model_only_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("work");
+        let iso = state.join("isolated-homes/dsh");
+        let tmp = state.join("tmp");
+        std::fs::create_dir_all(&iso).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let args_log = dir.path().join("dsh-args.log");
+        let patch_capture = dir.path().join("dsh-patch-copy.yml");
+        let fake_dsh = dir.path().join(if cfg!(windows) {
+            "fake-dsh.cmd"
+        } else {
+            "fake-dsh"
+        });
+        let script = if cfg!(windows) {
+            format!(
+                "@echo off\r\n> \"{}\" echo %*\r\n@echo {{\"type\":\"thinking\",\"text\":\"dsh thoughts\"}}\r\n@echo {{\"type\":\"text\",\"text\":\"{{\\\"verdict\\\":\\\"approve\\\",\\\"comments\\\":\\\"dsh ok\\\"}}\"}}\r\n@echo {{\"type\":\"final\",\"sessionId\":\"dsh-rev-1\",\"reason\":{{\"kind\":\"completed\"}},\"text\":\"{{\\\"verdict\\\":\\\"approve\\\",\\\"comments\\\":\\\"dsh ok\\\"}}\"}}\r\n",
+                args_log.display()
+            )
+        } else {
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{args_log}"
+echo "DSH_PERMISSION_MODE=$DSH_PERMISSION_MODE" >> "{args_log}"
+echo "HAS_TOKEN=${{POLYCLAVE_MCP_TOKEN:-none}}" >> "{args_log}"
+if [ "$3" = "--patch" ] && [ -f "$4" ]; then
+  cat "$4" > "{patch_capture}"
+fi
+echo '{{"type":"thinking","text":"dsh thoughts"}}'
+echo '{{"type":"text","text":"{{\"verdict\":\"approve\",\"comments\":\"dsh ok\"}}"}}'
+echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"text":"{{\"verdict\":\"approve\",\"comments\":\"dsh ok\"}}"}}'
+"#,
+                args_log = args_log.display(),
+                patch_capture = patch_capture.display()
+            )
+        };
+        std::fs::write(&fake_dsh, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let provider =
+            OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake_dsh, &state, &work)
+                .unwrap();
+
+        // Explicit model passes model-only `--patch` without any MCP server.
+        let (tx, _) = broadcast::channel(16);
+        let reply = provider
+            .complete(
+                HubRequest {
+                    model: "deepseek-reasoner".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.reasoning, "dsh thoughts");
+        let outcome = parse_review_outcome(&reply.text).unwrap();
+        assert_eq!(outcome.verdict, ReviewVerdict::Approve);
+        assert!(tmp.read_dir().unwrap().next().is_none());
+
+        #[cfg(unix)]
+        {
+            let recorded = std::fs::read_to_string(&args_log).unwrap();
+            assert!(recorded.contains("--profile headless --patch"));
+            assert!(recorded.contains("--permission-mode read-only --approval-policy never -"));
+            assert!(!recorded.contains("--model"));
+            assert!(recorded.contains("DSH_PERMISSION_MODE=read-only"));
+            assert!(recorded.contains("HAS_TOKEN=none"));
+
+            let captured = std::fs::read_to_string(&patch_capture).unwrap();
+            assert!(captured.contains("id: agent-default-model"));
+            assert!(captured.contains("provider: deepseek-official"));
+            assert!(captured.contains("model: \"deepseek-reasoner\""));
+            assert!(!captured.contains("mcp-polyclave"));
+        }
+
+        // Default model runs without `--patch`.
+        let default_args = one_shot_cli_args(Vendor::Dsh, "default", None).unwrap();
+        let default_strs: Vec<_> = default_args.iter().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(
+            default_strs,
+            [
+                "--profile",
+                "headless",
+                "--json",
+                "--permission-mode",
+                "read-only",
+                "--approval-policy",
+                "never",
+                "-",
+            ]
+        );
+    }
+
+    #[test]
+    fn vendor_daemon_reviewer_and_profile_matrix_covers_all_four_vendors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("matrix.db")).unwrap();
+        store.builtin_profiles().unwrap();
+        let profiles = store.hub_profiles().unwrap();
+        for (vendor, expected_cli) in [
+            (Vendor::Codex, Some("codex")),
+            (Vendor::Claude, Some("claude")),
+            (Vendor::Agy, Some("agy")),
+            (Vendor::Dsh, Some("dsh")),
+        ] {
+            let cap = polyclave_adapters::vendor_capabilities(vendor);
+            assert_eq!(reviewer_cli_name(vendor), expected_cli);
+            assert!(profiles.iter().any(|p| p["kind"] == cap.hub_provider_kind));
+        }
+    }
+
+    fn review_fake(dir: &FsPath, name: &str) -> (PathBuf, PathBuf) {
+        let lines = dir.join(format!("{name}-lines.jsonl"));
+        let fake = dir.join(if cfg!(windows) {
+            format!("{name}.cmd")
+        } else {
+            name.to_owned()
+        });
+        let script = if cfg!(windows) {
+            format!("@echo off\r\ntype \"{}\"\r\n", lines.display())
+        } else {
+            format!("#!/bin/sh\ncat \"{}\"\n", lines.display())
+        };
+        std::fs::write(&fake, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        (fake, lines)
+    }
+
+    fn review_state(dir: &FsPath) -> (PathBuf, PathBuf) {
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("isolated-homes/dsh")).unwrap();
+        std::fs::create_dir_all(state.join("tmp")).unwrap();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        (state, work)
+    }
+
+    #[tokio::test]
+    async fn one_shot_dsh_review_requires_a_completed_final() {
+        let review = r#"{"verdict":"approve","comments":"dsh ok"}"#;
+        let text_line = format!(
+            r#"{{"type":"text","text":{}}}"#,
+            serde_json::to_string(review).unwrap()
+        );
+        for (name, terminal, ok) in [
+            ("no-final", String::new(), false),
+            (
+                "unknown-kind",
+                r#"{"type":"final","sessionId":"dsh-rev-1","reason":{"kind":"something_new"},"text":"x"}"#
+                    .to_owned(),
+                false,
+            ),
+            (
+                "null-reason",
+                r#"{"type":"final","sessionId":"dsh-rev-1","reason":null,"text":"x"}"#.to_owned(),
+                false,
+            ),
+            (
+                "completed",
+                r#"{"type":"final","sessionId":"dsh-rev-1","reason":{"kind":"completed"},"text":"x"}"#
+                    .to_owned(),
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, work) = review_state(dir.path());
+            let (fake, lines) = review_fake(dir.path(), name);
+            let mut body = text_line.clone();
+            body.push('\n');
+            if !terminal.is_empty() {
+                body.push_str(&terminal);
+                body.push('\n');
+            }
+            std::fs::write(&lines, body).unwrap();
+
+            let provider =
+                OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake, &state, &work)
+                    .unwrap();
+            let (tx, _) = broadcast::channel(16);
+            let reply = provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-reasoner".into(),
+                        reasoning_effort: None,
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await;
+            if ok {
+                let reply = reply.unwrap_or_else(|_| panic!("{name}: completed final must pass"));
+                assert_eq!(
+                    parse_review_outcome(&reply.text).unwrap().verdict,
+                    ReviewVerdict::Approve
+                );
+            } else {
+                assert!(
+                    reply.is_err(),
+                    "{name}: text plus exit zero is not a completed review"
+                );
+            }
+            assert!(
+                state.join("tmp").read_dir().unwrap().next().is_none(),
+                "{name}: the overlay must not outlive the review"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_one_shot_dsh_review_kills_it_and_removes_the_overlay() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = review_state(dir.path());
+        let pid_file = dir.path().join("dsh.pid");
+        let gate = dir.path().join("dsh.gate");
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap();
+        assert!(fifo.success(), "mkfifo must succeed");
+
+        let fake = dir.path().join("fake-dsh");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+stdin = sys.stdin.read()
+with open({pid:?}, "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()))
+print(json.dumps({{"type": "text", "text": "blocked review"}}), flush=True)
+# Block until a writer opens the gate; the review never releases it.
+os.open({gate:?}, os.O_RDONLY)
+"#,
+            pid = pid_file.display().to_string(),
+            gate = gate.display().to_string(),
+        );
+        std::fs::write(&fake, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let provider = Arc::new(
+            OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake, &state, &work)
+                .unwrap(),
+        );
+        let task_provider = provider.clone();
+        let (tx, mut rx) = broadcast::channel(16);
+        let task = tokio::spawn(async move {
+            task_provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-reasoner".into(),
+                        reasoning_effort: None,
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("the review must start")
+            .expect("the review must stream an event");
+        assert!(matches!(first, ProviderEvent::Text(_)), "{first:?}");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the fake must record its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            polyclave_os::process_identity(pid).unwrap().is_some(),
+            "the review CLI must be running before cancellation"
+        );
+        let overlay = std::fs::read_dir(state.join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(overlay.len(), 1, "{overlay:?}");
+
+        task.abort();
+        let joined = tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the cancelled task must settle")
+            .expect_err("the task must be cancelled");
+        assert!(joined.is_cancelled());
+        assert!(
+            polyclave_os::process_identity(pid).unwrap().is_none(),
+            "a cancelled review left dsh {pid} running"
+        );
+        assert!(
+            !overlay[0].exists(),
+            "a cancelled review left its overlay at {}",
+            overlay[0].display()
+        );
+        assert!(state.join("tmp").read_dir().unwrap().next().is_none());
     }
 }

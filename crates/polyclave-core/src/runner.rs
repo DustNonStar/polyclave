@@ -1,7 +1,7 @@
 use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
 use polyclave_adapters::{
     agy_acp_worker, claude_worker, codex_worker, dsh_worker, parse_agy, parse_claude, parse_codex,
-    parse_dsh, tmp_config_path, ClaudeIsolation, WorkerCommand, WorkerContext,
+    parse_dsh, tmp_config_path, tmp_dsh_patch_path, ClaudeIsolation, WorkerCommand, WorkerContext,
 };
 use polyclave_os::{
     boot_epoch, canonical_real_path, create_private_dir, hard_stop_excludes_writers,
@@ -350,6 +350,9 @@ impl TurnRunner {
                 }
                 Err(err) => {
                     let _ = self.revoke(turn);
+                    // The turn never settles, so its token-bearing overlay and
+                    // marker must not wait for the next recovery pass.
+                    let _ = self.remove_turn_files(turn);
                     let rid = work.run.id.clone();
                     let aid = work.attempt.id;
                     let _ = self.runs.store.write(move |db| {
@@ -411,7 +414,6 @@ impl TurnRunner {
         let command=match self.command(work,turn,token){
             Ok(c)=>c,
             Err(polyclave_adapters::Error::ClaudeIsolationUnavailable)=>return Exit::error("Claude worker not started: no verified external filesystem and network sandbox is available"),
-            Err(polyclave_adapters::Error::DshModelUnsupported)=>return Exit::error("DeepSeek Harness worker not started: `dsh headless` has no way to choose a model; leave the model unset for dsh"),
             Err(_)=>return Exit::error("worker configuration unavailable"),
         };
         let mut secrets = vec![token.to_owned()];
@@ -776,6 +778,7 @@ impl TurnRunner {
 
     pub(crate) fn remove_turn_files(&self, turn: i64) -> Result<()> {
         remove(&tmp_config_path(&self.state, turn))?;
+        remove(&tmp_dsh_patch_path(&self.state, turn))?;
         remove(&self.marker(turn))
     }
 }
@@ -816,7 +819,8 @@ impl Exit {
 }
 
 /// The error a Worker CLI reports on its JSON stdout stream: Claude's
-/// `result` with `is_error`, Codex's `error` or `turn.failed` events.
+/// `result` with `is_error`, Codex's `error` or `turn.failed` events, or
+/// `dsh`'s `final` error event.
 pub(crate) fn reported_worker_error(line: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
     let text = match v.get("type")?.as_str()? {
@@ -825,6 +829,9 @@ pub(crate) fn reported_worker_error(line: &str) -> Option<String> {
         }
         "error" => v.get("message")?.as_str()?,
         "turn.failed" => v.get("error")?.get("message")?.as_str()?,
+        "final" if !polyclave_adapters::dsh_final_completed(&v) => {
+            polyclave_adapters::dsh_final_failure_text(&v)?
+        }
         _ => return None,
     };
     let text = text.trim();
@@ -897,9 +904,10 @@ pub(crate) fn load_turn(db: &Connection, id: i64) -> Result<TurnDto> {
 }
 
 fn worker_effort(vendor: Vendor, effort: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
-    match vendor {
-        Vendor::Codex | Vendor::Claude => Some(effort.unwrap_or(ReasoningEffort::Medium)),
-        Vendor::Agy | Vendor::Dsh => None,
+    if polyclave_adapters::vendor_capabilities(vendor).supports_reasoning_effort {
+        Some(effort.unwrap_or(ReasoningEffort::Medium))
+    } else {
+        None
     }
 }
 
@@ -942,6 +950,21 @@ mod tests {
             reported_worker_error(codex_failed).as_deref(),
             Some("usage limit reached")
         );
+        // `dsh` reports the terminal reason as an object with a `kind`.
+        let dsh_final_err = r#"{"type":"final","sessionId":"s1","reason":{"kind":"error","error":{"code":"provider_timeout","message":"dsh provider timeout"}},"text":"ignored detail"}"#;
+        assert_eq!(
+            reported_worker_error(dsh_final_err).as_deref(),
+            Some("dsh provider timeout")
+        );
+        let dsh_final_null =
+            r#"{"type":"final","sessionId":"s1","reason":null,"text":"no terminal end"}"#;
+        assert_eq!(
+            reported_worker_error(dsh_final_null).as_deref(),
+            Some("no terminal end")
+        );
+        let dsh_final_ok =
+            r#"{"type":"final","sessionId":"s1","reason":{"kind":"completed"},"text":"finished"}"#;
+        assert_eq!(reported_worker_error(dsh_final_ok), None);
         assert_eq!(reported_worker_error("not json"), None);
     }
 

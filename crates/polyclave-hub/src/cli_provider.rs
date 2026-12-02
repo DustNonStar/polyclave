@@ -175,19 +175,17 @@ fn args_with_effort(
             a
         }
         Vendor::Dsh => {
-            let mut a = [
-                "--profile",
-                "headless",
-                "--json",
-                "--permission-mode",
-                "read-only",
-                "--approval-policy",
-                "never",
-            ]
-            .map(OsString::from)
-            .to_vec();
-            // The real `dsh --profile headless` has no model flag; `execute`
-            // refuses a non-default model for dsh before spawning.
+            let mut a = vec![
+                "--profile".into(),
+                "headless".into(),
+                "--patch".into(),
+                config.into(),
+                "--json".into(),
+                "--permission-mode".into(),
+                "read-only".into(),
+                "--approval-policy".into(),
+                "never".into(),
+            ];
             if let Some(t) = thread {
                 a.extend(["--session-id".into(), t.into()]);
             }
@@ -439,10 +437,6 @@ impl SupervisedCli {
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::CancelledBeforeStart);
         }
-        if self.vendor == Vendor::Dsh && claim.model != "default" {
-            // `dsh headless` cannot choose a model; refuse rather than run another one.
-            return Err(Error::Profile);
-        }
         let url = reqwest::Url::parse(&self.mcp_url).map_err(|_| Error::NotStarted)?;
         if url.scheme() != "http"
             || url.host_str() != Some("127.0.0.1")
@@ -462,7 +456,11 @@ impl SupervisedCli {
         if scratch.starts_with(&repo) || repo.starts_with(&scratch) {
             return Err(Error::NotStarted);
         }
-        let config = self.tmp.join(format!("mcp-turn-{}.json", claim.id));
+        let config = if self.vendor == Vendor::Dsh {
+            self.tmp.join(format!("dsh-patch-turn-{}.yml", claim.id))
+        } else {
+            self.tmp.join(format!("mcp-turn-{}.json", claim.id))
+        };
         let marker = self.tmp.join(format!("turn-{}.released", claim.id));
         let cleanup = Cleanup::new(config.clone());
         if self.vendor == Vendor::Claude {
@@ -476,6 +474,14 @@ impl SupervisedCli {
         } else if self.vendor == Vendor::Agy {
             // Never write or keep a token-bearing MCP file in the isolated home.
             let _ = std::fs::remove_file(self.home.join("mcp_config.json"));
+        } else if self.vendor == Vendor::Dsh {
+            let yaml = polyclave_adapters::render_dsh_patch_yaml(
+                Some((&self.mcp_url, claim.turn_credential())),
+                polyclave_adapters::dsh_model_override(Some(&claim.model)),
+            )
+            .map_err(|_| Error::Profile)?;
+            polyclave_os::write_private_file(&config, yaml.as_bytes())
+                .map_err(|_| Error::NotStarted)?;
         }
         let mut env = polyclave_adapters::base_environment();
         let mut secrets = vec![claim.turn_credential().to_owned()];
@@ -506,8 +512,11 @@ impl SupervisedCli {
                 env.push(("POLYCLAVE_MCP_TOKEN".into(), claim.turn_credential().into()));
             }
             Vendor::Dsh => {
+                // `dsh` reads the token from the overlay's Authorization header;
+                // leaving it out of the environment keeps it away from the tools
+                // a Hub turn can run.
                 env.push(("DSH_HOME".into(), self.home.clone().into_os_string()));
-                env.push(("POLYCLAVE_MCP_TOKEN".into(), claim.turn_credential().into()));
+                env.push(("DSH_PERMISSION_MODE".into(), "read-only".into()));
             }
         }
         let (system_prompt, prompt_text) = format_prompt(
@@ -651,6 +660,8 @@ impl CliTransport for SupervisedCli {
     }
     fn terminal(&self, turn: i64) {
         let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
+        let _ = std::fs::remove_file(self.tmp.join(format!("dsh-patch-turn-{turn}.yml")));
+        let _ = std::fs::remove_file(self.tmp.join(format!("mcp-turn-{turn}.json")));
     }
 }
 const CLI_TIMEOUT: Duration = Duration::from_secs(600);
@@ -694,12 +705,20 @@ impl CliOutputCollector {
             return Ok(());
         }
         let mut is_assistant_line = false;
+        let mut dsh_final_session: Option<String> = None;
+        let mut dsh_final_text: Option<String> = None;
         if let Ok(v) = serde_json::from_str::<Value>(line) {
             if v["type"] == "error"
-                && matches!(
+                && (matches!(
                     v["code"].as_str(),
                     Some("session_not_found" | "thread_not_found")
-                )
+                ) || v["message"].as_str().is_some_and(is_missing_thread_text))
+            {
+                self.refused_thread = true;
+            }
+            if self.vendor == Vendor::Dsh
+                && v["type"] == "final"
+                && v["text"].as_str().is_some_and(is_missing_thread_text)
             {
                 self.refused_thread = true;
             }
@@ -725,9 +744,29 @@ impl CliOutputCollector {
             is_assistant_line = v["type"] == "assistant";
             if matches!(
                 v["type"].as_str(),
-                Some("item.started" | "item.completed" | "assistant" | "stream_event")
+                Some(
+                    "item.started"
+                        | "item.completed"
+                        | "assistant"
+                        | "stream_event"
+                        | "thinking"
+                        | "text"
+                        | "tool_call"
+                        | "tool_result"
+                )
             ) {
                 self.saw_activity = true;
+            }
+            if self.vendor == Vendor::Dsh && v["type"] == "final" {
+                dsh_final_session = v["sessionId"]
+                    .as_str()
+                    .or_else(|| v["session_id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                dsh_final_text = v["text"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
             }
             if v["type"] == "result"
                 && !v["is_error"].as_bool().unwrap_or(false)
@@ -738,7 +777,10 @@ impl CliOutputCollector {
                     let _ = events.send(ProviderEvent::Text(text.to_owned()));
                 }
             }
-            if matches!(v["type"].as_str(), Some("result" | "turn.completed")) {
+            if matches!(
+                v["type"].as_str(),
+                Some("result" | "turn.completed" | "final")
+            ) {
                 if let Some(usage) = extract_cli_usage(&v) {
                     self.result.usage = Some(usage);
                 }
@@ -772,7 +814,28 @@ impl CliOutputCollector {
                 self.result.reasoning.push_str(&text);
                 let _ = events.send(ProviderEvent::Reasoning(text));
             }
-            Some(AgentEvent::Finished { success }) => self.done = success,
+            Some(AgentEvent::Finished { success }) => {
+                self.done = success;
+                if success {
+                    if self.result.native_thread.is_none() {
+                        if let Some(id) = dsh_final_session {
+                            if id.len() > 128 {
+                                return Err(Error::Protocol);
+                            }
+                            store
+                                .hub_record_handle(&claim.session, &claim.profile, claim.id, &id)
+                                .map_err(|_| Error::Store)?;
+                            self.result.native_thread = Some(id);
+                        }
+                    }
+                    if self.result.text.is_empty() {
+                        if let Some(text) = dsh_final_text {
+                            self.result.text.push_str(&text);
+                            let _ = events.send(ProviderEvent::Text(text));
+                        }
+                    }
+                }
+            }
             _ => (),
         }
         Ok(())
@@ -1074,6 +1137,22 @@ mod tests {
         // The real `dsh --profile headless --help` lists no model flag.
         assert!(!dsh.iter().any(|a| a == "--model" || a == "deepseek-chat"));
         assert_eq!(dsh.last().unwrap(), "-");
+
+        let dsh_strs: Vec<_> = dsh.iter().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            &dsh_strs[..9],
+            [
+                "--profile",
+                "headless",
+                "--patch",
+                "unused.json",
+                "--json",
+                "--permission-mode",
+                "read-only",
+                "--approval-policy",
+                "never",
+            ]
+        );
     }
 
     #[test]

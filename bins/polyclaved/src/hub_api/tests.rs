@@ -2445,20 +2445,26 @@ async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
     let host_missing = HostReviewerExecutor {
         store: hub.store.clone(),
         state: dir.path().to_path_buf(),
-        cli_overrides: vec![(Vendor::Agy, missing_agy)],
+        cli_overrides: vec![
+            (Vendor::Agy, missing_agy),
+            (Vendor::Dsh, dir.path().join("missing-dsh")),
+        ],
     };
     let host_with_agy = HostReviewerExecutor {
         store: hub.store.clone(),
         state: dir.path().to_path_buf(),
-        cli_overrides: vec![(Vendor::Agy, fake_agy)],
+        cli_overrides: vec![
+            (Vendor::Agy, fake_agy),
+            (Vendor::Dsh, dir.path().join("missing-dsh")),
+        ],
     };
     let spec = |vendor| ReviewerSpec {
         reasoning_effort: None,
         vendor,
         model: "m1".into(),
     };
-    // Without an API profile or resolvable `agy` binary, Agy and Dsh refuse;
-    // when `agy` resolves, Agy is available while Dsh still has no one-shot CLI reviewer.
+    // Without an API profile or a resolvable CLI, Agy and Dsh refuse; when `agy`
+    // resolves, Agy is available while Dsh (its CLI override is missing) still refuses.
     for vendor in [Vendor::Agy, Vendor::Dsh] {
         assert!(matches!(
             host_missing.check_available(&spec(vendor)),
@@ -2482,6 +2488,26 @@ async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
         .unwrap();
     host_missing.check_available(&spec(Vendor::Agy)).unwrap();
     assert!(host_missing.check_available(&spec(Vendor::Dsh)).is_err());
+
+    // When a `dsh` executable resolves, Dsh becomes available as a one-shot CLI reviewer.
+    let fake_dsh = dir.path().join(if cfg!(windows) {
+        "fake-dsh.cmd"
+    } else {
+        "fake-dsh"
+    });
+    let script = if cfg!(windows) {
+        "@echo off\r\n"
+    } else {
+        "#!/bin/sh\nexit 0\n"
+    };
+    std::fs::write(&fake_dsh, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let host_with_dsh = host_missing.with_cli_override(Vendor::Dsh, fake_dsh);
+    host_with_dsh.check_available(&spec(Vendor::Dsh)).unwrap();
     hub.close().await;
 }
 

@@ -471,7 +471,7 @@ impl Store {
                 params![repo,profile,model],|r|r.get(0)).optional()?;
             if let Some(id)=existing{return Ok(id);}
             let id=crate::new_id('s');
-            let vendor=match kind.as_str(){"codex_cli"=>Some("codex"),"claude_cli"=>Some("claude"),"agy_cli"=>Some("agy"),_=>None};
+            let vendor=match kind.as_str(){"codex_cli"=>Some("codex"),"claude_cli"=>Some("claude"),"agy_cli"=>Some("agy"),"dsh_cli"=>Some("dsh"),_=>None};
             db.execute("INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
                 VALUES(?1,?2,'manager',?3,?4,?5,?6,?7)",
                 params![id,name,vendor,repo,profile,model,now(db)?])?;
@@ -720,6 +720,7 @@ impl Store {
                 ("builtin-hub","Codex CLI","codex_cli",None,None,"[\"default\"]"),
                 ("claude-cli","Claude CLI","claude_cli",None,None,"[\"default\"]"),
                 ("agy-cli","Antigravity CLI","agy_cli",None,None,"[\"default\"]"),
+                ("dsh-cli","DeepSeek Harness CLI","dsh_cli",None,None,"[\"default\"]"),
                 ("deepseek-api","DeepSeek API","openai_compat",Some("https://api.deepseek.com"),Some("deepseek"),"[\"deepseek-flash\",\"deepseek-v4-pro\"]"),
             ] {
                 db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
@@ -776,7 +777,7 @@ impl Store {
 impl Store {
     pub fn hub_local_usage(&self) -> Result<Vec<Value>> {
         self.read(|db|{
-            let mut q=db.prepare("SELECT CASE WHEN provider_label LIKE '%deepseek%' THEN 'DeepSeek'
+            let mut q=db.prepare("SELECT CASE WHEN provider_label LIKE '%deepseek%' OR provider_label LIKE '%dsh%' THEN 'DeepSeek'
                     WHEN provider_label LIKE '%claude%' THEN 'Claude'
                     WHEN provider_label LIKE '%agy%' THEN 'Antigravity' ELSE 'Codex' END AS vendor,
                 sum(json_extract(metadata_json,'$.usage.total_tokens')),
