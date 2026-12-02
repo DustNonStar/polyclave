@@ -2574,3 +2574,33 @@ Not done: native macOS and Windows CI on this branch head (running on push); Tas
 1. Confirm `polyclaved` is up on `127.0.0.1:4310` (re-read `local-auth.token` before calls).
 2. **Immediate next item (user, 2026-12-02):** probe and implement **vendor quota / balance queries** for `agy` (`agy usage --json`), `dsh` (`deepseek-account`), `claude`, and `codex`, exposing a unified host endpoint and UI display without leaking credentials. Ask the user before dispatching.
 3. Then continue **Batch 6B Task 3** (per-repository merge modes `human`/`direct`/`by_risk` and automatic Ticket close, spec decision 18) in `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`, followed by Task 4 (UI, `status_detail` rendering, i18n, README) and Task 5 (live checks + closing the 32 stale Tickets).
+
+## 2026-12-02 — Lead handover: Gemini → Gemini App (mid-batch 6B Task 3)
+
+**Why handing over:** Gemini App is now connected to `polyclaved mcp-lead` and takes over as lead. Codex hit its 5-hour spend cap on Run `r26462a73` (`You hit your spend cap set by the owner of your workspace`) and resets in ~10 minutes (from 04:23).
+
+**Branch & commit state:**
+- `main` is at `8342543` (+ this handover commit; ahead of `origin/main` `579ec83` by docs-only commits).
+- `dot/batch6b-task3` (branched from `main`) holds two clean commits (author reset still needed before push):
+  - `3ccbf7c` `feat(hub): add repository merge mode settings and decision-18 risk rules` (Run `r88fd8a9e`, `done`; `repo_scm_settings`, `RepoScmSettingDto`, `PUT` omit-preserves-existing + validation, `client.ts` optional request type, decision-18 risk rules; `tsc --noEmit` green).
+  - `18220c4` `feat(hub): merge by repository mode and close tickets after the merge` (Run `r6d76a495`, `accept`; `PrGateStatus::AwaitingChecks`, `attention.rs`, `proto.ts`, `stage2.rs` `rebuild_pr_gates` preserving `status_detail`; 56/56 store tests passed).
+
+**Daemon & Ticket state:**
+- `polyclaved` is running in the user's terminal (`127.0.0.1:4310`), connected to Gemini App via `polyclaved mcp-lead`. Do not stop or restart it.
+- 0 active Runs (`pending` / `running` / `needs_review`).
+- Task 3 Ticket `t581cd904` (Hub session `s51f53f46`) is `active` with remaining budget (extended to 10 `max_runs`; 7 used: `r5311f2bb`/`rc0efb4be`/`r09226c7e`/`r489d52a5` resolved `fail`, `r88fd8a9e` `done`, `r6d76a495` `accept`, `r26462a73` `failed` on Codex spend cap).
+
+**Standing model rules (user, 2026-12-02):**
+- All models default to `medium` effort unless the user specifies otherwise.
+- **Workers:** `codex` / `gpt-6.1-terra` / `medium` (after 5-hour quota reset; also has a reset voucher expiring 2026-12-02 11:42).
+- **Reviewers:** `agy` / `gemini-4-hydrogen-medium` (effort is in the model id).
+
+**Exact next steps for Gemini App (via `polyclave` MCP tools):**
+1. Once Codex's 5-hour quota resets (~10 min from 04:23), call `dispatch_run` on Ticket `t581cd904` with `base_branch: "dot/batch6b-task3"`, `vendor: "codex"`, `model: "gpt-6.1-terra"`, `reasoning_effort: "medium"` for **Task 3C**:
+   - `crates/polyclave-store/src/stage2.rs`: atomic approval from `AwaitingChecks` (alongside `AwaitingHumanApproval`) and `await_human_approval_with_detail(gate_id, Option<&str>)` so `by_risk` high-risk and floor-failure fallbacks persist `status_detail`.
+   - `crates/polyclave-hub/src/pr_gate.rs`: shared internal merge helper from `approve_pr_gate` accepting `allowed_status` and `actor` (`"host:auto"`); apply `merge_mode` (`human`/`direct`/`by_risk`) + `awaiting_checks` + safety floor to GitHub PR gates (`SingleAccount` & `Strict`); `DesignatedMerger` ignores `merge_mode`; `LocalOnly` stays in `awaiting_human_approval` (no `host_run` engine yet).
+   - `crates/polyclave-hub/src/scm_observer.rs`: `record_check_runs` re-checks `awaiting_checks` gates on each poll; any gate reaching `Merged` auto-closes its Ticket via `close_ticket` (if no pending/running Run and no other open gate) and enqueues Hub notice `"Ticket <id> closed: PR #<n> merged"` (or `"Ticket <id> closed: gate merged"` if `pr_number` is `None`).
+   - Full tests + Windows rules (`#[cfg(target_os = "macos")]`, segment-wise `.join`, `#[cfg(unix)]`) + 5-question self-review.
+2. Call `wait_runs` on Task 3C. Cherry-pick onto `dot/batch6b-task3`, run `bash scripts/lead/gate.sh dot/batch6b-task3 batch6b-task3`, then dispatch `agy` / `gemini-4-hydrogen-medium` blind review (`docs/superpowers/reviews/2026-12-02-batch6b/task3-r1-agy-gemini-4-hydrogen-medium.md`, following lesson 35).
+3. After review approval, append Task 3 report to `HANDOFF.md`, reset authorship (`git rebase -q --exec 'git commit -q --amend --no-edit --reset-author' main`), run `scripts/privacy-scan.sh`, ask user to push `dot/batch6b-task3`, watch native macOS + Windows CI, fast-forward merge to `main`, and close Ticket `t581cd904`.
+4. **After Task 3:** implement **vendor quota / balance queries** (`agy usage --json` already probed: `command.data.groups[].buckets`; probe `dsh` `deepseek-account`, `claude`, `codex`), then finish Batch 6B **Task 4** (UI + `status_detail` + i18n + README) and **Task 5** (live checks + closing the 32 stale Tickets).

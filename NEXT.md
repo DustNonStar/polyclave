@@ -1,6 +1,9 @@
-# Next job: vendor quota/balance queries, then batch 6B (merge modes, UI and README)
+# Next job: finish batch 6B Task 3C on `dot/batch6b-task3`, then vendor quota/balance queries, then Tasks 4–5
 
-**Immediate next item (user, 2026-12-02):** **Vendor quota / balance queries** for `agy`, `dsh`, `claude`, and `codex` (probe each CLI/adapter's exact non-interactive quota/balance mechanism — `agy usage --json`, `dsh` `deepseek-account`, `claude`, `codex` — then expose a unified host endpoint and UI display without leaking credentials). Ask the user to confirm the probe/plan before dispatching.
+**Resume point (2026-12-02, see `HANDOFF.md` "Lead handover: Gemini → Gemini App (mid-batch 6B Task 3)"):**
+- Task 3A (`3ccbf7c`) and Task 3B schema/proto (`18220c4`) are on `dot/batch6b-task3` under Ticket `t581cd904`.
+- Once Codex's 5-hour quota resets (~10 min from 04:23), dispatch **Task 3C** (`stage2.rs` helpers + `pr_gate.rs` / `scm_observer.rs` automatic merge & auto Ticket close) on `base_branch: "dot/batch6b-task3"`, then run `gate.sh` and `agy` / `gemini-4-hydrogen-medium` blind review.
+- **Right after Task 3:** **Vendor quota / balance queries** for `agy` (`agy usage --json`), `dsh` (`deepseek-account`), `claude`, and `codex` (expose a unified host endpoint and UI display without leaking credentials). Ask the user to confirm the probe/plan before dispatching.
 
 Batch 6A and Batch 6B Task 2 are closed (see `HANDOFF.md`, "Lead handover: Gemini → Mac Gemini (after batch 6B Task 2)"). The batch 6B work list (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`) has been revised for Batch 6B:
 
