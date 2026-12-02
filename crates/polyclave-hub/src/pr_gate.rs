@@ -993,6 +993,26 @@ fn enqueue_hub_notice(store: &Store, hub_session_id: Option<&str>, intent: &str,
     }
 }
 
+pub(crate) fn close_settled_ticket(store: &Store, gate: &PrGateDto) -> Result<()> {
+    if store
+        .auto_close_ticket_if_settled(&gate.ticket_id)
+        .map_err(map_store_err)?
+        .is_some()
+    {
+        let owner = gate_owner(store, &gate.run_id);
+        let reason = gate
+            .pr_number
+            .map_or_else(|| "gate merged".to_owned(), |n| format!("PR #{n} merged"));
+        enqueue_hub_notice(
+            store,
+            owner.as_deref(),
+            &format!("ticket:{}:closed", gate.ticket_id),
+            &format!("Ticket {} closed: {reason}", gate.ticket_id),
+        );
+    }
+    Ok(())
+}
+
 fn escalate(
     deps: &PrGateDeps,
     gate_id: &str,
@@ -2359,6 +2379,7 @@ async fn merge_immediately(
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
                 .map_err(map_store_err)?;
+            close_settled_ticket(&deps.store, &merged)?;
             drop(guard);
             Ok(merged)
         }

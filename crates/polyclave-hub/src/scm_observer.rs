@@ -357,9 +357,11 @@ impl ScmObserver {
                     self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
                     continue;
                 }
-                let _ = self
+                let merged = self
                     .store
-                    .set_pr_gate_status(&gate.id, PrGateStatus::Merged);
+                    .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+                    .map_err(map_store_err)?;
+                crate::pr_gate::close_settled_ticket(&self.store, &merged)?;
                 let ev = ObservedEvent {
                     gate_id: gate.id.clone(),
                     run_id: gate.run_id.clone(),
@@ -765,6 +767,37 @@ mod tests {
             .await
             .unwrap();
         (store.pr_gate(&id).unwrap().status, events)
+    }
+
+    #[tokio::test]
+    async fn observed_merge_closes_settled_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let gate = create_gate(&store);
+        let scm = ScriptedScm(PrState {
+            number: 42,
+            node_id: "node".into(),
+            state: "closed".into(),
+            merged: true,
+            merged_by: None,
+            mergeable: Some(true),
+            mergeable_state: None,
+            merge_state_status: None,
+            head_sha: "sha_abc".into(),
+            auto_merge_enabled: false,
+            html_url: "url".into(),
+        });
+        ScmObserver::new(store.clone(), Arc::new(scm))
+            .poll_once()
+            .await
+            .unwrap();
+        assert_eq!(store.pr_gate(&gate).unwrap().status, PrGateStatus::Merged);
+        let status: String = store
+            .read(|db| {
+                Ok(db.query_row("SELECT status FROM tickets WHERE id='t1'", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(status, "done");
     }
 
     #[tokio::test]
