@@ -238,9 +238,17 @@ impl ManagedChild {
     pub(crate) fn kill_and_wait(&mut self) {
         self.stdin.take();
         self.stdout.take();
+        let mut descendants = self
+            .job
+            .as_ref()
+            .and_then(|job| job_members(job).ok())
+            .unwrap_or_default();
         self.kill_tree();
-        if let Some(child) = self.child.take() {
-            let _ = unsafe { WaitForSingleObject(raw(&child), 2000) };
+        if let Some(more) = self.job.as_ref().and_then(|job| job_members(job).ok()) {
+            descendants.extend(more);
+        }
+        for process in self.child.take().into_iter().chain(descendants) {
+            let _ = unsafe { WaitForSingleObject(raw(&process), 2000) };
         }
         if let Some(job) = self.job.take() {
             let _ = ok(unsafe { TerminateJobObject(raw(&job), 125) });
