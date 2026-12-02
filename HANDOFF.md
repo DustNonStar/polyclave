@@ -2604,3 +2604,77 @@ Not done: native macOS and Windows CI on this branch head (running on push); Tas
 2. Call `wait_runs` on Task 3C. Cherry-pick onto `dot/batch6b-task3`, run `bash scripts/lead/gate.sh dot/batch6b-task3 batch6b-task3`, then dispatch `agy` / `gemini-4-hydrogen-medium` blind review (`docs/superpowers/reviews/2026-12-02-batch6b/task3-r1-agy-gemini-4-hydrogen-medium.md`, following lesson 35).
 3. After review approval, append Task 3 report to `HANDOFF.md`, reset authorship (`git rebase -q --exec 'git commit -q --amend --no-edit --reset-author' main`), run `scripts/privacy-scan.sh`, ask user to push `dot/batch6b-task3`, watch native macOS + Windows CI, fast-forward merge to `main`, and close Ticket `t581cd904`.
 4. **After Task 3:** implement **vendor quota / balance queries** (`agy usage --json` already probed: `command.data.groups[].buckets`; probe `dsh` `deepseek-account`, `claude`, `codex`), then finish Batch 6B **Task 4** (UI + `status_detail` + i18n + README) and **Task 5** (live checks + closing the 32 stale Tickets).
+
+## 2026-12-02 — Batch 6B Task 3, Vendor Quota Queries, `mcp-lead` Out-of-the-Box Polish, and Batch 6B Task 4 (Gemini App Lead)
+
+### 1. Batch 6B Task 3 — per-repository merge modes (`human`, `direct`, `by_risk`) and automatic Ticket close (`dot/batch6b-task3`, `1fbca43`)
+
+Commits:
+- `5b16b08` `feat(hub): add repository merge mode settings and decision-18 risk rules`
+- `e40f502` `feat(hub): merge by repository mode and close tickets after the merge`
+- `15df763` `feat(store): support awaiting_checks approval and approval status detail`
+- `9e3b680` `feat(store): make ticket auto-close atomic and refuse gates on closed tickets`
+- `d0e391e` `feat(hub): auto-close settled tickets when pr gates merge`
+- `1f3ff25` `feat(daemon): close settled ticket when local pr gate merges`
+- `0647d5a` `feat(hub): wire repository merge modes and observer auto-merge`
+- `4261fb8` `docs(review): add batch 6B task 3 blind review`
+- `1fbca43` `fix(hub,store): harden automatic merge fallback and keep tickets with paused gates open`
+
+Summary & verification:
+- Implemented `RepoMergeMode` (`human`, `direct`, `by_risk`), `extra_sensitive_paths` validation, `PrGateStatus::AwaitingChecks`, the 3 host high-risk rules (diff size > 300 lines or > 8 files, built-in + extra sensitive paths, reviewer/coverage warnings), the reviewer-seat invariant (`direct` / `by_risk` fall back to `awaiting_human_approval` when `review_mode=off` or 0 seats ran), and atomic `Store::auto_close_ticket_if_settled` across immediate merge, SCM observer merge detection, and local gate approval.
+- Blind review by `agy` / `gemini-4-hydrogen-medium` (Run `r7fb05204`, `docs/superpowers/reviews/2026-12-02-batch6b/task3-r1-agy-gemini-4-hydrogen-medium.md`): **APPROVE WITH NITS**. All 3 review findings (keep Tickets with `paused` gates open in `auto_close_ticket_if_settled`, fail-closed fallback to `awaiting_human_approval` when `extra_sensitive_paths_json` is malformed, and preserve `awaiting_human_approval` with detail when GitHub reports a PR unmergeable during `host:auto` merge) were fixed in `1fbca43` (Run `r580d8f28`).
+
+### 2. Vendor Quota & Balance Queries (`dot/vendor-quota`, `1d49123`; merged into `dot/batch6b-task4`)
+
+Commits (on `dot/batch6b-task4`):
+- `ddd3558` `feat(hub): add initial cached provider usage collection` (Run `rfcf386a8`)
+- `909e154` `fix(hub): harden vendor usage collection` (Run `r4f310810`)
+- `24fed42` `docs(review): add blind code review for dot/vendor-quota` (Run `r25b4c8a6`)
+- `e70dfa1` `fix(hub): bound usage probes and reuse HTTP client` (Run `r7c9ee7a3`)
+
+Summary & verification:
+- Added `UsageCollector` (`crates/polyclave-hub/src/usage.rs`) with a 60-second TTL cache, single-flight coalescing per vendor, and 3-second probe timeouts, wired into `GET /api/usage` (`bins/polyclaved/src/hub_api/http.rs`).
+- Queries DeepSeek `GET /user/balance` (`balance_infos`) using the keychain-backed `deepseek-api` or `dsh` credential with a bounded 64 KiB response limit (`MAX_BALANCE_BODY`) and reusable `reqwest::Client`, and probes `agy`, `codex`, and `claude` usage JSON with a streaming 1 MiB stdout limit (`AsyncReadExt::take`), never returning or logging secret material.
+- Blind review by `agy` / `gemini-4-hydrogen-medium` (Run `r25b4c8a6`, `docs/superpowers/reviews/2026-12-02-vendor-quota/r1-agy-gemini-4-hydrogen-medium.md`): **APPROVE WITH NITS**. All 3 nits fixed in `e70dfa1`.
+
+### 3. `polyclaved mcp-lead` Out-of-the-Box Polish (`dot/mcp-lead-annotations`, `1a908ce`; merged into `dot/batch6b-task4`)
+
+Commits (on `dot/batch6b-task4`):
+- `46e53a7` `feat(daemon): add MCP tool annotations to polyclaved mcp-lead`
+- `e588ab7` `docs(review): add blind review of mcp-lead tool annotations (9b4567e)` (Run `rcd9d7d24`)
+- `b4557cc` `feat(mcp): support persistent local lead setup and ticket close` (Run `r26a14cdc`)
+- `5ded9d0` `docs(review): add blind review of persistent local lead setup and ticket close (c6278ea)` (Run `r3fbe886d`)
+- `e796c45` `fix(polyclaved): address MCP lead review nits` (Run `r79c6cd99`)
+
+Summary & verification:
+- Added MCP 2025-06-18 `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all `polyclaved mcp-lead` tools (`destructiveHint: true` only on `approve_pr_gate`).
+- Reduced `wait_runs` default `timeout_secs` from `300` to `15` to prevent MCP client request timeouts (`CLIENT_TIMEOUT`).
+- Added the `close_ticket` MCP tool (`ticket_id`, `status: "done" | "cancelled"`).
+- Added `POLYCLAVE_TOKEN` precedence in `lead_http.rs` (`resolve_credential`) with full credential scrubbing, updated `AuthenticatedDeviceId::is_remote` so local loopback CLI device tokens (`peer_identity.is_none()`) can call `close_ticket` and `extend_ticket` while remote Tailscale devices stay rejected with `403 Owner token required`, and added `polyclaved mcp-setup [--label <label>] [--json]` (`Store::issue_local_cli_device_token`) to issue a persistent local CLI token across daemon restarts.
+- Two blind reviews by `agy` / `gemini-4-hydrogen-medium` (`annotations-r1-agy-gemini-4-hydrogen-medium.md` and `oob-r1-agy-gemini-4-hydrogen-medium.md`): both **APPROVE WITH NITS**, all nits fixed in `b4557cc` and `e796c45`.
+
+### 4. Batch 6B Task 4 — UI nits, failed gate `status_detail`, merge mode UI, Ticket close UI, i18n, and docs (`dot/batch6b-task4`, `5db698e`)
+
+Commits:
+- `8af7741` `fix(ui): honest settings hints, profile refusals, ticket close, gate detail and merge mode; docs: agy, dsh, mcp-lead, sandbox and merge modes` (Run `r045197d9`)
+- `db58707` `docs(review): add blind review of batch 6b task 4 (8af7741)` (Run `rf692c0d2`)
+- `5db698e` `fix(ui): address batch 6b settings and ticket review nits` (Run `r627e947b`)
+
+Summary & verification:
+- Implemented honest `scmAccounts()` and `repoScmSettings()` error states and overwrite confirmation in `settings.ts`, the 3-way `merge_mode` selector (`human`, `direct`, `by_risk`) + `extra_sensitive_paths` input + `designated_merger` disablement, full profile-switch refusal messages in `sse.ts`, inspector Ticket close with Second Tap confirmation (`Done`, `Cancel ticket`, `Cancel`/`Escape`) in `inspector.ts`, `awaiting_checks` label and `status_detail` rendering on PR gate cards, full `en` and `zh-CN` i18n keys in `i18n.ts`, browser tests in `repo-scm-settings.mjs` and `ticket-close.mjs`, and documentation updates in `DESIGN.md`, `README.md`, and `README.en.md`.
+- Blind review by `agy` / `gemini-4-hydrogen-medium` (Run `rf692c0d2`, `docs/superpowers/reviews/2026-12-02-batch6b/task4-r1-agy-gemini-4-hydrogen-medium.md`): **APPROVE WITH NITS**. All 3 nits (`overflow-wrap:anywhere` on `saveSlot` warning text, `'direct'` merge mode coverage in `repo-scm-settings.mjs`, and `Escape` key coverage in `ticket-close.mjs`) fixed in `5db698e` (Run `r627e947b`).
+
+### 5. Honest Verification Summary & Remaining Host Actions (Batch 6B Task 5)
+
+- **Verified in Worker sandboxes and host UI build:**
+  - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`: passed across all Worker Runs.
+  - Crate unit & integration tests: `polyclave-store` (60/60), `polyclave-hub` (`pr_gate`, `scm_observer`, `usage`, `attention` — 148+ passed), `polyclave-proto`, and `polyclaved` (`lead_mcp_tests` + `hub_api` merge mode / ticket close tests) passed.
+  - Host UI checks on `dot/batch6b-task4`: `npm --prefix apps/polyclave-app/ui run typecheck` (`tsc --noEmit`) passed, `npm --prefix apps/polyclave-app/ui run build` passed.
+  - Privacy scan: `bash scripts/privacy-scan.sh dot/batch6b-task4` printed `privacy-scan: clean (origin/main..dot/batch6b-task4)` with all commit authors reset to `DustNonStar <63584299+DustNonStar@users.noreply.github.com>`.
+- **Remaining host terminal actions (require unsandboxed host terminal access):**
+  1. Run the full host gate script (including Playwright headless browser suite at 1440×900 and 375×812):
+     `bash scripts/lead/gate.sh dot/batch6b-task4 batch6b-task4`
+  2. Rebuild, codesign, and install `/opt/homebrew/bin/polyclaved` from `dot/batch6b-task4` (when no Runs are active) so the running daemon picks up Task 3/4, `UsageCollector` (`/api/usage`), `close_ticket` MCP tool, and `polyclaved mcp-setup`:
+     `cargo build --bin polyclaved && ./scripts/dev-sign-macos.sh target/debug/polyclaved && cp target/debug/polyclaved /opt/homebrew/bin/polyclaved && codesign --force --sign - --identifier dev.polyclave.polyclaved /opt/homebrew/bin/polyclaved`
+  3. Run `polyclaved mcp-setup` once to issue a persistent local CLI token (`POLYCLAVE_TOKEN`) for Gemini App, and close the finished `active` Tickets (`t581cd904`, `ta736cf1d`, `t2ea4c1cd`, `td88f29f4`, `t32b59140`, plus the 32 historical finished `active` Tickets).
+  4. Push `dot/batch6b-task4` to GitHub, verify native macOS and Windows CI green, and fast-forward `main` to `dot/batch6b-task4`.
