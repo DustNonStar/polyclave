@@ -337,6 +337,7 @@ impl MacosSeatbeltIsolation {
              (allow file-read-metadata {state_metadata})\n\
              (deny file-read* {sensitive_reads})\n\
              {agy_loopback}\
+             (deny file-read* (regex #\"^/dev/ttys[0-9]+$\"))\n\
              {pty}\
              (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") {write_roots})\n\
              (allow network-outbound{loopback}{proxies}\n\

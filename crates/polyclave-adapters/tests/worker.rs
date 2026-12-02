@@ -2147,12 +2147,17 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
         .unwrap();
     let tty = tty.trim();
     assert!(tty.starts_with("/dev/ttys"), "unexpected tty: {tty}");
-    let probe = "exec 3<\"$1\"";
-    assert!(Command::new("/bin/sh")
-        .args(["-c", probe, "sh", tty])
-        .status()
-        .unwrap()
-        .success());
+    let probes = [("read", "exec 3<\"$1\""), ("write", "exec 3>\"$1\"")];
+    for (operation, probe) in probes {
+        assert!(
+            Command::new("/bin/sh")
+                .args(["-c", probe, "sh", tty])
+                .status()
+                .unwrap()
+                .success(),
+            "unconfined {operation} control failed"
+        );
+    }
 
     // agy and dsh run shell tools through a pseudo-terminal they allocate
     // themselves; other sessions' terminals stay out of reach.
@@ -2180,14 +2185,22 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
             "{name}: cannot open its own pty: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let other = Command::new("/usr/bin/sandbox-exec")
-            .args(["-p", profile, "/bin/sh", "-c", probe, "sh", tty])
-            .output()
-            .unwrap();
-        assert!(
-            !other.status.success(),
-            "{name}: opened another session's tty"
-        );
+    }
+    for (name, profile) in [
+        ("agy", agy.args[1].to_str().unwrap()),
+        ("dsh", dsh.args[1].to_str().unwrap()),
+        ("claude", claude_profile),
+    ] {
+        for (operation, probe) in probes {
+            let other = Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", profile, "/bin/sh", "-c", probe, "sh", tty])
+                .output()
+                .unwrap();
+            assert!(
+                !other.status.success(),
+                "{name}: opened another session's tty for {operation}"
+            );
+        }
     }
     drop(other_session.stdin.take());
     other_session.wait().unwrap();
