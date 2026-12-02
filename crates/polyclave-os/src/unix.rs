@@ -4,7 +4,119 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub(crate) struct ManagedChild {
+    child: Option<Child>,
+    isolated_group: bool,
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .process_group(0)
+            .spawn()
+            .map(|child| Self {
+                child: Some(child),
+                isolated_group: true,
+            })
+    }
+
+    pub(crate) fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map(|child| Self {
+                child: Some(child),
+                isolated_group: false,
+            })
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.as_mut().and_then(|c| c.stdin.take())
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.as_mut().and_then(|c| c.stdout.take())
+    }
+
+    pub(crate) fn kill_tree(&mut self) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        if self.isolated_group {
+            if let Ok(pgid) = i32::try_from(child.id()) {
+                let _ = signal_group(pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+    }
+
+    pub(crate) fn kill_and_wait(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if self.isolated_group {
+            if let Ok(pgid) = i32::try_from(child.id()) {
+                let _ = signal_group(pgid, libc::SIGKILL);
+                let _ = child.kill();
+                // Keep `child` unreaped while signaling the group a second time so
+                // the kernel cannot recycle `pgid` before any concurrent fork dies.
+                wait_for_exit_without_reaping(pgid);
+                let _ = signal_group(pgid, libc::SIGKILL);
+                let _ = child.wait();
+                wait_for_group_gone(pgid);
+                return;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn wait_for_exit_without_reaping(pid: i32) {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break;
+        }
+    }
+}
+
+fn wait_for_group_gone(pgid: i32) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if unsafe { libc::kill(-pgid, 0) } != 0
+            && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
+    }
+}
 
 pub(crate) struct CommandTree(Option<Child>);
 
@@ -398,5 +510,74 @@ mod idle_tests {
         let sample = "  | |   \"HIDIdleTime\" = 45000000000\n";
         assert_eq!(parse_ioreg_hid_idle_secs(sample), Some(45));
         assert!(desktop_idle_secs().is_some());
+    }
+}
+
+#[cfg(test)]
+mod managed_child_tests {
+    use super::*;
+
+    fn pid_alive(pid: i32) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    struct KillOnDrop(Vec<i32>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            for &pid in &self.0 {
+                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[test]
+    fn drop_kills_process_group_and_descendant_ignoring_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_pid_file = dir.path().join("child.pid");
+        let desc_pid_file = dir.path().join("desc.pid");
+        let script = r#"
+trap "" TERM
+/bin/sh -c 'trap "" TERM; printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 300' _ "$2" &
+printf '%s\n' "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+wait
+"#;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(&child_pid_file)
+            .arg(&desc_pid_file);
+        let mut managed = ManagedChild::spawn(&mut command).unwrap();
+        let _stdin = managed.take_stdin();
+        let _stdout = managed.take_stdout();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(child_pid_file.exists() && desc_pid_file.exists()) {
+            assert!(Instant::now() < deadline, "test processes did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let desc_pid: i32 = std::fs::read_to_string(&desc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup = KillOnDrop(vec![child_pid, desc_pid]);
+        assert_ne!(child_pid, desc_pid);
+        assert!(pid_alive(child_pid));
+        assert!(pid_alive(desc_pid));
+
+        drop(managed);
+
+        assert!(
+            !pid_alive(child_pid),
+            "direct child {child_pid} survived drop"
+        );
+        assert!(!pid_alive(desc_pid), "descendant {desc_pid} survived drop");
     }
 }

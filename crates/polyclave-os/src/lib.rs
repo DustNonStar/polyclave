@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,51 @@ pub use path::{
 pub use platform::{
     boot_epoch, create_private_dir, desktop_idle_secs, process_identity, write_private_file,
 };
+
+/// Child process handle whose entire process tree (process group on Unix, Job
+/// Object on Windows) is terminated and drained on explicit cleanup or drop.
+pub struct ManagedChild(platform::ManagedChild);
+
+impl ManagedChild {
+    /// Spawns `command` with piped stdin/stdout, inherited stderr, and its own
+    /// isolated process tree.
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        platform::ManagedChild::spawn(command).map(Self)
+    }
+
+    /// Spawns `command` with piped stdin/stdout and inherited stderr while
+    /// staying in the parent's Unix process group (used under [`Supervised`]).
+    pub fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
+        platform::ManagedChild::spawn_in_parent_group(command).map(Self)
+    }
+
+    /// Takes the child's stdin pipe handle.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.0.take_stdin()
+    }
+
+    /// Takes the child's stdout pipe handle.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.0.take_stdout()
+    }
+
+    /// Terminates the process tree without blocking to reap.
+    pub fn kill_tree(&mut self) {
+        self.0.kill_tree();
+    }
+
+    /// Terminates the process tree, reaps the direct child, and waits for the
+    /// group/job to drain.
+    pub fn kill_and_wait(&mut self) {
+        self.0.kill_and_wait();
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.0.kill_and_wait();
+    }
+}
 
 /// Runs a trusted command in a managed process tree. Files in the caller's
 /// private scratch directory avoid waiting on pipes held open by descendants.

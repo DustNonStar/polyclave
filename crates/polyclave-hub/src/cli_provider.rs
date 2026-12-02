@@ -1730,4 +1730,101 @@ for line in sys.stdin:
             1
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_hub_does_not_retry_when_auth_transient_or_protocol_errors_contain_missing_session_diagnostics(
+    ) {
+        for (req_id, rpc_code, rpc_message, rpc_data) in [
+            (
+                "auth-data",
+                -32001,
+                "authentication required",
+                json!({"diagnostic": "previous attempt: unknown session"}),
+            ),
+            (
+                "auth-msg",
+                -32001,
+                "unknown session",
+                json!({"diagnostic": "token expired"}),
+            ),
+            (
+                "transient-data",
+                -32603,
+                "503 service unavailable",
+                json!({"detail": "session not found"}),
+            ),
+            (
+                "protocol-data",
+                -32602,
+                "missing required field cwd",
+                json!({"diagnostic": "unknown session"}),
+            ),
+        ] {
+            let dir_holder = tempfile::tempdir().unwrap();
+            let log = dir_holder.path().join(format!("log-{req_id}.jsonl"));
+            let error_json = json!({
+                "code": rpc_code,
+                "message": rpc_message,
+                "data": rpc_data,
+            })
+            .to_string();
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+ERROR_OBJ = json.loads({error_json:?})
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(m) + "\n")
+    method = m.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "agy-thread-1"}}}})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": m["id"], "error": ERROR_OBJ}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "agy-thread-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "reply-1"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"stopReason": "end_turn"}}}})
+"#
+            );
+            let (_dir, s, transport) = agy_cli_fixture(&script);
+            let p = CliHubProvider::new(s.clone(), transport.clone());
+            s.hub_enqueue("s", "turn-1", "remember context alpha")
+                .unwrap();
+            execute(&p, claim(&s));
+
+            std::fs::write(&log, "").unwrap();
+            s.hub_enqueue("s", req_id, "follow up").unwrap();
+            let (tx, _) = broadcast::channel(8);
+            let err = p.reply(claim(&s), "system", &[], tx).unwrap_err();
+            assert!(matches!(err, Error::Transport), "{req_id}: {err:?}");
+
+            let calls: Vec<Value> = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(calls.iter().any(|m| m["method"] == "session/load"));
+            assert!(
+                !calls.iter().any(|m| m["method"] == "session/new"),
+                "{req_id}: error with misleading data must not retry on session/new"
+            );
+            assert!(
+                !calls.iter().any(|m| m["method"] == "session/prompt"),
+                "{req_id}: error with misleading data must not run session/prompt"
+            );
+            let launches = transport.launches.lock().unwrap();
+            assert_eq!(
+                launches.len(),
+                2,
+                "{req_id}: Hub must not retry on fresh session"
+            );
+            assert_eq!(launches[1].0.as_deref(), Some("agy-thread-1"));
+        }
+    }
 }

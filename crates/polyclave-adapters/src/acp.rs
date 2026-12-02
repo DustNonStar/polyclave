@@ -17,16 +17,18 @@
 //! The bridge runs as `polyclaved __agy-acp-bridge ...` (or in-process via
 //! [`run_bridge`] for one-shot reviews). The prompt arrives on stdin and any
 //! host token in `POLYCLAVE_MCP_TOKEN`; neither is ever put on a command line.
+use polyclave_os::ManagedChild;
 use serde_json::{json, Value};
 use std::{
     ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::Command,
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -356,10 +358,16 @@ pub fn permission_answer(params: &Value) -> Value {
     permission_answer_with_policy(params, PermissionPolicy::Worker)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessTreeMode {
+    Isolated,
+    InheritParent,
+}
+
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
-    child: Option<Child>,
+    child: Option<ManagedChild>,
 }
 
 /// Cooperative cancellation handle for a running ACP bridge subprocess.
@@ -372,12 +380,13 @@ impl BridgeCancel {
         Self::default()
     }
 
-    /// Marks the bridge cancelled and kills the active child process if running.
+    /// Marks the bridge cancelled and kills the active child process tree if
+    /// running.
     pub fn cancel(&self) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.cancelled = true;
         if let Some(child) = state.child.as_mut() {
-            let _ = child.kill();
+            child.kill_tree();
         }
     }
 
@@ -386,12 +395,11 @@ impl BridgeCancel {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
     }
 
-    fn register_child(&self, mut child: Child) -> Result<(), BridgeError> {
+    fn register_child(&self, mut child: ManagedChild) -> Result<(), BridgeError> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.cancelled {
             drop(state);
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill_and_wait();
             return Err(BridgeError::Other("agy acp cancelled".to_owned()));
         }
         state.child = Some(child);
@@ -404,8 +412,7 @@ impl BridgeCancel {
             state.child.take()
         };
         if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill_and_wait();
         }
     }
 }
@@ -417,12 +424,18 @@ pub struct BridgeControl {
     pub cancel: Option<BridgeCancel>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcCode {
+    Absent,
+    Int(i64),
+    NonInt,
+}
+
 enum BridgeError {
     Rpc {
         method: String,
-        code: Option<i64>,
+        code: RpcCode,
         message: String,
-        data: Option<String>,
     },
     MissingSession(String),
     Other(String),
@@ -511,39 +524,255 @@ impl StreamRedactor {
     }
 }
 
-fn is_missing_session_rpc_error(code: Option<i64>, message: &str, data: Option<&str>) -> bool {
-    let mut combined = message.to_ascii_lowercase();
-    if let Some(extra) = data {
-        combined.push(' ');
-        combined.push_str(&extra.to_ascii_lowercase());
+/// Returns `true` only when a `session/load` JSON-RPC error has an allowed code
+/// and its top-level `message` unambiguously states that the requested session
+/// does not exist. Arbitrary `error.data` diagnostics and auth/permission/
+/// rate-limit/protocol/transient codes never qualify.
+pub fn is_missing_session_rpc_error(code: Option<i64>, message: &str) -> bool {
+    if !matches!(code, None | Some(-32000 | -32002 | -32602 | 404)) {
+        return false;
     }
-    const NEEDLES: &[&str] = &[
+    let trimmed = message.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mut s = lower.as_str();
+    const WRAPPERS: &[&str] = &[
+        "failed to load session:",
+        "could not load session:",
+        "unable to load session:",
+        "session/load failed:",
+        "session/load:",
+        "invalid params:",
+        "rpc error:",
+        "error:",
+    ];
+    for _ in 0..2 {
+        let before = s;
+        for prefix in WRAPPERS {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+                break;
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    const PREFIX_PHRASES: &[&str] = &[
         "session_not_found",
         "session not found",
         "unknown session",
+        "session does not exist",
+        "no such session",
+        "could not find session",
+        "cannot find session",
+        "unable to find session",
+        "no session found",
         "thread_not_found",
         "thread not found",
         "unknown thread",
-        "no conversation found",
-        "could not find session",
-        "session does not exist",
+        "thread does not exist",
+        "no such thread",
         "conversation not found",
+        "conversation does not exist",
+        "no such conversation",
+        "no conversation found",
     ];
-    if NEEDLES.iter().any(|needle| combined.contains(needle)) {
+    for phrase in PREFIX_PHRASES {
+        if let Some(rest) = s.strip_prefix(phrase) {
+            if is_valid_missing_session_tail(rest) {
+                return true;
+            }
+        }
+    }
+    matches_subject_missing_phrase(s)
+}
+
+fn is_valid_missing_session_tail(rest: &str) -> bool {
+    if let Some(first) = rest.chars().next() {
+        if first != ':' && first != '.' && !first.is_ascii_whitespace() {
+            return false;
+        }
+    }
+    let mut tail = rest.trim();
+    if tail.is_empty() {
         return true;
     }
-    if code == Some(-32002) {
-        return combined.contains("session")
-            || combined.contains("thread")
-            || combined.contains("conversation")
-            || message.trim().eq_ignore_ascii_case("resource not found");
+    if let Some(after_dot) = tail.strip_prefix('.') {
+        return after_dot.trim().is_empty();
     }
-    false
+    if let Some(after_colon) = tail.strip_prefix(':') {
+        tail = after_colon.trim_start();
+        if tail.is_empty() {
+            return false;
+        }
+    }
+    const TAIL_LABELS: &[&str] = &[
+        "with session id",
+        "with thread id",
+        "with id",
+        "for session id",
+        "for thread id",
+        "for session",
+        "for thread",
+        "for id",
+        "session id",
+        "thread id",
+        "for",
+        "id",
+    ];
+    for label in TAIL_LABELS {
+        if let Some(after_label) = tail.strip_prefix(label) {
+            let ok_sep = after_label
+                .chars()
+                .next()
+                .is_some_and(|c| c == ':' || c.is_ascii_whitespace());
+            if ok_sep {
+                tail =
+                    after_label.trim_start_matches(|c: char| c == ':' || c.is_ascii_whitespace());
+                break;
+            }
+        }
+    }
+    let token = tail.trim_end_matches('.').trim();
+    is_valid_session_id_token(token)
+}
+
+fn matches_subject_missing_phrase(s: &str) -> bool {
+    const PREDICATES: &[&str] = &[
+        "was not found",
+        "is not found",
+        "not found",
+        "does not exist",
+        "doesn't exist",
+        "is unknown",
+        "could not be found",
+        "cannot be found",
+    ];
+    let mut rest = s;
+    for prefix in ["the requested ", "requested ", "the "] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            rest = after;
+            break;
+        }
+    }
+    let Some(after_subject) = ["session", "thread", "conversation"]
+        .iter()
+        .find_map(|subj| rest.strip_prefix(subj))
+    else {
+        return false;
+    };
+    if !after_subject
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let mut body = after_subject.trim_start();
+    if let Some(after_id_kw) = body
+        .strip_prefix("id:")
+        .or_else(|| body.strip_prefix("id "))
+    {
+        let trimmed = after_id_kw.trim_start();
+        let Some((id_tok, remaining)) = split_first_token(trimmed) else {
+            return false;
+        };
+        if !is_valid_session_id_token(id_tok) {
+            return false;
+        }
+        body = remaining.trim_start();
+    } else if !PREDICATES.iter().any(|p| body.starts_with(p)) {
+        let Some((id_tok, remaining)) = split_first_token(body) else {
+            return false;
+        };
+        if !is_valid_session_id_token(id_tok) {
+            return false;
+        }
+        body = remaining.trim_start();
+    }
+    let body = body.trim_end_matches('.').trim();
+    PREDICATES.contains(&body)
+}
+
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let idx = s
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_whitespace())
+        .map(|(i, _)| i)?;
+    Some((&s[..idx], &s[idx..]))
+}
+
+fn is_valid_session_id_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let (unquoted, quoted) = if let Some(inner) = token
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| token.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .or_else(|| token.strip_prefix('`').and_then(|s| s.strip_suffix('`')))
+    {
+        (inner, true)
+    } else {
+        (token, false)
+    };
+    if unquoted.is_empty() || unquoted.len() > 256 {
+        return false;
+    }
+    if !unquoted
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        return false;
+    }
+    if !quoted {
+        const DISALLOWED_WORDS: &[&str] = &[
+            "auth",
+            "authentication",
+            "unauthorized",
+            "unauthenticated",
+            "forbidden",
+            "denied",
+            "permission",
+            "timeout",
+            "timedout",
+            "unavailable",
+            "throttled",
+            "ratelimit",
+            "rate_limit",
+            "rate-limit",
+            "quota",
+            "transient",
+            "internal",
+            "protocol",
+            "error",
+            "failed",
+            "failure",
+            "invalid",
+            "401",
+            "403",
+            "429",
+            "500",
+            "502",
+            "503",
+            "504",
+        ];
+        if DISALLOWED_WORDS.contains(&unquoted) {
+            return false;
+        }
+    }
+    true
 }
 
 struct Session {
     stdin_tx: Option<Sender<String>>,
-    lines: Receiver<String>,
+    lines: Option<Receiver<String>>,
+    writer_thread: Option<JoinHandle<()>>,
+    reader_thread: Option<JoinHandle<()>>,
+    join_threads: bool,
     next_id: u64,
     permission_policy: PermissionPolicy,
     token: Option<String>,
@@ -556,7 +785,16 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stdin_tx.take();
+        self.lines.take();
         self.cancel.take_and_reap();
+        if self.join_threads {
+            if let Some(handle) = self.writer_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.reader_thread.take() {
+                let _ = handle.join();
+            }
+        }
     }
 }
 
@@ -622,7 +860,16 @@ impl Session {
                 }
                 None => POLL_INTERVAL,
             };
-            let line = match self.lines.recv_timeout(wait) {
+            let recv = match self.lines.as_ref() {
+                Some(lines) => lines.recv_timeout(wait),
+                None => {
+                    self.check_bounds(method)?;
+                    return Err(BridgeError::Other(format!(
+                        "agy acp exited during {method}"
+                    )));
+                }
+            };
+            let line = match recv {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -638,17 +885,18 @@ impl Session {
             match (message.get("id"), message["method"].as_str()) {
                 (Some(got), None) if got.as_u64() == Some(id) => {
                     if let Some(error) = message.get("error") {
-                        let code = error.get("code").and_then(Value::as_i64);
+                        let code = match error.get("code") {
+                            None | Some(Value::Null) => RpcCode::Absent,
+                            Some(v) => v.as_i64().map_or(RpcCode::NonInt, RpcCode::Int),
+                        };
                         let text = error["message"]
                             .as_str()
                             .unwrap_or("request failed")
                             .to_owned();
-                        let data = error.get("data").map(Value::to_string);
                         return Err(BridgeError::Rpc {
                             method: method.to_owned(),
                             code,
                             message: text,
-                            data,
                         });
                     }
                     if print_updates {
@@ -745,6 +993,7 @@ fn spawn_with_control(
     token: Option<&str>,
     cancel: BridgeCancel,
     deadline: Option<Instant>,
+    mode: ProcessTreeMode,
 ) -> Result<Session, BridgeError> {
     if cancel.is_cancelled() {
         return Err(BridgeError::Other("agy acp cancelled".to_owned()));
@@ -763,44 +1012,65 @@ fn spawn_with_control(
     for dir in &opts.add_dirs {
         command.arg("--add-dir").arg(dir);
     }
-    let mut child = command
+    command
         .current_dir(&opts.cwd)
         .env("GEMINI_HOME", &opts.gemini_dir)
         .env("AGY_HOME", &opts.gemini_dir)
-        .env_remove("POLYCLAVE_MCP_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|_| BridgeError::Other("could not start agy acp".to_owned()))?;
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        .env_remove("POLYCLAVE_MCP_TOKEN");
+    let mut child = match mode {
+        ProcessTreeMode::Isolated => ManagedChild::spawn(&mut command),
+        ProcessTreeMode::InheritParent => ManagedChild::spawn_in_parent_group(&mut command),
+    }
+    .map_err(|_| BridgeError::Other("could not start agy acp".to_owned()))?;
+    let Some(mut stdin) = child.take_stdin() else {
+        child.kill_and_wait();
         return Err(BridgeError::Other("agy acp has no input".to_owned()));
     };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let Some(stdout) = child.take_stdout() else {
+        child.kill_and_wait();
         return Err(BridgeError::Other("agy acp has no output".to_owned()));
     };
     cancel.register_child(child)?;
+    let join_threads = cfg!(windows) || mode == ProcessTreeMode::Isolated;
     let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        while let Ok(line) = stdin_rx.recv() {
-            if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
-                break;
+    let writer_thread = match std::thread::Builder::new()
+        .name("agy-acp-stdin".into())
+        .spawn(move || {
+            while let Ok(line) = stdin_rx.recv() {
+                if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
+                    break;
+                }
             }
+        }) {
+        Ok(handle) => handle,
+        Err(_) => {
+            drop(stdin_tx);
+            cancel.take_and_reap();
+            return Err(BridgeError::Other("could not start agy acp".to_owned()));
         }
-    });
+    };
     let (tx, lines) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if tx.send(line).is_err() {
-                break;
+    let reader_thread = match std::thread::Builder::new()
+        .name("agy-acp-stdout".into())
+        .spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
             }
+        }) {
+        Ok(handle) => handle,
+        Err(_) => {
+            drop(stdin_tx);
+            drop(lines);
+            cancel.take_and_reap();
+            if join_threads {
+                let _ = writer_thread.join();
+            }
+            return Err(BridgeError::Other("could not start agy acp".to_owned()));
         }
-    });
+    };
     let effective_policy =
         if opts.mcp_url.is_none() && opts.permission_policy == PermissionPolicy::HostToolsOnly {
             PermissionPolicy::DenyAll
@@ -809,7 +1079,10 @@ fn spawn_with_control(
         };
     Ok(Session {
         stdin_tx: Some(stdin_tx),
-        lines,
+        lines: Some(lines),
+        writer_thread: Some(writer_thread),
+        reader_thread: Some(reader_thread),
+        join_threads,
         next_id: 0,
         permission_policy: effective_policy,
         token: token.filter(|t| !t.is_empty()).map(str::to_owned),
@@ -826,6 +1099,7 @@ fn drive_with_control(
     token: Option<&str>,
     out: &mut impl Write,
     control: BridgeControl,
+    mode: ProcessTreeMode,
 ) -> Result<(), BridgeError> {
     let mcp = match (opts.mcp_url.as_deref(), token.filter(|t| !t.is_empty())) {
         (Some(url), Some(tok)) => host_mcp_servers(url, tok),
@@ -842,7 +1116,7 @@ fn drive_with_control(
             .checked_add(duration)
             .unwrap_or_else(Instant::now)
     });
-    let mut session = spawn_with_control(opts, token, cancel, deadline)?;
+    let mut session = spawn_with_control(opts, token, cancel, deadline, mode)?;
     session.call(
         "initialize",
         json!({"protocolVersion": 1, "clientCapabilities": {}}),
@@ -858,11 +1132,17 @@ fn drive_with_control(
         ) {
             Ok(_) => Some(id.clone()),
             Err(BridgeError::Rpc {
-                code,
+                code: code @ (RpcCode::Absent | RpcCode::Int(_)),
                 message,
-                data,
                 ..
-            }) if is_missing_session_rpc_error(code, &message, data.as_deref()) => {
+            }) if is_missing_session_rpc_error(
+                match code {
+                    RpcCode::Int(n) => Some(n),
+                    RpcCode::Absent | RpcCode::NonInt => None,
+                },
+                &message,
+            ) =>
+            {
                 if opts.strict_resume {
                     return Err(BridgeError::MissingSession(format!(
                         "session/load: {message}"
@@ -931,7 +1211,14 @@ pub fn agy_acp_bridge_main(args: &[OsString]) -> i32 {
             token.as_deref(),
         );
     }
-    run_bridge(&opts, &prompt, token.as_deref(), &mut out)
+    run_bridge_with_mode(
+        &opts,
+        &prompt,
+        token.as_deref(),
+        &mut out,
+        BridgeControl::default(),
+        ProcessTreeMode::InheritParent,
+    )
 }
 
 /// Runs one turn through `agy acp` and prints `parse_agy` lines to `out`,
@@ -954,7 +1241,18 @@ pub fn run_bridge_with_control(
     out: &mut impl Write,
     control: BridgeControl,
 ) -> i32 {
-    match drive_with_control(opts, prompt, token, out, control) {
+    run_bridge_with_mode(opts, prompt, token, out, control, ProcessTreeMode::Isolated)
+}
+
+fn run_bridge_with_mode(
+    opts: &BridgeOptions,
+    prompt: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    control: BridgeControl,
+    mode: ProcessTreeMode,
+) -> i32 {
+    match drive_with_control(opts, prompt, token, out, control, mode) {
         Ok(()) => finish(out, None, None, token),
         Err(BridgeError::MissingSession(message)) => {
             finish(out, Some(&message), Some(SESSION_NOT_FOUND_CODE), token)

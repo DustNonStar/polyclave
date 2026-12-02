@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Command, ExitStatus};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{
@@ -45,6 +45,93 @@ fn ok(rc: i32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+pub(crate) struct ManagedChild {
+    child: Option<Child>,
+    job: Option<OwnedHandle>,
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
+        let job = kill_on_close_job()?;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        if let Err(err) = ok(unsafe { AssignProcessToJobObject(raw(&job), child.as_raw_handle()) })
+        {
+            if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == WAIT_SIGNALED {
+                return Ok(Self {
+                    child: Some(child),
+                    job: None,
+                });
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        Ok(Self {
+            child: Some(child),
+            job: Some(job),
+        })
+    }
+
+    pub(crate) fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
+        Self::spawn(command)
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.as_mut().and_then(|c| c.stdin.take())
+    }
+
+    pub(crate) fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.as_mut().and_then(|c| c.stdout.take())
+    }
+
+    pub(crate) fn kill_tree(&mut self) {
+        if let Some(job) = self.job.as_ref() {
+            let _ = ok(unsafe { TerminateJobObject(raw(job), 125) });
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    pub(crate) fn kill_and_wait(&mut self) {
+        self.kill_tree();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        if let Some(job) = self.job.take() {
+            let _ = ok(unsafe { TerminateJobObject(raw(&job), 125) });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+                let queried = ok(unsafe {
+                    QueryInformationJobObject(
+                        raw(&job),
+                        JobObjectBasicAccountingInformation,
+                        (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                        size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        null_mut(),
+                    )
+                });
+                if queried.is_err() || accounting.ActiveProcesses == 0 {
+                    break;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(10));
+            }
+            drop(job);
+        }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_and_wait();
     }
 }
 

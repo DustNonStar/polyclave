@@ -1,7 +1,7 @@
 use polyclave_adapters::acp::{
-    bridge_args, host_mcp_servers, is_host_mcp_tool_call, parse_bridge_args, permission_answer,
-    permission_answer_with_policy, translate_update, BridgeOptions, PermissionPolicy,
-    AGY_ACP_BRIDGE_ARG,
+    bridge_args, host_mcp_servers, is_host_mcp_tool_call, is_missing_session_rpc_error,
+    parse_bridge_args, permission_answer, permission_answer_with_policy, translate_update,
+    BridgeOptions, PermissionPolicy, AGY_ACP_BRIDGE_ARG,
 };
 use polyclave_adapters::parse_agy;
 use polyclave_proto::AgentEvent;
@@ -1356,4 +1356,385 @@ for line in sys.stdin:
         assert_eq!(result["result"]["status"], "ERROR");
         assert_eq!(result["result"]["code"], "session_not_found");
     }
+}
+
+#[test]
+fn missing_session_rpc_classifier_is_strict_on_codes_and_messages() {
+    for (code, msg) in [
+        (Some(-32000), "unknown session"),
+        (Some(-32002), "Session not found"),
+        (Some(-32602), "Session 'abc-123' not found"),
+        (Some(404), "session_not_found"),
+        (None, "session does not exist"),
+        (Some(-32000), "Could not find session abc-123"),
+        (
+            Some(-32002),
+            "No conversation found with session ID abc-123",
+        ),
+        (Some(-32602), "Invalid params: unknown session: abc-123"),
+        (Some(-32000), "Session abc-123 does not exist."),
+        (Some(-32000), "The requested session abc-123 was not found."),
+    ] {
+        assert!(
+            is_missing_session_rpc_error(code, msg),
+            "expected missing-session for code={code:?}, msg={msg:?}"
+        );
+    }
+
+    // Disallowed RPC codes never classify as missing-session even with literal missing-session text.
+    for code in [
+        -32001, -32700, -32600, -32601, -32603, 401, 403, 429, 500, 502, 503, 504,
+    ] {
+        for msg in ["unknown session", "session not found", "session_not_found"] {
+            assert!(
+                !is_missing_session_rpc_error(Some(code), msg),
+                "code {code} must never classify {msg:?} as missing-session"
+            );
+        }
+    }
+
+    // Ambiguous, diagnostic, or non-missing messages never qualify even under allowed codes.
+    for code in [None, Some(-32000), Some(-32002), Some(-32602), Some(404)] {
+        for msg in [
+            "",
+            "Resource not found",
+            "session authentication failed",
+            "authentication failed: previous attempt: unknown session",
+            "previous attempt: unknown session",
+            "rate limit exceeded (session not found)",
+            "missing required field cwd (unknown session)",
+            "503 service unavailable; session not found",
+            "permission denied while loading unknown session",
+            "unknown session: unauthorized",
+            "session unauthorized not found",
+            "session not found\n503 service unavailable",
+            "not a session not found error",
+        ] {
+            assert!(
+                !is_missing_session_rpc_error(code, msg),
+                "code={code:?}, msg={msg:?} must not classify as missing-session"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn session_load_errors_with_misleading_data_or_conflicting_codes_never_retry() {
+    use polyclave_adapters::acp::run_bridge;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        (
+            "auth-data",
+            json!(-32001),
+            "authentication required",
+            json!({"diagnostic": "previous attempt: unknown session"}),
+        ),
+        (
+            "auth-msg",
+            json!(-32001),
+            "unknown session",
+            json!({"diagnostic": "token expired"}),
+        ),
+        (
+            "transient-data",
+            json!(-32603),
+            "503 service unavailable",
+            json!({"detail": "session not found"}),
+        ),
+        (
+            "rate-limit-msg",
+            json!(429),
+            "session not found",
+            json!({"diagnostic": "unknown session"}),
+        ),
+        (
+            "protocol-data",
+            json!(-32602),
+            "missing required field cwd",
+            json!({"diagnostic": "session not found"}),
+        ),
+        (
+            "generic-data",
+            json!(-32000),
+            "authentication expired",
+            json!({"diagnostic": "previous attempt: unknown session"}),
+        ),
+        (
+            "generic-diagnostic-msg",
+            json!(-32000),
+            "permission denied (previous attempt: unknown session)",
+            serde_json::Value::Null,
+        ),
+        (
+            "non-int-code",
+            json!("AUTH_REQUIRED"),
+            "unknown session",
+            serde_json::Value::Null,
+        ),
+    ];
+
+    for (case_name, rpc_code, rpc_message, rpc_data) in cases {
+        for strict_resume in [false, true] {
+            let log = dir
+                .path()
+                .join(format!("strict-check-{case_name}-{strict_resume}.jsonl"));
+            let fake = dir
+                .path()
+                .join(format!("agy-strict-check-{case_name}-{strict_resume}"));
+            let error_json = if rpc_data.is_null() {
+                json!({"code": rpc_code, "message": rpc_message})
+            } else {
+                json!({"code": rpc_code, "message": rpc_message, "data": rpc_data})
+            }
+            .to_string();
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+ERROR_OBJ = json.loads({error_json:?})
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(m) + "\n")
+    method = m.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": m["id"], "error": ERROR_OBJ}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "unexpected-fresh"}}}})
+"#
+            );
+            std::fs::write(&fake, script).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let opts = BridgeOptions {
+                agy: fake,
+                gemini_dir: dir
+                    .path()
+                    .join(format!("home-strict-check-{case_name}-{strict_resume}")),
+                cwd: dir.path().to_path_buf(),
+                add_dirs: vec![],
+                model: None,
+                resume: Some("existing-thread".into()),
+                mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+                permission_policy: PermissionPolicy::HostToolsOnly,
+                strict_resume,
+            };
+            let mut out = Vec::new();
+            let code = run_bridge(&opts, "continue", Some("turn-key"), &mut out);
+            let out_str = String::from_utf8(out).unwrap();
+            assert_eq!(code, 1, "{case_name}/{strict_resume}: {out_str}");
+
+            let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(calls.iter().any(|c| c["method"] == "session/load"));
+            assert!(
+                !calls.iter().any(|c| c["method"] == "session/new"),
+                "{case_name}/{strict_resume}: must never retry with session/new"
+            );
+
+            let events: Vec<serde_json::Value> = out_str
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(!events.iter().any(|e| e["event"] == "init"));
+            let result = events.last().unwrap();
+            assert_eq!(result["event"], "result");
+            assert_eq!(result["result"]["status"], "ERROR");
+            assert!(result["result"]["code"].is_null(), "{result}");
+            assert!(
+                result["result"]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(rpc_message)),
+                "{result}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+struct PidCleanupGuard(Vec<u32>);
+
+#[cfg(unix)]
+impl Drop for PidCleanupGuard {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_timeout_and_cancellation_clean_up_descendant_process_tree_and_pipes() {
+    use polyclave_adapters::acp::{run_bridge_with_control, BridgeCancel, BridgeControl};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent_pid_file = dir.path().join("parent.pid");
+    let desc_pid_file = dir.path().join("desc.pid");
+    let fake = dir.path().join("agy-tree-stall");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, os, signal, subprocess, sys, threading, time\nPARENT_PID_FILE = {parent_pid_file:?}\nDESC_PID_FILE = {desc_pid_file:?}\n"
+    ) + r#"signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "stalled-tree"}})
+    elif method == "session/prompt":
+        # Descendant inherits stdin/stdout/stderr pipes and ignores SIGTERM.
+        subprocess.Popen(
+            [
+                "/bin/sh",
+                "-c",
+                'trap "" TERM; printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 300',
+                "_",
+                DESC_PID_FILE,
+            ],
+            close_fds=False,
+        )
+        while not os.path.exists(DESC_PID_FILE):
+            time.sleep(0.01)
+        tmp = PARENT_PID_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(str(os.getpid()))
+        os.replace(tmp, PARENT_PID_FILE)
+        threading.Event().wait()
+"#;
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let opts = BridgeOptions {
+        agy: fake.clone(),
+        gemini_dir: dir.path().join("home"),
+        cwd: dir.path().to_path_buf(),
+        add_dirs: vec![],
+        model: None,
+        resume: None,
+        mcp_url: None,
+        permission_policy: PermissionPolicy::DenyAll,
+        strict_resume: false,
+    };
+
+    // (a) Timeout kills and reaps the direct child AND its pipe-holding descendant.
+    let mut out = Vec::new();
+    let started = Instant::now();
+    let code = run_bridge_with_control(
+        &opts,
+        "stall",
+        None,
+        &mut out,
+        BridgeControl {
+            timeout: Some(Duration::from_millis(1000)),
+            cancel: None,
+        },
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "bridge took too long to join pipes/reap: {:?}",
+        started.elapsed()
+    );
+    assert!(out.contains("timed out"), "{out}");
+    let parent_pid: u32 = std::fs::read_to_string(&parent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let desc_pid: u32 = std::fs::read_to_string(&desc_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _timeout_cleanup = PidCleanupGuard(vec![parent_pid, desc_pid]);
+    assert_ne!(parent_pid, desc_pid);
+    assert!(
+        !pid_is_alive(parent_pid),
+        "timed-out child {parent_pid} must be reaped"
+    );
+    assert!(
+        !pid_is_alive(desc_pid),
+        "timed-out descendant {desc_pid} must be killed"
+    );
+
+    // (b) Cooperative cancellation kills and reaps the direct child AND its descendant.
+    std::fs::remove_file(&parent_pid_file).unwrap();
+    std::fs::remove_file(&desc_pid_file).unwrap();
+    let cancel = BridgeCancel::new();
+    let trigger_cancel = cancel.clone();
+    let trigger_parent = parent_pid_file.clone();
+    let trigger_desc = desc_pid_file.clone();
+    let canceller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(trigger_parent.exists() && trigger_desc.exists()) {
+            assert!(
+                Instant::now() < deadline,
+                "stalled fake agy or descendant never started"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        trigger_cancel.cancel();
+    });
+
+    let mut cancel_out = Vec::new();
+    let cancel_started = Instant::now();
+    let cancel_code = run_bridge_with_control(
+        &opts,
+        "stall",
+        None,
+        &mut cancel_out,
+        BridgeControl {
+            timeout: Some(Duration::from_secs(30)),
+            cancel: Some(cancel),
+        },
+    );
+    canceller.join().unwrap();
+    let cancel_out = String::from_utf8(cancel_out).unwrap();
+    assert_eq!(cancel_code, 1, "{cancel_out}");
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(5),
+        "cancelled bridge took too long to join pipes/reap: {:?}",
+        cancel_started.elapsed()
+    );
+    assert!(cancel_out.contains("cancelled"), "{cancel_out}");
+    let parent_pid: u32 = std::fs::read_to_string(&parent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let desc_pid: u32 = std::fs::read_to_string(&desc_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _cancel_cleanup = PidCleanupGuard(vec![parent_pid, desc_pid]);
+    assert_ne!(parent_pid, desc_pid);
+    assert!(
+        !pid_is_alive(parent_pid),
+        "cancelled child {parent_pid} must be reaped"
+    );
+    assert!(
+        !pid_is_alive(desc_pid),
+        "cancelled descendant {desc_pid} must be killed"
+    );
 }
