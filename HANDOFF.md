@@ -2498,3 +2498,36 @@ Tests: host gates on `d626017`: 445 passed / 0 failed; affected suites re-run af
 Live, with a daemon built from this branch: dsh PR Gate reviewer gate `g6f470abe` reached `awaiting_human_approval` (scratch PR #3) with a dsh review; agy Worker Run `rab65c01f` `done`, its shell ran `git --version` and `uname -s` inside the worktree (committed in `taskd/shell-check.txt`), and `echo x > /tmp/polyclave-hc/batch6a/outside6.txt` was refused.
 Cleanup: the lead ran the branch daemon for the live checks; replaced by a `main` build after the merge. Do not restart the daemon while Runs are active (lesson from `r5bf6218f`).
 Not done: nothing for Task D; batch 6B items are listed in the Task D results section.
+
+## 2026-12-02 — Lead handover: Claude → Gemini (after batch 6A)
+
+The user hands all further work to Gemini as lead. Start with `scripts/lead/README.md` (role, standing rules, daemon, dispatch, merging, live checks), then `NEXT.md`, then the batch 6B work list `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md` with the corrections listed in `NEXT.md`.
+
+**State at handover (`main` `ddeefdc` plus this commit):**
+- **Batch 6A is closed.** Tasks A (agy over ACP for Hub and PR Gate reviewer), B0/B1 (dsh Worker, Hub, reviewer), C (`polyclaved mcp-lead`) and the Task D fixes D1–D7 are merged; native macOS and Windows CI green on every merged head. Task D live results are in the sections above ("Batch 6A Task D — live check results", "Task D4", "Tasks D5–D7").
+- **What works live on this Mac:** agy and dsh Workers under the host Seatbelt profile (write only to the worktree, their isolated home and a per-turn scratch dir; shell commands work through their own pty; writes outside the worktree are refused); dsh uses the user's own dsh login and every model configured in the user's dsh headless profile (`provider/model`, e.g. `nvidia/z-ai/glm-5.3-flash`); agy and dsh PR Gate reviewers; agy Hub sessions with `host_tools_only`; `polyclaved mcp-lead` over stdio.
+- **User decisions since the last handover (spec, section 2):**
+  - **19:** agy and dsh Workers run under the host Seatbelt profile (`requires_external_isolation` enforced; hosts without it, including Windows, refuse them). agy additionally may read the user's login keychain and use any loopback port (accepted risk).
+  - **20:** dsh uses its own login (`~/.dsh/.credentials.yaml` linked, `credentials` plugin re-enabled in the overlay) and the user's headless profile as an extra `--patch` layer. On Windows the login file is copied, not linked.
+- **Models (user, current):** Workers `agy` / `gemini-4-hydrogen-medium` (effort is in the model id); reviews `claude` / `claude-sonnet-5-5` / `medium`. If a vendor hits its quota, stop and ask the user. Note lesson 36: the lead and the Workers now share Gemini/Antigravity quota; ask the user before relying on it for a long batch.
+- **Competitor research:** `docs/superpowers/research/2026-12-02-agent-credential-and-isolation-comparison.md` (7 projects; none confines local agents with its own OS sandbox). Its strongest suggestion, denying reads of sensitive home paths, is already in the profile (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.codex`, `.config/gh`, keychains except agy's, `.netrc`, `.git-credentials`); `.config/gcloud` is not yet.
+- **Lessons:** `docs/LESSONS.md` 31–36 (batch 6A). Read 31–33 before touching Worker isolation or restarting the daemon.
+
+**Host state:**
+- The daemon runs from `main` (`./target/debug/polyclaved`, signed). No Run is pending, running or in `needs_review` (the last one, `r03c4fb44`, was resolved as fail). Do not restart it while Runs are active (lesson 33).
+- The free-plan scratch Hub session `s4ecef88a` is on the `agy-cli` profile (model `default`); switch it back if a check needs Codex.
+- Scratch repository: PRs #3 (gate `g6f470abe`, dsh review) and #4 (gate `g318c9d22`, agy review) wait for the user's approval or closing; the earlier failed gate `g5175b1df` is superseded.
+- 32 Tickets are `active` although their Runs are finished; batch 6B Task 2 adds Ticket close, then close them.
+- 38 local `polyclave/*` branches and the gate log files under `/tmp/polyclave-hc` (`gate-*.out/.test/.clippy/.browser`) are leftovers; delete them with the user's OK. Probe fixtures under `/tmp/polyclave-hc/batch6a/` hold no secrets (credential probe dirs were deleted).
+
+**Open items carried into batch 6B (also in `NEXT.md`):**
+1. A failed PR Gate records no reason on the gate (only a Hub notice).
+2. Hub `agy-cli` / `dsh-cli` profiles list only `default`, so a Hub session cannot pick a model.
+3. The flaky `scm_events_route_to_the_owning_hub_and_wake_it` counts the other Hub's agent reply; count only host messages.
+4. Review nits not fixed: D5 `default` short-circuit in `api_profile_for` (unplanned), exact model matching; D6 test lacks a negative assertion for another session's tty; `PassThroughIsolation` duplicated in core tests.
+5. The seven workflow items at the end of `PLAN-ISSUES.md` (lessons 27–30) still wait for the user's choice of batch.
+
+**First steps for the new lead:**
+1. Read `scripts/lead/README.md`, `NEXT.md`, the batch 6B work list and `docs/LESSONS.md` 31–36.
+2. Check the daemon is up (`GET /api/sessions` with the local token) instead of restarting it.
+3. Revise the batch 6B work list per `NEXT.md` (drop Task 1, update models and the sandbox section), then ask the user before dispatching.
