@@ -1077,7 +1077,7 @@ Each time a Worker was refused and the Run had to be dispatched again.
 
 **Resolution:** Host staging reads and validates the source repository's configured author, refuses missing or invalid identity, and retains the Run-Id trailer. Staging fixtures configure an author explicitly.
 
-## [detail, open] An external lead can only poll for Run completion
+## [detail, resolved] An external lead can only poll for Run completion
 
 The host does not notify anyone outside the Hub when a Run finishes, so the lead polls. One polling loop silently ran for hours: zsh does not split `$left`, so it queried a joined id that never resolves.
 
@@ -1086,6 +1086,8 @@ The host does not notify anyone outside the Hub when a Run finishes, so the lead
 - or a completion entry on the existing SSE stream that a script can follow.
 
 The same call could back a Hub `wait_runs` tool.
+
+**Resolution:** `GET /api/runs/wait` supplies run snapshots through long polling. `lead_mcp_tools::dispatch_wait_runs` uses it and falls back to individual polling on 404 from older daemons.
 
 ## Batch 6B Task 2 — authorized test edits
 

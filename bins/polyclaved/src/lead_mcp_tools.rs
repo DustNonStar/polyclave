@@ -670,10 +670,6 @@ fn wait_runs_long_poll(
     parsed: &WaitRunsArgs,
     cancel: &AtomicBool,
 ) -> Result<Option<Value>, String> {
-    let unique: std::collections::HashSet<_> = parsed.ids.iter().collect();
-    if parsed.ids.len() > 64 || unique.len() != parsed.ids.len() {
-        return Ok(None);
-    }
     let deadline = Instant::now() + Duration::from_secs(parsed.timeout_secs);
     let mut latest: Vec<Option<Value>> = vec![None; parsed.ids.len()];
     loop {
@@ -695,12 +691,13 @@ fn wait_runs_long_poll(
             let runs: Vec<_> = parsed.ids.iter().enumerate().map(|(i, id)| latest[i].clone().unwrap_or_else(|| json!({"id":id,"status":"unknown","result_sha":null,"observed_sha":null,"detail":"deadline exceeded before poll"}))).collect();
             return Ok(Some(json!({"completed": completed, "runs": runs})));
         }
-        let ids = active
-            .iter()
-            .take(64)
-            .map(|(_, id)| id.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
+        let mut batch = Vec::new();
+        for (_, id) in &active {
+            if !batch.contains(&id.as_str()) && batch.len() < 64 {
+                batch.push(id.as_str());
+            }
+        }
+        let ids = batch.join(",");
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_secs()
@@ -712,7 +709,7 @@ fn wait_runs_long_poll(
             "GET",
             &path,
             None,
-            deadline,
+            Instant::now() + Duration::from_secs(remaining + 2),
             Some(cancel),
         ) {
             Ok(value) => value,
@@ -741,10 +738,12 @@ fn wait_runs_long_poll(
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            if let Some(index) = parsed.ids.iter().position(|candidate| candidate == id) {
-                latest[index] = Some(
-                    json!({"id": id, "status": status, "result_sha": run.get("result_sha").cloned().unwrap_or(Value::Null), "observed_sha": run.get("observed_sha").cloned().unwrap_or(Value::Null), "detail": run.get("detail").cloned().unwrap_or(Value::Null)}),
-                );
+            for (index, candidate) in parsed.ids.iter().enumerate() {
+                if candidate == id {
+                    latest[index] = Some(
+                        json!({"id": id, "status": status, "result_sha": run.get("result_sha").cloned().unwrap_or(Value::Null), "observed_sha": run.get("observed_sha").cloned().unwrap_or(Value::Null), "detail": run.get("detail").cloned().unwrap_or(Value::Null)}),
+                    );
+                }
             }
         }
     }

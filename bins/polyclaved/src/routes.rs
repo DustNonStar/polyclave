@@ -234,7 +234,11 @@ async fn runs_wait(State(app): State<App>, Query(query): Query<RunsWaitQuery>) -
     };
     let mut changes = app.stream.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
-    let mut ticks = tokio::time::interval(Duration::from_millis(500));
+    let mut ticks = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(500),
+        Duration::from_millis(500),
+    );
+    let mut stream_open = true;
     loop {
         let manager = app.runs.clone();
         let requested = ids.clone();
@@ -263,7 +267,11 @@ async fn runs_wait(State(app): State<App>, Query(query): Query<RunsWaitQuery>) -
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {},
             _ = ticks.tick() => {},
-            _ = changes.recv() => {},
+            res = changes.recv(), if stream_open => {
+                if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    stream_open = false;
+                }
+            },
         }
     }
 }
@@ -623,6 +631,9 @@ mod tests {
         for query in [
             "".to_owned(),
             "?ids=".to_owned(),
+            "?ids=r00000001,r00000001".to_owned(),
+            "?ids=bad".to_owned(),
+            "?ids=R00000001".to_owned(),
             format!("?ids={many}"),
             "?ids=r00000001&timeout=0".to_owned(),
             "?ids=r00000001&timeout=301".to_owned(),

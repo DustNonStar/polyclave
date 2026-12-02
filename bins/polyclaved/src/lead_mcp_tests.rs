@@ -828,6 +828,121 @@ fn lead_mcp_wait_runs_uses_long_poll_and_falls_back_on_404() {
     }
 }
 
+#[test]
+fn lead_mcp_wait_runs_handles_timeout_duplicates_partial_and_missing() {
+    for scenario in ["timeout", "duplicates", "partial", "missing", "many"] {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(crate::local_auth_path(tmp.path()), "test-token\n").unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let (port, handle) = spawn_mock_daemon(
+            Arc::new((Mutex::new(false), Condvar::new())),
+            move |_, path, _, _| {
+                let mut calls = recorded.lock().unwrap();
+                calls.push(path.to_owned());
+                let count = calls.len();
+                drop(calls);
+                let runs = match scenario {
+                    "timeout" => {
+                        let gate = (Mutex::new(false), Condvar::new());
+                        let _guard = gate
+                            .1
+                            .wait_timeout(gate.0.lock().unwrap(), Duration::from_millis(1100))
+                            .unwrap();
+                        json!([{ "id": "r00000001", "status": "running" }])
+                    }
+                    "duplicates" => json!([{ "id": "r00000001", "status": "done" }]),
+                    "partial" if count == 1 => json!([
+                        { "id": "r00000001", "status": "done" },
+                        { "id": "r00000002", "status": "running" }
+                    ]),
+                    "partial" => json!([{ "id": "r00000002", "status": "done" }]),
+                    "many" => {
+                        let ids = path
+                            .split("ids=")
+                            .nth(1)
+                            .unwrap()
+                            .split('&')
+                            .next()
+                            .unwrap();
+                        json!(ids
+                            .split(',')
+                            .map(|id| json!({"id": id, "status": "done"}))
+                            .collect::<Vec<_>>())
+                    }
+                    _ => json!([]),
+                };
+                let missing = if scenario == "missing" {
+                    json!(["r00000001"])
+                } else {
+                    json!([])
+                };
+                (200, json!({"timed_out": scenario == "timeout", "runs": runs, "missing_ids": missing}).to_string())
+            },
+        );
+        let config = LeadMcpConfig {
+            port,
+            state_dir: tmp.path().to_owned(),
+        };
+        let ids = match scenario {
+            "duplicates" => vec!["r00000001".to_owned(), "r00000001".to_owned()],
+            "partial" => vec!["r00000001".to_owned(), "r00000002".to_owned()],
+            "many" => (0..65).map(|i| format!("r{i:08x}")).collect(),
+            _ => vec!["r00000001".to_owned()],
+        };
+        let result = crate::lead_mcp_tools::dispatch_wait_runs(
+            &config,
+            &json!({"run_ids": ids, "timeout_secs": if scenario == "timeout" { 1 } else { 5 }}),
+            &AtomicBool::new(false),
+        );
+        let paths = calls.lock().unwrap().clone();
+        match scenario {
+            "timeout" => {
+                let value = result.unwrap();
+                assert_eq!(value["completed"], false);
+                assert_eq!(value["runs"][0]["status"], "running");
+            }
+            "duplicates" => {
+                let value = result.unwrap();
+                assert_eq!(value["runs"][0]["status"], "done");
+                assert_eq!(value["runs"][1]["status"], "done");
+                assert_eq!(paths.len(), 1);
+                assert!(paths[0].starts_with("/api/runs/wait?ids=r00000001&timeout="));
+            }
+            "partial" => {
+                let value = result.unwrap();
+                assert_eq!(value["completed"], true);
+                assert_eq!(value["runs"][0]["status"], "done");
+                assert_eq!(value["runs"][1]["status"], "done");
+                assert_eq!(paths.len(), 2);
+                assert!(paths[1].starts_with("/api/runs/wait?ids=r00000002&timeout="));
+            }
+            "missing" => assert_eq!(
+                result.unwrap_err(),
+                "Runs not found: [String(\"r00000001\")]"
+            ),
+            "many" => {
+                let value = result.unwrap();
+                assert_eq!(value["completed"], true);
+                assert_eq!(value["runs"].as_array().unwrap().len(), 65);
+                assert_eq!(paths.len(), 2);
+                assert!(paths[1].starts_with("/api/runs/wait?ids=r00000040&timeout="));
+            }
+            _ => unreachable!(),
+        }
+        let _ = http_json_call(
+            port,
+            "GET",
+            "/__shutdown",
+            "test-token",
+            None,
+            Instant::now() + DEFAULT_HTTP_TIMEOUT,
+            None,
+        );
+        handle.join().unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     let dir = tempfile::tempdir().unwrap();
