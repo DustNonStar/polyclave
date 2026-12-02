@@ -2446,3 +2446,22 @@ Results so far:
 - **`polyclaved mcp-lead`.** Driven over stdio by a JSON-RPC client: `initialize`, `tools/list` (11 tools), `list_sessions`, `create_ticket` (`t04a12fd6`), `dispatch_run` (`rbb31ec4f`, agy Hydrogen medium), `wait_runs` returned `done` with SHA `308865f`; a bad `extend_ticket` returned `isError: true` with the daemon's 404 and no token; stderr was empty; an unknown method returned `-32601`. Not checked live: token rotation across a daemon restart (covered by tests). Gemini App registration is for the user.
 
 Not done yet: PR Gate reviewers on `agy` and `dsh` (the dsh one is blocked on credentials), and the empty-reply fix.
+
+## Batch 6A Task D fixes — Seatbelt for agy and dsh, denied-tool reply, dsh login and models
+
+Commits (pre-author-reset SHAs):
+- 67af3f9 feat(os): confine agy and dsh workers with the host seatbelt profile
+- 4579eb2 fix(agy): report denied tool calls when agy ends a turn without text
+- d09f67e fix(dsh): use the user's dsh login and configured models
+- 8c800e4 fix(os): give each confined worker a private temp dir and harden the agy path check
+- e115e31 test(core): expect Failed for a dsh turn that ends without submitting (lead)
+- 272451e / 1d79e87 merge commits by the lead (D3 onto the Seatbelt branch), plus review commits
+
+Tests: code by agy `gemini-4-hydrogen-medium` Workers (Runs `rdecbced5`, `r28a39eb9`, `re0a4ff74`); reviews by `claude` / `claude-sonnet-5-5` / `medium` (Seatbelt: APPROVE WITH NITS with 2 Medium, fixed, re-review APPROVE; dsh: approve with minor notes). The re-reviewer could not run cargo in its sandbox; the host gate found that the new test `dsh_worker_cleans_up_scratch_dir_on_normal_end` expected `Interrupted` while a real host ends that Run `Failed` after corrections, and the lead corrected the expectation (test new in this batch; cleanup assertions unchanged). The lead resolved the D3 merge: `dsh_worker`/`dsh_worker_from` take the isolation argument, layer the user's headless profile before the overlay, wrap in Seatbelt with the per-turn scratch dir, and link the dsh login; D3's two new adapter tests take the mock pass-through isolation. Host gates on the merged tree: fmt OK, clippy OK, workspace tests 443 passed / 0 failed, proto consistent, tsc OK, build OK, browser 33 ok. Native CI on the pushed head is required before the fast-forward. Changed pre-existing tests are recorded in `PLAN-ISSUES.md` under hard rule 2 of the work list.
+Hand check: none in the browser. Live checks follow the merge (Task D re-run).
+Issues: none opened. Accepted: dsh scratch dir created before isolation is verified (Low, cleaned up by turn end or recovery); unknown edit path fields fail open in the agy path check (Seatbelt is the real boundary); `PassThroughIsolation` duplicated in core tests; D3 notes (malformed `a/` or `/b` models are refused; `DSH_HOME` fallback and missing-login-source paths untested; provider names like `true` stay unquoted).
+Cleanup: no host processes started for the merge.
+Privacy scan: see the merge verdict.
+Not done: Task D re-run on the host (agy Worker confined, dsh canary R1, agy and dsh PR Gate reviewers).
+
+Merge verdict (lead: Claude, 2026-12-02): ready to fast-forward after native CI on this head and a review of the lead's merge resolution.
