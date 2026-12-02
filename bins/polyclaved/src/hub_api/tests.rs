@@ -2430,24 +2430,47 @@ async fn pr_gate_refuses_a_hand_accepted_tip_that_r1_never_receipted() {
 #[tokio::test]
 async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
     let (dir, hub, _rx) = test_hub().await;
-    let host = HostReviewerExecutor {
+    let fake_agy = dir.path().join(if cfg!(windows) {
+        "fake-agy.cmd"
+    } else {
+        "fake-agy"
+    });
+    std::fs::write(&fake_agy, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let missing_agy = dir.path().join("missing-agy");
+    let host_missing = HostReviewerExecutor {
         store: hub.store.clone(),
         state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Agy, missing_agy)],
+    };
+    let host_with_agy = HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Agy, fake_agy)],
     };
     let spec = |vendor| ReviewerSpec {
         reasoning_effort: None,
         vendor,
         model: "m1".into(),
     };
-    // Agy and DeepSeek have no one-shot CLI reviewer, and the fixture's only API
-    // profile has no endpoint or keyring account, so neither resolves.
+    // Without an API profile or resolvable `agy` binary, Agy and Dsh refuse;
+    // when `agy` resolves, Agy is available while Dsh still has no one-shot CLI reviewer.
     for vendor in [Vendor::Agy, Vendor::Dsh] {
         assert!(matches!(
-            host.check_available(&spec(vendor)),
+            host_missing.check_available(&spec(vendor)),
             Err(Error::Credential)
         ));
     }
-    // A configured API profile for Agy makes an Agy reviewer available.
+    host_with_agy.check_available(&spec(Vendor::Agy)).unwrap();
+    assert!(matches!(
+        host_with_agy.check_available(&spec(Vendor::Dsh)),
+        Err(Error::Credential)
+    ));
+    // A configured API profile for Agy also makes an Agy reviewer available.
     hub.store
         .write(|db| {
             db.execute_batch(
@@ -2457,8 +2480,8 @@ async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
             Ok(())
         })
         .unwrap();
-    host.check_available(&spec(Vendor::Agy)).unwrap();
-    assert!(host.check_available(&spec(Vendor::Dsh)).is_err());
+    host_missing.check_available(&spec(Vendor::Agy)).unwrap();
+    assert!(host_missing.check_available(&spec(Vendor::Dsh)).is_err());
     hub.close().await;
 }
 

@@ -1,5 +1,25 @@
 # Plan issues
 
+## [detail, recorded] 2026-12-01 batch 6A Task A — `agy` ACP bridge policies and authorized test edits
+
+1. **`host_tools_only` permission payload inspection & offline sandbox boundary (`crates/polyclave-adapters/src/acp.rs` `is_host_mcp_tool_call`):**
+   - Live `agy acp` could not be probed for `session/request_permission` inside the offline sandbox (`network_access=false`).
+   - `is_host_mcp_tool_call` fails closed (`false` -> cancelled) unless `toolCall` is an object, `toolCall.kind` (when present) is `"other"`, and either explicit server metadata (`toolCall._meta.{mcpServer,serverName,server,mcp.server,mcp.serverName}`, `toolCall.{mcpServer,serverName}`, `params._meta.{mcpServer,serverName}`) equals `"host"` or the explicit tool name (`toolCall.{toolName,name}`, `toolCall._meta.{toolName,name,claudeCode.toolName}`) or leading title token starts with `"mcp_host_"` or `"mcp__host__"` with valid identifier characters. When `mcp_url` is `None`, `spawn` degrades `HostToolsOnly` to `DenyAll`.
+   - Any live `agy acp` payload that omits server identity therefore fails closed as `deny_all` until verified during Task D's live host check.
+2. **Authorized N2 removal (`crates/polyclave-adapters/src/agy.rs`, `src/lib.rs`, `tests/worker.rs`):**
+   - Deleted legacy print-mode `agy_args` and `agy_worker` and their re-exports.
+   - Updated the 3 tests in `crates/polyclave-adapters/tests/worker.rs` that referenced them:
+     - `worker_reasoning_effort_preserves_existing_arguments` (`worker.rs:65`): replaced `(agy_worker, None)` with `(|ctx| agy_acp_worker(ctx, Path::new("polyclaved")), None)`.
+     - `agy_and_dsh_args_match_expected_flags` (`worker.rs:470`): removed the `agy_args` block (`agy_args(&paths, ...)` and its 6 `--output-format`/`--add-dir`/`--settings`/`--resume`/`--model` assertions); kept `dsh_args` assertions intact.
+     - `agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env` (`worker.rs:530`): replaced `agy_worker` calls with `agy_acp_worker(..., Path::new("polyclaved"))` and replaced `assert!(state.join("tmp/mcp-turn-11.json").is_file())` with assertions that neither `tmp/mcp-turn-11.json` nor `isolated-homes/agy/mcp_config.json` exists; kept `POLYCLAVE_MCP_TOKEN`, `GEMINI_HOME`, overlapping-roots rejection, and all `dsh_worker` assertions intact.
+3. **Standing-authorization `BridgeOptions` / `run_bridge` literal updates (`crates/polyclave-adapters/tests/acp_bridge.rs`):**
+   - Updated `options()`, `the_bridge_drives_an_acp_session_with_only_the_host_mcp`, `a_resumed_session_does_not_reprint_its_history`, and `a_failed_turn_ends_with_an_error_result` for `mcp_url: Option<String>`, `permission_policy: PermissionPolicy::Worker`, and `run_bridge(..., Some("turn-key"), ...)`, preserving all assertions.
+4. **Authorized edit (`bins/polyclaved/src/hub_api/tests.rs:2431-2463`, `host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile`):**
+   - Old: single `HostReviewerExecutor` asserted `check_available(Vendor::Agy)` returned `Err(Error::Credential)` before inserting an API profile, then `Ok(())` after.
+   - New: tests `HostReviewerExecutor` with an explicit missing `agy` override (`Err(Error::Credential)` for both `Agy` and `Dsh`) and with a resolvable fake `agy` binary (`Ok(())` for `Agy`, `Err(Error::Credential)` for `Dsh`), then inserts the `agy-review` API profile and preserves `host_missing.check_available(Vendor::Agy).is_ok()` and `host_missing.check_available(Vendor::Dsh).is_err()`.
+5. **Legacy `cli_hub_args` arm (`crates/polyclave-hub/src/cli_provider.rs:158`):**
+   - Kept the print-mode `Vendor::Agy` arm in `args_with_effort` solely for the unmodified existing test `claude_subscription_hub_strips_builtin_tools_and_manager_lacks_dispatch` (`cli_provider.rs:913-933`), which Task A did not authorize editing; `SupervisedCli::prepare_launch` runs `Vendor::Agy` over `polyclaved __agy-acp-bridge` instead.
+
 ## [detail, resolved] 2026-12-01 batch 6A Task B1 — authorized `dsh` adapter test updates
 
 Lifting `Error::DshModelUnsupported` and passing `--patch <overlay>` in `dsh_worker` requires updating two existing tests in `crates/polyclave-adapters/tests/worker.rs` (authorized for Task B1 alongside `bins/polyclaved/src/hub_api/tests.rs:2444,2461` and `crates/polyclave-core/tests/worker.rs:1165`):

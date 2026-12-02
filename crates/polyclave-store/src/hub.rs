@@ -471,7 +471,7 @@ impl Store {
                 params![repo,profile,model],|r|r.get(0)).optional()?;
             if let Some(id)=existing{return Ok(id);}
             let id=crate::new_id('s');
-            let vendor=match kind.as_str(){"codex_cli"=>Some("codex"),"claude_cli"=>Some("claude"),_=>None};
+            let vendor=match kind.as_str(){"codex_cli"=>Some("codex"),"claude_cli"=>Some("claude"),"agy_cli"=>Some("agy"),_=>None};
             db.execute("INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
                 VALUES(?1,?2,'manager',?3,?4,?5,?6,?7)",
                 params![id,name,vendor,repo,profile,model,now(db)?])?;
@@ -719,6 +719,7 @@ impl Store {
             for (id,label,kind,base,account,models) in [
                 ("builtin-hub","Codex CLI","codex_cli",None,None,"[\"default\"]"),
                 ("claude-cli","Claude CLI","claude_cli",None,None,"[\"default\"]"),
+                ("agy-cli","Antigravity CLI","agy_cli",None,None,"[\"default\"]"),
                 ("deepseek-api","DeepSeek API","openai_compat",Some("https://api.deepseek.com"),Some("deepseek"),"[\"deepseek-flash\",\"deepseek-v4-pro\"]"),
             ] {
                 db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
@@ -776,7 +777,8 @@ impl Store {
     pub fn hub_local_usage(&self) -> Result<Vec<Value>> {
         self.read(|db|{
             let mut q=db.prepare("SELECT CASE WHEN provider_label LIKE '%deepseek%' THEN 'DeepSeek'
-                    WHEN provider_label LIKE '%claude%' THEN 'Claude' ELSE 'Codex' END AS vendor,
+                    WHEN provider_label LIKE '%claude%' THEN 'Claude'
+                    WHEN provider_label LIKE '%agy%' THEN 'Antigravity' ELSE 'Codex' END AS vendor,
                 sum(json_extract(metadata_json,'$.usage.total_tokens')),
                 sum(json_extract(metadata_json,'$.usage.cost')),
                 max(json_extract(metadata_json,'$.usage.prompt_tokens')),
@@ -855,5 +857,44 @@ mod provider_inventory_tests {
         }).unwrap();
         store.builtin_profiles().unwrap();
         assert_eq!(lookup()["models"], json!(["deepseek-v4.1"]));
+    }
+
+    #[test]
+    fn builtin_profiles_includes_agy_cli_and_manager_sets_agy_vendor() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("agy_profile.db")).unwrap();
+        store.builtin_profiles().unwrap();
+        let agy = store
+            .hub_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p["id"] == "agy-cli")
+            .unwrap();
+        assert_eq!(agy["kind"], "agy_cli");
+        assert_eq!(agy["models"], json!(["default"]));
+
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub-1','Hub','hub','/repo','agy-cli','default','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mgr_id = store
+            .register_manager("hub-1", "agy-cli", "default", "Agy Advisor")
+            .unwrap();
+        let vendor: Option<String> = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT vendor FROM sessions WHERE id=?1", [&mgr_id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(vendor.as_deref(), Some("agy"));
     }
 }

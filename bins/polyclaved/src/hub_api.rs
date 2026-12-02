@@ -154,6 +154,67 @@ impl Lifecycle {
     }
 }
 
+struct AgyBridgeSink {
+    events: broadcast::Sender<ProviderEvent>,
+    buf: Vec<u8>,
+    text: String,
+    reasoning: String,
+}
+
+impl AgyBridgeSink {
+    fn new(events: broadcast::Sender<ProviderEvent>) -> Self {
+        Self {
+            events,
+            buf: Vec::new(),
+            text: String::new(),
+            reasoning: String::new(),
+        }
+    }
+
+    fn handle_line(&mut self, raw: &[u8]) {
+        let line = String::from_utf8_lossy(raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(ev) = polyclave_adapters::parse_agy(trimmed) {
+            match ev {
+                AgentEvent::TextDelta { text } => {
+                    self.text.push_str(&text);
+                    let _ = self.events.send(ProviderEvent::Text(text));
+                }
+                AgentEvent::ReasoningDelta { text } => {
+                    self.reasoning.push_str(&text);
+                    let _ = self.events.send(ProviderEvent::Reasoning(text));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.buf.is_empty() {
+            let tail = std::mem::take(&mut self.buf);
+            self.handle_line(&tail);
+        }
+    }
+}
+
+impl std::io::Write for AgyBridgeSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            self.handle_line(&line);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct OneShotCliModelProvider {
     vendor: Vendor,
     executable: PathBuf,
@@ -163,9 +224,19 @@ struct OneShotCliModelProvider {
 
 impl OneShotCliModelProvider {
     fn from_vendor(vendor: Vendor, state: &FsPath, workdir: &FsPath) -> HubResult<Self> {
+        Self::from_vendor_with_executable(vendor, None, state, workdir)
+    }
+
+    fn from_vendor_with_executable(
+        vendor: Vendor,
+        override_executable: Option<&FsPath>,
+        state: &FsPath,
+        workdir: &FsPath,
+    ) -> HubResult<Self> {
         let bin_name = reviewer_cli_name(vendor).ok_or(Error::Profile)?;
-        let executable = polyclave_os::resolve_cli_binary(FsPath::new(bin_name))
-            .unwrap_or_else(|_| PathBuf::from(bin_name));
+        let candidate = override_executable.unwrap_or_else(|| FsPath::new(bin_name));
+        let executable =
+            polyclave_os::resolve_cli_binary(candidate).unwrap_or_else(|_| candidate.to_path_buf());
         let isolated_home = polyclave_adapters::prepare_isolated_home(state, vendor)
             .map_err(|_| Error::NotStarted)?;
         Ok(Self {
@@ -211,6 +282,25 @@ impl HubModelProvider for OneShotCliModelProvider {
 
                 let resolved =
                     polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
+                if vendor == Vendor::Agy {
+                    let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
+                    let opts = polyclave_adapters::acp::BridgeOptions {
+                        agy: resolved,
+                        gemini_dir: isolated_home,
+                        cwd: workdir,
+                        add_dirs: Vec::new(),
+                        model: (!model.trim().is_empty() && model.trim() != "default")
+                            .then(|| model.trim().to_owned()),
+                        resume: None,
+                        mcp_url: None,
+                        permission_policy: polyclave_adapters::acp::PermissionPolicy::DenyAll,
+                    };
+                    let mut sink = AgyBridgeSink::new(events.clone());
+                    let code = polyclave_adapters::acp::run_bridge(&opts, &prompt, None, &mut sink);
+                    sink.finish();
+                    let _ = events.send(ProviderEvent::Finished);
+                    return Ok((sink.text, sink.reasoning, code == 0));
+                }
                 let args = one_shot_cli_args(vendor, &model, reasoning_effort)?;
                 let mut cmd = Command::new(&resolved);
                 cmd.current_dir(&workdir)
@@ -263,8 +353,13 @@ impl HubModelProvider for OneShotCliModelProvider {
             })
             .await
             .map_err(|_| Error::NotStarted)??;
-            if !success && text.trim().is_empty() {
-                return Err(Error::NotStarted);
+            if !success {
+                if text.trim().is_empty() {
+                    return Err(Error::NotStarted);
+                }
+                if vendor == Vendor::Agy {
+                    return Err(Error::Transport);
+                }
             }
             Ok(HubReply {
                 text,
@@ -359,9 +454,25 @@ fn parse_review_outcome(raw: &str) -> HubResult<ReviewOutcome> {
 struct HostReviewerExecutor {
     store: Store,
     state: PathBuf,
+    cli_overrides: Vec<(Vendor, PathBuf)>,
 }
 
 impl HostReviewerExecutor {
+    fn override_for(&self, vendor: Vendor) -> Option<&FsPath> {
+        self.cli_overrides
+            .iter()
+            .find(|(v, _)| *v == vendor)
+            .map(|(_, path)| path.as_path())
+    }
+
+    fn resolve_cli(&self, vendor: Vendor) -> Option<PathBuf> {
+        let name = reviewer_cli_name(vendor)?;
+        let candidate = self
+            .override_for(vendor)
+            .unwrap_or_else(|| FsPath::new(name));
+        polyclave_os::resolve_cli_binary(candidate).ok()
+    }
+
     /// The id of a configured API profile serving `vendor`, if any: an
     /// `openai_compat` profile with an endpoint and a keyring account that
     /// `ApiHubProvider` accepts. (`Store::hub_profiles` carries neither field,
@@ -400,8 +511,14 @@ impl HostReviewerExecutor {
             let api = ApiHubProvider::from_registered(&self.store, &id)?;
             return Ok(Arc::new(api));
         }
-        if matches!(vendor, Vendor::Codex | Vendor::Claude) {
-            let cli = OneShotCliModelProvider::from_vendor(vendor, &self.state, worktree)?;
+        if reviewer_cli_name(vendor).is_some() {
+            let override_exec = self.override_for(vendor);
+            let cli = OneShotCliModelProvider::from_vendor_with_executable(
+                vendor,
+                override_exec,
+                &self.state,
+                worktree,
+            )?;
             return Ok(Arc::new(cli));
         }
         Err(Error::Credential)
@@ -413,6 +530,7 @@ fn reviewer_cli_name(vendor: Vendor) -> Option<&'static str> {
     match vendor {
         Vendor::Codex => Some("codex"),
         Vendor::Claude => Some("claude"),
+        Vendor::Agy => Some("agy"),
         _ => None,
     }
 }
@@ -429,9 +547,10 @@ impl ReviewerExecutor for HostReviewerExecutor {
         if self.api_profile_for(spec.vendor)?.is_some() {
             return Ok(());
         }
-        match reviewer_cli_name(spec.vendor) {
-            Some(name) if polyclave_os::resolve_cli_binary(FsPath::new(name)).is_ok() => Ok(()),
-            _ => Err(Error::Credential),
+        if self.resolve_cli(spec.vendor).is_some() {
+            Ok(())
+        } else {
+            Err(Error::Credential)
         }
     }
 
@@ -648,7 +767,11 @@ impl Stage2Deps {
     fn new(store: Store, state: PathBuf, runner: TurnRunner) -> Self {
         Self {
             scm: Mutex::new(None),
-            reviewer: Mutex::new(Arc::new(HostReviewerExecutor { store, state })),
+            reviewer: Mutex::new(Arc::new(HostReviewerExecutor {
+                store,
+                state,
+                cli_overrides: Vec::new(),
+            })),
             pusher: Mutex::new(Arc::new(GitMirrorPusher::default())),
             worker_revise: Mutex::new(Some(Arc::new(HostWorkerReviseExecutor { runner }))),
             council_participants: Mutex::new(None),
@@ -1140,6 +1263,11 @@ impl Hub {
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
+                "agy_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                    Vendor::Agy,
+                    &self.state,
+                    FsPath::new(repo_cwd),
+                )?),
                 _ => continue,
             };
             out.push(CouncilParticipant {
@@ -1165,7 +1293,7 @@ impl Hub {
             .map(|seat| {
                 let provider = if let Some(p) = available.iter().find(|p| p.vendor == seat.vendor) {
                     p.provider.clone()
-                } else if matches!(seat.vendor, Vendor::Codex | Vendor::Claude) {
+                } else if reviewer_cli_name(seat.vendor).is_some() {
                     Arc::new(OneShotCliModelProvider::from_vendor(
                         seat.vendor,
                         &self.state,
@@ -2100,14 +2228,15 @@ impl Hub {
             Ok((claim, role, kind, memory, hub_preset))
         })
         .await?;
-        if matches!(kind.as_str(), "codex_cli" | "claude_cli") {
+        if matches!(kind.as_str(), "codex_cli" | "claude_cli" | "agy_cli") {
             let hub = self.clone();
             let flag = stop.flag.clone();
             return blocking(move || {
-                let (vendor, binary) = if kind == "codex_cli" {
-                    (Vendor::Codex, "codex")
-                } else {
-                    (Vendor::Claude, "claude")
+                let (vendor, binary) = match kind.as_str() {
+                    "codex_cli" => (Vendor::Codex, "codex"),
+                    "claude_cli" => (Vendor::Claude, "claude"),
+                    "agy_cli" => (Vendor::Agy, "agy"),
+                    _ => return Err(Error::Profile),
                 };
                 let effort = hub_preset
                     .as_ref()
@@ -2593,5 +2722,251 @@ mod stage2_host_executors_tests {
         assert!(participants.iter().any(|p| p.vendor == Vendor::Codex));
         assert!(participants.iter().any(|p| p.vendor == Vendor::Claude));
         hub.close().await;
+    }
+
+    #[test]
+    fn agy_reviewer_availability_and_cli_name_work_without_loopback() {
+        assert_eq!(reviewer_cli_name(Vendor::Agy), Some("agy"));
+        assert_eq!(reviewer_cli_name(Vendor::Dsh), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("rev.sqlite")).unwrap();
+        let fake_agy = dir.path().join(if cfg!(windows) {
+            "fake-agy.cmd"
+        } else {
+            "fake-agy"
+        });
+        std::fs::write(&fake_agy, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let spec = |vendor| ReviewerSpec {
+            reasoning_effort: None,
+            vendor,
+            model: "claude-sonnet-5-5-medium".into(),
+        };
+
+        let host_missing = HostReviewerExecutor {
+            store: store.clone(),
+            state: dir.path().to_path_buf(),
+            cli_overrides: vec![(Vendor::Agy, dir.path().join("missing-agy"))],
+        };
+        assert!(matches!(
+            host_missing.check_available(&spec(Vendor::Agy)),
+            Err(Error::Credential)
+        ));
+        assert!(matches!(
+            host_missing.check_available(&spec(Vendor::Dsh)),
+            Err(Error::Credential)
+        ));
+
+        let host_ok = HostReviewerExecutor {
+            store,
+            state: dir.path().to_path_buf(),
+            cli_overrides: vec![(Vendor::Agy, fake_agy.clone()), (Vendor::Dsh, fake_agy)],
+        };
+        host_ok.check_available(&spec(Vendor::Agy)).unwrap();
+        assert!(matches!(
+            host_ok.check_available(&spec(Vendor::Dsh)),
+            Err(Error::Credential)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_one_shot_reviewer_uses_acp_bridge_deny_all_and_parses_outcome() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("worktree");
+        let isolated_home = state.join("isolated-homes/agy");
+        std::fs::create_dir_all(&isolated_home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let stale_mcp = isolated_home.join("mcp_config.json");
+        std::fs::write(&stale_mcp, "{}").unwrap();
+
+        let log = dir.path().join("agy-review.jsonl");
+        let fake_agy = dir.path().join("fake-agy");
+        let script = format!("#!/usr/bin/env python3\nimport json, os, sys\nLOG_PATH = {log:?}\n")
+            + r#"def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+def record(entry):
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+record({
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "gemini_home": os.environ.get("GEMINI_HOME"),
+    "agy_home": os.environ.get("AGY_HOME"),
+    "token_in_env": "POLYCLAVE_MCP_TOKEN" in os.environ,
+})
+prompt_id = None
+for line in sys.stdin:
+    m = json.loads(line)
+    record(m)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "rev-1"}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        prompt_id = m["id"]
+        send({"jsonrpc": "2.0", "id": 11, "method": "session/request_permission", "params": {
+            "options": [{"kind": "allow_once", "optionId": "allow"}],
+            "toolCall": {"toolCallId": "h1", "kind": "other", "title": "mcp_host_read_repo_file"}
+        }})
+    elif m.get("id") == 11:
+        send({"jsonrpc": "2.0", "id": 12, "method": "session/request_permission", "params": {
+            "options": [{"kind": "allow_once", "optionId": "allow"}],
+            "toolCall": {"toolCallId": "e1", "kind": "edit", "title": "edit_file"}
+        }})
+    elif m.get("id") == 12:
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "rev-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "checking"}}}})
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "rev-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "{\"verdict\":\"approve\",\"comments\":\"LGTM\",\"files\":[\"src/a\",\"src/b\"]}"}}}})
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = Store::open(dir.path().join("rev.sqlite")).unwrap();
+        let host = HostReviewerExecutor {
+            store,
+            state: state.clone(),
+            cli_overrides: vec![(Vendor::Agy, fake_agy.clone())],
+        };
+        let req = ReviewWorktreeRequest {
+            chunk_index: 1,
+            chunk_count: 1,
+            chunk_files: vec!["src/a".into(), "src/b".into()],
+            chunk_text: "patch".into(),
+            range_overview: "overview".into(),
+            reasoning_effort: None,
+            cross_review_summary: None,
+            gate_id: "gate".into(),
+            repo_slug: "owner/repo".into(),
+            pr_number: 1,
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            worktree_path: work.clone(),
+            vendor: Vendor::Agy,
+            model: "claude-sonnet-5-5-medium".into(),
+        };
+        let outcome = host.run_review(req).await.unwrap();
+        assert_eq!(outcome.verdict, ReviewVerdict::Approve);
+        assert_eq!(outcome.comments, "LGTM");
+        assert!(!stale_mcp.exists());
+
+        let provider = OneShotCliModelProvider::from_vendor_with_executable(
+            Vendor::Agy,
+            Some(&fake_agy),
+            &state,
+            &work,
+        )
+        .unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let reply = provider
+            .complete(
+                HubRequest {
+                    model: "claude-sonnet-5-5-medium".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.reasoning, "checking");
+        assert_eq!(
+            parse_review_outcome(&reply.text).unwrap().verdict,
+            ReviewVerdict::Approve
+        );
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let argv: Vec<String> = serde_json::from_value(records[0]["argv"].clone()).unwrap();
+        assert_eq!(&argv[..2], ["acp", "--gemini-dir"]);
+        assert!(argv.contains(&"--sandbox".to_owned()));
+        assert!(!argv.contains(&"--agent".to_owned()));
+        assert_eq!(records[0]["token_in_env"], false);
+        let canonical_work = polyclave_os::canonical_real_path(&work).unwrap();
+        let recorded_cwd = polyclave_os::canonical_real_path(std::path::Path::new(
+            records[0]["cwd"].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(recorded_cwd, canonical_work);
+        let canonical_home = polyclave_os::canonical_real_path(&isolated_home).unwrap();
+        assert_eq!(
+            records[0]["gemini_home"].as_str(),
+            Some(canonical_home.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            records[0]["agy_home"].as_str(),
+            Some(canonical_home.to_string_lossy().as_ref())
+        );
+        let new_req = records
+            .iter()
+            .find(|r| r["method"] == "session/new")
+            .unwrap();
+        assert_eq!(new_req["params"]["mcpServers"], json!([]));
+        let model_req = records
+            .iter()
+            .find(|r| r["method"] == "session/set_model")
+            .unwrap();
+        assert_eq!(model_req["params"]["modelId"], "claude-sonnet-5-5-medium");
+        for id in [11, 12] {
+            let perm = records.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(perm["result"]["outcome"], json!({"outcome": "cancelled"}));
+        }
+
+        // A failing bridge turn never succeeds even if partial text was emitted.
+        let fake_fail = dir.path().join("fake-agy-fail");
+        std::fs::write(
+            &fake_fail,
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "rev-fail"}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "unknown model"}})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_fail, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fail_provider = OneShotCliModelProvider::from_vendor_with_executable(
+            Vendor::Agy,
+            Some(&fake_fail),
+            &state,
+            &work,
+        )
+        .unwrap();
+        let (tx, _) = broadcast::channel(16);
+        assert!(fail_provider
+            .complete(
+                HubRequest {
+                    model: "bad-model".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .is_err());
     }
 }

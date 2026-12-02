@@ -153,6 +153,8 @@ fn args_with_effort(
             ]);
             a
         }
+        // Legacy print-mode flags kept only for existing `cli_hub_args` tests;
+        // `SupervisedCli` runs `Vendor::Agy` over ACP via `prepare_launch`.
         Vendor::Agy => {
             let mut a = [
                 "-p",
@@ -420,13 +422,19 @@ pub struct SupervisedCli {
     pub manager: bool,
     pub stop: Arc<std::sync::atomic::AtomicBool>,
 }
-impl CliTransport for SupervisedCli {
-    fn execute(
+struct PreparedLaunch {
+    spec: polyclave_os::SpawnSpec,
+    secrets: Vec<String>,
+    cleanup: Cleanup,
+    prompt_text: String,
+}
+
+impl SupervisedCli {
+    fn prepare_launch(
         &self,
         claim: &HubTurn,
         conversation: &Conversation,
-        events: broadcast::Sender<ProviderEvent>,
-    ) -> Result<HubReply> {
+    ) -> Result<PreparedLaunch> {
         use std::sync::atomic::Ordering;
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::CancelledBeforeStart);
@@ -457,7 +465,7 @@ impl CliTransport for SupervisedCli {
         let config = self.tmp.join(format!("mcp-turn-{}.json", claim.id));
         let marker = self.tmp.join(format!("turn-{}.released", claim.id));
         let cleanup = Cleanup::new(config.clone());
-        if matches!(self.vendor, Vendor::Claude | Vendor::Agy) {
+        if self.vendor == Vendor::Claude {
             let data = json!({"mcpServers":{"host":{"type":"http","url":self.mcp_url,
                 "headers":{"Authorization":format!("Bearer {}",claim.turn_credential())}}}});
             polyclave_os::write_private_file(
@@ -465,6 +473,9 @@ impl CliTransport for SupervisedCli {
                 &serde_json::to_vec(&data).map_err(|_| Error::NotStarted)?,
             )
             .map_err(|_| Error::NotStarted)?;
+        } else if self.vendor == Vendor::Agy {
+            // Never write or keep a token-bearing MCP file in the isolated home.
+            let _ = std::fs::remove_file(self.home.join("mcp_config.json"));
         }
         let mut env = polyclave_adapters::base_environment();
         let mut secrets = vec![claim.turn_credential().to_owned()];
@@ -507,24 +518,70 @@ impl CliTransport for SupervisedCli {
         let sys_arg = system_prompt
             .as_ref()
             .map(|(text, append)| (text.as_str(), *append));
-        let child = polyclave_os::spawn_supervised(&polyclave_os::SpawnSpec {
-            supervisor: self.supervisor.clone(),
-            worker: polyclave_os::resolve_cli_binary(&self.executable)
-                .map_err(|_| Error::NotStarted)?,
-            args: args_with_effort(
-                self.vendor,
-                (&claim.model, conversation.reasoning_effort),
-                conversation.native_thread.as_deref(),
-                self.manager,
-                &self.mcp_url,
-                &config,
-                sys_arg,
-            ),
-            cwd: scratch,
-            env,
-            released: marker,
+        let (worker, args) = if self.vendor == Vendor::Agy {
+            let resolved_agy = polyclave_os::resolve_cli_binary(&self.executable)
+                .map_err(|_| Error::NotStarted)?;
+            let opts = polyclave_adapters::acp::BridgeOptions {
+                agy: resolved_agy,
+                gemini_dir: self.home.clone(),
+                cwd: scratch.clone(),
+                add_dirs: Vec::new(),
+                model: (!claim.model.trim().is_empty() && claim.model.trim() != "default")
+                    .then(|| claim.model.trim().to_owned()),
+                resume: conversation.native_thread.clone(),
+                mcp_url: Some(self.mcp_url.clone()),
+                permission_policy: polyclave_adapters::acp::PermissionPolicy::HostToolsOnly,
+            };
+            (
+                self.supervisor.clone(),
+                polyclave_adapters::acp::bridge_args(&opts),
+            )
+        } else {
+            (
+                polyclave_os::resolve_cli_binary(&self.executable)
+                    .map_err(|_| Error::NotStarted)?,
+                args_with_effort(
+                    self.vendor,
+                    (&claim.model, conversation.reasoning_effort),
+                    conversation.native_thread.as_deref(),
+                    self.manager,
+                    &self.mcp_url,
+                    &config,
+                    sys_arg,
+                ),
+            )
+        };
+        Ok(PreparedLaunch {
+            spec: polyclave_os::SpawnSpec {
+                supervisor: self.supervisor.clone(),
+                worker,
+                args,
+                cwd: scratch,
+                env,
+                released: marker,
+            },
+            secrets,
+            cleanup,
+            prompt_text,
         })
-        .map_err(|_| Error::NotStarted)?;
+    }
+}
+
+impl CliTransport for SupervisedCli {
+    fn execute(
+        &self,
+        claim: &HubTurn,
+        conversation: &Conversation,
+        events: broadcast::Sender<ProviderEvent>,
+    ) -> Result<HubReply> {
+        use std::sync::atomic::Ordering;
+        let PreparedLaunch {
+            spec,
+            secrets,
+            cleanup,
+            prompt_text,
+        } = self.prepare_launch(claim, conversation)?;
+        let child = polyclave_os::spawn_supervised(&spec).map_err(|_| Error::NotStarted)?;
         let mut child = ChildGuard(Some(child));
         let identity = child.get_mut()?.identity().clone();
         self.store
@@ -953,6 +1010,157 @@ mod tests {
         // The real `dsh --profile headless --help` lists no model flag.
         assert!(!dsh.iter().any(|a| a == "--model" || a == "deepseek-chat"));
         assert_eq!(dsh.last().unwrap(), "-");
+    }
+
+    #[test]
+    fn agy_hub_launch_uses_acp_bridge_with_host_tools_only_and_no_disk_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let scratch = dir.path().join("hub-read-only");
+        let home = dir.path().join("isolated-homes/agy");
+        let tmp = dir.path().join("tmp");
+        for path in [&repo, &scratch, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let agy = dir
+            .path()
+            .join(if cfg!(windows) { "agy.cmd" } else { "agy" });
+        std::fs::write(&agy, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stale_mcp = home.join("mcp_config.json");
+        std::fs::write(&stale_mcp, r#"{"mcpServers":{}}"#).unwrap();
+
+        let store = Store::open(dir.path().join("hub.sqlite")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        store
+            .write({
+                let repo_str = repo_str.clone();
+                move |db| {
+                    db.execute(
+                        "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                         VALUES('agy-cli','Antigravity CLI','agy_cli','[\"default\",\"claude-sonnet-5-5-medium\"]','now')",
+                        [],
+                    )?;
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('hub-model','Hub','hub',?1,'agy-cli','claude-sonnet-5-5-medium','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('hub-default','HubDefault','hub',?1,'agy-cli','default','now')",
+                        [&repo_str],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        store
+            .hub_enqueue("hub-model", "req-1", "hello hub")
+            .unwrap();
+        let claim = store
+            .hub_claim("hub-model", "host-1", "boot-1")
+            .unwrap()
+            .unwrap();
+
+        let supervisor = dir.path().join("polyclaved");
+        let transport = SupervisedCli {
+            store: store.clone(),
+            vendor: Vendor::Agy,
+            supervisor: supervisor.clone(),
+            executable: agy.clone(),
+            home: home.clone(),
+            scratch: scratch.clone(),
+            tmp: tmp.clone(),
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            manager: false,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let launch = transport
+            .prepare_launch(
+                &claim,
+                &Conversation {
+                    native_thread: Some("agy-thread-7".into()),
+                    history: vec![ChatMessage::text(Role::User, "hello hub")],
+                    included: vec![],
+                    reasoning_effort: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(launch.spec.worker, supervisor);
+        assert_eq!(
+            launch.spec.args.first().map(|a| a.as_os_str()),
+            Some(std::ffi::OsStr::new(
+                polyclave_adapters::acp::AGY_ACP_BRIDGE_ARG
+            ))
+        );
+        let opts = polyclave_adapters::acp::parse_bridge_args(&launch.spec.args[1..]).unwrap();
+        assert_eq!(opts.agy, polyclave_os::canonical_real_path(&agy).unwrap());
+        assert_eq!(opts.gemini_dir, home);
+        let canonical_scratch = polyclave_os::canonical_real_path(&scratch).unwrap();
+        assert_eq!(opts.cwd, canonical_scratch);
+        assert_eq!(launch.spec.cwd, canonical_scratch);
+        assert!(opts.add_dirs.is_empty());
+        assert_eq!(opts.model.as_deref(), Some("claude-sonnet-5-5-medium"));
+        assert_eq!(opts.resume.as_deref(), Some("agy-thread-7"));
+        assert_eq!(opts.mcp_url.as_deref(), Some("http://127.0.0.1:4310/mcp"));
+        assert_eq!(
+            opts.permission_policy,
+            polyclave_adapters::acp::PermissionPolicy::HostToolsOnly
+        );
+        assert!(launch.spec.args.iter().all(|a| {
+            let s = a.to_string_lossy();
+            s != "-p" && s != "--settings" && s != "--agent" && !s.contains(claim.turn_credential())
+        }));
+        assert!(launch
+            .spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == claim.turn_credential()));
+        assert!(launch
+            .spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "GEMINI_HOME" && Path::new(v) == home));
+        assert!(launch
+            .spec
+            .env
+            .iter()
+            .any(|(k, v)| k == "AGY_HOME" && Path::new(v) == home));
+        assert!(!tmp.join(format!("mcp-turn-{}.json", claim.id)).exists());
+        assert!(!stale_mcp.exists());
+
+        store
+            .hub_enqueue("hub-default", "req-2", "default model")
+            .unwrap();
+        let default_claim = store
+            .hub_claim("hub-default", "host-1", "boot-1")
+            .unwrap()
+            .unwrap();
+        let default_launch = transport
+            .prepare_launch(
+                &default_claim,
+                &Conversation {
+                    native_thread: None,
+                    history: vec![ChatMessage::text(Role::User, "default model")],
+                    included: vec![],
+                    reasoning_effort: None,
+                },
+            )
+            .unwrap();
+        let default_opts =
+            polyclave_adapters::acp::parse_bridge_args(&default_launch.spec.args[1..]).unwrap();
+        assert_eq!(default_opts.model, None);
+        assert_eq!(default_opts.resume, None);
+        assert_eq!(
+            default_opts.permission_policy,
+            polyclave_adapters::acp::PermissionPolicy::HostToolsOnly
+        );
     }
 }
 

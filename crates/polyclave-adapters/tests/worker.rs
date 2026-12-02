@@ -1,7 +1,7 @@
 use polyclave_adapters::{
-    agy_args, agy_worker, claude_args, claude_worker, codex_args, codex_worker, dsh_args,
-    dsh_worker, parse_agy, parse_claude, parse_codex, parse_dsh, prepare_isolated_home_from,
-    ClaudeIsolation, Error, WorkerContext,
+    agy_acp_worker, claude_args, claude_worker, codex_args, codex_worker, dsh_args, dsh_worker,
+    parse_agy, parse_claude, parse_codex, parse_dsh, prepare_isolated_home_from, ClaudeIsolation,
+    Error, WorkerContext,
 };
 use polyclave_proto::{AgentEvent, Vendor};
 use std::ffi::OsString;
@@ -62,7 +62,7 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
             |ctx| claude_worker(ctx, Uuid::nil(), Some(&MockClaudeIsolation)),
             Some(["--effort", "max"]),
         ),
-        (agy_worker, None),
+        (|ctx| agy_acp_worker(ctx, Path::new("polyclaved")), None),
         (dsh_worker, None),
     ] {
         let config = state.join("tmp/mcp-turn-21.json");
@@ -473,35 +473,6 @@ fn agy_and_dsh_args_match_expected_flags() {
         .map(PathBuf::from)
         .collect();
 
-    let agy = agy_args(
-        &paths,
-        Path::new("tmp/mcp-turn-3.json"),
-        Some("gemini-3.8-flash"),
-        Some("agy-thread-1"),
-    );
-    let agy_strs: Vec<_> = agy.iter().map(|s| s.to_str().unwrap()).collect();
-    assert_eq!(
-        &agy_strs[..5],
-        [
-            "--output-format",
-            "stream-json",
-            "--sandbox",
-            "--mode",
-            "auto"
-        ]
-    );
-    assert!(agy_strs.windows(2).any(|w| w == ["--add-dir", "worktree"]));
-    assert!(agy_strs.windows(2).any(|w| w == ["--add-dir", "staging"]));
-    assert!(agy_strs
-        .windows(2)
-        .any(|w| w == ["--settings", "tmp/mcp-turn-3.json"]));
-    assert!(agy_strs
-        .windows(2)
-        .any(|w| w == ["--resume", "agy-thread-1"]));
-    assert!(agy_strs
-        .windows(2)
-        .any(|w| w == ["--model", "gemini-3.8-flash"]));
-
     let dsh = dsh_args(&paths, Some("dsh-session-9"));
     let dsh_strs: Vec<_> = dsh.iter().map(|s| s.to_str().unwrap()).collect();
     assert_eq!(
@@ -572,7 +543,10 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         reasoning_effort: None,
         thread: None,
     };
-    assert!(matches!(agy_worker(&overlap_ctx), Err(Error::Invalid)));
+    assert!(matches!(
+        agy_acp_worker(&overlap_ctx, Path::new("polyclaved")),
+        Err(Error::Invalid)
+    ));
     assert!(matches!(dsh_worker(&overlap_ctx), Err(Error::Invalid)));
 
     let valid_ctx = WorkerContext {
@@ -589,8 +563,9 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         reasoning_effort: None,
         thread: None,
     };
-    let agy_cmd = agy_worker(&valid_ctx).unwrap();
-    assert!(state.join("tmp/mcp-turn-11.json").is_file());
+    let agy_cmd = agy_acp_worker(&valid_ctx, Path::new("polyclaved")).unwrap();
+    assert!(!state.join("tmp/mcp-turn-11.json").exists());
+    assert!(!state.join("isolated-homes/agy/mcp_config.json").exists());
     assert!(agy_cmd
         .env
         .iter()

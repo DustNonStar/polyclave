@@ -1,22 +1,22 @@
-//! Antigravity (`agy`) Worker over the Agent Client Protocol.
+//! Antigravity (`agy`) adapter over the Agent Client Protocol.
 //!
-//! `agy -p` loads the user's global MCP servers and never the host's, so a
-//! print-mode Worker cannot reach `commit_and_stage` or `submit_result`, and it
-//! would see the user's private MCP servers. The Worker therefore runs
-//! `agy acp` behind this bridge:
+//! `agy -p` loads the user's global MCP servers and never the host's, so print
+//! mode cannot reach host tools or isolate a read-only reviewer. Workers, Hub
+//! sessions, and PR Gate reviewers therefore run `agy acp` behind this bridge:
 //!
-//! - `--gemini-dir` points at the isolated Antigravity home, so the user's
-//!   global MCP configuration is not loaded (sign-in still works);
-//! - `session/new` (or `session/load` to continue a thread) passes exactly one
-//!   MCP server: the host, with the turn's bearer token;
-//! - permission requests are answered by the bridge, which allows each tool call
-//!   once, the same trust the other Workers get inside their own sandbox;
+//! - `--gemini-dir` (plus `GEMINI_HOME` / `AGY_HOME`) points at the isolated
+//!   Antigravity home, so the user's global MCP configuration is not loaded;
+//! - `session/new` (or `session/load` to continue a thread) passes either the
+//!   host MCP server with the turn's bearer token or `mcpServers: []` when no
+//!   MCP server is configured;
+//! - permission requests follow `--permission-policy`: `worker` allows each tool
+//!   call once, `host_tools_only` allows once only for host MCP tool calls and
+//!   fails closed otherwise, and `deny_all` cancels every request;
 //! - the session's updates are printed as the line format `parse_agy` reads.
 //!
-//! The bridge runs as `polyclaved __agy-acp-bridge ...` under the Worker
-//! supervisor, so cancelling the turn kills the bridge and `agy` together. The
-//! prompt arrives on stdin and the token in `POLYCLAVE_MCP_TOKEN`; neither is
-//! ever put on a command line.
+//! The bridge runs as `polyclaved __agy-acp-bridge ...` (or in-process via
+//! [`run_bridge`] for one-shot reviews). The prompt arrives on stdin and any
+//! host token in `POLYCLAVE_MCP_TOKEN`; neither is ever put on a command line.
 use serde_json::{json, Value};
 use std::{
     ffi::OsString,
@@ -29,7 +29,41 @@ use std::{
 /// The first argument that selects the bridge inside `polyclaved`.
 pub const AGY_ACP_BRIDGE_ARG: &str = "__agy-acp-bridge";
 
-/// Options the Worker command passes to the bridge.
+/// Permission policy for `session/request_permission` requests from `agy acp`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPolicy {
+    /// Allow each tool call once (`allow_once`), or cancel if unavailable.
+    #[default]
+    Worker,
+    /// Allow once only when the request's tool call belongs to the `host` MCP
+    /// server; fail closed and cancel everything else.
+    HostToolsOnly,
+    /// Cancel every permission request.
+    DenyAll,
+}
+
+impl PermissionPolicy {
+    /// CLI flag value representing this policy.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::HostToolsOnly => "host_tools_only",
+            Self::DenyAll => "deny_all",
+        }
+    }
+
+    /// Parses a CLI flag value into a [`PermissionPolicy`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "worker" => Some(Self::Worker),
+            "host_tools_only" => Some(Self::HostToolsOnly),
+            "deny_all" => Some(Self::DenyAll),
+            _ => None,
+        }
+    }
+}
+
+/// Options the Worker, Hub, or Reviewer command passes to the bridge.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BridgeOptions {
     pub agy: PathBuf,
@@ -38,7 +72,8 @@ pub struct BridgeOptions {
     pub add_dirs: Vec<PathBuf>,
     pub model: Option<String>,
     pub resume: Option<String>,
-    pub mcp_url: String,
+    pub mcp_url: Option<String>,
+    pub permission_policy: PermissionPolicy,
 }
 
 /// Parses the bridge arguments that follow [`AGY_ACP_BRIDGE_ARG`].
@@ -54,14 +89,22 @@ pub fn parse_bridge_args(args: &[OsString]) -> Option<BridgeOptions> {
             "--add-dir" => opts.add_dirs.push(PathBuf::from(value)),
             "--model" => opts.model = Some(value.to_str()?.to_owned()),
             "--resume" => opts.resume = Some(value.to_str()?.to_owned()),
-            "--mcp-url" => opts.mcp_url = value.to_str()?.to_owned(),
+            "--mcp-url" => {
+                let url = value.to_str()?;
+                if url.is_empty() {
+                    return None;
+                }
+                opts.mcp_url = Some(url.to_owned());
+            }
+            "--permission-policy" => {
+                opts.permission_policy = PermissionPolicy::parse(value.to_str()?)?;
+            }
             _ => return None,
         }
     }
     let complete = !opts.agy.as_os_str().is_empty()
         && !opts.gemini_dir.as_os_str().is_empty()
-        && !opts.cwd.as_os_str().is_empty()
-        && !opts.mcp_url.is_empty();
+        && !opts.cwd.as_os_str().is_empty();
     complete.then_some(opts)
 }
 
@@ -84,7 +127,13 @@ pub fn bridge_args(opts: &BridgeOptions) -> Vec<OsString> {
     if let Some(resume) = &opts.resume {
         push("--resume", resume.into());
     }
-    push("--mcp-url", opts.mcp_url.clone().into());
+    if let Some(mcp_url) = &opts.mcp_url {
+        push("--mcp-url", mcp_url.into());
+    }
+    push(
+        "--permission-policy",
+        opts.permission_policy.as_str().into(),
+    );
     args
 }
 
@@ -108,9 +157,71 @@ pub fn translate_update(update: &Value) -> Option<Value> {
     }
 }
 
-/// The answer to a `session/request_permission` request: allow this call once,
-/// or cancel when the agent offers no one-time allow.
-pub fn permission_answer(params: &Value) -> Value {
+/// Checks whether a `session/request_permission` payload unambiguously identifies
+/// a tool belonging to the `host` MCP server. Fails closed on missing or
+/// ambiguous payloads, or when `toolCall.kind` indicates a built-in tool.
+pub fn is_host_mcp_tool_call(params: &Value) -> bool {
+    let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
+        return false;
+    };
+    if let Some(kind) = tool_call.get("kind").and_then(Value::as_str) {
+        if kind != "other" {
+            return false;
+        }
+    }
+    let meta = tool_call.get("_meta").and_then(Value::as_object);
+    let server_candidates = [
+        meta.and_then(|m| m.get("mcpServer")),
+        meta.and_then(|m| m.get("serverName")),
+        meta.and_then(|m| m.get("server")),
+        meta.and_then(|m| m.get("mcp"))
+            .and_then(|v| v.get("server")),
+        meta.and_then(|m| m.get("mcp"))
+            .and_then(|v| v.get("serverName")),
+        tool_call.get("mcpServer"),
+        tool_call.get("serverName"),
+        params.get("_meta").and_then(|v| v.get("mcpServer")),
+        params.get("_meta").and_then(|v| v.get("serverName")),
+    ];
+    for candidate in server_candidates.into_iter().flatten() {
+        if let Some(server) = candidate.as_str() {
+            return server == "host";
+        }
+    }
+    let tool_name_candidates = [
+        tool_call.get("toolName"),
+        tool_call.get("name"),
+        meta.and_then(|m| m.get("toolName")),
+        meta.and_then(|m| m.get("name")),
+        meta.and_then(|m| m.get("claudeCode"))
+            .and_then(|v| v.get("toolName")),
+    ];
+    for candidate in tool_name_candidates.into_iter().flatten() {
+        if let Some(name) = candidate.as_str() {
+            return is_host_mcp_tool_name(name);
+        }
+    }
+    tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(|title| title.trim().split([' ', '(', ':']).next())
+        .is_some_and(is_host_mcp_tool_name)
+}
+
+fn is_host_mcp_tool_name(name: &str) -> bool {
+    let Some(tool) = name
+        .strip_prefix("mcp_host_")
+        .or_else(|| name.strip_prefix("mcp__host__"))
+    else {
+        return false;
+    };
+    !tool.is_empty()
+        && tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn allow_once_or_cancel(params: &Value) -> Value {
     let options = params["options"].as_array().cloned().unwrap_or_default();
     // Never "allow always": that would persist in the isolated home, which
     // every later Run shares.
@@ -121,11 +232,33 @@ pub fn permission_answer(params: &Value) -> Value {
     }
 }
 
+/// The answer to a `session/request_permission` request under `policy`.
+pub fn permission_answer_with_policy(params: &Value, policy: PermissionPolicy) -> Value {
+    match policy {
+        PermissionPolicy::DenyAll => json!({"outcome": {"outcome": "cancelled"}}),
+        PermissionPolicy::HostToolsOnly => {
+            if is_host_mcp_tool_call(params) {
+                allow_once_or_cancel(params)
+            } else {
+                json!({"outcome": {"outcome": "cancelled"}})
+            }
+        }
+        PermissionPolicy::Worker => allow_once_or_cancel(params),
+    }
+}
+
+/// The answer to a `session/request_permission` request: allow this call once,
+/// or cancel when the agent offers no one-time allow.
+pub fn permission_answer(params: &Value) -> Value {
+    permission_answer_with_policy(params, PermissionPolicy::Worker)
+}
+
 struct Session {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<String>,
     next_id: u64,
+    permission_policy: PermissionPolicy,
 }
 
 impl Session {
@@ -175,7 +308,7 @@ impl Session {
                 }
                 (Some(request_id), Some(request)) => {
                     let reply = if request == "session/request_permission" {
-                        json!({"jsonrpc": "2.0", "id": request_id, "result": permission_answer(&message["params"])})
+                        json!({"jsonrpc": "2.0", "id": request_id, "result": permission_answer_with_policy(&message["params"], self.permission_policy)})
                     } else {
                         json!({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "not supported by the Polyclave host"}})
                     };
@@ -218,6 +351,8 @@ fn spawn(opts: &BridgeOptions) -> Result<Session, String> {
     }
     let mut child = command
         .current_dir(&opts.cwd)
+        .env("GEMINI_HOME", &opts.gemini_dir)
+        .env("AGY_HOME", &opts.gemini_dir)
         .env_remove("POLYCLAVE_MCP_TOKEN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -235,20 +370,32 @@ fn spawn(opts: &BridgeOptions) -> Result<Session, String> {
             }
         }
     });
+    let effective_policy =
+        if opts.mcp_url.is_none() && opts.permission_policy == PermissionPolicy::HostToolsOnly {
+            PermissionPolicy::DenyAll
+        } else {
+            opts.permission_policy
+        };
     Ok(Session {
         child,
         stdin,
         lines,
         next_id: 0,
+        permission_policy: effective_policy,
     })
 }
 
 fn drive(
     opts: &BridgeOptions,
     prompt: &str,
-    token: &str,
+    token: Option<&str>,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    let mcp = match (opts.mcp_url.as_deref(), token.filter(|t| !t.is_empty())) {
+        (Some(url), Some(tok)) => host_mcp_servers(url, tok),
+        (Some(_), None) => return Err("the host MCP token is missing".to_owned()),
+        (None, _) => json!([]),
+    };
     let mut session = spawn(opts)?;
     let result = (|| {
         session.call(
@@ -257,7 +404,6 @@ fn drive(
             out,
         )?;
         let cwd = opts.cwd.to_string_lossy().into_owned();
-        let mcp = host_mcp_servers(&opts.mcp_url, token);
         let loaded = match &opts.resume {
             Some(id) => session
                 .call_with(
@@ -308,22 +454,38 @@ pub fn agy_acp_bridge_main(args: &[OsString]) -> i32 {
     let Some(opts) = parse_bridge_args(args) else {
         return finish(&mut out, Some("invalid agy bridge arguments"));
     };
-    let Ok(token) = std::env::var("POLYCLAVE_MCP_TOKEN") else {
-        return finish(&mut out, Some("the host MCP token is missing"));
+    let token = if opts.mcp_url.is_some() {
+        match std::env::var("POLYCLAVE_MCP_TOKEN") {
+            Ok(t) if !t.is_empty() => Some(t),
+            _ => return finish(&mut out, Some("the host MCP token is missing")),
+        }
+    } else {
+        None
     };
     let mut prompt = String::new();
     if std::io::stdin().read_to_string(&mut prompt).is_err() || prompt.trim().is_empty() {
         return finish(&mut out, Some("the prompt is missing"));
     }
-    run_bridge(&opts, &prompt, &token, &mut out)
+    run_bridge(&opts, &prompt, token.as_deref(), &mut out)
 }
 
-/// Runs one Worker turn through `agy acp` and prints `parse_agy` lines to `out`,
+/// Runs one turn through `agy acp` and prints `parse_agy` lines to `out`,
 /// ending with a `result` line; returns the exit code.
-pub fn run_bridge(opts: &BridgeOptions, prompt: &str, token: &str, out: &mut impl Write) -> i32 {
+pub fn run_bridge(
+    opts: &BridgeOptions,
+    prompt: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+) -> i32 {
     match drive(opts, prompt, token, out) {
         Ok(()) => finish(out, None),
         // An agent error message could echo the request that carried the token.
-        Err(message) => finish(out, Some(&message.replace(token, "[REDACTED]"))),
+        Err(message) => {
+            let sanitized = match token.filter(|t| !t.is_empty()) {
+                Some(tok) => message.replace(tok, "[REDACTED]"),
+                None => message,
+            };
+            finish(out, Some(&sanitized))
+        }
     }
 }
