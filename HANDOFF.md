@@ -2411,3 +2411,23 @@ Privacy scan: `privacy-scan: clean (origin/main..HEAD)` after the author reset.
 Not done: Task D live checks of the `agy` Hub, reviewer and sandbox.
 
 Merge verdict (lead: Claude, 2026-12-01): ready to fast-forward after native CI on the rebased head.
+
+## Batch 6A Task B1 — `dsh` Worker, Hub and PR Gate reviewer
+
+Commits (pre-author-reset SHAs; the reset rewrites them):
+- aa53164 feat(dsh): wire host staging, mcp injection, model selection, hub and reviewer
+- e1a77a5 docs(review): round-1 review batch 6A Task B1 dsh
+- 15ece07 docs(review): round-1 hydrogen review batch 6A Task B1 dsh
+- 5556834 fix(dsh): require completed final, clean overlays on every exit, cancel one-shot reviews
+- 169d1cc docs(review): round-2 review batch 6A Task B1 dsh
+- fd97563 Merge branch 'dot/batch6a-dsh' into dot/batch6a-dsh-v2
+- ae16082 docs(review): review batch 6A Task A and B1 merge
+
+Tests: Step B0 probe by lead Gemini; code by DeepSeek (`dsh`) as a local implementer starting from the interrupted agy Worker's diff (round 1) plus a fix round (round 2). Reviews: Codex `gpt-6.1-terra` round 1 (REVISE: 1 High, 3 Medium, 1 Low), Antigravity `gemini-4-hydrogen-high` round 1 (APPROVE WITH NITS) and round 2 (APPROVE WITH NITS, 0 High/Medium/Low). The lead verified in the installed DeepSeek Harness that `final.reason` is an object whose `kind` is `completed` on success, which the round-1 code missed. Host gates on `5556834`: fmt OK, clippy OK, workspace tests 409 passed / 0 failed, proto consistent, tsc OK, build OK, browser 33 ok. The branch was then merged onto the Task A head by the lead (`dot/batch6a-dsh-v2`, merge commit, conflicts in six files; resolution recorded in `PLAN-ISSUES.md`) and reviewed by Hydrogen high (APPROVE WITH NITS, 0 High/Medium/Low). Merged tree on the host: fmt OK, clippy OK, workspace tests 434 passed / 0 failed. Workspace clippy for `x86_64-pc-windows-msvc` cannot build `ring` and `libsqlite3-sys` on the Mac host; native Windows CI covers it. Native macOS and Windows CI on this exact head is required before the fast-forward. Existing-test changes: those authorized in `PLAN-ISSUES.md` for Task B1, the round-2 `POLYCLAVE_MCP_TOKEN` assertion (ratified by the lead), and the three merge edits in the merge entry.
+Hand check: none in the browser (no UI change). Live checks are Task D.
+Issues: `PLAN-ISSUES.md` entries for B1 round 2 (token env assertion) and for the Task A/B1 merge, both resolved. Accepted nits: Hub `done` flag is not sticky after an error event; `remove_turn_files` stops at the first non-NotFound error; the one-shot reviewer spawns once before seeing a pre-cancel; `reviewer_cli_name` keeps an `Option` although all four vendors now have a CLI; B1's rationale comment on `done` was not carried into `CliOutputCollector`.
+Cleanup: no host processes started for the merge; the Task A gate worktree and target dir were removed after Task A merged.
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)` after the author reset.
+Not done: Task D live checks (`dsh` canary, R1 `done`, `dsh` PR Gate reviewer).
+
+Merge verdict (lead: Claude, 2026-12-01): ready to fast-forward after native CI on this head; the user asked the lead to do the merge.
