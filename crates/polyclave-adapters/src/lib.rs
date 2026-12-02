@@ -14,7 +14,10 @@ pub use claude::{
     sync_claude_session_for_worktree,
 };
 pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
-pub use dsh::{dsh_args, dsh_args_with_patch, dsh_worker, parse_dsh, render_dsh_patch_yaml};
+pub use dsh::{
+    dsh_args, dsh_args_with_patch, dsh_final_completed, dsh_final_failure_text, dsh_model_override,
+    dsh_worker, parse_dsh, render_dsh_patch_yaml,
+};
 
 use polyclave_os::{canonical_real_path, create_private_dir, prepare_isolated_link};
 use polyclave_proto::{ReasoningEffort, Vendor};

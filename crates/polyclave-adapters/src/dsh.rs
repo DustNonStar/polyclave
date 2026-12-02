@@ -101,7 +101,10 @@ pub fn dsh_args_with_patch(
 
 pub fn dsh_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     let paths = roots(ctx)?;
-    let yaml = render_dsh_patch_yaml(Some((ctx.mcp_url, ctx.token)), ctx.model)?;
+    let yaml = render_dsh_patch_yaml(
+        Some((ctx.mcp_url, ctx.token)),
+        dsh_model_override(ctx.model),
+    )?;
     let executable = resolve_cli_binary(ctx.executable)?;
     let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Dsh)?;
     // Only write the token-bearing overlay once the run can actually start.
@@ -110,8 +113,9 @@ pub fn dsh_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     write_private_file(&patch, yaml.as_bytes())?;
     let mut env = base_environment();
     env.push(("DSH_HOME".into(), isolated_home.into_os_string()));
+    // `dsh` authenticates MCP through the overlay's Authorization header, so the
+    // token never reaches the environment of the tools it runs.
     env.push(("DSH_PERMISSION_MODE".into(), "workspace-write".into()));
-    env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
     Ok(WorkerCommand {
         executable,
         args: dsh_args_with_patch(Some(&patch), &paths, ctx.thread),
@@ -120,21 +124,34 @@ pub fn dsh_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     })
 }
 
-fn is_dsh_failure_reason(reason: &str) -> bool {
-    let lower = reason.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "error"
-            | "failed"
-            | "failure"
-            | "aborted"
-            | "cancelled"
-            | "canceled"
-            | "timeout"
-            | "interrupted"
-    ) || lower.starts_with("error")
-        || lower.ends_with("_error")
-        || lower.ends_with("_failed")
+/// A `dsh` `final` event completes successfully only when `reason` is an object
+/// whose `kind` is exactly `completed`. `reason: null`, a missing reason, a
+/// string reason, an error kind and any unknown kind all fail closed.
+pub fn dsh_final_completed(final_event: &Value) -> bool {
+    final_event
+        .get("reason")
+        .and_then(|reason| reason.get("kind"))
+        .and_then(Value::as_str)
+        == Some("completed")
+}
+
+/// The failure detail a `dsh` `final` event carries: `reason.error.message`
+/// first, then the event's `text`.
+pub fn dsh_final_failure_text(final_event: &Value) -> Option<&str> {
+    final_event
+        .get("reason")
+        .and_then(|reason| reason.get("error"))
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| final_event.get("text").and_then(Value::as_str))
+}
+
+/// The model to pin in the overlay: `None` for an unset, empty, whitespace-only
+/// or `"default"` model, matching the Hub and reviewer paths.
+pub fn dsh_model_override(model: Option<&str>) -> Option<&str> {
+    model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && *model != "default")
 }
 
 pub fn parse_dsh(line: &str) -> Option<AgentEvent> {
@@ -155,12 +172,9 @@ pub fn parse_dsh(line: &str) -> Option<AgentEvent> {
             let text = v["text"].as_str()?.to_owned();
             (!text.is_empty()).then_some(AgentEvent::TextDelta { text })
         }
-        "final" => {
-            let is_error = v["is_error"].as_bool() == Some(true)
-                || v["ok"].as_bool() == Some(false)
-                || v["reason"].as_str().is_some_and(is_dsh_failure_reason);
-            Some(AgentEvent::Finished { success: !is_error })
-        }
+        "final" => Some(AgentEvent::Finished {
+            success: dsh_final_completed(&v),
+        }),
         "error" => Some(AgentEvent::Finished { success: false }),
         // Compatibility events
         "session.started" | "init" => Some(AgentEvent::Session {

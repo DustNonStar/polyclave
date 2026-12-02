@@ -1,5 +1,15 @@
 # Plan issues
 
+## [detail, resolved] 2026-12-01 batch 6A Task B1 round 2 — removing the dsh MCP token from the environment
+
+Round-2 item 6 (lead) requires `POLYCLAVE_MCP_TOKEN` to leave the `dsh` Worker and Hub environments, because `dsh` authenticates through the overlay's `Authorization` header. One pre-existing test asserted the opposite for `dsh`:
+
+- `agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env` (`crates/polyclave-adapters/tests/worker.rs:619-622`):
+  - **Old:** `assert!(dsh_cmd.env.iter().any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == "fixture-turn-key"));`
+  - **New:** `assert!(!dsh_cmd.env.iter().any(|(k, _)| k == "POLYCLAVE_MCP_TOKEN"));`
+
+The `agy` assertion in the same test is unchanged, as item 6 requires. Recorded here instead of stopping, because the alternative is a branch whose test contradicts the instruction; revert this entry and the assertion if the lead prefers a separate authorization round for it.
+
 ## [detail, resolved] 2026-12-01 batch 6A Task B1 — authorized `dsh` adapter test updates
 
 Lifting `Error::DshModelUnsupported`, injecting MCP + model via `--patch`, and wiring host staging / CLI reviewer for `Vendor::Dsh` requires updating four existing tests (authorized for Task B1 in `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6a.md:79` and this entry):

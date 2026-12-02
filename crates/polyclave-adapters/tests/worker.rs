@@ -620,10 +620,8 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         .any(|(k, v)| k == "GEMINI_HOME" && Path::new(v).ends_with("isolated-homes/agy")));
 
     let dsh_cmd = dsh_worker(&valid_ctx).unwrap();
-    assert!(dsh_cmd
-        .env
-        .iter()
-        .any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == "fixture-turn-key"));
+    // `dsh` carries the token in the overlay's Authorization header instead.
+    assert!(!dsh_cmd.env.iter().any(|(k, _)| k == "POLYCLAVE_MCP_TOKEN"));
     assert!(dsh_cmd
         .env
         .iter()
@@ -852,7 +850,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ "$profile" = "headless" ] || { echo "error: --profile headless is required" >&2; exit 1; }
-echo '{"type":"final","sessionId":"dsh-strict-1","reason":"completed","text":"ok"}'
+echo '{"type":"final","sessionId":"dsh-strict-1","reason":{"kind":"completed"},"text":"ok"}'
 "#;
 
 #[cfg(unix)]
@@ -928,6 +926,12 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
         .env
         .iter()
         .any(|(k, v)| k == "DSH_PERMISSION_MODE" && v == "workspace-write"));
+    // dsh authenticates through the overlay header, so the token stays out of
+    // the environment that dsh's own tools run with.
+    assert!(!with_model
+        .env
+        .iter()
+        .any(|(k, _)| k == "POLYCLAVE_MCP_TOKEN"));
     assert_real_dsh_headless_flags(&model_strs);
 
     let patch_path = tmp_dsh_patch_path(&state, 12);
@@ -1377,6 +1381,70 @@ fn vendor_capabilities_matrix_covers_all_four_vendors() {
 }
 
 #[test]
+fn dsh_worker_normalizes_blank_and_default_models_to_no_model_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("work");
+    let stage = dir.path().join("stage");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    for d in [&state, &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let fake_cli = dir.path().join("fake-cli");
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ctx = |model| WorkerContext {
+        executable: &fake_cli,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 7,
+        token: "fixture-turn-key",
+        model,
+        reasoning_effort: None,
+        thread: None,
+    };
+
+    for model in [
+        Some(""),
+        Some("   "),
+        Some("default"),
+        Some(" default "),
+        None,
+    ] {
+        let command = dsh_worker(&ctx(model)).unwrap();
+        let patch = tmp_dsh_patch_path(&state, 7);
+        assert!(
+            command.args.iter().any(|a| a == "--patch"),
+            "model {model:?} must still pass the overlay"
+        );
+        let body = std::fs::read_to_string(&patch)
+            .unwrap_or_else(|e| panic!("model {model:?} should write the overlay: {e}"));
+        assert!(
+            !body.contains("agent-default-model"),
+            "model {model:?} must not pin a model: {body}"
+        );
+        assert!(body.contains("- insert:\n    - id: mcp-polyclave"));
+        std::fs::remove_file(&patch).unwrap();
+    }
+
+    // A real model is still pinned.
+    dsh_worker(&ctx(Some("deepseek-v4"))).unwrap();
+    let patch = tmp_dsh_patch_path(&state, 7);
+    let body = std::fs::read_to_string(&patch).unwrap();
+    assert!(body.contains("model: \"deepseek-v4\""), "{body}");
+    std::fs::remove_file(&patch).unwrap();
+}
+
+#[test]
 fn dsh_patch_yaml_escapes_special_chars_and_rejects_control_chars() {
     assert!(matches!(
         render_dsh_patch_yaml(None, None),
@@ -1458,16 +1526,35 @@ fn parse_dsh_handles_real_headless_json_events() {
         parse_dsh(r#"{"type":"tool_result","name":"commit_and_stage"}"#),
         None
     );
+    // The terminal reason is an object with a `kind`; only `completed` succeeds.
     assert_eq!(
-        parse_dsh(r#"{"type":"final","sessionId":"sess-42","reason":"completed","text":"done"}"#),
+        parse_dsh(
+            r#"{"type":"final","sessionId":"sess-42","reason":{"kind":"completed"},"text":"done"}"#
+        ),
         Some(AgentEvent::Finished { success: true })
     );
     assert_eq!(
-        parse_dsh(r#"{"type":"final","sessionId":"sess-42","reason":"error","text":"boom"}"#),
+        parse_dsh(r#"{"type":"final","sessionId":"sess-42","reason":null,"text":"done"}"#),
         Some(AgentEvent::Finished { success: false })
     );
     assert_eq!(
-        parse_dsh(r#"{"type":"final","reason":"aborted"}"#),
+        parse_dsh(r#"{"type":"final","sessionId":"sess-42","text":"done"}"#),
+        Some(AgentEvent::Finished { success: false })
+    );
+    assert_eq!(
+        parse_dsh(r#"{"type":"final","sessionId":"sess-42","reason":"completed","text":"done"}"#),
+        Some(AgentEvent::Finished { success: false })
+    );
+    assert_eq!(
+        parse_dsh(
+            r#"{"type":"final","sessionId":"sess-42","reason":{"kind":"error","error":{"code":"boom","message":"boom"}},"text":"done"}"#
+        ),
+        Some(AgentEvent::Finished { success: false })
+    );
+    assert_eq!(
+        parse_dsh(
+            r#"{"type":"final","sessionId":"sess-42","reason":{"kind":"something_new"},"text":"done"}"#
+        ),
         Some(AgentEvent::Finished { success: false })
     );
     assert_eq!(

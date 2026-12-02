@@ -161,12 +161,35 @@ struct OneShotCliModelProvider {
     workdir: PathBuf,
 }
 
-struct RemoveFileOnDrop(Option<PathBuf>);
-impl Drop for RemoveFileOnDrop {
+/// Stops a one-shot review CLI when the provider future is dropped.
+///
+/// `spawn_blocking` keeps running after its future is dropped, so a cancelled
+/// review would otherwise leave a hung CLI (and, for `dsh`, its token-bearing
+/// overlay) alive. Dropping this guard kills the child, which closes stdout, so
+/// the blocking reader sees EOF and returns.
+struct KillReviewOnDrop {
+    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    overlay: Option<PathBuf>,
+}
+
+impl Drop for KillReviewOnDrop {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        take_and_kill(&self.child);
+        if let Some(path) = self.overlay.take() {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+/// Kills and reaps whatever child the shared slot still holds.
+fn take_and_kill(slot: &std::sync::Mutex<Option<std::process::Child>>) {
+    let child = slot.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -223,20 +246,11 @@ impl HubModelProvider for OneShotCliModelProvider {
             }
             let model = request.model.clone();
             let reasoning_effort = request.reasoning_effort;
-            let (text, reasoning, success) = spawn_blocking(move || {
-                use std::io::{BufRead, BufReader, Write};
-                use std::process::{Command, Stdio};
-
-                let resolved =
-                    polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
-                // A one-shot reviewer gets a model-only overlay: no MCP server and
-                // no `~/.dsh` access. The file is removed when the run ends.
-                let mut patch_guard = RemoveFileOnDrop(None);
-                let patch_path = if vendor == Vendor::Dsh
-                    && !model.trim().is_empty()
-                    && model.trim() != "default"
-                {
-                    let yaml = polyclave_adapters::render_dsh_patch_yaml(None, Some(model.trim()))
+            // The overlay and the child slot belong to this side of the call, so
+            // cancelling the future can take both of them down.
+            let patch_path = match polyclave_adapters::dsh_model_override(Some(&model)) {
+                Some(model) if vendor == Vendor::Dsh => {
+                    let yaml = polyclave_adapters::render_dsh_patch_yaml(None, Some(model))
                         .map_err(|_| Error::Profile)?;
                     // `prepare_isolated_home` lays homes out as
                     // `<state>/isolated-homes/<vendor>`; private per-run files
@@ -250,11 +264,24 @@ impl HubModelProvider for OneShotCliModelProvider {
                     let path = dir.join(format!("dsh-oneshot-{}.yml", uuid::Uuid::new_v4()));
                     polyclave_os::write_private_file(&path, yaml.as_bytes())
                         .map_err(|_| Error::NotStarted)?;
-                    patch_guard.0 = Some(path.clone());
                     Some(path)
-                } else {
-                    None
-                };
+                }
+                _ => None,
+            };
+            let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> = Default::default();
+            let guard = KillReviewOnDrop {
+                child: child_slot.clone(),
+                cancelled: Default::default(),
+                overlay: patch_path.clone(),
+            };
+            let slot = child_slot.clone();
+            let cancelled = guard.cancelled.clone();
+            let (text, reasoning, success) = spawn_blocking(move || {
+                use std::io::{BufRead, BufReader, Write};
+                use std::process::{Command, Stdio};
+
+                let resolved =
+                    polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
                 let args = one_shot_cli_args_with_patch(
                     vendor,
                     &model,
@@ -285,13 +312,22 @@ impl HubModelProvider for OneShotCliModelProvider {
                 }
                 cmd.args(args);
                 let mut child = cmd.spawn().map_err(|_| Error::NotStarted)?;
-                if let Some(mut stdin) = child.stdin.take() {
+                let stdout = child.stdout.take().ok_or(Error::NotStarted)?;
+                let stdin = child.stdin.take();
+                // Publish the child before writing the prompt, so a cancellation
+                // in either window still reaches it.
+                *slot.lock().map_err(|_| Error::NotStarted)? = Some(child);
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    take_and_kill(&slot);
+                    return Err(Error::NotStarted);
+                }
+                if let Some(mut stdin) = stdin {
                     let _ = stdin.write_all(prompt.as_bytes());
                 }
-                let stdout = child.stdout.take().ok_or(Error::NotStarted)?;
                 let mut text = String::new();
                 let mut reasoning = String::new();
                 let mut saw_error = false;
+                let mut saw_final_success = false;
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     let dsh_final_text = (vendor == Vendor::Dsh)
                         .then(|| serde_json::from_str::<Value>(&line).ok())
@@ -314,27 +350,40 @@ impl HubModelProvider for OneShotCliModelProvider {
                                 reasoning.push_str(&r);
                                 let _ = events.send(ProviderEvent::Reasoning(r));
                             }
+                            AgentEvent::Finished { success: true } => {
+                                saw_final_success = true;
+                                if text.is_empty() {
+                                    if let Some(fallback) =
+                                        dsh_final_text.filter(|s| !s.trim().is_empty())
+                                    {
+                                        text.push_str(&fallback);
+                                        let _ = events.send(ProviderEvent::Text(fallback));
+                                    }
+                                }
+                            }
                             AgentEvent::Finished { success: false } => {
                                 saw_error = true;
                             }
-                            AgentEvent::Finished { success: true } if text.is_empty() => {
-                                if let Some(fallback) =
-                                    dsh_final_text.filter(|s| !s.trim().is_empty())
-                                {
-                                    text.push_str(&fallback);
-                                    let _ = events.send(ProviderEvent::Text(fallback));
-                                }
-                            }
-                            _ => {}
+                            AgentEvent::Session { .. } => {}
                         }
                     }
                 }
-                let status = child.wait().map_err(|_| Error::NotStarted)?;
+                let status = match slot.lock().map_err(|_| Error::NotStarted)?.take() {
+                    Some(mut child) => child.wait().map_err(|_| Error::NotStarted)?,
+                    // A cancellation reaped the child; the reply is discarded anyway.
+                    None => return Err(Error::NotStarted),
+                };
                 let _ = events.send(ProviderEvent::Finished);
-                Ok((text, reasoning, status.success() && !saw_error))
+                // A `dsh` review needs a completed terminal event: exited-zero with
+                // streamed text can be a truncated or unrecognised stream.
+                let success =
+                    status.success() && !saw_error && (vendor != Vendor::Dsh || saw_final_success);
+                Ok((text, reasoning, success))
             })
             .await
             .map_err(|_| Error::NotStarted)??;
+            // Also removes the overlay when the review fails.
+            drop(guard);
             if !success && (vendor == Vendor::Dsh || text.trim().is_empty()) {
                 return Err(Error::NotStarted);
             }
@@ -2763,7 +2812,7 @@ mod stage2_host_executors_tests {
         });
         let script = if cfg!(windows) {
             format!(
-                "@echo off\r\n> \"{}\" echo %*\r\n@echo {{\"type\":\"thinking\",\"text\":\"dsh thoughts\"}}\r\n@echo {{\"type\":\"text\",\"text\":\"{{\\\"verdict\\\":\\\"approve\\\",\\\"comments\\\":\\\"dsh ok\\\"}}\"}}\r\n@echo {{\"type\":\"final\",\"sessionId\":\"dsh-rev-1\",\"reason\":\"completed\",\"text\":\"{{\\\"verdict\\\":\\\"approve\\\",\\\"comments\\\":\\\"dsh ok\\\"}}\"}}\r\n",
+                "@echo off\r\n> \"{}\" echo %*\r\n@echo {{\"type\":\"thinking\",\"text\":\"dsh thoughts\"}}\r\n@echo {{\"type\":\"text\",\"text\":\"{{\\\"verdict\\\":\\\"approve\\\",\\\"comments\\\":\\\"dsh ok\\\"}}\"}}\r\n@echo {{\"type\":\"final\",\"sessionId\":\"dsh-rev-1\",\"reason\":{{\"kind\":\"completed\"}},\"text\":\"{{\\\"verdict\\\":\\\"approve\\\",\\\"comments\\\":\\\"dsh ok\\\"}}\"}}\r\n",
                 args_log.display()
             )
         } else {
@@ -2777,7 +2826,7 @@ if [ "$3" = "--patch" ] && [ -f "$4" ]; then
 fi
 echo '{{"type":"thinking","text":"dsh thoughts"}}'
 echo '{{"type":"text","text":"{{\"verdict\":\"approve\",\"comments\":\"dsh ok\"}}"}}'
-echo '{{"type":"final","sessionId":"dsh-rev-1","reason":"completed","text":"{{\"verdict\":\"approve\",\"comments\":\"dsh ok\"}}"}}'
+echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"text":"{{\"verdict\":\"approve\",\"comments\":\"dsh ok\"}}"}}'
 "#,
                 args_log = args_log.display(),
                 patch_capture = patch_capture.display()
@@ -2865,5 +2914,202 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":"completed","text":"{{\"
                 assert!(profiles.iter().any(|p| p["kind"] == cap.hub_provider_kind));
             }
         }
+    }
+
+    /// A fake one-shot reviewer: prints the JSONL lines the test wrote to
+    /// `<dir>/review-lines.jsonl`, then exits.
+    fn review_fake(dir: &FsPath, name: &str) -> (PathBuf, PathBuf) {
+        let lines = dir.join(format!("{name}-lines.jsonl"));
+        let fake = dir.join(if cfg!(windows) {
+            format!("{name}.cmd")
+        } else {
+            name.to_owned()
+        });
+        let script = if cfg!(windows) {
+            format!("@echo off\r\ntype \"{}\"\r\n", lines.display())
+        } else {
+            format!("#!/bin/sh\ncat \"{}\"\n", lines.display())
+        };
+        std::fs::write(&fake, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        (fake, lines)
+    }
+
+    fn review_state(dir: &FsPath) -> (PathBuf, PathBuf) {
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("isolated-homes/dsh")).unwrap();
+        std::fs::create_dir_all(state.join("tmp")).unwrap();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        (state, work)
+    }
+
+    #[tokio::test]
+    async fn one_shot_dsh_review_requires_a_completed_final() {
+        let review = r#"{"verdict":"approve","comments":"dsh ok"}"#;
+        let text_line = format!(
+            r#"{{"type":"text","text":{}}}"#,
+            serde_json::to_string(review).unwrap()
+        );
+        for (name, terminal, ok) in [
+            ("no-final", String::new(), false),
+            (
+                "unknown-kind",
+                r#"{"type":"final","sessionId":"dsh-rev-1","reason":{"kind":"something_new"},"text":"x"}"#
+                    .to_owned(),
+                false,
+            ),
+            (
+                "null-reason",
+                r#"{"type":"final","sessionId":"dsh-rev-1","reason":null,"text":"x"}"#.to_owned(),
+                false,
+            ),
+            (
+                "completed",
+                r#"{"type":"final","sessionId":"dsh-rev-1","reason":{"kind":"completed"},"text":"x"}"#
+                    .to_owned(),
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, work) = review_state(dir.path());
+            let (fake, lines) = review_fake(dir.path(), name);
+            let mut body = text_line.clone();
+            body.push('\n');
+            if !terminal.is_empty() {
+                body.push_str(&terminal);
+                body.push('\n');
+            }
+            std::fs::write(&lines, body).unwrap();
+
+            let provider =
+                OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake, &state, &work)
+                    .unwrap();
+            let (tx, _) = broadcast::channel(16);
+            let reply = provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-reasoner".into(),
+                        reasoning_effort: None,
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await;
+            if ok {
+                let reply = reply.unwrap_or_else(|_| panic!("{name}: completed final must pass"));
+                assert_eq!(
+                    parse_review_outcome(&reply.text).unwrap().verdict,
+                    ReviewVerdict::Approve
+                );
+            } else {
+                assert!(
+                    reply.is_err(),
+                    "{name}: text plus exit zero is not a completed review"
+                );
+            }
+            assert!(
+                state.join("tmp").read_dir().unwrap().next().is_none(),
+                "{name}: the overlay must not outlive the review"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_one_shot_dsh_review_kills_it_and_removes_the_overlay() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = review_state(dir.path());
+        let pid_file = dir.path().join("dsh.pid");
+        let gate = dir.path().join("dsh.gate");
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap();
+        assert!(fifo.success(), "mkfifo must succeed");
+
+        let fake = dir.path().join("fake-dsh");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+stdin = sys.stdin.read()
+with open({pid:?}, "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpid()))
+print(json.dumps({{"type": "text", "text": "blocked review"}}), flush=True)
+# Block until a writer opens the gate; the review never releases it.
+os.open({gate:?}, os.O_RDONLY)
+"#,
+            pid = pid_file.display().to_string(),
+            gate = gate.display().to_string(),
+        );
+        std::fs::write(&fake, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let provider = Arc::new(
+            OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake, &state, &work)
+                .unwrap(),
+        );
+        let task_provider = provider.clone();
+        let (tx, mut rx) = broadcast::channel(16);
+        let task = tokio::spawn(async move {
+            task_provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-reasoner".into(),
+                        reasoning_effort: None,
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+            .await
+            .expect("the review must start")
+            .expect("the review must stream an event");
+        assert!(matches!(first, ProviderEvent::Text(_)), "{first:?}");
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the fake must record its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            polyclave_os::process_identity(pid).unwrap().is_some(),
+            "the review CLI must be running before cancellation"
+        );
+        let overlay = std::fs::read_dir(state.join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(overlay.len(), 1, "{overlay:?}");
+
+        task.abort();
+        let joined = tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the cancelled task must settle")
+            .expect_err("the task must be cancelled");
+        assert!(joined.is_cancelled());
+        assert!(
+            polyclave_os::process_identity(pid).unwrap().is_none(),
+            "a cancelled review left dsh {pid} running"
+        );
+        assert!(
+            !overlay[0].exists(),
+            "a cancelled review left its overlay at {}",
+            overlay[0].display()
+        );
+        assert!(state.join("tmp").read_dir().unwrap().next().is_none());
     }
 }

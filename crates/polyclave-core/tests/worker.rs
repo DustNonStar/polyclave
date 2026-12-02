@@ -1308,6 +1308,7 @@ assert rest[-1] == "-", rest
 assert "--add-dir" in rest, rest
 
 assert os.environ.get("DSH_PERMISSION_MODE") == "workspace-write", os.environ
+assert "POLYCLAVE_MCP_TOKEN" not in os.environ, os.environ
 assert os.environ.get("DSH_HOME", "").endswith("isolated-homes/dsh"), os.environ
 assert stat.S_IMODE(os.stat(patch_path).st_mode) == 0o600
 
@@ -1352,7 +1353,7 @@ receipt = rpc("submit_result", {"run_id": run_id, "branch": branch, "sha": sha, 
 assert receipt["result"]["isError"] is False, receipt
 
 print(json.dumps({"type": "text", "text": "staged ok"}), flush=True)
-print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": "completed", "text": "staged ok"}), flush=True)
+print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": {"kind": "completed"}, "text": "staged ok"}), flush=True)
 "#;
     std::fs::write(&fake_dsh, script).unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1443,4 +1444,54 @@ print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": "com
         .next()
         .is_none());
     assert!(f._temp.path().join("state/isolated-homes/dsh").is_dir());
+}
+
+/// A turn that fails during finalization must not leave the token-bearing
+/// `dsh` overlay behind: `execute`'s error arm removes the turn files, so the
+/// secret does not have to wait for the next recovery pass.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_turn_that_fails_during_finalization_leaves_no_dsh_overlay() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = fixture().await;
+    let fake_dsh = f._temp.path().join("overlay-cleanup-dsh");
+    std::fs::write(&fake_dsh, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.runner = f.runner.clone().with_dsh(fake_dsh);
+
+    // A directory where the release marker belongs makes `release_present` fail
+    // after the Worker command (and its overlay) already exists.
+    std::fs::create_dir_all(f._temp.path().join("state/tmp/turn-1.released")).unwrap();
+
+    let mut req = f.request.clone();
+    req.vendor = polyclave_proto::Vendor::Dsh;
+    req.model = None;
+    req.instructions = "edit allowed.txt".into();
+    let (admitted, _) = f.manager.accept(req).unwrap();
+    let job = f
+        .runner
+        .schedule(&admitted.id, TurnMode::Start, "edit allowed.txt".into())
+        .unwrap();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || job.join().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        outcome.is_err(),
+        "the turn must fail on invalid release evidence: {outcome:?}"
+    );
+
+    let leftovers: Vec<String> = std::fs::read_dir(f._temp.path().join("state/tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("dsh-patch-turn-") || name.starts_with("mcp-turn-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a failed turn left its turn files behind: {leftovers:?}"
+    );
 }

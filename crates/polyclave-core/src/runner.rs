@@ -350,6 +350,9 @@ impl TurnRunner {
                 }
                 Err(err) => {
                     let _ = self.revoke(turn);
+                    // The turn never settles, so its token-bearing overlay and
+                    // marker must not wait for the next recovery pass.
+                    let _ = self.remove_turn_files(turn);
                     let rid = work.run.id.clone();
                     let aid = work.attempt.id;
                     let _ = self.runs.store.write(move |db| {
@@ -826,27 +829,8 @@ pub(crate) fn reported_worker_error(line: &str) -> Option<String> {
         }
         "error" => v.get("message")?.as_str()?,
         "turn.failed" => v.get("error")?.get("message")?.as_str()?,
-        "final"
-            if v.get("is_error").and_then(|e| e.as_bool()) == Some(true)
-                || v.get("ok").and_then(|e| e.as_bool()) == Some(false)
-                || v.get("reason").and_then(|r| r.as_str()).is_some_and(|r| {
-                    let lower = r.trim().to_ascii_lowercase();
-                    matches!(
-                        lower.as_str(),
-                        "error"
-                            | "failed"
-                            | "failure"
-                            | "aborted"
-                            | "cancelled"
-                            | "canceled"
-                            | "timeout"
-                            | "interrupted"
-                    ) || lower.starts_with("error")
-                        || lower.ends_with("_error")
-                        || lower.ends_with("_failed")
-                }) =>
-        {
-            v.get("text")?.as_str()?
+        "final" if !polyclave_adapters::dsh_final_completed(&v) => {
+            polyclave_adapters::dsh_final_failure_text(&v)?
         }
         _ => return None,
     };
@@ -966,14 +950,20 @@ mod tests {
             reported_worker_error(codex_failed).as_deref(),
             Some("usage limit reached")
         );
-        let dsh_final_err =
-            r#"{"type":"final","sessionId":"s1","reason":"error","text":"dsh provider timeout"}"#;
+        // `dsh` reports the terminal reason as an object with a `kind`.
+        let dsh_final_err = r#"{"type":"final","sessionId":"s1","reason":{"kind":"error","error":{"code":"provider_timeout","message":"dsh provider timeout"}},"text":"ignored detail"}"#;
         assert_eq!(
             reported_worker_error(dsh_final_err).as_deref(),
             Some("dsh provider timeout")
         );
+        let dsh_final_null =
+            r#"{"type":"final","sessionId":"s1","reason":null,"text":"no terminal end"}"#;
+        assert_eq!(
+            reported_worker_error(dsh_final_null).as_deref(),
+            Some("no terminal end")
+        );
         let dsh_final_ok =
-            r#"{"type":"final","sessionId":"s1","reason":"completed","text":"finished"}"#;
+            r#"{"type":"final","sessionId":"s1","reason":{"kind":"completed"},"text":"finished"}"#;
         assert_eq!(reported_worker_error(dsh_final_ok), None);
         assert_eq!(reported_worker_error("not json"), None);
     }

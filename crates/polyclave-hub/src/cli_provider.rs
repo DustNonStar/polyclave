@@ -464,11 +464,9 @@ impl CliTransport for SupervisedCli {
             )
             .map_err(|_| Error::NotStarted)?;
         } else if self.vendor == Vendor::Dsh {
-            let model = (!claim.model.trim().is_empty() && claim.model.trim() != "default")
-                .then_some(claim.model.trim());
             let yaml = polyclave_adapters::render_dsh_patch_yaml(
                 Some((&self.mcp_url, claim.turn_credential())),
-                model,
+                polyclave_adapters::dsh_model_override(Some(&claim.model)),
             )
             .map_err(|_| Error::Profile)?;
             polyclave_os::write_private_file(&config, yaml.as_bytes())
@@ -503,9 +501,11 @@ impl CliTransport for SupervisedCli {
                 env.push(("POLYCLAVE_MCP_TOKEN".into(), claim.turn_credential().into()));
             }
             Vendor::Dsh => {
+                // `dsh` reads the token from the overlay's Authorization header;
+                // leaving it out of the environment keeps it away from the tools
+                // a Hub turn can run.
                 env.push(("DSH_HOME".into(), self.home.clone().into_os_string()));
                 env.push(("DSH_PERMISSION_MODE".into(), "read-only".into()));
-                env.push(("POLYCLAVE_MCP_TOKEN".into(), claim.turn_credential().into()));
             }
         }
         let (system_prompt, prompt_text) = format_prompt(
@@ -571,6 +571,9 @@ impl CliTransport for SupervisedCli {
             }
         });
         let mut result = HubReply::default();
+        // A turn is complete only when the vendor reported a successful terminal
+        // event. `dsh` exits zero for an incomplete turn, so streamed text and the
+        // exit status together never prove success.
         let mut done = false;
         let mut refused_thread = false;
         let mut saw_activity = false;
