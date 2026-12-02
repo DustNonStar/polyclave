@@ -1049,3 +1049,68 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
     srv.abort();
     hub.close().await;
 }
+
+#[test]
+fn lead_tool_list_sets_mcp_annotations() {
+    let tools = crate::lead_mcp_tools::lead_tool_list();
+    let arr = tools.as_array().expect("lead_tool_list must return array");
+    assert_eq!(arr.len(), 11);
+
+    let read_only = [
+        "list_sessions",
+        "list_tickets",
+        "get_run",
+        "wait_runs",
+        "get_pr_gate",
+    ];
+    let orchestration = [
+        "create_ticket",
+        "extend_ticket",
+        "dispatch_run",
+        "resolve_run",
+        "open_pr_gate",
+    ];
+
+    for tool in arr {
+        let name = tool["name"].as_str().expect("tool name");
+        let ann = tool["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name} missing annotations object"));
+        if read_only.contains(&name) {
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(true),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+        } else if orchestration.contains(&name) {
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+        } else if name == "approve_pr_gate" {
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(true),
+                "{name}"
+            );
+        } else {
+            panic!("unexpected tool in lead_tool_list: {name}");
+        }
+    }
+}

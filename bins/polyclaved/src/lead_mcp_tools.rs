@@ -31,6 +31,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "list_sessions",
             "description": "List Polyclave Hub sessions and registered repositories from the local daemon.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -40,6 +46,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "list_tickets",
             "description": "List Tickets from the local Polyclave daemon.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -49,6 +61,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "create_ticket",
             "description": "Create a Ticket on a Hub session by recording a non-dispatching basis message (never interrupting an active Hub turn) and creating the Ticket with explicit allowed_paths.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "title", "goal", "allowed_paths"],
@@ -88,6 +106,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "extend_ticket",
             "description": "Extend an existing Ticket's max_runs budget.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["ticket_id", "add_runs"],
@@ -100,6 +124,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "dispatch_run",
             "description": "Dispatch a Polyclave Worker Run under an active Ticket.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["hub_session_id", "ticket_id", "vendor", "repo_cwd", "base_branch", "instructions"],
@@ -119,6 +149,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "get_run",
             "description": "Fetch a single Run's status, commit summary, and evidence.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
@@ -130,6 +166,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "wait_runs",
             "description": "Wait until every listed Run leaves pending/running (or timeout_secs elapses).",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["run_ids"],
@@ -157,6 +199,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "resolve_run",
             "description": "Resolve a needs_review or interrupted Run (accept, fail, or allow_retry).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id", "decision", "note"],
@@ -171,6 +219,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "open_pr_gate",
             "description": "Open a PR Gate for a verified Run (host derives branch, title, and risk from the Run; intentionally exposes only review-routing overrides).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
@@ -200,6 +254,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "get_pr_gate",
             "description": "Fetch a PR Gate's status, reviews, and optionally its bounded diff.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["gate_id"],
@@ -212,6 +272,12 @@ pub(crate) fn lead_tool_list() -> Value {
         {
             "name": "approve_pr_gate",
             "description": "Approve a PR Gate awaiting human approval for an exact 40-hex commit SHA.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "required": ["gate_id", "expected_sha"],
