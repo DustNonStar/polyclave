@@ -24,6 +24,7 @@ pub fn agy_acp_worker(ctx: &WorkerContext<'_>, bridge: &Path) -> Result<WorkerCo
         resume: ctx.thread.map(str::to_owned),
         mcp_url: Some(ctx.mcp_url.to_owned()),
         permission_policy: crate::acp::PermissionPolicy::Worker,
+        strict_resume: false,
     };
     let mut env = base_environment();
     // `--gemini-dir` is what keeps the user's global MCP servers out (verified

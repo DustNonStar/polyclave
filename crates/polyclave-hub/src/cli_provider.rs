@@ -531,6 +531,7 @@ impl SupervisedCli {
                 resume: conversation.native_thread.clone(),
                 mcp_url: Some(self.mcp_url.clone()),
                 permission_policy: polyclave_adapters::acp::PermissionPolicy::HostToolsOnly,
+                strict_resume: true,
             };
             (
                 self.supervisor.clone(),
@@ -618,12 +619,7 @@ impl CliTransport for SupervisedCli {
                 }
             }
         });
-        let mut result = HubReply::default();
-        let mut done = false;
-        let mut refused_thread = false;
-        let mut saw_activity = false;
-        let mut saw_stream_delta = false;
-        let mut size = 0usize;
+        let mut collector = CliOutputCollector::new(self.vendor);
         let started = Instant::now();
         loop {
             if self.stop.load(Ordering::Acquire) {
@@ -637,99 +633,170 @@ impl CliTransport for SupervisedCli {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            size += line.len();
-            if size > 4 * 1024 * 1024 {
-                return Err(Error::Limit);
-            }
-            if secrets.iter().any(|secret| line.contains(secret)) {
-                continue;
-            }
-            let mut is_assistant_line = false;
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if v["type"] == "error"
-                    && matches!(
-                        v["code"].as_str(),
-                        Some("session_not_found" | "thread_not_found")
-                    )
-                {
-                    refused_thread = true;
-                }
-                if v["type"] == "result" && v["is_error"] == true {
-                    let detail = format!("{} {} {}", v["result"], v["error"], v["errors"]);
-                    if is_missing_thread_text(&detail) {
-                        refused_thread = true;
-                    }
-                }
-                if v["type"] == "stream_event" {
-                    saw_stream_delta = true;
-                }
-                is_assistant_line = v["type"] == "assistant";
-                if matches!(
-                    v["type"].as_str(),
-                    Some("item.started" | "item.completed" | "assistant" | "stream_event")
-                ) {
-                    saw_activity = true;
-                }
-                if v["type"] == "result"
-                    && !v["is_error"].as_bool().unwrap_or(false)
-                    && result.text.is_empty()
-                {
-                    if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) {
-                        result.text.push_str(text);
-                        let _ = events.send(ProviderEvent::Text(text.to_owned()));
-                    }
-                }
-                if matches!(v["type"].as_str(), Some("result" | "turn.completed")) {
-                    if let Some(usage) = extract_cli_usage(&v) {
-                        result.usage = Some(usage);
-                    }
-                }
-            }
-            let event = match self.vendor {
-                Vendor::Codex => polyclave_adapters::parse_codex(&line),
-                Vendor::Claude => polyclave_adapters::parse_claude(&line),
-                Vendor::Agy => polyclave_adapters::parse_agy(&line),
-                Vendor::Dsh => polyclave_adapters::parse_dsh(&line),
-            };
-            match event {
-                Some(AgentEvent::Session { id }) => {
-                    if id.is_empty() || id.len() > 128 {
-                        return Err(Error::Protocol);
-                    }
-                    self.store
-                        .hub_record_handle(&claim.session, &claim.profile, claim.id, &id)
-                        .map_err(|_| Error::Store)?;
-                    result.native_thread = Some(id);
-                }
-                Some(AgentEvent::TextDelta { text }) => {
-                    if !(is_assistant_line && saw_stream_delta) {
-                        result.text.push_str(&text);
-                        let _ = events.send(ProviderEvent::Text(text));
-                    }
-                }
-                Some(AgentEvent::ReasoningDelta { text }) => {
-                    result.reasoning.push_str(&text);
-                    let _ = events.send(ProviderEvent::Reasoning(text));
-                }
-                Some(AgentEvent::Finished { success }) => done = success,
-                _ => (),
-            }
+            collector.push_line(&line, &secrets, &self.store, claim, &events)?;
         }
         drop(cleanup);
         let status = child.wait().map_err(|_| Error::Transport)?;
         let stderr_text = stderr_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
-        if is_missing_thread_text(&stderr_text) {
-            refused_thread = true;
+        collector.finish(
+            status,
+            &stderr_text,
+            &secrets,
+            claim,
+            conversation.native_thread.clone(),
+            &events,
+        )
+    }
+    fn terminal(&self, turn: i64) {
+        let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
+    }
+}
+const CLI_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct CliOutputCollector {
+    vendor: Vendor,
+    result: HubReply,
+    done: bool,
+    refused_thread: bool,
+    saw_activity: bool,
+    saw_stream_delta: bool,
+    size: usize,
+}
+
+impl CliOutputCollector {
+    fn new(vendor: Vendor) -> Self {
+        Self {
+            vendor,
+            result: HubReply::default(),
+            done: false,
+            refused_thread: false,
+            saw_activity: false,
+            saw_stream_delta: false,
+            size: 0,
         }
-        if status != 0 || !done {
-            if refused_thread && !saw_activity && result.native_thread.is_none() {
+    }
+
+    fn push_line(
+        &mut self,
+        line: &str,
+        secrets: &[String],
+        store: &Store,
+        claim: &HubTurn,
+        events: &broadcast::Sender<ProviderEvent>,
+    ) -> Result<()> {
+        self.size += line.len();
+        if self.size > 4 * 1024 * 1024 {
+            return Err(Error::Limit);
+        }
+        if secrets.iter().any(|secret| line.contains(secret)) {
+            return Ok(());
+        }
+        let mut is_assistant_line = false;
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if v["type"] == "error"
+                && matches!(
+                    v["code"].as_str(),
+                    Some("session_not_found" | "thread_not_found")
+                )
+            {
+                self.refused_thread = true;
+            }
+            if v["type"] == "result" && v["is_error"] == true {
+                let detail = format!("{} {} {}", v["result"], v["error"], v["errors"]);
+                if is_missing_thread_text(&detail) {
+                    self.refused_thread = true;
+                }
+            }
+            if v["event"] == "result"
+                && v["result"]["status"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+            {
+                let code = v["result"]["code"].as_str();
+                if matches!(code, Some("session_not_found" | "thread_not_found")) {
+                    self.refused_thread = true;
+                }
+            }
+            if v["type"] == "stream_event" {
+                self.saw_stream_delta = true;
+            }
+            is_assistant_line = v["type"] == "assistant";
+            if matches!(
+                v["type"].as_str(),
+                Some("item.started" | "item.completed" | "assistant" | "stream_event")
+            ) {
+                self.saw_activity = true;
+            }
+            if v["type"] == "result"
+                && !v["is_error"].as_bool().unwrap_or(false)
+                && self.result.text.is_empty()
+            {
+                if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) {
+                    self.result.text.push_str(text);
+                    let _ = events.send(ProviderEvent::Text(text.to_owned()));
+                }
+            }
+            if matches!(v["type"].as_str(), Some("result" | "turn.completed")) {
+                if let Some(usage) = extract_cli_usage(&v) {
+                    self.result.usage = Some(usage);
+                }
+            }
+        }
+        let event = match self.vendor {
+            Vendor::Codex => polyclave_adapters::parse_codex(line),
+            Vendor::Claude => polyclave_adapters::parse_claude(line),
+            Vendor::Agy => polyclave_adapters::parse_agy(line),
+            Vendor::Dsh => polyclave_adapters::parse_dsh(line),
+        };
+        match event {
+            Some(AgentEvent::Session { id }) => {
+                if id.is_empty() || id.len() > 128 {
+                    return Err(Error::Protocol);
+                }
+                store
+                    .hub_record_handle(&claim.session, &claim.profile, claim.id, &id)
+                    .map_err(|_| Error::Store)?;
+                self.result.native_thread = Some(id);
+            }
+            Some(AgentEvent::TextDelta { text }) => {
+                self.saw_activity = true;
+                if !(is_assistant_line && self.saw_stream_delta) {
+                    self.result.text.push_str(&text);
+                    let _ = events.send(ProviderEvent::Text(text));
+                }
+            }
+            Some(AgentEvent::ReasoningDelta { text }) => {
+                self.saw_activity = true;
+                self.result.reasoning.push_str(&text);
+                let _ = events.send(ProviderEvent::Reasoning(text));
+            }
+            Some(AgentEvent::Finished { success }) => self.done = success,
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        status: i32,
+        stderr_text: &str,
+        secrets: &[String],
+        claim: &HubTurn,
+        fallback_thread: Option<String>,
+        events: &broadcast::Sender<ProviderEvent>,
+    ) -> Result<HubReply> {
+        if self.vendor != Vendor::Agy && is_missing_thread_text(stderr_text) {
+            self.refused_thread = true;
+        }
+        if status != 0 || !self.done {
+            if self.refused_thread && !self.saw_activity && self.result.native_thread.is_none() {
                 return Err(Error::MissingThread);
             }
             if !stderr_text.trim().is_empty() {
-                let mut sanitized = stderr_text.clone();
-                for secret in &secrets {
+                let mut sanitized = stderr_text.to_owned();
+                for secret in secrets {
                     sanitized = sanitized.replace(secret, "[redacted]");
                 }
                 let end = sanitized.floor_char_boundary(sanitized.len().min(512));
@@ -741,17 +808,13 @@ impl CliTransport for SupervisedCli {
             }
             return Err(Error::Transport);
         }
-        if result.native_thread.is_none() {
-            result.native_thread = conversation.native_thread.clone();
+        if self.result.native_thread.is_none() {
+            self.result.native_thread = fallback_thread;
         }
         let _ = events.send(ProviderEvent::Finished);
-        Ok(result)
-    }
-    fn terminal(&self, turn: i64) {
-        let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
+        Ok(self.result)
     }
 }
-const CLI_TIMEOUT: Duration = Duration::from_secs(600);
 
 struct ChildGuard(Option<polyclave_os::Supervised>);
 impl ChildGuard {
@@ -822,6 +885,7 @@ fn is_missing_thread_text(text: &str) -> bool {
         "session_not_found",
         "thread not found",
         "session not found",
+        "unknown session",
         "no conversation found",
         "could not find session",
         "unknown thread",
@@ -1113,6 +1177,7 @@ mod tests {
             opts.permission_policy,
             polyclave_adapters::acp::PermissionPolicy::HostToolsOnly
         );
+        assert!(opts.strict_resume);
         assert!(launch.spec.args.iter().all(|a| {
             let s = a.to_string_lossy();
             s != "-p" && s != "--settings" && s != "--agent" && !s.contains(claim.turn_credential())
@@ -1161,6 +1226,7 @@ mod tests {
             default_opts.permission_policy,
             polyclave_adapters::acp::PermissionPolicy::HostToolsOnly
         );
+        assert!(default_opts.strict_resume);
     }
 }
 
@@ -1422,5 +1488,246 @@ mod ledger_tests {
             .history
             .iter()
             .any(|m| m.content.contains("interrupted")));
+    }
+
+    #[cfg(unix)]
+    struct AgyBridgeTestTransport {
+        inner: SupervisedCli,
+        launches: Mutex<Vec<(Option<String>, bool, String)>>,
+    }
+
+    #[cfg(unix)]
+    impl CliTransport for AgyBridgeTestTransport {
+        fn execute(
+            &self,
+            claim: &HubTurn,
+            conversation: &Conversation,
+            events: broadcast::Sender<ProviderEvent>,
+        ) -> Result<HubReply> {
+            let launch = self.inner.prepare_launch(claim, conversation)?;
+            let opts = polyclave_adapters::acp::parse_bridge_args(&launch.spec.args[1..])
+                .ok_or(Error::Protocol)?;
+            self.launches.lock().unwrap().push((
+                opts.resume.clone(),
+                opts.strict_resume,
+                launch.prompt_text.clone(),
+            ));
+            self.inner
+                .store
+                .hub_authorize(claim.id, None)
+                .map_err(|_| Error::NotStarted)?;
+            let mut out = Vec::new();
+            let code = polyclave_adapters::acp::run_bridge(
+                &opts,
+                &launch.prompt_text,
+                Some(claim.turn_credential()),
+                &mut out,
+            );
+            let mut collector = CliOutputCollector::new(Vendor::Agy);
+            for line in String::from_utf8_lossy(&out).lines() {
+                collector.push_line(line, &launch.secrets, &self.inner.store, claim, &events)?;
+            }
+            collector.finish(
+                code,
+                "",
+                &launch.secrets,
+                claim,
+                conversation.native_thread.clone(),
+                &events,
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    fn agy_cli_fixture(script: &str) -> (tempfile::TempDir, Store, Arc<AgyBridgeTestTransport>) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let scratch = dir.path().join("scratch");
+        let home = dir.path().join("isolated-homes/agy");
+        let tmp = dir.path().join("tmp");
+        for path in [&repo, &scratch, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let agy = dir.path().join("fake-agy");
+        std::fs::write(&agy, script).unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = Store::open(dir.path().join("agy-hub.db")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('agy-cli','Antigravity CLI','agy_cli','[\"default\"]','now');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,rolling_summary,created_at)
+                     VALUES('s','Hub','hub',?1,'agy-cli','default','project summary','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let transport = Arc::new(AgyBridgeTestTransport {
+            inner: SupervisedCli {
+                store: store.clone(),
+                vendor: Vendor::Agy,
+                supervisor: dir.path().join("polyclaved"),
+                executable: agy,
+                home,
+                scratch,
+                tmp,
+                mcp_url: "http://127.0.0.1:4310/mcp".into(),
+                manager: false,
+                stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+            launches: Mutex::new(Vec::new()),
+        });
+        (dir, store, transport)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_hub_propagates_transient_and_auth_session_load_errors_without_fallback() {
+        for (req_id, rpc_code, rpc_message) in [
+            ("auth-fail", -32001, "authentication expired"),
+            ("transient-fail", -32603, "503 service unavailable"),
+        ] {
+            let log_name = format!("log-{req_id}.jsonl");
+            let dir_holder = tempfile::tempdir().unwrap();
+            let log = dir_holder.path().join(&log_name);
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(m) + "\n")
+    method = m.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "agy-thread-1"}}}})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": m["id"], "error": {{"code": {rpc_code}, "message": {rpc_message:?}}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "agy-thread-1", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "reply-1"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"stopReason": "end_turn"}}}})
+"#
+            );
+            let (_dir, s, transport) = agy_cli_fixture(&script);
+            let p = CliHubProvider::new(s.clone(), transport.clone());
+            s.hub_enqueue("s", "turn-1", "remember context alpha")
+                .unwrap();
+            execute(&p, claim(&s));
+
+            std::fs::write(&log, "").unwrap();
+            s.hub_enqueue("s", req_id, "follow up").unwrap();
+            let (tx, _) = broadcast::channel(8);
+            let err = p.reply(claim(&s), "system", &[], tx).unwrap_err();
+            assert!(matches!(err, Error::Transport), "{req_id}: {err:?}");
+
+            let calls: Vec<Value> = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(calls.iter().any(|m| m["method"] == "session/load"));
+            assert!(
+                !calls.iter().any(|m| m["method"] == "session/new"),
+                "{req_id}: session/load error must not fall back to session/new"
+            );
+            assert!(
+                !calls.iter().any(|m| m["method"] == "session/prompt"),
+                "{req_id}: session/load error must not run session/prompt"
+            );
+            assert_eq!(transport.launches.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_hub_missing_session_load_rebuilds_full_history_on_fresh_session() {
+        let dir_holder = tempfile::tempdir().unwrap();
+        let log = dir_holder.path().join("log.jsonl");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+next_id = 0
+for line in sys.stdin:
+    m = json.loads(line)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(m) + "\n")
+    method = m.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        # Inspect log count to pick session id deterministically across processes.
+        with open(LOG) as f:
+            new_count = sum(1 for l in f if '"session/new"' in l)
+        sid = f"agy-thread-{{new_count}}"
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": sid}}}})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": m["id"], "error": {{"code": -32000, "message": "unknown session"}}}})
+    elif method == "session/prompt":
+        text = "reply-1" if m["params"]["sessionId"] == "agy-thread-1" else "reply-2"
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": m["params"]["sessionId"], "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": text}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"stopReason": "end_turn"}}}})
+"#
+        );
+        let (_dir, s, transport) = agy_cli_fixture(&script);
+        let p = CliHubProvider::new(s.clone(), transport.clone());
+        s.hub_enqueue("s", "turn-1", "remember context alpha")
+            .unwrap();
+        execute(&p, claim(&s));
+
+        s.hub_enqueue("s", "turn-2", "follow up after loss")
+            .unwrap();
+        let (tx, _) = broadcast::channel(8);
+        let reply = p.reply(claim(&s), "system", &[], tx).unwrap();
+        assert_eq!(reply.native_thread.as_deref(), Some("agy-thread-2"));
+        assert_eq!(reply.text, "reply-2");
+
+        let launches = transport.launches.lock().unwrap();
+        assert_eq!(launches.len(), 3);
+        assert_eq!(launches[1].0.as_deref(), Some("agy-thread-1"));
+        assert!(launches[1].1);
+        assert_eq!(launches[2].0, None);
+        assert!(launches[2].2.contains("project summary"));
+        assert!(launches[2].2.contains("remember context alpha"));
+        assert!(launches[2].2.contains("reply-1"));
+        assert!(launches[2].2.contains("follow up after loss"));
+
+        // Verify the failed session/load invocation never called session/new itself.
+        let calls: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let load_idx = calls
+            .iter()
+            .position(|m| m["method"] == "session/load")
+            .unwrap();
+        assert_eq!(
+            calls[load_idx + 1]["method"],
+            "initialize",
+            "failed strict session/load must exit and let Hub rebuild before session/new"
+        );
+        assert_eq!(
+            s.hub_messages("s")
+                .unwrap()
+                .iter()
+                .filter(|m| m.text == "follow up after loss")
+                .count(),
+            1
+        );
     }
 }

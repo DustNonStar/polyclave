@@ -215,6 +215,73 @@ impl std::io::Write for AgyBridgeSink {
     }
 }
 
+const AGY_REVIEW_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct CancelBridgeOnDrop(polyclave_adapters::acp::BridgeCancel);
+
+impl Drop for CancelBridgeOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn run_agy_one_shot(
+    executable: PathBuf,
+    isolated_home: PathBuf,
+    workdir: PathBuf,
+    model: String,
+    prompt: String,
+    events: broadcast::Sender<ProviderEvent>,
+    timeout: Duration,
+) -> HubResult<HubReply> {
+    let cancel = polyclave_adapters::acp::BridgeCancel::new();
+    let _cancel_guard = CancelBridgeOnDrop(cancel.clone());
+    let cancel_for_task = cancel.clone();
+    let (text, reasoning, code) = spawn_blocking(move || {
+        let resolved =
+            polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
+        let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
+        let opts = polyclave_adapters::acp::BridgeOptions {
+            agy: resolved,
+            gemini_dir: isolated_home,
+            cwd: workdir,
+            add_dirs: Vec::new(),
+            model: (!model.trim().is_empty() && model.trim() != "default")
+                .then(|| model.trim().to_owned()),
+            resume: None,
+            mcp_url: None,
+            permission_policy: polyclave_adapters::acp::PermissionPolicy::DenyAll,
+            strict_resume: false,
+        };
+        let mut sink = AgyBridgeSink::new(events.clone());
+        let code = polyclave_adapters::acp::run_bridge_with_control(
+            &opts,
+            &prompt,
+            None,
+            &mut sink,
+            polyclave_adapters::acp::BridgeControl {
+                timeout: Some(timeout),
+                cancel: Some(cancel_for_task),
+            },
+        );
+        sink.finish();
+        let _ = events.send(ProviderEvent::Finished);
+        Ok::<_, Error>((sink.text, sink.reasoning, code))
+    })
+    .await
+    .map_err(|_| Error::Transport)??;
+    if code != 0 {
+        return Err(Error::Transport);
+    }
+    Ok(HubReply {
+        text,
+        reasoning,
+        calls: Vec::new(),
+        usage: None,
+        native_thread: None,
+    })
+}
+
 struct OneShotCliModelProvider {
     vendor: Vendor,
     executable: PathBuf,
@@ -276,31 +343,24 @@ impl HubModelProvider for OneShotCliModelProvider {
             }
             let model = request.model.clone();
             let reasoning_effort = request.reasoning_effort;
+            if vendor == Vendor::Agy {
+                return run_agy_one_shot(
+                    executable,
+                    isolated_home,
+                    workdir,
+                    model,
+                    prompt,
+                    events,
+                    AGY_REVIEW_TIMEOUT,
+                )
+                .await;
+            }
             let (text, reasoning, success) = spawn_blocking(move || {
                 use std::io::{BufRead, BufReader, Write};
                 use std::process::{Command, Stdio};
 
                 let resolved =
                     polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
-                if vendor == Vendor::Agy {
-                    let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
-                    let opts = polyclave_adapters::acp::BridgeOptions {
-                        agy: resolved,
-                        gemini_dir: isolated_home,
-                        cwd: workdir,
-                        add_dirs: Vec::new(),
-                        model: (!model.trim().is_empty() && model.trim() != "default")
-                            .then(|| model.trim().to_owned()),
-                        resume: None,
-                        mcp_url: None,
-                        permission_policy: polyclave_adapters::acp::PermissionPolicy::DenyAll,
-                    };
-                    let mut sink = AgyBridgeSink::new(events.clone());
-                    let code = polyclave_adapters::acp::run_bridge(&opts, &prompt, None, &mut sink);
-                    sink.finish();
-                    let _ = events.send(ProviderEvent::Finished);
-                    return Ok((sink.text, sink.reasoning, code == 0));
-                }
                 let args = one_shot_cli_args(vendor, &model, reasoning_effort)?;
                 let mut cmd = Command::new(&resolved);
                 cmd.current_dir(&workdir)
@@ -353,13 +413,8 @@ impl HubModelProvider for OneShotCliModelProvider {
             })
             .await
             .map_err(|_| Error::NotStarted)??;
-            if !success {
-                if text.trim().is_empty() {
-                    return Err(Error::NotStarted);
-                }
-                if vendor == Vendor::Agy {
-                    return Err(Error::Transport);
-                }
+            if !success && text.trim().is_empty() {
+                return Err(Error::NotStarted);
             }
             Ok(HubReply {
                 text,
@@ -2818,7 +2873,7 @@ for line in sys.stdin:
         prompt_id = m["id"]
         send({"jsonrpc": "2.0", "id": 11, "method": "session/request_permission", "params": {
             "options": [{"kind": "allow_once", "optionId": "allow"}],
-            "toolCall": {"toolCallId": "h1", "kind": "other", "title": "mcp_host_read_repo_file"}
+            "toolCall": {"toolCallId": "h1", "kind": "other", "title": "read_repo_file", "_meta": {"mcpServer": "host"}}
         }})
     elif m.get("id") == 11:
         send({"jsonrpc": "2.0", "id": 12, "method": "session/request_permission", "params": {
@@ -2968,5 +3023,126 @@ for line in sys.stdin:
             )
             .await
             .is_err());
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agy_one_shot_reviewer_times_out_and_cancels_stalled_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("worktree");
+        let pid_file = dir.path().join("stalled.pid");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        let fake_agy = dir.path().join("fake-stalled-agy");
+        let script = format!("#!/usr/bin/env python3\nimport json, os, signal, sys, threading\nPID_FILE = {pid_file:?}\n")
+            + r#"signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "stalled-1"}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        tmp = PID_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(str(os.getpid()))
+        os.replace(tmp, PID_FILE)
+        threading.Event().wait()
+"#;
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let isolated_home = polyclave_adapters::prepare_isolated_home(&state, Vendor::Agy).unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let started = std::time::Instant::now();
+        let timed_out = run_agy_one_shot(
+            fake_agy.clone(),
+            isolated_home,
+            work.clone(),
+            "default".into(),
+            "review".into(),
+            tx,
+            Duration::from_millis(250),
+        )
+        .await;
+        assert!(matches!(timed_out, Err(Error::Transport)), "{timed_out:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!pid_is_alive(pid), "timed-out child {pid} must be reaped");
+
+        std::fs::remove_file(&pid_file).unwrap();
+        let provider = Arc::new(
+            OneShotCliModelProvider::from_vendor_with_executable(
+                Vendor::Agy,
+                Some(&fake_agy),
+                &state,
+                &work,
+            )
+            .unwrap(),
+        );
+        let provider_task = {
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                let (tx, _) = broadcast::channel(16);
+                provider
+                    .complete(
+                        HubRequest {
+                            model: "default".into(),
+                            reasoning_effort: None,
+                            messages: vec![ChatMessage::text(Role::User, "review")],
+                            tools: Vec::new(),
+                        },
+                        tx,
+                    )
+                    .await
+            })
+        };
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() {
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "stalled fake agy never reached session/prompt"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        provider_task.abort();
+        let _ = provider_task.await;
+
+        let reap_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while pid_is_alive(pid) {
+            assert!(
+                std::time::Instant::now() < reap_deadline,
+                "aborted reviewer child {pid} was not killed and reaped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }

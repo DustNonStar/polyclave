@@ -22,12 +22,19 @@ use std::{
     ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    process::{Child, Command, Stdio},
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 /// The first argument that selects the bridge inside `polyclaved`.
 pub const AGY_ACP_BRIDGE_ARG: &str = "__agy-acp-bridge";
+const REDACTED: &str = "[REDACTED]";
+const SESSION_NOT_FOUND_CODE: &str = "session_not_found";
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Permission policy for `session/request_permission` requests from `agy acp`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +81,7 @@ pub struct BridgeOptions {
     pub resume: Option<String>,
     pub mcp_url: Option<String>,
     pub permission_policy: PermissionPolicy,
+    pub strict_resume: bool,
 }
 
 /// Parses the bridge arguments that follow [`AGY_ACP_BRIDGE_ARG`].
@@ -81,8 +89,13 @@ pub fn parse_bridge_args(args: &[OsString]) -> Option<BridgeOptions> {
     let mut opts = BridgeOptions::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
+        let flag_str = flag.to_str()?;
+        if flag_str == "--strict-resume" {
+            opts.strict_resume = true;
+            continue;
+        }
         let value = it.next()?;
-        match flag.to_str()? {
+        match flag_str {
             "--agy" => opts.agy = PathBuf::from(value),
             "--gemini-dir" => opts.gemini_dir = PathBuf::from(value),
             "--cwd" => opts.cwd = PathBuf::from(value),
@@ -134,6 +147,9 @@ pub fn bridge_args(opts: &BridgeOptions) -> Vec<OsString> {
         "--permission-policy",
         opts.permission_policy.as_str().into(),
     );
+    if opts.strict_resume {
+        args.push("--strict-resume".into());
+    }
     args
 }
 
@@ -157,68 +173,155 @@ pub fn translate_update(update: &Value) -> Option<Value> {
     }
 }
 
+fn optional_object(v: Option<&Value>) -> Option<Option<&serde_json::Map<String, Value>>> {
+    match v {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Object(map)) => Some(Some(map)),
+        Some(_) => None,
+    }
+}
+
+fn is_valid_tool_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn strip_host_mcp_tool_prefix(name: &str) -> Option<&str> {
+    name.strip_prefix("mcp__host__")
+        .or_else(|| name.strip_prefix("mcp_host_"))
+        .filter(|t| is_valid_tool_ident(t))
+}
+
+fn has_mcp_prefix(name: &str) -> bool {
+    name.get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("mcp_"))
+}
+
 /// Checks whether a `session/request_permission` payload unambiguously identifies
-/// a tool belonging to the `host` MCP server. Fails closed on missing or
-/// ambiguous payloads, or when `toolCall.kind` indicates a built-in tool.
+/// a tool belonging to the `host` MCP server. Fails closed on missing,
+/// conflicting, or ambiguous payloads, or when `toolCall.kind != "other"`.
 pub fn is_host_mcp_tool_call(params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
         return false;
     };
-    if let Some(kind) = tool_call.get("kind").and_then(Value::as_str) {
-        if kind != "other" {
-            return false;
-        }
+    if tool_call.get("kind").and_then(Value::as_str) != Some("other") {
+        return false;
     }
-    let meta = tool_call.get("_meta").and_then(Value::as_object);
-    let server_candidates = [
-        meta.and_then(|m| m.get("mcpServer")),
-        meta.and_then(|m| m.get("serverName")),
-        meta.and_then(|m| m.get("server")),
-        meta.and_then(|m| m.get("mcp"))
-            .and_then(|v| v.get("server")),
-        meta.and_then(|m| m.get("mcp"))
-            .and_then(|v| v.get("serverName")),
-        tool_call.get("mcpServer"),
-        tool_call.get("serverName"),
-        params.get("_meta").and_then(|v| v.get("mcpServer")),
-        params.get("_meta").and_then(|v| v.get("serverName")),
-    ];
-    for candidate in server_candidates.into_iter().flatten() {
-        if let Some(server) = candidate.as_str() {
-            return server == "host";
-        }
-    }
-    let tool_name_candidates = [
-        tool_call.get("toolName"),
-        tool_call.get("name"),
-        meta.and_then(|m| m.get("toolName")),
-        meta.and_then(|m| m.get("name")),
-        meta.and_then(|m| m.get("claudeCode"))
-            .and_then(|v| v.get("toolName")),
-    ];
-    for candidate in tool_name_candidates.into_iter().flatten() {
-        if let Some(name) = candidate.as_str() {
-            return is_host_mcp_tool_name(name);
-        }
-    }
-    tool_call
-        .get("title")
-        .and_then(Value::as_str)
-        .and_then(|title| title.trim().split([' ', '(', ':']).next())
-        .is_some_and(is_host_mcp_tool_name)
-}
-
-fn is_host_mcp_tool_name(name: &str) -> bool {
-    let Some(tool) = name
-        .strip_prefix("mcp_host_")
-        .or_else(|| name.strip_prefix("mcp__host__"))
+    let Some(tc_meta) = optional_object(tool_call.get("_meta")) else {
+        return false;
+    };
+    let Some(params_meta) = optional_object(params.get("_meta")) else {
+        return false;
+    };
+    let Some(tc_mcp) = optional_object(tc_meta.and_then(|m| m.get("mcp"))) else {
+        return false;
+    };
+    let Some(params_mcp) = optional_object(params_meta.and_then(|m| m.get("mcp"))) else {
+        return false;
+    };
+    let Some(tc_claude_code) = optional_object(tc_meta.and_then(|m| m.get("claudeCode"))) else {
+        return false;
+    };
+    let Some(params_claude_code) = optional_object(params_meta.and_then(|m| m.get("claudeCode")))
     else {
         return false;
     };
-    !tool.is_empty()
-        && tool
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+
+    let server_candidates = [
+        tc_meta.and_then(|m| m.get("mcpServer")),
+        tc_meta.and_then(|m| m.get("serverName")),
+        tc_meta.and_then(|m| m.get("server")),
+        tc_mcp.and_then(|m| m.get("server")),
+        tc_mcp.and_then(|m| m.get("serverName")),
+        tool_call.get("mcpServer"),
+        tool_call.get("serverName"),
+        tool_call.get("server"),
+        params_meta.and_then(|m| m.get("mcpServer")),
+        params_meta.and_then(|m| m.get("serverName")),
+        params_meta.and_then(|m| m.get("server")),
+        params_mcp.and_then(|m| m.get("server")),
+        params_mcp.and_then(|m| m.get("serverName")),
+        params.get("mcpServer"),
+        params.get("serverName"),
+        params.get("server"),
+    ];
+    let mut saw_host_server = false;
+    for candidate in server_candidates.into_iter().flatten() {
+        if candidate.is_null() {
+            continue;
+        }
+        match candidate.as_str() {
+            Some("host") => saw_host_server = true,
+            _ => return false,
+        }
+    }
+
+    let tool_name_candidates = [
+        tool_call.get("toolName"),
+        tool_call.get("name"),
+        tc_meta.and_then(|m| m.get("toolName")),
+        tc_meta.and_then(|m| m.get("name")),
+        tc_claude_code.and_then(|m| m.get("toolName")),
+        tc_mcp.and_then(|m| m.get("toolName")),
+        tc_mcp.and_then(|m| m.get("name")),
+        tc_mcp.and_then(|m| m.get("tool")),
+        params_meta.and_then(|m| m.get("toolName")),
+        params_meta.and_then(|m| m.get("name")),
+        params_claude_code.and_then(|m| m.get("toolName")),
+        params_mcp.and_then(|m| m.get("toolName")),
+        params_mcp.and_then(|m| m.get("name")),
+        params_mcp.and_then(|m| m.get("tool")),
+    ];
+    let mut saw_host_prefixed_tool = false;
+    let mut canonical_tool: Option<&str> = None;
+    for candidate in tool_name_candidates.into_iter().flatten() {
+        if candidate.is_null() {
+            continue;
+        }
+        let Some(name) = candidate.as_str() else {
+            return false;
+        };
+        let bare = if let Some(bare) = strip_host_mcp_tool_prefix(name) {
+            saw_host_prefixed_tool = true;
+            bare
+        } else if has_mcp_prefix(name) {
+            return false;
+        } else if is_valid_tool_ident(name) {
+            if !saw_host_server {
+                return false;
+            }
+            name
+        } else {
+            return false;
+        };
+        if let Some(prev) = canonical_tool {
+            if prev != bare {
+                return false;
+            }
+        } else {
+            canonical_tool = Some(bare);
+        }
+    }
+
+    if !(saw_host_server || saw_host_prefixed_tool) {
+        return false;
+    }
+
+    if let Some(title_val) = tool_call.get("title") {
+        if !title_val.is_null() {
+            let Some(title) = title_val.as_str() else {
+                return false;
+            };
+            if let Some(tok) = title.trim().split([' ', '(', ':']).next() {
+                if has_mcp_prefix(tok) && strip_host_mcp_tool_prefix(tok).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn allow_once_or_cancel(params: &Value) -> Value {
@@ -253,27 +356,241 @@ pub fn permission_answer(params: &Value) -> Value {
     permission_answer_with_policy(params, PermissionPolicy::Worker)
 }
 
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    child: Option<Child>,
+}
+
+/// Cooperative cancellation handle for a running ACP bridge subprocess.
+#[derive(Clone, Default)]
+pub struct BridgeCancel(Arc<Mutex<CancelState>>);
+
+impl BridgeCancel {
+    /// Creates a fresh cancellation handle.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks the bridge cancelled and kills the active child process if running.
+    pub fn cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.cancelled = true;
+        if let Some(child) = state.child.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Returns whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    fn register_child(&self, mut child: Child) -> Result<(), BridgeError> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            drop(state);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BridgeError::Other("agy acp cancelled".to_owned()));
+        }
+        state.child = Some(child);
+        Ok(())
+    }
+
+    fn take_and_reap(&self) {
+        let child = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.child.take()
+        };
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Bounds and cancellation controls for [`run_bridge_with_control`].
+#[derive(Clone, Default)]
+pub struct BridgeControl {
+    pub timeout: Option<Duration>,
+    pub cancel: Option<BridgeCancel>,
+}
+
+enum BridgeError {
+    Rpc {
+        method: String,
+        code: Option<i64>,
+        message: String,
+        data: Option<String>,
+    },
+    MissingSession(String),
+    Other(String),
+}
+
+impl BridgeError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Rpc {
+                method, message, ..
+            } => format!("{method}: {message}"),
+            Self::MissingSession(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn redact_text(input: &str, token: Option<&str>) -> String {
+    let Some(secret) = token.filter(|t| !t.is_empty()) else {
+        return input.to_owned();
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(secret) {
+        out.push_str(&rest[..idx]);
+        out.push_str(REDACTED);
+        rest = &rest[idx + secret.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn longest_prefix_suffix(text: &str, secret: &str) -> usize {
+    let max_len = text.len().min(secret.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if secret.is_char_boundary(len) && text.ends_with(&secret[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+struct StreamRedactor {
+    secret: Option<String>,
+    pending: String,
+}
+
+impl StreamRedactor {
+    fn new(token: Option<&str>) -> Self {
+        Self {
+            secret: token.filter(|t| !t.is_empty()).map(str::to_owned),
+            pending: String::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &str) -> String {
+        let Some(secret) = self.secret.as_deref() else {
+            return chunk.to_owned();
+        };
+        self.pending.push_str(chunk);
+        let mut ready = String::new();
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = self.pending[search_from..].find(secret) {
+            let match_start = search_from + rel_idx;
+            ready.push_str(&self.pending[search_from..match_start]);
+            ready.push_str(REDACTED);
+            search_from = match_start + secret.len();
+        }
+        if search_from > 0 {
+            self.pending.drain(..search_from);
+        }
+        let hold = longest_prefix_suffix(&self.pending, secret);
+        let flush_end = self.pending.len() - hold;
+        if flush_end > 0 {
+            ready.push_str(&self.pending[..flush_end]);
+            self.pending.drain(..flush_end);
+        }
+        ready
+    }
+
+    fn flush(&mut self) -> String {
+        let Some(secret) = self.secret.as_deref() else {
+            return std::mem::take(&mut self.pending);
+        };
+        let tail = std::mem::take(&mut self.pending);
+        redact_text(&tail, Some(secret))
+    }
+}
+
+fn is_missing_session_rpc_error(code: Option<i64>, message: &str, data: Option<&str>) -> bool {
+    let mut combined = message.to_ascii_lowercase();
+    if let Some(extra) = data {
+        combined.push(' ');
+        combined.push_str(&extra.to_ascii_lowercase());
+    }
+    const NEEDLES: &[&str] = &[
+        "session_not_found",
+        "session not found",
+        "unknown session",
+        "thread_not_found",
+        "thread not found",
+        "unknown thread",
+        "no conversation found",
+        "could not find session",
+        "session does not exist",
+        "conversation not found",
+    ];
+    if NEEDLES.iter().any(|needle| combined.contains(needle)) {
+        return true;
+    }
+    if code == Some(-32002) {
+        return combined.contains("session")
+            || combined.contains("thread")
+            || combined.contains("conversation")
+            || message.trim().eq_ignore_ascii_case("resource not found");
+    }
+    false
+}
+
 struct Session {
-    child: Child,
-    stdin: ChildStdin,
+    stdin_tx: Option<Sender<String>>,
     lines: Receiver<String>,
     next_id: u64,
     permission_policy: PermissionPolicy,
+    token: Option<String>,
+    text_redactor: StreamRedactor,
+    thought_redactor: StreamRedactor,
+    cancel: BridgeCancel,
+    deadline: Option<Instant>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stdin_tx.take();
+        self.cancel.take_and_reap();
+    }
 }
 
 impl Session {
-    fn send(&mut self, message: &Value) -> Result<(), String> {
+    fn check_bounds(&self, method: &str) -> Result<(), BridgeError> {
+        if self.cancel.is_cancelled() {
+            return Err(BridgeError::Other("agy acp cancelled".to_owned()));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(BridgeError::Other(format!(
+                "agy acp timed out during {method}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, message: &Value) -> Result<(), BridgeError> {
         let mut line = message.to_string();
         line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| self.stdin.flush())
-            .map_err(|_| "agy acp closed its input".to_owned())
+        let Some(tx) = self.stdin_tx.as_ref() else {
+            return Err(BridgeError::Other("agy acp closed its input".to_owned()));
+        };
+        tx.send(line)
+            .map_err(|_| BridgeError::Other("agy acp closed its input".to_owned()))
     }
 
     /// Sends a request and serves the agent's own requests and updates until
     /// the matching response arrives.
-    fn call(&mut self, method: &str, params: Value, out: &mut impl Write) -> Result<Value, String> {
+    fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        out: &mut impl Write,
+    ) -> Result<Value, BridgeError> {
         self.call_with(method, params, out, true)
     }
 
@@ -286,23 +603,71 @@ impl Session {
         params: Value,
         out: &mut impl Write,
         print_updates: bool,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, BridgeError> {
+        self.check_bounds(method)?;
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         loop {
-            let line = self
-                .lines
-                .recv()
-                .map_err(|_| format!("agy acp exited during {method}"))?;
+            self.check_bounds(method)?;
+            let wait = match self.deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(BridgeError::Other(format!(
+                            "agy acp timed out during {method}"
+                        )));
+                    }
+                    deadline.saturating_duration_since(now).min(POLL_INTERVAL)
+                }
+                None => POLL_INTERVAL,
+            };
+            let line = match self.lines.recv_timeout(wait) {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.check_bounds(method)?;
+                    return Err(BridgeError::Other(format!(
+                        "agy acp exited during {method}"
+                    )));
+                }
+            };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             match (message.get("id"), message["method"].as_str()) {
                 (Some(got), None) if got.as_u64() == Some(id) => {
                     if let Some(error) = message.get("error") {
-                        let text = error["message"].as_str().unwrap_or("request failed");
-                        return Err(format!("{method}: {text}"));
+                        let code = error.get("code").and_then(Value::as_i64);
+                        let text = error["message"]
+                            .as_str()
+                            .unwrap_or("request failed")
+                            .to_owned();
+                        let data = error.get("data").map(Value::to_string);
+                        return Err(BridgeError::Rpc {
+                            method: method.to_owned(),
+                            code,
+                            message: text,
+                            data,
+                        });
+                    }
+                    if print_updates {
+                        let text_tail = self.text_redactor.flush();
+                        if !text_tail.is_empty() {
+                            emit(
+                                out,
+                                &json!({"event": "text", "text": text_tail}),
+                                self.token.as_deref(),
+                            );
+                        }
+                        let thought_tail = self.thought_redactor.flush();
+                        if !thought_tail.is_empty() {
+                            emit(
+                                out,
+                                &json!({"event": "thought", "text": thought_tail}),
+                                self.token.as_deref(),
+                            );
+                        }
                     }
                     return Ok(message["result"].clone());
                 }
@@ -315,8 +680,32 @@ impl Session {
                     self.send(&reply)?;
                 }
                 (None, Some("session/update")) if print_updates => {
-                    if let Some(event) = translate_update(&message["params"]["update"]) {
-                        emit(out, &event);
+                    let update = &message["params"]["update"];
+                    if let Some(text) = update["content"]["text"].as_str().filter(|t| !t.is_empty())
+                    {
+                        match update["sessionUpdate"].as_str() {
+                            Some("agent_message_chunk") => {
+                                let clean = self.text_redactor.push(text);
+                                if !clean.is_empty() {
+                                    emit(
+                                        out,
+                                        &json!({"event": "text", "text": clean}),
+                                        self.token.as_deref(),
+                                    );
+                                }
+                            }
+                            Some("agent_thought_chunk") => {
+                                let clean = self.thought_redactor.push(text);
+                                if !clean.is_empty() {
+                                    emit(
+                                        out,
+                                        &json!({"event": "thought", "text": clean}),
+                                        self.token.as_deref(),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 _ => {}
@@ -325,21 +714,46 @@ impl Session {
     }
 }
 
-fn emit(out: &mut impl Write, event: &Value) {
-    let _ = writeln!(out, "{event}");
+fn emit(out: &mut impl Write, event: &Value, token: Option<&str>) {
+    let serialized = redact_text(&event.to_string(), token);
+    let _ = writeln!(out, "{serialized}");
     let _ = out.flush();
 }
 
-fn finish(out: &mut impl Write, error: Option<&str>) -> i32 {
+fn finish(
+    out: &mut impl Write,
+    error: Option<&str>,
+    error_code: Option<&str>,
+    token: Option<&str>,
+) -> i32 {
     let result = match error {
         None => json!({"status": "SUCCESS"}),
-        Some(message) => json!({"status": "ERROR", "error": message}),
+        Some(message) => {
+            let clean = redact_text(message, token);
+            match error_code {
+                Some(code) => json!({"status": "ERROR", "code": code, "error": clean}),
+                None => json!({"status": "ERROR", "error": clean}),
+            }
+        }
     };
-    emit(out, &json!({"event": "result", "result": result}));
+    emit(out, &json!({"event": "result", "result": result}), token);
     i32::from(error.is_some())
 }
 
-fn spawn(opts: &BridgeOptions) -> Result<Session, String> {
+fn spawn_with_control(
+    opts: &BridgeOptions,
+    token: Option<&str>,
+    cancel: BridgeCancel,
+    deadline: Option<Instant>,
+) -> Result<Session, BridgeError> {
+    if cancel.is_cancelled() {
+        return Err(BridgeError::Other("agy acp cancelled".to_owned()));
+    }
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(BridgeError::Other(
+            "agy acp timed out before start".to_owned(),
+        ));
+    }
     let mut command = Command::new(&opts.agy);
     command
         .arg("acp")
@@ -358,9 +772,26 @@ fn spawn(opts: &BridgeOptions) -> Result<Session, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|_| "could not start agy acp".to_owned())?;
-    let stdin = child.stdin.take().ok_or("agy acp has no input")?;
-    let stdout = child.stdout.take().ok_or("agy acp has no output")?;
+        .map_err(|_| BridgeError::Other("could not start agy acp".to_owned()))?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BridgeError::Other("agy acp has no input".to_owned()));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(BridgeError::Other("agy acp has no output".to_owned()));
+    };
+    cancel.register_child(child)?;
+    let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        while let Ok(line) = stdin_rx.recv() {
+            if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
+                break;
+            }
+        }
+    });
     let (tx, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -377,94 +808,128 @@ fn spawn(opts: &BridgeOptions) -> Result<Session, String> {
             opts.permission_policy
         };
     Ok(Session {
-        child,
-        stdin,
+        stdin_tx: Some(stdin_tx),
         lines,
         next_id: 0,
         permission_policy: effective_policy,
+        token: token.filter(|t| !t.is_empty()).map(str::to_owned),
+        text_redactor: StreamRedactor::new(token),
+        thought_redactor: StreamRedactor::new(token),
+        cancel,
+        deadline,
     })
 }
 
-fn drive(
+fn drive_with_control(
     opts: &BridgeOptions,
     prompt: &str,
     token: Option<&str>,
     out: &mut impl Write,
-) -> Result<(), String> {
+    control: BridgeControl,
+) -> Result<(), BridgeError> {
     let mcp = match (opts.mcp_url.as_deref(), token.filter(|t| !t.is_empty())) {
         (Some(url), Some(tok)) => host_mcp_servers(url, tok),
-        (Some(_), None) => return Err("the host MCP token is missing".to_owned()),
+        (Some(_), None) => {
+            return Err(BridgeError::Other(
+                "the host MCP token is missing".to_owned(),
+            ));
+        }
         (None, _) => json!([]),
     };
-    let mut session = spawn(opts)?;
-    let result = (|| {
+    let cancel = control.cancel.unwrap_or_default();
+    let deadline = control.timeout.map(|duration| {
+        Instant::now()
+            .checked_add(duration)
+            .unwrap_or_else(Instant::now)
+    });
+    let mut session = spawn_with_control(opts, token, cancel, deadline)?;
+    session.call(
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        out,
+    )?;
+    let cwd = opts.cwd.to_string_lossy().into_owned();
+    let loaded = match &opts.resume {
+        Some(id) => match session.call_with(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": mcp}),
+            out,
+            false,
+        ) {
+            Ok(_) => Some(id.clone()),
+            Err(BridgeError::Rpc {
+                code,
+                message,
+                data,
+                ..
+            }) if is_missing_session_rpc_error(code, &message, data.as_deref()) => {
+                if opts.strict_resume {
+                    return Err(BridgeError::MissingSession(format!(
+                        "session/load: {message}"
+                    )));
+                }
+                None
+            }
+            Err(err) => return Err(err),
+        },
+        None => None,
+    };
+    let id = match loaded {
+        Some(id) => id,
+        None => session.call("session/new", json!({"cwd": cwd, "mcpServers": mcp}), out)?
+            ["sessionId"]
+            .as_str()
+            .ok_or_else(|| BridgeError::Other("session/new returned no session id".to_owned()))?
+            .to_owned(),
+    };
+    emit(
+        out,
+        &json!({"event": "init", "conversation_id": redact_text(&id, token)}),
+        token,
+    );
+    if let Some(model) = &opts.model {
         session.call(
-            "initialize",
-            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+            "session/set_model",
+            json!({"sessionId": id, "modelId": model}),
             out,
         )?;
-        let cwd = opts.cwd.to_string_lossy().into_owned();
-        let loaded = match &opts.resume {
-            Some(id) => session
-                .call_with(
-                    "session/load",
-                    json!({"sessionId": id, "cwd": cwd, "mcpServers": mcp}),
-                    out,
-                    false,
-                )
-                .ok()
-                .map(|_| id.clone()),
-            None => None,
-        };
-        let id = match loaded {
-            Some(id) => id,
-            None => session.call("session/new", json!({"cwd": cwd, "mcpServers": mcp}), out)?
-                ["sessionId"]
-                .as_str()
-                .ok_or("session/new returned no session id")?
-                .to_owned(),
-        };
-        emit(out, &json!({"event": "init", "conversation_id": id}));
-        if let Some(model) = &opts.model {
-            session.call(
-                "session/set_model",
-                json!({"sessionId": id, "modelId": model}),
-                out,
-            )?;
-        }
-        let done = session.call(
-            "session/prompt",
-            json!({"sessionId": id, "prompt": [{"type": "text", "text": prompt}]}),
-            out,
-        )?;
-        match done["stopReason"].as_str() {
-            Some("end_turn") => Ok(()),
-            Some(other) => Err(format!("agy stopped: {other}")),
-            None => Err("agy returned no stop reason".to_owned()),
-        }
-    })();
-    let _ = session.child.kill();
-    let _ = session.child.wait();
-    result
+    }
+    let done = session.call(
+        "session/prompt",
+        json!({"sessionId": id, "prompt": [{"type": "text", "text": prompt}]}),
+        out,
+    )?;
+    match done["stopReason"].as_str() {
+        Some("end_turn") => Ok(()),
+        Some(other) => Err(BridgeError::Other(format!("agy stopped: {other}"))),
+        None => Err(BridgeError::Other("agy returned no stop reason".to_owned())),
+    }
 }
 
 /// Entry point for `polyclaved __agy-acp-bridge ...`; returns the exit code.
 pub fn agy_acp_bridge_main(args: &[OsString]) -> i32 {
     let mut out = std::io::stdout();
     let Some(opts) = parse_bridge_args(args) else {
-        return finish(&mut out, Some("invalid agy bridge arguments"));
+        return finish(&mut out, Some("invalid agy bridge arguments"), None, None);
     };
     let token = if opts.mcp_url.is_some() {
         match std::env::var("POLYCLAVE_MCP_TOKEN") {
             Ok(t) if !t.is_empty() => Some(t),
-            _ => return finish(&mut out, Some("the host MCP token is missing")),
+            _ => {
+                return finish(&mut out, Some("the host MCP token is missing"), None, None);
+            }
         }
     } else {
         None
     };
     let mut prompt = String::new();
     if std::io::stdin().read_to_string(&mut prompt).is_err() || prompt.trim().is_empty() {
-        return finish(&mut out, Some("the prompt is missing"));
+        return finish(
+            &mut out,
+            Some("the prompt is missing"),
+            None,
+            token.as_deref(),
+        );
     }
     run_bridge(&opts, &prompt, token.as_deref(), &mut out)
 }
@@ -477,15 +942,26 @@ pub fn run_bridge(
     token: Option<&str>,
     out: &mut impl Write,
 ) -> i32 {
-    match drive(opts, prompt, token, out) {
-        Ok(()) => finish(out, None),
-        // An agent error message could echo the request that carried the token.
-        Err(message) => {
-            let sanitized = match token.filter(|t| !t.is_empty()) {
-                Some(tok) => message.replace(tok, "[REDACTED]"),
-                None => message,
-            };
-            finish(out, Some(&sanitized))
+    run_bridge_with_control(opts, prompt, token, out, BridgeControl::default())
+}
+
+/// Runs one turn through `agy acp` with timeout and cooperative cancellation
+/// controls; returns the exit code.
+pub fn run_bridge_with_control(
+    opts: &BridgeOptions,
+    prompt: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    control: BridgeControl,
+) -> i32 {
+    match drive_with_control(opts, prompt, token, out, control) {
+        Ok(()) => finish(out, None, None, token),
+        Err(BridgeError::MissingSession(message)) => {
+            finish(out, Some(&message), Some(SESSION_NOT_FOUND_CODE), token)
+        }
+        Err(err) => {
+            let message = err.into_message();
+            finish(out, Some(&message), None, token)
         }
     }
 }

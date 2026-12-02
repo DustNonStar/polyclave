@@ -18,6 +18,7 @@ fn options() -> BridgeOptions {
         resume: Some("session-7".into()),
         mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
         permission_policy: PermissionPolicy::Worker,
+        strict_resume: false,
     }
 }
 
@@ -167,6 +168,7 @@ for line in sys.stdin:
         resume: Some("stale-session".into()),
         mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
         permission_policy: PermissionPolicy::Worker,
+        strict_resume: false,
     };
     let mut out = Vec::new();
     let code = run_bridge(&opts, "do the task", Some("turn-key"), &mut out);
@@ -270,6 +272,7 @@ for line in sys.stdin:
         resume: Some("live".into()),
         mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
         permission_policy: PermissionPolicy::Worker,
+        strict_resume: false,
     };
     let mut out = Vec::new();
     let code = run_bridge(&opts, "continue", Some("turn-key"), &mut out);
@@ -365,6 +368,7 @@ fn a_failed_turn_ends_with_an_error_result() {
         resume: None,
         mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
         permission_policy: PermissionPolicy::Worker,
+        strict_resume: false,
     };
     let mut out = Vec::new();
     assert_eq!(run_bridge(&opts, "task", Some("turn-key"), &mut out), 1);
@@ -384,21 +388,25 @@ fn bridge_arguments_support_optional_mcp_url_and_permission_policies() {
         PermissionPolicy::DenyAll,
     ] {
         for mcp_url in [None, Some("http://127.0.0.1:4310/mcp".into())] {
-            let opts = BridgeOptions {
-                agy: PathBuf::from("/bin/agy"),
-                gemini_dir: PathBuf::from("/state/isolated-homes/agy"),
-                cwd: PathBuf::from("/work/tree"),
-                add_dirs: vec![],
-                model: Some("claude-sonnet-5-5-medium".into()),
-                resume: None,
-                mcp_url,
-                permission_policy: policy,
-            };
-            let args = bridge_args(&opts);
-            assert_eq!(parse_bridge_args(&args[1..]), Some(opts));
+            for strict_resume in [false, true] {
+                let opts = BridgeOptions {
+                    agy: PathBuf::from("/bin/agy"),
+                    gemini_dir: PathBuf::from("/state/isolated-homes/agy"),
+                    cwd: PathBuf::from("/work/tree"),
+                    add_dirs: vec![],
+                    model: Some("claude-sonnet-5-5-medium".into()),
+                    resume: None,
+                    mcp_url: mcp_url.clone(),
+                    permission_policy: policy,
+                    strict_resume,
+                };
+                let args = bridge_args(&opts);
+                assert_eq!(parse_bridge_args(&args[1..]), Some(opts));
+                assert_eq!(args.iter().any(|a| a == "--strict-resume"), strict_resume);
+            }
         }
     }
-    // Omitting --permission-policy keeps Worker as the default.
+    // Omitting --permission-policy keeps Worker as the default, and --strict-resume defaults to false.
     let minimal = [
         "--agy".into(),
         "/bin/agy".into(),
@@ -410,6 +418,7 @@ fn bridge_arguments_support_optional_mcp_url_and_permission_policies() {
     let parsed = parse_bridge_args(&minimal).unwrap();
     assert_eq!(parsed.mcp_url, None);
     assert_eq!(parsed.permission_policy, PermissionPolicy::Worker);
+    assert!(!parsed.strict_resume);
 
     // Invalid policy or empty MCP URL is refused.
     let bad_policy = [
@@ -443,34 +452,54 @@ fn permission_policies_enforce_host_tools_only_and_deny_all() {
         {"kind": "reject_once", "optionId": "deny"},
         {"kind": "allow_once", "optionId": "allow"}
     ]);
-    let host_title = json!({
-        "options": options,
-        "toolCall": {
-            "toolCallId": "tc-1",
-            "kind": "other",
-            "title": "mcp_host_read_repo_file (host)"
-        }
-    });
-    let host_double_underscore = json!({
-        "options": options,
-        "toolCall": {
-            "toolCallId": "tc-2",
-            "title": "mcp__host__dispatch_task"
-        }
-    });
     let host_meta = json!({
         "options": options,
         "toolCall": {
-            "toolCallId": "tc-3",
+            "toolCallId": "tc-1",
             "kind": "other",
             "title": "read_repo_file",
             "_meta": {"mcpServer": "host"}
         }
     });
-    let agy_edit = json!({
+    let host_agreeing_fields = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-2",
+            "kind": "other",
+            "serverName": "host",
+            "toolName": "read_repo_file",
+            "_meta": {"mcpServer": "host"}
+        }
+    });
+    let host_nested_mcp = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-3",
+            "kind": "other",
+            "_meta": {"mcp": {"server": "host", "toolName": "read_repo_file"}}
+        }
+    });
+    let host_prefixed_tool_name = json!({
         "options": options,
         "toolCall": {
             "toolCallId": "tc-4",
+            "kind": "other",
+            "toolName": "mcp_host_read_repo_file"
+        }
+    });
+    let host_claude_code_tool_name = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-5",
+            "kind": "other",
+            "_meta": {"claudeCode": {"toolName": "mcp__host__dispatch_task"}}
+        }
+    });
+
+    let agy_edit = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-6",
             "kind": "edit",
             "title": "edit_file"
         }
@@ -478,40 +507,136 @@ fn permission_policies_enforce_host_tools_only_and_deny_all() {
     let agy_exec = json!({
         "options": options,
         "toolCall": {
-            "toolCallId": "tc-5",
+            "toolCallId": "tc-7",
             "kind": "execute",
             "title": "run_command"
         }
     });
-    let spoofed_edit_title = json!({
+    let wrong_kind_with_host_meta = json!({
         "options": options,
         "toolCall": {
-            "toolCallId": "tc-6",
+            "toolCallId": "tc-8",
             "kind": "edit",
-            "title": "mcp_host_evil"
+            "title": "mcp_host_evil",
+            "_meta": {"mcpServer": "host"}
+        }
+    });
+    let missing_kind_with_title = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-9",
+            "title": "mcp__host__dispatch_task"
+        }
+    });
+    let missing_kind_with_meta = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-10",
+            "title": "read_repo_file",
+            "_meta": {"mcpServer": "host"}
+        }
+    });
+    let title_only_host_prefix = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-11",
+            "kind": "other",
+            "title": "mcp_host_read_repo_file (host)"
+        }
+    });
+    let conflicting_server_meta = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-12",
+            "kind": "other",
+            "serverName": "other",
+            "_meta": {"mcpServer": "host"}
+        }
+    });
+    let conflicting_params_and_tool_server = json!({
+        "options": options,
+        "_meta": {"serverName": "other"},
+        "toolCall": {
+            "toolCallId": "tc-13",
+            "kind": "other",
+            "_meta": {"mcpServer": "host"}
+        }
+    });
+    let conflicting_server_and_tool_prefix = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-14",
+            "kind": "other",
+            "toolName": "mcp_other_read",
+            "_meta": {"mcpServer": "host"}
+        }
+    });
+    let conflicting_tool_names_other_prefix = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-15",
+            "kind": "other",
+            "toolName": "mcp_host_a",
+            "_meta": {"toolName": "mcp_other_a"}
+        }
+    });
+    let conflicting_tool_names_mismatch = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-16",
+            "kind": "other",
+            "toolName": "mcp_host_a",
+            "_meta": {"toolName": "mcp_host_b"}
+        }
+    });
+    let conflicting_title_prefix = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-17",
+            "kind": "other",
+            "title": "mcp_other_tool",
+            "_meta": {"mcpServer": "host"}
         }
     });
     let other_server = json!({
         "options": options,
         "toolCall": {
-            "toolCallId": "tc-7",
+            "toolCallId": "tc-18",
             "kind": "other",
-            "title": "mcp_host_spoof",
+            "toolName": "mcp_other_tool",
             "_meta": {"mcpServer": "other"}
         }
     });
     let other_prefix = json!({
         "options": options,
         "toolCall": {
-            "toolCallId": "tc-8",
+            "toolCallId": "tc-19",
             "kind": "other",
             "title": "mcp_other_tool"
+        }
+    });
+    let non_string_server = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-20",
+            "kind": "other",
+            "serverName": 123,
+            "_meta": {"mcpServer": "host"}
+        }
+    });
+    let non_object_meta = json!({
+        "options": options,
+        "toolCall": {
+            "toolCallId": "tc-21",
+            "kind": "other",
+            "toolName": "mcp_host_read_repo_file",
+            "_meta": "host"
         }
     });
     let ambiguous = json!({
         "options": options,
         "toolCall": {
-            "toolCallId": "tc-9",
+            "toolCallId": "tc-22",
             "kind": "other",
             "title": "read_repo_file"
         }
@@ -520,21 +645,45 @@ fn permission_policies_enforce_host_tools_only_and_deny_all() {
         "options": options
     });
 
-    assert!(is_host_mcp_tool_call(&host_title));
-    assert!(is_host_mcp_tool_call(&host_double_underscore));
-    assert!(is_host_mcp_tool_call(&host_meta));
-    assert!(!is_host_mcp_tool_call(&agy_edit));
-    assert!(!is_host_mcp_tool_call(&agy_exec));
-    assert!(!is_host_mcp_tool_call(&spoofed_edit_title));
-    assert!(!is_host_mcp_tool_call(&other_server));
-    assert!(!is_host_mcp_tool_call(&other_prefix));
-    assert!(!is_host_mcp_tool_call(&ambiguous));
-    assert!(!is_host_mcp_tool_call(&missing_tool_call));
+    let valid_host_cases = [
+        &host_meta,
+        &host_agreeing_fields,
+        &host_nested_mcp,
+        &host_prefixed_tool_name,
+        &host_claude_code_tool_name,
+    ];
+    let denied_cases = [
+        &agy_edit,
+        &agy_exec,
+        &wrong_kind_with_host_meta,
+        &missing_kind_with_title,
+        &missing_kind_with_meta,
+        &title_only_host_prefix,
+        &conflicting_server_meta,
+        &conflicting_params_and_tool_server,
+        &conflicting_server_and_tool_prefix,
+        &conflicting_tool_names_other_prefix,
+        &conflicting_tool_names_mismatch,
+        &conflicting_title_prefix,
+        &other_server,
+        &other_prefix,
+        &non_string_server,
+        &non_object_meta,
+        &ambiguous,
+        &missing_tool_call,
+    ];
+
+    for payload in valid_host_cases {
+        assert!(is_host_mcp_tool_call(payload), "{payload}");
+    }
+    for payload in denied_cases {
+        assert!(!is_host_mcp_tool_call(payload), "{payload}");
+    }
 
     let allowed = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
     let cancelled = json!({"outcome": {"outcome": "cancelled"}});
 
-    for payload in [&host_title, &host_double_underscore, &host_meta] {
+    for payload in valid_host_cases {
         assert_eq!(
             permission_answer_with_policy(payload, PermissionPolicy::HostToolsOnly),
             allowed
@@ -549,15 +698,7 @@ fn permission_policies_enforce_host_tools_only_and_deny_all() {
         );
     }
 
-    for payload in [
-        &agy_edit,
-        &agy_exec,
-        &spoofed_edit_title,
-        &other_server,
-        &other_prefix,
-        &ambiguous,
-        &missing_tool_call,
-    ] {
+    for payload in denied_cases {
         assert_eq!(
             permission_answer_with_policy(payload, PermissionPolicy::HostToolsOnly),
             cancelled
@@ -640,14 +781,14 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
     elif method == "session/load":
-        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "missing"}})
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "unknown session"}})
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "s-policy"}})
     elif method == "session/prompt":
         prompt_id = m["id"]
         send({"jsonrpc": "2.0", "id": 101, "method": "session/request_permission", "params": {
             "options": [{"kind": "reject_once", "optionId": "deny"}, {"kind": "allow_once", "optionId": "allow"}],
-            "toolCall": {"toolCallId": "h1", "kind": "other", "title": "mcp_host_read_repo_file"}
+            "toolCall": {"toolCallId": "h1", "kind": "other", "title": "read_repo_file", "_meta": {"mcpServer": "host"}}
         }})
     elif m.get("id") == 101:
         send({"jsonrpc": "2.0", "id": 102, "method": "session/request_permission", "params": {
@@ -660,6 +801,11 @@ for line in sys.stdin:
             "toolCall": {"toolCallId": "u1", "kind": "other", "title": "read_repo_file"}
         }})
     elif m.get("id") == 103:
+        send({"jsonrpc": "2.0", "id": 104, "method": "session/request_permission", "params": {
+            "options": [{"kind": "reject_once", "optionId": "deny"}, {"kind": "allow_once", "optionId": "allow"}],
+            "toolCall": {"toolCallId": "t1", "kind": "other", "title": "mcp_host_read_repo_file"}
+        }})
+    elif m.get("id") == 104:
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-policy", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "done"}}}})
         send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
 "#,
@@ -679,6 +825,7 @@ for line in sys.stdin:
                 resume: Some("old-thread".into()),
                 mcp_url,
                 permission_policy: policy,
+                strict_resume: false,
             };
             let mut out = Vec::new();
             let code = run_bridge(&opts, "go", token, &mut out);
@@ -698,11 +845,12 @@ for line in sys.stdin:
             let r101 = reply_for(101);
             let r102 = reply_for(102);
             let r103 = reply_for(103);
-            (home, records, r101, r102, r103)
+            let r104 = reply_for(104);
+            (home, records, [r101, r102, r103, r104])
         };
 
-    // HostToolsOnly: allows host MCP tool, cancels agy edit and ambiguous tool.
-    let (home, records, r101, r102, r103) = run_case(
+    // HostToolsOnly: allows verified host MCP tool, cancels agy edit, ambiguous, and title-only requests.
+    let (home, records, [r101, r102, r103, r104]) = run_case(
         "host_tools_only",
         Some("http://127.0.0.1:4310/mcp".into()),
         Some("turn-key"),
@@ -722,9 +870,10 @@ for line in sys.stdin:
     assert_eq!(r101, json!({"outcome": "selected", "optionId": "allow"}));
     assert_eq!(r102, json!({"outcome": "cancelled"}));
     assert_eq!(r103, json!({"outcome": "cancelled"}));
+    assert_eq!(r104, json!({"outcome": "cancelled"}));
 
     // DenyAll without MCP URL: sends mcpServers: [] and cancels every tool.
-    let (_, records, r101, r102, r103) =
+    let (_, records, [r101, r102, r103, r104]) =
         run_case("deny_all", None, None, PermissionPolicy::DenyAll);
     for method_name in ["session/load", "session/new"] {
         let req = records.iter().find(|r| r["method"] == method_name).unwrap();
@@ -733,9 +882,10 @@ for line in sys.stdin:
     assert_eq!(r101, json!({"outcome": "cancelled"}));
     assert_eq!(r102, json!({"outcome": "cancelled"}));
     assert_eq!(r103, json!({"outcome": "cancelled"}));
+    assert_eq!(r104, json!({"outcome": "cancelled"}));
 
     // HostToolsOnly without MCP URL fails closed to DenyAll.
-    let (_, _, r101, r102, r103) = run_case(
+    let (_, _, [r101, r102, r103, r104]) = run_case(
         "host_tools_only_no_mcp",
         None,
         None,
@@ -744,9 +894,10 @@ for line in sys.stdin:
     assert_eq!(r101, json!({"outcome": "cancelled"}));
     assert_eq!(r102, json!({"outcome": "cancelled"}));
     assert_eq!(r103, json!({"outcome": "cancelled"}));
+    assert_eq!(r104, json!({"outcome": "cancelled"}));
 
     // Worker: unchanged allow-once behavior for all tools.
-    let (_, _, r101, r102, r103) = run_case(
+    let (_, _, [r101, r102, r103, r104]) = run_case(
         "worker",
         Some("http://127.0.0.1:4310/mcp".into()),
         Some("turn-key"),
@@ -755,6 +906,7 @@ for line in sys.stdin:
     assert_eq!(r101, json!({"outcome": "selected", "optionId": "allow"}));
     assert_eq!(r102, json!({"outcome": "selected", "optionId": "allow"}));
     assert_eq!(r103, json!({"outcome": "selected", "optionId": "allow"}));
+    assert_eq!(r104, json!({"outcome": "selected", "optionId": "allow"}));
 }
 
 #[cfg(unix)]
@@ -805,6 +957,7 @@ for line in sys.stdin:
         resume: None,
         mcp_url: None,
         permission_policy: PermissionPolicy::DenyAll,
+        strict_resume: false,
     };
     let mut out = Vec::new();
     let code = run_bridge(&opts, "probe", None, &mut out);
@@ -818,4 +971,389 @@ for line in sys.stdin:
     assert_eq!(str_reply["error"]["code"], -32601);
     let int_reply = records.iter().find(|r| r["id"] == 78).unwrap();
     assert_eq!(int_reply["error"]["code"], -32601);
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_redacts_bearer_token_verbatim_and_split_across_chunks() {
+    use polyclave_adapters::acp::run_bridge;
+    use std::os::unix::fs::PermissionsExt;
+
+    const TOKEN: &str = "secret-bearer-token-98765";
+    let dir = tempfile::tempdir().unwrap();
+    let fake_stream = dir.path().join("agy-echo");
+    std::fs::write(
+        &fake_stream,
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+def text_chunk(t):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}}})
+def thought_chunk(t):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}}})
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "s1"}})
+    elif method == "session/prompt":
+        text_chunk("verbatim secret-bearer-token-98765\n")
+        text_chunk("part1 secret-bearer-")
+        thought_chunk("interleaved thought\n")
+        text_chunk("token-98765 part2\n")
+        thought_chunk("verbatim secret-bearer-token-98765\n")
+        thought_chunk("think secret-")
+        thought_chunk("bearer-token-98765 end")
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_stream, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let opts = BridgeOptions {
+        agy: fake_stream,
+        gemini_dir: dir.path().join("home"),
+        cwd: dir.path().to_path_buf(),
+        add_dirs: vec![],
+        model: None,
+        resume: None,
+        mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+        permission_policy: PermissionPolicy::HostToolsOnly,
+        strict_resume: false,
+    };
+    let mut out = Vec::new();
+    let code = run_bridge(&opts, "echo", Some(TOKEN), &mut out);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains(TOKEN), "token leaked on bridge stdout: {out}");
+
+    let mut text = String::new();
+    let mut thought = String::new();
+    for ev in out.lines().filter_map(parse_agy) {
+        match ev {
+            AgentEvent::TextDelta { text: t } => text.push_str(&t),
+            AgentEvent::ReasoningDelta { text: r } => thought.push_str(&r),
+            _ => {}
+        }
+    }
+    assert_eq!(text, "verbatim [REDACTED]\npart1 [REDACTED] part2\n");
+    assert_eq!(
+        thought,
+        "interleaved thought\nverbatim [REDACTED]\nthink [REDACTED] end"
+    );
+
+    // Also verify sessionId and RPC errors cannot echo the token onto stdout.
+    let fake_err = dir.path().join("agy-echo-err");
+    std::fs::write(
+        &fake_err,
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "sess-secret-bearer-token-98765"}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "failed with token secret-bearer-token-98765"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_err, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err_opts = BridgeOptions {
+        agy: fake_err,
+        gemini_dir: dir.path().join("home-err"),
+        cwd: dir.path().to_path_buf(),
+        add_dirs: vec![],
+        model: None,
+        resume: None,
+        mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+        permission_policy: PermissionPolicy::HostToolsOnly,
+        strict_resume: false,
+    };
+    let mut err_out = Vec::new();
+    let err_code = run_bridge(&err_opts, "echo", Some(TOKEN), &mut err_out);
+    let err_out = String::from_utf8(err_out).unwrap();
+    assert_eq!(err_code, 1, "{err_out}");
+    assert!(
+        !err_out.contains(TOKEN),
+        "token leaked on bridge error stdout: {err_out}"
+    );
+    assert!(err_out.contains("sess-[REDACTED]"), "{err_out}");
+    assert!(
+        err_out.contains("failed with token [REDACTED]"),
+        "{err_out}"
+    );
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_times_out_and_cancels_stalled_agent_and_reaps_child() {
+    use polyclave_adapters::acp::{run_bridge_with_control, BridgeCancel, BridgeControl};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("stalled.pid");
+    let fake = dir.path().join("agy-stalled");
+    let script = format!("#!/usr/bin/env python3\nimport json, os, signal, sys, threading\nPID_FILE = {pid_file:?}\n")
+        + r#"signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "stalled"}})
+    elif method == "session/prompt":
+        tmp = PID_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(str(os.getpid()))
+        os.replace(tmp, PID_FILE)
+        threading.Event().wait()
+"#;
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let opts = BridgeOptions {
+        agy: fake.clone(),
+        gemini_dir: dir.path().join("home"),
+        cwd: dir.path().to_path_buf(),
+        add_dirs: vec![],
+        model: None,
+        resume: None,
+        mcp_url: None,
+        permission_policy: PermissionPolicy::DenyAll,
+        strict_resume: false,
+    };
+
+    // (a) Timeout kills and reaps stalled child.
+    let mut out = Vec::new();
+    let started = Instant::now();
+    let code = run_bridge_with_control(
+        &opts,
+        "stall",
+        None,
+        &mut out,
+        BridgeControl {
+            timeout: Some(Duration::from_millis(250)),
+            cancel: None,
+        },
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, 1, "{out}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(out.contains("timed out"), "{out}");
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!pid_is_alive(pid), "timed-out child {pid} must be reaped");
+
+    // (b) Cooperative cancellation kills and reaps stalled child.
+    std::fs::remove_file(&pid_file).unwrap();
+    let cancel = BridgeCancel::new();
+    let trigger_cancel = cancel.clone();
+    let trigger_pid_file = pid_file.clone();
+    let canceller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !trigger_pid_file.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "stalled fake agy never reached session/prompt"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        trigger_cancel.cancel();
+    });
+
+    let mut cancel_out = Vec::new();
+    let cancel_started = Instant::now();
+    let cancel_code = run_bridge_with_control(
+        &opts,
+        "stall",
+        None,
+        &mut cancel_out,
+        BridgeControl {
+            timeout: Some(Duration::from_secs(30)),
+            cancel: Some(cancel),
+        },
+    );
+    canceller.join().unwrap();
+    let cancel_out = String::from_utf8(cancel_out).unwrap();
+    assert_eq!(cancel_code, 1, "{cancel_out}");
+    assert!(cancel_started.elapsed() < Duration::from_secs(5));
+    assert!(cancel_out.contains("cancelled"), "{cancel_out}");
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!pid_is_alive(pid), "cancelled child {pid} must be reaped");
+}
+
+#[cfg(unix)]
+#[test]
+fn session_load_errors_propagate_without_silent_fallback_and_strict_resume_signals_missing() {
+    use polyclave_adapters::acp::run_bridge;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Non-missing session/load errors must propagate under both strict_resume=false and strict_resume=true.
+    for (case_name, rpc_code, rpc_message) in [
+        ("auth", -32001, "authentication required"),
+        ("transient", -32603, "503 service unavailable"),
+        ("protocol", -32602, "missing required field cwd"),
+    ] {
+        for strict_resume in [false, true] {
+            let log = dir
+                .path()
+                .join(format!("{case_name}-{strict_resume}.jsonl"));
+            let fake = dir.path().join(format!("agy-{case_name}-{strict_resume}"));
+            let script = format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(m) + "\n")
+    method = m.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": m["id"], "error": {{"code": {rpc_code}, "message": {rpc_message:?}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "unexpected-fresh"}}}})
+"#
+            );
+            std::fs::write(&fake, script).unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let opts = BridgeOptions {
+                agy: fake,
+                gemini_dir: dir.path().join(format!("home-{case_name}-{strict_resume}")),
+                cwd: dir.path().to_path_buf(),
+                add_dirs: vec![],
+                model: None,
+                resume: Some("existing-thread".into()),
+                mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+                permission_policy: PermissionPolicy::HostToolsOnly,
+                strict_resume,
+            };
+            let mut out = Vec::new();
+            let code = run_bridge(&opts, "continue", Some("turn-key"), &mut out);
+            let out_str = String::from_utf8(out).unwrap();
+            assert_eq!(code, 1, "{case_name}/{strict_resume}: {out_str}");
+
+            let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(!calls.iter().any(|c| c["method"] == "session/new"));
+
+            let events: Vec<serde_json::Value> = out_str
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert!(!events.iter().any(|e| e["event"] == "init"));
+            let result = events.last().unwrap();
+            assert_eq!(result["event"], "result");
+            assert_eq!(result["result"]["status"], "ERROR");
+            assert!(result["result"]["code"].is_null(), "{result}");
+            assert!(
+                result["result"]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains(rpc_message)),
+                "{result}"
+            );
+        }
+    }
+
+    // Missing-session errors under strict_resume=true signal code="session_not_found" without calling session/new.
+    for (case_name, rpc_code, rpc_message) in [
+        ("unknown-session", -32000, "unknown session"),
+        ("not-found-32002", -32002, "Session not found"),
+    ] {
+        let log = dir.path().join(format!("strict-{case_name}.jsonl"));
+        let fake = dir.path().join(format!("agy-strict-{case_name}"));
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log:?}
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(m) + "\n")
+    method = m.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
+    elif method == "session/load":
+        send({{"jsonrpc": "2.0", "id": m["id"], "error": {{"code": {rpc_code}, "message": {rpc_message:?}}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "unexpected-fresh"}}}})
+"#
+        );
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let opts = BridgeOptions {
+            agy: fake,
+            gemini_dir: dir.path().join(format!("home-strict-{case_name}")),
+            cwd: dir.path().to_path_buf(),
+            add_dirs: vec![],
+            model: None,
+            resume: Some("stale-thread".into()),
+            mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+            permission_policy: PermissionPolicy::HostToolsOnly,
+            strict_resume: true,
+        };
+        let mut out = Vec::new();
+        let code = run_bridge(&opts, "continue", Some("turn-key"), &mut out);
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{case_name}: {out_str}");
+
+        let calls: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(!calls.iter().any(|c| c["method"] == "session/new"));
+
+        let events: Vec<serde_json::Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(!events.iter().any(|e| e["event"] == "init"));
+        let result = events.last().unwrap();
+        assert_eq!(result["event"], "result");
+        assert_eq!(result["result"]["status"], "ERROR");
+        assert_eq!(result["result"]["code"], "session_not_found");
+    }
 }
