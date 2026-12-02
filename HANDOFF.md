@@ -2432,3 +2432,17 @@ Not done: Task D live checks (`dsh` canary, R1 `done`, `dsh` PR Gate reviewer).
 
 Windows CI on `ae53554` (run 46780085547) failed in `dsh_worker_normalizes_blank_and_default_models_to_no_model_entry`: the new test's fake CLI had no `.cmd` name on Windows. The lead fixed the fixture (one test, added in this batch) in `test(dsh): use a .cmd fake cli on windows in the model normalization test`; macOS was green.
 Merge verdict (lead: Claude, 2026-12-01): ready to fast-forward after native CI on the fixed head; the user asked the lead to do the merge.
+
+## Batch 6A Task D — live checks (lead: Claude, 2026-12-01, in progress)
+
+Daemon: rebuilt from `main` `59960bd`, signed, restarted. Models (user): Workers `agy` / `gemini-4-hydrogen-medium`, reviews `claude` / `claude-sonnet-5-5` / `medium`. Fixtures under `/tmp/polyclave-hc/batch6a/`; scratch repository is the free-plan one used in batch 4 (Hub session `s4ecef88a`, now on the `agy-cli` profile).
+
+Results so far:
+- **agy ACP permission payload (Task A item left for Task D).** A real `agy acp` host MCP tool call arrives as `toolCall: {name: "mcp_host_<tool>", kind: "other", title: "Run mcp_host_<tool>"}` with no server identity fields. `is_host_mcp_tool_call` accepts it through the `mcp_host_` prefix. Verified with the real bridge (`polyclaved __agy-acp-bridge --permission-policy host_tools_only`) against a canary MCP server: the canary `tools/call` arrived, agy's own `write_file` (kind `edit`) was refused and no file was written, and the canary token appeared in neither stdout nor stderr.
+- **agy Hub session.** A Hub turn on `agy-cli` completed, but its reply was empty. Cause, reproduced on real agy: when any tool call is denied, agy ends the turn (`end_turn`) without sending message text, whether the client answers `cancelled` or `reject_once`. The Hub then stores an empty reply as a successful turn. Follow-up fix needed (detail).
+- **agy Hub model choice.** The `agy-cli` and `dsh-cli` profiles only list `default`, and there is no profile-edit API, so a Hub session cannot pick `gemini-4-hydrogen-medium`. Gap for batch 6B.
+- **agy Worker sandbox.** Run `r5899bbc6` (`done`, commit `bc35428` with only `taskd/inside.txt`) wrote `/tmp/polyclave-hc/batch6a/outside.txt` and `<worktree>/.git/sandbox-probe`. `agy --sandbox` does not confine the Worker. Direction item opened in `PLAN-ISSUES.md`.
+- **dsh Worker canary.** Run `r0055003b` failed with `MISSING_CREDENTIAL`: the isolated `DSH_HOME` cannot reach the DeepSeek key. Direction item opened in `PLAN-ISSUES.md`. The dsh R1 path, the dsh Hub and the dsh PR Gate reviewer are blocked on it.
+- **`polyclaved mcp-lead`.** Driven over stdio by a JSON-RPC client: `initialize`, `tools/list` (11 tools), `list_sessions`, `create_ticket` (`t04a12fd6`), `dispatch_run` (`rbb31ec4f`, agy Hydrogen medium), `wait_runs` returned `done` with SHA `308865f`; a bad `extend_ticket` returned `isError: true` with the daemon's 404 and no token; stderr was empty; an unknown method returned `-32601`. Not checked live: token rotation across a daemon restart (covered by tests). Gemini App registration is for the user.
+
+Not done yet: PR Gate reviewers on `agy` and `dsh` (the dsh one is blocked on credentials), and the empty-reply fix.
