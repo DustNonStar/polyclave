@@ -704,41 +704,49 @@ impl HostReviewerExecutor {
         polyclave_os::resolve_cli_binary(candidate).ok()
     }
 
-    /// The id of a configured API profile serving `vendor`, if any: an
-    /// `openai_compat` profile with an endpoint and a keyring account that
-    /// `ApiHubProvider` accepts. (`Store::hub_profiles` carries neither field,
-    /// so this reads `provider_profiles` directly.)
-    fn api_profile_for(&self, vendor: Vendor) -> HubResult<Option<String>> {
-        let rows: Vec<(String, String)> = self
+    /// The id of a configured API profile serving `vendor` and listing `model`
+    /// in its `models_json`, if any: an `openai_compat` profile with an
+    /// endpoint and a keyring account that `ApiHubProvider` accepts.
+    /// (`Store::hub_profiles` carries neither field, so this reads
+    /// `provider_profiles` directly.)
+    fn api_profile_for(&self, vendor: Vendor, model: &str) -> HubResult<Option<String>> {
+        let model = model.trim();
+        if model.is_empty() || model == "default" {
+            return Ok(None);
+        }
+        let rows: Vec<(String, String, String)> = self
             .store
             .read(|db| {
                 let mut q = db.prepare(
-                    "SELECT id, base_url FROM provider_profiles
+                    "SELECT id, base_url, models_json FROM provider_profiles
                      WHERE kind='openai_compat' AND base_url IS NOT NULL
                        AND keyring_account IS NOT NULL
                      ORDER BY id",
                 )?;
                 let rows = q
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()?;
                 Ok(rows)
             })
             .map_err(|_| Error::Store)?;
         Ok(rows
             .into_iter()
-            .find(|(id, base_url)| {
+            .find(|(id, base_url, models_json)| {
                 infer_vendor(None, id, base_url) == vendor
+                    && serde_json::from_str::<Vec<String>>(models_json)
+                        .is_ok_and(|models| models.iter().any(|m| m == model))
                     && ApiHubProvider::from_registered(&self.store, id).is_ok()
             })
-            .map(|(id, _)| id))
+            .map(|(id, _, _)| id))
     }
 
     fn resolve_provider(
         &self,
         vendor: Vendor,
+        model: &str,
         worktree: &FsPath,
     ) -> HubResult<Arc<dyn HubModelProvider>> {
-        if let Some(id) = self.api_profile_for(vendor)? {
+        if let Some(id) = self.api_profile_for(vendor, model)? {
             let api = ApiHubProvider::from_registered(&self.store, &id)?;
             return Ok(Arc::new(api));
         }
@@ -775,7 +783,7 @@ Respond strictly with valid JSON: {\"verdict\":\"approve\"|\"revise\",\"comments
 
 impl ReviewerExecutor for HostReviewerExecutor {
     fn check_available(&self, spec: &ReviewerSpec) -> HubResult<()> {
-        if self.api_profile_for(spec.vendor)?.is_some() {
+        if self.api_profile_for(spec.vendor, &spec.model)?.is_some() {
             return Ok(());
         }
         if self.resolve_cli(spec.vendor).is_some() {
@@ -790,7 +798,7 @@ impl ReviewerExecutor for HostReviewerExecutor {
         req: ReviewWorktreeRequest,
     ) -> BoxFuture<'a, HubResult<ReviewOutcome>> {
         Box::pin(async move {
-            let provider = self.resolve_provider(req.vendor, &req.worktree_path)?;
+            let provider = self.resolve_provider(req.vendor, &req.model, &req.worktree_path)?;
             execute_review_chunk(provider.as_ref(), req).await
         })
     }
@@ -3756,5 +3764,99 @@ os.open({gate:?}, os.O_RDONLY)
             overlay[0].display()
         );
         assert!(state.join("tmp").read_dir().unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn reviewer_routes_to_cli_unless_model_belongs_to_api_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, work) = review_state(dir.path());
+        let store = Store::open(dir.path().join("dsh-routing.sqlite")).unwrap();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
+                     VALUES('deepseek-api','DeepSeek API','openai_compat','https://api.deepseek.com/v1','deepseek-account','[\"deepseek-flash\"]','now');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let missing_dsh = dir.path().join("missing-dsh");
+        let host_missing_cli = HostReviewerExecutor {
+            store: store.clone(),
+            state: state.clone(),
+            cli_overrides: vec![(Vendor::Dsh, missing_dsh)],
+        };
+        let spec = |model: &str| ReviewerSpec {
+            reasoning_effort: None,
+            vendor: Vendor::Dsh,
+            model: model.into(),
+        };
+
+        // `default` is not in `deepseek-api`'s `models_json`, so the API profile
+        // is skipped and missing `dsh` fails availability.
+        assert_eq!(
+            host_missing_cli
+                .api_profile_for(Vendor::Dsh, "default")
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            host_missing_cli.check_available(&spec("default")),
+            Err(Error::Credential)
+        ));
+
+        // `deepseek-flash` is listed in `deepseek-api`, so the API profile is
+        // chosen even without a `dsh` CLI binary.
+        assert_eq!(
+            host_missing_cli
+                .api_profile_for(Vendor::Dsh, "deepseek-flash")
+                .unwrap()
+                .as_deref(),
+            Some("deepseek-api")
+        );
+        host_missing_cli
+            .check_available(&spec("deepseek-flash"))
+            .unwrap();
+        assert!(host_missing_cli
+            .resolve_provider(Vendor::Dsh, "deepseek-flash", &work)
+            .is_ok());
+
+        // When a `dsh` CLI resolves, `default` is available and
+        // `resolve_provider` returns the one-shot CLI provider.
+        let (fake_dsh, lines) = review_fake(dir.path(), "fake-dsh-route");
+        let review = r#"{"verdict":"approve","comments":"dsh cli ok"}"#;
+        let json_review = serde_json::to_string(review).unwrap();
+        let body = format!(
+            "{{\"type\":\"text\",\"text\":{json_review}}}\n\
+             {{\"type\":\"final\",\"sessionId\":\"dsh-rev-route\",\"reason\":{{\"kind\":\"completed\"}},\"text\":{json_review}}}\n"
+        );
+        std::fs::write(&lines, body).unwrap();
+
+        let host_with_cli = HostReviewerExecutor {
+            store,
+            state,
+            cli_overrides: vec![(Vendor::Dsh, fake_dsh)],
+        };
+        host_with_cli.check_available(&spec("default")).unwrap();
+        let provider = host_with_cli
+            .resolve_provider(Vendor::Dsh, "default", &work)
+            .unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let reply = provider
+            .complete(
+                HubRequest {
+                    model: "default".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        let outcome = parse_review_outcome(&reply.text).unwrap();
+        assert_eq!(outcome.verdict, ReviewVerdict::Approve);
+        assert_eq!(outcome.comments, "dsh cli ok");
     }
 }
