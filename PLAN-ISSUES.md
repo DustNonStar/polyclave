@@ -1092,3 +1092,10 @@ The same call could back a Hub `wait_runs` tool.
 - `gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional`: previously checked the schema and successful call; now also checks the default branch and first-line title, and the returned gate branch.
 - `scm_events_route_to_the_owning_hub_and_wake_it`: previously counted all messages in the other Hub; now counts only host messages for that assertion.
 - `completion_sink_offers_gate_once_per_settled_run`: previously asserted the idempotent offer row count and waited for that row; now also counts completion sink invocations and asserts one for the settle. The existing wait already checks the offer row on each event.
+
+## Batch 6B Task 2 item 8 — authorized existing test changes
+
+- `macos_seatbelt_allows_mdns_resolution_and_denies_sensitive_home_paths`: the sensitive-file list additionally checks `.config/gcloud/credentials.db`; the existing denial assertions are unchanged.
+- `seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile`: the profile path list additionally checks `.config/gcloud`; the existing assertions are unchanged.
+- `macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopback_and_keychain`: the existing positive PTY assertion is retained; an additional assertion denies opening a separately allocated session's tty, with an unconfined positive control.
+- The three core worker tests retain their assertions and use the same shared `PassThroughIsolation` implementation instead of three identical local definitions.

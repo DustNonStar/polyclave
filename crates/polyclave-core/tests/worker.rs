@@ -13,6 +13,20 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
+struct PassThroughIsolation;
+#[cfg(unix)]
+impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
+    fn verified_command(
+        &self,
+        worker: &std::path::Path,
+        args: &[std::ffi::OsString],
+        _roots: &[std::path::PathBuf],
+    ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error> {
+        Ok((worker.to_path_buf(), args.to_vec()))
+    }
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     manager: RunManager,
@@ -1363,18 +1377,6 @@ print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": {"ki
 "#;
     std::fs::write(&fake_dsh, script).unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    struct PassThroughIsolation;
-    impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
-        fn verified_command(
-            &self,
-            worker: &std::path::Path,
-            args: &[std::ffi::OsString],
-            _roots: &[std::path::PathBuf],
-        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error>
-        {
-            Ok((worker.to_path_buf(), args.to_vec()))
-        }
-    }
     f.runner = f
         .runner
         .clone()
@@ -1480,18 +1482,6 @@ async fn a_turn_that_fails_during_finalization_leaves_no_dsh_overlay() {
     let fake_dsh = f._temp.path().join("overlay-cleanup-dsh");
     std::fs::write(&fake_dsh, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    struct PassThroughIsolation;
-    impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
-        fn verified_command(
-            &self,
-            worker: &std::path::Path,
-            args: &[std::ffi::OsString],
-            _roots: &[std::path::PathBuf],
-        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error>
-        {
-            Ok((worker.to_path_buf(), args.to_vec()))
-        }
-    }
     f.runner = f
         .runner
         .clone()
@@ -1592,18 +1582,6 @@ print(json.dumps({"type": "final", "sessionId": "dsh-scratch-1", "reason": {"kin
 "#;
     std::fs::write(&fake_dsh, script).unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    struct PassThroughIsolation;
-    impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
-        fn verified_command(
-            &self,
-            worker: &std::path::Path,
-            args: &[std::ffi::OsString],
-            _roots: &[std::path::PathBuf],
-        ) -> Result<(std::path::PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error>
-        {
-            Ok((worker.to_path_buf(), args.to_vec()))
-        }
-    }
     f.runner = f
         .runner
         .clone()

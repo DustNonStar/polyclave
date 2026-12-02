@@ -1117,6 +1117,7 @@ fn macos_seatbelt_allows_mdns_resolution_and_denies_sensitive_home_paths() {
         fake_home.join(".ssh/id_test"),
         fake_home.join(".codex/auth.json"),
         fake_home.join(".config/gh/hosts.yml"),
+        fake_home.join(".config/gcloud/credentials.db"),
         fake_home.join(".aws/credentials"),
         fake_home.join(".gnupg/secring.gpg"),
         fake_home.join(".kube/config"),
@@ -1200,6 +1201,7 @@ fn seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile() {
             ".ssh",
             ".codex",
             ".config/gh",
+            ".config/gcloud",
             ".aws",
             ".gnupg",
             ".kube",
@@ -1241,6 +1243,27 @@ fn seatbelt_profile_includes_mdns_and_proxy_and_auth_helpers_compile() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_profile_denies_gcloud_home_subpath() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let home = state.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let profile = polyclave_adapters::MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(home.clone())
+        .build_profile(&[state.join("work")])
+        .unwrap();
+    let denial = format!(
+        "(subpath \"{}\")",
+        home.join(".config").join("gcloud").display()
+    );
+    assert!(profile
+        .lines()
+        .any(|line| line.starts_with("(deny file-read*") && line.contains(&denial)));
 }
 
 #[cfg(target_os = "macos")]
@@ -1980,7 +2003,10 @@ fn dsh_worker_links_credentials_yaml_layers_user_headless_patch_and_hides_secret
 #[test]
 fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopback_and_keychain() {
     use polyclave_adapters::MacosSeatbeltIsolation;
-    use std::process::Command;
+    use std::{
+        io::BufRead,
+        process::{Command, Stdio},
+    };
 
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
     let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
@@ -2108,6 +2134,26 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
     assert!(!claude_profile.contains("network-bind"));
     assert!(!claude_profile.contains("pseudo-tty"));
 
+    // Keep a separately allocated terminal alive while probing its slave.
+    let mut other_session = Command::new("/usr/bin/script")
+        .args(["-q", "/dev/null", "/bin/sh", "-c", "tty; read line"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tty = String::new();
+    std::io::BufReader::new(other_session.stdout.take().unwrap())
+        .read_line(&mut tty)
+        .unwrap();
+    let tty = tty.trim();
+    assert!(tty.starts_with("/dev/ttys"), "unexpected tty: {tty}");
+    let probe = "exec 3<\"$1\"";
+    assert!(Command::new("/bin/sh")
+        .args(["-c", probe, "sh", tty])
+        .status()
+        .unwrap()
+        .success());
+
     // agy and dsh run shell tools through a pseudo-terminal they allocate
     // themselves; other sessions' terminals stay out of reach.
     for (name, cmd) in [("agy", &agy), ("dsh", &dsh)] {
@@ -2134,5 +2180,15 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
             "{name}: cannot open its own pty: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let other = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", profile, "/bin/sh", "-c", probe, "sh", tty])
+            .output()
+            .unwrap();
+        assert!(
+            !other.status.success(),
+            "{name}: opened another session's tty"
+        );
     }
+    drop(other_session.stdin.take());
+    other_session.wait().unwrap();
 }

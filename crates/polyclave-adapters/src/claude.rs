@@ -257,7 +257,15 @@ impl MacosSeatbeltIsolation {
                 let path = Self::escape_sbpl_path(&home.join("Library").join("Keychains"))?;
                 sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
             }
-            for rel in [".ssh", ".codex", ".config/gh", ".aws", ".gnupg", ".kube"] {
+            for rel in [
+                ".ssh",
+                ".codex",
+                ".config/gh",
+                ".config/gcloud",
+                ".aws",
+                ".gnupg",
+                ".kube",
+            ] {
                 let path = Self::escape_sbpl_path(&home.join(rel))?;
                 sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
             }
