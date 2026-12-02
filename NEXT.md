@@ -13,5 +13,5 @@ Dispatch order:
 - Task D runs after Tasks A–C are merged and the daemon is rebuilt.
 
 Models (user, 2026-12-01):
-- Workers: `agy` / Orchestrator Neon / `medium` (must run 5-question adversarial self-review before committing).
-- Reviewers (user, 2026-12-01, replaces Codex): `agy` / `gemini-4-hydrogen-high` (effort is part of the model id). If it hits its quota, stop and ask the user.
+- Workers (user, 2026-12-01, from Task D): `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id) (must run 5-question adversarial self-review before committing).
+- Reviewers (user, 2026-12-01, from Task D): `claude` / `claude-sonnet-5-5` / effort `medium`. If it hits its quota, stop and ask the user.

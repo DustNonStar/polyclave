@@ -3,8 +3,8 @@
 - **Base:** latest `main`. Batch 5 is closed and live-checked. Original batch 6 Tasks 2–4 (refusal reasons, manual Ticket close, per-repository merge modes, UI & README) are deferred to **batch 6B** (`docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`) so batch 6B can run on the new 4-vendor + external-lead MCP workflow.
 - **Goal:** bring Antigravity (`agy`) and DeepSeek Harness (`dsh`) to full parity with Codex and Claude (Worker + Hub + PR Gate Reviewer), and expose a local stdio MCP server from `polyclaved` so external lead apps (starting with Gemini App) can orchestrate Polyclave directly without shell `curl` loops.
 - **Models** (user, 2026-12-01):
-  - **Worker (code):** `agy` / Orchestrator Neon (exact model ID verified on host before dispatch) / effort `medium`. Every Worker runs the 5-question adversarial self-review (`docs/LESSONS.md` lesson 18) on its diff before calling `commit_and_stage` and `submit_result`.
-  - **Reviewer** (user, 2026-12-01, replaces Codex): `agy` / `gemini-4-hydrogen-high` (effort is part of the model id); if it hits its quota, stop and ask the user.
+  - **Worker (code)** (user, 2026-12-01, from Task D): `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id). Every Worker runs the 5-question adversarial self-review (`docs/LESSONS.md` lesson 18) on its diff before calling `commit_and_stage` and `submit_result`.
+  - **Reviewer** (user, 2026-12-01, from Task D): `claude` / `claude-sonnet-5-5` / effort `medium`; if it hits its quota, stop and ask the user.
 - **Dispatch order:**
   - **Task A** (`agy` Hub + Reviewer) and **Task C** (`polyclaved mcp-lead` stdio MCP server) run in parallel from `main`.
   - **Step B0** (`dsh` isolated live probe) runs in parallel by the lead; once B0 confirms `dsh`'s MCP injection and model-selection config keys, **Task B1** (`dsh` full integration) is dispatched.
