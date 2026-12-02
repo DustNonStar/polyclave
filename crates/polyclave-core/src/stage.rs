@@ -201,7 +201,7 @@ impl MirrorManager {
                         let output = broker.git(&attempt.run.repo, ["config", "--get", key]).map_err(|_| invalid())?;
                         if !output.status.success() { return Err(invalid()); }
                         let value = String::from_utf8(output.stdout).map_err(|_| invalid())?;
-                        let value = value.strip_suffix('\n').unwrap_or(&value);
+                        let value = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).unwrap_or(&value);
                         if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) { return Err(invalid()); }
                         Ok(value.to_owned())
                     };

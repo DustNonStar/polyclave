@@ -79,6 +79,18 @@ fn source_author_and_trailer_survive_forged_worker_config() {
 }
 
 #[test]
+fn crlf_config_output_is_accepted_without_the_line_ending() {
+    let (_tmp, manager, scope, _cwd, staging, _) = setup();
+    git(
+        Path::new(&scope.repo),
+        &["config", "user.name", "Source Author\r"],
+    );
+    let sha = manager.commit_and_stage(&scope, 1, "change", None).unwrap();
+    let author = git(&staging, &["show", "-s", "--format=%an", &sha]);
+    assert_eq!(author.trim_end_matches('\n'), "Source Author");
+}
+
+#[test]
 fn missing_identity_is_refused_without_staging() {
     if std::env::var_os("POLYCLAVE_AUTHOR_CONFIG_TEST").is_none() {
         let temp = tempfile::tempdir().unwrap();
