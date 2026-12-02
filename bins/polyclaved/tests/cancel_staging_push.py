@@ -25,6 +25,8 @@ with tempfile.TemporaryDirectory(dir=root) as raw:
     def run_git(*args):
         return subprocess.check_output([git, '-C', str(repo), *args], text=True).strip()
     run_git('init', '-b', 'main', '--template=')
+    run_git('config', 'user.name', 'Fixture')
+    run_git('config', 'user.email', 'fixture@example.invalid')
     run_git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty','-m','base')
     worker = tmp/'bin'/'codex'
     worker.write_text(f'#!{sys.executable}\n'+'''
