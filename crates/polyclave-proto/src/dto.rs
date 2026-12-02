@@ -602,6 +602,7 @@ pub enum PrGateStatus {
     /// Heterogeneous reviewers approved the exact head SHA, and the gate is
     /// waiting for a person to approve that same SHA. Nothing is armed here.
     AwaitingHumanApproval,
+    AwaitingChecks,
     AwaitingMerger,
     Approved,
     AutoMergeArmed,

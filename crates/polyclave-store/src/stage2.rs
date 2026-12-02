@@ -69,14 +69,14 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_status_detail {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN status_detail TEXT;")?;
     }
-    // New states were added to the status CHECK (`awaiting_human_approval`, then
-    // `awaiting_merger`). SQLite cannot add a value to a CHECK, so the table is
+    // New states were added to the status CHECK, most recently `awaiting_checks`.
+    // SQLite cannot add a value to a CHECK, so the table is
     // rebuilt in place when the live schema does not know the newest one. The
     // columns above are added first, so the rebuild carries them. `user_version`
     // still stays 10.
     let accepts_state: bool = db.query_row(
         "SELECT instr(COALESCE((SELECT sql FROM sqlite_master WHERE name='pr_gates'),''),
-                          'awaiting_merger') > 0",
+                          'awaiting_checks') > 0",
         [],
         |r| r.get(0),
     )?;
@@ -106,7 +106,7 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            pr_number             INTEGER,
            pr_url                TEXT,
            status                TEXT NOT NULL CHECK (status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
-                                   'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
+                                   'awaiting_human_approval', 'awaiting_checks', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
            touched_paths_json    TEXT NOT NULL DEFAULT '[]',
            scope_violations_json TEXT NOT NULL DEFAULT '[]',
            revise_rounds         INTEGER NOT NULL DEFAULT 0 CHECK (revise_rounds >= 0),
@@ -191,7 +191,7 @@ CREATE TABLE IF NOT EXISTS pr_gates (
   pr_number             INTEGER,
   pr_url                TEXT,
   status                TEXT NOT NULL CHECK (status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
-                          'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
+                          'awaiting_human_approval', 'awaiting_checks', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
   status_detail         TEXT,
   touched_paths_json    TEXT NOT NULL DEFAULT '[]',
   scope_violations_json TEXT NOT NULL DEFAULT '[]',
@@ -758,7 +758,7 @@ impl Store {
                     SELECT 1 FROM pr_gates
                     WHERE run_id = ?1
                       AND (auto_merge_armed = 1
-                           OR status IN ('pending', 'reviewing', 'revise_requested', 'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed'))
+                           OR status IN ('pending', 'reviewing', 'revise_requested', 'awaiting_human_approval', 'awaiting_checks', 'awaiting_merger', 'approved', 'auto_merge_armed'))
                 )",
                 [&input.run_id],
                 |r| r.get(0),

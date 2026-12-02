@@ -99,7 +99,7 @@ export type CouncilProposalDto = { label: string, payload: ProposalPayload, vend
 
 export type CouncilDto = { id: string, ticket_id: string | null, repo_cwd: string, level: CouncilLevel, status: CouncilStatus, prompt: string, escalation_reasons: Array<string>, chosen_label: string | null, decision_note: string | null, proposals: Array<CouncilProposalDto>, created_at: string, decided_at: string | null, };
 
-export type PrGateStatus = "pending" | "scope_violation" | "reviewing" | "revise_requested" | "awaiting_human_approval" | "awaiting_merger" | "approved" | "auto_merge_armed" | "merged" | "escalated" | "paused" | "failed";
+export type PrGateStatus = "pending" | "scope_violation" | "reviewing" | "revise_requested" | "awaiting_human_approval" | "awaiting_checks" | "awaiting_merger" | "approved" | "auto_merge_armed" | "merged" | "escalated" | "paused" | "failed";
 
 export type ReviewVerdict = "approve" | "revise";
 

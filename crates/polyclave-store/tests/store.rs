@@ -2340,3 +2340,47 @@ fn rebuild_preserves_existing_failure_detail() {
         PrGateStatus::AwaitingMerger
     );
 }
+
+#[test]
+fn awaiting_checks_upgrade_preserves_existing_gate_detail() {
+    use polyclave_proto::PrGateStatus;
+
+    let (dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(polyclave_store::NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .set_pr_gate_failed(&gate.id, "failure retained")
+        .unwrap();
+    drop(store);
+    let path = dir.path().join("state.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA writable_schema=ON; UPDATE sqlite_master SET sql=replace(sql, '''awaiting_checks'', ', '') WHERE name='pr_gates'; PRAGMA writable_schema=OFF;").unwrap();
+    drop(db);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.pr_gate(&gate.id).unwrap().status_detail.as_deref(),
+        Some("failure retained")
+    );
+    assert_eq!(
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+            .unwrap()
+            .status,
+        PrGateStatus::AwaitingChecks
+    );
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingChecks
+    );
+}

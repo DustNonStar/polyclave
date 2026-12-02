@@ -22,6 +22,7 @@ pub fn pr_gate_needs_attention(status: PrGateStatus) -> Option<&'static str> {
         PrGateStatus::Pending
         | PrGateStatus::Reviewing
         | PrGateStatus::ReviseRequested
+        | PrGateStatus::AwaitingChecks
         | PrGateStatus::Approved
         | PrGateStatus::AutoMergeArmed
         | PrGateStatus::Merged
@@ -36,5 +37,20 @@ pub fn council_needs_attention(status: CouncilStatus) -> Option<&'static str> {
         | CouncilStatus::Decided
         | CouncilStatus::Cancelled
         | CouncilStatus::Failed => None,
+    }
+}
+
+#[cfg(test)]
+mod awaiting_checks_tests {
+    use super::*;
+
+    #[test]
+    fn awaiting_checks_is_not_human_attention() {
+        let status: PrGateStatus = serde_json::from_str("\"awaiting_checks\"").unwrap();
+        assert_eq!(pr_gate_needs_attention(status), None);
+        assert_eq!(
+            serde_json::to_string(&status).unwrap(),
+            "\"awaiting_checks\""
+        );
     }
 }
