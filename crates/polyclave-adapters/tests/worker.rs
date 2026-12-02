@@ -1640,7 +1640,7 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
         use polyclave_adapters::MacosSeatbeltIsolation;
 
         let dsh_home = root.join("user-dsh");
-        let patch_dir = dsh_home.join("profiles/headless");
+        let patch_dir = dsh_home.join("profiles").join("headless");
         std::fs::create_dir_all(&patch_dir).unwrap();
         std::fs::write(
             patch_dir.join("cordis.patch.yml"),
@@ -1856,7 +1856,7 @@ fn dsh_worker_links_credentials_yaml_layers_user_headless_patch_and_hides_secret
     let primary = dir.path().join("primary");
     let mirror = dir.path().join("mirror");
     let user_dsh = dir.path().join("user-dsh");
-    let user_headless = user_dsh.join("profiles/headless");
+    let user_headless = user_dsh.join("profiles").join("headless");
     for d in [
         &state,
         &state.join("tmp"),

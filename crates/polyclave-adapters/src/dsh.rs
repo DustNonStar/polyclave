@@ -53,7 +53,10 @@ pub fn dsh_split_provider_model(model: &str) -> Option<(&str, &str)> {
 
 /// Returns `<user_dsh_home>/profiles/headless/cordis.patch.yml` if it exists as a file.
 pub fn dsh_user_headless_patch_from(user_dsh_home: Option<&Path>) -> Option<PathBuf> {
-    let candidate = user_dsh_home?.join("profiles/headless/cordis.patch.yml");
+    let candidate = user_dsh_home?
+        .join("profiles")
+        .join("headless")
+        .join("cordis.patch.yml");
     candidate.is_file().then_some(candidate)
 }
 
