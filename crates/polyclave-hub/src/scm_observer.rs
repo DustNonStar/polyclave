@@ -39,7 +39,7 @@ pub struct ObservedEvent {
 
 /// A check run's conclusion as the approval card reports it: only an explicit
 /// success is a pass, and anything not finished is still pending.
-fn check_status(check: &CheckRunInfo) -> TestStatus {
+pub(crate) fn check_status(check: &CheckRunInfo) -> TestStatus {
     if check.status != "completed" {
         return TestStatus::Pending;
     }
@@ -388,6 +388,20 @@ impl ScmObserver {
                 continue;
             }
 
+            if gate.status == PrGateStatus::AwaitingChecks {
+                crate::pr_gate::auto_merge_checked_gate(
+                    &self.store,
+                    self.scm.as_ref(),
+                    &gate,
+                    &pr_state.head_sha,
+                    &details,
+                    true,
+                )
+                .await?;
+                self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
+                continue;
+            }
+
             if gate.scm_policy != Some(ScmPolicy::LocalOnly)
                 && matches!(
                     gate.status,
@@ -659,6 +673,222 @@ mod tests {
     use tokio::net::TcpListener;
 
     struct ScriptedScm(PrState);
+
+    struct AutoScm {
+        state: PrState,
+        checks: std::sync::Mutex<Vec<CheckRunInfo>>,
+        merges: AtomicUsize,
+    }
+    impl ScmClient for AutoScm {
+        fn preflight_repo<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ScmPolicy,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::PreflightReport, ScmError>>
+        {
+            unreachable!()
+        }
+        fn open_or_find_pr<'a>(
+            &'a self,
+            _: crate::scm::OpenPrRequest,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::PullRequestInfo, ScmError>>
+        {
+            unreachable!()
+        }
+        fn submit_review<'a>(
+            &'a self,
+            _: crate::scm::SubmitReviewRequest,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::SubmittedReview, ScmError>>
+        {
+            unreachable!()
+        }
+        fn enable_auto_merge<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+            unreachable!()
+        }
+        fn disable_auto_merge<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+            unreachable!()
+        }
+        fn merge_pull_request<'a>(
+            &'a self,
+            _: &'a str,
+            sha: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+            Box::pin(async move {
+                assert_eq!(sha, self.state.head_sha);
+                self.merges.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+        fn get_pr_state<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<PrState, ScmError>> {
+            Box::pin(async { Ok(self.state.clone()) })
+        }
+        fn list_pr_checks_and_comments<'a>(
+            &'a self,
+            _: &'a str,
+            _: u64,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<PrChecksAndComments, ScmError>> {
+            Box::pin(async {
+                Ok(PrChecksAndComments {
+                    check_runs: self.checks.lock().unwrap().clone(),
+                    checks_complete: true,
+                    comments: vec![],
+                    reviews: vec![],
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_merges_only_after_pending_check_passes_or_no_checks() {
+        for pending in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path().join("ledger")).unwrap();
+            let id = create_gate(&store);
+            store
+                .record_pr_review(
+                    &id,
+                    polyclave_store::NewPrReview {
+                        coverage: None,
+                        reviewer_vendor: polyclave_proto::Vendor::Claude,
+                        reviewer_model: "test".into(),
+                        reviewed_sha: "sha_abc".into(),
+                        verdict: polyclave_proto::ReviewVerdict::Approve,
+                        comments: String::new(),
+                        github_review_id: None,
+                    },
+                )
+                .unwrap();
+            store.write({ let id = id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='strict' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
+            let check = CheckRunInfo {
+                id: 1,
+                name: "ci".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+                html_url: None,
+            };
+            let scm = Arc::new(AutoScm {
+                state: PrState {
+                    number: 42,
+                    node_id: "node".into(),
+                    state: "open".into(),
+                    merged: false,
+                    merged_by: None,
+                    mergeable: Some(true),
+                    mergeable_state: None,
+                    merge_state_status: Some("CLEAN".into()),
+                    head_sha: "sha_abc".into(),
+                    auto_merge_enabled: false,
+                    html_url: "url".into(),
+                },
+                checks: std::sync::Mutex::new(if pending { vec![check] } else { vec![] }),
+                merges: AtomicUsize::new(0),
+            });
+            let observer = ScmObserver::new(store.clone(), scm.clone());
+            observer.poll_once().await.unwrap();
+            if pending {
+                assert_eq!(
+                    store.pr_gate(&id).unwrap().status,
+                    PrGateStatus::AwaitingChecks
+                );
+                {
+                    let mut checks = scm.checks.lock().unwrap();
+                    checks[0].status = "completed".into();
+                    checks[0].conclusion = Some("success".into());
+                }
+                observer.poll_once().await.unwrap();
+            }
+            assert_eq!(store.pr_gate(&id).unwrap().status, PrGateStatus::Merged);
+            assert_eq!(scm.merges.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_gate_falls_back_on_failed_checks_and_waits_for_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let id = create_gate(&store);
+        store
+            .record_pr_review(
+                &id,
+                polyclave_store::NewPrReview {
+                    coverage: None,
+                    reviewer_vendor: polyclave_proto::Vendor::Claude,
+                    reviewer_model: "test".into(),
+                    reviewed_sha: "sha_abc".into(),
+                    verdict: polyclave_proto::ReviewVerdict::Approve,
+                    comments: String::new(),
+                    github_review_id: None,
+                },
+            )
+            .unwrap();
+        store
+            .set_pr_gate_status(&id, PrGateStatus::AwaitingChecks)
+            .unwrap();
+        let gate = store.pr_gate(&id).unwrap();
+        let scm = ScriptedScm(PrState {
+            number: 42,
+            node_id: "node".into(),
+            state: "open".into(),
+            merged: false,
+            merged_by: None,
+            mergeable: Some(true),
+            mergeable_state: None,
+            merge_state_status: Some("CLEAN".into()),
+            head_sha: gate.head_sha.clone(),
+            auto_merge_enabled: false,
+            html_url: "url".into(),
+        });
+        let mut details = PrChecksAndComments {
+            check_runs: vec![CheckRunInfo {
+                id: 1,
+                name: "ci".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+                html_url: None,
+            }],
+            checks_complete: true,
+            comments: vec![],
+            reviews: vec![],
+        };
+        let pending = crate::pr_gate::auto_merge_checked_gate(
+            &store,
+            &scm,
+            &gate,
+            &gate.head_sha,
+            &details,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending.status, PrGateStatus::AwaitingChecks);
+        details.check_runs[0].status = "completed".into();
+        details.check_runs[0].conclusion = Some("failure".into());
+        let failed = crate::pr_gate::auto_merge_checked_gate(
+            &store,
+            &scm,
+            &gate,
+            &gate.head_sha,
+            &details,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(failed.status_detail.as_deref(), Some("a CI check failed"));
+    }
     impl ScmClient for ScriptedScm {
         fn preflight_repo<'a>(
             &'a self,
@@ -798,6 +1028,45 @@ mod tests {
             })
             .unwrap();
         assert_eq!(status, "done");
+    }
+
+    #[test]
+    fn merged_gate_keeps_ticket_open_for_other_runs_and_gates() {
+        for status in ["pending", "running", "done"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path().join("ledger")).unwrap();
+            let id = create_gate(&store);
+            let status_owned = status.to_owned();
+            store.write(move |db| {
+                db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('w2','w2','worker','/tmp/repo','p','gpt-5','now')", [])?;
+                db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('run2','t1','hub','w2','req2','/tmp/repo','codex','gpt-5','do it','origin','main','base',?1,'now','now')", [&status_owned])?;
+                Ok(())
+            }).unwrap();
+            if status == "done" {
+                store
+                    .create_pr_gate(NewPrGate {
+                        run_id: "run2".into(),
+                        repo_slug: "org/repo".into(),
+                        branch: "feat/y".into(),
+                        base_sha: "base".into(),
+                        head_sha: "sha_def".into(),
+                        touched_paths: vec![],
+                    })
+                    .unwrap();
+            }
+            let merged = store.set_pr_gate_status(&id, PrGateStatus::Merged).unwrap();
+            crate::pr_gate::close_settled_ticket(&store, &merged).unwrap();
+            let state: String = store
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT status FROM tickets WHERE id='t1'", [], |row| {
+                            row.get(0)
+                        })?,
+                    )
+                })
+                .unwrap();
+            assert_eq!(state, "active", "other run: {status}");
+        }
     }
 
     #[tokio::test]

@@ -25,6 +25,19 @@ use std::{
 
 const MAX_REVISE_ROUNDS: u32 = 3;
 
+fn automatic_merge_allowed(
+    mode: polyclave_proto::MergeMode,
+    policy: ScmPolicy,
+    high_risk: bool,
+) -> bool {
+    matches!(policy, ScmPolicy::SingleAccount | ScmPolicy::Strict)
+        && match mode {
+            polyclave_proto::MergeMode::Human => false,
+            polyclave_proto::MergeMode::Direct => true,
+            polyclave_proto::MergeMode::ByRisk => !high_risk,
+        }
+}
+
 /// Only expose fixed descriptions; upstream error text may contain credentials or paths.
 pub fn sanitized_gate_failure(error: &Error) -> String {
     match error {
@@ -2037,9 +2050,194 @@ pub async fn execute_admitted_pr_gate(
             .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Paused)
             .map_err(map_store_err);
     }
-    deps.store
-        .await_human_approval(&gate.id, &current_head)
-        .map_err(map_store_err)
+    let setting = deps
+        .store
+        .get_repo_scm_setting(&req.repo_slug)
+        .map_err(map_store_err)?;
+    let mode = setting
+        .as_ref()
+        .and_then(|s| s.merge_mode)
+        .unwrap_or(polyclave_proto::MergeMode::Human);
+    if mode == polyclave_proto::MergeMode::Human
+        || matches!(
+            req.scm_policy,
+            ScmPolicy::LocalOnly | ScmPolicy::DesignatedMerger
+        )
+    {
+        return deps
+            .store
+            .await_human_approval(&gate.id, &current_head)
+            .map_err(map_store_err);
+    }
+    let paths = match review_plan(&req.mirror_path, &req.base_sha, &current_head) {
+        Ok(plan) => plan
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<Vec<_>>(),
+        Err(_) => {
+            return deps
+                .store
+                .await_human_approval_with_detail(
+                    &gate.id,
+                    &current_head,
+                    Some("could not determine repository risk"),
+                )
+                .map_err(map_store_err);
+        }
+    };
+    let sensitive = setting
+        .as_ref()
+        .map(|s| s.extra_sensitive_paths.as_slice())
+        .unwrap_or(&[]);
+    let risk = match repository_high_risk_reason(
+        &req.mirror_path,
+        &req.base_sha,
+        &paths,
+        &req.touched_paths,
+        sensitive,
+    ) {
+        Ok(risk) => risk,
+        Err(_) => {
+            return deps
+                .store
+                .await_human_approval_with_detail(
+                    &gate.id,
+                    &current_head,
+                    Some("could not determine repository risk"),
+                )
+                .map_err(map_store_err);
+        }
+    }
+    .or(if gate.scope_violations.is_empty() {
+        None
+    } else {
+        Some("outside the ticket's allowed paths")
+    })
+    .or(if req.is_high_risk {
+        Some("marked high risk")
+    } else {
+        None
+    });
+    if !automatic_merge_allowed(mode, req.scm_policy, risk.is_some()) {
+        return deps
+            .store
+            .await_human_approval_with_detail(
+                &gate.id,
+                &current_head,
+                if mode == polyclave_proto::MergeMode::ByRisk {
+                    risk
+                } else {
+                    None
+                },
+            )
+            .map_err(map_store_err);
+    }
+    let awaiting = deps
+        .store
+        .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::AwaitingChecks)
+        .map_err(map_store_err)?;
+    if awaiting.status != PrGateStatus::AwaitingChecks {
+        return Ok(awaiting);
+    }
+    let details = deps
+        .scm
+        .list_pr_checks_and_comments(&awaiting.repo_slug, pr_number, &current_head)
+        .await
+        .map_err(map_scm_err)?;
+    auto_merge_checked_gate(
+        &deps.store,
+        deps.scm.as_ref(),
+        &awaiting,
+        &current_head,
+        &details,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn auto_merge_checked_gate(
+    store: &Store,
+    scm: &dyn ScmClient,
+    gate: &PrGateDto,
+    remote_head: &str,
+    details: &crate::scm::PrChecksAndComments,
+    allow_empty: bool,
+) -> Result<PrGateDto> {
+    use polyclave_proto::{TestResultSource, TestStatus};
+    let results = store
+        .test_results_for_sha(&gate.run_id, &gate.head_sha)
+        .map_err(map_store_err)?;
+    let failure = if remote_head != gate.head_sha {
+        Some("the PR head changed after review")
+    } else if !gate.scope_violations.is_empty() {
+        Some("outside the ticket's allowed paths")
+    } else if results
+        .iter()
+        .any(|row| row.source == TestResultSource::Ci && row.status == TestStatus::Failed)
+        || details
+            .check_runs
+            .iter()
+            .any(|check| crate::scm_observer::check_status(check) == TestStatus::Failed)
+    {
+        Some("a CI check failed")
+    } else {
+        None
+    };
+    if let Some(reason) = failure {
+        let waiting = store
+            .await_human_approval_with_detail(&gate.id, &gate.head_sha, Some(reason))
+            .map_err(map_store_err)?;
+        let hub = store.run_hub_session(&gate.run_id).map_err(map_store_err)?;
+        enqueue_hub_notice(
+            store,
+            hub.as_deref(),
+            &format!("pr_gate:{}:auto_floor", gate.id),
+            reason,
+        );
+        return Ok(waiting);
+    }
+    let reviews = gate
+        .reviews
+        .iter()
+        .filter(|review| review.reviewed_sha == gate.head_sha)
+        .collect::<Vec<_>>();
+    let approved = !reviews.is_empty()
+        && reviews
+            .iter()
+            .all(|review| review.verdict == ReviewVerdict::Approve)
+        && store
+            .pr_gate_review_mode(&gate.id)
+            .map_err(map_store_err)?
+            .as_deref()
+            != Some("off");
+    let complete = details.checks_complete
+        && if details.check_runs.is_empty() {
+            allow_empty
+        } else {
+            details
+                .check_runs
+                .iter()
+                .all(|check| crate::scm_observer::check_status(check) == TestStatus::Passed)
+                && results
+                    .iter()
+                    .filter(|row| row.source == TestResultSource::Ci)
+                    .all(|row| row.status == TestStatus::Passed)
+        };
+    if !approved || !complete || store.pause_state().map_err(map_store_err)?.paused {
+        return Ok(gate.clone());
+    }
+    let hub = store.run_hub_session(&gate.run_id).map_err(map_store_err)?;
+    merge_or_arm_approved_gate(
+        store,
+        scm,
+        &gate.id,
+        &gate.head_sha,
+        (PrGateStatus::AwaitingChecks, "host:auto"),
+        hub.as_deref(),
+        allow_empty && details.check_runs.is_empty(),
+    )
+    .await
 }
 
 fn designated_login<'a>(
@@ -2105,6 +2303,40 @@ pub async fn approve_pr_gate(
     expected_head_sha: &str,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
+    merge_or_arm_approved_gate(
+        &deps.store,
+        deps.scm.as_ref(),
+        gate_id,
+        expected_head_sha,
+        (PrGateStatus::AwaitingHumanApproval, "user"),
+        hub_session_id,
+        false,
+    )
+    .await
+}
+
+struct MergeDeps<'a> {
+    store: &'a Store,
+    scm: &'a dyn ScmClient,
+}
+
+pub(crate) async fn merge_or_arm_approved_gate(
+    store: &Store,
+    scm: &dyn ScmClient,
+    gate_id: &str,
+    expected_head_sha: &str,
+    approval: (PrGateStatus, &str),
+    hub_session_id: Option<&str>,
+    no_checks: bool,
+) -> Result<PrGateDto> {
+    let (allowed_status, actor) = approval;
+    if !matches!(
+        (allowed_status, actor),
+        (PrGateStatus::AwaitingChecks, "host:auto") | (PrGateStatus::AwaitingHumanApproval, "user")
+    ) {
+        return Err(Error::Policy);
+    }
+    let deps = MergeDeps { store, scm };
     let waiting = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
     if waiting.scm_policy == Some(ScmPolicy::LocalOnly) {
         return Err(Error::Http {
@@ -2119,10 +2351,44 @@ pub async fn approve_pr_gate(
     }
     let guard = auto_merge_locks().lock(gate_id).await;
     let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
+    if actor == "host:auto" {
+        let reviews: Vec<_> = waiting_gate
+            .reviews
+            .iter()
+            .filter(|r| r.reviewed_sha == expected_head_sha)
+            .collect();
+        let unsafe_gate = deps.store.pause_state().map_err(map_store_err)?.paused
+            || waiting_gate.head_sha != expected_head_sha
+            || !waiting_gate.scope_violations.is_empty()
+            || reviews.is_empty()
+            || reviews.iter().any(|r| r.verdict != ReviewVerdict::Approve)
+            || deps
+                .store
+                .pr_gate_review_mode(gate_id)
+                .map_err(map_store_err)?
+                .as_deref()
+                == Some("off")
+            || deps
+                .store
+                .test_results_for_sha(&waiting_gate.run_id, expected_head_sha)
+                .map_err(map_store_err)?
+                .iter()
+                .any(|r| {
+                    r.source == polyclave_proto::TestResultSource::Ci
+                        && (r.status == polyclave_proto::TestStatus::Failed
+                            || (!no_checks && r.status != polyclave_proto::TestStatus::Passed))
+                });
+        if unsafe_gate {
+            return Err(Error::Policy);
+        }
+    }
     if waiting_gate.status == PrGateStatus::Merged && waiting_gate.head_sha == expected_head_sha {
         return Ok(waiting_gate);
     }
     if waiting_gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+        if allowed_status != PrGateStatus::AwaitingHumanApproval {
+            return Err(Error::Policy);
+        }
         if waiting_gate.head_sha != expected_head_sha {
             return Err(Error::Policy);
         }
@@ -2162,7 +2428,7 @@ pub async fn approve_pr_gate(
             .set_pr_gate_status(gate_id, PrGateStatus::AwaitingMerger)
             .map_err(map_store_err)?;
         enqueue_hub_notice(
-            &deps.store,
+            deps.store,
             hub_session_id,
             &format!("pr_gate:{gate_id}:awaiting_merger"),
             "Waiting for the designated merger on GitHub.",
@@ -2174,6 +2440,9 @@ pub async fn approve_pr_gate(
         .pr_gate_review_mode(gate_id)
         .map_err(map_store_err)?;
     if review_mode.as_deref() == Some("off") {
+        if allowed_status != PrGateStatus::AwaitingHumanApproval {
+            return Err(Error::Policy);
+        }
         if waiting_gate.status != PrGateStatus::AwaitingHumanApproval
             || waiting_gate.auto_merge_armed
             || waiting_gate.head_sha != expected_head_sha
@@ -2207,7 +2476,7 @@ pub async fn approve_pr_gate(
             return Err(Error::Http {
                 status: 409,
                 detail: blocked_detail(
-                    deps.scm.as_ref(),
+                    deps.scm,
                     waiting_gate.scm_policy,
                     &waiting_gate.repo_slug,
                     &pr_state.node_id,
@@ -2218,10 +2487,10 @@ pub async fn approve_pr_gate(
         }
         let gate = deps
             .store
-            .approve_pr_gate(gate_id, expected_head_sha)
+            .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
             .map_err(map_store_err)?;
         return merge_immediately(
-            deps,
+            &deps,
             guard,
             gate,
             expected_head_sha.to_owned(),
@@ -2233,8 +2502,20 @@ pub async fn approve_pr_gate(
     // Atomic against the ledger: the gate must still be waiting for this SHA.
     let gate = deps
         .store
-        .approve_pr_gate(gate_id, expected_head_sha)
+        .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
         .map_err(map_store_err)?;
+    if allowed_status == PrGateStatus::AwaitingChecks {
+        let audit_gate = gate_id.to_owned();
+        let audit_sha = expected_head_sha.to_owned();
+        let audit_actor = actor.to_owned();
+        if let Err(error) = deps.store.write(move |db| {
+            Store::append_change(db, polyclave_proto::ChangeTopic::PrGate, &audit_gate,
+                &serde_json::json!({"kind": "approval", "actor": audit_actor, "head_sha": audit_sha}))
+        }) {
+            let _ = deps.store.set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
+            return Err(map_store_err(error));
+        }
+    }
     let Some(pr_number) = gate.pr_number else {
         drop(guard);
         return Err(Error::Policy);
@@ -2260,9 +2541,24 @@ pub async fn approve_pr_gate(
     // moved after the person looked at it, and the approval is not for it.
     if pr_state.head_sha != expected_head_sha {
         // Back to the human wait: the person must approve whatever is there now.
-        let _ = deps
-            .store
-            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
+        if allowed_status == PrGateStatus::AwaitingChecks {
+            let reason = "the PR head changed after review";
+            let _ = deps.store.await_human_approval_with_detail(
+                &gate.id,
+                expected_head_sha,
+                Some(reason),
+            );
+            enqueue_hub_notice(
+                deps.store,
+                hub_session_id,
+                &format!("pr_gate:{}:auto_floor", gate.id),
+                reason,
+            );
+        } else {
+            let _ = deps
+                .store
+                .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
+        }
         drop(guard);
         return Err(Error::Policy);
     }
@@ -2277,7 +2573,7 @@ pub async fn approve_pr_gate(
     };
     if is_immediately_mergeable(merge_state.as_deref()) {
         return merge_immediately(
-            deps,
+            &deps,
             guard,
             gate,
             expected_head_sha.to_owned(),
@@ -2293,7 +2589,7 @@ pub async fn approve_pr_gate(
         return Err(Error::Http {
             status: 409,
             detail: blocked_detail(
-                deps.scm.as_ref(),
+                deps.scm,
                 gate.scm_policy,
                 &gate.repo_slug,
                 &pr_state.node_id,
@@ -2303,7 +2599,7 @@ pub async fn approve_pr_gate(
         });
     }
     arm_and_enable(
-        deps,
+        &deps,
         guard,
         gate,
         expected_head_sha.to_owned(),
@@ -2358,7 +2654,7 @@ pub fn is_immediately_mergeable(merge_state_status: Option<&str>) -> bool {
 }
 
 async fn merge_immediately(
-    deps: &PrGateDeps,
+    deps: &MergeDeps<'_>,
     guard: tokio::sync::OwnedMutexGuard<()>,
     gate: PrGateDto,
     expected_head_sha: String,
@@ -2379,7 +2675,7 @@ async fn merge_immediately(
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
                 .map_err(map_store_err)?;
-            close_settled_ticket(&deps.store, &merged)?;
+            close_settled_ticket(deps.store, &merged)?;
             drop(guard);
             Ok(merged)
         }
@@ -2395,7 +2691,7 @@ async fn merge_immediately(
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
             enqueue_hub_notice(
-                &deps.store,
+                deps.store,
                 hub_session_id,
                 &format!("pr_gate:{}:merge_unknown", gate.id),
                 &format!(
@@ -2411,7 +2707,7 @@ async fn merge_immediately(
 
 /// Persists the armed bit and the unconfirmed intent, then asks GitHub.
 async fn arm_and_enable(
-    deps: &PrGateDeps,
+    deps: &MergeDeps<'_>,
     guard: tokio::sync::OwnedMutexGuard<()>,
     gate: PrGateDto,
     current_head: String,
@@ -2464,7 +2760,7 @@ async fn arm_and_enable(
             // the 'enable' intent so Pause and startup reconciliation can revoke
             // whatever is really there, and tell a human.
             enqueue_hub_notice(
-                &deps.store,
+                deps.store,
                 hub_session_id,
                 &format!("pr_gate:{}:auto_merge_unknown", armed.id),
                 &format!(
@@ -2680,6 +2976,41 @@ mod tests {
             sanitized_gate_failure(&Error::Credential),
             "provider credential is unavailable"
         );
+    }
+
+    #[test]
+    fn repository_merge_policy_requires_human_for_risk_and_special_policies() {
+        use polyclave_proto::MergeMode;
+        assert!(!automatic_merge_allowed(
+            MergeMode::Human,
+            ScmPolicy::Strict,
+            false
+        ));
+        assert!(automatic_merge_allowed(
+            MergeMode::Direct,
+            ScmPolicy::Strict,
+            true
+        ));
+        assert!(automatic_merge_allowed(
+            MergeMode::ByRisk,
+            ScmPolicy::SingleAccount,
+            false
+        ));
+        assert!(!automatic_merge_allowed(
+            MergeMode::ByRisk,
+            ScmPolicy::Strict,
+            true
+        ));
+        assert!(!automatic_merge_allowed(
+            MergeMode::Direct,
+            ScmPolicy::DesignatedMerger,
+            false
+        ));
+        assert!(!automatic_merge_allowed(
+            MergeMode::Direct,
+            ScmPolicy::LocalOnly,
+            false
+        ));
     }
 
     #[test]
@@ -5709,6 +6040,57 @@ mod tests {
         let merged = approve_pr_gate(&deps, &gate.id, &head, None).await.unwrap();
         assert_eq!(merged.status, PrGateStatus::Merged);
         assert_eq!(scm.ops(), vec!["merge"]);
+    }
+
+    #[tokio::test]
+    async fn repository_modes_route_reviewed_low_and_sensitive_paths() {
+        for mode in [
+            polyclave_proto::MergeMode::Human,
+            polyclave_proto::MergeMode::Direct,
+            polyclave_proto::MergeMode::ByRisk,
+        ] {
+            for sensitive in [false, true] {
+                let fix = setup_git_and_store();
+                let head = extend_good_head(&fix, "src/mode.rs", "mode");
+                fix.store
+                    .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+                        repo_slug: "org/repo".into(),
+                        protected_mode: None,
+                        merger_login: None,
+                        merge_mode: Some(mode),
+                        extra_sensitive_paths: if sensitive {
+                            vec!["src/".into()]
+                        } else {
+                            vec![]
+                        },
+                        updated_at: String::new(),
+                    })
+                    .unwrap();
+                let mut req = range_request(&fix, &head, "polyclave/mode");
+                req.scm_policy = ScmPolicy::SingleAccount;
+                let scm = RacingScm::new(EnableAnswer::Armed);
+                scm.set_head(&head);
+                let deps = arming_deps(&fix, scm).await;
+                let gate = run_pr_gate(&deps, req).await.unwrap();
+                let human = mode == polyclave_proto::MergeMode::Human
+                    || (mode == polyclave_proto::MergeMode::ByRisk && sensitive);
+                assert_eq!(
+                    gate.status,
+                    if human {
+                        PrGateStatus::AwaitingHumanApproval
+                    } else {
+                        PrGateStatus::AwaitingChecks
+                    },
+                    "{mode:?}, sensitive={sensitive}"
+                );
+                if mode == polyclave_proto::MergeMode::ByRisk && sensitive {
+                    assert_eq!(
+                        gate.status_detail.as_deref(),
+                        Some("repository sensitive path")
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
