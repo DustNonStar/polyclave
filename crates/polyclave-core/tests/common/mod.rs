@@ -26,6 +26,15 @@ pub fn repository() -> (tempfile::TempDir, RunManager, RunRequest) {
     std::fs::create_dir(&state).unwrap();
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-b", "main", "--template="]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "user.email",
+            &format!("{}@{}", "test", "example.invalid"),
+        ],
+    );
     git(
         &repo,
         &[

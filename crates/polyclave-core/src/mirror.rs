@@ -729,6 +729,20 @@ mod tests {
             .require(&repo, ["init", "-b", "main", "--template="], "init")
             .unwrap();
         mirror
+            .require(&repo, ["config", "user.name", "Test"], "config")
+            .unwrap();
+        mirror
+            .require(
+                &repo,
+                [
+                    "config",
+                    "user.email",
+                    &format!("{}@{}", "test", "example.invalid"),
+                ],
+                "config",
+            )
+            .unwrap();
+        mirror
             .require(
                 &repo,
                 [

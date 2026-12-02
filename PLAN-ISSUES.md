@@ -1071,11 +1071,11 @@ Each time a Worker was refused and the Run had to be dispatched again.
 
 **Proposed fix:** at dispatch, the host shows which files the open Runs on the same repository have touched. A Run whose Ticket paths overlap another running Run's changes gets a warning, or is queued behind it.
 
-## [detail, open] Worker commits carry a placeholder author
+## [detail, resolved] Worker commits carry a placeholder author
 
 `commit_and_stage` commits as `worker@example.invalid` (`crates/polyclave-core/src/stage.rs:204`). That address fails `scripts/privacy-scan.sh`, so every merge needs `git rebase --exec 'git commit --amend --reset-author'`. `docs/LESSONS.md` lesson 19 proposed using the repository's own `user.name` and `user.email`, with the `Run-Id` trailer marking Worker output. It is not done.
 
-**Proposed fix:** take the author from the repository's git config. If it is not set, refuse with a reason instead of using a placeholder.
+**Resolution:** Host staging reads and validates the source repository's configured author, refuses missing or invalid identity, and retains the Run-Id trailer. Staging fixtures configure an author explicitly.
 
 ## [detail, open] An external lead can only poll for Run completion
 

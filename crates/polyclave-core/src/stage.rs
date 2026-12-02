@@ -196,12 +196,23 @@ impl MirrorManager {
                     staged.ok_or(GitError::Invalid("No changes to commit in this Attempt"))?
                 }
                 Some(1) => {
+                    let identity = |key| -> Result<String> {
+                        let invalid = || GitError::Invalid("Repository git user.name and user.email must be configured before committing");
+                        let output = broker.git(&attempt.run.repo, ["config", "--get", key]).map_err(|_| invalid())?;
+                        if !output.status.success() { return Err(invalid()); }
+                        let value = String::from_utf8(output.stdout).map_err(|_| invalid())?;
+                        let value = value.strip_suffix('\n').unwrap_or(&value);
+                        if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) { return Err(invalid()); }
+                        Ok(value.to_owned())
+                    };
+                    let name = format!("user.name={}", identity("user.name")?);
+                    let email = format!("user.email={}", identity("user.email")?);
                     let trailer = format!("Run-Id: {}", attempt.run.id);
                     let args = [
                         "-c",
-                        "user.name=Polyclave Worker",
+                        &name,
                         "-c",
-                        "user.email=worker@example.invalid",
+                        &email,
                         "commit",
                         "--no-gpg-sign",
                         "--no-verify",
