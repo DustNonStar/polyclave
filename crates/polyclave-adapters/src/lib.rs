@@ -15,8 +15,9 @@ pub use claude::{
 };
 pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
 pub use dsh::{
-    dsh_args, dsh_args_with_patch, dsh_final_completed, dsh_final_failure_text, dsh_model_override,
-    dsh_worker, parse_dsh, render_dsh_patch_yaml,
+    dsh_args, dsh_args_with_patch, dsh_args_with_patches, dsh_final_completed,
+    dsh_final_failure_text, dsh_model_override, dsh_split_provider_model, dsh_user_headless_patch,
+    dsh_user_headless_patch_from, dsh_worker, dsh_worker_from, parse_dsh, render_dsh_patch_yaml,
 };
 
 use polyclave_os::{canonical_real_path, create_private_dir, prepare_isolated_link};
@@ -181,9 +182,15 @@ fn default_vendor_source(vendor: Vendor) -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| user_home_dir().map(|h| h.join(".gemini"))),
         Vendor::Dsh => std::env::var_os("DSH_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| user_home_dir().map(|h| h.join(".dsh"))),
     }
+}
+
+/// Returns the user's `dsh` home directory (`DSH_HOME` if set and non-empty, else `~/.dsh`).
+pub fn dsh_user_home() -> Option<PathBuf> {
+    default_vendor_source(Vendor::Dsh)
 }
 
 /// Returns the `CLAUDE_SECURESTORAGE_CONFIG_DIR` value matching the user's active
@@ -222,7 +229,7 @@ pub fn prepare_isolated_home_from(
         Vendor::Codex => &["auth.json"],
         Vendor::Claude => &[".credentials.json"],
         Vendor::Agy => &["credentials.json", "oauth_creds.json"],
-        Vendor::Dsh => &["auth.json", "credentials.json"],
+        Vendor::Dsh => &[".credentials.yaml", "auth.json", "credentials.json"],
     };
     let parent = state_dir.join("isolated-homes");
     let isolated = parent.join(vendor_name);

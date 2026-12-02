@@ -1,6 +1,6 @@
 use crate::{
-    base_environment, prepare_isolated_home, private_dir, push_option, roots, tmp_dsh_patch_path,
-    Error, WorkerCommand, WorkerContext,
+    base_environment, dsh_user_home, prepare_isolated_home_from, private_dir, push_option, roots,
+    tmp_dsh_patch_path, Error, WorkerCommand, WorkerContext,
 };
 use polyclave_os::{resolve_cli_binary, write_private_file};
 use polyclave_proto::{AgentEvent, Vendor};
@@ -17,29 +17,70 @@ fn yaml_quote(value: &str) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|_| Error::Invalid)
 }
 
+fn yaml_provider(provider: &str) -> Result<String, Error> {
+    if provider.is_empty() || provider.chars().any(char::is_control) {
+        return Err(Error::Invalid);
+    }
+    if provider
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        Ok(provider.to_owned())
+    } else {
+        yaml_quote(provider)
+    }
+}
+
+/// Splits a configured model string into `(provider, model_id)` on the first `/`.
+/// Strings without `/` default to provider `deepseek-official`.
+/// Returns `None` for unset, empty, whitespace-only, `"default"`, or malformed `a/` / `/b` inputs.
+pub fn dsh_split_provider_model(model: &str) -> Option<(&str, &str)> {
+    let trimmed = dsh_model_override(Some(model))?;
+    match trimmed.split_once('/') {
+        Some((provider, model_id)) => {
+            let provider = provider.trim();
+            let model_id = model_id.trim();
+            if provider.is_empty() || model_id.is_empty() {
+                None
+            } else {
+                Some((provider, model_id))
+            }
+        }
+        None => Some(("deepseek-official", trimmed)),
+    }
+}
+
+/// Returns `<user_dsh_home>/profiles/headless/cordis.patch.yml` if it exists as a file.
+pub fn dsh_user_headless_patch_from(user_dsh_home: Option<&Path>) -> Option<PathBuf> {
+    let candidate = user_dsh_home?.join("profiles/headless/cordis.patch.yml");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Returns the user's headless `cordis.patch.yml` from `DSH_HOME` or `~/.dsh`, if present.
+pub fn dsh_user_headless_patch() -> Option<PathBuf> {
+    dsh_user_headless_patch_from(dsh_user_home().as_deref())
+}
+
 /// Renders a `--patch` YAML overlay for `dsh --profile headless`.
 ///
-/// Matches the verified Step B0 config schema:
-/// - `agent-default-model` sets both `provider: deepseek-official` and `model`.
-/// - Top-level `- insert:` (without an `id:` key) injects `mcp-polyclave`
-///   (`@deepseek-ai/dsh-mcp-client`) over `streamable-http` with `Authorization`.
+/// Always re-enables the `credentials` plugin (which `headless` disables) so
+/// `dsh` authenticates with the linked `.credentials.yaml` in `DSH_HOME`.
+/// Optionally pins `agent-default-model` (split into `provider` + `model`) and
+/// injects `mcp-polyclave` (`@deepseek-ai/dsh-mcp-client`) over `streamable-http`.
 pub fn render_dsh_patch_yaml(
     mcp: Option<(&str, &str)>,
     model: Option<&str>,
 ) -> Result<String, Error> {
-    if mcp.is_none() && model.is_none() {
-        return Err(Error::Invalid);
-    }
-    let mut out = String::new();
+    let mut out = String::from("- id: credentials\n  disabled: false\n");
     if let Some(model) = model {
-        let model = model.trim();
-        if model.is_empty() {
+        let Some((provider, model_id)) = dsh_split_provider_model(model) else {
             return Err(Error::Invalid);
-        }
-        let quoted_model = yaml_quote(model)?;
+        };
+        let rendered_provider = yaml_provider(provider)?;
+        let quoted_model = yaml_quote(model_id)?;
         out.push_str("- id: agent-default-model\n");
         out.push_str("  config:\n");
-        out.push_str("    provider: deepseek-official\n");
+        out.push_str(&format!("    provider: {rendered_provider}\n"));
         out.push_str(&format!("    model: {quoted_model}\n"));
     }
     if let Some((url, token)) = mcp {
@@ -65,9 +106,9 @@ pub fn render_dsh_patch_yaml(
 }
 
 /// Arguments for `dsh --profile headless`. Launcher flags (`--profile`,
-/// optional `--patch`) precede headless app flags.
+/// optional `--patch` layers) precede headless app flags.
 pub fn dsh_args(roots: &[PathBuf], thread: Option<&str>) -> Vec<OsString> {
-    dsh_args_with_patch(None, roots, thread)
+    dsh_args_with_patches(&[], roots, thread)
 }
 
 pub fn dsh_args_with_patch(
@@ -75,8 +116,19 @@ pub fn dsh_args_with_patch(
     roots: &[PathBuf],
     thread: Option<&str>,
 ) -> Vec<OsString> {
+    match patch {
+        Some(patch) => dsh_args_with_patches(&[patch], roots, thread),
+        None => dsh_args_with_patches(&[], roots, thread),
+    }
+}
+
+pub fn dsh_args_with_patches(
+    patches: &[&Path],
+    roots: &[PathBuf],
+    thread: Option<&str>,
+) -> Vec<OsString> {
     let mut args = vec!["--profile".into(), "headless".into()];
-    if let Some(patch) = patch {
+    for patch in patches {
         push_option(&mut args, "--patch", patch);
     }
     args.extend(
@@ -100,17 +152,31 @@ pub fn dsh_args_with_patch(
 }
 
 pub fn dsh_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
+    dsh_worker_from(ctx, dsh_user_home().as_deref())
+}
+
+/// Variant of `dsh_worker` with an explicit user `DSH_HOME` for deterministic tests.
+pub fn dsh_worker_from(
+    ctx: &WorkerContext<'_>,
+    user_dsh_home: Option<&Path>,
+) -> Result<WorkerCommand, Error> {
     let paths = roots(ctx)?;
     let yaml = render_dsh_patch_yaml(
         Some((ctx.mcp_url, ctx.token)),
         dsh_model_override(ctx.model),
     )?;
     let executable = resolve_cli_binary(ctx.executable)?;
-    let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Dsh)?;
+    let isolated_home = prepare_isolated_home_from(ctx.state_dir, Vendor::Dsh, user_dsh_home)?;
     // Only write the token-bearing overlay once the run can actually start.
     private_dir(&ctx.state_dir.join("tmp"))?;
     let patch = tmp_dsh_patch_path(ctx.state_dir, ctx.turn_id);
     write_private_file(&patch, yaml.as_bytes())?;
+    let user_patch = dsh_user_headless_patch_from(user_dsh_home);
+    let mut patches: Vec<&Path> = Vec::new();
+    if let Some(ref user_patch) = user_patch {
+        patches.push(user_patch.as_path());
+    }
+    patches.push(&patch);
     let mut env = base_environment();
     env.push(("DSH_HOME".into(), isolated_home.into_os_string()));
     // `dsh` authenticates MCP through the overlay's Authorization header, so the
@@ -118,7 +184,7 @@ pub fn dsh_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     env.push(("DSH_PERMISSION_MODE".into(), "workspace-write".into()));
     Ok(WorkerCommand {
         executable,
-        args: dsh_args_with_patch(Some(&patch), &paths, ctx.thread),
+        args: dsh_args_with_patches(&patches, &paths, ctx.thread),
         env,
         cwd: paths[0].clone(),
     })

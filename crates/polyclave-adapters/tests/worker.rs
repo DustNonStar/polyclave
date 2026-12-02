@@ -1,8 +1,9 @@
 use polyclave_adapters::{
     agy_acp_worker, claude_args, claude_worker, codex_args, codex_worker, dsh_args,
-    dsh_args_with_patch, dsh_worker, parse_agy, parse_claude, parse_codex, parse_dsh,
-    prepare_isolated_home_from, render_dsh_patch_yaml, tmp_dsh_patch_path, vendor_capabilities,
-    ClaudeIsolation, Error, McpInjection, WorkerContext, ALL_VENDORS,
+    dsh_args_with_patch, dsh_args_with_patches, dsh_split_provider_model, dsh_worker,
+    dsh_worker_from, parse_agy, parse_claude, parse_codex, parse_dsh, prepare_isolated_home_from,
+    render_dsh_patch_yaml, tmp_dsh_patch_path, vendor_capabilities, ClaudeIsolation, Error,
+    McpInjection, WorkerContext, ALL_VENDORS,
 };
 use polyclave_proto::{AgentEvent, Vendor};
 use std::ffi::OsString;
@@ -60,8 +61,13 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
     assert!(!dsh_custom_strs.contains(&"--model"));
     assert_eq!(&dsh_custom_strs[..3], ["--profile", "headless", "--patch"]);
     let patch_path = tmp_dsh_patch_path(&state, 21);
-    assert_eq!(dsh_custom_strs[3], patch_path.to_str().unwrap());
+    let json_idx = dsh_custom_strs.iter().position(|a| *a == "--json").unwrap();
+    assert_eq!(
+        &dsh_custom_strs[json_idx - 2..json_idx],
+        ["--patch", patch_path.to_str().unwrap()]
+    );
     let patch_yaml = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(patch_yaml.contains("- id: credentials\n  disabled: false\n"));
     assert!(patch_yaml.contains("id: agent-default-model"));
     assert!(patch_yaml.contains("provider: deepseek-official"));
     assert!(patch_yaml.contains("model: \"custom\""));
@@ -677,6 +683,11 @@ fn prepare_isolated_home_links_only_credentials_and_skills_for_agy_and_dsh() {
     }
     std::fs::write(src_agy.join("oauth_creds.json"), "{}").unwrap();
     std::fs::write(src_agy.join("settings.json"), "ignored").unwrap();
+    std::fs::write(
+        src_dsh.join(".credentials.yaml"),
+        "refs: DEEPSEEK_API_KEY\n",
+    )
+    .unwrap();
     std::fs::write(src_dsh.join("credentials.json"), "{}").unwrap();
     std::fs::write(src_dsh.join("config.toml"), "ignored").unwrap();
 
@@ -686,7 +697,13 @@ fn prepare_isolated_home_links_only_credentials_and_skills_for_agy_and_dsh() {
     assert!(!agy_iso.join("settings.json").exists());
 
     let dsh_iso = prepare_isolated_home_from(&state, Vendor::Dsh, Some(&src_dsh)).unwrap();
+    assert!(dsh_iso.join(".credentials.yaml").exists());
+    assert!(std::fs::symlink_metadata(dsh_iso.join(".credentials.yaml"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert!(dsh_iso.join("credentials.json").exists());
+    assert!(!dsh_iso.join("auth.json").exists());
     assert!(dsh_iso.join("skills").is_dir());
     assert!(!dsh_iso.join("config.toml").exists());
 }
@@ -888,14 +905,11 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
         .collect();
     assert!(!model_strs.contains(&"--model"));
     assert!(!model_strs.iter().any(|a| a.contains("fixture-turn-key")));
+    assert_eq!(&model_strs[..3], ["--profile", "headless", "--patch"]);
+    let json_idx = model_strs.iter().position(|a| *a == "--json").unwrap();
     assert_eq!(
-        &model_strs[..4],
-        [
-            "--profile",
-            "headless",
-            "--patch",
-            tmp_dsh_patch_path(&state, 12).to_str().unwrap()
-        ]
+        &model_strs[json_idx - 2..json_idx],
+        ["--patch", tmp_dsh_patch_path(&state, 12).to_str().unwrap()]
     );
     assert!(with_model
         .env
@@ -1416,6 +1430,10 @@ fn dsh_worker_normalizes_blank_and_default_models_to_no_model_entry() {
         let body = std::fs::read_to_string(&patch)
             .unwrap_or_else(|e| panic!("model {model:?} should write the overlay: {e}"));
         assert!(
+            body.contains("- id: credentials\n  disabled: false\n"),
+            "model {model:?} must re-enable credentials: {body}"
+        );
+        assert!(
             !body.contains("agent-default-model"),
             "model {model:?} must not pin a model: {body}"
         );
@@ -1433,10 +1451,8 @@ fn dsh_worker_normalizes_blank_and_default_models_to_no_model_entry() {
 
 #[test]
 fn dsh_patch_yaml_escapes_special_chars_and_rejects_control_chars() {
-    assert!(matches!(
-        render_dsh_patch_yaml(None, None),
-        Err(Error::Invalid)
-    ));
+    let credentials_only = render_dsh_patch_yaml(None, None).unwrap();
+    assert_eq!(credentials_only, "- id: credentials\n  disabled: false\n");
     assert!(matches!(
         render_dsh_patch_yaml(None, Some("   ")),
         Err(Error::Invalid)
@@ -1455,12 +1471,14 @@ fn dsh_patch_yaml_escapes_special_chars_and_rejects_control_chars() {
     ));
 
     let model_only = render_dsh_patch_yaml(None, Some("deepseek-\"v4\": pro")).unwrap();
+    assert!(model_only.contains("- id: credentials\n  disabled: false\n"));
     assert!(model_only.contains("provider: deepseek-official"));
     assert!(model_only.contains(r#"model: "deepseek-\"v4\": pro""#));
     assert!(!model_only.contains("mcp-polyclave"));
 
     let mcp_only =
         render_dsh_patch_yaml(Some(("http://127.0.0.1:9999/mcp", "tok-\"1")), None).unwrap();
+    assert!(mcp_only.contains("- id: credentials\n  disabled: false\n"));
     assert!(!mcp_only.contains("agent-default-model"));
     assert!(mcp_only.contains("- insert:\n    - id: mcp-polyclave"));
     assert!(mcp_only.contains(r#"Authorization: "Bearer tok-\"1""#));
@@ -1548,4 +1566,158 @@ fn parse_dsh_handles_real_headless_json_events() {
         parse_dsh(r#"{"type":"error","message":"bad request"}"#),
         Some(AgentEvent::Finished { success: false })
     );
+}
+
+#[test]
+fn dsh_split_provider_model_handles_provider_slash_and_default_cases() {
+    assert_eq!(
+        dsh_split_provider_model("nvidia/z-ai/glm-5.3-flash"),
+        Some(("nvidia", "z-ai/glm-5.3-flash"))
+    );
+    assert_eq!(
+        dsh_split_provider_model("lmstudio/qwen3"),
+        Some(("lmstudio", "qwen3"))
+    );
+    assert_eq!(
+        dsh_split_provider_model("deepseek-reasoner"),
+        Some(("deepseek-official", "deepseek-reasoner"))
+    );
+    assert_eq!(dsh_split_provider_model("default"), None);
+    assert_eq!(dsh_split_provider_model("  default  "), None);
+    assert_eq!(dsh_split_provider_model(""), None);
+    assert_eq!(dsh_split_provider_model("   "), None);
+    assert_eq!(dsh_split_provider_model("/model"), None);
+    assert_eq!(dsh_split_provider_model("nvidia/"), None);
+
+    let nvidia_yaml = render_dsh_patch_yaml(None, Some("nvidia/z-ai/glm-5.3-flash")).unwrap();
+    assert!(nvidia_yaml.contains("- id: credentials\n  disabled: false\n"));
+    assert!(nvidia_yaml.contains("provider: nvidia\n"));
+    assert!(nvidia_yaml.contains("model: \"z-ai/glm-5.3-flash\"\n"));
+}
+
+#[test]
+fn dsh_worker_links_credentials_yaml_layers_user_headless_patch_and_hides_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("work");
+    let stage = dir.path().join("stage");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    let user_dsh = dir.path().join("user-dsh");
+    let user_headless = user_dsh.join("profiles/headless");
+    for d in [
+        &state,
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &user_headless,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let fake_cli = dir.path().join(if cfg!(windows) {
+        "fake-cli.cmd"
+    } else {
+        "fake-cli"
+    });
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let secret = "secret-dsh-api-key-do-not-leak";
+    std::fs::write(
+        user_dsh.join(".credentials.yaml"),
+        format!("token: {secret}\n"),
+    )
+    .unwrap();
+    let user_patch = user_headless.join("cordis.patch.yml");
+    std::fs::write(&user_patch, "- id: provider-nvidia\n  config: {}\n").unwrap();
+
+    let ctx = WorkerContext {
+        executable: &fake_cli,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 31,
+        token: "fixture-turn-key",
+        model: Some("nvidia/z-ai/glm-5.3-flash"),
+        reasoning_effort: None,
+        thread: None,
+    };
+
+    // With user headless cordis.patch.yml: user patch precedes Polyclave overlay.
+    let cmd = dsh_worker_from(&ctx, Some(&user_dsh)).unwrap();
+    let isolated_creds = state.join("isolated-homes/dsh/.credentials.yaml");
+    assert!(isolated_creds.exists());
+    assert!(std::fs::symlink_metadata(&isolated_creds)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let overlay = tmp_dsh_patch_path(&state, 31);
+    let overlay_body = std::fs::read_to_string(&overlay).unwrap();
+    assert!(overlay_body.contains("- id: credentials\n  disabled: false\n"));
+    assert!(overlay_body.contains("provider: nvidia\n"));
+    assert!(overlay_body.contains("model: \"z-ai/glm-5.3-flash\"\n"));
+    assert!(!overlay_body.contains(secret));
+
+    let args: Vec<_> = cmd.args.iter().map(|s| s.to_str().unwrap()).collect();
+    assert_eq!(
+        &args[..6],
+        [
+            "--profile",
+            "headless",
+            "--patch",
+            user_patch.to_str().unwrap(),
+            "--patch",
+            overlay.to_str().unwrap(),
+        ]
+    );
+    assert_eq!(args[6], "--json");
+    assert!(!args.iter().any(|a| a.contains(secret)));
+    assert!(
+        !cmd.env
+            .iter()
+            .any(|(k, v)| k.to_string_lossy().contains(secret)
+                || v.to_string_lossy().contains(secret))
+    );
+
+    #[cfg(unix)]
+    {
+        let output = run_strict_fake_dsh(dir.path(), &cmd.args);
+        assert!(
+            output.status.success(),
+            "strict fake dsh rejected layered patch args: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // Without user headless cordis.patch.yml: only Polyclave overlay is passed.
+    std::fs::remove_file(&user_patch).unwrap();
+    std::fs::remove_file(&overlay).unwrap();
+    let cmd_no_user = dsh_worker_from(&ctx, Some(&user_dsh)).unwrap();
+    let args_no_user: Vec<_> = cmd_no_user
+        .args
+        .iter()
+        .map(|s| s.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        &args_no_user[..5],
+        [
+            "--profile",
+            "headless",
+            "--patch",
+            overlay.to_str().unwrap(),
+            "--json",
+        ]
+    );
+    let layered =
+        dsh_args_with_patches(&[&user_patch, &overlay], std::slice::from_ref(&work), None);
+    let layered_strs: Vec<_> = layered.iter().map(|s| s.to_str().unwrap()).collect();
+    assert_eq!(&layered_strs[..6], &args[..6]);
 }
