@@ -7,7 +7,7 @@
   - User decision 18 (2026-12-01): per-repository merge modes, and Tickets that close themselves after the merge;
   - Batch 6A completed `agy` over ACP (old Task 1), `dsh` Worker/Hub/Reviewer, `polyclaved mcp-lead`, and Seatbelt confinement for `agy` and `dsh` Workers (spec decisions 19 and 20). Task numbering below starts at Task 2 to match `NEXT.md` and prior references.
 - **Dispatch:**
-  - Each Task is one Polyclave Run (`codex` / `gpt-6.1-terra` / `medium`), reviewed by one `codex` / `gpt-6.2-sol` / `medium` Run (user, 2026-12-02).
+  - Each Task is one Polyclave Run (`codex` / `gpt-6.1-terra` / `medium`), reviewed by one `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id) Run (user, 2026-12-02).
   - Order: **Task 2** starts from `main`. **Task 3** (merge modes) starts after Task 2 is merged, because it reuses Task 2's Ticket close and `status_detail`. **Task 4** (UI and README) starts after Task 3 is merged, because it shows and describes Tasks 2 and 3. **Task 5** is the lead's live check.
 - **Ticket paths:** `crates`, `bins`, `apps/polyclave-app/ui/src`, `apps/polyclave-app/ui/tests`, `apps/polyclave-app/ui/package.json`, `DESIGN.md`, `README.md`, `README.en.md` and `PLAN-ISSUES.md`.
 - **Gates:** run on the host on every Task:
@@ -181,6 +181,6 @@ Do:
 ## Done means
 
 - All gates are green on every Task and on the merged head, including native macOS and Windows CI.
-- Each Task has been reviewed by `codex` / `gpt-6.2-sol` / `medium`.
+- Each Task has been reviewed by `agy` / `gemini-4-hydrogen-medium`.
 - Task 5 has been run and recorded.
 - The `PLAN-ISSUES.md` items named under Source are marked resolved, or carried forward with a reason.

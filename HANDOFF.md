@@ -2546,3 +2546,30 @@ Issues: `PLAN-ISSUES.md` updated with the authorized existing-test records.
 Cleanup: no host processes started for this branch; `gate-batch6b-*` worktrees and logs to be removed after merge.
 Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
 Not done: native macOS and Windows CI on this branch head (running on push); Task 5 live checks (profile switch refusals, `agy-cli`/`dsh-cli` live model selection, `status_detail`, closing the 32 finished `active` Tickets).
+
+## 2026-12-02 — Lead handover: Gemini → Mac Gemini (after batch 6B Task 2)
+
+**State at handover (`main` `579ec83` plus this handover commit):**
+- **Batch 6B Task 2 is closed and merged.** Commits `dd4b4f1`, `b49c941`, `5959bc4`, `d5e1065`, `579ec83`; native macOS and Windows CI Run `46829930828` both green.
+- **What landed in Task 2:**
+  - Profile switch refusal reasons (409 unknown model with offered list, 409 running turn, 404 unknown profile) and Ticket tool `Refused` causes.
+  - Shared `MAX_TICKET_RUNS = 20` across store, triage, Hub tools, and lead MCP tools.
+  - Gate lost-race notice skip and `stage2.rs` terminal early-return docs.
+  - Manual Ticket close (`POST /api/tickets/{id}/close` for `done` / `cancelled`, guarding in-flight `outcome = 'reserved'` remote dispatches and refusing new/retried charges on closed Tickets).
+  - `pr_gates.status_detail` + `PrGateDto.status_detail` + regenerated `proto.ts` + sanitized Hub failure notices.
+  - `agy-cli` (21 models live) and `dsh-cli` (41 models live) profile model discovery via `resolve_cli_binary` and the user's headless `--patch`, plus profile-switch validation.
+  - Seatbelt `.config/gcloud` denial + `/dev/ttys*` read and write denial for other sessions, `PassThroughIsolation` deduplication, and authorized test updates (`scm_events_route_to_the_owning_hub_and_wake_it`, `completion_sink_offers_gate_once_per_settled_run`, `gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional`).
+- **Models (user, 2026-12-02, standing rule):**
+  - All models default to `medium` effort unless the user specifies otherwise.
+  - **Workers:** `codex` / `gpt-6.1-terra` / `medium` (Codex quota recently reset, with a reset voucher expiring 2026-12-02 11:42 — prioritize burning Codex quota).
+  - **Reviewers:** `agy` / `gemini-4-hydrogen-medium` (effort is in the model id).
+
+**Host state:**
+- `target/debug/polyclaved` is rebuilt from `main` (`579ec83`) and signed (`scripts/dev-sign-macos.sh`, `Identifier=dev.polyclave.polyclaved`), then **stopped** at the user's request so the user can launch it from their own terminal (`./target/debug/polyclaved`).
+- 0 active Runs (`pending` / `running` / `needs_review`). The 4 orphaned `r5bf6218f-a1` test processes were killed.
+- Task 2 Tickets `te77b0717` and `tf1244220` were closed as `done` via `POST /api/tickets/{id}/close`. The 32 earlier finished `active` Tickets remain for Task 5.
+- `polyclaved mcp-lead` is built into `target/debug/polyclaved` (`polyclaved mcp-lead --state-dir "$HOME/Library/Application Support/polyclave"`).
+
+**First steps for the next lead:**
+1. Confirm `polyclaved` is up on `127.0.0.1:4310` (re-read `local-auth.token` before calls).
+2. Ask the user before dispatching **Batch 6B Task 3** (per-repository merge modes `human`/`direct`/`by_risk` and automatic Ticket close, spec decision 18) in `docs/superpowers/plans/2026-12-01-polyclave-v5-batch6.md`, followed by Task 4 (UI, `status_detail` rendering, i18n, README) and Task 5 (live checks + closing the 32 stale Tickets).

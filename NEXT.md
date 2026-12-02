@@ -16,8 +16,8 @@ Batch 6A is closed (see `HANDOFF.md`, "Lead handover: Claude → Gemini (after b
 
 Remaining tasks: refusal reasons, Ticket close, test debt, and 6A carry-overs (Task 2), per-repository merge modes and automatic Ticket close (Task 3, decision 18), UI and README (Task 4), live check (Task 5).
 
-Models (user, 2026-12-02, current):
+Models (user, 2026-12-02, current; all models default to `medium` effort unless the user specifies otherwise):
 - Workers: `codex` / `gpt-6.1-terra` / effort `medium` (5-question adversarial self-review before committing).
-- Reviewers: `codex` / `gpt-6.2-sol` / effort `medium`. If a vendor hits its quota, stop and ask the user.
+- Reviewers: `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id). If a vendor hits its quota, stop and ask the user.
 
 Ask the user before dispatching.

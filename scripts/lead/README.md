@@ -6,9 +6,9 @@ This file is for the agent the user makes **lead** (主控). The lead plans each
 
 - **Language:** reply to the user in Chinese. Repository docs, commit messages and Worker prompts stay in English.
 - **Who writes what:** work is done by Polyclave Runs, not by the lead's own editor. The lead writes code itself only when a Worker cannot, for example when an adapter is broken. When it does, it says so in `HANDOFF.md`.
-- **Models** (user, 2026-12-02):
+- **Models** (user, 2026-12-02; all models default to `medium` effort unless the user specifies otherwise):
   - code (Worker): `codex` / `gpt-6.1-terra` / effort `medium` (run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before `commit_and_stage`);
-  - review: `codex` / `gpt-6.2-sol` / effort `medium`. Every review Run, including PR Gate reviewers. Reviewers must not write local absolute paths, `file://` links, Windows user-profile path literals, or long `task-`-prefixed filenames into reports (the privacy scan rejects them, `docs/LESSONS.md` lesson 35).
+  - review: `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id). Every review Run, including PR Gate reviewers. Reviewers must not write local absolute paths, `file://` links, Windows user-profile path literals, or long `task-`-prefixed filenames into reports (the privacy scan rejects them, `docs/LESSONS.md` lesson 35).
 
   If a vendor hits its spend cap beyond the configured fallback, stop and ask the user before switching vendors.
 - **Secrets:** never ask for, read, print or repeat a token, API key or password. Do not read keychain secret values.
