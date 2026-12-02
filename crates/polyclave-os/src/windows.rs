@@ -299,7 +299,12 @@ impl ManagedChild {
     /// the last job handle still terminates every process assigned to it.
     pub(crate) fn kill_and_wait(&mut self) {
         if let Err(err) = self.try_kill_and_wait() {
-            eprintln!("polyclave-os: ManagedChild::kill_and_wait failed: {err}");
+            // A best-effort write: `eprintln!` panics when stderr is broken, and
+            // this runs from `Drop`, so a panic here could abort while unwinding.
+            let _ = writeln!(
+                std::io::stderr(),
+                "polyclave-os: ManagedChild::kill_and_wait failed: {err}"
+            );
         }
     }
 
@@ -1326,8 +1331,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(query_err.kind(), io::ErrorKind::PermissionDenied);
 
+        // The success case returns on the second query, so its deadline only has
+        // to be long enough that descheduling cannot expire it first.
         let mut counts = [1u32, 0].into_iter();
-        wait_for_zero_active_processes(std::time::Duration::from_millis(200), || {
+        wait_for_zero_active_processes(std::time::Duration::from_secs(60), || {
             Ok(counts.next().unwrap_or(0))
         })
         .unwrap();
