@@ -1002,7 +1002,16 @@ On the batch 5 branch head (`1994b4e`), native macOS CI failed once at `bins/pol
 - **Finished Tickets that stay `active`:** batch 6 Task 2 (close by hand) and Task 3 (close after the merge, user decision 18).
 - **`dsh`:** stays P2 and is not in batch 6.
 
-## [direction, open] Polyclave Runs are invisible in the vendors' own apps
+## [direction, resolved 2026-12-03] Polyclave Runs are invisible in the vendors' own apps
+
+**Resolution (user, 2026-12-03): option A, recorded as spec decision 23.** Export each Run's session, with tokens stripped and `cwd` mapped back to the real repository, into the vendor's own history, under the matching project (create it when missing). The user wants it in the vendor's archive, grouped by project. Local layout found on 2026-12-03:
+- Codex: `~/.codex/archived_sessions/` is flat (`rollout-*.jsonl.zst`); the app groups by the session's `cwd` and its own index.
+- Claude: no archive on disk; only `~/.claude/projects/<encoded path>/`.
+- agy and dsh: history format not yet investigated.
+
+Build it per vendor, starting with Codex, behind a Settings switch that is off by default. For each vendor, confirm in a live check that the vendor's app lists the exported session before shipping. Do not write the vendor's index databases unless a live check shows it is needed and safe. Not yet in a batch.
+
+The original analysis follows.
 
 1. **What happened.**
    - On 2026-11-30 the user saw new threads under "Recent" in the Codex desktop app, not under the polyclave project, and asked why. Those were older threads from other tools.
@@ -1114,3 +1123,13 @@ The same call could back a Hub `wait_runs` tool.
 - `pr_gate_review_mode_round_trips` (`crates/polyclave-proto/src/lib.rs:146`): adds the neutral fields `merge_mode: RepoMergeMode::Human` and `extra_sensitive_paths: Vec::new()` to `RepoScmSettingDto` under the standing test-literal authorization; its round-trip assertion is unchanged.
 - `repository_override_defaults_and_local_fallback` (`bins/polyclaved/src/hub_api/tests.rs:6921`): adds neutral `merge_mode: None` and `extra_sensitive_paths: None` to `PutRepoScmSettingReq` under the standing test-literal authorization; its assertions are unchanged.
 - `apps/polyclave-app/ui/tests/repo-scm-settings.mjs`: extended as authorized by Batch 6B Task 4 item 13 to cover the 3-way `merge_mode` selector (`human`, `direct`, `by_risk`), `extra_sensitive_paths`, `designated_merger` disablement, and honest error rendering when `scmAccounts()` or `repoScmSettings()` fails, while preserving all existing assertions.
+
+## [detail, open] 2026-12-03 user decisions that need code (spec decisions 21–26)
+
+Recorded by the merge reviewer on 2026-12-03 from a design-versus-code audit with the user. None is in a batch yet.
+
+1. **One Hub session per project (decision 21).** Nothing enforces it today: `sessions` has no uniqueness on `(role='hub', repo_cwd)`, and `mesh_hub_session` (`bins/polyclaved/src/hub_api/http.rs:1883`) creates a separate mesh Hub per repository. Needed: enforce one Hub per canonical `repo_cwd`, route mesh dispatch to it, and decide what happens to existing duplicate Hubs (migration).
+2. **The Hub reviews proposals before discussing them with the user (decision 21).** Council today sends `direction`-level choices to the user and lets the Hub decide `detail` ones. Needed: the Hub always reviews the vendors' proposals first, then brings the reviewed plan to the user.
+3. **Revise limit 2, then the reviewer reports to the `manager` (decision 22).** `crates/polyclave-hub/src/pr_gate.rs:26` has `MAX_REVISE_ROUNDS = 3`; change to 2. After the 2nd revise round fails, the reviewer writes the four-part report (what happened with evidence; why, and which design assumption it exposes; 2–3 options with trade-offs; recommendation) to the project's `manager`. The `manager` writes a fix plan and dispatches it to the matching Worker, or escalates to the Hub, which notifies the user. Today the gate escalates straight to the Hub and no `manager` is involved. Open detail: which `manager` when a project has several (suggest the one whose vendor differs from both the writer and the reviewer, else the first); dispatches still count against the Ticket's `max_runs`.
+4. **Real embedding model for memory (decision 25).** Replace the 128-dim hashed trigram vectors (`crates/polyclave-store/src/stage4.rs:121`) with a real embedding model in hybrid scoring with FTS5. The user picks the model later; prefer a local model, no cloud embedding API. Adding the runtime needs plan authorization for the dependency, and downloading the model needs the user's consent.
+5. **Non-code tasks (decision 24): recorded only.** A task type with no worktree, no R1 and no review, for slides, spreadsheets and literature search, that replies with its result. Design later. `local_only` stays as it is.
