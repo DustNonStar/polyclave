@@ -1853,11 +1853,6 @@ async fn mesh_dispatch(
     }
 }
 
-/// Name of the per-repository Hub session that owns Runs admitted over the mesh.
-/// Keeping them apart from the user's own Hub chat means a remote Run never wakes
-/// a local Hub turn, and `request_id` repeats map to one stable admission key.
-const MESH_HUB_SESSION_NAME: &str = "Mesh remote";
-
 fn remote_worker_result(node_id: String, run: polyclave_proto::RunDto) -> Response {
     let status = serde_json::to_value(run.status)
         .ok()
@@ -1881,32 +1876,7 @@ fn remote_worker_result(node_id: String, run: polyclave_proto::RunDto) -> Respon
 /// Finds or creates the mesh Hub session for one canonical repository in a single
 /// write, so concurrent admissions agree on the same idempotency scope.
 fn mesh_hub_session(store: &Store, repo_text: String) -> polyclave_store::Result<String> {
-    store.write(move |db| {
-        let existing: Option<String> = db
-            .query_row(
-                "SELECT id FROM sessions WHERE role='hub' AND repo_cwd=?1 AND name=?2
-                 ORDER BY created_at,id LIMIT 1",
-                params![repo_text, MESH_HUB_SESSION_NAME],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = existing {
-            return Ok(id);
-        }
-        let stamp = now(db)?;
-        db.execute(
-            "INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at)
-             VALUES('builtin-hub','Codex CLI','codex_cli','[\"default\"]',?1)",
-            [&stamp],
-        )?;
-        let id = format!("mesh-{}", uuid::Uuid::new_v4().simple());
-        db.execute(
-            "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-             VALUES(?1,?2,'hub',?3,'builtin-hub','default',?4)",
-            params![id, MESH_HUB_SESSION_NAME, repo_text, stamp],
-        )?;
-        Ok(id)
-    })
+    store.project_hub(&repo_text, "Hub").map(|(id, _)| id)
 }
 
 async fn mesh_worker_run(

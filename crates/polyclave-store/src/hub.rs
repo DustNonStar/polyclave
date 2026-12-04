@@ -92,6 +92,21 @@ fn publish(db: &Connection, id: i64) -> Result<()> {
 pub const HOST_OBSERVATION_KIND: &str = "scm_observation";
 
 impl Store {
+    pub fn project_hub(&self, repo_cwd: &str, name_if_new: &str) -> Result<(String, bool)> {
+        let repo = repo_cwd.to_owned();
+        let name = name_if_new.to_owned();
+        self.write(move |db| {
+            if let Some(id) = db.query_row("SELECT id FROM sessions WHERE role='hub' AND repo_cwd=?1", [&repo], |r| r.get(0)).optional()? {
+                return Ok((id, false));
+            }
+            let stamp = now(db)?;
+            db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('builtin-hub','Local hub','codex_cli','[]',?1)", [&stamp])?;
+            let id = crate::new_id('s');
+            db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES(?1,?2,'hub',?3,'builtin-hub','default',?4)", params![id, name, repo, stamp])?;
+            Store::append_change(db, ChangeTopic::Inbox, &id, &json!({"id":id,"name":name,"role":"hub","repo_cwd":repo,"profile_id":"builtin-hub","provider_model":"default","vendor":null,"rolling_summary":"","agent_thread_id":null,"created_at":stamp}))?;
+            Ok((id, true))
+        })
+    }
     /// Close an open ticket only when all work and gates have settled.
     pub fn auto_close_ticket_if_settled(&self, ticket: &str) -> Result<Option<TicketIntent>> {
         let ticket = ticket.to_owned();

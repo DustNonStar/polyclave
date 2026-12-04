@@ -1153,3 +1153,9 @@ Answered by the user on 2026-12-04 (spec decision 39):
 - Gemini 4 order (user, 2026-12-04): Carbon above Neon, Hydrogen below Neon. Hydrogen cannot be a manager; it may still be a Worker or reviewer.
 
 Nothing is open for the user before batch 9.
+## Batch 8 Task 1 — authorized existing-test changes
+
+- `crates/polyclave-store/src/role_presets.rs`, `existing_v10_database_upgrades_and_reopens_with_saved_settings`: set the fixture to version 10 before reopening; the reopened assertion changes 10 to 11. `legacy_v10_provider_profiles_upgrades_to_allow_agy_cli_and_dsh_cli`: set the legacy fixture to version 10 and change the reopened assertion from 10 to 11.
+- `crates/polyclave-store/tests/store.rs`: `run_origin_snapshot_migrates_from_v9_keeps_the_first_snapshot_and_survives_reopen`, `test_results_table_upgrades_without_moving_the_schema_version`, `attempt_from_sha_upgrades_an_existing_ledger_without_moving_the_schema_version`, `pr_gate_status_detail_column_upgrades_existing_ledger`, `remote_intent_column_upgrades_an_existing_ledger_without_moving_the_schema_version`, and `pr_gates_gains_the_awaiting_state_and_keeps_its_rows_and_reviews` now assert version 11 instead of 10 after opening.
+- `crates/polyclave-store/tests/store.rs`, `fts_multi_word_nul_safety_tag_bounds_and_hub_receipt_edge_cases`: second Hub fixture repository changes from `repo` to `repo-second`.
+- `bins/polyclaved/src/hub_api/tests.rs`, `two_hub_sessions_with_the_same_request_id_get_two_remote_runs`: second Hub fixture repository changes from the first Hub's repository to that value plus `-second`. `mesh_worker_run_and_run_status_work_end_to_end_through_dispatch_remote`: expected new Hub name changes from `Mesh remote` to `Hub`.

@@ -125,7 +125,7 @@ impl Store {
             // Origin snapshot for the PR gate publish step: additive.
             migration.execute_batch(crate::publish::SCHEMA)?;
             migration.pragma_update(None, "user_version", 10)?;
-        } else if version != 10 {
+        } else if version > 11 {
             return Err(Error::Invalid("unsupported database schema"));
         }
         // Additive upgrades that check the live schema instead of user_version,
@@ -139,6 +139,10 @@ impl Store {
         crate::repo_scm::upgrade(&migration)?;
         crate::scm_cursors::upgrade(&migration)?;
         crate::test_results::upgrade(&migration)?;
+        if version <= 10 {
+            merge_project_hubs(&migration)?;
+            migration.pragma_update(None, "user_version", 11)?;
+        }
         migration.commit()?;
         upgrade_provider_profiles(&mut db)?;
         upgrade_runs_vendor(&mut db)?;
@@ -286,6 +290,78 @@ impl Store {
         )?;
         Ok(seq)
     }
+}
+
+fn merge_project_hubs(db: &Transaction<'_>) -> Result<()> {
+    let pairs = {
+        let mut q = db.prepare("SELECT s.id, (SELECT k.id FROM sessions k WHERE k.role='hub' AND k.repo_cwd=s.repo_cwd ORDER BY k.created_at,k.id LIMIT 1) FROM sessions s WHERE s.role='hub' ORDER BY s.created_at,s.id")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (old, keep) in pairs {
+        if old == keep {
+            continue;
+        }
+        db.execute("DELETE FROM hub_thread_ack WHERE session_id=?1", [&old])?;
+        db.execute(
+            "DELETE FROM hub_provider_threads WHERE session_id=?1",
+            [&old],
+        )?;
+        for (table, column) in [
+            ("runs", "hub_session_id"),
+            ("hub_input_requests", "session_id"),
+            ("remote_dispatches", "hub_session_id"),
+        ] {
+            let requests = {
+                let mut q = db.prepare(&format!(
+                    "SELECT request_id FROM {table} WHERE {column}=?1 ORDER BY request_id"
+                ))?;
+                let rows = q.query_map([&old], |r| r.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for request in requests {
+                let exists: bool = db.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?1 AND request_id=?2)"
+                    ),
+                    params![keep, request],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    let base = format!("{old}:{request}");
+                    let mut candidate = base.clone();
+                    let mut suffix = 0;
+                    while db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IN (?1,?2) AND request_id=?3)"), params![keep, old, candidate], |r| r.get::<_, bool>(0))? {
+                        suffix += 1;
+                        candidate = format!("{base}:{suffix}");
+                    }
+                    db.execute(
+                        &format!(
+                            "UPDATE {table} SET request_id=?3 WHERE {column}=?1 AND request_id=?2"
+                        ),
+                        params![old, request, candidate],
+                    )?;
+                }
+            }
+        }
+        db.execute("UPDATE turns SET status='interrupted', end_reason='host_lost', ended_at=COALESCE(ended_at,?3) WHERE session_id=?1 AND status='running' AND run_id IS NULL AND mode!='consult' AND EXISTS(SELECT 1 FROM turns WHERE session_id=?2 AND status='running' AND run_id IS NULL AND mode!='consult')", params![old, keep, now(db)?])?;
+        for (table, column) in [
+            ("messages", "session_id"),
+            ("turns", "session_id"),
+            ("tickets", "hub_session_id"),
+            ("runs", "hub_session_id"),
+            ("hub_input_requests", "session_id"),
+            ("remote_dispatches", "hub_session_id"),
+        ] {
+            db.execute(
+                &format!("UPDATE {table} SET {column}=?2 WHERE {column}=?1"),
+                params![old, keep],
+            )?;
+        }
+        db.execute("DELETE FROM sessions WHERE id=?1", [&old])?;
+    }
+    db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_hub_per_repo ON sessions(repo_cwd) WHERE role='hub';")?;
+    Ok(())
 }
 
 fn upgrade_ticket_budget(db: &mut Connection) -> Result<()> {

@@ -11,6 +11,18 @@ use serde_json::json;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn project_hub_returns_the_same_session_for_one_repo() {
+    let (_dir, store) = fixture();
+    let (first, created) = store.project_hub("/new-project", "First").unwrap();
+    assert!(created);
+    assert_eq!(
+        store.project_hub("/new-project", "Other").unwrap(),
+        (first, false)
+    );
+    assert!(store.project_hub("/another-project", "Hub").unwrap().1);
+}
+
+#[test]
 fn local_cli_token_is_persistent_and_peer_unbound() {
     let (dir, store) = fixture();
     let (device, token) = store.issue_local_cli_device_token("lead").unwrap();
@@ -844,7 +856,7 @@ fn fts_multi_word_nul_safety_tag_bounds_and_hub_receipt_edge_cases() {
     store.builtin_profiles().unwrap();
     store
         .write(|db| {
-            db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('s1','hub','hub','repo','builtin-hub','default','now')", [])?;
+            db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('s1','hub','hub','repo-second','builtin-hub','default','now')", [])?;
             db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('w1','worker','worker','repo','builtin-hub','default','now')", [])?;
             db.execute("INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at) VALUES('t1','s1','repo','title','{}','explicit_user',3,0,'active','now','now')", [])?;
             db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,vendor,instructions,repo_cwd,base_branch,base_sha,mirror_remote,status,current_attempt,max_attempts,created_at,updated_at) VALUES('r1','t1','s1','w1','req1','codex','do','repo','main','base','mirror','interrupted',1,3,'now','now')", [])?;
@@ -1508,7 +1520,7 @@ fn run_origin_snapshot_migrates_from_v9_keeps_the_first_snapshot_and_survives_re
         store
             .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?))
             .unwrap(),
-        10
+        11
     );
     // A Run admitted before snapshots existed has none.
     assert_eq!(store.run_origin_snapshot("run").unwrap(), None);
@@ -1537,6 +1549,46 @@ fn run_origin_snapshot_migrates_from_v9_keeps_the_first_snapshot_and_survives_re
     drop(store);
     let store = Store::open(&path).unwrap();
     assert_eq!(store.run_origin_snapshot("run").unwrap(), Some(first));
+}
+
+#[test]
+fn migration_merges_duplicate_hubs() {
+    let (dir, store) = fixture();
+    drop(store);
+    let path = dir.path().join("state.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX idx_sessions_one_hub_per_repo; PRAGMA user_version=10;
+        UPDATE sessions SET created_at='a' WHERE id='hub';
+        INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('h2','Hub','hub','repo','profile','test','b'),('w2','Worker','worker','repo','profile','test','b');
+        INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('t2','h2','repo','T','{}','explicit_user','active','now','now');
+        INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('r2','t2','h2','w2','request','repo','codex','x','m','main','sha','pending','now','now');
+        INSERT INTO messages(id,session_id,source,text,created_at) VALUES(101,'hub','user','a','now'),(102,'h2','user','b','now');
+        INSERT INTO hub_input_requests VALUES('hub','same',101),('h2','same',102);
+        INSERT INTO remote_dispatches(hub_session_id,request_id,node_id,ticket_id,outcome,created_at,updated_at) VALUES('hub','same','n','ticket','reserved','now','now'),('h2','same','n','t2','reserved','now','now');
+        INSERT INTO hub_provider_threads(session_id,profile_id,agent_thread_id,updated_at) VALUES('hub','profile','a','now'),('h2','profile','b','now');
+        INSERT INTO hub_thread_ack VALUES('hub','profile',101),('h2','profile',102);
+        INSERT INTO turns(session_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES('hub','hub','running','authorized','h','b','tok1','now'),('h2','hub','running','authorized','h','b','tok2','now');").unwrap();
+    drop(db);
+    let store = Store::open(&path).unwrap();
+    store.read(|db| {
+        for (table, column) in [("messages","session_id"),("turns","session_id"),("tickets","hub_session_id"),("runs","hub_session_id"),("hub_input_requests","session_id"),("remote_dispatches","hub_session_id")] {
+            let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table} WHERE {column}='h2'"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+            let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table} WHERE {column}='hub'"), [], |r| r.get(0))?;
+            assert_eq!(count, 2, "{table}");
+        }
+        assert_eq!(db.query_row("SELECT request_id FROM runs WHERE id='r2'", [], |r| r.get::<_,String>(0))?, "h2:request");
+        for (table, column) in [("runs","hub_session_id"),("hub_input_requests","session_id"),("remote_dispatches","hub_session_id")] {
+            let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table} WHERE {column}='hub' AND request_id LIKE 'h2:%'"), [], |r| r.get(0))?;
+            assert_eq!(count, 1, "{table}");
+        }
+        assert_eq!(db.query_row("SELECT count(*) FROM hub_thread_ack", [], |r| r.get::<_,i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM hub_provider_threads", [], |r| r.get::<_,i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM turns WHERE session_id='hub' AND status='interrupted' AND end_reason='host_lost' AND ended_at IS NOT NULL", [], |r| r.get::<_,i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM sessions WHERE role='hub'", [], |r| r.get::<_,i64>(0))?, 1);
+        assert!(db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('h3','Hub','hub','repo','profile','test','now')", []).is_err());
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -1752,7 +1804,7 @@ fn test_results_table_upgrades_without_moving_the_schema_version() {
     let version: i64 = store
         .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     // Reopening runs the additive step again and must stay harmless.
     drop(store);
     let store = Store::open(&path).unwrap();
@@ -1804,7 +1856,7 @@ fn attempt_from_sha_upgrades_an_existing_ledger_without_moving_the_schema_versio
     let version: i64 = store
         .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     drop(store);
     // A ledger written before revisions has the Attempt row but no start commit.
     {
@@ -1842,7 +1894,7 @@ fn attempt_from_sha_upgrades_an_existing_ledger_without_moving_the_schema_versio
     let version: i64 = store
         .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 }
 
 #[test]
@@ -1860,7 +1912,7 @@ fn pr_gate_status_detail_column_upgrades_existing_ledger() {
             db.query_row("SELECT count(*) FROM pragma_table_info('pr_gates') WHERE name='status_detail'", [], |r| r.get(0))?,
             db.query_row("PRAGMA user_version", [], |r| r.get(0))?,
         ))).unwrap();
-        assert_eq!((count, version), (1, 10));
+        assert_eq!((count, version), (1, 11));
     }
 }
 
@@ -1890,7 +1942,7 @@ fn remote_intent_column_upgrades_an_existing_ledger_without_moving_the_schema_ve
     let version: i64 = store
         .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     // Reopening runs the additive step again and must stay harmless.
     drop(store);
     let store = Store::open(&path).unwrap();
@@ -2127,7 +2179,7 @@ fn pr_gates_gains_the_awaiting_state_and_keeps_its_rows_and_reviews() {
     let version: i64 = store
         .read(|db| Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 }
 
 #[test]

@@ -262,7 +262,7 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch(
             "DROP TABLE IF EXISTS role_presets;
-             DROP TABLE IF EXISTS review_policy;",
+             DROP TABLE IF EXISTS review_policy; PRAGMA user_version=10;",
         )
         .unwrap();
         let version = || {
@@ -286,7 +286,7 @@ mod tests {
         drop(store);
 
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(version(), 10);
+        assert_eq!(version(), 11);
         assert_eq!(reopened.get_role_presets().unwrap(), vec![saved]);
         assert_eq!(reopened.get_review_policy().unwrap(), policy);
     }
@@ -426,7 +426,7 @@ mod provider_profile_upgrade_tests {
              INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
                VALUES('builtin-hub','Hub','codex_cli','[]','now');
              INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-               VALUES('s1','Hub','hub','/tmp/repo','builtin-hub','default','now');",
+               VALUES('s1','Hub','hub','/tmp/repo','builtin-hub','default','now'); PRAGMA user_version=10;",
         )
         .unwrap();
         db.pragma_update(None, "foreign_keys", true).unwrap();
@@ -459,7 +459,7 @@ mod provider_profile_upgrade_tests {
                     [],
                 )?;
                 let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-                assert_eq!(version, 10);
+                assert_eq!(version, 11);
                 Ok(())
             })
             .unwrap();

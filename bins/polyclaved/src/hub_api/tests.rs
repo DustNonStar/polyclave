@@ -4477,7 +4477,7 @@ async fn mesh_worker_run_and_run_status_work_end_to_end_through_dispatch_remote(
         .unwrap();
     assert_eq!(source, "explicit_user");
     assert_eq!(max_runs, 1);
-    assert_eq!(session_name, "Mesh remote");
+    assert_eq!(session_name, "Hub");
     assert!(primary.runs.list().unwrap().is_empty());
 
     // Repeating the request_id is idempotent: same Run, nothing new admitted.
@@ -5027,6 +5027,35 @@ async fn mesh_pair() -> MeshPair {
         repo,
         srv,
     }
+}
+
+#[tokio::test]
+async fn mesh_dispatch_uses_the_project_hub() {
+    let p = mesh_pair().await;
+    let (hub, _) = p.remote.store.project_hub(&p.repo, "Existing").unwrap();
+    insert_ticket(&p.primary.store, "t-project", "hub", &p.repo, 1, "active");
+    let result = p
+        .primary
+        .call_tool(
+            &ToolScope::new(1, "hub", "hub", &p.repo),
+            "dispatch_remote",
+            remote_worker_run("t-project", "project-request"),
+        )
+        .await
+        .unwrap();
+    let run_id = result["run_id"].as_str().unwrap().to_owned();
+    let expected = hub.clone();
+    let repo = p.repo.clone();
+    p.remote.store.read(move |db| {
+        let (run_hub, ticket_hub): (String, String) = db.query_row("SELECT r.hub_session_id,t.hub_session_id FROM runs r JOIN tickets t ON t.id=r.ticket_id WHERE r.id=?1", [&run_id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(run_hub, expected);
+        assert_eq!(ticket_hub, expected);
+        assert_eq!(db.query_row("SELECT count(*) FROM sessions WHERE role='hub' AND repo_cwd=?1", [&repo], |r| r.get::<_,i64>(0))?, 1);
+        Ok(())
+    }).unwrap();
+    p.srv.abort();
+    p.remote.close().await;
+    p.primary.close().await;
 }
 
 fn remote_worker_run(ticket: &str, request_id: &str) -> Value {
@@ -5841,7 +5870,7 @@ async fn two_hub_sessions_with_the_same_request_id_get_two_remote_runs() {
         .write(|db| {
             db.execute_batch(
                 "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-                 SELECT 'hub2','Second hub',role,repo_cwd,profile_id,provider_model,created_at
+                 SELECT 'hub2','Second hub',role,repo_cwd || '-second',profile_id,provider_model,created_at
                  FROM sessions WHERE id='hub';",
             )?;
             Ok(())

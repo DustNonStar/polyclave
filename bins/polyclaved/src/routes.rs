@@ -14,9 +14,8 @@ use polyclave_core::{
     runner::TurnRunner,
     runs::{Resolution, RunManager, RunRequest},
 };
-use polyclave_proto::{ApiError, ChangeTopic, RunStatus, TurnMode};
-use polyclave_store::{new_id, now, Changes, Error, Store};
-use rusqlite::params;
+use polyclave_proto::{ApiError, RunStatus, TurnMode};
+use polyclave_store::{Changes, Error, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{convert::Infallible, path::PathBuf, time::Duration};
@@ -411,17 +410,11 @@ async fn register(State(app): State<App>, Json(input): Json<Register>) -> Reply 
     Ok(Json(blocking(move||{
         let repo=polyclave_os::canonical_real_path(&input.repo_cwd).map_err(|_|Error::Invalid("invalid repository path"))?;
         let repo=repo.to_str().ok_or(Error::Invalid("repository path is not valid Unicode"))?.to_owned();
-        app.store.write(move|db|{
-            let stamp=now(db)?;
-            db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at)
-                VALUES('builtin-hub','Local hub','codex_cli','[]',?1)",[&stamp])?;
-            let id=new_id('s');
-            db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-                VALUES(?1,?2,'hub',?3,'builtin-hub','default',?4)",params![id,input.name,repo,stamp])?;
-            let session = json!({"id":id,"name":input.name,"role":"hub","repo_cwd":repo,"profile_id":"builtin-hub","provider_model":"default",
-                "vendor":null,"rolling_summary":"","agent_thread_id":null,"created_at":stamp});
-            Store::append_change(db,ChangeTopic::Inbox,&id,&session)?;
-            Ok(session)
+        let (id, _) = app.store.project_hub(&repo, &input.name)?;
+        app.store.read(move |db| {
+            Ok(db.query_row("SELECT id,name,role,repo_cwd,profile_id,provider_model,vendor,rolling_summary,agent_thread_id,created_at FROM sessions WHERE id=?1", [&id], |r| Ok(json!({
+                "id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,"repo_cwd":r.get::<_,String>(3)?,"profile_id":r.get::<_,String>(4)?,"provider_model":r.get::<_,String>(5)?,"vendor":r.get::<_,Option<String>>(6)?,"rolling_summary":r.get::<_,String>(7)?,"agent_thread_id":r.get::<_,Option<String>>(8)?,"created_at":r.get::<_,String>(9)?
+            })))?)
         })
     }).await?))
 }
@@ -995,6 +988,50 @@ mod tests {
             panic!("expected change events");
         };
         assert!(events.iter().any(|e| e.topic == ChangeTopic::Inbox));
+    }
+
+    #[tokio::test]
+    async fn concurrent_register_creates_one_hub() {
+        let (dir, store, app) = fixture();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let request = |name: &'static str| {
+            let app = app.clone();
+            let barrier = barrier.clone();
+            let repo = repo.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                let response = app
+                    .oneshot(
+                        Request::post("/api/sessions")
+                            .header("host", "127.0.0.1:4310")
+                            .header("authorization", "Bearer test-only")
+                            .header("content-type", "application/json")
+                            .body(Body::from(json!({"name":name,"repo_cwd":repo}).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            })
+        };
+        let a = request("First");
+        let b = request("Second");
+        let (a, b) = (a.await.unwrap(), b.await.unwrap());
+        assert_eq!(a, b);
+        let count = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT count(*) FROM sessions WHERE role='hub'", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

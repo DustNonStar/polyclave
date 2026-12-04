@@ -38,7 +38,7 @@ use polyclave_proto::{
     ReviewMode, ReviewVerdict, RolePresetDto, TurnMode, Vendor,
 };
 use polyclave_store::{now, Curator, HubCompletion, HubTurn, MemoryFilter, Store};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
