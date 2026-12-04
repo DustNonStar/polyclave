@@ -1162,10 +1162,11 @@ mod tests {
     fn agy_hub_launch_uses_acp_bridge_with_host_tools_only_and_no_disk_config() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
+        let second_repo = dir.path().join("repo-second");
         let scratch = dir.path().join("hub-read-only");
         let home = dir.path().join("isolated-homes/agy");
         let tmp = dir.path().join("tmp");
-        for path in [&repo, &scratch, &home, &tmp] {
+        for path in [&repo, &second_repo, &scratch, &home, &tmp] {
             std::fs::create_dir_all(path).unwrap();
         }
         let agy = dir
@@ -1182,6 +1183,7 @@ mod tests {
 
         let store = Store::open(dir.path().join("hub.sqlite")).unwrap();
         let repo_str = repo.to_string_lossy().into_owned();
+        let second_repo_str = second_repo.to_string_lossy().into_owned();
         store
             .write({
                 let repo_str = repo_str.clone();
@@ -1199,7 +1201,7 @@ mod tests {
                     db.execute(
                         "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
                          VALUES('hub-default','HubDefault','hub',?1,'agy-cli','default','now')",
-                        [&repo_str],
+                        [&second_repo_str],
                     )?;
                     Ok(())
                 }

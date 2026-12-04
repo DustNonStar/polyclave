@@ -86,7 +86,7 @@ pub struct RepoScmSettingDto {
 }
 
 fn default_max_revise_rounds() -> u32 {
-    3
+    2
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]

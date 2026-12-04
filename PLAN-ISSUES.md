@@ -1,5 +1,9 @@
 # Plan issues
 
+## Batch 8 Task 3 review — authorized existing-test change
+
+- `crates/polyclave-hub/src/cli_provider.rs`, `agy_hub_launch_uses_acp_bridge_with_host_tools_only_and_no_disk_config`: the `hub-default` fixture's `repo_cwd` changes from `repo_str` to `repo_str` plus `-second`; the `hub-model` fixture and assertions remain unchanged.
+
 ## [detail, open] Batch 8 Task 3 — escalation report attempt count
 
 1. **What happened.** The request says to retry an invalid report at most twice, matching `MAX_SCHEMA_RETRIES` in `crates/polyclave-hub/src/council.rs:152`, which loops over `0..=MAX_SCHEMA_RETRIES` (three attempts). The requested `escalation_report_falls_back_after_two_bad_replies` says two invalid replies must produce a fallback instead.
