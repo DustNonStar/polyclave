@@ -1138,9 +1138,9 @@ Recorded by the merge reviewer on 2026-12-03 from a design-versus-code audit wit
 
 ## [detail, scheduled 2026-12-04] 2026-12-04 user decisions 27–38 (design phase, managers, routing)
 
-Recorded by the merge reviewer on 2026-12-04. Spec decisions 27–39 and section 4.7. Scheduled in the roadmap:
+Recorded by the merge reviewer on 2026-12-04. Spec decisions 27–40 and section 4.7. Scheduled in the roadmap:
 - batch 8: decision 36 (heterogeneity by model vendor; `is_distinct_reviewer` in `crates/polyclave-hub/src/pr_gate.rs` compares CLI tools only, so an `agy` reviewer on `claude-opus-5.5` passes as heterogeneous to a Claude Code Worker today);
-- batch 9: decisions 27, 28, 39 (managers per model vendor, model floors and defaults, wider permissions, deep-research runtime; `CLI_TIMEOUT = 600s` in `crates/polyclave-hub/src/cli_provider.rs` must not apply to managers);
+- batch 9: decisions 27, 28, 39, 40 (managers per model vendor, model floors and defaults, Hub and manager compaction and notebook, Hub model fallback — `sessions.rolling_summary` exists but no code writes it, and `hub_delta` in `crates/polyclave-store/src/hub.rs` replays every message on rebuild or a new profile; wider permissions, deep-research runtime; `CLI_TIMEOUT = 600s` in `crates/polyclave-hub/src/cli_provider.rs` must not apply to managers);
 - batch 10: decisions 29–31 (signed reports, design phase, decision owners);
 - batch 11: decisions 32–34 (priority list, quota fallback, two-stage consultation, messages through `polyclaved`);
 - batch 12: decision 35 (milestone audits);

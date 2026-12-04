@@ -2,7 +2,7 @@
 
 **Current state (2026-12-04):**
 - Batches 6B and 7A–7D are merged to `main`; native macOS and Windows CI are green (`check #205`).
-- The user recorded spec decisions 21–26 on 2026-12-03 and 27–39 on 2026-12-04 (design phase, managers per model vendor, decision owners, problem routing, milestone audits, project identity, AI contributors, manager model floors). Section 4.7 of the spec turns them into tables, tools and flows. The order of the remaining work is in `docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md`.
+- The user recorded spec decisions 21–26 on 2026-12-03 and 27–40 on 2026-12-04 (design phase, managers per model vendor, decision owners, problem routing, milestone audits, project identity, AI contributors, manager model floors, Hub compaction and notebook). Section 4.7 of the spec turns them into tables, tools and flows. The order of the remaining work is in `docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md`.
 
 ## Do
 

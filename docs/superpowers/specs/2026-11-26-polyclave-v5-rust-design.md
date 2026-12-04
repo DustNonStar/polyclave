@@ -191,6 +191,25 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 宿主维护“模型 → 厂商与档位”对照表（与第 36 条的厂商对照表合并），用户可在设置中为新出的模型补充档位；不在表中的模型不能作为 manager，直到用户补充。
     - Gemini 4 的档位顺序（2026-12-04 用户确认）：Carbon 高于 Neon，Hydrogen 低于 Neon。因此 Carbon 与 Neon 可做 manager，Hydrogen 不行（Hydrogen 仍可做 Worker 或 Reviewer）。
     - MiniMax 使用 OpenAI 兼容 API，推迟到最后的“agent 与 API 扩容支持”阶段再接入（修订第 27 条中的示例）。
+40. **主控是会话不是模型；上下文压缩与记事本**（2026-12-04 用户决定）：
+    - **主控是会话。** 主控会话（`role='hub'`）的全部消息留在 `polyclave.sqlite`（第 4 条），驱动它的模型可以替换。替换后，新模型按“记事本 → 最新摘要 → 摘要之后的消息”接手，不依赖旧模型的原生线程。
+    - **额度用完自动换主控模型。** 主控也使用第 32 条的模型优先列表：当前模型额度不足（`/api/usage` 低于阈值，或上一次调用返回额度错误）时，宿主按列表换下一个可用模型，写一条宿主消息说明“从谁换到谁、为什么”，并通知用户。用户也可以随时手动换。
+    - **主控同样有模型下限。** 主控模型适用第 39 条的下限（OpenAI 至少 Luna，Anthropic 至少 Sonnet，Google 至少 Neon，DeepSeek 两者皆可）；低于下限的模型不能做主控，也不会被自动替补选中。
+    - **上下文压缩（宿主触发，原始消息永不删除）：**
+      - 触发条件：待发送上下文的估算 token 超过目标模型上下文窗口的 60%（阈值可在设置中调整）；或者换模型、重建原生线程之前。
+      - 压缩方式：宿主让当前主控模型执行一轮 `mode='compact'` 的压缩轮，按固定结构写摘要：目标、已定决定（带编号）、进行中的 Ticket 与 Run、待用户回答的问题、用户的偏好与约束、下一步。缺少小节的摘要被拒绝，宿主重试一次，再失败就保留上一版摘要并通知用户。
+      - 摘要按版本存入 `hub_summaries`，记录它覆盖到哪一条消息（`covers_through_msg_id`）。此后拼装上下文时，用最新摘要代替它覆盖的消息，只附上之后的消息。
+      - `sessions.rolling_summary` 始终等于最新一版摘要的正文（兼容现有字段；当前代码从未写入它）。
+      - 原始消息一律保留；主控可以用 `search_session_history` 按需搜索被压缩掉的旧消息。
+      - CLI 型提供方自己的原生压缩照常进行；宿主的摘要用于换模型、重建线程以及 API 型提供方。
+    - **主控记事本：**
+      - 每个主控会话一本，主控用 `notebook_read` / `notebook_write` 读写，不需要审核。
+      - 固定小节：当前目标、进行中、已定决定编号、待用户回答、约束与偏好、下一步。
+      - 上限 8000 字符（可在设置中调整）；超过上限的写入被拒绝，主控必须先整理再写。
+      - 每次写入都保留历史版本（`notebook_revisions`），并记录是谁写的（模型厂商与模型，或用户）。用户可以在界面查看历史并直接修改。
+      - 每一轮都把记事本放在上下文最前面（系统指令与项目记忆简报之后、摘要之前），所以压缩和换模型都不会丢失它。
+      - 和项目记忆（`memory_*`）分开：记事本记当前的工作状态，可随时改写；项目记忆记长期经验，需要审核。
+    - **manager 共用同一套机制。** manager 也是长期会话（第 27 条），同样使用压缩与记事本；manager 的记事本只有它自己和用户能看，主控看不到（避免两段式答疑的第一段被提前影响）。
 
 ---
 
@@ -676,6 +695,17 @@ milestone_audits     -- 里程碑审核开关与结果
 
 manager_web_log      -- manager 访问过的网址（只记录，不拦截）
   manager_session_id, url, at
+
+hub_summaries        -- 主控与 manager 会话的压缩摘要（第 40 条），只追加
+  id, session_id, version, covers_through_msg_id, body_markdown,
+  written_by_vendor, written_by_model, turn_id, created_at
+  UNIQUE(session_id, version)
+
+session_notebooks    -- 每个主控或 manager 会话一本记事本（第 40 条）
+  session_id PRIMARY KEY, body_markdown, char_limit (默认 8000), version, updated_at
+
+notebook_revisions   -- 记事本的每一次写入，只追加
+  session_id, version, body_markdown, author (model_vendor/model 或 'user'), turn_id, created_at
 ```
 
 #### 4.7.3 manager 的工具（宿主 MCP，仅 `manager` 角色可见）
@@ -691,6 +721,8 @@ manager_web_log      -- manager 访问过的网址（只记录，不拦截）
 | `decide_consultation({ consultation_id, choice: "manager" \| "worker", reason })` | 两段式第二段：看过 Worker 建议后最终决定 |
 | `escalate_to_hub({ consultation_id 或 gate_id, reason })` | 需要用户决定时上交主控 |
 | `memory_brief` / `memory_search` / `memory_propose` | 沿用现有记忆工具 |
+| `notebook_read` / `notebook_write({ body_markdown, expected_version })` | 读写本会话的记事本（第 40 条；主控同样可用） |
+| `search_session_history({ query, limit? })` | 搜索本会话被压缩掉的旧消息（第 40 条；主控同样可用） |
 
 CLI 型 manager 运行在宿主沙箱中：可写范围为其临时目录、隔离 home 与 state `tmp`，不可读钥匙串与凭据目录，允许联网。
 
@@ -738,6 +770,8 @@ CLI 型 manager 运行在宿主沙箱中：可写范围为其临时目录、隔�
 - 里程碑审核开关（随方案生成）。
 - “模型 → 厂商与档位”对照表的用户补充项（新模型要先补充档位，才能被选为 manager）。
 - manager 临时目录占用与清理。
+- 主控模型：当前模型、手动切换，以及额度用完时是否按优先列表自动切换（默认开）。
+- 上下文压缩阈值（默认上下文窗口的 60%）与记事本上限（默认 8000 字符）；每个会话的摘要版本与记事本历史可查看，记事本可直接编辑。
 
 ---
 
