@@ -1,3 +1,4 @@
+use crate::ModelVendor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -673,6 +674,31 @@ pub struct PrReviewDto {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct EscalationOption {
+    pub label: String,
+    pub meaning: String,
+    pub pros: String,
+    pub cons: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct EscalationReport {
+    pub what_happened: String,
+    pub why: String,
+    pub options: Vec<EscalationOption>,
+    pub recommendation: String,
+    pub author_model_vendor: ModelVendor,
+    pub author_model: String,
+    pub generated_by: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub enum RouteTarget {
+    Manager { session_id: String, reason: String },
+    Hub { session_id: String },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
 pub struct PrGateDto {
     pub id: String,
     pub run_id: String,
@@ -691,6 +717,8 @@ pub struct PrGateDto {
     pub review_mode: Option<ReviewMode>,
     pub scm_policy: Option<ScmPolicy>,
     pub merger_login: Option<String>,
+    pub escalation_report: Option<EscalationReport>,
+    pub escalation_route: Option<RouteTarget>,
     pub reviews: Vec<PrReviewDto>,
     pub updated_at: String,
 }

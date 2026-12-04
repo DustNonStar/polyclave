@@ -76,6 +76,9 @@ mod tests {
             ReviewCoverageExcludedDto,
             ReviewCoverageDto,
             PrReviewDto,
+            EscalationOption,
+            EscalationReport,
+            RouteTarget,
             PrGateDto,
             PrGateDiffDto,
             PauseStateDto,
@@ -131,6 +134,8 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
             let gate = PrGateDto {
                 scm_policy: None,
                 merger_login: None,
+                escalation_report: None,
+                escalation_route: None,
                 id: "g".into(),
                 run_id: "r".into(),
                 ticket_id: "t".into(),

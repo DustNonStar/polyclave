@@ -390,6 +390,8 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     auto_merge_armed: r.get(12)?,
                     scm_policy: r.get::<_, Option<String>>(15)?.map(|v| decode_enum(&v)).transpose()?,
                     merger_login: r.get(16)?,
+                    escalation_report: None,
+                    escalation_route: None,
                     reviews: Vec::new(),
                     updated_at: r.get(13)?,
                     review_mode: r

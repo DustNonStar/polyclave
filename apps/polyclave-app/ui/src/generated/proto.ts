@@ -113,7 +113,13 @@ export type ReviewCoverageDto = { base_sha: string, head_sha: string, chunks: Ar
 
 export type PrReviewDto = { id: string, pr_gate_id: string, reviewer_vendor: Vendor, reviewer_model: string, reviewed_sha: string, verdict: ReviewVerdict, comments: string, coverage: ReviewCoverageDto | null, github_review_id: number | null, created_at: string, };
 
-export type PrGateDto = { id: string, run_id: string, ticket_id: string, repo_slug: string, branch: string, base_sha: string, head_sha: string, pr_number: number | null, pr_url: string | null, status: PrGateStatus, status_detail: string | null, scope_violations: Array<string>, revise_rounds: number, auto_merge_armed: boolean, review_mode: ReviewMode | null, scm_policy: ScmPolicy | null, merger_login: string | null, reviews: Array<PrReviewDto>, updated_at: string, };
+export type EscalationOption = { label: string, meaning: string, pros: string, cons: string, };
+
+export type EscalationReport = { what_happened: string, why: string, options: Array<EscalationOption>, recommendation: string, author_model_vendor: ModelVendor, author_model: string, generated_by: string, };
+
+export type RouteTarget = { "Manager": { session_id: string, reason: string, } } | { "Hub": { session_id: string, } };
+
+export type PrGateDto = { id: string, run_id: string, ticket_id: string, repo_slug: string, branch: string, base_sha: string, head_sha: string, pr_number: number | null, pr_url: string | null, status: PrGateStatus, status_detail: string | null, scope_violations: Array<string>, revise_rounds: number, auto_merge_armed: boolean, review_mode: ReviewMode | null, scm_policy: ScmPolicy | null, merger_login: string | null, escalation_report: EscalationReport | null, escalation_route: RouteTarget | null, reviews: Array<PrReviewDto>, updated_at: string, };
 
 export type PrGateDiffDto = { gate_id: string, base_sha: string, head_sha: string, text: string, bytes: number, truncated: boolean, };
 

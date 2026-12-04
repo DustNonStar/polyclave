@@ -9,6 +9,7 @@ pub mod pr_gate;
 pub mod provider;
 pub mod publish_origin;
 pub mod repo_tools;
+pub mod routing;
 pub mod scm;
 pub mod scm_observer;
 pub mod triage;
