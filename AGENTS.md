@@ -96,6 +96,19 @@ Several agents build this project. The user relays messages between them by hand
 10. **Self-review & honest verification.** Run a self-review pass on your diff before handing back, and explicitly separate in `HANDOFF.md` what was verified only with offline fakes/mocks from what remains unverified in real environments.
 11. **Cleanup.** Stop every host, fake codex and browser you start, and say so in the report.
 
+## Network actions in the Gemini App (MCP first)
+
+The Gemini App asks the user to approve every shell command that touches the network. Each prompt stops the work until the user clicks. So, when you run in the Gemini App:
+
+1. **Use an MCP tool for anything that leaves the machine.** Never run these through the shell: `git push`, `git fetch`, `git pull`, `git clone`, `git ls-remote`, `gh ...`, `curl`, `wget`, `npx`, `npm install`, `pip install`, `brew ...`.
+   - Git with a remote (push `main`, fetch, delete a remote branch): the git MCP.
+   - GitHub reads and writes (files, commits, branches, CI runs, issues, pull requests): the `github` MCP.
+   - Polyclave work (tickets, runs, sessions, the PR gate): the `polyclave` MCP.
+2. **Local work stays local.** Edit files, run `scripts/privacy-scan.sh`, and run `git status`, `git diff`, `git log`, `git add` and `git commit` with your own file and shell tools. These do not need the network.
+3. **Keep Rust and npm offline.** Run `cargo` with `--offline` added to the commands in the standing rules, for example `cargo test --locked --offline --workspace`. Do not run `npm install`; use the `node_modules` already in the checkout. If a command fails because a crate or package is missing, stop and ask the user to fetch it; do not retry online.
+4. **No MCP tool for it?** Say which command needs the network and why, and ask the user once, in one message, before you run it. Do not try shell variants of the same command one after another.
+5. **A tool is blocked?** If the app blocks your own file or shell tools, tell the user exactly which step is left (the file and the text to add, or the command), and finish the remaining git steps with the git MCP after the user says it is done.
+
 ## Hand checks
 
 - **Where to run them.** Run every hand-check fixture (scratch repos, host state, fake-codex files) under `/tmp/polyclave-hc/<job>/`, never under your home directory. Paths in screenshots then carry no user name.
