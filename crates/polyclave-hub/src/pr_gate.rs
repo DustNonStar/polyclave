@@ -11,9 +11,9 @@ use crate::{
 use polyclave_core::{scope::check_touched_paths, worktree::WorktreeManager, GitError};
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{
-    is_heterogeneous, model_vendor, AgentRole, ModelVendor, PauseStateDto, PrGateDto, PrGateStatus,
-    ReasoningEffort, ReviewCoverageChunkDto, ReviewCoverageDto, ReviewCoverageExcludedDto,
-    ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
+    is_heterogeneous, model_vendor, AgentRole, EscalationOption, EscalationReport, ModelVendor,
+    PauseStateDto, PrGateDto, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
+    ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
 };
 use polyclave_store::{NewPrGate, NewPrReview, Store};
 use sha2::{Digest, Sha256};
@@ -452,7 +452,36 @@ pub struct ReviewOutcome {
     pub comments: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct EscalationReportRequest {
+    pub spec: ReviewerSpec,
+    pub gate_id: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub range_overview: String,
+    pub review_history: Vec<String>,
+    pub ticket_goal: String,
+}
+
+pub fn valid_escalation_report(report: &EscalationReport) -> bool {
+    !report.what_happened.trim().is_empty()
+        && !report.why.trim().is_empty()
+        && !report.recommendation.trim().is_empty()
+        && (2..=3).contains(&report.options.len())
+        && report.options.iter().all(|o| {
+            [&o.label, &o.meaning, &o.pros, &o.cons]
+                .iter()
+                .all(|s| !s.trim().is_empty())
+        })
+}
+
 pub trait ReviewerExecutor: Send + Sync {
+    fn write_escalation_report<'a>(
+        &'a self,
+        _req: EscalationReportRequest,
+    ) -> BoxFuture<'a, Result<EscalationReport>> {
+        Box::pin(async { Err(Error::Protocol) })
+    }
     /// Cheap local check that `spec` can resolve a provider (a CLI binary found
     /// or a configured API profile). The gate runs it for every selected
     /// reviewer before anything is pushed or a PR is opened.
@@ -1678,6 +1707,7 @@ pub async fn execute_admitted_pr_gate(
         .unwrap_or(MAX_REVISE_ROUNDS)
         .clamp(1, 10);
 
+    let mut review_history = Vec::new();
     // Heterogeneous disposable worktree review loop (up to max_revise_rounds)
     loop {
         if !local && deps.store.pause_state().map_err(map_store_err)?.paused {
@@ -1703,6 +1733,7 @@ pub async fn execute_admitted_pr_gate(
             1
         };
         let mut first_round: Vec<ReviewOutcome> = Vec::new();
+        let mut last_overview = String::new();
         for round in 0..rounds {
             let summary = if round == 1 {
                 let mut summary = first_round
@@ -1752,6 +1783,7 @@ pub async fn execute_admitted_pr_gate(
                     .collect::<Vec<_>>()
                     .join("\n")
             );
+            last_overview = overview.clone();
             for (seat, spec) in selected_reviewers.iter().enumerate() {
                 let mirror = req.mirror_path.clone();
                 let sha = current_head.clone();
@@ -1908,20 +1940,86 @@ pub async fn execute_admitted_pr_gate(
             break;
         }
 
+        review_history.push(revise_comments.join("\n---\n"));
         if gate.revise_rounds >= max_revise_rounds {
+            let spec = selected_reviewers.first().ok_or(Error::Policy)?.clone();
+            let author = model_vendor(spec.vendor, &spec.model);
+            let ticket_goal = deps
+                .store
+                .hub_ticket_mandate(&gate.ticket_id)
+                .ok()
+                .and_then(|(_, mandate)| {
+                    mandate
+                        .get("goal")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let report_req = EscalationReportRequest {
+                spec: spec.clone(),
+                gate_id: gate.id.clone(),
+                base_sha: req.base_sha.clone(),
+                head_sha: current_head.clone(),
+                range_overview: last_overview,
+                review_history: review_history.clone(),
+                ticket_goal,
+            };
+            let mut report = None;
+            for _ in 0..2 {
+                if let Ok(mut candidate) = deps
+                    .reviewer
+                    .write_escalation_report(report_req.clone())
+                    .await
+                {
+                    if valid_escalation_report(&candidate) {
+                        candidate.author_model_vendor = author;
+                        candidate.author_model = spec.model.clone();
+                        candidate.generated_by = "reviewer".into();
+                        report = Some(candidate);
+                        break;
+                    }
+                }
+            }
+            let report = report.unwrap_or_else(|| EscalationReport {
+                what_happened: review_history.join("\n---\n"),
+                why: "The review did not converge within the revise limit; the cause requires investigation.".into(),
+                recommendation: "Inspect the reviews and decide how to proceed toward the ticket goal.".into(),
+                options: vec![
+                    EscalationOption { label: "Revise".into(), meaning: "Address the review findings".into(), pros: "May resolve the findings".into(), cons: "Requires more work".into() },
+                    EscalationOption { label: "Reconsider".into(), meaning: "Review the goal and approach".into(), pros: "May reveal a better approach".into(), cons: "Requires a decision".into() },
+                ], author_model_vendor: author, author_model: spec.model, generated_by: "host_fallback".into(),
+            });
+            let hub = req
+                .hub_session_id
+                .clone()
+                .or_else(|| gate_owner(&deps.store, &gate.run_id))
+                .ok_or(Error::Store)?;
+            let (author_cli, author_model, _) = lookup_author_launch(&deps.store, &req.run_id)?;
+            let route = crate::routing::route_problem(
+                &deps.store,
+                &req.repo_slug,
+                &hub,
+                &[],
+                model_vendor(author_cli, author_model.as_deref().unwrap_or("default")),
+            )?;
             let escalated = deps
                 .store
-                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Escalated)
+                .record_pr_gate_escalation(&gate.id, &report, &route)
                 .map_err(map_store_err)?;
-            enqueue_hub_notice(
-                &deps.store,
-                req.hub_session_id.as_deref(),
-                &format!("pr_gate:{}:max_revise", escalated.id),
-                &format!(
-                    "PR gate {} escalated after {} revise rounds",
-                    escalated.id, escalated.revise_rounds
-                ),
-            );
+            if escalated.escalation_report.as_ref() == Some(&report) {
+                let options = report
+                    .options
+                    .iter()
+                    .map(|o| {
+                        format!(
+                            "### {}\n{}\nPros: {}\nCons: {}",
+                            o.label, o.meaning, o.pros, o.cons
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                deps.store.hub_enqueue_external(&hub, &format!("pr_gate:{}:max_revise", gate.id), &format!("PR gate {}\n\n## What Happened\n{}\n\n## Why\n{}\n\n## Options\n{}\n\n## Recommendation\n{}", gate.id, report.what_happened, report.why, options, report.recommendation)).map_err(map_store_err)?;
+            }
             return Ok(escalated);
         }
 
@@ -7631,6 +7729,143 @@ mod tests {
         assert_eq!(gate.status, PrGateStatus::ReviseRequested);
         assert_eq!(reviewer.calls.load(Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    struct EscalationReviewer {
+        reviews: AtomicUsize,
+        reports: AtomicUsize,
+        invalid: bool,
+    }
+    impl ReviewerExecutor for EscalationReviewer {
+        fn check_available(&self, _: &ReviewerSpec) -> Result<()> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            _: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            let n = self.reviews.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(ReviewOutcome {
+                    verdict: ReviewVerdict::Revise,
+                    comments: format!("round {n}"),
+                })
+            })
+        }
+        fn write_escalation_report<'a>(
+            &'a self,
+            _: EscalationReportRequest,
+        ) -> BoxFuture<'a, Result<EscalationReport>> {
+            self.reports.fetch_add(1, Ordering::SeqCst);
+            let invalid = self.invalid;
+            Box::pin(async move {
+                Ok(EscalationReport {
+                    what_happened: if invalid { "" } else { "history" }.into(),
+                    why: "cause".into(),
+                    recommendation: "revise".into(),
+                    options: vec![
+                        EscalationOption {
+                            label: "a".into(),
+                            meaning: "a".into(),
+                            pros: "a".into(),
+                            cons: "a".into()
+                        };
+                        2
+                    ],
+                    author_model_vendor: ModelVendor::Other,
+                    author_model: "incorrect".into(),
+                    generated_by: "incorrect".into(),
+                })
+            })
+        }
+    }
+    async fn run_escalation_fixture(
+        fix: &GitFixture,
+        reviewer: Arc<EscalationReviewer>,
+    ) -> PrGateDto {
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer,
+            worker_revise: Some(Arc::new(MockRevise {
+                next_sha: fix.good_head_sha.clone(),
+                bounces: AtomicUsize::new(0),
+            })),
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+        };
+        let request = range_request(fix, &fix.good_head_sha, "feat/escalation");
+        run_pr_gate(&deps, request).await.unwrap()
+    }
+    fn escalation_reviewer(invalid: bool) -> Arc<EscalationReviewer> {
+        Arc::new(EscalationReviewer {
+            reviews: AtomicUsize::new(0),
+            reports: AtomicUsize::new(0),
+            invalid,
+        })
+    }
+    #[tokio::test]
+    async fn revise_limit_is_two() {
+        let fix = setup_git_and_store();
+        let reviewer = escalation_reviewer(false);
+        let gate = run_escalation_fixture(&fix, reviewer.clone()).await;
+        assert_eq!(reviewer.reviews.load(Ordering::SeqCst), 3);
+        assert_eq!(gate.revise_rounds, 2);
+        assert_eq!(gate.status, PrGateStatus::Escalated);
+        let report = gate.escalation_report.unwrap();
+        assert_eq!(report.generated_by, "reviewer");
+        assert_eq!(report.author_model_vendor, ModelVendor::Anthropic);
+        assert_eq!(report.author_model, "claude-sonnet-4-6");
+        assert!((2..=3).contains(&report.options.len()));
+    }
+    #[tokio::test]
+    async fn escalation_report_falls_back_after_two_bad_replies() {
+        let fix = setup_git_and_store();
+        let reviewer = escalation_reviewer(true);
+        let gate = run_escalation_fixture(&fix, reviewer.clone()).await;
+        assert_eq!(reviewer.reports.load(Ordering::SeqCst), 2);
+        let report = gate.escalation_report.unwrap();
+        assert_eq!(report.generated_by, "host_fallback");
+        for n in 0..3 {
+            assert!(report.what_happened.contains(&format!("round {n}")));
+        }
+    }
+    #[tokio::test]
+    async fn escalation_routes_through_route_problem() {
+        let fix = setup_git_and_store();
+        let gate = run_escalation_fixture(&fix, escalation_reviewer(false)).await;
+        assert_eq!(
+            gate.escalation_route,
+            Some(polyclave_proto::RouteTarget::Hub {
+                session_id: "hub".into()
+            })
+        );
+        let messages: Vec<String> = fix.store.read(|db| {
+            let mut q = db.prepare("SELECT text FROM messages WHERE session_id='hub' AND source='host' AND queued=1")?;
+            let rows = q.query_map([], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?; Ok(rows)
+        }).unwrap();
+        assert_eq!(messages.len(), 1);
+        for part in [
+            &gate.id[..],
+            "## What Happened",
+            "## Why",
+            "## Options",
+            "## Recommendation",
+        ] {
+            assert!(messages[0].contains(part));
+        }
+    }
+    #[tokio::test]
+    async fn escalation_report_survives_restart() {
+        let fix = setup_git_and_store();
+        let gate = run_escalation_fixture(&fix, escalation_reviewer(false)).await;
+        let reopened = Store::open(fix._dir.path().join("ledger"))
+            .unwrap()
+            .pr_gate(&gate.id)
+            .unwrap();
+        assert_eq!(reopened.escalation_report, gate.escalation_report);
+        assert_eq!(reopened.escalation_route, gate.escalation_route);
     }
 
     struct AlwaysReviseReviewer;
