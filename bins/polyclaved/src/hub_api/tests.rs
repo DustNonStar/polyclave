@@ -3389,7 +3389,7 @@ async fn pr_gate_http_reports_same_vendor_refusal() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body)
-        .contains("reviewer vendor must differ from the author vendor"));
+        .contains("author model vendor: Openai; refused reviewer model vendors: Openai; insufficient heterogeneous reviewer seats"));
     hub.close().await;
 }
 
@@ -3469,7 +3469,7 @@ async fn pr_gate_tool_reports_same_vendor_refusal() {
     assert!(matches!(err, Error::ReviewerVendor(_)));
     assert_eq!(
         err.to_string(),
-        "reviewer vendor must differ from the author vendor"
+        "author model vendor: Openai; refused reviewer model vendors: Openai; insufficient heterogeneous reviewer seats"
     );
     hub.close().await;
 }
