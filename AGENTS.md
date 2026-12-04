@@ -96,18 +96,21 @@ Several agents build this project. The user relays messages between them by hand
 10. **Self-review & honest verification.** Run a self-review pass on your diff before handing back, and explicitly separate in `HANDOFF.md` what was verified only with offline fakes/mocks from what remains unverified in real environments.
 11. **Cleanup.** Stop every host, fake codex and browser you start, and say so in the report.
 
-## Network actions in the Gemini App (MCP first)
+## Network actions in the Gemini App (one approval per chat)
 
-The Gemini App asks the user to approve every shell command that touches the network. Each prompt stops the work until the user clicks. So, when you run in the Gemini App:
+In the Gemini App, two kinds of call stop the work for the user's approval:
 
-1. **Use an MCP tool for anything that leaves the machine.** Never run these through the shell: `git push`, `git fetch`, `git pull`, `git clone`, `git ls-remote`, `gh ...`, `curl`, `wget`, `npx`, `npm install`, `pip install`, `brew ...`.
-   - Git with a remote (push `main`, fetch, delete a remote branch): the git MCP.
-   - GitHub reads and writes (files, commits, branches, CI runs, issues, pull requests): the `github` MCP.
-   - Polyclave work (tickets, runs, sessions, the PR gate): the `polyclave` MCP.
-2. **Local work stays local.** Edit files, run `scripts/privacy-scan.sh`, and run `git status`, `git diff`, `git log`, `git add` and `git commit` with your own file and shell tools. These do not need the network.
-3. **Keep Rust and npm offline.** Run `cargo` with `--offline` added to the commands in the standing rules, for example `cargo test --locked --offline --workspace`. Do not run `npm install`; use the `node_modules` already in the checkout. If a command fails because a crate or package is missing, stop and ask the user to fetch it; do not retry online.
-4. **No MCP tool for it?** Say which command needs the network and why, and ask the user once, in one message, before you run it. Do not try shell variants of the same command one after another.
-5. **A tool is blocked?** If the app blocks your own file or shell tools, tell the user exactly which step is left (the file and the text to add, or the command), and finish the remaining git steps with the git MCP after the user says it is done.
+- a shell command run with `RequiresNetworkAccess=true` (the network card, which offers "Allow for this chat");
+- an MCP call marked destructive. The built-in git MCP marks `git_push` as destructive, so every `git_push` asks again and offers no lasting allow.
+
+So, when you run in the Gemini App:
+
+1. **Local work: shell with `RequiresNetworkAccess=false`.** Edit files, run `scripts/privacy-scan.sh`, and run `git status`, `git diff`, `git log`, `git add` and `git commit` as shell commands with network access off. These need no approval. Do not use the git MCP for them.
+2. **Push: one shell command with `RequiresNetworkAccess=true`.** Run `git fetch origin && git push origin main` as a single shell command, after the privacy scan prints `clean`. The user answers the network card once with "Allow for this chat"; later network commands in the same chat then run without asking. Never call the git MCP's `git_push`.
+3. **Batch the network work.** Do every network step of a job (fetch, push, deleting a remote branch) together, at the end, so the card appears at most once per chat. Do not set `RequiresNetworkAccess=true` for a command that does not need it.
+4. **GitHub and Polyclave: use their MCP servers.** Use the `github` MCP for GitHub reads and writes (files, CI runs, issues, pull requests) and the `polyclave` MCP for tickets, runs, sessions and the PR gate. Never run `gh`, `curl` or `wget` in the shell for these.
+5. **Keep Rust and npm offline.** Run `cargo` with `--offline` added to the commands in the standing rules, for example `cargo test --locked --offline --workspace`. Do not run `npm install`; use the `node_modules` already in the checkout. If a crate or package is missing, stop and ask the user to fetch it.
+6. **A tool is blocked?** Tell the user exactly which step is left (the file and the text to add, or the command), and continue after the user says it is done. Do not try variants of the same command one after another.
 
 ## Hand checks
 
