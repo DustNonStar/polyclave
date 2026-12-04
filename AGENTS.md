@@ -77,6 +77,7 @@ Several agents build this project. The user relays messages between them by hand
    - Do not change `docs/`, `AGENTS.md`, `REVIEWER.md` or `NEXT.md`. The one exception is saving a reviewer message verbatim, as step 2 of the loop says.
 6. **Pushing.**
    - **AI attribution.** AI attribution (`Co-authored-by:` / "Generated with …") from any AI agent is allowed; private paths, secrets, and personal email addresses remain prohibited by `scripts/privacy-scan.sh`.
+   - **Every AI credits itself (spec decision 38).** Each AI agent that writes or co-writes a commit (Claude, Gemini, ChatGPT/Codex, DeepSeek or any other) adds its own `Co-authored-by: <name> <address>` trailer, using its vendor's official identity. Never invent an address; if you do not know your vendor's official one, use the name only in the commit body and say so in the report.
    - Push only the branch `main` (plain `git push origin main`; never `--force`).
    - Push only at the end of a job, or when you stop for a `PLAN-ISSUES.md` item.
    - Before pushing, run `scripts/privacy-scan.sh`. It must print `clean`. If it finds something, fix it with a new commit, never by rewriting history, and run it again.

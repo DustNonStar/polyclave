@@ -1,16 +1,19 @@
-# Next job: Batch 8 — one Hub per project, the manager escalation loop, Hub-reviewed councils
+# Next job: Batch 8 — one Hub per project, model-vendor heterogeneity, revise limit two with the reviewer's report
 
 **Current state (2026-12-04):**
 - Batches 6B and 7A–7D are merged to `main`; native macOS and Windows CI are green (`check #205`).
-- On 2026-12-03 the user recorded spec decisions 21–26 (`7f17e42`). The order of the remaining work is in `docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md`.
+- The user recorded spec decisions 21–26 on 2026-12-03 and 27–38 on 2026-12-04 (design phase, managers per model vendor, decision owners, problem routing, milestone audits, project identity, AI contributors). Section 4.7 of the spec turns them into tables, tools and flows. The order of the remaining work is in `docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md`.
 
 ## Do
 
-1. Read `docs/superpowers/plans/2026-12-04-polyclave-v5-batch8.md`, including its "Lead decisions" and "Review Focus".
-2. Ask the user before dispatching. Then dispatch Task 1; after it is merged, Tasks 2 and 3 (Task 3 rebases onto Task 2 for the migration number); then Task 4, the live check.
-3. Optional, from the last job: Batch 6B Task 5 live check (`polyclaved mcp-setup`, `/api/usage`, Ticket close, mobile `#notice`) and deleting the merged `origin/dot/batch7` branch.
+1. Read `docs/superpowers/plans/2026-12-04-polyclave-v5-batch8.md`, including "Lead decisions" and "Review Focus".
+2. Ask the user before dispatching. Tasks 1 and 2 may run in parallel; Task 3 after Task 2 is merged; then Task 4, the live check.
+3. Before batch 9 starts, ask the user: the MiniMax endpoint (OpenAI-compatible or not), and the default model for each manager.
+4. Optional, from the last job: Batch 6B Task 5 live check (`polyclaved mcp-setup`, `/api/usage`, Ticket close, mobile `#notice`) and deleting the merged `origin/dot/batch7` branch.
 
-## Models (user, 2026-12-02; all models default to `medium` effort unless the user specifies otherwise)
+## Models (user, 2026-12-02 and 2026-12-04)
 
 - Workers: `codex` / `gpt-6.1-terra` / effort `medium` (run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before committing).
 - Reviewers: `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id). If a vendor hits its quota, stop and ask the user.
+- Managers (from batch 9): effort `high` by default (spec decision 28).
+- Every AI adds its own `Co-authored-by:` trailer with its vendor's official identity (spec decision 38, `AGENTS.md` rule 6).

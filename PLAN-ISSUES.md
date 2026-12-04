@@ -1124,12 +1124,27 @@ The same call could back a Hub `wait_runs` tool.
 - `repository_override_defaults_and_local_fallback` (`bins/polyclaved/src/hub_api/tests.rs:6921`): adds neutral `merge_mode: None` and `extra_sensitive_paths: None` to `PutRepoScmSettingReq` under the standing test-literal authorization; its assertions are unchanged.
 - `apps/polyclave-app/ui/tests/repo-scm-settings.mjs`: extended as authorized by Batch 6B Task 4 item 13 to cover the 3-way `merge_mode` selector (`human`, `direct`, `by_risk`), `extra_sensitive_paths`, `designated_merger` disablement, and honest error rendering when `scmAccounts()` or `repoScmSettings()` fails, while preserving all existing assertions.
 
-## [detail, open] 2026-12-03 user decisions that need code (spec decisions 21–26)
+## [detail, scheduled 2026-12-04] 2026-12-03 user decisions that need code (spec decisions 21–26)
 
-Recorded by the merge reviewer on 2026-12-03 from a design-versus-code audit with the user. None is in a batch yet.
+Recorded by the merge reviewer on 2026-12-03 from a design-versus-code audit with the user.
+
+**Scheduled (2026-12-04), see `docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md`:** item 1 → batch 8 Task 1. Item 2 is superseded by the design phase (spec decisions 29–31, batch 10). Item 3 → batch 8 Task 3 (limit and report) and batch 11 (manager routing; the open detail on manager choice is answered by decisions 31–32). Item 4 → batch 14. Item 5 → batch 17.
 
 1. **One Hub session per project (decision 21).** Nothing enforces it today: `sessions` has no uniqueness on `(role='hub', repo_cwd)`, and `mesh_hub_session` (`bins/polyclaved/src/hub_api/http.rs:1883`) creates a separate mesh Hub per repository. Needed: enforce one Hub per canonical `repo_cwd`, route mesh dispatch to it, and decide what happens to existing duplicate Hubs (migration).
 2. **The Hub reviews proposals before discussing them with the user (decision 21).** Council today sends `direction`-level choices to the user and lets the Hub decide `detail` ones. Needed: the Hub always reviews the vendors' proposals first, then brings the reviewed plan to the user.
 3. **Revise limit 2, then the reviewer reports to the `manager` (decision 22).** `crates/polyclave-hub/src/pr_gate.rs:26` has `MAX_REVISE_ROUNDS = 3`; change to 2. After the 2nd revise round fails, the reviewer writes the four-part report (what happened with evidence; why, and which design assumption it exposes; 2–3 options with trade-offs; recommendation) to the project's `manager`. The `manager` writes a fix plan and dispatches it to the matching Worker, or escalates to the Hub, which notifies the user. Today the gate escalates straight to the Hub and no `manager` is involved. Open detail: which `manager` when a project has several (suggest the one whose vendor differs from both the writer and the reviewer, else the first); dispatches still count against the Ticket's `max_runs`.
 4. **Real embedding model for memory (decision 25).** Replace the 128-dim hashed trigram vectors (`crates/polyclave-store/src/stage4.rs:121`) with a real embedding model in hybrid scoring with FTS5. The user picks the model later; prefer a local model, no cloud embedding API. Adding the runtime needs plan authorization for the dependency, and downloading the model needs the user's consent.
 5. **Non-code tasks (decision 24): recorded only.** A task type with no worktree, no R1 and no review, for slides, spreadsheets and literature search, that replies with its result. Design later. `local_only` stays as it is.
+
+## [detail, scheduled 2026-12-04] 2026-12-04 user decisions 27–38 (design phase, managers, routing)
+
+Recorded by the merge reviewer on 2026-12-04. Spec decisions 27–38 and section 4.7. Scheduled in the roadmap:
+- batch 8: decision 36 (heterogeneity by model vendor; `is_distinct_reviewer` in `crates/polyclave-hub/src/pr_gate.rs` compares CLI tools only, so an `agy` reviewer on `claude-opus-5.5` passes as heterogeneous to a Claude Code Worker today);
+- batch 9: decisions 27, 28 (managers per model vendor, wider permissions, deep-research runtime; `CLI_TIMEOUT = 600s` in `crates/polyclave-hub/src/cli_provider.rs` must not apply to managers);
+- batch 10: decisions 29–31 (signed reports, design phase, decision owners);
+- batch 11: decisions 32–34 (priority list, quota fallback, two-stage consultation, messages through `polyclaved`);
+- batch 12: decision 35 (milestone audits);
+- batch 13: decision 37 (project identity across agents);
+- last: decision 38 README contributors section. The co-author trailer rule of decision 38 applies from now on (`AGENTS.md` standing rule 6).
+
+Open for the user before batch 9: the MiniMax endpoint (OpenAI-compatible or not), and which model each manager uses by default.

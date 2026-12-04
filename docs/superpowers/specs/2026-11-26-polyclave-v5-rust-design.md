@@ -112,9 +112,9 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 工作方式：用户把想法告诉主控 → 主控让各厂商模型（`manager` / `council`）分别出具体方案 → 主控审核这些方案 → 主控带着审核后的方案与用户讨论。主控每次都先审核再与用户讨论，而不只是把 `direction` 级问题转给用户。
 22. **返工上限 2 轮，超限交给 `manager` 出方案**（2026-12-03 用户决定，具体化第 15 条中的“返工熔断”）：
     - 同一 PR Gate 的返工上限定为 **2 轮**（代码中现为 `MAX_REVISE_ROUNDS = 3`，需改为 2）。返工 2 次后仍不通过，视为设计出现偏差或问题，不再局部打补丁。
-    - 第 2 轮返工后仍有问题时，Reviewer 按四要素写出结构化报告（发生了什么与证据、为什么出现及是否暴露设计前提问题、2–3 个选项及取舍、推荐方案），上报给该项目的 **`manager`**（常驻顾问，读代码、参加 council，负责出方案）。
-    - `manager` 出修正方案并交由对应的 Worker 执行；`manager` 认为需要用户决定时，上报主控，由主控通知用户。
-    - 角色区分：`manager` 是可直聊的长期只读顾问会话；`reviewer` 是 PR Gate 每次临时启动、在一次性 worktree 中盲审精确 SHA 的审查，不是会话。
+    - 第 2 轮返工后仍有问题时，Reviewer 按四要素写出结构化报告（发生了什么与证据、为什么出现及是否暴露设计前提问题、2–3 个选项及取舍、推荐方案），上报给负责该部分设计的 **`manager`**。负责人按第 31 条“设计决定归属”确定，替补按第 32 条；与 Worker 实现中遇到问题的上报走同一套路由（第 33 条）。
+    - `manager` 出修正方案，由宿主派给对应的 Worker 执行；`manager` 认为需要用户决定时，上报主控，由主控通知用户。同一 PR Gate 只给 `manager` 一次修正机会，修正后的评审仍不通过则交主控。
+    - 角色区分：`manager` 是可直聊的长期顾问会话（权限见第 28 条）；`reviewer` 是 PR Gate 每次临时启动、在一次性 worktree 中盲审精确 SHA 的审查，不是会话。（2026-12-04 修订：原写“只读”，现按第 28 条扩大权限。）
 23. **Run 会话导出到厂商自己的历史目录（PLAN-ISSUES 方案 A）**（2026-12-03 用户决定）：
     - 每个 Run 的会话在去除令牌、把 `cwd` 映射回真实项目路径后，导出到该厂商自己的历史目录，并归到对应的项目下；该项目在厂商目录中不存在时新建。
     - 用户希望放在厂商的**归档区**中按项目分类，便于查找。实测本机布局（2026-12-03）：Codex 的 `~/.codex/archived_sessions/` 是平铺目录（`rollout-*.jsonl.zst`），App 依靠会话内的 `cwd` 与自身索引按项目归类；Claude 在文件层面没有归档区，只有按项目编码分目录的 `~/.claude/projects/<编码路径>/`；agy 与 dsh 的历史格式尚未调研。
@@ -131,6 +131,51 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - **Mesh 保留并继续实现**：参考 `google/agentmesh` 的设计，先实现，由用户后续测试。
     - **用量页 UI 暂缓**：先完成功能，最后统一做 UI（含 `dsh-cost-meter` 环图、24h DNA 条、逐轮 Sparkline）。
     - **自举测试**（在 Polyclave 中由主控驱动 Polyclave 自身开发）由用户后续自行测试；当前主控在 Gemini App 中，其不允许外部调用。
+27. **角色总览：一个主控 + 每个模型厂商一个 manager + 按任务派发的 Worker 与 Reviewer**（2026-12-04 用户决定）：
+    - **主控（`hub`）**：每个项目 1 个长期会话（第 21 条）。与用户讨论需求，组织 manager 调研，整合报告并与用户定案，生成任务清单，派发任务，处理 manager 上交的问题并通知用户。
+    - **`manager`**：每个项目、每个**模型厂商**一个长期会话（例如 OpenAI 用 Sol、Anthropic 用 Opus、Google 用 Gemini 4 Neon、DeepSeek 用 v4.1 flash、MiniMax 用 M4，可增减）。负责深度调研、出方案、对自己负责的设计决定答疑与修正、在里程碑审核项目方向。原生线程与记忆长期保留，设计阶段的调研上下文在实施阶段仍可用。
+    - **Worker**：按任务临时派发，一个 Run 一个会话，只在自己的 Attempt worktree 中写代码。
+    - **Reviewer**：每次 PR Gate 临时启动，在一次性 worktree 中盲审精确 SHA，审完即销毁。
+    - 接入方式不限于 CLI：manager 可以是 CLI 型（codex、claude、agy、dsh）或 API 型（OpenAI 兼容端点，例如 DeepSeek、MiniMax）。agy 可调用 Gemini 4 Neon / Carbon / Hydrogen 以及 Claude Opus / Sonnet（2026-12-04 用户截图确认）。
+28. **manager 权限扩大**（2026-12-04 用户决定，取代第 7 条中 `manager` “严格只读看仓”的部分）：
+    - **允许**：联网（搜索、读取网页与文档）；读取本项目代码；把外部项目拉取到 manager 专属临时目录并阅读；在宿主沙箱中运行拉下来的代码；写方案与调研文件。
+    - **禁止**：写本项目的代码或工作区、`git push`、自行派发 Worker、读取钥匙串与用户登录凭据。修正方案的派发由宿主执行。
+    - **专属临时目录**：`<state-dir>/manager-scratch/<project-id>/<model-vendor>/`，跨轮次保留，可由用户在设置中清理；不放进项目仓库。
+    - **沙箱**：运行拉下来的代码时使用宿主沙箱（macOS 为 Seatbelt），可写范围仅限该临时目录与该厂商隔离 home 及 state `tmp`，不可读钥匙串与 `~/.ssh` 等凭据目录，允许联网。
+    - **联网工具**：有原生联网工具的厂商使用其原生工具（Codex、Claude、agy）；API 型 manager 使用宿主提供的统一 `web_search` / `web_fetch` 工具。网页内容按不可信数据处理。
+    - **泄露风险的取舍**：读私有代码与联网同时存在时，无法完全杜绝内容被带出；这与所有同类 agent 一样，用户接受此风险，不做严格限制。宿主只记录 manager 访问过的网址，供事后查看。
+    - **推理强度**：manager 默认 `high`（Worker 与 Reviewer 仍默认 `medium`，见 2026-12-02 决定）。
+    - **时长**：调研默认**不限时**。设置中提供以 15 分钟为一档的调节项，最高 3 小时，“不限”为默认档。不限时不等于不管：宿主做存活检查（长时间无任何输出即判定卡死并通知用户），用户可随时停止。现有 `CLI_TIMEOUT = 600s` 对 manager 调研不再适用。调研作为后台任务运行，不阻塞用户与主控对话，并定期上报进度。
+29. **方案文件与调研报告必须署名，不做匿名**（2026-12-04 用户决定，设计阶段取代 council 的匿名呈递）：
+    - 每份调研报告与方案文件都署名：模型厂商、模型、推理强度、生成时间、对应调研题目。署名用于在最终方案中标注每条设计决定的第一、第二负责人。
+    - manager 可以在专属临时目录中起草文件，最终通过宿主工具提交，存入 `polyclave.sqlite` 并保留文件版本；定案后由宿主把最终方案提交进项目仓库（例如 `docs/` 下），与 Worker 代码由宿主代为提交的方式一致。
+    - 盲审只保留在代码评审：Reviewer 审代码时仍看不到 Worker 的身份与自我背书（第 15 条不变）。
+30. **设计阶段流程**（2026-12-04 用户决定，具体化第 21 条）：用户与主控对话确定要做什么 → 主控把调研题目派给所选 manager → 各 manager 按统一模板独立调研并提交署名报告 → 主控在主控会话中总结、整合、分析每份报告 → 主控与用户讨论并确定最终方案 → 最终方案拆成带编号与负责人的设计决定 → 主控生成任务清单。目的：在项目初期尽可能确定方案与细节，减少实施中的返工和“功能实现了但不是用户想要的”。调研报告模板见 4.7 节。
+31. **设计决定归属**（2026-12-04 用户决定）：
+    - 最终方案拆成一条条带编号的设计决定（例如 `D3：前端使用 Tauri v2`），每条记录：选定的方案、提出过该方案的全部 manager、**第一负责人**与**第二负责人**、所依据的报告版本。
+    - 负责人规则：只有一个 manager 提出该方案时，它是第一负责人；多个 manager 提出同一方案时，按“与实施该部分的 Worker 异构优先”排序，再按设置中的模型优先列表排序，依次为第一、第二负责人。
+    - 任务清单中的每个任务标注它依赖的设计决定编号，宿主据此路由问题。
+32. **模型优先列表与额度替补**（2026-12-04 用户决定）：
+    - 设置中提供一个默认的模型优先列表，用户可随时根据自己的额度调整顺序。
+    - 负责人额度不足（`/api/usage` 低于阈值，或调用时返回额度错误）时，先找第二负责人，再按优先列表找可用的 manager，跳过与 Worker 同厂商的模型。
+    - 替补 manager 没参与过该部分设计，上报时必须附上该设计决定的记录、原方案和原调研报告。
+33. **Worker 问题上报与两段式提问**（2026-12-04 用户决定）：
+    - Worker 在实现中遇到需要 manager 决定的问题时上报四项：实现方案是什么、出现了什么问题、为什么出现、Worker 建议的解决方案。
+    - 宿主先只把前三项交给负责的 manager；manager 给出自己的解决方案后，宿主先把它存档，再把 Worker 的建议交给 manager，由 manager 最终决定用自己的方案还是 Worker 的方案，防止 manager 直接照搬 Worker 的方案。manager 改用 Worker 方案时必须写明理由；其原方案不可被改写。
+    - 宿主把最终方案作为指令交回 Worker 执行；manager 认为需要用户决定时，上报主控，由主控通知用户。
+    - 第 22 条的评审失败报告走同一套路由：设计决定 → 负责人 → 替补 → 主控 → 用户。
+34. **manager 与 Worker 经宿主直接发消息**（2026-12-04 用户决定）：
+    - manager 与 Worker 之间直接发消息，不经过文档。“宿主”指本机后台程序 `polyclaved`，它不是模型、不消耗 token，只负责转发、记录与执行规则。
+    - 所有消息记入 `polyclave.sqlite`，用户与主控可随时查看，里程碑审核可引用。
+    - 宿主负责执行第 33 条的提问顺序，并限制同一问题的来回次数（默认 3 次），超过后上交主控。
+35. **里程碑审核**（2026-12-04 用户决定）：
+    - 每到一个里程碑或阶段结束，由所有（或用户选中的）manager 对照**当前最新批准版本**的项目方案与当前实现做一次审核，确认方向与功能实现正确。设计决定需保留版本记录：用户中途改过方向时，以新版本为准，不以最初版本为准。
+    - 审核开关根据方案中的里程碑动态生成：大阶段默认开启、小阶段默认关闭，每个开关显示预计 token 花费，用户可随时关闭（例如为了节省 token 跳过中期审核）。
+36. **按模型厂商判断异构**（2026-12-04 用户决定）：
+    - “异构”按**模型厂商**（OpenAI、Anthropic、Google、DeepSeek、MiniMax 等）判断，不按 CLI 工具判断。例如 agy 调用 Claude Opus 审查 Claude Code 写的代码属于同厂商，不算异构。当前代码（`crates/polyclave-hub/src/pr_gate.rs` 的 `is_distinct_reviewer`）只比较 CLI 工具，需要修正。
+    - 宿主维护“模型 → 模型厂商”对照表；遇到不认识的模型按同厂商处理（不放行）。该对照表同时用于 Reviewer 异构判断、manager 的厂商划分与第 31、32 条的负责人排序。
+37. **跨厂商识别同一项目**（2026-12-04 用户决定）：同一个项目在 Codex、Claude Code 等不同 agent 的历史中出现时，Polyclave 要能自动识别为同一项目。识别依据依次为：git 公共目录的真实路径（同一仓库的所有 worktree 都指向它）、规范化的远端地址、仓库根提交哈希（项目移动或重新 clone 后不变）。这也是第 23 条会话导出的前提。
+38. **AI 贡献者署名**（2026-12-04 用户决定）：每一个参与本项目的 AI（Claude、Gemini、ChatGPT/Codex、DeepSeek 等）都有资格列在贡献者中。各 AI 在自己的提交中用其厂商的官方身份添加 `Co-authored-by:` 署名（不得编造邮箱；使用前确认该地址属于厂商官方账号）。README 贡献者栏同时列出人类与 AI 贡献者（该栏仍按第 26 条放到最后做）。
 
 ---
 
@@ -552,6 +597,127 @@ CREATE TABLE change_log (
 3. **GitHub Actions 矩阵与仓库治理同步**：
    - 在 `macos-latest` 与 `windows-latest` 上并行执行：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `polyclave-proto` 的 `ts-rs` 导出一致性检查）与 `scripts/privacy-scan.sh`（阶段 1A 同步更新以豁免 `Cargo.lock` 的 400 KB 文件大小限制，保留本地路径与密钥扫描，并同步更新 `AGENTS.md` / `REVIEWER.md` 验证命令）。
    - 阶段 1B `apps/polyclave-app/ui` 落地后，在 CI 矩阵追加 UI TypeScript `tsc --noEmit` 与无头浏览器验证。
+
+### 4.7 设计阶段、manager 与问题路由（第 27–37 条的实现规范，2026-12-04）
+
+本节把第 27–37 条落到数据、工具与流程上。实施由 batch 8 起分批完成（见 `docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md`）。
+
+#### 4.7.1 模型厂商与项目身份
+
+- **模型厂商**：`ModelVendor` 枚举（`openai`、`anthropic`、`google`、`deepseek`、`minimax`、`other`），由宿主内置的“模型 ID → 模型厂商”对照表给出，用户可在设置中为新模型补充映射。判断规则：先查对照表；查不到时按 CLI 工具的默认厂商推断（codex → openai、claude → anthropic、agy 的 Gemini 模型 → google、dsh 按其提供商）；仍无法确定时记为 `other`，且 `other` 与任何厂商都**不算异构**。
+- **异构判断**：`is_heterogeneous(a, b) = a.model_vendor != b.model_vendor && a, b 均不为 other`。Reviewer 选择、manager 排序和替补都只用这一函数。
+- **项目身份**：`project_id` 由宿主计算并持久化，识别依据依次为 git 公共目录的规范化真实路径、规范化远端地址（去凭证、统一 `https`/`ssh` 写法）、根提交哈希。主控会话、manager 会话、设计决定与会话导出都按 `project_id` 归属；`repo_cwd` 保留为当前检出路径。
+
+#### 4.7.2 数据模型（新增表，均在 `polyclave.sqlite`）
+
+```text
+manager_profiles     -- 每个项目每个模型厂商的 manager 配置
+  project_id, model_vendor, session_id(role='manager'), profile_id, model,
+  reasoning_effort (默认 high), enabled, created_at
+  UNIQUE(project_id, model_vendor)
+
+model_priority       -- 全局模型优先列表（设置页可拖动排序）
+  position, model_vendor, profile_id, model, enabled
+
+research_tasks       -- 主控发起的一次调研
+  id, project_id, hub_session_id, topic, question, status
+  (draft | running | collecting | awaiting_hub | discussed | closed),
+  time_limit_minutes (NULL = 不限；否则 15 的倍数，≤ 180), created_at
+
+research_assignments -- 调研派给每个 manager 的一份任务
+  research_id, manager_session_id, status (queued | running | submitted | failed | stopped),
+  started_at, last_output_at, ended_at
+
+design_documents     -- 署名的调研报告与方案文件（只追加，保留版本）
+  id, research_id, kind (report | proposal | final_design | audit),
+  author_model_vendor, author_model, author_effort, version, supersedes_id,
+  title, body_markdown, sources_json, created_at
+
+design_decisions     -- 最终方案拆出的设计决定（带版本）
+  id ("D3"), project_id, version, title, chosen_option, rationale,
+  proposed_by_json (提出过该方案的 manager 列表),
+  primary_owner (model_vendor), secondary_owner (model_vendor),
+  based_on_document_ids_json, status (active | superseded), created_at
+
+task_decisions       -- 任务清单中的任务依赖哪些设计决定
+  ticket_id 或 run_id, decision_id
+
+consultations        -- Worker 或 Reviewer 发给 manager 的问题与两段式回答
+  id, run_id / gate_id, decision_ids_json, routed_to (manager session),
+  route_reason (primary | secondary | priority_fallback | hub),
+  stage (asked | manager_answered | worker_revealed | decided | escalated_to_hub),
+  question_json {approach, problem, cause}, worker_suggestion (stage≥worker_revealed 前不可见),
+  manager_answer (存档后不可改), final_choice (manager | worker), final_reason,
+  round_trips, created_at
+
+milestone_audits     -- 里程碑审核开关与结果
+  id, project_id, milestone, enabled, estimated_tokens,
+  design_version, status, result_document_ids_json
+
+manager_web_log      -- manager 访问过的网址（只记录，不拦截）
+  manager_session_id, url, at
+```
+
+#### 4.7.3 manager 的工具（宿主 MCP，仅 `manager` 角色可见）
+
+| 工具 | 用途 |
+|---|---|
+| `list_repo_files` / `read_repo_file` / `search_repo` / `get_run_diff` | 读本项目（沿用现有只读工具） |
+| `web_search` / `web_fetch` | API 型 manager 的联网；CLI 型优先用原生联网工具 |
+| `scratch_clone({ url, ref? })` | 把外部仓库拉到专属临时目录 |
+| `scratch_run({ cwd, command, timeout_minutes? })` | 在宿主沙箱中、于临时目录内运行命令 |
+| `submit_report({ research_id, title, body_markdown, sources })` | 提交署名调研报告（宿主自动填入署名，模型不能伪造） |
+| `answer_consultation({ consultation_id, answer })` | 两段式第一段：提交自己的方案 |
+| `decide_consultation({ consultation_id, choice: "manager" \| "worker", reason })` | 两段式第二段：看过 Worker 建议后最终决定 |
+| `escalate_to_hub({ consultation_id 或 gate_id, reason })` | 需要用户决定时上交主控 |
+| `memory_brief` / `memory_search` / `memory_propose` | 沿用现有记忆工具 |
+
+CLI 型 manager 运行在宿主沙箱中：可写范围为其临时目录、隔离 home 与 state `tmp`，不可读钥匙串与凭据目录，允许联网。
+
+#### 4.7.4 调研报告模板（`submit_report` 的正文结构）
+
+1. **结论摘要**：是否推荐、一句话理由。
+2. **是否适合本项目**：结合项目目标、现有架构与约束的判断。
+3. **能用的部分与用法**：具体到模块、接口、集成方式和改动量。
+4. **不能用的部分与原因**：技术、许可、维护状态、与现有设计冲突等。
+5. **替代或可直接使用的项目**：各自优缺点，与主选方案的对比。
+6. **类似项目的可吸收经验**：设计、踩坑、测试方式。
+7. **风险与成本**：实现量、维护、安全、性能、token 与额度。
+8. **尚未解决的问题**：需要用户或主控决定的点。
+9. **来源**：每条结论附链接或仓库路径与提交号。
+
+宿主在报告头部写入署名（模型厂商、模型、推理强度、时间、调研题目、版本）。
+
+#### 4.7.5 流程
+
+**A. 设计阶段**
+1. 用户与主控讨论，主控用 `start_research` 创建调研任务（题目、问题、参与的 manager、可选时限）。
+2. 宿主把题目发给每个选中的 manager，作为后台任务运行；每个 manager 独立调研，期间不看彼此的报告。
+3. 每个 manager 用 `submit_report` 提交；全部提交（或用户提前结束）后，宿主把所有署名报告交给主控。
+4. 主控在主控会话中逐份总结、对比、整合，再与用户讨论。讨论中可要求某个 manager 补充调研（新版本报告，`supersedes_id` 串联）。
+5. 定案后，主控用 `record_decisions` 写入设计决定：每条带编号、选定方案、提出者列表与第一/第二负责人（第 31 条规则，宿主校验）。宿主把最终方案文档提交进项目仓库。
+6. 主控生成任务清单，每个任务标注依赖的设计决定编号。
+
+**B. 实施阶段的问题路由**（Worker 问题与评审失败共用）
+1. 宿主根据任务的设计决定编号找到第一负责人。
+2. 负责人不可用（未启用、额度不足、与 Worker 同厂商）时，依次尝试第二负责人、模型优先列表中的下一个可用且与 Worker 异构的 manager；替补时附带设计决定记录、原方案与原报告。
+3. 找不到任何可用 manager 时交主控。
+4. 两段式提问：宿主先发 `{approach, problem, cause}`；收到 `answer_consultation` 后存档；再发 `worker_suggestion`；收到 `decide_consultation` 后把最终方案交回 Worker。同一问题来回超过 3 次即上交主控。
+5. manager 可随时 `escalate_to_hub`，主控通知用户。
+
+**C. 里程碑审核**
+1. 定案时宿主根据方案中的里程碑生成审核开关（大阶段开、小阶段关，附预计 token）。
+2. 到达开启的里程碑时，宿主请参与的 manager 对照当前最新批准的设计决定版本与当前实现做审核，提交 `audit` 类署名文档。
+3. 主控汇总审核结果并与用户讨论；发现方向偏差时，新版本设计决定取代旧版本。
+
+#### 4.7.6 设置页新增项
+
+- 每个项目的 manager 列表：模型厂商、模型、推理强度（默认 `high`）、启用开关。
+- 模型优先列表（拖动排序）。
+- 调研时限：不限（默认）或 15 分钟一档，最高 3 小时。
+- 里程碑审核开关（随方案生成）。
+- “模型 → 模型厂商”对照表的用户补充项。
+- manager 临时目录占用与清理。
 
 ---
 

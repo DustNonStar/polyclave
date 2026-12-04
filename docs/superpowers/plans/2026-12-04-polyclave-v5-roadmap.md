@@ -1,62 +1,99 @@
 # Polyclave v5 — roadmap after batch 7 (2026-12-04)
 
-- **Source:** the 2026-12-03 design-versus-code audit with the user, spec decisions 21–26 (`docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`), and the open items in `PLAN-ISSUES.md`.
-- **User's ordering rule (decision 26):** finish the functions first. The UI pass, Windows and Linux checks, the native phone apps and the README contributors section come last.
-- **Each batch** gets its own work list under `docs/superpowers/plans/` when it starts. Only batch 8 is written out in detail now (`2026-12-04-polyclave-v5-batch8.md`). Later batches are scoped here so the order and the entry conditions are clear.
+- **Source:** the 2026-12-03/04 design-versus-code audit and design sessions with the user; spec decisions 21–38 and section 4.7 (`docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`); open items in `PLAN-ISSUES.md`.
+- **User's ordering rule (decision 26):** functions first. The UI pass, Windows and Linux checks, the native phone apps and the README contributors section come last.
+- **The product goal behind batches 8–12 (decisions 27–35):** pin the design down at the start of a project, with one Hub, one deep-research `manager` per model vendor and signed reports, so that implementation needs as little rework as possible and nothing is built that the user did not want. Problems during implementation go to the manager that proposed that part of the design.
+- **Each batch** gets its own detailed work list under `docs/superpowers/plans/` when it starts. Batch 8 is written out now (`2026-12-04-polyclave-v5-batch8.md`). Later batches are scoped here with enough detail to write their lists from.
 
 ## Order
 
-| Batch | Theme | Spec | Entry condition | Size |
-|---|---|---|---|---|
-| 8 | One Hub per project; revise limit 2 with the manager loop; the Hub reviews council proposals | 21, 22 | `main` at `7f17e42` or later | 3 Tasks + live check |
-| 9 | Run sessions exported into the vendors' own history (Codex first) | 23 | batch 8 merged; spike 9.0 answered | spike + 2–3 Tasks |
-| 10 | Real embedding model for memory | 25 | the user has picked the model (9 and 10 can swap) | 2 Tasks |
-| 11 | Mesh against `google/agentmesh`, and a two-daemon test | 10, 13, 26 | batch 8 Task 1 merged (mesh uses the project Hub) | spike + 2 Tasks |
-| 12 | Lead work moves into Polyclave: Worker gates, `allowed_paths`, Task splitting | PLAN-ISSUES detail items | the user's own lead-job work (PLAN-ISSUES, "owned by the user") is settled | to be scoped |
-| 13 | Non-code tasks | 24 | the user approves a short design note first | design + 2–3 Tasks |
-| last | UI pass (usage page charts), Windows live checks and the Windows Claude Worker, Linux host, native phone apps, README contributors | 26 | all functional batches merged | several batches |
+| Batch | Theme | Spec | Entry condition |
+|---|---|---|---|
+| 8 | One Hub per project; heterogeneity by model vendor; revise limit 2 with a signed report and the routing function | 21, 22, 36 | now |
+| 9 | Manager foundation: one manager per model vendor, wider permissions, deep-research runtime | 27, 28 | batch 8 merged |
+| 10 | Design phase: research tasks, signed reports, Hub integration, design decisions with owners | 29, 30, 31 | batch 9 merged |
+| 11 | Problem routing: owners, priority list, quota fallback, two-stage consultation, manager↔Worker messages | 22, 32, 33, 34 | batch 10 merged |
+| 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |
+| 13 | Project identity across agents, then Run sessions exported into the vendors' own history | 37, 23 | batch 8 merged; spike 13.0 answered |
+| 14 | Real embedding model for memory | 25 | the user has picked the model |
+| 15 | Mesh against `google/agentmesh`, and a two-daemon test | 10, 13, 26 | batch 8 merged |
+| 16 | Lead work inside Polyclave: Worker gates, `allowed_paths`, Task splitting | PLAN-ISSUES detail items | the user's own lead-job decision is settled |
+| 17 | Non-code tasks | 24 | the user approves a short design note first |
+| last | UI pass (usage page, design-phase screens), Windows checks and the Windows Claude Worker, Linux host, native phone apps, README contributors | 26, 38 | all functional batches merged |
 
-Not scheduled: CUA (dropped, decision 26). Self-hosting (the Hub driving Polyclave's own work) is the user's own test, not a batch; batch 8 makes it possible, because the Hub then owns the project and the escalation path.
+Superseded: the earlier batch 8 Task 3 ("the Hub reviews council proposals") is replaced by the design phase (batch 10). The existing blind council stays as it is; the design phase does not use it. CUA is dropped (decision 26). Self-hosting is the user's own test, not a batch.
 
-## Batch 8 — Hub and escalation flow (detailed list: `2026-12-04-polyclave-v5-batch8.md`)
+## Batch 8 — foundations (detailed list: `2026-12-04-polyclave-v5-batch8.md`)
 
-- Task 1: one Hub session per canonical `repo_cwd`, existing duplicates merged, mesh dispatch through the project Hub.
-- Task 2: `MAX_REVISE_ROUNDS = 2`; after the second failed revise the reviewer writes a four-part report; the project's `manager` either sends one fix plan back to the Worker or escalates to the Hub, which tells the user.
-- Task 3: a council ends in `awaiting_hub`; the Hub reviews the blind proposals and either decides (detail level only) or brings its review to the user.
-- Task 4: live check by the lead.
+- Task 1: one Hub session per canonical `repo_cwd`; existing duplicates merged; mesh dispatch through the project Hub.
+- Task 2: `ModelVendor` and `model_vendor()`; reviewers chosen by model vendor; unknown models are never heterogeneous.
+- Task 3: `MAX_REVISE_ROUNDS = 2`; the reviewer writes a signed four-part `EscalationReport`; `route_problem()` exists and returns the Hub until batch 11.
+- Task 4: lead live check.
 
-## Batch 9 — export Run sessions to the vendors' own history (decision 23)
+## Batch 9 — manager foundation (decisions 27, 28; spec 4.7.2 `manager_profiles`, 4.7.3, 4.7.6)
 
-- **9.0 spike (lead or one research Run, no code merged):** for Codex, answer with evidence from a scratch copy of the vendor home, never the user's real one:
-  1. Does a `rollout-*.jsonl.zst` copied into `archived_sessions/` with the real `cwd` appear in the Codex app's archive under that project, without touching `state_5.sqlite` or `session_index.jsonl`?
-  2. Which fields of the rollout must change (`cwd`, session id, token-bearing config or env lines)?
-  3. The same two questions for Claude's `~/.claude/projects/<encoded path>/` (no archive exists on disk), agy and dsh.
-  Write the answers into `PLAN-ISSUES.md` as a `detail` item. If an app needs its index written, stop: that is a `direction` question for the user.
-- **Then:** a Settings switch (off by default), a host exporter per vendor that runs after a Run's last turn, strips tokens, maps `cwd`, never overwrites a file that exists, and logs every write. Codex first; Claude second; agy and dsh only where 9.0 found a format.
+1. **Managers per model vendor.** Table `manager_profiles` (unique per project and model vendor); a manager is a `role='manager'` session bound to one profile and model. Settings: add, enable, disable a manager per project; default reasoning effort `high`. API managers (OpenAI-compatible, for example DeepSeek, MiniMax) are allowed; MiniMax needs its endpoint confirmed by the user before it is offered.
+2. **Wider permissions.**
+   - Network: native web tools for codex, claude and agy managers; host `web_search` / `web_fetch` tools for API managers. Every URL a manager fetches through host tools, and every URL the CLI reports, is written to `manager_web_log` (record only, no blocking).
+   - `scratch_clone` and `scratch_run` into `<state-dir>/manager-scratch/<project>/<model-vendor>/`, under the host sandbox: writable scratch, vendor home and state `tmp`; no keychain, no `~/.ssh`; network allowed. A Windows host refuses `scratch_run` until a Windows sandbox exists (fail closed).
+   - Still forbidden: writing the project, `git push`, dispatching Workers.
+3. **Deep-research runtime.** Manager turns run as background tasks with no time limit by default; Settings offers 15-minute steps up to 180 minutes. A liveness check replaces `CLI_TIMEOUT` for managers: no output for 15 minutes → mark stalled and notify the Hub and the user (the user may keep waiting or stop it). Progress lines are relayed to the Hub session.
+4. **Tests to pin:** a manager cannot write outside its scratch (sandbox test with a positive control, as the batch 6A D4 test does); a Hub turn still has no network; an unlimited manager turn is not killed at 600 s; a stalled turn is reported once.
 
-## Batch 10 — real embedding model (decision 25)
+## Batch 10 — design phase (decisions 29, 30, 31; spec 4.7.2, 4.7.4, 4.7.5 A)
 
-- Blocked on the user's model choice. Bring the user a short list when batch 9 ends (local, CPU-only, Chinese and English; for example `multilingual-e5-small`, `bge-small-zh-v1.5`, `bge-m3`), with size and speed.
-- Task A: an `Embedder` trait in `polyclave-store` with the current hashed trigram embedder as the fallback, and a stored `embedding_model` id per memory row so a model change re-embeds instead of mixing vectors.
-- Task B: the chosen model in-process (the runtime crate needs this plan's authorization when written), downloaded only after the user's consent in Settings, re-embedding in the background, and hybrid FTS5 + cosine scoring.
+1. **Research tasks.** Hub tool `start_research({ topic, question, managers?, time_limit_minutes? })`; tables `research_tasks`, `research_assignments`. Each selected manager gets the question as a background turn and does not see the others' reports while working.
+2. **Signed reports.** Manager tool `submit_report`; table `design_documents` (append-only, versioned with `supersedes_id`). The host writes the signature (model vendor, model, effort, time, research id, version); a manager cannot set it. The report body follows the nine-part template of spec 4.7.4; the host refuses a report missing a section and says which.
+3. **Hub integration.** When every assignment is submitted (or the user ends collection early), the host sends all signed reports to the Hub in one host message. The Hub may ask one manager for a follow-up (a new report version).
+4. **Design decisions.** Hub tool `record_decisions([{ id, title, chosen_option, rationale, proposed_by, based_on }])`; table `design_decisions` (versioned). The host computes the primary and secondary owner by decision 31 (heterogeneous to the planned Worker vendor first, then the priority list) and stores them; the Hub may not set owners directly. Table `task_decisions` links Tickets and Runs to decision ids; `create_or_update_ticket` and `dispatch_task` accept `decision_ids`.
+5. **Final design into the repository.** After the user approves, the host commits the final design document into the project (`docs/design/<date>-<topic>.md`) through the same staged-commit path Workers use, with the signature block kept.
+6. **Tests to pin:** a forged signature field is ignored; a report missing a template section is refused with the section named; owners follow decision 31 for one proposer, for two proposers, and when the only proposer shares the Worker's model vendor.
 
-## Batch 11 — Mesh (decision 10; kept by decision 26)
+## Batch 11 — problem routing (decisions 22, 32, 33, 34; spec 4.7.5 B)
 
-- **Spike:** compare `crates/polyclave-mesh` with the current `google/agentmesh` design (identity, deny-by-default policy, attenuable tokens, relay). Record each gap as keep, adopt or out of scope in `PLAN-ISSUES.md`; the user decides any `direction` gap.
-- **Then:** close the adopted gaps, and add a two-daemon test on one machine (two state directories and ports) for `worker_run`, `run_status`, token scope and the per-node concurrency limit (decision 13). The user runs the real two-machine test.
+1. **Priority list.** Table `model_priority`; Settings drag-and-drop order.
+2. **`route_problem()` filled in.** Primary owner → secondary owner → priority list; skip a manager that is disabled, shares the Worker's model vendor, or is out of quota (`/api/usage` below a threshold, or a quota error on its last call); a substitute receives the decision record, the original proposal and the original report; no manager → Hub.
+3. **Two-stage consultation.** Worker tool `ask_manager({ decision_ids, approach, problem, cause, suggestion })`; table `consultations`. The host sends only `{approach, problem, cause}`; stores `answer_consultation` (immutable); then reveals `suggestion`; `decide_consultation({ choice, reason })` — a `reason` is required when choosing the Worker's suggestion. The final answer goes back to the Worker as a message.
+4. **Messages through the host.** Manager↔Worker messages are relayed and stored by `polyclaved`; at most 3 round trips per consultation, then `escalated_to_hub`. Manager tool `escalate_to_hub`.
+5. **Gate escalation through routing.** The batch 8 report is routed to the owning manager; the manager may send one fix plan, run as one more revise round on the same gate (persist the admitted `RunPrGateRequest` as `request_json` so the gate can continue; move the review loop into one function both entry points call); if that round still fails, the gate escalates to the Hub.
+6. **Tests to pin:** the suggestion is invisible before the manager's first answer is stored; the stored answer cannot be overwritten; quota fallback picks the next heterogeneous manager; the 4th round trip escalates; a manager's fix plan gets exactly one more round.
 
-## Batch 12 — lead work inside Polyclave
+## Batch 12 — milestone audits (decision 35; spec 4.7.5 C)
 
-The three open `detail` items in `PLAN-ISSUES.md`: Workers cannot run the full gates; Ticket `allowed_paths` are copied by hand; Task splitting and ordering are manual. Scope it only after the user's own lead-job decision, because the right fix depends on whether the lead stays external.
+1. When decisions are recorded, the host reads the milestones from the final design and creates `milestone_audits` rows: major milestones enabled, minor ones disabled, each with an estimated token cost (from the managers' recent usage per report).
+2. Settings lists the switches per project; the user can turn any off at any time.
+3. When a milestone's Tickets are all `done`, an enabled audit sends every participating manager the current approved decision version and the implementation summary (merged gates, diffs, open issues); each submits an `audit` document; the Hub summarizes and discusses with the user. A direction change produces a new decision version.
+4. **Tests to pin:** an audit compares against the latest approved version, not the first; a disabled audit never runs; turning a switch off mid-run stops before the next manager starts.
 
-## Batch 13 — non-code tasks (decision 24)
+## Batch 13 — project identity, then vendor history export (decisions 37, 23)
 
-Write a one-page design note first and get the user's approval: where the output goes, whether the task may use the network, its write boundary, how it is shown and closed. `local_only` stays as it is.
+- **13.1 Project identity:** compute and store `project_id` (git common dir real path → normalized remote → root commit hash). Hub, managers, decisions and exports key on it. Test: two worktrees of one repository and a moved clone resolve to one project.
+- **13.0 spike (before 13.2):** in a scratch copy of each vendor home, never the user's real one, check whether a session file placed in Codex `archived_sessions/` with the real `cwd` appears in the Codex app's archive under that project without writing `state_5.sqlite` or `session_index.jsonl`; which rollout fields must change; the same for Claude `~/.claude/projects/<encoded path>/`, agy and dsh. Write the answers into `PLAN-ISSUES.md`; an app that needs its index written is a `direction` question for the user.
+- **13.2 Export:** Settings switch (off by default); per-vendor exporter after a Run's last turn; tokens stripped; `cwd` mapped by `project_id`; never overwrite an existing file; every write logged. Codex first, Claude second, agy and dsh where 13.0 found a format.
+
+## Batch 14 — real embedding model (decision 25)
+
+- Bring the user a short list when batch 13 ends (local, CPU-only, Chinese and English; for example `multilingual-e5-small`, `bge-small-zh-v1.5`, `bge-m3`) with size and speed.
+- Task A: an `Embedder` trait in `polyclave-store`, the hashed trigram embedder kept as fallback, and an `embedding_model` id per memory row so a model change re-embeds instead of mixing vectors.
+- Task B: the chosen model in-process (the runtime crate needs this plan's authorization when written), downloaded only after the user's consent, background re-embedding, hybrid FTS5 + cosine scoring.
+
+## Batch 15 — Mesh (decisions 10, 13; kept by 26)
+
+- This is a natural first use of the design phase: run `start_research` on "how to use `google/agentmesh` in Polyclave" with every manager, then record the decisions.
+- Then close the adopted gaps and add a two-daemon test on one machine (two state directories and ports) for `worker_run`, `run_status`, token scope and the per-node concurrency limit. The user runs the real two-machine test.
+
+## Batch 16 — lead work inside Polyclave
+
+The three open `detail` items in `PLAN-ISSUES.md` (Workers cannot run the full gates; Ticket `allowed_paths` copied by hand; Task splitting and ordering by hand). Scope after the user's own lead-job decision.
+
+## Batch 17 — non-code tasks (decision 24)
+
+A one-page design note first, approved by the user: where the output goes, network use, write boundary, how the result is shown and closed. `local_only` stays as it is.
 
 ## Last
 
-- Usage page: `dsh-cost-meter` ring, 24-hour DNA strip, per-turn sparkline; then a whole-UI pass against `DESIGN.md`.
-- Windows: live checks; decide how a Claude Worker can be confined on Windows.
+- UI: usage page (`dsh-cost-meter` ring, 24-hour DNA strip, per-turn sparkline), design-phase screens (research progress, signed reports, decisions with owners, consultations, audit switches), then a whole-UI pass against `DESIGN.md`.
+- Windows live checks; a Windows sandbox for the Claude Worker and for `scratch_run`.
 - Linux host support.
 - Native iOS and Android Tauri apps (the Tailscale web page stays the phone client until then).
-- README contributors section.
+- README contributors section listing human and AI contributors (decision 38).
