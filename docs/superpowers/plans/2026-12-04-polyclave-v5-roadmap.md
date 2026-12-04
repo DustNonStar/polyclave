@@ -1,6 +1,6 @@
 # Polyclave v5 — roadmap after batch 7 (2026-12-04)
 
-- **Source:** the 2026-12-03/04 design-versus-code audit and design sessions with the user; spec decisions 21–38 and section 4.7 (`docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`); open items in `PLAN-ISSUES.md`.
+- **Source:** the 2026-12-03/04 design-versus-code audit and design sessions with the user; spec decisions 21–39 and section 4.7 (`docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`); open items in `PLAN-ISSUES.md`.
 - **User's ordering rule (decision 26):** functions first. The UI pass, Windows and Linux checks, the native phone apps and the README contributors section come last.
 - **The product goal behind batches 8–12 (decisions 27–35):** pin the design down at the start of a project, with one Hub, one deep-research `manager` per model vendor and signed reports, so that implementation needs as little rework as possible and nothing is built that the user did not want. Problems during implementation go to the manager that proposed that part of the design.
 - **Each batch** gets its own detailed work list under `docs/superpowers/plans/` when it starts. Batch 8 is written out now (`2026-12-04-polyclave-v5-batch8.md`). Later batches are scoped here with enough detail to write their lists from.
@@ -10,7 +10,7 @@
 | Batch | Theme | Spec | Entry condition |
 |---|---|---|---|
 | 8 | One Hub per project; heterogeneity by model vendor; revise limit 2 with a signed report and the routing function | 21, 22, 36 | now |
-| 9 | Manager foundation: one manager per model vendor, wider permissions, deep-research runtime | 27, 28 | batch 8 merged |
+| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime | 27, 28, 39 | batch 8 merged |
 | 10 | Design phase: research tasks, signed reports, Hub integration, design decisions with owners | 29, 30, 31 | batch 9 merged |
 | 11 | Problem routing: owners, priority list, quota fallback, two-stage consultation, manager↔Worker messages | 22, 32, 33, 34 | batch 10 merged |
 | 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |
@@ -19,7 +19,7 @@
 | 15 | Mesh against `google/agentmesh`, and a two-daemon test | 10, 13, 26 | batch 8 merged |
 | 16 | Lead work inside Polyclave: Worker gates, `allowed_paths`, Task splitting | PLAN-ISSUES detail items | the user's own lead-job decision is settled |
 | 17 | Non-code tasks | 24 | the user approves a short design note first |
-| last | UI pass (usage page, design-phase screens), Windows checks and the Windows Claude Worker, Linux host, native phone apps, README contributors | 26, 38 | all functional batches merged |
+| last | UI pass (usage page, design-phase screens), Windows checks and the Windows Claude Worker, Linux host, native phone apps, README contributors, agent and API expansion (MiniMax) | 26, 38, 39 | all functional batches merged |
 
 Superseded: the earlier batch 8 Task 3 ("the Hub reviews council proposals") is replaced by the design phase (batch 10). The existing blind council stays as it is; the design phase does not use it. CUA is dropped (decision 26). Self-hosting is the user's own test, not a batch.
 
@@ -30,15 +30,21 @@ Superseded: the earlier batch 8 Task 3 ("the Hub reviews council proposals") is 
 - Task 3: `MAX_REVISE_ROUNDS = 2`; the reviewer writes a signed four-part `EscalationReport`; `route_problem()` exists and returns the Hub until batch 11.
 - Task 4: lead live check.
 
-## Batch 9 — manager foundation (decisions 27, 28; spec 4.7.2 `manager_profiles`, 4.7.3, 4.7.6)
+## Batch 9 — manager foundation (decisions 27, 28, 39; spec 4.7.2 `manager_profiles` and `model_tiers`, 4.7.3, 4.7.6)
 
-1. **Managers per model vendor.** Table `manager_profiles` (unique per project and model vendor); a manager is a `role='manager'` session bound to one profile and model. Settings: add, enable, disable a manager per project; default reasoning effort `high`. API managers (OpenAI-compatible, for example DeepSeek, MiniMax) are allowed; MiniMax needs its endpoint confirmed by the user before it is offered.
-2. **Wider permissions.**
+1. **Managers per model vendor.** Table `manager_profiles` (unique per project and model vendor); a manager is a `role='manager'` session bound to one profile and model. Settings: add, enable, disable a manager per project; default reasoning effort `high`. API managers (OpenAI-compatible, for example DeepSeek) are allowed. MiniMax is deferred to the last stage (decision 39).
+2. **Model floors (decision 39).** Table `model_tiers` (built-in rows plus user rows): model pattern → model vendor, tier, `manager_allowed`, `manager_default`. Merge it with the batch 8 `model_vendor()` mapping so there is one table. The host refuses a manager model below the floor, or one not in the table, when a manager is created or changed and when batch 11 picks a substitute, and says why.
+   - OpenAI: Astra, Sol, Luna allowed; default Sol.
+   - Anthropic: Fable, Opus, Sonnet allowed (order Fable > Opus > Sonnet > Haiku); default Opus. Haiku is refused.
+   - Google: Carbon and Neon allowed (order Carbon > Neon > Hydrogen); default Neon. Hydrogen is refused as a manager (it may still be a Worker or reviewer).
+   - DeepSeek: flash (v4.1) and pro (v4) allowed; default flash.
+   - Settings offers only allowed models; the user can add a row for a new model.
+3. **Wider permissions.**
    - Network: native web tools for codex, claude and agy managers; host `web_search` / `web_fetch` tools for API managers. Every URL a manager fetches through host tools, and every URL the CLI reports, is written to `manager_web_log` (record only, no blocking).
    - `scratch_clone` and `scratch_run` into `<state-dir>/manager-scratch/<project>/<model-vendor>/`, under the host sandbox: writable scratch, vendor home and state `tmp`; no keychain, no `~/.ssh`; network allowed. A Windows host refuses `scratch_run` until a Windows sandbox exists (fail closed).
    - Still forbidden: writing the project, `git push`, dispatching Workers.
-3. **Deep-research runtime.** Manager turns run as background tasks with no time limit by default; Settings offers 15-minute steps up to 180 minutes. A liveness check replaces `CLI_TIMEOUT` for managers: no output for 15 minutes → mark stalled and notify the Hub and the user (the user may keep waiting or stop it). Progress lines are relayed to the Hub session.
-4. **Tests to pin:** a manager cannot write outside its scratch (sandbox test with a positive control, as the batch 6A D4 test does); a Hub turn still has no network; an unlimited manager turn is not killed at 600 s; a stalled turn is reported once.
+4. **Deep-research runtime.** Manager turns run as background tasks with no time limit by default; Settings offers 15-minute steps up to 180 minutes. A liveness check replaces `CLI_TIMEOUT` for managers: no output for 15 minutes → mark stalled and notify the Hub and the user (the user may keep waiting or stop it). Progress lines are relayed to the Hub session.
+5. **Tests to pin:** a manager on Luna, Sol or Astra is accepted and one on a lower OpenAI model is refused with a reason; Fable, Opus and Sonnet are accepted and Haiku refused; Gemini Carbon and Neon are accepted and Hydrogen refused; both DeepSeek models are accepted; an unknown model is refused; a new manager gets the vendor default; a manager cannot write outside its scratch (sandbox test with a positive control, as the batch 6A D4 test does); a Hub turn still has no network; an unlimited manager turn is not killed at 600 s; a stalled turn is reported once.
 
 ## Batch 10 — design phase (decisions 29, 30, 31; spec 4.7.2, 4.7.4, 4.7.5 A)
 
@@ -97,3 +103,4 @@ A one-page design note first, approved by the user: where the output goes, netwo
 - Linux host support.
 - Native iOS and Android Tauri apps (the Tailscale web page stays the phone client until then).
 - README contributors section listing human and AI contributors (decision 38).
+- Agent and API expansion: MiniMax through its OpenAI-compatible API, and any other agent or API vendor the user adds then (decision 39).

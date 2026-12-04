@@ -133,10 +133,10 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - **自举测试**（在 Polyclave 中由主控驱动 Polyclave 自身开发）由用户后续自行测试；当前主控在 Gemini App 中，其不允许外部调用。
 27. **角色总览：一个主控 + 每个模型厂商一个 manager + 按任务派发的 Worker 与 Reviewer**（2026-12-04 用户决定）：
     - **主控（`hub`）**：每个项目 1 个长期会话（第 21 条）。与用户讨论需求，组织 manager 调研，整合报告并与用户定案，生成任务清单，派发任务，处理 manager 上交的问题并通知用户。
-    - **`manager`**：每个项目、每个**模型厂商**一个长期会话（例如 OpenAI 用 Sol、Anthropic 用 Opus、Google 用 Gemini 4 Neon、DeepSeek 用 v4.1 flash、MiniMax 用 M4，可增减）。负责深度调研、出方案、对自己负责的设计决定答疑与修正、在里程碑审核项目方向。原生线程与记忆长期保留，设计阶段的调研上下文在实施阶段仍可用。
+    - **`manager`**：每个项目、每个**模型厂商**一个长期会话（例如 OpenAI 用 Sol、Anthropic 用 Opus、Google 用 Gemini 4 Neon、DeepSeek 用 v4.1 flash，可增减；模型下限与默认值见第 39 条；MiniMax M4 推迟接入）。负责深度调研、出方案、对自己负责的设计决定答疑与修正、在里程碑审核项目方向。原生线程与记忆长期保留，设计阶段的调研上下文在实施阶段仍可用。
     - **Worker**：按任务临时派发，一个 Run 一个会话，只在自己的 Attempt worktree 中写代码。
     - **Reviewer**：每次 PR Gate 临时启动，在一次性 worktree 中盲审精确 SHA，审完即销毁。
-    - 接入方式不限于 CLI：manager 可以是 CLI 型（codex、claude、agy、dsh）或 API 型（OpenAI 兼容端点，例如 DeepSeek、MiniMax）。agy 可调用 Gemini 4 Neon / Carbon / Hydrogen 以及 Claude Opus / Sonnet（2026-12-04 用户截图确认）。
+    - 接入方式不限于 CLI：manager 可以是 CLI 型（codex、claude、agy、dsh）或 API 型（OpenAI 兼容端点，例如 DeepSeek；MiniMax 也走 OpenAI 兼容 API，推迟到最后的扩容阶段）。agy 可调用 Gemini 4 Neon / Carbon / Hydrogen 以及 Claude Opus / Sonnet（2026-12-04 用户截图确认）。
 28. **manager 权限扩大**（2026-12-04 用户决定，取代第 7 条中 `manager` “严格只读看仓”的部分）：
     - **允许**：联网（搜索、读取网页与文档）；读取本项目代码；把外部项目拉取到 manager 专属临时目录并阅读；在宿主沙箱中运行拉下来的代码；写方案与调研文件。
     - **禁止**：写本项目的代码或工作区、`git push`、自行派发 Worker、读取钥匙串与用户登录凭据。修正方案的派发由宿主执行。
@@ -176,6 +176,21 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 宿主维护“模型 → 模型厂商”对照表；遇到不认识的模型按同厂商处理（不放行）。该对照表同时用于 Reviewer 异构判断、manager 的厂商划分与第 31、32 条的负责人排序。
 37. **跨厂商识别同一项目**（2026-12-04 用户决定）：同一个项目在 Codex、Claude Code 等不同 agent 的历史中出现时，Polyclave 要能自动识别为同一项目。识别依据依次为：git 公共目录的真实路径（同一仓库的所有 worktree 都指向它）、规范化的远端地址、仓库根提交哈希（项目移动或重新 clone 后不变）。这也是第 23 条会话导出的前提。
 38. **AI 贡献者署名**（2026-12-04 用户决定）：每一个参与本项目的 AI（Claude、Gemini、ChatGPT/Codex、DeepSeek 等）都有资格列在贡献者中。各 AI 在自己的提交中用其厂商的官方身份添加 `Co-authored-by:` 署名（不得编造邮箱；使用前确认该地址属于厂商官方账号）。README 贡献者栏同时列出人类与 AI 贡献者（该栏仍按第 26 条放到最后做）。
+39. **manager 的模型下限与默认模型**（2026-12-04 用户决定，强制执行）：
+    - manager 需要深度思考，宿主强制模型下限：创建或修改 manager、以及第 32 条替补选人时，低于下限的模型一律拒绝，并说明原因。
+    - 各厂商规则（档位从高到低记为第一、二、三级）：
+
+      | 模型厂商 | 允许 | 默认 | 说明 |
+      |---|---|---|---|
+      | OpenAI（ChatGPT / Codex） | Astra、Sol、Luna | **Sol** | 最低 Luna；Luna 以下不允许 |
+      | Anthropic（Claude） | Fable、Opus、Sonnet | **Opus** | 顺序 Fable > Opus > Sonnet > Haiku；最低 Sonnet（第三级），Haiku 不允许 |
+      | Google（Gemini） | Carbon、Neon | **Neon** | 最低 Neon；顺序 Carbon > Neon > Hydrogen，Hydrogen 不允许 |
+      | DeepSeek | flash（v4.1）、pro（v4） | **flash** | 两者能力接近，都允许 |
+
+    - 默认值的原则：OpenAI 与 Anthropic 默认用第二级模型（Sol、Opus），兼顾深度与额度；推理强度默认 `high`（第 28 条）。
+    - 宿主维护“模型 → 厂商与档位”对照表（与第 36 条的厂商对照表合并），用户可在设置中为新出的模型补充档位；不在表中的模型不能作为 manager，直到用户补充。
+    - Gemini 4 的档位顺序（2026-12-04 用户确认）：Carbon 高于 Neon，Hydrogen 低于 Neon。因此 Carbon 与 Neon 可做 manager，Hydrogen 不行（Hydrogen 仍可做 Worker 或 Reviewer）。
+    - MiniMax 使用 OpenAI 兼容 API，推迟到最后的“agent 与 API 扩容支持”阶段再接入（修订第 27 条中的示例）。
 
 ---
 
@@ -615,6 +630,11 @@ manager_profiles     -- 每个项目每个模型厂商的 manager 配置
   project_id, model_vendor, session_id(role='manager'), profile_id, model,
   reasoning_effort (默认 high), enabled, created_at
   UNIQUE(project_id, model_vendor)
+  -- 写入前宿主检查第 39 条的模型下限；低于下限或不在对照表中的模型拒绝写入
+
+model_tiers          -- “模型 → 厂商与档位”对照表（第 36、39 条），内置 + 用户补充
+  model_pattern, model_vendor, tier (1 = 最高), manager_allowed, manager_default,
+  source (builtin | user)
 
 model_priority       -- 全局模型优先列表（设置页可拖动排序）
   position, model_vendor, profile_id, model, enabled
@@ -712,11 +732,11 @@ CLI 型 manager 运行在宿主沙箱中：可写范围为其临时目录、隔�
 
 #### 4.7.6 设置页新增项
 
-- 每个项目的 manager 列表：模型厂商、模型、推理强度（默认 `high`）、启用开关。
+- 每个项目的 manager 列表：模型厂商、模型（只列出第 39 条允许的模型，默认 Sol / Opus / Neon / flash）、推理强度（默认 `high`）、启用开关。
 - 模型优先列表（拖动排序）。
 - 调研时限：不限（默认）或 15 分钟一档，最高 3 小时。
 - 里程碑审核开关（随方案生成）。
-- “模型 → 模型厂商”对照表的用户补充项。
+- “模型 → 厂商与档位”对照表的用户补充项（新模型要先补充档位，才能被选为 manager）。
 - manager 临时目录占用与清理。
 
 ---

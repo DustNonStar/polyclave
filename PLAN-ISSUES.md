@@ -1138,13 +1138,18 @@ Recorded by the merge reviewer on 2026-12-03 from a design-versus-code audit wit
 
 ## [detail, scheduled 2026-12-04] 2026-12-04 user decisions 27–38 (design phase, managers, routing)
 
-Recorded by the merge reviewer on 2026-12-04. Spec decisions 27–38 and section 4.7. Scheduled in the roadmap:
+Recorded by the merge reviewer on 2026-12-04. Spec decisions 27–39 and section 4.7. Scheduled in the roadmap:
 - batch 8: decision 36 (heterogeneity by model vendor; `is_distinct_reviewer` in `crates/polyclave-hub/src/pr_gate.rs` compares CLI tools only, so an `agy` reviewer on `claude-opus-5.5` passes as heterogeneous to a Claude Code Worker today);
-- batch 9: decisions 27, 28 (managers per model vendor, wider permissions, deep-research runtime; `CLI_TIMEOUT = 600s` in `crates/polyclave-hub/src/cli_provider.rs` must not apply to managers);
+- batch 9: decisions 27, 28, 39 (managers per model vendor, model floors and defaults, wider permissions, deep-research runtime; `CLI_TIMEOUT = 600s` in `crates/polyclave-hub/src/cli_provider.rs` must not apply to managers);
 - batch 10: decisions 29–31 (signed reports, design phase, decision owners);
 - batch 11: decisions 32–34 (priority list, quota fallback, two-stage consultation, messages through `polyclaved`);
 - batch 12: decision 35 (milestone audits);
 - batch 13: decision 37 (project identity across agents);
 - last: decision 38 README contributors section. The co-author trailer rule of decision 38 applies from now on (`AGENTS.md` standing rule 6).
 
-Open for the user before batch 9: the MiniMax endpoint (OpenAI-compatible or not), and which model each manager uses by default.
+Answered by the user on 2026-12-04 (spec decision 39):
+- MiniMax uses an OpenAI-compatible API; it is deferred to the last stage ("agent and API expansion").
+- Manager floors, enforced by the host: OpenAI at least Luna (Luna, Sol, Astra), default Sol; Anthropic at least Sonnet (Fable, Opus, Sonnet; order Fable > Opus > Sonnet > Haiku), default Opus; Google at least Neon (Carbon, Neon; order Carbon > Neon > Hydrogen), default Neon; DeepSeek flash (v4.1) and pro (v4) both allowed, default flash.
+- Gemini 4 order (user, 2026-12-04): Carbon above Neon, Hydrogen below Neon. Hydrogen cannot be a manager; it may still be a Worker or reviewer.
+
+Nothing is open for the user before batch 9.
