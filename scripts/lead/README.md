@@ -69,7 +69,7 @@ All calls send `Authorization: Bearer <token>` and JSON.
    - name what to check;
    - ask it to write the review to `docs/superpowers/reviews/<date>-<batch>/<task>-<model>.md` and commit it.
 
-   Fix rounds go back to a Codex Run with the review findings.
+   Fix rounds go back to a Codex Run with the review findings. Every re-review (Round 2+) must be a full re-review of the whole task/branch scope—not just a narrow check of the fix diff: the reviewer must verify (a) every blocking and non-blocking finding from the prior round was properly fixed, AND (b) neither the fix commits nor the resulting full code introduced any new bugs, regressions, edge-case failures, or cross-task breakage.
 7. **Gates.** Run `scripts/lead/gate.sh <branch> <name>`. Every line must be OK, and the failed count must be 0. Then do the hand check from `AGENTS.md` for UI work, at 1440 and 375 in the browser.
 
 ## Merging
