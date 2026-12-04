@@ -3,10 +3,12 @@ pub mod attention;
 mod dto;
 mod error;
 mod events;
+pub mod model_vendor;
 
 pub use dto::*;
 pub use error::ApiError;
 pub use events::*;
+pub use model_vendor::{is_heterogeneous, model_vendor, ModelVendor};
 
 #[cfg(test)]
 mod tests {
@@ -22,6 +24,7 @@ mod tests {
         let definitions = decls!(
             SessionRole,
             Vendor,
+            ModelVendor,
             AgentRole,
             ReasoningEffort,
             ReviewMode,

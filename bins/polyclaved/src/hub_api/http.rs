@@ -99,7 +99,7 @@ pub(super) async fn mcp(
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"isError":false})
                 }
-                Err(err @ (Error::ReviewerVendor | Error::Refused(_))) => {
+                Err(err @ (Error::ReviewerVendor(_) | Error::Refused(_))) => {
                     json!({"content":[{"type":"text","text":err.to_string()}],"isError":true})
                 }
                 Err(_) => {
@@ -988,11 +988,7 @@ async fn cancel(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
 
 fn map_hub_err(err: Error) -> HttpError {
     match err {
-        Error::ReviewerVendor => HttpError(
-            StatusCode::CONFLICT,
-            "policy",
-            "reviewer vendor must differ from the author vendor",
-        ),
+        Error::ReviewerVendor(msg) => HttpError(StatusCode::CONFLICT, "policy", msg),
         Error::Refused(msg) => HttpError(StatusCode::CONFLICT, "conflict", msg),
         Error::Policy | Error::Profile | Error::Publish | Error::ReviewCoverage => HttpError(
             StatusCode::CONFLICT,

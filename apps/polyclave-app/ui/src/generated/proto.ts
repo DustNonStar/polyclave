@@ -5,6 +5,8 @@ export type SessionRole = "hub" | "manager" | "worker";
 
 export type Vendor = "codex" | "claude" | "agy" | "dsh";
 
+export type ModelVendor = "openai" | "anthropic" | "google" | "deepseek" | "minimax" | "other";
+
 export type AgentRole = "hub" | "worker" | "reviewer" | "council_seat";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";

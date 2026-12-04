@@ -11,8 +11,9 @@ use crate::{
 use polyclave_core::{scope::check_touched_paths, worktree::WorktreeManager, GitError};
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{
-    AgentRole, PauseStateDto, PrGateDto, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
-    ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
+    is_heterogeneous, model_vendor, AgentRole, ModelVendor, PauseStateDto, PrGateDto, PrGateStatus,
+    ReasoningEffort, ReviewCoverageChunkDto, ReviewCoverageDto, ReviewCoverageExcludedDto,
+    ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
 };
 use polyclave_store::{NewPrGate, NewPrReview, Store};
 use sha2::{Digest, Sha256};
@@ -55,7 +56,9 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
         Error::Store => "the local conversation ledger could not be accessed".into(),
         Error::Policy => "requested action is outside the registered scope".into(),
         Error::ReviewCoverage => "review coverage could not be verified".into(),
-        Error::ReviewerVendor => "reviewer vendor must differ from the author vendor".into(),
+        Error::ReviewerVendor(_) => {
+            "reviewer model vendor must differ from the author model vendor".into()
+        }
         Error::Publish => "the destination branch is not this gate's to publish".into(),
     }
 }
@@ -968,8 +971,8 @@ fn normalize_reviewer_model(model: &str) -> String {
     }
 }
 
-fn is_distinct_reviewer(spec: &ReviewerSpec, author_vendor: Vendor) -> bool {
-    spec.vendor != author_vendor
+fn is_distinct_reviewer(spec: &ReviewerSpec, author_vendor: ModelVendor) -> bool {
+    is_heterogeneous(model_vendor(spec.vendor, &spec.model), author_vendor)
 }
 
 pub(crate) fn redact_case_insensitive(text: &str, needle: &str) -> String {
@@ -1229,7 +1232,8 @@ pub fn admit_pr_gate(
         return Err(Error::Policy);
     }
 
-    let (author_vendor, _, _) = lookup_author_launch(store, &req.run_id)?;
+    let (author_cli, author_model, _) = lookup_author_launch(store, &req.run_id)?;
+    let author_vendor = model_vendor(author_cli, author_model.as_deref().unwrap_or("default"));
     let is_high_risk = req.is_high_risk
         || polyclave_core::scope::read_touched_paths(
             &req.mirror_path,
@@ -1268,6 +1272,11 @@ pub fn admit_pr_gate(
         if configured.is_empty() {
             return Err(Error::Policy);
         }
+        let refused: Vec<String> = configured
+            .iter()
+            .filter(|r| !is_distinct_reviewer(r, author_vendor))
+            .map(|r| format!("{:?}", model_vendor(r.vendor, &r.model)))
+            .collect();
         let selected: Vec<ReviewerSpec> = match mode {
             ReviewMode::DailyHeterogeneous => {
                 let distinct: Vec<ReviewerSpec> = configured
@@ -1288,7 +1297,7 @@ pub fn admit_pr_gate(
             .count()
             < if is_high_risk { 2 } else { 1 }
         {
-            return Err(Error::ReviewerVendor);
+            return Err(Error::ReviewerVendor(format!("author model vendor: {author_vendor:?}; refused reviewer model vendors: {}; insufficient heterogeneous reviewer seats", if refused.is_empty() { "none".to_owned() } else { refused.join(", ") })));
         }
         selected
     };
@@ -3192,7 +3201,7 @@ mod tests {
             }];
             assert!(matches!(
                 admit_pr_gate(&fix.store, &req),
-                Err(Error::ReviewerVendor)
+                Err(Error::ReviewerVendor(_))
             ));
             req.reviewers.push(ReviewerSpec {
                 vendor: Vendor::Agy,
@@ -3238,7 +3247,7 @@ mod tests {
             if high_risk {
                 assert!(matches!(
                     admit_pr_gate(&fix.store, &req),
-                    Err(Error::ReviewerVendor)
+                    Err(Error::ReviewerVendor(_))
                 ));
                 req.reviewers.push(ReviewerSpec {
                     vendor: Vendor::Agy,
@@ -3260,7 +3269,7 @@ mod tests {
         }];
         assert!(matches!(
             admit_pr_gate(&fix.store, &req),
-            Err(Error::ReviewerVendor)
+            Err(Error::ReviewerVendor(_))
         ));
     }
 
@@ -3742,7 +3751,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, Error::ReviewerVendor));
+        assert!(matches!(err, Error::ReviewerVendor(_)));
 
         // 2. Heterogeneous reviewer succeeds, arms auto-merge AFTER persisting in SQLite
         // Pre-populate gate_id observer hook via list_pr_gates after creation isn't needed if we
@@ -5723,7 +5732,7 @@ mod tests {
             request.hub_session_id = Some("hub".into());
             request.reviewers.push(ReviewerSpec {
                 vendor: Vendor::Agy,
-                model: "agy".into(),
+                model: "gemini-4-hydrogen-medium".into(),
                 reasoning_effort: None,
             });
             if off {
@@ -7405,7 +7414,7 @@ mod tests {
             }];
             assert!(matches!(
                 admit_pr_gate(&fix.store, &identical),
-                Err(Error::ReviewerVendor)
+                Err(Error::ReviewerVendor(_))
             ));
 
             // Different reasoning effort does not make a same-vendor reviewer distinct.
@@ -7418,7 +7427,7 @@ mod tests {
             }];
             assert!(matches!(
                 admit_pr_gate(&fix.store, &distinct_effort),
-                Err(Error::ReviewerVendor)
+                Err(Error::ReviewerVendor(_))
             ));
         }
 
@@ -7441,8 +7450,52 @@ mod tests {
         ];
         assert!(matches!(
             admit_pr_gate(&fix.store, &high_risk),
-            Err(Error::ReviewerVendor)
+            Err(Error::ReviewerVendor(_))
         ));
+    }
+
+    #[test]
+    fn agy_claude_model_is_not_heterogeneous_to_claude_worker() {
+        let fix = setup_git_and_store();
+        fix.store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runs SET vendor='claude', model='default' WHERE id='run1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut req = range_request(&fix, &fix.good_head_sha, "feat/vendor-claude");
+        req.reviewers = vec![ReviewerSpec {
+            vendor: Vendor::Agy,
+            model: "claude-opus-5.5".into(),
+            reasoning_effort: None,
+        }];
+        let err = admit_pr_gate(&fix.store, &req).unwrap_err();
+        assert!(matches!(err, Error::ReviewerVendor(_)));
+        assert!(err.to_string().to_lowercase().matches("anthropic").count() >= 2);
+    }
+
+    #[test]
+    fn agy_gemini_reviews_claude_worker() {
+        let fix = setup_git_and_store();
+        fix.store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runs SET vendor='claude', model='default' WHERE id='run1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut req = range_request(&fix, &fix.good_head_sha, "feat/vendor-gemini");
+        req.reviewers = vec![ReviewerSpec {
+            vendor: Vendor::Agy,
+            model: "gemini-4-hydrogen-medium".into(),
+            reasoning_effort: None,
+        }];
+        assert!(admit_pr_gate(&fix.store, &req).is_ok());
     }
 
     #[test]
@@ -7485,7 +7538,7 @@ mod tests {
                     .into_iter()
                     .map(|vendor| ReviewerSpec {
                         vendor,
-                        model: "different-model".into(),
+                        model: "default".into(),
                         reasoning_effort: Some(ReasoningEffort::Xhigh),
                     })
                     .collect();
@@ -7497,7 +7550,7 @@ mod tests {
                     }
                 } else {
                     assert!(
-                        matches!(result, Err(Error::ReviewerVendor)),
+                        matches!(result, Err(Error::ReviewerVendor(_))),
                         "mode {mode:?}, high risk {high_risk}"
                     );
                 }
@@ -7507,12 +7560,12 @@ mod tests {
             req.review_mode = Some(mode);
             req.reviewers = vec![ReviewerSpec {
                 vendor: Vendor::Codex,
-                model: "different-model".into(),
+                model: "default".into(),
                 reasoning_effort: None,
             }];
             assert!(matches!(
                 admit_pr_gate(&fix.store, &req),
-                Err(Error::ReviewerVendor)
+                Err(Error::ReviewerVendor(_))
             ));
         }
     }

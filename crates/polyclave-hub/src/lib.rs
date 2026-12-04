@@ -44,8 +44,8 @@ pub enum Error {
     Refused(String),
     #[error("review coverage could not be verified")]
     ReviewCoverage,
-    #[error("reviewer vendor must differ from the author vendor")]
-    ReviewerVendor,
+    #[error("{0}")]
+    ReviewerVendor(String),
     #[error("the destination branch is not this gate's to publish")]
     Publish,
 }

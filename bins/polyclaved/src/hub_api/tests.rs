@@ -3433,7 +3433,7 @@ async fn pr_gate_mcp_reports_same_vendor_refusal_as_tool_error() {
     assert_eq!(body["result"]["isError"], true);
     assert_eq!(
         body["result"]["content"][0]["text"],
-        "reviewer vendor must differ from the author vendor"
+        "author model vendor: Openai; refused reviewer model vendors: Openai; insufficient heterogeneous reviewer seats"
     );
     hub.close().await;
 }
@@ -3466,7 +3466,7 @@ async fn pr_gate_tool_reports_same_vendor_refusal() {
     let err = hub.call_tool(&scope, "run_pr_gate", json!({
         "run_id": run_id, "repo_slug":"org/repo", "branch":"feat/vendor-tool", "pr_title":"Vendor"
     })).await.unwrap_err();
-    assert!(matches!(err, Error::ReviewerVendor));
+    assert!(matches!(err, Error::ReviewerVendor(_)));
     assert_eq!(
         err.to_string(),
         "reviewer vendor must differ from the author vendor"
