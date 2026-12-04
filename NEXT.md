@@ -1,26 +1,16 @@
-# Next job: Batch 6B/7 post-merge live check or Batch 8 planning
+# Next job: Batch 8 — one Hub per project, the manager escalation loop, Hub-reviewed councils
 
-**Current state (2026-12-02):**
-- Batch 6B (Tasks 1–4, Vendor Quota `/api/usage`, and `mcp-lead` out-of-the-box polish) and Batch 7A–7D (repository git author for Worker commits, `GET /api/runs/wait` long polling, `source='host'` PR Gate notices, and dispatch overlap/scope warnings) plus CI fixes are merged to `main` (`714b608`).
-- Native macOS and Windows GitHub Actions CI are green on `main` (`check #205`).
-- The local `polyclaved` daemon has been rebuilt from `main`, and all 42 historical `active` Tickets have been closed (`40` `done`, `2` `cancelled`, `0` `active` remaining).
+**Current state (2026-12-04):**
+- Batches 6B and 7A–7D are merged to `main`; native macOS and Windows CI are green (`check #205`).
+- On 2026-12-03 the user recorded spec decisions 21–26 (`7f17e42`). The order of the remaining work is in `docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md`.
 
-## Candidate next steps
+## Do
 
-1. **Optional live check & cleanup (Batch 6B Task 5):**
-   - Run `polyclaved mcp-setup` (if not yet run) and reconnect the `polyclave` MCP server so the lead picks up `close_ticket` and long-polling `wait_runs`.
-   - Smoke-test the rebuilt UI and daemon (`/api/usage`, Ticket close Second Tap, mobile `#notice`, and host-author Worker commits).
-   - Delete the merged remote `origin/dot/batch7` branch and local stage branches when ready.
-2. **Plan Batch 8 from open items in `PLAN-ISSUES.md`:**
-   - `[direction, open]` Polyclave Runs are invisible in the vendors' own apps
-   - `[direction, open]` Polyclave's own development bypasses the Hub and the PR Gate
-   - `[detail, open]` Workers cannot run the full gates, so the lead runs them by hand
-   - `[detail, open]` Ticket `allowed_paths` are copied by hand and go wrong
-   - `[detail, open]` Splitting Tasks and ordering parallel work are done by hand
+1. Read `docs/superpowers/plans/2026-12-04-polyclave-v5-batch8.md`, including its "Lead decisions" and "Review Focus".
+2. Ask the user before dispatching. Then dispatch Task 1; after it is merged, Tasks 2 and 3 (Task 3 rebases onto Task 2 for the migration number); then Task 4, the live check.
+3. Optional, from the last job: Batch 6B Task 5 live check (`polyclaved mcp-setup`, `/api/usage`, Ticket close, mobile `#notice`) and deleting the merged `origin/dot/batch7` branch.
 
 ## Models (user, 2026-12-02; all models default to `medium` effort unless the user specifies otherwise)
 
 - Workers: `codex` / `gpt-6.1-terra` / effort `medium` (run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before committing).
 - Reviewers: `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id). If a vendor hits its quota, stop and ask the user.
-
-Ask the user before dispatching.
