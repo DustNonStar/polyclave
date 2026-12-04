@@ -512,7 +512,7 @@ async fn save_review_policy(State(hub): State<Hub>, Json(body): Json<ReviewPolic
             .set_review_policy_with_auto_gate(
                 body.mode,
                 body.blind_seats,
-                body.max_revise_rounds.unwrap_or(3),
+                body.max_revise_rounds.unwrap_or(2),
                 body.scm_policy,
                 auto_gate,
             )

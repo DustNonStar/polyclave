@@ -1,5 +1,16 @@
 # Plan issues
 
+## [detail, open] Batch 8 Task 3 — escalation report attempt count
+
+1. **What happened.** The request says to retry an invalid report at most twice, matching `MAX_SCHEMA_RETRIES` in `crates/polyclave-hub/src/council.rs:152`, which loops over `0..=MAX_SCHEMA_RETRIES` (three attempts). The requested `escalation_report_falls_back_after_two_bad_replies` says two invalid replies must produce a fallback instead.
+2. **Why.** An initial attempt plus two retries allows a third report to succeed after two invalid replies; falling back immediately after the second reply does not. The specifications differ on that observable boundary.
+3. **Options.** (A) Allow three total attempts like council; this permits recovery on a third reply, but does not fall back immediately after two bad replies. (B) Allow two total attempts; this satisfies the stated fallback example and makes one retry, but differs from council's two-retry pattern.
+4. **Recommendation.** B, because it satisfies the explicit fallback test and bounds escalation latency. Please confirm whether two or three total attempts are intended.
+
+## Batch 8 Task 3 — authorized existing-test change
+
+- `crates/polyclave-store/src/role_presets.rs`, `unconfigured_settings_return_safe_defaults`: `assert_eq!(policy.max_revise_rounds, 3)` changed to `assert_eq!(policy.max_revise_rounds, 2)` as explicitly authorized for the new unconfigured default.
+
 ## [detail, resolved] 2026-12-02 batch 6A Task D7 — agy Workers run without agy's own `--sandbox`
 
 1. **What happened.** Live check (Run `r03c4fb44`): an agy Worker's shell tool failed with `failed to chmod sandbox profiles directory: chmod ~/.gemini/sandbox/profiles: operation not permitted`. agy's own `--sandbox` writes profiles into the user's real home and starts a nested `sandbox-exec`; neither is possible under the host Seatbelt profile.

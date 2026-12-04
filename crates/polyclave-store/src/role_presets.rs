@@ -16,7 +16,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             id INTEGER PRIMARY KEY CHECK (id = 1),
             mode TEXT NOT NULL,
             blind_seats_json TEXT NOT NULL,
-            max_revise_rounds INTEGER NOT NULL DEFAULT 3,
+            max_revise_rounds INTEGER NOT NULL DEFAULT 2,
             updated_at TEXT NOT NULL
          );",
     )?;
@@ -24,7 +24,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         db,
         "review_policy",
         "max_revise_rounds",
-        "INTEGER NOT NULL DEFAULT 3",
+        "INTEGER NOT NULL DEFAULT 2",
     )?;
     ensure_column(db, "review_policy", "scm_policy", "TEXT")?;
     ensure_column(db, "review_policy", "auto_gate_on_done", "INTEGER")?;
@@ -123,7 +123,7 @@ impl Store {
                 mode: ReviewMode::DailyHeterogeneous,
                 scm_policy: ScmPolicy::default(),
                 blind_seats: Vec::new(),
-                max_revise_rounds: 3,
+                max_revise_rounds: 2,
                 updated_at: String::new(),
             }))
         })
@@ -329,7 +329,7 @@ mod tests {
         let policy = store.get_review_policy().unwrap();
         assert_eq!(policy.mode, ReviewMode::DailyHeterogeneous);
         assert!(policy.blind_seats.is_empty());
-        assert_eq!(policy.max_revise_rounds, 3);
+        assert_eq!(policy.max_revise_rounds, 2);
         assert!(policy.updated_at.is_empty());
     }
 

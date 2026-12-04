@@ -24,7 +24,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-const MAX_REVISE_ROUNDS: u32 = 3;
+const MAX_REVISE_ROUNDS: u32 = 2;
 
 fn automatic_merge_allowed(
     mode: polyclave_proto::MergeMode,

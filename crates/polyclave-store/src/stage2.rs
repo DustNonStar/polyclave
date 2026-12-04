@@ -69,6 +69,16 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_status_detail {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN status_detail TEXT;")?;
     }
+    for column in ["escalation_report_json", "escalation_route_json"] {
+        let present: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            db.execute_batch(&format!("ALTER TABLE pr_gates ADD COLUMN {column} TEXT;"))?;
+        }
+    }
     // New states were added to the status CHECK, most recently `awaiting_checks`.
     // SQLite cannot add a value to a CHECK, so the table is
     // rebuilt in place when the live schema does not know the newest one. The
@@ -118,13 +128,15 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            scm_policy            TEXT,
            merger_login          TEXT,
            merger_comment_sha    TEXT,
-           status_detail         TEXT);
+           status_detail         TEXT,
+           escalation_report_json TEXT,
+           escalation_route_json TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail)
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json)
            SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -137,9 +149,9 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
     Ok(())
 }
 use polyclave_proto::{
-    ChangeTopic, CouncilDto, CouncilLevel, CouncilProposalDto, CouncilStatus, PauseStateDto,
-    PlanningPreference, PrGateDto, PrGateStatus, PrReviewDto, ProposalPayload, ReviewCoverageDto,
-    ReviewVerdict, Vendor,
+    ChangeTopic, CouncilDto, CouncilLevel, CouncilProposalDto, CouncilStatus, EscalationReport,
+    PauseStateDto, PlanningPreference, PrGateDto, PrGateStatus, PrReviewDto, ProposalPayload,
+    ReviewCoverageDto, ReviewVerdict, RouteTarget, Vendor,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -369,7 +381,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
     let row = db
         .query_row(
             "SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
-                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy,merger_login,status_detail
+                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy,merger_login,status_detail,escalation_report_json,escalation_route_json
              FROM pr_gates WHERE id=?1",
             [id],
             |r| {
@@ -390,8 +402,8 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     auto_merge_armed: r.get(12)?,
                     scm_policy: r.get::<_, Option<String>>(15)?.map(|v| decode_enum(&v)).transpose()?,
                     merger_login: r.get(16)?,
-                    escalation_report: None,
-                    escalation_route: None,
+                    escalation_report: r.get::<_, Option<String>>(18)?.map(|v| parse_json(v, 18)).transpose()?,
+                    escalation_route: r.get::<_, Option<String>>(19)?.map(|v| parse_json(v, 19)).transpose()?,
                     reviews: Vec::new(),
                     updated_at: r.get(13)?,
                     review_mode: r
@@ -886,6 +898,31 @@ impl Store {
             db.execute(
                 "UPDATE pr_gates SET status=?2, status_detail=CASE WHEN ?2='failed' THEN status_detail ELSE NULL END WHERE id=?1",
                 params![id, enum_value(status)?],
+            )?;
+            publish_pr_gate(db, &id)
+        })
+    }
+
+    pub fn record_pr_gate_escalation(
+        &self,
+        gate_id: &str,
+        report: &EscalationReport,
+        route: &RouteTarget,
+    ) -> Result<PrGateDto> {
+        let id = gate_id.to_owned();
+        let report = serde_json::to_string(report)?;
+        let route = serde_json::to_string(route)?;
+        self.write(move |db| {
+            let (current, armed, _) = gate_state(db, &id)?;
+            if matches!(current, PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed) {
+                return load_pr_gate(db, &id);
+            }
+            if armed {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status='escalated',status_detail=NULL,escalation_report_json=?2,escalation_route_json=?3 WHERE id=?1",
+                params![id, report, route],
             )?;
             publish_pr_gate(db, &id)
         })
