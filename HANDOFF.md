@@ -2705,3 +2705,51 @@ Summary & verification:
   - `714b608` (`test(daemon): configure git author in cancel_staging_push fixture`, Run `rf59f4710`) — persisted `user.name` and `user.email` in `bins/polyclaved/tests/cancel_staging_push.py` for Batch 7A repository author validation.
 - **CI & Merge Verification:** Native macOS and Windows GitHub Actions CI passed on `dot/batch7` (`check #204`) and on `main` after fast-forward merge (`check #205`, `714b608`, `f8569af..714b608`, 59 files changed). `scripts/privacy-scan.sh origin/main` passed (`clean`).
 - **Host Cleanup:** Rebuilt `polyclaved` from `main` (`714b608`) and closed all 42 remaining historical `active` Tickets (`40` marked `done`, `2` zero-run duplicates `t5430bb44` and `t32b59140` marked `cancelled`; `0` `active` Tickets remaining).
+
+## 2026-12-04 — Batch 8: one Hub per project, model-vendor heterogeneity, revise limit two with the reviewer's report
+
+Commits (`f3b23ef..cb4747a` merged fast-forward onto `main`, plus `eeac2dd`):
+- `9ffbbda` `feat(store,daemon): one hub session per project and merge duplicate hubs` (Task 1)
+- `c549bb2` `docs(review): batch 8 task 1 review (agy gemini-4-hydrogen-medium)`
+- `a18d9bd` `feat(proto,hub): decide heterogeneous reviewers by model vendor` (Task 2)
+- `0d40310` `docs(review): batch 8 task 2 review (agy gemini-4-hydrogen-medium)`
+- `26ab5f6` `fix(daemon): update pr_gate_tool_reports_same_vendor_refusal assertion for model vendor message`
+- `83e1aee` `docs(review): batch 8 task 2 round 2 review (agy gemini-4-hydrogen-medium)`
+- `ba4182d` `feat(hub,store): revise limit two with a signed escalation report and problem routing` (Task 3)
+- `dacc96a` `feat(hub,store): implement revise limit two escalation report and routing`
+- `e78cef2` `feat(hub,daemon): wire escalation report generation, fallback, routing, and tests`
+- `7a1e640` `docs(review): batch 8 task 3 review (agy gemini-4-hydrogen-medium)`
+- `71ca8fd` `fix(hub,proto): use distinct repo_cwd in cli_provider test and align default_max_revise_rounds`
+- `fe9a91b` `docs(lead): require full regression check on round 2+ reviews`
+- `59b3e79` `docs(lead): tier re-review scope into task-level and on-demand batch review`
+- `cb4747a` `docs(review): batch 8 focused final review (agy gemini-4-hydrogen-medium)`
+- `eeac2dd` `docs(agents): Gemini App uses MCP for network actions`
+
+Tests:
+- Merged code head `cb4747a` passed native dual-platform GitHub Actions CI (Workflow Run #211, `47337579904`): `Rust checks (macos-latest)` and `Rust checks (windows-latest)` both green (format, Clippy `-D warnings`, workspace tests, generated `proto.ts` check, UI checks, and privacy scan).
+- Live local SQLite store migrated cleanly to `PRAGMA user_version = 11` (`idx_sessions_one_hub_per_repo`, `escalation_report_json`, `escalation_route_json`, all 4 existing project Hubs preserved).
+- Authorized existing-test changes (all documented in `PLAN-ISSUES.md`): Task 1 `user_version` 10 → 11 and distinct-repo/Hub-name fixture updates (`role_presets.rs`, `store.rs`, `hub_api/tests.rs`); Task 2 `Error::ReviewerVendor(_)` pattern and model-vendor refusal text updates (`pr_gate.rs`, `hub_api/tests.rs`); Task 3 distinct `repo_cwd` in `cli_provider` test and `default_max_revise_rounds` alignment (`71ca8fd`).
+
+Hand check (Task 4, `BATCH8_LIVE_CHECK_PASS`, rebuilt & signed `polyclaved` on isolated port 4398 under `/tmp/polyclave-hc/batch8/`, measurements in `handcheck/batch8/measurements.md`):
+- **Check 1 — Register same repository twice in browser:**
+  - `handcheck/batch8/item1-desktop-one-hub.jpg` (1440×900): `PROJECTS` count `1`, single Hub `batch8-first` under `repo` (name preserved after registering the same repository a second time as `batch8-second`), `Local daemon connected`, `scrollWidth = 1440 == innerWidth`.
+  - `handcheck/batch8/item1-phone-one-hub.jpg` (375×812): phone `Hub` tab showing `batch8-first` with `Workspace / Hub / Inspect` top tabs and `Message batch8-first` composer, `scrollWidth = 375 == innerWidth`.
+- **Check 2 — `local_only` gate with Claude Worker:**
+  - `agy/claude-opus-5.5` refused with HTTP 409 (`author model vendor: Anthropic; refused reviewer model vendors: Anthropic; insufficient heterogeneous reviewer seats`).
+  - `agy/gemini-4-hydrogen-medium` accepted with HTTP 200 (`policy = local_only`, final status `awaiting_human_approval`).
+- **Check 3 — Revise limit 2 + signed 4-part escalation report (fake reviewer returning `Revise`):**
+  - Final gate status `escalated`, `revise_rounds = 2`; report `generated_by = reviewer`, `author_model_vendor = google`, `author_model = gemini-4-hydrogen-medium`, `options = 2`; route `{"Hub":{"session_id":"s8a40c199"}}`.
+  - `handcheck/batch8/item3-desktop-escalated.jpg` (1440×900): `batch8-first` stream showing the queued `source='host'` escalation report (`## Why`, `## Options` with `### Clarify spec` and `### Accept current notes`, `## Recommendation`; `## What Happened` sits just above the scroll fold and was verified in the Hub queue per `measurements.md`), two verified Runs (`r6065667b` Claude `default` Attempt `1/5` and `rb2bec14e` Codex `gpt-6.1-terra` Attempt `3/5`), `Needs you` badge `2`, `Review` badge `2`, and `Ticket t7f70ad86 · 2/6 runs`.
+- **Honest split (live vs fake):** Checks 1–2 ran against the rebuilt local `polyclaved` binary, SQLite v11 migration, browser UI, and real `local_only` gate admission; Check 3 used a fake reviewer returning `Revise` to exercise the 2-round revise cap and 4-part escalation report.
+
+Issues:
+- `PLAN-ISSUES.md` updated with authorized existing-test changes for Batch 8 Tasks 1 and 2; no open user questions remain before Batch 9.
+- Commit trailer note (decision 38): Gemini's official `Co-authored-by:` email address is not specified, so the wrap-up commit uses `Written with Gemini.` in the commit body.
+
+Cleanup:
+- Isolated live-check daemon on port 4398 stopped (port 4398 verified closed) and Playwright browser closed; scratch fixtures remain under `/tmp/polyclave-hc/batch8/`. Remote `dot/batch8` was deleted after merge.
+
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
+
+Not done:
+- Batch 9 (per-vendor managers, model floors, Hub/manager compaction & notebook, Hub model fallback) is next; local `polyclaved` on port 4310 is currently stopped and should be restarted when dispatching Batch 9.
