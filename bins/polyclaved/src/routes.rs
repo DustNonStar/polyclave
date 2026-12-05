@@ -1053,4 +1053,58 @@ mod tests {
             .get(axum::http::header::CONTENT_SECURITY_POLICY)
             .is_some());
     }
+
+    #[tokio::test]
+    async fn resolve_confirm_failed_accepts_failed_run_and_refuses_needs_review() {
+        let (_dir, store, app) = fixture();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('p','Test','codex_cli','[]','now');
+                     INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('hub','Hub','hub','/repo','p','default','now'),('w1','W1','worker','/repo','p','default','now'),('w2','W2','worker','/repo','p','default','now');
+                     INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('t1','hub','/repo','Test','{}','explicit_user','active','now','now');
+                     INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES('r00000001','t1','hub','w1','req1','/repo','codex','do','/mirror','main','base','failed','now','now'),
+                           ('r00000002','t1','hub','w2','req2','/repo','codex','do','/mirror','main','base','needs_review','now','now');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let ok_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/runs/r00000001/resolve")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"decision":"confirm_failed","note":"confirmed failed"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_body).unwrap();
+        assert_eq!(ok_json["status"], "failed");
+        assert_eq!(ok_json["resolution"], "confirm_failed");
+        assert_eq!(ok_json["result_source"], "user");
+
+        let conflict_resp = app
+            .oneshot(
+                Request::post("/api/runs/r00000002/resolve")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"decision":"confirm_failed","note":"wrong state"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    }
 }

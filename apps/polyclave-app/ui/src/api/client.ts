@@ -29,7 +29,7 @@ export interface RunRequest {
   hub_session_id: string; request_id: string; vendor: Vendor; model: string | null; repo_cwd: string;
   instructions: string; base_branch: string; ticket_id: string | null;
 }
-export type Decision = 'accept' | 'fail' | 'allow_retry';
+export type Decision = 'accept' | 'fail' | 'allow_retry' | 'confirm_failed';
 
 const enc = encodeURIComponent;
 

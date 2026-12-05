@@ -599,7 +599,8 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
   // Decision
   const decision = h('section', { class: 'card decision', 'data-tone': tone });
   const reviewable = r.status === 'needs_review' || r.status === 'interrupted';
-  if (reviewable) {
+  const confirmableFailed = r.status === 'failed' && !r.resolution;
+  if (reviewable || confirmableFailed) {
     const [noteL, note] = areaField(t('inspector.decisionNote'), { rows: 2, placeholder: t('inspector.decisionRequired') });
     note.dataset.focusKey = 'decision-note-' + r.id;
     const err = h('p', { class: 'field-hint', role: 'alert' });
@@ -609,22 +610,27 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
       if (d !== 'accept' && !text) { err.textContent = t('inspector.writeDecisionNote'); note.focus(); return; }
       void api.resolve(r.id, d, text, d === 'accept' ? sha : null).then(async () => {
         confirmAccept = null;
-        act.tell(d === 'accept' ? t('inspector.acceptedSha', { sha: short(sha) }) : d === 'fail' ? t('inspector.runMarkedFailed') : t('inspector.retryAllowed'), 'info');
+        act.tell(d === 'accept' ? t('inspector.acceptedSha', { sha: short(sha) }) : d === 'fail' ? t('inspector.runMarkedFailed') : d === 'confirm_failed' ? t('inspector.runConfirmedFailed') : t('inspector.retryAllowed'), 'info');
         await act.refresh();
         if (d !== 'accept' && text) rememberRule(api, act, text, { run_id: r.id });
       }).catch(act.problem);
     };
     const acts = h('div', { class: 'actions' });
-    if (sha && confirmAccept === r.id) {
-      acts.append(
-        button([icon('check'), t('inspector.confirmAccept', { sha: short(sha) })], () => resolve('accept'), 'btn-primary', { 'data-focus-key': 'confirm-accept' }),
-        button(t('inspector.back'), () => { confirmAccept = null; void renderInspector(api, act); }, 'btn-ghost', { 'data-focus-key': 'accept-back' }));
+    if (reviewable) {
+      if (sha && confirmAccept === r.id) {
+        acts.append(
+          button([icon('check'), t('inspector.confirmAccept', { sha: short(sha) })], () => resolve('accept'), 'btn-primary', { 'data-focus-key': 'confirm-accept' }),
+          button(t('inspector.back'), () => { confirmAccept = null; void renderInspector(api, act); }, 'btn-ghost', { 'data-focus-key': 'accept-back' }));
+      } else {
+        if (sha) acts.append(button([icon('check'), t('inspector.acceptSha', { sha: short(sha) })], () => { confirmAccept = r.id; void renderInspector(api, act).then(() => document.querySelector<HTMLElement>('[data-focus-key="confirm-accept"]')?.focus()); }, 'btn-primary', { 'data-focus-key': 'accept' }));
+        acts.append(button(t('inspector.markFailed'), () => resolve('fail'), 'btn-danger', { 'data-focus-key': 'fail' }), button(t('inspector.allowRetry'), () => resolve('allow_retry'), 'btn-ghost', { 'data-focus-key': 'allow-retry' }));
+      }
+      decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: sha ? t('inspector.decisionOnSha', { sha: short(sha) }) : t('inspector.yourDecision') })), noteL, err, acts,
+        h('p', { class: 'decision-note', text: sha ? t('inspector.acceptExplanation', { sha: short(sha) }) : t('inspector.noResultSha') }));
     } else {
-      if (sha) acts.append(button([icon('check'), t('inspector.acceptSha', { sha: short(sha) })], () => { confirmAccept = r.id; void renderInspector(api, act).then(() => document.querySelector<HTMLElement>('[data-focus-key="confirm-accept"]')?.focus()); }, 'btn-primary', { 'data-focus-key': 'accept' }));
-      acts.append(button(t('inspector.markFailed'), () => resolve('fail'), 'btn-danger', { 'data-focus-key': 'fail' }), button(t('inspector.allowRetry'), () => resolve('allow_retry'), 'btn-ghost', { 'data-focus-key': 'allow-retry' }));
+      acts.append(button(t('inspector.confirmFailure'), () => resolve('confirm_failed'), 'btn-danger', { 'data-focus-key': 'confirm-failure' }));
+      decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: t('inspector.yourDecision') })), noteL, err, acts);
     }
-    decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: sha ? t('inspector.decisionOnSha', { sha: short(sha) }) : t('inspector.yourDecision') })), noteL, err, acts,
-      h('p', { class: 'decision-note', text: sha ? t('inspector.acceptExplanation', { sha: short(sha) }) : t('inspector.noResultSha') }));
   } else {
     decision.append(h('div', { class: 'row' }, h('span', { class: 'card-title grow', text: r.status === 'done' ? t('inspector.acceptedVerified') : r.status === 'failed' ? t('inspector.closedFailed') : t('inspector.workerInProgress') })));
   }

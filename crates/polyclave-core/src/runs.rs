@@ -75,6 +75,7 @@ pub enum Resolution {
     Accept,
     Fail,
     AllowRetry,
+    ConfirmFailed,
 }
 
 #[derive(Clone)]
@@ -793,7 +794,7 @@ impl RunManager {
         }
         let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
         let run = self.get(id)?;
-        if !matches!(run.status, RunStatus::NeedsReview | RunStatus::Interrupted) {
+        if !resolution_allowed(&run, decision) {
             return Err(Error::ConflictError);
         }
         let busy = self.store.read(|db| {
@@ -818,7 +819,7 @@ impl RunManager {
         let note = note.to_owned();
         let completed=self.store.write(move|db|{
             let r=load_run(db,&id)?;
-            if !matches!(r.status,RunStatus::NeedsReview|RunStatus::Interrupted) {
+            if !resolution_allowed(&r, decision) {
                 return Err(Error::ConflictError);
             }
             let stamp=now(db)?;
@@ -826,33 +827,43 @@ impl RunManager {
             if db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",[&id],|r|r.get::<_,bool>(0))? {
                 return Err(Error::BusyError);
             }
-            let (status,resolution,source,accepted_id)=match decision {
-                Resolution::Accept=>{
-                    if let Some(a)=&attempt {
-                        db.execute("UPDATE attempts SET status='completed',ended_at=COALESCE(ended_at,?2) WHERE id=?1",params![a.id,stamp])?;
-                        change(db,ChangeTopic::Attempt,&a.id.to_string(),&load_attempt(db,a.id)?)?;
+            if matches!(decision, Resolution::ConfirmFailed) {
+                db.execute(
+                    "UPDATE runs SET resolution='confirm_failed',result_source='user',updated_at=?2 WHERE id=?1",
+                    params![id, stamp],
+                )?;
+            } else {
+                let (status,resolution,source,accepted_id)=match decision {
+                    Resolution::Accept=>{
+                        if let Some(a)=&attempt {
+                            db.execute("UPDATE attempts SET status='completed',ended_at=COALESCE(ended_at,?2) WHERE id=?1",params![a.id,stamp])?;
+                            change(db,ChangeTopic::Attempt,&a.id.to_string(),&load_attempt(db,a.id)?)?;
+                        }
+                        ("done","accept",Some("user"),attempt.as_ref().map(|a|a.id))
                     }
-                    ("done","accept",Some("user"),attempt.as_ref().map(|a|a.id))
-                }
-                Resolution::Fail=>("failed","fail",None,None),
-                Resolution::AllowRetry=>{
-                    if r.current_attempt>=r.max_attempts{return Err(Error::BudgetExceededError);}
-                    if let Some(a)=&attempt {
-                        db.execute("UPDATE attempts SET status='superseded',ended_at=COALESCE(ended_at,?2) WHERE id=?1",params![a.id,stamp])?;
-                        change(db,ChangeTopic::Attempt,&a.id.to_string(),&load_attempt(db,a.id)?)?;
+                    Resolution::Fail=>("failed","fail",None,None),
+                    Resolution::AllowRetry=>{
+                        if r.current_attempt>=r.max_attempts{return Err(Error::BudgetExceededError);}
+                        if let Some(a)=&attempt {
+                            db.execute("UPDATE attempts SET status='superseded',ended_at=COALESCE(ended_at,?2) WHERE id=?1",params![a.id,stamp])?;
+                            change(db,ChangeTopic::Attempt,&a.id.to_string(),&load_attempt(db,a.id)?)?;
+                        }
+                        ("interrupted","allow_retry",None,None)
                     }
-                    ("interrupted","allow_retry",None,None)
-                }
-            };
-            db.execute("UPDATE runs SET status=?2,result_sha=?3,result_source=?4,resolution=?5,accepted_attempt_id=COALESCE(?6,accepted_attempt_id),detail=NULL,updated_at=?7 WHERE id=?1",
-                params![id,status,tip,source,resolution,accepted_id,stamp])?;
+                    Resolution::ConfirmFailed=>unreachable!(),
+                };
+                db.execute("UPDATE runs SET status=?2,result_sha=?3,result_source=?4,resolution=?5,accepted_attempt_id=COALESCE(?6,accepted_attempt_id),detail=NULL,updated_at=?7 WHERE id=?1",
+                    params![id,status,tip,source,resolution,accepted_id,stamp])?;
+            }
             Store::record_run_memory(db,&id,&r.repo_cwd,&note,tip.as_deref())?;
             let result=load_run(db,&id)?;
             change(db,ChangeTopic::Run,&id,&result)?;
             Ok(result)
         })?;
-        if let Some(sha) = completed.result_sha.as_deref() {
-            self.sync_verified(&a, sha)?;
+        if !matches!(decision, Resolution::ConfirmFailed) {
+            if let Some(sha) = completed.result_sha.as_deref() {
+                self.sync_verified(&a, sha)?;
+            }
         }
         Ok(completed)
     }
@@ -1140,6 +1151,15 @@ fn current_attempt(db: &Connection, r: &RunDto) -> Result<Option<AttemptDto>> {
     id.map(|a| load_attempt(db, a)).transpose()
 }
 
+fn resolution_allowed(run: &RunDto, decision: Resolution) -> bool {
+    match decision {
+        Resolution::ConfirmFailed => run.status == RunStatus::Failed && run.resolution.is_none(),
+        Resolution::Accept | Resolution::Fail | Resolution::AllowRetry => {
+            matches!(run.status, RunStatus::NeedsReview | RunStatus::Interrupted)
+        }
+    }
+}
+
 impl RunManager {
     pub fn read_review_diff(
         &self,
@@ -1160,5 +1180,166 @@ impl RunManager {
         self.git
             .review_diff(&git, tip, allow_path)
             .map_err(|_| Error::ConflictError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_manager() -> (tempfile::TempDir, Store, RunManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let mirror = Arc::new(MirrorManager::new(dir.path()).unwrap());
+        let runs = RunManager::new(store.clone(), mirror);
+        (dir, store, runs)
+    }
+
+    fn seed_run(store: &Store, id: &str, status: &str, result_sha: Option<&str>) {
+        let id = id.to_owned();
+        let status = status.to_owned();
+        let result_sha = result_sha.map(str::to_owned);
+        store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','Test','codex_cli','[]','now')
+                     ON CONFLICT(id) DO NOTHING",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub','/repo','p','default','now')
+                     ON CONFLICT(id) DO NOTHING",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES(?1,'Worker','worker','/repo','p','default','now')",
+                    [&id],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                     VALUES('t1','hub','/repo','Test','{}','explicit_user','active','now','now')
+                     ON CONFLICT(id) DO NOTHING",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,result_sha,created_at,updated_at)
+                     VALUES(?1,'t1','hub',?1,?1,'/repo','codex','do','/mirror','main','base',?2,?3,'now','now')",
+                    params![&id, &status, result_sha],
+                )?;
+                db.execute(
+                    "INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES(?1,1,'agent/run/a1','/tmp/wt','failed','now')",
+                    [&id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn confirm_failed_closes_a_failed_run_without_changing_it() {
+        let (_dir, store, runs) = test_manager();
+        let sha = "a".repeat(40);
+        seed_run(&store, "r00000001", "failed", Some(&sha));
+        let before_attempt = store
+            .read(|db| {
+                db.query_row(
+                    "SELECT id,run_id,attempt_no,branch,worktree_path,agent_thread_id,corrections,status,created_at,ended_at FROM attempts WHERE run_id='r00000001'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, u32>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, u32>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                        ))
+                    },
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+
+        let updated = runs
+            .resolve_seen(
+                "r00000001",
+                Resolution::ConfirmFailed,
+                "accepted failure after inspection",
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.status, RunStatus::Failed);
+        assert_eq!(updated.resolution.as_deref(), Some("confirm_failed"));
+        assert_eq!(
+            updated.result_source,
+            Some(polyclave_proto::ResultSource::User)
+        );
+        assert_eq!(updated.result_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(updated.accepted_attempt_id, None);
+
+        let after_attempt = store
+            .read(|db| {
+                db.query_row(
+                    "SELECT id,run_id,attempt_no,branch,worktree_path,agent_thread_id,corrections,status,created_at,ended_at FROM attempts WHERE run_id='r00000001'",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, u32>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, u32>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                        ))
+                    },
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(before_attempt, after_attempt);
+    }
+
+    #[test]
+    fn confirm_failed_refuses_a_reviewable_run() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000002", "needs_review", None);
+        assert!(matches!(
+            runs.resolve_seen("r00000002", Resolution::ConfirmFailed, "note", None),
+            Err(Error::ConflictError)
+        ));
+    }
+
+    #[test]
+    fn confirm_failed_needs_a_note() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000003", "failed", None);
+        assert!(matches!(
+            runs.resolve_seen("r00000003", Resolution::ConfirmFailed, "   ", None),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn confirm_failed_is_refused_twice() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000004", "failed", None);
+        runs.resolve_seen("r00000004", Resolution::ConfirmFailed, "first note", None)
+            .unwrap();
+        assert!(matches!(
+            runs.resolve_seen("r00000004", Resolution::ConfirmFailed, "second note", None),
+            Err(Error::ConflictError)
+        ));
     }
 }

@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import { resolve, sep } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { chromium } from 'playwright';
+
+const root = resolve('dist');
+const time = '2026-11-28T01:00:00Z';
+const session = {
+  id: 's1', name: 's1', role: 'hub', vendor: null, repo_cwd: '/work/polyclave',
+  profile_id: 'builtin-hub', provider_model: 'default', rolling_summary: '',
+  agent_thread_id: null, created_at: time,
+};
+let run = {
+  id: 'r-failed', ticket_id: 't1', hub_session_id: 's1', worker_session_id: 'worker',
+  request_id: 'q1', repo_cwd: '/work/polyclave', vendor: 'codex', model: null,
+  instructions: 'fix bug', context_refs_json: null, base_branch: 'main',
+  base_sha: 'c'.repeat(40), status: 'failed', current_attempt: 1, max_attempts: 5,
+  accepted_attempt_id: null, detail: 'tests failed', result_sha: null,
+  observed_sha: null, result_source: null, resolution: null,
+  created_at: time, updated_at: time,
+};
+const posted = [];
+
+async function handle(route) {
+  const req = route.request();
+  const path = new URL(req.url()).pathname;
+  const json = (body, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+  if (path.startsWith('/api/')) {
+    if (req.headers().authorization !== 'Bearer ' + 'f'.repeat(32)) return json({}, 401);
+    if (path === '/api/events') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': ready\n\n' });
+    if (path === '/api/sessions') return json([session]);
+    if (path === '/api/runs') return json([run]);
+    if (path === '/api/runs/r-failed') return json({ run, commit: null, evidence: null });
+    if (path === '/api/runs/r-failed/resolve' && req.method() === 'POST') {
+      const body = JSON.parse(req.postData() ?? '{}');
+      posted.push(body);
+      run = { ...run, resolution: body.decision, result_source: 'user' };
+      return json(run);
+    }
+    if (path === '/api/pause') return json({ paused: false, reason: null, updated_at: time });
+    return json([]);
+  }
+  const file = path === '/' ? 'index.html' : path.slice(1);
+  const exact = resolve(root, file);
+  if (!exact.startsWith(root + sep)) return route.fulfill({ status: 403, body: '' });
+  const type = file.endsWith('.css') ? 'text/css' : file.endsWith('.js') ? 'text/javascript' : 'text/html';
+  return route.fulfill({ body: await readFile(exact), contentType: type });
+}
+
+const { POLYCLAVE_CHROMIUM, POLYCLAVE_BROWSER_CHANNEL } = process.env;
+const browser = await chromium.launch(
+  POLYCLAVE_CHROMIUM ? { executablePath: POLYCLAVE_CHROMIUM }
+    : POLYCLAVE_BROWSER_CHANNEL === 'chrome' ? { channel: 'chrome' } : {},
+);
+try {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', handle);
+  await page.addInitScript(() => { sessionStorage.setItem('pc-session', 'f'.repeat(32)); });
+  await page.goto('http://127.0.0.1:4310/?visit=1');
+  await page.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected', null, { timeout: 5000 });
+  await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '1', null, { timeout: 5000 });
+
+  await page.locator('[data-focus-key="confirm-failure"]').waitFor({ state: 'visible', timeout: 5000 });
+  await page.locator('[data-focus-key="decision-note-r-failed"]').fill('accepted failure after inspection');
+  await page.locator('[data-focus-key="confirm-failure"]').click();
+
+  await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '0', null, { timeout: 5000 });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].decision, 'confirm_failed');
+  assert.equal(posted[0].note, 'accepted failure after inspection');
+  assert.deepEqual(errors, []);
+  await page.close();
+} finally {
+  await browser.close();
+}
+console.log('hub-hygiene ok');
