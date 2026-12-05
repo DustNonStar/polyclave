@@ -2757,16 +2757,18 @@ Not done:
 ## 2026-12-04 — Sidebar cleanup: unique project labels, hidden projects, and an honest "Needs you" count (`dot/sidebar-cleanup`)
 
 Commits:
-- `6019997` `docs: add sidebar cleanup work list`
-- `84f7ff0` `docs(lead): fix sidebar cleanup Task 1 store test scope`
-- `f83ecf4` `feat(store,daemon): persist hidden projects` (Run `r2ebfb471`)
-- `2f24589` `feat(ui): name colliding projects and hide projects from the sidebar` (Run `r8d5c7ebc`)
-- `b9f92bb` `docs(lead): scope the sidebar cleanup attention surface`
-- `9e8820f` `fix(ui): count only unresolved attention items` (Run `r49869b56`)
-- `18b689f` `docs(review): sidebar cleanup review (agy gemini-4-hydrogen-medium)` (Run `r90e4343a`)
-- `be710a8` `fix(ui): refresh the review panel when a project is hidden and cover review nits` (Run `rc4f84efd`)
-- `f2c2b64` `docs(review): sidebar cleanup round 2 review (agy gemini-4-hydrogen-medium)` (Run `r7e05c9ee`)
-- `9c5694f` `test(daemon): make the hidden-project route test absolute on Windows` (Run `rc885e08d`)
+- `2dfaddf` `docs: add sidebar cleanup work list`
+- `357eb59` `docs(lead): fix sidebar cleanup Task 1 store test scope`
+- `b3e86bc` `feat(store,daemon): persist hidden projects` (Run `r2ebfb471`)
+- `a215312` `feat(ui): name colliding projects and hide projects from the sidebar` (Run `r8d5c7ebc`)
+- `3c45c5b` `docs(lead): scope the sidebar cleanup attention surface`
+- `c45c6c0` `fix(ui): count only unresolved attention items` (Run `r49869b56`)
+- `7dd761f` `docs(review): sidebar cleanup review (agy gemini-4-hydrogen-medium)` (Run `r90e4343a`)
+- `c75e247` `fix(ui): refresh the review panel when a project is hidden and cover review nits` (Run `rc4f84efd`)
+- `67ea466` `docs(review): sidebar cleanup round 2 review (agy gemini-4-hydrogen-medium)` (Run `r7e05c9ee`)
+- `5bd2db4` `test(daemon): make the hidden-project route test absolute on Windows` (Run `rc885e08d`)
+
+Rebase (2026-12-05, user request): rebased onto `main@12fa3d5` (Workers on `agy` Hydrogen, reviews on `dsh` deepseek-flash) after round 2; each commit's content is unchanged, only its parent moved. The two review reports still cite the pre-rebase SHAs they reviewed (`9e8820f`, `be710a8`); the SHAs in this report are the post-rebase ones.
 
 Summary:
 - **Unique labels.** `uniqueProjectLabels` (`apps/polyclave-app/ui/src/state/store.ts`) widens only the groups whose basename collides, one segment at a time (`p0b3-bash/repo`), falls back to the full path when a group is still ambiguous at the root, and splits on both `/` and `\`. Every project head keeps the full `repo_cwd` in `title` (`views/sidebar.ts`).
@@ -2775,11 +2777,11 @@ Summary:
 - The Review browsers (Run, council and PR Gate pickers) still list every item, hidden projects included, so hidden work stays reachable; the count, the subtab badges and the Needs you navigation read the same three selectors and agree.
 
 Tests:
-- Branch head `f2c2b64`: `scripts/lead/gate.sh dot/sidebar-cleanup sidebar-cleanup` printed `FMT_OK`, `CLIPPY_OK`, `passed 534 failed 0`, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, `browser exit=0 ok=37`.
+- Branch head `67ea466`: `scripts/lead/gate.sh dot/sidebar-cleanup sidebar-cleanup` printed `FMT_OK`, `CLIPPY_OK`, `passed 534 failed 0`, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, `browser exit=0 ok=37`.
 - New coverage: `hidden_projects_round_trip`, `hidden_projects_survive_reopen`, `hiding_a_project_keeps_its_sessions_and_runs` (store), `hidden_projects_round_trip_route`, `hidden_projects_refuse_paths_that_cannot_match` (daemon), `tests/sidebar-cleanup.mjs` (labels, collapse, exact `PUT` bodies, Settings restore, an orphan hidden path, a three-segment and a backslash collision, an older daemon answering `404`, 1440 and 375) and `tests/attention-count.mjs` (one fixture per count rule, hidden-project exclusion for Runs, gates and councils, 1440 and 375).
 - No existing test was changed.
-- Review: round 1 by `agy` / `gemini-4-hydrogen-medium` (`docs/superpowers/reviews/2026-12-04-sidebar-cleanup/r1-agy-gemini-4-hydrogen-medium.md`) was **APPROVE WITH NITS** (one medium: `hideProject` left the Review badges stale; three nits); all four fixed in `be710a8`. Round 2 (`r2-agy-gemini-4-hydrogen-medium.md`) was **APPROVE** with no new findings.
-- Native CI: the first run on this branch (`47463218277`) passed `macos-latest` and failed `windows-latest` on `hub_api::tests::hidden_projects_round_trip_route` — the fixture used `/tmp/one`, which is not an absolute path on Windows, so the route correctly answered `400`. Fixed test-only in `9c5694f` with `std::env::temp_dir()`; the host re-ran `cargo test --locked -p polyclaved hidden_projects` (2 passed) and the branch was pushed again. The result of the second run is recorded below.
+- Review: round 1 by `agy` / `gemini-4-hydrogen-medium` (`docs/superpowers/reviews/2026-12-04-sidebar-cleanup/r1-agy-gemini-4-hydrogen-medium.md`) was **APPROVE WITH NITS** (one medium: `hideProject` left the Review badges stale; three nits); all four fixed in `c75e247`. Round 2 (`r2-agy-gemini-4-hydrogen-medium.md`) was **APPROVE** with no new findings.
+- Native CI: the first run on this branch (`47463218277`) passed `macos-latest` and failed `windows-latest` on `hub_api::tests::hidden_projects_round_trip_route` — the fixture used `/tmp/one`, which is not an absolute path on Windows, so the route correctly answered `400`. Fixed test-only in `5bd2db4` with `std::env::temp_dir()`; the host re-ran `cargo test --locked -p polyclaved hidden_projects` (2 passed) and the branch was pushed again. The result of the second run is recorded below.
 
 Hand check (isolated daemon on port 4401, a copy of the local ledger with every path under `/tmp/polyclave-hc/sidebar-cleanup/fixtures/` and every private repository slug neutralised to `org/repo`; numbers in `handcheck/sidebar-cleanup/measurements.md`):
 - `handcheck/sidebar-cleanup/item1-desktop-labels.jpg` (1440×900): four projects labelled `p0b3-bash/repo`, `p0b3-gh/repo`, `p0b4-free/repo`, `polyclave`, PROJECTS `4`, Needs you `23`, no label overflowing.
@@ -2791,7 +2793,7 @@ Hand check (isolated daemon on port 4401, a copy of the local ledger with every 
 - Element sizes at 1440: project head 227×32, eye-off 32×32; at 375: 315×44 and 44×44.
 
 Issues:
-- `PLAN-ISSUES.md`: two lead-side plan defects found by Workers before any code — Task 1's store test asked for a `RunManager` assertion that `polyclave-store` cannot import (`r57120ed6`), and Task 3's "one predicate set" sentence read as a mandate to rewrite the Review browsers (`r5594dc85`). Both are recorded with the resolution; the work list was corrected in `84f7ff0` and `b9f92bb`.
+- `PLAN-ISSUES.md`: two lead-side plan defects found by Workers before any code — Task 1's store test asked for a `RunManager` assertion that `polyclave-store` cannot import (`r57120ed6`), and Task 3's "one predicate set" sentence read as a mandate to rewrite the Review browsers (`r5594dc85`). Both are recorded with the resolution; the work list was corrected in `357eb59` and `3c45c5b`.
 - Two review attempts died without output (`ra5b8276f`: exit `-9`, `host_lost`, then `cancel`): a second `polyclaved` started for the hand check made the `dsh` Hub provider collide on the MCP server name `polyclave`. Stopping it and dispatching a fresh review Run (`r90e4343a`) fixed it.
 - Commit trailers (decision 38): Gemini's official `Co-authored-by:` address is not published, so the two review commits name Gemini in the body (`Run-Id` only). The Codex commits carry `Co-authored-by: OpenAI Codex` / `Written with OpenAI Codex`; the lead's own commits say `Written with DSH.`
 
