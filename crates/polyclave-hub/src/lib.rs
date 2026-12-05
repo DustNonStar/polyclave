@@ -31,10 +31,10 @@ pub enum Error {
     NotStarted,
     #[error("provider could not complete the request")]
     Transport,
-    #[error("{}", format_turn_timeout(*idle, *budget))]
-    TurnTimeout {
-        idle: bool,
-        budget: std::time::Duration,
+    #[error("{}", format_turn_stalled(*limit))]
+    TurnStalled {
+        quiet: std::time::Duration,
+        limit: std::time::Duration,
     },
     #[error("provider returned HTTP {status}{}", if detail.is_empty() { String::new() } else { format!(": {detail}") })]
     Http { status: u16, detail: String },
@@ -56,17 +56,19 @@ pub enum Error {
     Publish,
 }
 
-fn format_turn_timeout(idle: bool, budget: std::time::Duration) -> String {
-    let amount = if budget.subsec_millis() == 0 && budget.as_secs() > 0 {
-        format!("{} s", budget.as_secs())
+fn format_turn_stalled(limit: std::time::Duration) -> String {
+    let amount = if limit.subsec_millis() == 0 && limit.as_secs() > 0 {
+        if limit.as_secs().is_multiple_of(60) {
+            format!("{} min", limit.as_secs() / 60)
+        } else {
+            format!("{} s", limit.as_secs())
+        }
     } else {
-        format!("{} ms", budget.as_millis())
+        format!("{} ms", limit.as_millis())
     };
-    if idle {
-        format!("Hub turn idle for {amount}")
-    } else {
-        format!("Hub turn exceeded {amount}")
-    }
+    format!(
+        "Stopped after {amount} with no activity (no output, no tool call, no running command). Send a message to continue."
+    )
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

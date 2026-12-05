@@ -1076,7 +1076,7 @@ fn map_hub_err(err: Error) -> HttpError {
             "scm_unconfigured",
             "Required credentials are not configured",
         ),
-        Error::Http { .. } | Error::Transport | Error::Protocol | Error::TurnTimeout { .. } => {
+        Error::Http { .. } | Error::Transport | Error::Protocol | Error::TurnStalled { .. } => {
             HttpError(
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",

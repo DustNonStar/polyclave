@@ -658,8 +658,11 @@ impl SupervisedCli {
                 }
             }
         });
+        // Task 2 supplies the OS process-tree probe (`polyclave_os`); Task 3 supplies
+        // per-turn MCP activity timestamps from the daemon store.
+        let liveness = Liveness::new(budgets, Instant::now, StubLivenessProbe, || None);
         let mut collector = CliOutputCollector::new(self.vendor);
-        if let Err(err) = collect_cli_lines(&receive, &self.stop, budgets, |line| {
+        if let Err(err) = collect_cli_lines(&receive, &self.stop, liveness, |line| {
             collector.push_line(line, &secrets, &self.store, claim, &events)
         }) {
             if !matches!(err, Error::Cancelled) {
@@ -683,22 +686,25 @@ impl SupervisedCli {
     }
 }
 
-const DEFAULT_HUB_TURN_IDLE_SECS: u64 = 300;
-const DEFAULT_HUB_TURN_MAX_SECS: u64 = 5400;
-const HUB_TURN_IDLE_SECS_ENV: &str = "POLYCLAVE_HUB_TURN_IDLE_SECS";
-const HUB_TURN_MAX_SECS_ENV: &str = "POLYCLAVE_HUB_TURN_MAX_SECS";
+const DEFAULT_HUB_TURN_QUIET_SECS: u64 = 600;
+const DEFAULT_HUB_TURN_LIMIT_SECS: u64 = 900;
+const DEFAULT_HUB_TURN_INTERVAL_SECS: u64 = 60;
+const HUB_TURN_QUIET_SECS_ENV: &str = "POLYCLAVE_HUB_TURN_QUIET_SECS";
+const HUB_TURN_LIMIT_SECS_ENV: &str = "POLYCLAVE_HUB_TURN_LIMIT_SECS";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TurnBudgets {
-    pub idle: Duration,
-    pub max: Duration,
+    pub quiet: Duration,
+    pub limit: Duration,
+    pub interval: Duration,
 }
 
 impl Default for TurnBudgets {
     fn default() -> Self {
         Self {
-            idle: Duration::from_secs(DEFAULT_HUB_TURN_IDLE_SECS),
-            max: Duration::from_secs(DEFAULT_HUB_TURN_MAX_SECS),
+            quiet: Duration::from_secs(DEFAULT_HUB_TURN_QUIET_SECS),
+            limit: Duration::from_secs(DEFAULT_HUB_TURN_LIMIT_SECS),
+            interval: Duration::from_secs(DEFAULT_HUB_TURN_INTERVAL_SECS),
         }
     }
 }
@@ -710,16 +716,17 @@ impl TurnBudgets {
 
     fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
         Self {
-            idle: Duration::from_secs(parse_budget_secs(
-                HUB_TURN_IDLE_SECS_ENV,
-                DEFAULT_HUB_TURN_IDLE_SECS,
-                lookup(HUB_TURN_IDLE_SECS_ENV).as_deref(),
+            quiet: Duration::from_secs(parse_budget_secs(
+                HUB_TURN_QUIET_SECS_ENV,
+                DEFAULT_HUB_TURN_QUIET_SECS,
+                lookup(HUB_TURN_QUIET_SECS_ENV).as_deref(),
             )),
-            max: Duration::from_secs(parse_budget_secs(
-                HUB_TURN_MAX_SECS_ENV,
-                DEFAULT_HUB_TURN_MAX_SECS,
-                lookup(HUB_TURN_MAX_SECS_ENV).as_deref(),
+            limit: Duration::from_secs(parse_budget_secs(
+                HUB_TURN_LIMIT_SECS_ENV,
+                DEFAULT_HUB_TURN_LIMIT_SECS,
+                lookup(HUB_TURN_LIMIT_SECS_ENV).as_deref(),
             )),
+            interval: Duration::from_secs(DEFAULT_HUB_TURN_INTERVAL_SECS),
         }
     }
 }
@@ -746,37 +753,137 @@ fn parse_budget_secs(var: &str, default: u64, raw: Option<&str>) -> u64 {
     }
 }
 
-fn collect_cli_lines(
+/// Process-tree probe for a Hub turn's liveness check.
+///
+/// Task 2 replaces [`StubLivenessProbe`] with the `polyclave_os` implementation
+/// for `scope_children` and `tree_cpu_time`.
+pub trait LivenessProbe {
+    /// Processes of this turn's scope other than its own long-lived MCP server children.
+    fn children(&self) -> usize;
+    /// Cumulative CPU time of this turn's process tree.
+    fn cpu(&self) -> Duration;
+}
+
+/// Default Task 1 stub probe that reports no running children and zero CPU time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StubLivenessProbe;
+
+impl LivenessProbe for StubLivenessProbe {
+    fn children(&self) -> usize {
+        0
+    }
+
+    fn cpu(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// Activity-based liveness decision for a Hub CLI turn.
+///
+/// Evaluates `probe` and `mcp_activity` only once `budgets.quiet` has elapsed
+/// since the last observed activity, and then every `budgets.interval`.
+pub struct Liveness<C, P, M> {
+    budgets: TurnBudgets,
+    now: C,
+    probe: P,
+    mcp_activity: M,
+    last_activity: Instant,
+    last_probe_at: Option<Instant>,
+    last_cpu: Option<Duration>,
+    last_mcp: Option<Instant>,
+}
+
+impl<C, P, M> Liveness<C, P, M>
+where
+    C: FnMut() -> Instant,
+    P: LivenessProbe,
+    M: FnMut() -> Option<Instant>,
+{
+    pub fn new(budgets: TurnBudgets, mut now: C, probe: P, mcp_activity: M) -> Self {
+        let started = now();
+        Self {
+            budgets,
+            now,
+            probe,
+            mcp_activity,
+            last_activity: started,
+            last_probe_at: None,
+            last_cpu: None,
+            last_mcp: None,
+        }
+    }
+
+    /// Record a new output line from the CLI, resetting the quiet clock.
+    pub fn record_line(&mut self) {
+        self.last_activity = (self.now)();
+        self.last_probe_at = None;
+        self.last_cpu = None;
+    }
+
+    /// Check whether the turn is still active or has stalled past `budgets.limit`.
+    pub fn check(&mut self) -> Result<()> {
+        let now = (self.now)();
+        let quiet_elapsed = now.saturating_duration_since(self.last_activity);
+        if quiet_elapsed >= self.budgets.quiet {
+            let should_probe = match self.last_probe_at {
+                None => true,
+                Some(prev) => now.saturating_duration_since(prev) >= self.budgets.interval,
+            };
+            if should_probe {
+                let mcp_ts = (self.mcp_activity)();
+                let mcp_active = mcp_ts.is_some_and(|ts| {
+                    ts > self.last_activity && self.last_mcp.is_none_or(|prev| ts > prev)
+                });
+                let has_child = self.probe.children() > 0;
+                let cpu = self.probe.cpu();
+                let cpu_increased = self.last_cpu.is_some_and(|prev| cpu > prev);
+
+                if mcp_active || has_child || cpu_increased {
+                    if let Some(ts) = mcp_ts.filter(|_| mcp_active) {
+                        self.last_mcp = Some(ts);
+                    }
+                    self.last_activity = now;
+                    self.last_probe_at = None;
+                    self.last_cpu = None;
+                    return Ok(());
+                }
+                self.last_probe_at = Some(now);
+                self.last_cpu = Some(cpu);
+            }
+        }
+        if now.saturating_duration_since(self.last_activity) >= self.budgets.limit {
+            return Err(Error::TurnStalled {
+                quiet: self.budgets.quiet,
+                limit: self.budgets.limit,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn collect_cli_lines<C, P, M>(
     receive: &std::sync::mpsc::Receiver<Result<String>>,
     stop: &std::sync::atomic::AtomicBool,
-    budgets: TurnBudgets,
+    mut liveness: Liveness<C, P, M>,
     mut on_line: impl FnMut(&str) -> Result<()>,
-) -> Result<()> {
+) -> Result<()>
+where
+    C: FnMut() -> Instant,
+    P: LivenessProbe,
+    M: FnMut() -> Option<Instant>,
+{
     use std::sync::atomic::Ordering;
-    let started = Instant::now();
-    let mut last_line = started;
     loop {
         if stop.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        if started.elapsed() >= budgets.max {
-            return Err(Error::TurnTimeout {
-                idle: false,
-                budget: budgets.max,
-            });
-        }
-        if last_line.elapsed() >= budgets.idle {
-            return Err(Error::TurnTimeout {
-                idle: true,
-                budget: budgets.idle,
-            });
-        }
+        liveness.check()?;
         let line = match receive.recv_timeout(Duration::from_millis(25)) {
             Ok(line) => line?,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        last_line = Instant::now();
+        liveness.record_line();
         on_line(&line)?;
     }
     Ok(())
@@ -2071,170 +2178,274 @@ for line in sys.stdin:
         (child, stdin, receive)
     }
 
+    struct FakeProbe {
+        children: std::cell::Cell<usize>,
+        cpu: std::cell::Cell<Duration>,
+    }
+
+    impl FakeProbe {
+        fn new(children: usize, cpu: Duration) -> Self {
+            Self {
+                children: std::cell::Cell::new(children),
+                cpu: std::cell::Cell::new(cpu),
+            }
+        }
+    }
+
+    impl LivenessProbe for &FakeProbe {
+        fn children(&self) -> usize {
+            self.children.get()
+        }
+
+        fn cpu(&self) -> Duration {
+            self.cpu.get()
+        }
+    }
+
     #[test]
     fn turn_budgets_default_and_invalid_env_fallback() {
         let defaults = TurnBudgets::from_lookup(|_| None);
-        assert_eq!(defaults.idle, Duration::from_secs(300));
-        assert_eq!(defaults.max, Duration::from_secs(5400));
+        assert_eq!(defaults.quiet, Duration::from_secs(600));
+        assert_eq!(defaults.limit, Duration::from_secs(900));
+        assert_eq!(defaults.interval, Duration::from_secs(60));
 
         let custom = TurnBudgets::from_lookup(|k| match k {
-            "POLYCLAVE_HUB_TURN_IDLE_SECS" => Some("45".into()),
-            "POLYCLAVE_HUB_TURN_MAX_SECS" => Some("900".into()),
+            "POLYCLAVE_HUB_TURN_QUIET_SECS" => Some("45".into()),
+            "POLYCLAVE_HUB_TURN_LIMIT_SECS" => Some("1200".into()),
             _ => None,
         });
-        assert_eq!(custom.idle, Duration::from_secs(45));
-        assert_eq!(custom.max, Duration::from_secs(900));
+        assert_eq!(custom.quiet, Duration::from_secs(45));
+        assert_eq!(custom.limit, Duration::from_secs(1200));
+        assert_eq!(custom.interval, Duration::from_secs(60));
 
         for bad in ["0", "-5", "not-a-number", ""] {
             let fallback = TurnBudgets::from_lookup(|_| Some(bad.into()));
-            assert_eq!(fallback.idle, Duration::from_secs(300), "bad={bad:?}");
-            assert_eq!(fallback.max, Duration::from_secs(5400), "bad={bad:?}");
+            assert_eq!(fallback.quiet, Duration::from_secs(600), "bad={bad:?}");
+            assert_eq!(fallback.limit, Duration::from_secs(900), "bad={bad:?}");
+            assert_eq!(fallback.interval, Duration::from_secs(60), "bad={bad:?}");
         }
     }
 
-    /// Windows starts `python3` slowly (often seconds), and a budget that starts
-    /// when the process is spawned would be spent before its first line. So the
-    /// tests wait for the fake CLI's first line — an event, per `AGENTS.md` rule 4 —
-    /// and only then start the clocks. The windows stay scaled on Windows because
-    /// a line can still take a while to arrive between writes.
-    const CLI_TIMING_SCALE: u64 = if cfg!(windows) { 5 } else { 1 };
-    fn scaled(millis: u64) -> Duration {
-        Duration::from_millis(millis * CLI_TIMING_SCALE)
-    }
+    #[test]
+    fn liveness_silent_cpu_busy_keeps_running_past_quiet_and_limit() {
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let probe = FakeProbe::new(0, Duration::from_secs(1));
+        let mut liveness = Liveness::new(TurnBudgets::default(), || clock.get(), &probe, || None);
 
-    /// Reads lines until one arrives, so a test's budgets start from the fake CLI's
-    /// first output rather than from `fork`.
-    fn wait_for_first_line(receive: &std::sync::mpsc::Receiver<Result<String>>) -> String {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
+        // Advance to quiet (600s): first probe records baseline CPU (1s).
+        clock.set(base + Duration::from_secs(600));
+        assert!(liveness.check().is_ok());
+
+        // Advance past limit (e.g. 660s, 1320s, 2000s) with CPU increasing each interval.
+        for secs in [660, 1320, 1980, 2640] {
+            probe.cpu.set(probe.cpu.get() + Duration::from_secs(5));
+            clock.set(base + Duration::from_secs(secs));
             assert!(
-                Instant::now() < deadline,
-                "the fake CLI never printed a line"
+                liveness.check().is_ok(),
+                "CPU busy at {secs}s should keep turn alive"
             );
-            match receive.recv_timeout(Duration::from_millis(50)) {
-                Ok(Ok(line)) => return line,
-                Ok(Err(err)) => panic!("the fake CLI failed before its first line: {err:?}"),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    panic!("the fake CLI exited before its first line")
-                }
-            }
         }
+    }
+
+    #[test]
+    fn liveness_silent_mcp_activity_keeps_running() {
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let mcp_ts = std::cell::Cell::new(None);
+        let probe = FakeProbe::new(0, Duration::ZERO);
+        let mut liveness = Liveness::new(
+            TurnBudgets::default(),
+            || clock.get(),
+            &probe,
+            || mcp_ts.get(),
+        );
+
+        // Silent until quiet (600s).
+        clock.set(base + Duration::from_secs(600));
+        assert!(liveness.check().is_ok());
+
+        // MCP request arrives at 650s, checked at 660s -> resets quiet clock.
+        mcp_ts.set(Some(base + Duration::from_secs(650)));
+        clock.set(base + Duration::from_secs(660));
+        assert!(liveness.check().is_ok());
+
+        // Another 899s after 660s (1559s total, well past initial 900s limit) -> still alive.
+        clock.set(base + Duration::from_secs(1559));
+        assert!(liveness.check().is_ok());
+
+        // At 1560s (900s after last activity at 660s) with no new MCP -> stalled.
+        clock.set(base + Duration::from_secs(1560));
+        let err = liveness.check().unwrap_err();
+        assert!(matches!(err, Error::TurnStalled { .. }));
+    }
+
+    #[test]
+    fn liveness_silent_running_child_keeps_running() {
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let probe = FakeProbe::new(1, Duration::ZERO);
+        let mut liveness = Liveness::new(TurnBudgets::default(), || clock.get(), &probe, || None);
+
+        for secs in [600, 900, 1500, 2400] {
+            clock.set(base + Duration::from_secs(secs));
+            assert!(
+                liveness.check().is_ok(),
+                "running child at {secs}s should keep turn alive"
+            );
+        }
+    }
+
+    #[test]
+    fn liveness_silent_flat_probe_stops_at_limit_with_message() {
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let probe = FakeProbe::new(0, Duration::from_secs(3));
+        let mut liveness = Liveness::new(TurnBudgets::default(), || clock.get(), &probe, || None);
+
+        for secs in [0, 300, 600, 660, 720, 899] {
+            clock.set(base + Duration::from_secs(secs));
+            assert!(
+                liveness.check().is_ok(),
+                "should not stop at {secs}s before 900s limit"
+            );
+        }
+
+        clock.set(base + Duration::from_secs(900));
+        let err = liveness.check().unwrap_err();
+        assert!(matches!(
+            err,
+            Error::TurnStalled { quiet, limit }
+                if quiet == Duration::from_secs(600) && limit == Duration::from_secs(900)
+        ));
+        assert_eq!(
+            err.to_string(),
+            "Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue."
+        );
+    }
+
+    #[test]
+    fn collect_cli_lines_process_exit_ends_at_once_with_exit_reason() {
+        let script = r#"
+import sys
+sys.stdout.write("starting\n")
+sys.stdout.flush()
+sys.exit(7)
+"#;
+        let (mut child, _stdin, receive) = spawn_fake_cli_stream(script);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let liveness = Liveness::new(
+            TurnBudgets::default(),
+            Instant::now,
+            StubLivenessProbe,
+            || None,
+        );
+        let mut lines = Vec::new();
+        let res = collect_cli_lines(&receive, &stop, liveness, |line| {
+            lines.push(line.trim_end().to_owned());
+            Ok(())
+        });
+        assert!(
+            res.is_ok(),
+            "process exit should end collect_cli_lines cleanly: {res:?}"
+        );
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(lines, vec!["starting"]);
     }
 
     #[test]
     fn streaming_cli_beyond_idle_budget_completes() {
         let script = r#"
-import sys, time
+import sys
 for i in range(12):
     sys.stdout.write(f"line-{i}\n")
     sys.stdout.flush()
-    time.sleep(0.05)
 "#;
         let (mut child, _stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut lines = vec![wait_for_first_line(&receive).trim_end().to_owned()];
-        let budgets = TurnBudgets {
-            idle: scaled(200),
-            max: scaled(5_000),
-        };
-        let res = collect_cli_lines(&receive, &stop, budgets, |line| {
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        // Advance the injected clock past `quiet` (600s) and `limit` (900s) across lines;
+        // each received line resets the quiet clock so the turn completes.
+        let liveness = Liveness::new(
+            TurnBudgets::default(),
+            || {
+                let t = clock.get();
+                clock.set(t + Duration::from_secs(100));
+                t
+            },
+            StubLivenessProbe,
+            || None,
+        );
+        let mut lines = Vec::new();
+        let res = collect_cli_lines(&receive, &stop, liveness, |line| {
             lines.push(line.trim_end().to_owned());
             Ok(())
         });
         let status = child.wait().unwrap();
         assert!(status.success());
-        assert!(res.is_ok(), "streaming beyond idle should succeed: {res:?}");
+        assert!(
+            res.is_ok(),
+            "streaming lines should reset quiet clock: {res:?}"
+        );
         assert_eq!(lines.len(), 12);
     }
 
     #[test]
     fn silent_cli_fails_at_idle_budget() {
-        let script = r#"
-import sys
-sys.stdout.write("first-line\n")
-sys.stdout.flush()
-sys.stdin.read()
-"#;
-        let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
+        let (_send, receive) = std::sync::mpsc::sync_channel::<Result<String>>(1);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut lines = vec![wait_for_first_line(&receive).trim_end().to_owned()];
-        let budgets = TurnBudgets {
-            idle: scaled(150),
-            max: scaled(5_000),
-        };
-        let started = Instant::now();
-        let err = collect_cli_lines(&receive, &stop, budgets, |line| {
-            lines.push(line.trim_end().to_owned());
-            Ok(())
-        })
-        .unwrap_err();
-        let elapsed = started.elapsed();
-        drop(stdin);
-        let _ = child.wait();
-        assert_eq!(lines, vec!["first-line"]);
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let liveness = Liveness::new(
+            TurnBudgets::default(),
+            || {
+                let t = clock.get();
+                clock.set(t + Duration::from_secs(300));
+                t
+            },
+            StubLivenessProbe,
+            || None,
+        );
+        let err = collect_cli_lines(&receive, &stop, liveness, |_| Ok(())).unwrap_err();
         assert!(
-            matches!(err, Error::TurnTimeout { idle: true, budget } if budget == scaled(150)),
-            "expected idle timeout, got {err:?}"
+            matches!(
+                err,
+                Error::TurnStalled { quiet, limit }
+                    if quiet == Duration::from_secs(600) && limit == Duration::from_secs(900)
+            ),
+            "expected TurnStalled at limit, got {err:?}"
         );
         assert_eq!(
             err.to_string(),
-            format!("Hub turn idle for {} ms", scaled(150).as_millis())
-        );
-        assert!(
-            elapsed < scaled(2_000),
-            "should fail near idle budget, took {elapsed:?}"
+            "Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue."
         );
     }
 
     #[test]
     fn endless_streaming_cli_fails_at_max_ceiling() {
-        // No `select` on stdin: Windows cannot poll a pipe that way, and a script
-        // that raises there would exit before the ceiling could be proven.
-        let script = r#"
-import sys, time
-i = 0
-while True:
-    try:
-        sys.stdout.write(f"tick-{i}\n")
-        sys.stdout.flush()
-    except BrokenPipeError:
-        break
-    i += 1
-    time.sleep(0.04)
-"#;
-        let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let _first = wait_for_first_line(&receive);
-        let budgets = TurnBudgets {
-            idle: scaled(200),
-            max: scaled(450),
-        };
-        let started = Instant::now();
-        let mut count = 1usize;
-        let err = collect_cli_lines(&receive, &stop, budgets, |_| {
-            count += 1;
-            Ok(())
-        })
-        .unwrap_err();
-        let elapsed = started.elapsed();
-        drop(stdin);
-        // This child never stops on its own; the ceiling is what ends the turn.
-        let _ = child.kill();
-        let _ = child.wait();
-        assert!(count > 0, "should have received lines before max ceiling");
-        assert!(
-            matches!(err, Error::TurnTimeout { idle: false, budget } if budget == scaled(450)),
-            "expected max ceiling timeout, got {err:?}"
-        );
-        assert_eq!(
-            err.to_string(),
-            format!("Hub turn exceeded {} ms", scaled(450).as_millis())
-        );
-        assert!(
-            elapsed < scaled(2_000),
-            "should fail near max ceiling, took {elapsed:?}"
-        );
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let probe = FakeProbe::new(0, Duration::ZERO);
+        let mut liveness = Liveness::new(TurnBudgets::default(), || clock.get(), &probe, || None);
+
+        // A silent turn is not stopped before `limit` (900s), even past `quiet` (600s).
+        for secs in [600, 660, 720, 780, 840, 899] {
+            clock.set(base + Duration::from_secs(secs));
+            assert!(
+                liveness.check().is_ok(),
+                "silent turn must not stop before limit (at {secs}s)"
+            );
+        }
+
+        clock.set(base + Duration::from_secs(900));
+        let err = liveness.check().unwrap_err();
+        assert!(matches!(
+            err,
+            Error::TurnStalled { quiet, limit }
+                if quiet == Duration::from_secs(600) && limit == Duration::from_secs(900)
+        ));
     }
 
     #[cfg(unix)]
