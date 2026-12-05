@@ -12,7 +12,8 @@
 | 8 | One Hub per project; heterogeneity by model vendor; revise limit 2 with a signed report and the routing function | 21, 22, 36 | done (merged 2026-12-04) |
 | 8.1 | Hub hygiene: desktop PUT over CORS, confirm a failed Run, withdraw a queued message, Hub turn idle timeout, orphan processes, the token in the log | — | now (`2026-12-05-polyclave-v5-hub-hygiene.md`) |
 | 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch and cross-session "thinking" bugs | new decision | hub hygiene merged |
-| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.2 merged (the user's order: hub hygiene, then the chat layout, then batch 9) |
+| 8.3 | Project delete: remove every Polyclave record of one project from Settings, in one transaction, refusing while work is live | new decision | hub chat layout merged |
+| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.3 merged (the user's order: hub hygiene, then the chat layout, then project delete, then batch 9) |
 | 10 | Design phase: research tasks, signed reports, Hub integration, design decisions with owners | 29, 30, 31 | batch 9 merged |
 | 11 | Problem routing: owners, priority list, quota fallback, two-stage consultation, manager↔Worker messages | 22, 32, 33, 34 | batch 10 merged |
 | 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |
@@ -40,6 +41,19 @@ A **direction change** for the UI; it needs a spec decision before a work list, 
 - A task mentioned in a message (or attached to one) is a small inline tag such as `@r2e6b1edc`; clicking it opens that Run's detail (status, attempt count, progress, Open) in the right panel.
 - Host notices such as "Host verified Worker status" collapse into one compact line instead of taking a full block, so they never bury a Hub reply.
 - Three bugs to close in the same batch: (1) a task card's vendor label is `r.vendor === 'codex' ? 'Codex' : 'Claude'` (`chat.ts:74`), so every `agy` and `dsh` Run says Claude — one mapping function (`codex` → Codex, `claude` → Claude, `agy` → Antigravity, `dsh` → DeepSeek) and a browser test over all four; (2) hiding the project whose session is open leaves that session in the window — it must move to a visible project (or the Global Hub) when the current project is hidden; (3) while the user sits in one session, another Hub's live "thinking" text appears in the middle column — a live turn must be filtered by its session.
+
+## Batch 8.3 — project delete (queued 2026-12-05, after the hub chat layout and before batch 9)
+
+A **new feature**, not a fix: the Settings project list gains a way to delete a project's entire Polyclave record. It needs a spec decision first, then a work list, and the user is asked before any dispatch.
+
+- **Scope is one `repo_cwd`.** Deleting removes that project's sessions, messages, turns, Runs, Attempts, PR gates, tickets, memories, hidden marker and every other row that points at it — around 43 foreign-key edges — in one transaction that rolls back as a whole if any statement fails.
+- **Nothing else is touched.** No other project's rows change, no repository files on disk are removed, and nothing on GitHub (pull requests, branches, comments) is touched.
+- **Refuse while work is live.** A project with a pending or running Run, or a turn that is currently running, cannot be deleted; the refusal names the Run or turn.
+- **The interface asks first and says what will go.** A second confirmation states how many records of each kind will be deleted and that it cannot be undone; the recommendation is to copy the database before deleting.
+- **Tests.** After a delete, no table holds a row for that project and every other project's rows are unchanged; a live Run makes the request fail; a browser test covers the confirmation and the project disappearing from the list.
+- **Manual check in the real Tauri window**, which is also where the new `DELETE` request proves the CORS fix from batch 8.1 (the desktop origin must be allowed for it).
+
+First use: the three hidden hand-check projects under `/private/tmp/polyclave-hc/` (`p0b3-bash/repo`, `p0b3-gh/repo`, `p0b4-free/repo`) — 6 sessions, 22 Runs, 11 PR gates and 103 messages.
 
 ## Batch 9 — manager foundation (decisions 27, 28, 39, 40; spec 4.7.2 `manager_profiles`, `model_tiers`, `hub_summaries`, `session_notebooks`, `notebook_revisions`, 4.7.3, 4.7.6)
 
