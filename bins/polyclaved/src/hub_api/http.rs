@@ -80,6 +80,7 @@ pub(super) async fn mcp(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    hub.store.record_hub_mcp_activity(turn);
     let id = input.get("id").cloned().unwrap_or(Value::Null);
     if input.get("id").is_none() {
         return StatusCode::ACCEPTED.into_response();

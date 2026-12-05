@@ -2891,3 +2891,27 @@ fn withdraw_refuses_a_queued_host_message() {
         "queued host message must survive withdraw"
     );
 }
+
+#[test]
+fn hub_mcp_activity_returns_none_before_first_call_and_clears_on_authorize() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_enqueue("hub", "req-mcp-act", "hello").unwrap();
+    let claim = store.hub_claim("hub", "host", "boot").unwrap().unwrap();
+    assert!(store.last_hub_mcp_activity(claim.id).is_none());
+
+    store.record_hub_mcp_activity(claim.id);
+    let first = store.last_hub_mcp_activity(claim.id).unwrap();
+
+    store.record_hub_mcp_activity(claim.id);
+    let second = store.last_hub_mcp_activity(claim.id).unwrap();
+    assert!(second >= first);
+
+    store.hub_authorize(claim.id, None).unwrap();
+    assert!(store.last_hub_mcp_activity(claim.id).is_none());
+}

@@ -428,6 +428,7 @@ struct PreparedLaunch {
     secrets: Vec<String>,
     cleanup: Cleanup,
     prompt_text: String,
+    turn_scope: Option<String>,
 }
 
 impl SupervisedCli {
@@ -488,10 +489,13 @@ impl SupervisedCli {
         }
         let mut env = polyclave_adapters::base_environment();
         #[cfg(unix)]
-        env.push((
-            polyclave_os::TURN_SCOPE_ENV.into(),
-            polyclave_adapters::new_turn_scope().into(),
-        ));
+        let turn_scope = {
+            let scope = polyclave_adapters::new_turn_scope();
+            env.push((polyclave_os::TURN_SCOPE_ENV.into(), scope.clone().into()));
+            Some(scope)
+        };
+        #[cfg(not(unix))]
+        let turn_scope: Option<String> = None;
         let mut secrets = vec![claim.turn_credential().to_owned()];
         match self.vendor {
             Vendor::Codex => {
@@ -581,6 +585,7 @@ impl SupervisedCli {
             secrets,
             cleanup,
             prompt_text,
+            turn_scope,
         })
     }
 }
@@ -615,6 +620,7 @@ impl SupervisedCli {
             secrets,
             cleanup,
             prompt_text,
+            turn_scope,
         } = self.prepare_launch(claim, conversation)?;
         let child = polyclave_os::spawn_supervised(&spec).map_err(|_| Error::NotStarted)?;
         let mut child = ChildGuard(Some(child));
@@ -658,9 +664,13 @@ impl SupervisedCli {
                 }
             }
         });
-        // Task 2 supplies the OS process-tree probe (`polyclave_os`); Task 3 supplies
-        // per-turn MCP activity timestamps from the daemon store.
-        let liveness = Liveness::new(budgets, Instant::now, StubLivenessProbe, || None);
+        let liveness = build_turn_liveness(
+            budgets,
+            Instant::now,
+            turn_scope,
+            self.store.clone(),
+            claim.id,
+        );
         let mut collector = CliOutputCollector::new(self.vendor);
         if let Err(err) = collect_cli_lines(&receive, &self.stop, liveness, |line| {
             collector.push_line(line, &secrets, &self.store, claim, &events)
@@ -764,10 +774,52 @@ pub trait LivenessProbe {
     fn cpu(&self) -> Duration;
 }
 
+/// Process-tree probe backed by `polyclave_os::scope_children` and `tree_cpu_time`.
+struct OsLivenessProbe {
+    marker: Option<String>,
+}
+
+impl LivenessProbe for OsLivenessProbe {
+    fn children(&self) -> usize {
+        let Some(marker) = self.marker.as_deref() else {
+            return 0;
+        };
+        polyclave_os::scope_children(marker).len()
+    }
+
+    fn cpu(&self) -> Duration {
+        let Some(marker) = self.marker.as_deref() else {
+            return Duration::ZERO;
+        };
+        let samples = polyclave_os::scope_children(marker);
+        polyclave_os::tree_cpu_time(&samples)
+    }
+}
+
+fn build_turn_liveness<C>(
+    budgets: TurnBudgets,
+    now: C,
+    turn_scope: Option<String>,
+    store: Store,
+    turn_id: i64,
+) -> Liveness<C, OsLivenessProbe, impl FnMut() -> Option<Instant>>
+where
+    C: FnMut() -> Instant,
+{
+    Liveness::new(
+        budgets,
+        now,
+        OsLivenessProbe { marker: turn_scope },
+        move || store.last_hub_mcp_activity(turn_id),
+    )
+}
+
 /// Default Task 1 stub probe that reports no running children and zero CPU time.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StubLivenessProbe;
 
+#[cfg(test)]
 impl LivenessProbe for StubLivenessProbe {
     fn children(&self) -> usize {
         0
@@ -2527,5 +2579,42 @@ for i in range(12):
             .expect("POLYCLAVE_TURN_SCOPE must be set")
             .to_owned();
         assert_ne!(scope1, scope2, "each turn must get a fresh scope UUID");
+    }
+
+    #[test]
+    fn real_liveness_wiring_keeps_quiet_turn_alive_on_store_mcp_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("liveness.db")).unwrap();
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let turn_id = 42;
+        let mut liveness = build_turn_liveness(
+            TurnBudgets::default(),
+            || clock.get(),
+            None,
+            store.clone(),
+            turn_id,
+        );
+
+        // Advance to quiet (600s); no MCP activity yet.
+        clock.set(base + Duration::from_secs(600));
+        assert!(liveness.check().is_ok());
+
+        // Record fresh MCP activity in the store and advance to next probe interval (660s).
+        store.record_hub_mcp_activity(turn_id);
+        clock.set(base + Duration::from_secs(660));
+        assert!(
+            liveness.check().is_ok(),
+            "fresh store MCP activity must reset quiet clock"
+        );
+
+        // 899s after 660s (1559s total, past initial 900s limit) -> still alive.
+        clock.set(base + Duration::from_secs(1559));
+        assert!(liveness.check().is_ok());
+
+        // 900s after 660s (1560s total) with no new MCP activity -> stalled.
+        clock.set(base + Duration::from_secs(1560));
+        let err = liveness.check().unwrap_err();
+        assert!(matches!(err, Error::TurnStalled { .. }));
     }
 }

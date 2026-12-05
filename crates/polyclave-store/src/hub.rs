@@ -296,7 +296,9 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             Ok(())
-        })
+        })?;
+        self.clear_hub_mcp_activity(turn);
+        Ok(())
     }
 
     /// Snapshot each delivered message individually. A queued input may have a
@@ -340,7 +342,8 @@ impl Store {
     /// A provider explicitly refused to open the native thread. Rebuild under
     /// a new launch grant without duplicating the user's canonical message.
     pub fn hub_replace_missing_turn(&self, mut claim: HubTurn) -> Result<HubTurn> {
-        self.write(move|db|{
+        let old_turn_id = claim.id;
+        let replaced = self.write(move|db|{
             let key=uuid::Uuid::new_v4().simple().to_string();
             if db.execute("UPDATE turns SET status='failed',end_reason='exit',writer_check='excluded',
                 mcp_revoked=1,ended_at=?2 WHERE id=?1 AND status='running'",params![claim.id,now(db)?])?!=1 {
@@ -356,7 +359,9 @@ impl Store {
             claim.input=message(db,claim.input.id)?;
             publish(db,claim.input.id)?;
             Ok(claim)
-        })
+        })?;
+        self.clear_hub_mcp_activity(old_turn_id);
+        Ok(replaced)
     }
 
     pub fn hub_finish(&self, claim: HubTurn, reply: HubCompletion) -> Result<HubMessage> {
@@ -379,7 +384,8 @@ impl Store {
         reply: HubCompletion,
         replay: Option<Value>,
     ) -> Result<HubMessage> {
-        self.write(move|db|{
+        let turn_id = claim.id;
+        let msg = self.write(move|db|{
             if db.execute("UPDATE turns SET status='completed',end_reason='exit',writer_check='excluded',mcp_revoked=1,ended_at=?2
                 WHERE id=?1 AND status='running' AND phase='authorized'",params![claim.id,now(db)?])?!=1{
                 return Err(Error::ConflictError);
@@ -406,7 +412,9 @@ impl Store {
             }
             publish(db,id)?;
             message(db,id)
-        })
+        })?;
+        self.clear_hub_mcp_activity(turn_id);
+        Ok(msg)
     }
 
     pub fn hub_end_without_reply(&self, turn: i64, reason: &str) -> Result<()> {
@@ -417,7 +425,9 @@ impl Store {
             return Err(Error::Invalid("invalid Hub end reason"));
         }
         let reason = reason.to_owned();
-        self.write(move |db| end_without_reply(db, turn, &reason, false))
+        self.write(move |db| end_without_reply(db, turn, &reason, false))?;
+        self.clear_hub_mcp_activity(turn);
+        Ok(())
     }
 
     /// Worker recovery has already classified and cleared the actual release markers.

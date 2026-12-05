@@ -7747,3 +7747,67 @@ async fn withdraw_route_refuses_a_started_message_and_accepts_a_queued_one() {
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     hub.close().await;
 }
+
+#[tokio::test]
+async fn lead_mcp_request_updates_turn_last_mcp_activity() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .hub_enqueue("hub", "lead-mcp-activity", "check liveness")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    assert!(hub.store.last_hub_mcp_activity(claim.id).is_none());
+
+    let app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+
+    let unknown = Request::post("/mcp")
+        .header("authorization", "Bearer unknown-turn-token")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+        ))
+        .unwrap();
+    let unknown_res = app.clone().oneshot(unknown).await.unwrap();
+    assert_eq!(unknown_res.status(), StatusCode::UNAUTHORIZED);
+    assert!(hub.store.last_hub_mcp_activity(claim.id).is_none());
+
+    let first_req = Request::post("/mcp")
+        .header(
+            "authorization",
+            format!("Bearer {}", claim.turn_credential()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+        ))
+        .unwrap();
+    let first_res = app.clone().oneshot(first_req).await.unwrap();
+    assert_eq!(first_res.status(), StatusCode::OK);
+    let first_ts = hub.store.last_hub_mcp_activity(claim.id).unwrap();
+
+    let second_req = Request::post("/mcp")
+        .header(
+            "authorization",
+            format!("Bearer {}", claim.turn_credential()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
+        ))
+        .unwrap();
+    let second_res = app.oneshot(second_req).await.unwrap();
+    assert_eq!(second_res.status(), StatusCode::OK);
+    let second_ts = hub.store.last_hub_mcp_activity(claim.id).unwrap();
+    assert!(
+        second_ts > first_ts,
+        "second MCP request must move last_hub_mcp_activity forward"
+    );
+
+    hub.close().await;
+}

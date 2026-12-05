@@ -4,10 +4,11 @@ use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 const KEEP_CHANGES: i64 = 10_000;
@@ -21,6 +22,7 @@ struct Inner {
     sender: Option<mpsc::SyncSender<Job>>,
     thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
+    mcp_activity: Mutex<HashMap<i64, Instant>>,
 }
 
 impl Drop for Inner {
@@ -162,7 +164,38 @@ impl Store {
             sender: Some(tx),
             thread: Some(thread),
             readers: Mutex::new(Vec::new()),
+            mcp_activity: Mutex::new(HashMap::new()),
         })))
+    }
+
+    /// Record the monotonic timestamp of the latest authenticated MCP request for `turn_id`.
+    pub fn record_hub_mcp_activity(&self, turn_id: i64) {
+        let mut map = self
+            .0
+            .mcp_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(turn_id, Instant::now());
+    }
+
+    /// Return the monotonic timestamp of the latest authenticated MCP request for `turn_id`, if any.
+    pub fn last_hub_mcp_activity(&self, turn_id: i64) -> Option<Instant> {
+        let map = self
+            .0
+            .mcp_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&turn_id).copied()
+    }
+
+    /// Remove any recorded MCP activity timestamp for `turn_id`.
+    pub fn clear_hub_mcp_activity(&self, turn_id: i64) {
+        let mut map = self
+            .0
+            .mcp_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&turn_id);
     }
 
     pub fn write<T, F>(&self, job: F) -> Result<T>
