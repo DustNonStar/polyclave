@@ -18,7 +18,7 @@ const MIN_POLL_INTERVAL_MS: u64 = 50;
 const MAX_POLL_INTERVAL_MS: u64 = 30_000;
 const ALLOWED_VENDORS: &[&str] = &["codex", "claude", "agy", "dsh"];
 const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-const ALLOWED_DECISIONS: &[&str] = &["accept", "fail", "allow_retry"];
+const ALLOWED_DECISIONS: &[&str] = &["accept", "fail", "allow_retry", "confirm_failed"];
 const ALLOWED_REVIEW_MODES: &[&str] = &[
     "off",
     "daily_heterogeneous",
@@ -211,7 +211,7 @@ pub(crate) fn lead_tool_list() -> Value {
         },
         {
             "name": "resolve_run",
-            "description": "Resolve a needs_review or interrupted Run (accept, fail, or allow_retry).",
+            "description": "Resolve a needs_review, interrupted, or failed Run (accept, fail, allow_retry, or confirm_failed).",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -223,7 +223,7 @@ pub(crate) fn lead_tool_list() -> Value {
                 "required": ["run_id", "decision", "note"],
                 "properties": {
                     "run_id": { "type": "string" },
-                    "decision": { "type": "string", "enum": ["accept", "fail", "allow_retry"] },
+                    "decision": { "type": "string", "enum": ["accept", "fail", "allow_retry", "confirm_failed"] },
                     "note": { "type": "string" },
                     "seen_sha": { "type": "string" }
                 }

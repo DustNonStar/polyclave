@@ -163,9 +163,9 @@ export function renderChat(api: Api, act: Actions): void {
     if (!visibleMessages.length && !sessionRuns().length) { history.append(welcome()); return; }
     // Interleave messages with the Worker runs this Hub dispatched, by creation time where known.
     type Item = { at: string; node: () => HTMLElement };
-    const items: Item[] = visibleMessages.map((m, i) => ({ at: m.created_at ?? String(i).padStart(8, '0'), node: () => messageNode(api, act, m) }));
+    const items: Item[] = visibleMessages.map(m => ({ at: m.created_at, node: () => messageNode(api, act, m) }));
     const runItems: Item[] = sessionRuns().map(r => ({ at: r.created_at, node: () => runCard(act, r) }));
-    const merged = [...items, ...runItems].sort((a, b) => a.at.localeCompare(b.at));
+    const merged = [...items, ...runItems].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''));
     for (const item of merged) history.append(item.node());
   });
 

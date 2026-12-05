@@ -1409,3 +1409,120 @@ fn close_ticket_dispatches_status_to_daemon() {
     );
     handle.join().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_run_confirm_failed_accepts_failed_run_and_refuses_needs_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("hub.db")).unwrap();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('p','Test','codex_cli','[]','now');
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('hub','Hub','hub','/repo','p','default','now'),('w1','W1','worker','/repo','p','default','now'),('w2','W2','worker','/repo','p','default','now');
+                 INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('t1','hub','/repo','Test','{}','explicit_user','active','now','now');
+                 INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                 VALUES('r00000001','t1','hub','w1','req1','/repo','codex','do','/mirror','main','base','failed','now','now'),
+                       ('r00000002','t1','hub','w2','req2','/repo','codex','do','/mirror','main','base','needs_review','now','now');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let runs = RunManager::new(
+        store.clone(),
+        Arc::new(MirrorManager::new(dir.path()).unwrap()),
+    );
+    let runner = TurnRunner::new(
+        runs.clone(),
+        dir.path(),
+        "lead-resolve-host".into(),
+        RunnerConfig {
+            supervisor: "offline".into(),
+            mcp_url: format!("http://{}:1/mcp", Ipv4Addr::LOCALHOST),
+            codex: "offline".into(),
+            claude: "offline".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream, _rx) = tokio::sync::broadcast::channel(8);
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cred = "resolve-fixture-token";
+    std::fs::write(crate::local_auth_path(dir.path()), format!("{cred}\n")).unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: store.clone(),
+            runs,
+            runner,
+            stream,
+            hub: None,
+        },
+        crate::auth::LocalAuth::with_store(cred.to_owned(), port, Some(store)),
+    );
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let (in_tx, in_rx) = mpsc::channel::<String>();
+    let (out_tx, out_rx) = mpsc::channel::<Value>();
+    let srv_stdio = tokio::task::spawn_blocking(move || {
+        let reader = ChannelBufReader {
+            rx: in_rx,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut writer = ChannelLineWriter {
+            tx: out_tx,
+            pending: Vec::new(),
+        };
+        serve_stdio(&cfg, reader, &mut writer).unwrap();
+    });
+
+    let call = |id: u64, arguments: Value| -> Value {
+        in_tx
+            .send(format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"resolve_run","arguments":arguments}})
+            ))
+            .unwrap();
+        let reply = out_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(reply["id"], id);
+        reply
+    };
+
+    let ok_reply = call(
+        1,
+        json!({"run_id":"r00000001","decision":"confirm_failed","note":"confirmed failed"}),
+    );
+    assert_eq!(ok_reply["result"]["isError"], false, "{ok_reply}");
+    let ok_body: Value =
+        serde_json::from_str(ok_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_body["status"], "failed");
+    assert_eq!(ok_body["resolution"], "confirm_failed");
+    assert_eq!(ok_body["result_source"], "user");
+
+    let conflict_reply = call(
+        2,
+        json!({"run_id":"r00000002","decision":"confirm_failed","note":"wrong state"}),
+    );
+    assert_eq!(
+        conflict_reply["result"]["isError"], true,
+        "{conflict_reply}"
+    );
+    let err_text = conflict_reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(err_text.contains("HTTP 409"), "got {err_text}");
+
+    drop(in_tx);
+    srv_stdio.await.unwrap();
+    srv.abort();
+}
