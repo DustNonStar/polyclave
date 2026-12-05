@@ -19,7 +19,7 @@
 
 - Batch 3 Hard rules 1–6 and the Batch 5/6B added rules apply unchanged (`2026-12-01-polyclave-v5-batch6.md`, "Hard rules"): a refusal states its cause; an existing test changes only where a Task names it, recorded in `PLAN-ISSUES.md` with the old and new assertion.
 - **Hiding is presentation state.** No route, job or migration may delete, resolve, archive or rewrite a session, Ticket, Run, attempt, turn, gate, message or memory row because a project is hidden.
-- **One predicate set.** The sidebar total, the Review subtab badges and the "Needs you" navigation all read the same three selectors; they may never disagree.
+- **One predicate set.** The sidebar total, the Review subtab badges and the "Needs you" navigation read the same three selectors and always agree with each other. The Review *browsers* (the Run, council and PR Gate pickers in `views/inspector.ts`) are not attention lists: they keep every item, hidden projects' included, so work stays reachable when its project is hidden.
 - **Exact match.** A hidden project is matched by the exact `repo_cwd` string the sessions table stores (canonical, as `register` writes it). No prefix, glob or case folding.
 - **No new dependencies**; no new `PRAGMA user_version` (the store uses an idempotent additive `upgrade`, as `repo_scm` and `scm_cursors` do).
 - **i18n:** every new key exists in both `en` and `zh-CN` in `apps/polyclave-app/ui/src/i18n.ts`; `zhCN` stays a complete `Record<Key, string>` (a missing key fails `tsc`).
@@ -35,7 +35,7 @@
 4. **Labels widen only where they collide.** For each basename shared by two or more projects, add parent segments until the labels are unique *within that group* (`p0b3-bash/repo`, `p0b3-gh/repo`, `p0b4-free/repo`); if the group is still ambiguous at the filesystem root, use the full path. A project whose basename is unique keeps the plain basename. Every project head keeps the full `repo_cwd` in `title`.
 5. **The hide control is in the row, not behind a menu:** an eye-off icon button next to the project head (32 px hit area, 44 px on touch widths), plus a Show/Hide button per project in Settings → Projects. No context menu, no swipe, no long press.
 6. **Hiding never changes the selection.** The open pane keeps working; the project reappears from Settings. Hiding is reversible and says so in the Settings row.
-7. **Hidden projects are excluded from the whole attention surface** — the total, the Review runs list, the Review subtab badges and the "Needs you" navigation. A badge that says 23 while its own list shows 82 rows is a bug, and the user asked for the count to go down, not for a second, quieter list.
+7. **Hidden projects are excluded from the attention surface** — the total, the Review subtab badges and the "Needs you" navigation. The Review browsers keep listing every item: a hidden project must not become unreachable, and "hidden" means "stop nagging me", not "lose my history". A badge that says 23 while the same selector's list shows 82 rows is the bug this task fixes.
 8. **A failed gate is superseded only by a `merged` gate for the same run with a strictly later `updated_at`.** A later *failed* or *paused* gate proves the gate still needs a person; only a merge proves the work landed.
 9. **`needs_review` counts whether or not a resolution exists.** It is a live hand-off, not a failure; only `failed` loses its place once a resolution is recorded.
 
