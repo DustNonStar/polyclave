@@ -653,4 +653,4 @@ Ticket close uses a Second Tap row in the inspector: Done and Cancel ticket send
 
 ## Sidebar cleanup (2026-12-04)
 
-Hiding is host-owned presentation state, reversible in Settings → Projects. It never deletes sessions, Tickets, Runs or history. The attention count excludes hidden projects; Task 3 completes the count rules.
+Hiding is host-owned presentation state, reversible in Settings → Projects. It never deletes sessions, Tickets, Runs or history. The attention count and its badges exclude resolved failures, superseded gates and hidden projects; the Review browsers keep every item.

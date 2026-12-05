@@ -6,7 +6,7 @@ const root = resolve('dist');
 const paths = ['/work/polyclave', '/scratch/p0b3-bash/repo', '/scratch/p0b3-gh/repo', '/scratch/p0b4-free/repo'];
 const labels = ['polyclave', 'p0b3-bash/repo', 'p0b3-gh/repo', 'p0b4-free/repo'];
 const sessions = paths.map((repo_cwd, i) => ({ id: 's' + i, name: 'Hub ' + i, role: 'hub', repo_cwd, profile_id: 'builtin-hub', provider_model: 'default' }));
-let hidden = []; const puts = []; const requests = [];
+let hidden = []; let oldDaemon = false; const puts = []; const requests = [];
 async function handle(route) {
   const url = new URL(route.request().url());
   const path = url.pathname;
@@ -16,6 +16,7 @@ async function handle(route) {
     if (path === '/api/events') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': ready\n\n' });
     requests.push([route.request().method(), path]);
     if (path === '/api/settings/hidden-projects') {
+      if (oldDaemon && route.request().method() === 'GET') return json({}, 404);
       if (route.request().method() === 'PUT') {
         const body = route.request().postDataJSON(); puts.push(body);
         hidden = body.hidden ? [...hidden, body.repo_cwd] : hidden.filter(p => p !== body.repo_cwd);
@@ -49,6 +50,10 @@ try {
     assert.deepEqual(await page.locator('.project-head .name').allTextContents(), labels);
     assert.deepEqual(await page.locator('.project-head').evaluateAll(els => els.map(e => e.title)), paths);
     assert.equal(await page.locator('.project-head .name').evaluateAll(els => els.every(e => e.scrollWidth <= e.clientWidth)), true);
+    await page.locator('.project-head').nth(1).click();
+    assert.deepEqual(await page.locator('.project-body').evaluateAll(els => els.map(e => getComputedStyle(e).display === 'none')), [false, true, false, false]);
+    await page.locator('.project-head').nth(1).click();
+    assert.deepEqual(await page.locator('.project-body').evaluateAll(els => els.map(e => getComputedStyle(e).display === 'none')), [false, false, false, false]);
     await page.locator('.project-hide[data-repo="/scratch/p0b3-gh/repo"]').click();
     await page.waitForFunction(() => document.getElementById('project-count')?.textContent === '3');
     assert.deepEqual(puts[0], { repo_cwd: paths[2], hidden: true });
@@ -66,5 +71,32 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     await page.close();
   }
+  hidden = ['/orphan/repo'];
+  const extra = await browser.newPage();
+  await extra.route('**/*', handle);
+  await extra.addInitScript(() => sessionStorage.setItem('pc-session', 'f'.repeat(32)));
+  await extra.goto('http://127.0.0.1:4310/?visit=1');
+  await extra.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected');
+  await extra.locator('#usage').click();
+  const orphan = extra.locator('#set-projects .project-setting[data-repo="/orphan/repo"]');
+  assert.match(await orphan.textContent(), /orphan\/repo/);
+  await orphan.locator('[data-project-toggle]').click();
+  await extra.waitForFunction(() => !document.querySelector('#set-projects .project-setting[data-repo="/orphan/repo"]'));
+  await extra.close();
+
+  const original = sessions.map(s => s.repo_cwd);
+  const collision = ['/alpha/shared/repo', '/beta/shared/repo', '\\gamma\\shared\\repo', '/work/polyclave'];
+  sessions.forEach((s, i) => { s.repo_cwd = collision[i]; });
+  hidden = []; oldDaemon = true;
+  const legacy = await browser.newPage();
+  await legacy.route('**/*', handle);
+  await legacy.addInitScript(() => sessionStorage.setItem('pc-session', 'f'.repeat(32)));
+  await legacy.goto('http://127.0.0.1:4310/?visit=1');
+  await legacy.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected');
+  await legacy.waitForFunction(() => document.getElementById('project-count')?.textContent === '4');
+  assert.equal(await legacy.locator('.project-head').count(), 4);
+  assert.deepEqual(await legacy.locator('.project-head .name').allTextContents(), ['alpha/shared/repo', 'beta/shared/repo', 'gamma/shared/repo', 'polyclave']);
+  sessions.forEach((s, i) => { s.repo_cwd = original[i]; });
+  await legacy.close();
   console.log('sidebar-cleanup ok');
 } finally { await browser.close(); }

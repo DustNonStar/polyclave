@@ -40,6 +40,7 @@ const gates = [
   gate('orphan', 'missing-run', 'failed'), // Unattributed gates remain visible.
   gate('hidden-gate', 'hidden-run', 'awaiting_human_approval'), // Hidden gate returns when shown.
 ];
+let includeHiddenCouncil = false;
 let hiddenProjects = ['/scratch/repo'];
 async function handle(route) {
   const path = new URL(route.request().url()).pathname;
@@ -50,7 +51,7 @@ async function handle(route) {
     if (path === '/api/settings/hidden-projects') return json(hiddenProjects);
     if (path === '/api/sessions') return json(sessions);
     if (path === '/api/runs') return json(runs);
-    if (path === '/api/councils') return json([council]);
+    if (path === '/api/councils') return json(includeHiddenCouncil ? [council, { ...council, id: 'c2', repo_cwd: '/scratch/repo' }] : [council]);
     if (path === '/api/pr-gates') return json(gates);
     if (path === '/api/pause') return json({ paused: false, reason: null, updated_at: time });
     const one = runs.find(r => path === '/api/runs/' + r.id);
@@ -86,6 +87,16 @@ try {
       }
       if (width === 375) assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
     }
+    includeHiddenCouncil = true;
+    for (const [hidden, expected] of [[true, 10], [false, 13]]) {
+      hiddenProjects = hidden ? ['/scratch/repo'] : [];
+      await page.goto('http://127.0.0.1:4310/?visit=1');
+      await page.waitForFunction(value => document.getElementById('needs-count')?.textContent === String(value), expected, { timeout: 5000 });
+      if (width === 375) await page.getByRole('button', { name: 'Workspace', exact: true }).click();
+      await page.locator('#needs-you').click();
+      assert.equal(await page.locator('[data-review-view="council"] .badge').textContent(), hidden ? '1' : '2');
+    }
+    includeHiddenCouncil = false;
     assert.deepEqual(errors, []);
     await page.close();
   }

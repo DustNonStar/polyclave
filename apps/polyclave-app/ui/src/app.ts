@@ -78,7 +78,7 @@ const act: Actions = {
   async hideProject(repo_cwd, hidden) {
     try {
       S.hiddenProjects = await api.setProjectHidden(repo_cwd, hidden);
-      renderSidebar(act);
+      act.rerender();
       act.tell(t(hidden ? 'settings.projectHidden' : 'settings.projectShown'), 'info');
     } catch (e) { act.problem(e); throw e; }
   },

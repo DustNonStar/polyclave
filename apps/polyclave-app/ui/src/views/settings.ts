@@ -463,7 +463,8 @@ function repoMergeSection(api: Api): HTMLElement {
 function projectsSection(_api: Api, act: Actions): HTMLElement {
   const wrap = h('div');
   const draw = () => {
-    const repos = [...new Set(hubSessions().map(s => s.repo_cwd))];
+    const sessionRepos = [...new Set(hubSessions().map(s => s.repo_cwd))];
+    const repos = [...sessionRepos, ...S.hiddenProjects.filter(repo => !sessionRepos.includes(repo)).sort()];
     const labels = uniqueProjectLabels(repos);
     wrap.replaceChildren(h('p', { class: 'field-hint', text: t('settings.projectsHint') }));
     for (const repo of repos) {
