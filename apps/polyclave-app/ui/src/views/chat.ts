@@ -155,7 +155,7 @@ export function renderChat(api: Api, act: Actions): void {
     type Item = { at: string; node: () => HTMLElement };
     const items: Item[] = visibleMessages.map((m, i) => ({ at: m.created_at ?? String(i).padStart(8, '0'), node: () => messageNode(api, act, m) }));
     const runItems: Item[] = sessionRuns().map(r => ({ at: r.created_at, node: () => runCard(act, r) }));
-    const merged = visibleMessages.every(m => m.created_at) ? [...items, ...runItems].sort((a, b) => a.at.localeCompare(b.at)) : [...items, ...runItems];
+    const merged = [...items, ...runItems].sort((a, b) => a.at.localeCompare(b.at));
     for (const item of merged) history.append(item.node());
   });
 

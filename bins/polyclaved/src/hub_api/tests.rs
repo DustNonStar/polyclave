@@ -7628,3 +7628,29 @@ async fn completion_sink_offers_gate_once_per_settled_run() {
     hub.close().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn messages_route_returns_created_at() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    hub.store.hub_enqueue("hub", "route-msg", "hello").unwrap();
+
+    let response = app
+        .oneshot(authed_get("/api/sessions/hub/messages"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let list = body.as_array().expect("messages array");
+    assert_eq!(list.len(), 1);
+    let created_at = list[0]["created_at"]
+        .as_str()
+        .expect("created_at string on message");
+    assert!(!created_at.is_empty());
+    assert!(
+        created_at.ends_with('Z') && created_at.contains('T'),
+        "{created_at}"
+    );
+    hub.close().await;
+}

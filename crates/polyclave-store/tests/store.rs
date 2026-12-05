@@ -2709,3 +2709,100 @@ fn awaiting_checks_approval_is_exact_and_fallback_keeps_detail() {
         PrGateStatus::Approved
     );
 }
+
+fn is_iso_utc_millis(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    b.len() == 24
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'.'
+        && b[23] == b'Z'
+        && b.iter()
+            .enumerate()
+            .filter(|(i, _)| !matches!(i, 4 | 7 | 10 | 13 | 16 | 19 | 23))
+            .all(|(_, c)| c.is_ascii_digit())
+}
+
+#[test]
+fn hub_messages_carry_created_at() {
+    let (_dir, store) = fixture();
+    let first = store.hub_enqueue("hub", "m1", "first message").unwrap();
+    let second = store.hub_enqueue("hub", "m2", "second message").unwrap();
+    assert!(is_iso_utc_millis(&first.created_at), "{}", first.created_at);
+    assert!(
+        is_iso_utc_millis(&second.created_at),
+        "{}",
+        second.created_at
+    );
+
+    let messages = store.hub_messages("hub").unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].id < messages[1].id);
+    assert_eq!(messages[0].text, "first message");
+    assert_eq!(messages[1].text, "second message");
+    assert!(
+        is_iso_utc_millis(&messages[0].created_at),
+        "{}",
+        messages[0].created_at
+    );
+    assert!(
+        is_iso_utc_millis(&messages[1].created_at),
+        "{}",
+        messages[1].created_at
+    );
+}
+
+#[test]
+fn message_with_replay_keeps_its_extra_columns() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_enqueue("hub", "r1", "ask").unwrap();
+    let claim = store.hub_claim("hub", "host", "boot").unwrap().unwrap();
+    store.hub_authorize(claim.id, None).unwrap();
+    let replay = json!([{"role": "assistant", "content": "answer"}]);
+    store
+        .hub_finish_api(
+            claim,
+            polyclave_store::HubCompletion {
+                text: "answer".into(),
+                reasoning: Some("chain".into()),
+                ..Default::default()
+            },
+            replay.clone(),
+        )
+        .unwrap();
+
+    store.hub_enqueue("hub", "r2", "follow-up").unwrap();
+    let next = store.hub_claim("hub", "host", "boot").unwrap().unwrap();
+
+    let same = store
+        .hub_api_history("hub", "profile", next.input.id)
+        .unwrap();
+    let reply_row = same
+        .iter()
+        .find(|row| row.message.source == "agent")
+        .expect("agent reply row");
+    assert!(reply_row.same_profile);
+    assert_eq!(reply_row.message.reasoning.as_deref(), Some("chain"));
+    assert_eq!(reply_row.replay.as_ref(), Some(&replay));
+    assert!(is_iso_utc_millis(&reply_row.message.created_at));
+
+    let other = store
+        .hub_api_history("hub", "other-profile", next.input.id)
+        .unwrap();
+    let other_row = other
+        .iter()
+        .find(|row| row.message.source == "agent")
+        .expect("agent reply row for other profile");
+    assert!(!other_row.same_profile);
+    assert!(other_row.message.reasoning.is_none());
+    assert!(other_row.replay.is_none());
+}

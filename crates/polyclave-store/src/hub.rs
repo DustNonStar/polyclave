@@ -14,6 +14,7 @@ pub struct HubMessage {
     pub reasoning: Option<String>,
     pub metadata: Option<Value>,
     pub queued: bool,
+    pub created_at: String,
 }
 
 /// Read only by the host when building a request to the same registered provider.
@@ -55,7 +56,8 @@ pub struct HubCompletion {
     pub rebuilt: bool,
 }
 
-const MESSAGE_COLUMNS: &str = "m.id,m.turn_id,m.source,m.text,m.reasoning,m.metadata_json,m.queued";
+const MESSAGE_COLUMNS: &str =
+    "m.id,m.turn_id,m.source,m.text,m.reasoning,m.metadata_json,m.queued,m.created_at";
 fn message(db: &Connection, id: i64) -> Result<HubMessage> {
     Ok(db.query_row(
         &format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE id=?1"),
@@ -75,6 +77,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HubMessage> {
             .map(|s| crate::parse_json(s, 5))
             .transpose()?,
         queued: r.get(6)?,
+        created_at: r.get(7)?,
     })
 }
 fn publish(db: &Connection, id: i64) -> Result<()> {
@@ -225,7 +228,7 @@ impl Store {
             let rows = q
                 .query_map(params![session, profile, exclude], |r| {
                     let mut message = row(r)?;
-                    let same_profile: bool = r.get(7)?;
+                    let same_profile: bool = r.get(8)?;
                     if !same_profile {
                         message.reasoning = None;
                     }
@@ -233,8 +236,8 @@ impl Store {
                         message,
                         same_profile,
                         replay: r
-                            .get::<_, Option<String>>(8)?
-                            .map(|s| crate::parse_json(s, 8))
+                            .get::<_, Option<String>>(9)?
+                            .map(|s| crate::parse_json(s, 9))
                             .transpose()?,
                     })
                 })?

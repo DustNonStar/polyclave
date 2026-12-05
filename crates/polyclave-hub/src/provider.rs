@@ -221,6 +221,7 @@ mod tests {
             reasoning: None,
             metadata,
             queued: false,
+            created_at: "2026-12-05T00:00:00.000Z".into(),
         }
     }
 

@@ -14,7 +14,7 @@ export interface Profile { id: string; display_name: string; kind: string; model
 export interface HubMessage {
   id: number; turn_id?: number | null; source: 'user' | 'agent' | 'host'; text: string;
   reasoning?: string | null; metadata?: JsonValue | null; metadata_json?: JsonValue | null; queued: boolean;
-  provider_label?: string | null; created_at?: string;
+  provider_label?: string | null; created_at: string;
 }
 export interface TicketIntent { id: string; hub: string; repo: string; used: number; limit: number; status: string }
 export interface CommitSummary { files: string; commits: string }
