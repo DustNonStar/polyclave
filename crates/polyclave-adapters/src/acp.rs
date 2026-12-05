@@ -1211,9 +1211,15 @@ fn spawn_with_control(
         .env("GEMINI_HOME", &opts.gemini_dir)
         .env("AGY_HOME", &opts.gemini_dir)
         .env_remove("POLYCLAVE_MCP_TOKEN");
+    let scope = std::env::var(polyclave_os::TURN_SCOPE_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(crate::new_turn_scope);
     let mut child = match mode {
-        ProcessTreeMode::Isolated => ManagedChild::spawn(&mut command),
-        ProcessTreeMode::InheritParent => ManagedChild::spawn_in_parent_group(&mut command),
+        ProcessTreeMode::Isolated => ManagedChild::spawn_scoped(&mut command, &scope),
+        ProcessTreeMode::InheritParent => {
+            ManagedChild::spawn_in_parent_group_scoped(&mut command, &scope)
+        }
     }
     .map_err(|_| BridgeError::Other("could not start agy acp".to_owned()))?;
     let Some(mut stdin) = child.take_stdin() else {

@@ -402,6 +402,11 @@ fn roots(ctx: &WorkerContext<'_>) -> Result<[PathBuf; 2], Error> {
     Ok(roots)
 }
 
+/// Returns a fresh turn-scope marker UUID for `POLYCLAVE_TURN_SCOPE`.
+pub fn new_turn_scope() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Returns the minimal environment allowlist shared by Worker and Hub CLI subprocesses.
 pub fn base_environment() -> Vec<(OsString, OsString)> {
     const KEYS: &[&str] = &[
@@ -438,6 +443,11 @@ pub fn base_environment() -> Vec<(OsString, OsString)> {
         .collect();
     env.push((OsString::from("PATH"), polyclave_os::augmented_path_env()));
     env.push((OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")));
+    #[cfg(unix)]
+    env.push((
+        OsString::from(polyclave_os::TURN_SCOPE_ENV),
+        OsString::from(new_turn_scope()),
+    ));
     env
 }
 

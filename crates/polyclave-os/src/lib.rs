@@ -15,6 +15,15 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
+#[cfg(unix)]
+pub mod unix {
+    pub use crate::platform::kill_scope;
+}
+
+/// Environment variable marking every process spawned for a turn so `kill_scope`
+/// can terminate descendants that escaped the process group (e.g. via `setsid`).
+pub const TURN_SCOPE_ENV: &str = "POLYCLAVE_TURN_SCOPE";
+
 pub use path::{
     augmented_path_env, canonical_real_path, prepare_isolated_link, resolve_cli_binary,
 };
@@ -33,10 +42,24 @@ impl ManagedChild {
         platform::ManagedChild::spawn(command).map(Self)
     }
 
+    /// Spawns `command` with piped stdin/stdout, inherited stderr, its own
+    /// isolated process tree, and `POLYCLAVE_TURN_SCOPE=<marker>` in its environment.
+    pub fn spawn_scoped(command: &mut Command, marker: &str) -> io::Result<Self> {
+        command.env(TURN_SCOPE_ENV, marker);
+        platform::ManagedChild::spawn_scoped(command, marker).map(Self)
+    }
+
     /// Spawns `command` with piped stdin/stdout and inherited stderr while
     /// staying in the parent's Unix process group (used under [`Supervised`]).
     pub fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
         platform::ManagedChild::spawn_in_parent_group(command).map(Self)
+    }
+
+    /// Spawns `command` in the parent's Unix process group with
+    /// `POLYCLAVE_TURN_SCOPE=<marker>` in its environment.
+    pub fn spawn_in_parent_group_scoped(command: &mut Command, marker: &str) -> io::Result<Self> {
+        command.env(TURN_SCOPE_ENV, marker);
+        platform::ManagedChild::spawn_in_parent_group_scoped(command, marker).map(Self)
     }
 
     /// Takes the child's stdin pipe handle.
@@ -155,11 +178,24 @@ impl Supervised {
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        self.process.try_wait()
+        let status = self.process.try_wait()?;
+        if status.is_some() {
+            self.process.cleanup_scope();
+        }
+        Ok(status)
     }
 
     pub fn wait(&mut self) -> io::Result<i32> {
-        self.process.wait()
+        let status = self.process.wait();
+        self.process.cleanup_scope();
+        status
+    }
+
+    /// Terminates the supervisor, its descendants, its process group, and any
+    /// remaining processes carrying this turn's scope marker, then reaps it.
+    pub fn kill_and_wait(&mut self) {
+        self.control.take();
+        self.process.kill_and_wait();
     }
 }
 

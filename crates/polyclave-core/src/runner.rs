@@ -466,8 +466,7 @@ impl TurnRunner {
             )
         });
         if authorized.is_err() || cancel.load(Ordering::Acquire) {
-            let _ = wrapper.cancel();
-            let _ = wrapper.wait();
+            wrapper.kill_and_wait();
             return if authorized.is_err() {
                 Exit::error("could not authorize supervisor")
             } else {
@@ -476,8 +475,7 @@ impl TurnRunner {
         }
         let stdin_input = prompt.as_bytes();
         if wrapper.go(stdin_input).is_err() {
-            let _ = wrapper.cancel();
-            let _ = wrapper.wait();
+            wrapper.kill_and_wait();
             return Exit::error("could not release worker");
         }
         let stdout = wrapper.take_stdout();
@@ -548,8 +546,7 @@ impl TurnRunner {
         });
         loop {
             if cancel.load(Ordering::Acquire) {
-                let _ = wrapper.cancel();
-                let _ = wrapper.wait();
+                wrapper.kill_and_wait();
                 return Exit::cancelled();
             }
             match receiver.recv_timeout(Duration::from_millis(15)) {
@@ -600,8 +597,7 @@ impl TurnRunner {
                 }
                 Ok(None) => (),
                 Err(_) => {
-                    let _ = wrapper.cancel();
-                    let _ = wrapper.wait();
+                    wrapper.kill_and_wait();
                     return Exit::error("worker exit status unavailable");
                 }
             }

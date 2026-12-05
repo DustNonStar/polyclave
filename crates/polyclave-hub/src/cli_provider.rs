@@ -996,8 +996,7 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.cancel();
-            let _ = child.wait();
+            child.kill_and_wait();
         }
     }
 }
@@ -2171,5 +2170,86 @@ while not select.select([sys.stdin], [], [], 0.04)[0]:
             elapsed < Duration::from_secs(2),
             "should fail near max ceiling, took {elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_launch_sets_unique_turn_scope_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("hub.db")).unwrap();
+        let repo = dir.path().join("repo");
+        let scratch = dir.path().join("scratch");
+        let tmp = dir.path().join("tmp");
+        let home = dir.path().join("home");
+        for p in [&repo, &scratch, &tmp, &home] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let repo_str = repo.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('codex-cli','Codex CLI','codex_cli','[\"default\"]','now');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('s1','Hub','hub',?1,'codex-cli','default','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let fake_cli = dir.path().join("fake-codex");
+        std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cli = SupervisedCli {
+            store: store.clone(),
+            vendor: Vendor::Codex,
+            supervisor: fake_cli.clone(),
+            executable: fake_cli,
+            home,
+            scratch,
+            tmp,
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            manager: false,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        store.hub_enqueue("s1", "u1", "hello").unwrap();
+        let claim1 = store.hub_claim("s1", "h1", "b1").unwrap().unwrap();
+        let conv = Conversation {
+            native_thread: None,
+            history: Vec::new(),
+            included: Vec::new(),
+            reasoning_effort: None,
+        };
+        let launch1 = cli.prepare_launch(&claim1, &conv).unwrap();
+        let scope1 = launch1
+            .spec
+            .env
+            .iter()
+            .find(|(k, _)| k == polyclave_os::TURN_SCOPE_ENV)
+            .and_then(|(_, v)| v.to_str())
+            .expect("POLYCLAVE_TURN_SCOPE must be set")
+            .to_owned();
+        assert!(!scope1.is_empty());
+
+        store
+            .hub_end_without_reply(claim1.id, "never_started")
+            .unwrap();
+        store.hub_enqueue("s1", "u2", "hello again").unwrap();
+        let claim2 = store.hub_claim("s1", "h1", "b1").unwrap().unwrap();
+        let launch2 = cli.prepare_launch(&claim2, &conv).unwrap();
+        let scope2 = launch2
+            .spec
+            .env
+            .iter()
+            .find(|(k, _)| k == polyclave_os::TURN_SCOPE_ENV)
+            .and_then(|(_, v)| v.to_str())
+            .expect("POLYCLAVE_TURN_SCOPE must be set")
+            .to_owned();
+        assert_ne!(scope1, scope2, "each turn must get a fresh scope UUID");
     }
 }

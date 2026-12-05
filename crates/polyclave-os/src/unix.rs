@@ -1,4 +1,5 @@
-use super::{wrapper_arguments, Pipes, ProcessIdentity, SpawnSpec};
+use super::{wrapper_arguments, Pipes, ProcessIdentity, SpawnSpec, TURN_SCOPE_ENV};
+use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -10,32 +11,54 @@ use std::time::{Duration, Instant};
 pub(crate) struct ManagedChild {
     child: Option<Child>,
     isolated_group: bool,
+    scope: Option<String>,
 }
 
 impl ManagedChild {
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn()
-            .map(|child| Self {
-                child: Some(child),
-                isolated_group: true,
-            })
+        Self::spawn_inner(command, true, None)
+    }
+
+    pub(crate) fn spawn_scoped(command: &mut Command, marker: &str) -> io::Result<Self> {
+        Self::spawn_inner(
+            command,
+            true,
+            (!marker.is_empty()).then(|| marker.to_owned()),
+        )
     }
 
     pub(crate) fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
+        Self::spawn_inner(command, false, None)
+    }
+
+    pub(crate) fn spawn_in_parent_group_scoped(
+        command: &mut Command,
+        marker: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(
+            command,
+            false,
+            (!marker.is_empty()).then(|| marker.to_owned()),
+        )
+    }
+
+    fn spawn_inner(
+        command: &mut Command,
+        isolated_group: bool,
+        scope: Option<String>,
+    ) -> io::Result<Self> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map(|child| Self {
-                child: Some(child),
-                isolated_group: false,
-            })
+            .stderr(Stdio::inherit());
+        if isolated_group {
+            command.process_group(0);
+        }
+        command.spawn().map(|child| Self {
+            child: Some(child),
+            isolated_group,
+            scope,
+        })
     }
 
     pub(crate) fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
@@ -53,36 +76,27 @@ impl ManagedChild {
     }
 
     pub(crate) fn kill_tree(&mut self) {
-        let Some(child) = self.child.as_mut() else {
-            return;
-        };
-        if self.isolated_group {
-            if let Ok(pgid) = i32::try_from(child.id()) {
-                let _ = signal_group(pgid, libc::SIGKILL);
+        if let Some(child) = self.child.as_mut() {
+            if let Ok(pid) = i32::try_from(child.id()) {
+                signal_descendants_deepest_first(pid);
+                if self.isolated_group {
+                    let _ = signal_group(pid, libc::SIGKILL);
+                }
             }
+            let _ = child.kill();
         }
-        let _ = child.kill();
+        if let Some(marker) = self.scope.as_deref() {
+            let _ = kill_scope(marker);
+        }
     }
 
     pub(crate) fn kill_and_wait(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        if self.isolated_group {
-            if let Ok(pgid) = i32::try_from(child.id()) {
-                let _ = signal_group(pgid, libc::SIGKILL);
-                let _ = child.kill();
-                // Keep `child` unreaped while signaling the group a second time so
-                // the kernel cannot recycle `pgid` before any concurrent fork dies.
-                wait_for_exit_without_reaping(pgid);
-                let _ = signal_group(pgid, libc::SIGKILL);
-                let _ = child.wait();
-                wait_for_group_gone(pgid);
-                return;
-            }
+        if let Some(mut child) = self.child.take() {
+            kill_and_wait_child(&mut child, self.isolated_group);
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Some(marker) = self.scope.take() {
+            let _ = kill_scope(&marker);
+        }
     }
 }
 
@@ -157,6 +171,7 @@ impl Drop for CommandTree {
 
 pub(crate) struct Process {
     child: Option<Child>,
+    scope: Option<String>,
 }
 
 impl Process {
@@ -193,15 +208,55 @@ impl Process {
         Ok(status)
     }
 
+    pub(crate) fn cleanup_scope(&mut self) {
+        if let Some(marker) = self.scope.take() {
+            let _ = kill_scope(&marker);
+        }
+    }
+
+    pub(crate) fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            kill_and_wait_child(&mut child, true);
+        }
+        self.cleanup_scope();
+    }
+
     pub(crate) fn reap_on_drop(&mut self) {
+        let scope = self.scope.take();
         if let Some(mut child) = self.child.take() {
             let _ = std::thread::Builder::new()
                 .name("supervisor-reaper".into())
                 .spawn(move || {
                     let _ = child.wait();
+                    if let Some(marker) = scope {
+                        let _ = kill_scope(&marker);
+                    }
                 });
+        } else if let Some(marker) = scope {
+            let _ = kill_scope(&marker);
         }
     }
+}
+
+fn kill_and_wait_child(child: &mut Child, isolated_group: bool) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        for _ in 0..2 {
+            signal_descendants_deepest_first(pid);
+        }
+        if isolated_group {
+            let _ = signal_group(pid, libc::SIGKILL);
+            let _ = child.kill();
+            // Keep `child` unreaped while signaling the group a second time so
+            // the kernel cannot recycle `pgid` before any concurrent fork dies.
+            wait_for_exit_without_reaping(pid);
+            let _ = signal_group(pid, libc::SIGKILL);
+            let _ = child.wait();
+            wait_for_group_gone(pid);
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn exit_code(status: std::process::ExitStatus) -> i32 {
@@ -211,6 +266,14 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 }
 
 pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
+    let scope = spec
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == TURN_SCOPE_ENV)
+        .and_then(|(_, v)| v.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let mut child = Command::new(&spec.supervisor)
         .args(wrapper_arguments(spec))
         .current_dir(&spec.cwd)
@@ -225,7 +288,10 @@ pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
     let stdout = Box::new(child.stdout.take().expect("piped stdout"));
     let stderr = Box::new(child.stderr.take().expect("piped stderr"));
     Ok(Pipes {
-        process: Process { child: Some(child) },
+        process: Process {
+            child: Some(child),
+            scope,
+        },
         control,
         stdout,
         stderr,
@@ -375,6 +441,272 @@ fn group_members(group: i32) -> io::Result<Vec<i32>> {
             (pid != ours && pgid == group && !status.starts_with('Z')).then_some(pid)
         })
         .collect())
+}
+
+const MAX_ENV_INSPECT_BYTES: usize = 4 * 1024 * 1024;
+
+fn list_same_uid_processes() -> Vec<(i32, i32)> {
+    let my_uid = unsafe { libc::getuid() };
+    let self_pid = std::process::id() as i32;
+    #[cfg(target_os = "macos")]
+    {
+        const PROC_ALL_PIDS: u32 = 1;
+        let bytes = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return Vec::new();
+        }
+        let capacity = (bytes as usize / std::mem::size_of::<i32>()).saturating_add(64);
+        let mut pids = vec![0i32; capacity];
+        let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as i32;
+        let read_bytes =
+            unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr().cast(), buf_bytes) };
+        if read_bytes <= 0 {
+            return Vec::new();
+        }
+        let count = (read_bytes as usize / std::mem::size_of::<i32>()).min(pids.len());
+        let mut out = Vec::with_capacity(count);
+        for &pid in &pids[..count] {
+            if pid <= 1 || pid == self_pid {
+                continue;
+            }
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+            let info_len = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    info_len,
+                )
+            };
+            if got != info_len {
+                continue;
+            }
+            let info = unsafe { info.assume_init() };
+            if info.pbi_status == 5 || info.pbi_uid != my_uid {
+                continue;
+            }
+            out.push((pid, info.pbi_ppid as i32));
+        }
+        out
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<i32>() else {
+                continue;
+            };
+            if pid <= 1 || pid == self_pid {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.uid() != my_uid {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some((_, tail)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut parts = tail.split_whitespace();
+            if parts.next() == Some("Z") {
+                continue;
+            }
+            let Some(ppid) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            out.push((pid, ppid));
+        }
+        out
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (my_uid, self_pid);
+        Vec::new()
+    }
+}
+
+fn descendants_deepest_first(root: i32) -> Vec<i32> {
+    let procs = list_same_uid_processes();
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (pid, ppid) in procs {
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut visited = HashSet::new();
+    visited.insert(root);
+    let mut out = Vec::new();
+    collect_descendants_post_order(root, &children, &mut visited, &mut out);
+    out
+}
+
+fn collect_descendants_post_order(
+    pid: i32,
+    children: &HashMap<i32, Vec<i32>>,
+    visited: &mut HashSet<i32>,
+    out: &mut Vec<i32>,
+) {
+    if let Some(kids) = children.get(&pid) {
+        for &kid in kids {
+            if visited.insert(kid) {
+                collect_descendants_post_order(kid, children, visited, out);
+                out.push(kid);
+            }
+        }
+    }
+}
+
+fn signal_descendants_deepest_first(root: i32) {
+    for pid in descendants_deepest_first(root) {
+        let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn procargs2_env_has_entry(buf: &[u8], target_entry: &[u8]) -> bool {
+    if buf.len() < std::mem::size_of::<i32>() {
+        return false;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 {
+        return false;
+    }
+    let mut pos = std::mem::size_of::<i32>();
+    // Skip exec_path\0
+    let Some(exec_end) = buf[pos..].iter().position(|&b| b == 0) else {
+        return false;
+    };
+    pos += exec_end + 1;
+    // Skip NUL alignment padding between exec_path and argv[0]
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    // Skip argc argument strings
+    for _ in 0..argc {
+        let Some(arg_end) = buf[pos..].iter().position(|&b| b == 0) else {
+            return false;
+        };
+        pos += arg_end + 1;
+    }
+    // Scan NUL-terminated environment entries
+    while pos < buf.len() {
+        let end = buf[pos..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| pos + rel)
+            .unwrap_or(buf.len());
+        let entry = &buf[pos..end];
+        if entry.is_empty() {
+            break;
+        }
+        if entry == target_entry {
+            return true;
+        }
+        pos = end + 1;
+    }
+    false
+}
+
+fn process_env_has_entry(pid: i32, target_entry: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: usize = 0;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size == 0 {
+            return false;
+        }
+        let mut buf = vec![0u8; size.saturating_add(1024).min(MAX_ENV_INSPECT_BYTES)];
+        let mut actual = buf.len();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buf.as_mut_ptr().cast(),
+                &mut actual,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        procargs2_env_has_entry(&buf[..actual.min(buf.len())], target_entry)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(file) = File::open(format!("/proc/{pid}/environ")) else {
+            return false;
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_ENV_INSPECT_BYTES as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return false;
+        }
+        buf.split(|&b| b == 0).any(|entry| entry == target_entry)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, target_entry);
+        false
+    }
+}
+
+/// Kills every same-uid process whose environment carries `POLYCLAVE_TURN_SCOPE=<marker>`
+/// and returns how many processes were signalled.
+pub fn kill_scope(marker: &str) -> usize {
+    if marker.is_empty() {
+        return 0;
+    }
+    let target = format!("{TURN_SCOPE_ENV}={marker}");
+    let target_bytes = target.as_bytes();
+    let mut killed = Vec::new();
+    for (pid, _) in list_same_uid_processes() {
+        if process_env_has_entry(pid, target_bytes)
+            && unsafe { libc::kill(pid, libc::SIGKILL) } == 0
+        {
+            killed.push(pid);
+        }
+    }
+    if !killed.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let any_alive = killed.iter().any(|&pid| {
+                u32::try_from(pid)
+                    .ok()
+                    .and_then(|p| process_identity(p).ok().flatten())
+                    .is_some()
+            });
+            if !any_alive {
+                break;
+            }
+            std::thread::park_timeout(Duration::from_millis(5));
+        }
+    }
+    killed.len()
 }
 
 pub fn boot_epoch() -> io::Result<String> {
@@ -588,5 +920,114 @@ wait
             "direct child {child_pid} survived drop"
         );
         assert!(!pid_alive(desc_pid), "descendant {desc_pid} survived drop");
+    }
+
+    #[test]
+    fn kill_scope_kills_grandchild_that_called_setsid() {
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let marker = "test-scope-setsid-grandchild";
+        let py = r#"
+import os, subprocess, sys, time
+os.setsid()
+p = subprocess.Popen(["/bin/sleep", "30"])
+tmp = sys.argv[1] + ".tmp"
+with open(tmp, "w") as f:
+    f.write(str(p.pid))
+os.replace(tmp, sys.argv[1])
+p.wait()
+"#;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(r#"python3 -c "$1" "$2" & sleep 30"#)
+            .arg("_")
+            .arg(py)
+            .arg(&grandchild_pid_file)
+            .env(super::super::TURN_SCOPE_ENV, marker);
+        let mut child = command.spawn().unwrap();
+        let _child_guard = KillOnDrop(vec![child.id() as i32]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !grandchild_pid_file.exists() {
+            assert!(Instant::now() < deadline, "grandchild did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _grandchild_guard = KillOnDrop(vec![grandchild_pid]);
+        assert!(pid_alive(grandchild_pid));
+
+        let killed = super::kill_scope(marker);
+        assert!(
+            killed >= 1,
+            "kill_scope should have signalled at least 1 process"
+        );
+        let _ = child.wait();
+        assert!(
+            !pid_alive(grandchild_pid),
+            "setsid grandchild {grandchild_pid} survived kill_scope"
+        );
+    }
+
+    #[test]
+    fn kill_scope_leaves_process_with_different_marker_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("other.pid");
+        let target_marker = "test-scope-target";
+        let other_marker = "test-scope-other";
+        let script = r#"printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 30"#;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(&pid_file)
+            .env(super::super::TURN_SCOPE_ENV, other_marker);
+        let mut other = command.spawn().unwrap();
+        let other_pid = other.id() as i32;
+        let _cleanup = KillOnDrop(vec![other_pid]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "unrelated process did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let killed = super::kill_scope(target_marker);
+        assert_eq!(killed, 0);
+        assert!(
+            pid_alive(other_pid),
+            "process with different marker {other_pid} was killed"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[test]
+    fn procargs2_parser_matches_exact_env_entry_and_ignores_argv() {
+        let mut buf = Vec::new();
+        let marker = "scope-123";
+        let target = format!("{TURN_SCOPE_ENV}={marker}");
+        // argc = 2: argv[0]="grep", argv[1]="POLYCLAVE_TURN_SCOPE=scope-123"
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/usr/bin/grep\0\0\0");
+        buf.extend_from_slice(b"grep\0");
+        buf.extend_from_slice(target.as_bytes());
+        buf.push(0);
+        // env: only unrelated + prefix-extended marker
+        buf.extend_from_slice(b"PATH=/usr/bin\0");
+        buf.extend_from_slice(format!("{TURN_SCOPE_ENV}={marker}-extra\0").as_bytes());
+        buf.push(0);
+        assert!(!super::procargs2_env_has_entry(&buf, target.as_bytes()));
+
+        // Now append the exact env entry before the terminator
+        buf.pop();
+        buf.extend_from_slice(target.as_bytes());
+        buf.extend_from_slice(b"\0\0");
+        assert!(super::procargs2_env_has_entry(&buf, target.as_bytes()));
     }
 }

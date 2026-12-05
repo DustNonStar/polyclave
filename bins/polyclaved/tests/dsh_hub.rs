@@ -281,3 +281,78 @@ print(json.dumps({{"type": "session", "sessionId": "dsh-hub-thread-1"}}), flush=
         );
     }
 }
+
+#[test]
+fn hub_turn_cleanup_kills_setsid_grandchild_on_exit_and_cancel() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    for cancel_turn in [false, true] {
+        let dir = HubDir::new();
+        let pid_file = dir.state.join("grandchild.pid");
+        let tail = if cancel_turn {
+            "time.sleep(30)"
+        } else {
+            r#"
+print(json.dumps({"type": "text", "text": "done"}), flush=True)
+print(json.dumps({"type": "final", "sessionId": "dsh-hub-thread-1", "reason": {"kind": "completed"}, "text": "done"}), flush=True)
+"#
+        };
+        let fake_dsh = dir.fake(
+            "fake-dsh",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+sys.stdin.read()
+p = subprocess.Popen(["/bin/sleep", "30"], preexec_fn=os.setsid)
+tmp = {pid_file:?} + ".tmp"
+with open(tmp, "w") as f:
+    f.write(str(p.pid))
+os.replace(tmp, {pid_file:?})
+print(json.dumps({{"type": "session", "sessionId": "dsh-hub-thread-1"}}), flush=True)
+{tail}
+"#,
+                pid_file = pid_file.to_string_lossy().into_owned(),
+                tail = tail,
+            ),
+        );
+        let store = dir.store();
+        let cli = transport(&store, &dir, fake_dsh);
+        let stop = cli.stop.clone();
+        let provider = CliHubProvider::new(store.clone(), cli);
+        store.hub_enqueue("s-dsh", "m1", "run").unwrap();
+        let claim = store
+            .hub_claim("s-dsh", "test-host", "boot")
+            .unwrap()
+            .unwrap();
+        let (tx, _rx) = broadcast::channel(16);
+
+        let handle = std::thread::spawn(move || provider.reply(claim, "system", &[], tx));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "grandchild did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let grandchild_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        if cancel_turn {
+            stop.store(true, Ordering::Release);
+        }
+        let reply = handle.join().unwrap();
+        if cancel_turn {
+            assert!(reply.is_err());
+        } else {
+            assert!(reply.is_ok(), "normal turn failed: {reply:?}");
+        }
+        assert!(
+            polyclave_os::process_identity(grandchild_pid)
+                .unwrap()
+                .is_none(),
+            "setsid grandchild {grandchild_pid} survived turn cleanup (cancel={cancel_turn})"
+        );
+    }
+}

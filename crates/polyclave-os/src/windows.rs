@@ -266,7 +266,18 @@ impl ManagedChild {
         })
     }
 
+    pub(crate) fn spawn_scoped(command: &mut Command, _marker: &str) -> io::Result<Self> {
+        Self::spawn(command)
+    }
+
     pub(crate) fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
+        Self::spawn(command)
+    }
+
+    pub(crate) fn spawn_in_parent_group_scoped(
+        command: &mut Command,
+        _marker: &str,
+    ) -> io::Result<Self> {
         Self::spawn(command)
     }
 
@@ -642,6 +653,13 @@ impl Process {
     pub(crate) fn reap_on_drop(&mut self) {
         self.job.take();
     }
+
+    pub(crate) fn kill_and_wait(&mut self) {
+        let _ = self.cancel();
+        let _ = self.wait();
+    }
+
+    pub(crate) fn cleanup_scope(&mut self) {}
 }
 
 fn w(s: &OsStr) -> Vec<u16> {
