@@ -2816,3 +2816,7 @@ Verdict: merged into `main` by fast-forward at `4c03917` (13 commits, rebased on
 - CI: run 47465079829 on the exact head, macOS and Windows Rust checks green.
 - Browser check against the rebuilt daemon and UI (real host data): desktop 1440×900 and phone 375×812 both show the labels `p0b3-bash/repo`, `p0b3-gh/repo`, `p0b4-free/repo`, `polyclave`, with the full path in each head's `title`; "Needs you" shows 23 (was 82); no overflow in `.project-row`; hide buttons 32×32 on desktop, 44×44 on phone; no external requests.
 - Not done: the stale-item cleanup listed above still waits for the user's yes.
+
+### Correction to the sidebar-cleanup merge review (Claude, 2026-12-05)
+
+The browser check ran same-origin at `http://127.0.0.1:4310`, so it never exercised CORS. In the Tauri window (a cross-origin page) the hide button fails with "Load failed": the CORS preflight in `bins/polyclaved/src/auth.rs` accepts only `GET | POST | DELETE` and `cors()` advertises `GET, POST, DELETE`, so every `PUT` from the desktop app is refused — the new `PUT /api/settings/hidden-projects` and the four existing `PUT` calls in `ui/src/api/client.ts` (for example the repo SCM settings). The three hand-check projects were hidden by calling the API directly. Fix scheduled in `hub-hygiene`. Future UI merge reviews also check the action in the Tauri window, not only in a same-origin browser.
