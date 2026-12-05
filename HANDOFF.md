@@ -2824,17 +2824,27 @@ The browser check ran same-origin at `http://127.0.0.1:4310`, so it never exerci
 ## 2026-12-05 — Hub hygiene: desktop PUT, message order, confirm a failed Run, withdraw, turn budgets, orphan processes, token in the log (`dot/hub-hygiene`)
 
 Commits (oldest first):
-- `e631a4d` `docs: add hub hygiene work list`, `42f53e8` `docs: queue the hub chat layout job after hub hygiene`, `16e3055` `docs: add the message-ordering fix to the hub hygiene work list`
-- `5e84053` `fix(daemon): allow PUT in the CORS preflight for the desktop window` (Run `r1075ce88`)
-- `af4997b` `fix(store,ui): return created_at on hub messages so the stream interleaves` (Run `r2cbd6309`), `d3d1815` `test(ui): select the fixture session without an overview click`
-- `2bacb96` `feat(core,daemon,ui): confirm a failed run without changing its status` (Run `rad357537`), `56af08b` `test(ui): open the review panel before asserting the confirm-failure button`, `66b1729` `test(ui): widen the hub-hygiene waits for a loaded machine`
-- `c78128f` `feat(store,daemon,ui): withdraw a queued hub message back to the composer` (Run `rc3e325a3`), `08279c5` `test(ui): re-fill the decision note until the confirm-failure click lands`
-- `d8318a1` `fix(store,ui): withdraw only the user's own queued messages` (Run `r4f144d14`, merge-review finding)
-- `b893cb9` `fix(hub): bound hub turns by idle time and a ceiling, not a fixed ten minutes` (Run `r860d28a0`)
-- `86f4baa` `fix(os,runtime): kill every process a turn started, including ones that called setsid` (Run `rf21116d8`), `6bfbd82` `fix(os,core,adapters): one turn marker per turn and let the fixture accept it` (Run `r6fc4fccc`, regression fix)
-- `80dad91` `fix(daemon): print the page address without the token` (Run `r094f37c7`), `975a9f0` `docs: the daemon prints the address and the token path, not the token`, `e930022` `test(daemon): read the cancel fixture's token from the file, not the log` (Run `ra1423d79`)
-- `29941ec` `docs(review): hub hygiene review (dsh deepseek-flash)` (Run `rd9ba9b88`)
-- `736710f` `fix(ui,daemon): finish the token hint, MCP confirm-failure and the message timestamp` (Run `r23d03624`), `24c009b` `docs: record the hub hygiene review corrections`
+- `e631a4d` `docs: add hub hygiene work list`
+- `42f53e8` `docs: queue the hub chat layout job after hub hygiene`
+- `16e3055` `docs: add the message-ordering fix to the hub hygiene work list`
+- `5e84053` `fix(daemon): allow PUT in the CORS preflight for the desktop window`
+- `af4997b` `fix(store,ui): return created_at on hub messages so the stream interleaves`
+- `d3d1815` `test(ui): select the fixture session without an overview click`
+- `2bacb96` `feat(core,daemon,ui): confirm a failed run without changing its status`
+- `56af08b` `test(ui): open the review panel before asserting the confirm-failure button`
+- `66b1729` `test(ui): widen the hub-hygiene waits for a loaded machine`
+- `c78128f` `feat(store,daemon,ui): withdraw a queued hub message back to the composer`
+- `08279c5` `test(ui): re-fill the decision note until the confirm-failure click lands`
+- `b893cb9` `fix(hub): bound hub turns by idle time and a ceiling, not a fixed ten minutes`
+- `d87fed7` `fix(os,runtime): kill every process a turn started, including ones that called setsid`
+- `7e236f3` `fix(daemon): print the page address without the token`
+- `cc60139` `fix(store,ui): withdraw only the user's own queued messages`
+- `792b489` `fix(os,core,adapters): one turn marker per turn and let the fixture accept it`
+- `1d5a7ba` `docs: the daemon prints the address and the token path, not the token`
+- `9bf8a65` `test(daemon): read the cancel fixture's token from the file, not the log`
+- `bdec2a2` `docs(review): hub hygiene review (dsh deepseek-flash)`
+- `1d0eaad` `fix(ui,daemon): finish the token hint, MCP confirm-failure and the message timestamp`
+- `076486a` `docs: record the hub hygiene review corrections`
 
 Summary:
 - **Desktop PUT (1).** `bins/polyclaved/src/auth.rs` accepts `PUT` in the preflight and advertises `GET, POST, PUT, DELETE`; nothing else moved. The route test sends a real preflight from `Origin: tauri://localhost` and then a `PUT` that succeeds.
@@ -2861,6 +2871,7 @@ Issues:
 - `PLAN-ISSUES.md`: the Task 4 decision (idle + ceiling) is recorded as asked; the two plan defects the Workers hit are recorded (`r660fbcd0` needed `tests/fixtures/fake_agent.rs`, which the ticket did not allow, so it moved to a ticket that does); the decision-note-lost-on-re-render bug is recorded as an open detail item.
 - The regression Task 5 introduced is the one the host gate caught: `base_environment()` minted a fresh marker per call and the fake agent refuses every `POLYCLAVE_*` variable, so nine worker tests exited 30 and one hung. `6bfbd82` fixes both (one marker per turn, documented fixture exception).
 - Commit trailers (decision 38): several Gemini Worker commits carry `Run-Id` only for the reason above.
+- Two history rewrites on the unpushed branch, both for the privacy gate: one commit message named a vendor mailbox that the scan rejects (now `Written with Gemini.`), and one sentence in the review report quoted the same address (the lead replaced it with the wording above; the finding itself is unchanged). No pushed history was rewritten.
 
 Cleanup:
 - The isolated `polyclaved` on port 4411 is stopped (port closed); its state stays in `/tmp/hh-check/`.
