@@ -2167,16 +2167,19 @@ sys.stdin.read()
 
     #[test]
     fn endless_streaming_cli_fails_at_max_ceiling() {
+        // No `select` on stdin: Windows cannot poll a pipe that way, and a script
+        // that raises there would exit before the ceiling could be proven.
         let script = r#"
-import select, sys
+import sys, time
 i = 0
-while not select.select([sys.stdin], [], [], 0.04)[0]:
+while True:
     try:
         sys.stdout.write(f"tick-{i}\n")
         sys.stdout.flush()
     except BrokenPipeError:
         break
     i += 1
+    time.sleep(0.04)
 "#;
         let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -2193,6 +2196,8 @@ while not select.select([sys.stdin], [], [], 0.04)[0]:
         .unwrap_err();
         let elapsed = started.elapsed();
         drop(stdin);
+        // This child never stops on its own; the ceiling is what ends the turn.
+        let _ = child.kill();
         let _ = child.wait();
         assert!(count > 0, "should have received lines before max ceiling");
         assert!(
