@@ -80,6 +80,14 @@
 .msg--host { justify-items: center; }
 .msg--host .msg-body { font-size: var(--fs-sm); color: var(--mute); text-align: center; max-width: 560px; }
 .queued { color: var(--orange); }
+.queued-withdraw {
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+  flex: none;
+}
+.queued-withdraw:hover { color: var(--ink); }
 
 .think-card { border-radius: var(--r-sm); background: var(--well); border: 1px solid var(--line-soft); }
 .think-card > summary {

@@ -2806,3 +2806,60 @@ fn message_with_replay_keeps_its_extra_columns() {
     assert!(other_row.message.reasoning.is_none());
     assert!(other_row.replay.is_none());
 }
+
+#[test]
+fn withdraw_removes_only_a_queued_message() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='done' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let queued = store.hub_enqueue("hub", "w1", "pull this back").unwrap();
+    assert!(queued.queued);
+    assert!(queued.turn_id.is_none());
+
+    let text = store.hub_withdraw_message("hub", queued.id).unwrap();
+    assert_eq!(text, "pull this back");
+    assert!(
+        store
+            .hub_messages("hub")
+            .unwrap()
+            .into_iter()
+            .all(|m| m.id != queued.id),
+        "withdrawn message must no longer be in hub_messages"
+    );
+
+    // Enqueue another message and let a turn claim it (`turn_id` set).
+    let started = store.hub_enqueue("hub", "w2", "already started").unwrap();
+    let claim = store.hub_claim("hub", "host", "boot").unwrap().unwrap();
+    assert_eq!(claim.input.id, started.id);
+
+    let err = store.hub_withdraw_message("hub", started.id).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            polyclave_store::Error::Invalid("message already started")
+        ),
+        "expected Invalid(\"message already started\"), got {err:?}"
+    );
+    assert!(
+        store
+            .hub_messages("hub")
+            .unwrap()
+            .into_iter()
+            .any(|m| m.id == started.id),
+        "started message must survive"
+    );
+
+    // Unknown id or wrong session -> NotFound.
+    assert!(matches!(
+        store.hub_withdraw_message("hub", 999_999),
+        Err(polyclave_store::Error::NotFound)
+    ));
+    assert!(matches!(
+        store.hub_withdraw_message("other-session", started.id),
+        Err(polyclave_store::Error::NotFound)
+    ));
+}

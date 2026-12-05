@@ -736,6 +736,42 @@ impl Store {
             Ok(v)
         })
     }
+    pub fn hub_withdraw_message(&self, session: &str, message: i64) -> Result<String> {
+        let session = session.to_owned();
+        self.write(move |db| {
+            let row: Option<(String, i64, Option<i64>)> = db
+                .query_row(
+                    "SELECT text, queued, turn_id FROM messages WHERE session_id=?1 AND id=?2",
+                    params![session, message],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((text, queued, turn_id)) = row else {
+                return Err(Error::NotFound);
+            };
+            if queued != 1 || turn_id.is_some() {
+                return Err(Error::Invalid("message already started"));
+            }
+            db.execute(
+                "DELETE FROM hub_input_requests WHERE message_id=?1",
+                [message],
+            )?;
+            let deleted = db.execute(
+                "DELETE FROM messages WHERE session_id=?1 AND id=?2 AND queued=1 AND turn_id IS NULL",
+                params![session, message],
+            )?;
+            if deleted != 1 {
+                return Err(Error::Invalid("message already started"));
+            }
+            Store::append_change(
+                db,
+                ChangeTopic::Message,
+                &message.to_string(),
+                &json!({"withdrawn": true}),
+            )?;
+            Ok(text)
+        })
+    }
     pub fn hub_tool_scope(
         &self,
         credential: &str,

@@ -7654,3 +7654,54 @@ async fn messages_route_returns_created_at() {
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn withdraw_route_refuses_a_started_message_and_accepts_a_queued_one() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+
+    // 1. Enqueue a queued message and withdraw it -> 200 with {"text": ...}.
+    let queued = hub
+        .store
+        .hub_enqueue("hub", "wd-1", "take me back")
+        .unwrap();
+    let ok = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/sessions/hub/messages/{}/withdraw", queued.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ok_body: Value =
+        serde_json::from_slice(&ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_body["text"], "take me back");
+
+    // 2. Enqueue a message and claim it into a turn -> withdraw returns 409 conflict.
+    let started = hub.store.hub_enqueue("hub", "wd-2", "in flight").unwrap();
+    let _claim = hub.store.hub_claim("hub", "host", "boot").unwrap().unwrap();
+    let conflict = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/sessions/hub/messages/{}/withdraw", started.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body: Value =
+        serde_json::from_slice(&conflict.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(conflict_body["code"], "conflict");
+
+    // 3. Unknown id -> 404.
+    let missing = app
+        .oneshot(authed_post(
+            "/api/sessions/hub/messages/999999/withdraw",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    hub.close().await;
+}

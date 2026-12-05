@@ -151,6 +151,10 @@ pub fn router(hub: Hub) -> Router {
         .route("/profiles", axum::routing::get(profiles))
         .route("/sessions/{id}/profile", post(profile))
         .route("/sessions/{id}/messages", post(enqueue).get(messages))
+        .route(
+            "/sessions/{id}/messages/{message_id}/withdraw",
+            post(withdraw_message),
+        )
         .route("/sessions/{id}/cancel", post(cancel))
         .route("/sessions/{id}/tickets", post(ticket))
         .route("/sessions/{id}/manager", post(manager))
@@ -621,6 +625,33 @@ async fn enqueue(
 async fn messages(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
     let list = run_blocking(move || hub.store.hub_messages(&id).map_err(HttpError::from)).await?;
     Ok(Json(json!(list)))
+}
+async fn withdraw_message(
+    State(hub): State<Hub>,
+    Path((id, message_id)): Path<(String, i64)>,
+) -> Reply {
+    let text = run_blocking(move || {
+        hub.store
+            .hub_withdraw_message(&id, message_id)
+            .map_err(|err| match err {
+                polyclave_store::Error::Invalid(detail) => {
+                    HttpError(StatusCode::CONFLICT, "conflict", detail)
+                }
+                polyclave_store::Error::ConflictError => HttpError(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    "Message already started by a turn",
+                ),
+                polyclave_store::Error::NotFound => HttpError(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "Message not found in this session",
+                ),
+                other => HttpError::from(other),
+            })
+    })
+    .await?;
+    Ok(Json(json!({ "text": text })))
 }
 #[derive(Deserialize)]
 struct ExtendTicket {

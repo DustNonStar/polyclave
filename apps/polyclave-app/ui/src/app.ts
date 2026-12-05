@@ -220,8 +220,14 @@ byId('auto').addEventListener('click', () => {
   b.title = on ? t('composer.autoTitle') : t('composer.manualTitle');
 });
 
+export function growPrompt(): void {
+  const p = byId<HTMLTextAreaElement>('prompt');
+  p.style.height = 'auto';
+  p.style.height = Math.min(200, p.scrollHeight) + 'px';
+}
+
 const prompt = byId<HTMLTextAreaElement>('prompt');
-const grow = () => { prompt.style.height = 'auto'; prompt.style.height = Math.min(200, prompt.scrollHeight) + 'px'; };
+const grow = growPrompt;
 prompt.addEventListener('input', grow);
 prompt.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); byId<HTMLFormElement>('compose').requestSubmit(); }

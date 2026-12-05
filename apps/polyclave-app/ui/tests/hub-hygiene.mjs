@@ -20,6 +20,19 @@ let run = {
   created_at: time, updated_at: time,
 };
 const posted = [];
+const withdrawn = [];
+let hubMessages = [
+  {
+    id: 42,
+    turn_id: null,
+    source: 'user',
+    text: 'queued follow-up text',
+    reasoning: null,
+    metadata: null,
+    queued: true,
+    created_at: time,
+  },
+];
 
 async function handle(route) {
   const req = route.request();
@@ -29,6 +42,13 @@ async function handle(route) {
     if (req.headers().authorization !== 'Bearer ' + 'f'.repeat(32)) return json({}, 401);
     if (path === '/api/events') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': ready\n\n' });
     if (path === '/api/sessions') return json([session]);
+    if (path === '/api/sessions/s1/messages') return json(hubMessages);
+    if (path === '/api/sessions/s1/messages/42/withdraw' && req.method() === 'POST') {
+      withdrawn.push(path);
+      const removed = hubMessages.find(m => m.id === 42);
+      hubMessages = hubMessages.filter(m => m.id !== 42);
+      return json({ text: removed ? removed.text : '' });
+    }
     if (path === '/api/runs') return json([run]);
     if (path === '/api/runs/r-failed') return json({ run, commit: null, evidence: null });
     if (path === '/api/runs/r-failed/resolve' && req.method() === 'POST') {
@@ -72,6 +92,15 @@ try {
   assert.equal(posted.length, 1);
   assert.equal(posted[0].decision, 'confirm_failed');
   assert.equal(posted[0].note, 'accepted failure after inspection');
+
+  // Task 3: queued message tray shows withdraw button; clicking it withdraws to #prompt.
+  await page.locator('[data-focus-key="withdraw-42"]').waitFor({ state: 'visible', timeout: 5000 });
+  await page.locator('[data-focus-key="withdraw-42"]').click();
+  await page.waitForFunction(() => document.querySelectorAll('#queued-list .queued-item').length === 0, null, { timeout: 10000 });
+  const promptVal = await page.locator('#prompt').inputValue();
+  assert.equal(promptVal, 'queued follow-up text');
+  assert.deepEqual(withdrawn, ['/api/sessions/s1/messages/42/withdraw']);
+
   assert.deepEqual(errors, []);
   await page.close();
 } finally {

@@ -9,6 +9,7 @@ import { basename, button, byId, compact, h, richText, short } from './elements.
 import { icon } from './icons.js';
 import { createTicket, rememberRule } from './flows.js';
 import { currentModelLabel } from './model-select.js';
+import { growPrompt } from '../app.js';
 
 const rendered = new Set<string>();
 
@@ -137,12 +138,22 @@ export function renderChat(api: Api, act: Actions): void {
   const visibleMessages = S.messages.filter(m => !(m.queued && m.source === 'user'));
   const tray = byId<HTMLDetailsElement>('queued-tray');
   tray.hidden = queued.length === 0;
-  if (queued.length) {
+  if (queued.length && s) {
     byId('queued-count').textContent = String(queued.length);
     byId('queued-list').replaceChildren(...queued.map((m, idx) =>
       h('li', { class: 'queued-item' },
         h('span', { class: 'queued-text', text: m.text }),
-        h('span', { class: 'queued-pill', text: '#' + (idx + 1) }))));
+        h('span', { class: 'queued-pill', text: '#' + (idx + 1) }),
+        button(t('conversation.withdraw'), () => {
+          void api.withdrawMessage(s.id, m.id).then(async ({ text }) => {
+            await act.refresh();
+            const composer = byId<HTMLTextAreaElement>('prompt');
+            composer.value = text;
+            composer.focus();
+            growPrompt();
+            act.tell(t('conversation.withdrawn'), 'info');
+          }).catch(act.problem);
+        }, 'btn-ghost queued-withdraw', { 'data-focus-key': 'withdraw-' + m.id }))));
   } else {
     byId('queued-list').replaceChildren();
   }

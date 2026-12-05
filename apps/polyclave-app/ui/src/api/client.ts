@@ -57,6 +57,8 @@ export function api(connection: () => Connection | null) {
     switchProfile: (id: string, profile_id: string, model: string) => call<{ updated: boolean }>(s(id) + '/profile', { profile_id, model }),
     messages: (id: string) => call<HubMessage[]>(s(id) + '/messages'),
     send: (id: string, text: string) => call<HubMessage>(s(id) + '/messages', { request_id: crypto.randomUUID(), text }),
+    withdrawMessage: (id: string, messageId: number) =>
+      call<{ text: string }>(s(id) + '/messages/' + enc(String(messageId)) + '/withdraw', {}),
     cancelTurn: (id: string) => call<{ accepted: boolean }>(s(id) + '/cancel', {}),
     tickets: () => call<TicketIntent[]>('/api/tickets'),
     closeTicket: (id: string, status: 'done' | 'cancelled') => call<TicketIntent>('/api/tickets/' + encodeURIComponent(id) + '/close', { status }),
