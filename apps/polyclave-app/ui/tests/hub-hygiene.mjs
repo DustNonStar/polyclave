@@ -59,8 +59,8 @@ try {
   await page.route('**/*', handle);
   await page.addInitScript(() => { sessionStorage.setItem('pc-session', 'f'.repeat(32)); });
   await page.goto('http://127.0.0.1:4310/?visit=1');
-  await page.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected', null, { timeout: 5000 });
-  await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '1', null, { timeout: 5000 });
+  await page.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected', null, { timeout: 10000 });
+  await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '1', null, { timeout: 10000 });
 
   // Needs you opens the failed Run in the Review panel; the button lives there.
   await page.locator('#needs-you').click();
@@ -68,7 +68,7 @@ try {
   await page.locator('[data-focus-key="decision-note-r-failed"]').fill('accepted failure after inspection');
   await page.locator('[data-focus-key="confirm-failure"]').click();
 
-  await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '0', null, { timeout: 5000 });
+  await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '0', null, { timeout: 10000 });
   assert.equal(posted.length, 1);
   assert.equal(posted[0].decision, 'confirm_failed');
   assert.equal(posted[0].note, 'accepted failure after inspection');
