@@ -2092,6 +2092,14 @@ for line in sys.stdin:
         }
     }
 
+    /// Windows starts `python3` slowly (often most of a second), so every window
+    /// in these three tests is scaled there. The ratios, and therefore what each
+    /// test proves, are unchanged.
+    const CLI_TIMING_SCALE: u64 = if cfg!(windows) { 15 } else { 1 };
+    fn scaled(millis: u64) -> Duration {
+        Duration::from_millis(millis * CLI_TIMING_SCALE)
+    }
+
     #[test]
     fn streaming_cli_beyond_idle_budget_completes() {
         let script = r#"
@@ -2104,8 +2112,8 @@ for i in range(12):
         let (mut child, _stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let budgets = TurnBudgets {
-            idle: Duration::from_millis(200),
-            max: Duration::from_secs(5),
+            idle: scaled(200),
+            max: scaled(5_000),
         };
         let mut lines = Vec::new();
         let res = collect_cli_lines(&receive, &stop, budgets, |line| {
@@ -2129,8 +2137,8 @@ sys.stdin.read()
         let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let budgets = TurnBudgets {
-            idle: Duration::from_millis(150),
-            max: Duration::from_secs(5),
+            idle: scaled(150),
+            max: scaled(5_000),
         };
         let started = Instant::now();
         let mut lines = Vec::new();
@@ -2144,12 +2152,15 @@ sys.stdin.read()
         let _ = child.wait();
         assert_eq!(lines, vec!["first-line"]);
         assert!(
-            matches!(err, Error::TurnTimeout { idle: true, budget } if budget == Duration::from_millis(150)),
+            matches!(err, Error::TurnTimeout { idle: true, budget } if budget == scaled(150)),
             "expected idle timeout, got {err:?}"
         );
-        assert_eq!(err.to_string(), "Hub turn idle for 150 ms");
+        assert_eq!(
+            err.to_string(),
+            format!("Hub turn idle for {} ms", scaled(150).as_millis())
+        );
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < scaled(2_000),
             "should fail near idle budget, took {elapsed:?}"
         );
     }
@@ -2170,8 +2181,8 @@ while not select.select([sys.stdin], [], [], 0.04)[0]:
         let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let budgets = TurnBudgets {
-            idle: Duration::from_millis(200),
-            max: Duration::from_millis(450),
+            idle: scaled(200),
+            max: scaled(450),
         };
         let started = Instant::now();
         let mut count = 0usize;
@@ -2185,12 +2196,15 @@ while not select.select([sys.stdin], [], [], 0.04)[0]:
         let _ = child.wait();
         assert!(count > 0, "should have received lines before max ceiling");
         assert!(
-            matches!(err, Error::TurnTimeout { idle: false, budget } if budget == Duration::from_millis(450)),
+            matches!(err, Error::TurnTimeout { idle: false, budget } if budget == scaled(450)),
             "expected max ceiling timeout, got {err:?}"
         );
-        assert_eq!(err.to_string(), "Hub turn exceeded 450 ms");
+        assert_eq!(
+            err.to_string(),
+            format!("Hub turn exceeded {} ms", scaled(450).as_millis())
+        );
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < scaled(2_000),
             "should fail near max ceiling, took {elapsed:?}"
         );
     }
