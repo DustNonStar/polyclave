@@ -436,12 +436,18 @@ impl TurnRunner {
                 }
             }
         }
+        let mut env = command.env;
+        #[cfg(unix)]
+        env.push((
+            std::ffi::OsString::from(polyclave_os::TURN_SCOPE_ENV),
+            std::ffi::OsString::from(polyclave_adapters::new_turn_scope()),
+        ));
         let spec = SpawnSpec {
             supervisor: self.supervisor.clone(),
             worker: command.executable,
             args: command.args,
             cwd: command.cwd,
-            env: command.env,
+            env,
             released: self.marker(turn),
         };
         let mut wrapper = match spawn_supervised(&spec) {
@@ -465,13 +471,16 @@ impl TurnRunner {
                 &load_turn(db, turn)?,
             )
         });
-        if authorized.is_err() || cancel.load(Ordering::Acquire) {
+        if authorized.is_err() {
             wrapper.kill_and_wait();
-            return if authorized.is_err() {
-                Exit::error("could not authorize supervisor")
-            } else {
-                Exit::cancelled()
-            };
+            return Exit::error("could not authorize supervisor");
+        }
+        if cancel.load(Ordering::Acquire) {
+            let _ = wrapper.cancel();
+            if wrapper.wait().is_err() {
+                wrapper.kill_and_wait();
+            }
+            return Exit::cancelled();
         }
         let stdin_input = prompt.as_bytes();
         if wrapper.go(stdin_input).is_err() {
@@ -546,7 +555,10 @@ impl TurnRunner {
         });
         loop {
             if cancel.load(Ordering::Acquire) {
-                wrapper.kill_and_wait();
+                let _ = wrapper.cancel();
+                if wrapper.wait().is_err() {
+                    wrapper.kill_and_wait();
+                }
                 return Exit::cancelled();
             }
             match receiver.recv_timeout(Duration::from_millis(15)) {

@@ -25,7 +25,11 @@ fn worker(args: &[OsString]) -> i32 {
         let k = k.to_string_lossy().to_ascii_uppercase();
         k == "GH_TOKEN"
             || k == "GITHUB_TOKEN"
-            || (k.starts_with("POLYCLAVE_") && k != "POLYCLAVE_MCP_TOKEN")
+            // POLYCLAVE_TURN_SCOPE is an internal turn marker, carries no credential,
+            // and is set on every process of one turn so the host can kill a setsid again.
+            || (k.starts_with("POLYCLAVE_")
+                && k != "POLYCLAVE_MCP_TOKEN"
+                && k != "POLYCLAVE_TURN_SCOPE")
     }) {
         return 30;
     }

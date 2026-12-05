@@ -487,6 +487,11 @@ impl SupervisedCli {
                 .map_err(|_| Error::NotStarted)?;
         }
         let mut env = polyclave_adapters::base_environment();
+        #[cfg(unix)]
+        env.push((
+            polyclave_os::TURN_SCOPE_ENV.into(),
+            polyclave_adapters::new_turn_scope().into(),
+        ));
         let mut secrets = vec![claim.turn_credential().to_owned()];
         match self.vendor {
             Vendor::Codex => {
@@ -614,16 +619,21 @@ impl SupervisedCli {
         let child = polyclave_os::spawn_supervised(&spec).map_err(|_| Error::NotStarted)?;
         let mut child = ChildGuard(Some(child));
         let identity = child.get_mut()?.identity().clone();
-        self.store
+        if self
+            .store
             .hub_authorize(claim.id, Some((identity.pid, identity.started_at)))
-            .map_err(|_| Error::NotStarted)?;
+            .is_err()
+        {
+            child.kill_and_wait();
+            return Err(Error::NotStarted);
+        }
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::CancelledBeforeStart);
         }
-        child
-            .get_mut()?
-            .go(prompt_text.as_bytes())
-            .map_err(|_| Error::Transport)?;
+        if child.get_mut()?.go(prompt_text.as_bytes()).is_err() {
+            child.kill_and_wait();
+            return Err(Error::Transport);
+        }
         let stderr_handle = child.get_mut()?.take_stderr().map(|mut stderr| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -649,9 +659,14 @@ impl SupervisedCli {
             }
         });
         let mut collector = CliOutputCollector::new(self.vendor);
-        collect_cli_lines(&receive, &self.stop, budgets, |line| {
+        if let Err(err) = collect_cli_lines(&receive, &self.stop, budgets, |line| {
             collector.push_line(line, &secrets, &self.store, claim, &events)
-        })?;
+        }) {
+            if !matches!(err, Error::Cancelled) {
+                child.kill_and_wait();
+            }
+            return Err(err);
+        }
         drop(cleanup);
         let status = child.wait().map_err(|_| Error::Transport)?;
         let stderr_text = stderr_handle
@@ -992,11 +1007,19 @@ impl ChildGuard {
             .ok_or_else(|| std::io::Error::other("missing child"))?;
         child.wait()
     }
+    fn kill_and_wait(mut self) {
+        if let Some(mut child) = self.0.take() {
+            child.kill_and_wait();
+        }
+    }
 }
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            child.kill_and_wait();
+            let _ = child.cancel();
+            if child.wait().is_err() {
+                child.kill_and_wait();
+            }
         }
     }
 }

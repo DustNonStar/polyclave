@@ -443,11 +443,6 @@ pub fn base_environment() -> Vec<(OsString, OsString)> {
         .collect();
     env.push((OsString::from("PATH"), polyclave_os::augmented_path_env()));
     env.push((OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")));
-    #[cfg(unix)]
-    env.push((
-        OsString::from(polyclave_os::TURN_SCOPE_ENV),
-        OsString::from(new_turn_scope()),
-    ));
     env
 }
 

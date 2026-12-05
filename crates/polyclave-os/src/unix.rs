@@ -415,84 +415,105 @@ pub(crate) fn finish_parent_guard() -> io::Result<()> {
 }
 
 fn group_members(group: i32) -> io::Result<Vec<i32>> {
-    let command = if Path::new("/bin/ps").is_file() {
-        "/bin/ps"
-    } else if Path::new("/usr/bin/ps").is_file() {
-        "/usr/bin/ps"
-    } else {
-        "ps"
-    };
-    let output = Command::new(command)
-        .env("LC_ALL", "C")
-        .process_group(0)
-        .args(["-ax", "-o", "pid=", "-o", "pgid=", "-o", "stat="])
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other("process group query failed"));
+    #[cfg(target_os = "macos")]
+    {
+        Ok(list_macos_processes()
+            .into_iter()
+            .filter(|info| info.pbi_pgid as i32 == group)
+            .map(|info| info.pbi_pid as i32)
+            .collect())
     }
-    let ours = std::process::id() as i32;
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut values = line.split_whitespace();
-            let pid = values.next()?.parse().ok()?;
-            let pgid = values.next()?.parse::<i32>().ok()?;
-            let status = values.next()?;
-            (pid != ours && pgid == group && !status.starts_with('Z')).then_some(pid)
-        })
-        .collect())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let command = if Path::new("/bin/ps").is_file() {
+            "/bin/ps"
+        } else if Path::new("/usr/bin/ps").is_file() {
+            "/usr/bin/ps"
+        } else {
+            "ps"
+        };
+        let output = Command::new(command)
+            .env("LC_ALL", "C")
+            .process_group(0)
+            .args(["-ax", "-o", "pid=", "-o", "pgid=", "-o", "stat="])
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("process group query failed"));
+        }
+        let ours = std::process::id() as i32;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut values = line.split_whitespace();
+                let pid = values.next()?.parse().ok()?;
+                let pgid = values.next()?.parse::<i32>().ok()?;
+                let status = values.next()?;
+                (pid != ours && pgid == group && !status.starts_with('Z')).then_some(pid)
+            })
+            .collect())
+    }
 }
 
 const MAX_ENV_INSPECT_BYTES: usize = 4 * 1024 * 1024;
 
+#[cfg(target_os = "macos")]
+fn list_macos_processes() -> Vec<libc::proc_bsdinfo> {
+    const PROC_ALL_PIDS: u32 = 1;
+    let self_pid = std::process::id() as i32;
+    let bytes = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    let capacity = (bytes as usize / std::mem::size_of::<i32>()).saturating_add(64);
+    let mut pids = vec![0i32; capacity];
+    let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as i32;
+    let read_bytes =
+        unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr().cast(), buf_bytes) };
+    if read_bytes <= 0 {
+        return Vec::new();
+    }
+    let count = (read_bytes as usize / std::mem::size_of::<i32>()).min(pids.len());
+    let mut out = Vec::with_capacity(count);
+    for &pid in &pids[..count] {
+        if pid <= 1 || pid == self_pid {
+            continue;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let info_len = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                info_len,
+            )
+        };
+        if got != info_len {
+            continue;
+        }
+        let info = unsafe { info.assume_init() };
+        if info.pbi_status == 5 {
+            continue;
+        }
+        out.push(info);
+    }
+    out
+}
+
 fn list_same_uid_processes() -> Vec<(i32, i32)> {
     let my_uid = unsafe { libc::getuid() };
-    let self_pid = std::process::id() as i32;
     #[cfg(target_os = "macos")]
     {
-        const PROC_ALL_PIDS: u32 = 1;
-        let bytes = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
-        if bytes <= 0 {
-            return Vec::new();
-        }
-        let capacity = (bytes as usize / std::mem::size_of::<i32>()).saturating_add(64);
-        let mut pids = vec![0i32; capacity];
-        let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as i32;
-        let read_bytes =
-            unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, pids.as_mut_ptr().cast(), buf_bytes) };
-        if read_bytes <= 0 {
-            return Vec::new();
-        }
-        let count = (read_bytes as usize / std::mem::size_of::<i32>()).min(pids.len());
-        let mut out = Vec::with_capacity(count);
-        for &pid in &pids[..count] {
-            if pid <= 1 || pid == self_pid {
-                continue;
-            }
-            let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-            let info_len = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-            let got = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    libc::PROC_PIDTBSDINFO,
-                    0,
-                    info.as_mut_ptr().cast(),
-                    info_len,
-                )
-            };
-            if got != info_len {
-                continue;
-            }
-            let info = unsafe { info.assume_init() };
-            if info.pbi_status == 5 || info.pbi_uid != my_uid {
-                continue;
-            }
-            out.push((pid, info.pbi_ppid as i32));
-        }
-        out
+        list_macos_processes()
+            .into_iter()
+            .filter(|info| info.pbi_uid == my_uid)
+            .map(|info| (info.pbi_pid as i32, info.pbi_ppid as i32))
+            .collect()
     }
     #[cfg(target_os = "linux")]
     {
+        let self_pid = std::process::id() as i32;
         use std::os::unix::fs::MetadataExt;
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
