@@ -2092,12 +2092,34 @@ for line in sys.stdin:
         }
     }
 
-    /// Windows starts `python3` slowly (often most of a second), so every window
-    /// in these three tests is scaled there. The ratios, and therefore what each
-    /// test proves, are unchanged.
-    const CLI_TIMING_SCALE: u64 = if cfg!(windows) { 15 } else { 1 };
+    /// Windows starts `python3` slowly (often seconds), and a budget that starts
+    /// when the process is spawned would be spent before its first line. So the
+    /// tests wait for the fake CLI's first line — an event, per `AGENTS.md` rule 4 —
+    /// and only then start the clocks. The windows stay scaled on Windows because
+    /// a line can still take a while to arrive between writes.
+    const CLI_TIMING_SCALE: u64 = if cfg!(windows) { 5 } else { 1 };
     fn scaled(millis: u64) -> Duration {
         Duration::from_millis(millis * CLI_TIMING_SCALE)
+    }
+
+    /// Reads lines until one arrives, so a test's budgets start from the fake CLI's
+    /// first output rather than from `fork`.
+    fn wait_for_first_line(receive: &std::sync::mpsc::Receiver<Result<String>>) -> String {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "the fake CLI never printed a line"
+            );
+            match receive.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(line)) => return line,
+                Ok(Err(err)) => panic!("the fake CLI failed before its first line: {err:?}"),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("the fake CLI exited before its first line")
+                }
+            }
+        }
     }
 
     #[test]
@@ -2111,11 +2133,11 @@ for i in range(12):
 "#;
         let (mut child, _stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut lines = vec![wait_for_first_line(&receive).trim_end().to_owned()];
         let budgets = TurnBudgets {
             idle: scaled(200),
             max: scaled(5_000),
         };
-        let mut lines = Vec::new();
         let res = collect_cli_lines(&receive, &stop, budgets, |line| {
             lines.push(line.trim_end().to_owned());
             Ok(())
@@ -2136,12 +2158,12 @@ sys.stdin.read()
 "#;
         let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut lines = vec![wait_for_first_line(&receive).trim_end().to_owned()];
         let budgets = TurnBudgets {
             idle: scaled(150),
             max: scaled(5_000),
         };
         let started = Instant::now();
-        let mut lines = Vec::new();
         let err = collect_cli_lines(&receive, &stop, budgets, |line| {
             lines.push(line.trim_end().to_owned());
             Ok(())
@@ -2183,12 +2205,13 @@ while True:
 "#;
         let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
+        let _first = wait_for_first_line(&receive);
         let budgets = TurnBudgets {
             idle: scaled(200),
             max: scaled(450),
         };
         let started = Instant::now();
-        let mut count = 0usize;
+        let mut count = 1usize;
         let err = collect_cli_lines(&receive, &stop, budgets, |_| {
             count += 1;
             Ok(())
