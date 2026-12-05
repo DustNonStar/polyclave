@@ -94,6 +94,58 @@ async fn hidden_projects_refuse_paths_that_cannot_match() {
 }
 
 #[tokio::test]
+async fn hidden_projects_put_succeeds_from_a_desktop_origin() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let path = "/api/settings/hidden-projects";
+    let repo_dir = std::env::temp_dir().join("polyclave-hidden-desktop");
+    let repo_str = repo_dir.to_str().unwrap();
+
+    let preflight = Request::options(path)
+        .header("host", "127.0.0.1:4310")
+        .header("origin", "tauri://localhost")
+        .header("access-control-request-method", "PUT")
+        .header(
+            "access-control-request-headers",
+            "authorization, content-type",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let preflight_resp = app.clone().oneshot(preflight).await.unwrap();
+    assert_eq!(preflight_resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+    let allow_methods = preflight_resp
+        .headers()
+        .get("access-control-allow-methods")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(allow_methods.split(',').any(|m| m.trim() == "PUT"));
+
+    let put_req = Request::put(path)
+        .header("host", "127.0.0.1:4310")
+        .header("origin", "tauri://localhost")
+        .header("authorization", "Bearer test-only")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"repo_cwd": repo_str, "hidden": true}).to_string(),
+        ))
+        .unwrap();
+    let put_resp = app.clone().oneshot(put_req).await.unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body, json!([repo_str]));
+
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn manual_ticket_close_refuses_missing_and_closed_tickets() {
     let (_dir, hub, _rx) = test_hub().await;
     insert_ticket(&hub.store, "close-me", "hub", "repo", 1, "active");

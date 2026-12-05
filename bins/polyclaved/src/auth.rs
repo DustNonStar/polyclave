@@ -111,7 +111,7 @@ pub async fn require(State(auth): State<LocalAuth>, mut request: Request, next: 
         && headers
             .get("access-control-request-method")
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|m| matches!(m, "GET" | "POST" | "DELETE"));
+            .is_some_and(|m| matches!(m, "GET" | "POST" | "PUT" | "DELETE"));
     if !preflight {
         let key = headers
             .get(header::AUTHORIZATION)
@@ -202,11 +202,90 @@ fn cors(response: &mut Response, origin: Option<HeaderValue>) {
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            HeaderValue::from_static("GET, POST, DELETE"),
+            HeaderValue::from_static("GET, POST, PUT, DELETE"),
         );
         headers.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
             HeaderValue::from_static("Authorization, Content-Type, Last-Event-ID"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, middleware, routing::any, Router};
+    use tower::ServiceExt;
+
+    fn test_app() -> Router {
+        Router::new()
+            .route(
+                "/api/settings/hidden-projects",
+                any(|| async { StatusCode::OK }),
+            )
+            .layer(middleware::from_fn_with_state(
+                LocalAuth::new("test-only".into(), 4310),
+                require,
+            ))
+    }
+
+    #[tokio::test]
+    async fn preflight_allows_put_for_a_desktop_origin() {
+        let app = test_app();
+
+        let put_preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/settings/hidden-projects")
+            .header(header::HOST, "127.0.0.1:4310")
+            .header(header::ORIGIN, "tauri://localhost")
+            .header("access-control-request-method", "PUT")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(put_preflight).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("tauri://localhost")
+        );
+        let allow_methods = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            allow_methods.split(',').any(|m| m.trim() == "PUT"),
+            "expected PUT in access-control-allow-methods, got {allow_methods:?}"
+        );
+
+        let patch_preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/api/settings/hidden-projects")
+            .header(header::HOST, "127.0.0.1:4310")
+            .header(header::ORIGIN, "tauri://localhost")
+            .header("access-control-request-method", "PATCH")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(patch_preflight).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let allow_methods = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            !allow_methods.split(',').any(|m| m.trim() == "PATCH"),
+            "unexpected PATCH in access-control-allow-methods: {allow_methods:?}"
         );
     }
 }
