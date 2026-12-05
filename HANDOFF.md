@@ -2766,6 +2766,7 @@ Commits:
 - `18b689f` `docs(review): sidebar cleanup review (agy gemini-4-hydrogen-medium)` (Run `r90e4343a`)
 - `be710a8` `fix(ui): refresh the review panel when a project is hidden and cover review nits` (Run `rc4f84efd`)
 - `f2c2b64` `docs(review): sidebar cleanup round 2 review (agy gemini-4-hydrogen-medium)` (Run `r7e05c9ee`)
+- `9c5694f` `test(daemon): make the hidden-project route test absolute on Windows` (Run `rc885e08d`)
 
 Summary:
 - **Unique labels.** `uniqueProjectLabels` (`apps/polyclave-app/ui/src/state/store.ts`) widens only the groups whose basename collides, one segment at a time (`p0b3-bash/repo`), falls back to the full path when a group is still ambiguous at the root, and splits on both `/` and `\`. Every project head keeps the full `repo_cwd` in `title` (`views/sidebar.ts`).
@@ -2778,7 +2779,7 @@ Tests:
 - New coverage: `hidden_projects_round_trip`, `hidden_projects_survive_reopen`, `hiding_a_project_keeps_its_sessions_and_runs` (store), `hidden_projects_round_trip_route`, `hidden_projects_refuse_paths_that_cannot_match` (daemon), `tests/sidebar-cleanup.mjs` (labels, collapse, exact `PUT` bodies, Settings restore, an orphan hidden path, a three-segment and a backslash collision, an older daemon answering `404`, 1440 and 375) and `tests/attention-count.mjs` (one fixture per count rule, hidden-project exclusion for Runs, gates and councils, 1440 and 375).
 - No existing test was changed.
 - Review: round 1 by `agy` / `gemini-4-hydrogen-medium` (`docs/superpowers/reviews/2026-12-04-sidebar-cleanup/r1-agy-gemini-4-hydrogen-medium.md`) was **APPROVE WITH NITS** (one medium: `hideProject` left the Review badges stale; three nits); all four fixed in `be710a8`. Round 2 (`r2-agy-gemini-4-hydrogen-medium.md`) was **APPROVE** with no new findings.
-- Native macOS and Windows CI on this branch: see the check run for this commit on GitHub (the workflow runs on every `dot/**` push).
+- Native CI: the first run on this branch (`47463218277`) passed `macos-latest` and failed `windows-latest` on `hub_api::tests::hidden_projects_round_trip_route` — the fixture used `/tmp/one`, which is not an absolute path on Windows, so the route correctly answered `400`. Fixed test-only in `9c5694f` with `std::env::temp_dir()`; the host re-ran `cargo test --locked -p polyclaved hidden_projects` (2 passed) and the branch was pushed again. The result of the second run is recorded below.
 
 Hand check (isolated daemon on port 4401, a copy of the local ledger with every path under `/tmp/polyclave-hc/sidebar-cleanup/fixtures/` and every private repository slug neutralised to `org/repo`; numbers in `handcheck/sidebar-cleanup/measurements.md`):
 - `handcheck/sidebar-cleanup/item1-desktop-labels.jpg` (1440×900): four projects labelled `p0b3-bash/repo`, `p0b3-gh/repo`, `p0b4-free/repo`, `polyclave`, PROJECTS `4`, Needs you `23`, no label overflowing.
@@ -2801,7 +2802,7 @@ Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
 
 Not done:
 - Not merged: `main` is untouched; this is a request for the merge reviewer.
-- The two-step CI record: this commit is pushed first, then its check result is appended in a follow-up docs commit.
+- The CI record is appended in a follow-up docs commit rather than amending this one, so no pushed commit is rewritten.
 - Stale-item cleanup is deliberately untouched and waits for the user's yes: nothing has been resolved, archived or approved. What the lead would do after the merge, on the user's word:
   - resolve as superseded (Batch 6B merged) the six `needs_review` Runs from 2026-12-02: `reac65828`, `rf422ab17`, `r87f2c2a6`, `r5b965c0c`, `rbb3d4b4a`, `rf59f4710`;
   - leave the two sandbox PR gates awaiting approval exactly as they are — `NONXIO/polyclave-free-plan-sandbox#3` (`g6f470abe`, dsh reviewer check) and `#4` (`g318c9d22`, agy reviewer check) — and only close those two PRs on GitHub if the user asks.
