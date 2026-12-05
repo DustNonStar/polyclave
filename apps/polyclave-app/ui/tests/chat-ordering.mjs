@@ -126,7 +126,7 @@ try {
         null,
         { timeout: 5000 },
       );
-      await page.locator('[data-focus-key="ov-sfixture"]').click();
+      // The page selects the only Hub session on load; no click needed.
       await page.waitForFunction(
         () => document.querySelectorAll('#history > article').length === 5,
         null,
