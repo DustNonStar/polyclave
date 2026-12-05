@@ -85,10 +85,20 @@ export const hiddenProject = (repo: string): boolean => S.hiddenProjects.include
 export const visibleHubSessions = (): SessionDto[] => hubSessions().filter(s => !hiddenProject(s.repo_cwd));
 export const sessionRuns = (id: string | null = S.selected): RunDto[] => S.runs.filter(r => (id ? r.hub_session_id === id : true));
 export const visibleRuns = (): RunDto[] => (S.global ? S.runs : sessionRuns());
-export const needsReview = (): RunDto[] => S.runs.filter(r => r.status === 'needs_review' || r.status === 'failed');
-export const awaitingCouncils = (): CouncilDto[] => S.councils.filter(c => c.status === 'awaiting_user');
+export const needsReview = (): RunDto[] => S.runs.filter(r =>
+  !hiddenProject(r.repo_cwd) && (r.status === 'needs_review' || (r.status === 'failed' && !r.resolution)),
+);
+export const awaitingCouncils = (): CouncilDto[] => S.councils.filter(c =>
+  !hiddenProject(c.repo_cwd) && c.status === 'awaiting_user',
+);
 export const attentionPrGates = (): PrGateDto[] => S.prGates.filter(
-  g => g.status === 'awaiting_human_approval' || g.status === 'scope_violation' || g.status === 'escalated' || g.status === 'failed',
+  g => {
+    const run = S.runs.find(r => r.id === g.run_id);
+    if (run && hiddenProject(run.repo_cwd)) return false;
+    return g.status === 'awaiting_human_approval' || g.status === 'scope_violation' || g.status === 'escalated' ||
+      (g.status === 'failed' && !S.prGates.some(other => other.run_id === g.run_id && other.status === 'merged' &&
+        Date.parse(other.updated_at) > Date.parse(g.updated_at)));
+  },
 );
 export const totalNeedsCount = (): number => needsReview().length + awaitingCouncils().length + attentionPrGates().length;
 export const activeRunDto = (): RunDto | undefined =>
