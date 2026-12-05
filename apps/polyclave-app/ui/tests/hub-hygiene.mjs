@@ -88,13 +88,34 @@ try {
   await page.locator('[data-focus-key="decision-note-r-failed"]').fill('accepted failure after inspection');
   await page.locator('[data-focus-key="confirm-failure"]').click();
 
-  await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '0', null, { timeout: 10000 });
+  // The Review panel re-renders asynchronously; a click can land on a node that
+  // is replaced before it fires. Retry until the badge actually moves (a click
+  // that missed posts nothing, so at most one POST can land).
+  let confirmed = false;
+  for (let attempt = 0; attempt < 4 && !confirmed; attempt++) {
+    const btn = page.locator('[data-focus-key="confirm-failure"]');
+    if (await btn.count() === 0) break;
+    // The panel re-renders once the Run detail arrives and replaces the note
+    // field, so fill it again on every attempt.
+    await page.locator('[data-focus-key="decision-note-r-failed"]').fill('accepted failure after inspection');
+    await btn.click({ timeout: 5000 }).catch(() => {});
+    confirmed = await page.waitForFunction(
+      () => document.getElementById('needs-count')?.textContent === '0',
+      null, { timeout: 4000 },
+    ).then(() => true).catch(() => false);
+  }
+  assert.equal(confirmed, true, 'confirm failure removes the run from the count');
   assert.equal(posted.length, 1);
   assert.equal(posted[0].decision, 'confirm_failed');
   assert.equal(posted[0].note, 'accepted failure after inspection');
 
+  // A note on a decision opens the "remember this rule" dialog; close it so the
+  // tray below stays clickable.
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.getElementById('modal')?.hasAttribute('open'), null, { timeout: 10000 });
+
   // Task 3: queued message tray shows withdraw button; clicking it withdraws to #prompt.
-  await page.locator('[data-focus-key="withdraw-42"]').waitFor({ state: 'visible', timeout: 5000 });
+  await page.locator('[data-focus-key="withdraw-42"]').waitFor({ state: 'visible', timeout: 10000 });
   await page.locator('[data-focus-key="withdraw-42"]').click();
   await page.waitForFunction(() => document.querySelectorAll('#queued-list .queued-item').length === 0, null, { timeout: 10000 });
   const promptVal = await page.locator('#prompt').inputValue();

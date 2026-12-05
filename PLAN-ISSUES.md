@@ -1207,3 +1207,7 @@ Recorded now, **not started**: it runs after `hub-hygiene` and before batch 9, o
 5. **Bug: another session's live turn leaks into the middle column.** Sitting in `p0b3 bash check`, the user saw `polyclave` Hub's "thinking" text. Expected: live turn text is filtered by `hub_session_id`, and a background session's activity never renders in the selected session's stream.
 
 Open question for the user when it starts: whether the inline tag is written by the Hub in its reply (a mention the UI parses) or attached by the host to the message that dispatched the Run. Recommendation: the host attaches it (it knows the Run id), and the UI renders any `@<run id>` found in text as the same tag so the Hub can refer to a task too.
+
+## [detail, open] A decision note is lost when the Review panel re-renders
+
+`apps/polyclave-app/ui/src/views/inspector.ts` builds the decision note as a plain `areaField`, and `renderInspector` re-renders after the Run detail arrives (and on every sync). Text typed in that field before the second render is wiped, so a decision can arrive with an empty note — the UI then refuses it with its own hint and the person has to type again. The browser test `tests/hub-hygiene.mjs` now refills the note on each attempt to stay stable, which is the symptom, not the fix. Fix: keep the note per run in module state (as `confirmAccept` already does), or give the field a `data-field` key that `withFocusPreserved` restores. Small; schedule with the hub chat layout or the next UI task.
