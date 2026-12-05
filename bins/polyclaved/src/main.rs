@@ -151,6 +151,20 @@ pub(crate) fn local_auth_path(state: &Path) -> PathBuf {
     state.join("local-auth.token")
 }
 
+fn startup_line(port: u16, token_path: &Path) -> String {
+    format!("http://127.0.0.1:{port}/ (token: {})", token_path.display())
+}
+
+fn startup_lines(port: u16, token_path: &Path, print_token: Option<&str>) -> Vec<String> {
+    match print_token {
+        Some(token) => vec![
+            format!("http://127.0.0.1:{port}/#token={token}"),
+            "Warning: POLYCLAVE_PRINT_TOKEN=1 printed the auth token to the log; this switch is for development only.".to_string(),
+        ],
+        None => vec![startup_line(port, token_path)],
+    }
+}
+
 async fn serve_startup_tail(
     api: tokio::net::TcpListener,
     state: &Path,
@@ -164,7 +178,10 @@ async fn serve_startup_tail(
     remove_if_present(&token_file)?;
     write_private_file(&token_file, token.as_bytes())?;
     let app = make_app(token.clone(), port);
-    println!("http://127.0.0.1:{port}/#token={token}");
+    let print_token = std::env::var("POLYCLAVE_PRINT_TOKEN").as_deref() == Ok("1");
+    for line in startup_lines(port, &token_file, print_token.then_some(token.as_str())) {
+        println!("{line}");
+    }
     tokio::spawn(observer_start);
     let result = axum::serve(api, app).with_graceful_shutdown(shutdown).await;
     let _ = remove_if_present(&token_file);
@@ -237,5 +254,57 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has_32_hex_run(s: &str) -> bool {
+        let mut run = 0usize;
+        for b in s.bytes() {
+            if b.is_ascii_hexdigit() {
+                run += 1;
+                if run >= 32 {
+                    return true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn startup_line_has_no_token_by_default() {
+        let token_path = Path::new("/tmp/polyclave-test/local-auth.token");
+        let line = startup_line(4310, token_path);
+        assert!(line.contains("4310"), "expected port in {line:?}");
+        assert!(
+            line.contains(&token_path.display().to_string()),
+            "expected token path in {line:?}"
+        );
+        assert!(!has_32_hex_run(&line), "unexpected 32-hex run in {line:?}");
+        assert_eq!(startup_lines(4310, token_path, None), vec![line]);
+    }
+
+    #[test]
+    fn startup_line_prints_the_token_only_on_request() {
+        let token_path = Path::new("/tmp/polyclave-test/local-auth.token");
+        let token = "0123456789abcdef0123456789abcdef";
+        let lines = startup_lines(4310, token_path, Some(token));
+        assert_eq!(lines.len(), 2, "expected URL line + one warning: {lines:?}");
+        assert!(
+            lines[0].contains(&format!("#token={token}")),
+            "expected #token= in {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("log") && lines[1].contains("development only"),
+            "expected development-only log warning in {:?}",
+            lines[1]
+        );
+        assert!(!has_32_hex_run(&lines[1]));
     }
 }
