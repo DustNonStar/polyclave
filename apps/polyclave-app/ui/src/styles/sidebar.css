@@ -23,16 +23,24 @@
 
 .project-tree { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 8px 12px; }
 .project { margin-bottom: 4px; }
+.project-row { display: flex; align-items: center; min-width: 0; }
 .project-head {
+  flex: 1; min-width: 0;
   width: 100%; justify-content: flex-start; gap: 7px; min-height: 32px; padding: 0 8px;
   border: 0; background: transparent; border-radius: var(--r-sm); font-weight: 600; color: var(--ink);
 }
 .project-head:hover { background: var(--chip); }
 .project-head .chev { transition: transform .18s var(--ease-snappy); color: var(--faint); }
 .project-head[aria-expanded="false"] .chev { transform: rotate(-90deg); }
-.project-head .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.project-head .name { flex: 1; min-width: 0; overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.project-hide { flex: none; width: 32px; height: 32px; padding: 6px; border: 0; background: transparent; color: var(--faint); opacity: .55; border-radius: var(--r-sm); }
+.project-row:hover .project-hide, .project-hide:focus-visible { opacity: 1; background: var(--chip); }
+.project-hide:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.project-setting { display: grid; gap: 6px; min-width: 0; padding: 12px 0; border-bottom: 1px solid var(--line-soft); }
+.project-setting-path { overflow-wrap: anywhere; }
+.project-setting button { justify-self: start; }
 .project-body { display: grid; gap: 2px; padding: 2px 0 6px 10px; margin-left: 10px; border-left: 1px solid var(--line-soft); }
-.project-head[aria-expanded="false"] + .project-body { display: none; }
+.project-row:has(.project-head[aria-expanded="false"]) + .project-body { display: none; }
 
 .tree-item {
   position: relative; width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 2px 8px;
@@ -58,5 +66,6 @@
 @media (max-width: 859px) {
   .brand { padding: 14px 12px 10px 14px; }
   .nav-row, .tree-item, .project-head { min-height: 44px; }
+  .project-hide { width: 44px; height: 44px; padding: 12px; }
   .project-tree { padding-bottom: 16px; }
 }

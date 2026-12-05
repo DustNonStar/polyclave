@@ -3,7 +3,7 @@ import { t, getLangPref, setLangPref } from '../i18n.js';
 import { native } from '../api/sse.js';
 import type { Api, Profile } from '../api/client.js';
 import type { ClientKind, NotificationChannelKind, RolePresetDto, Vendor, ReasoningEffort, ReviewMode, RepoScmSettingDto } from '../generated/proto.js';
-import { S } from '../state/store.js';
+import { S, hubSessions, hiddenProject, uniqueProjectLabels } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, compact, h } from './elements.js';
 import { openDialog, segmented, textField, selectField } from './dialog.js';
@@ -460,6 +460,28 @@ function repoMergeSection(api: Api): HTMLElement {
   return wrap;
 }
 
+function projectsSection(_api: Api, act: Actions): HTMLElement {
+  const wrap = h('div');
+  const draw = () => {
+    const repos = [...new Set(hubSessions().map(s => s.repo_cwd))];
+    const labels = uniqueProjectLabels(repos);
+    wrap.replaceChildren(h('p', { class: 'field-hint', text: t('settings.projectsHint') }));
+    for (const repo of repos) {
+      const hidden = hiddenProject(repo);
+      const error = h('p', { class: 'field-hint', role: 'alert' });
+      const toggle = button(t(hidden ? 'settings.showProject' : 'settings.hideProject'), () => {
+        toggle.disabled = true;
+        void act.hideProject(repo, !hidden).then(draw).catch(e => { error.textContent = e instanceof Error ? e.message : String(e); toggle.disabled = false; });
+      }, 'btn-ghost', { 'data-project-toggle': '' });
+      wrap.append(h('div', { class: 'project-setting', 'data-repo': repo },
+        h('div', { class: 'card-title', text: labels.get(repo) ?? repo }),
+        h('div', { class: 'mono project-setting-path', title: t('settings.projectPath'), text: repo }),
+        h('span', { text: t(hidden ? 'settings.projectHiddenState' : 'settings.projectVisible') }), toggle, error));
+    }
+  };
+  draw(); return wrap;
+}
+
 export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) => void): void {
   const old = document.querySelector<HTMLElement>('.settings-main');
   const previous = old ? Array.from(old.querySelectorAll<HTMLElement>('section')).map(section => ({
@@ -475,6 +497,7 @@ export function openSettings(api: Api, act: Actions, setTheme: (light: boolean) 
     ['role-presets', t('settings.rolePresets'), () => [rolePresetsSection(api, act)]],
     ['review-mode', t('settings.reviewMode'), () => [reviewPolicySection(api, act, previous.find(state => state.id === 'set-review-mode')?.seats)]],
     ['repo-merge', t('settings.repoMerge'), () => [repoMergeSection(api)]],
+    ['projects', t('settings.projects'), () => [projectsSection(api, act)]],
     ['usage', t('settings.usage'), () => [vendorCards()]],
     ['devices', t('settings.devices'), () => [remoteDevicesSection(api, act)]],
     ['mesh', t('settings.mesh'), () => [meshSection(api, act)]],

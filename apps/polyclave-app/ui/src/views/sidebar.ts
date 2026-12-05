@@ -1,9 +1,9 @@
 import { t } from '../i18n.js';
 // Left navigation: Global Hub, Needs you and the collapsible project tree.
-import { S, hubSessions, runLabel, runTone, totalNeedsCount } from '../state/store.js';
+import { S, hubSessions, visibleHubSessions, uniqueProjectLabels, runLabel, runTone, totalNeedsCount } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { withFocusPreserved } from '../state/focus.js';
-import { basename, byId, h } from './elements.js';
+import { byId, h } from './elements.js';
 import { icon } from './icons.js';
 
 function saveCollapsed(): void {
@@ -25,10 +25,11 @@ export function renderSidebar(act: Actions): void {
 
   const tree = byId('projects');
   const projects = new Map<string, typeof S.sessions>();
-  for (const s of hubSessions()) {
+  for (const s of visibleHubSessions()) {
     const list = projects.get(s.repo_cwd) ?? [];
     list.push(s); projects.set(s.repo_cwd, list);
   }
+  const labels = uniqueProjectLabels([...projects.keys()]);
   byId('project-count').textContent = projects.size ? String(projects.size) : '';
 
   withFocusPreserved(tree, () => {
@@ -48,7 +49,7 @@ export function renderSidebar(act: Actions): void {
           if (S.collapsed.has(repo)) S.collapsed.delete(repo); else S.collapsed.add(repo);
           saveCollapsed(); renderSidebar(act);
         },
-      }, icon('chevronDown', 'ic--sm chev'), h('span', { class: 'name', text: basename(repo) }),
+      }, icon('chevronDown', 'ic--sm chev'), h('span', { class: 'name', text: labels.get(repo) ?? repo }),
         waiting ? h('span', { class: 'badge', text: String(waiting), title: t('sidebar.waiting', { count: waiting }) }) :
           live ? h('span', { class: 'pill-tag', 'data-tone': 'run', text: t('sidebar.running', { count: live }) }) : null);
       const body = h('div', { class: 'project-body' });
@@ -75,7 +76,7 @@ export function renderSidebar(act: Actions): void {
           h('span', { class: 't-sub', text: r.id + ' · ' + r.vendor + (r.model ? ' · ' + r.model : '') })));
         }
       }
-      tree.append(h('section', { class: 'project' }, head, body));
+      tree.append(h('section', { class: 'project' }, h('div', { class: 'project-row' }, head, h('button', { type: 'button', class: 'project-hide', 'data-repo': repo, 'aria-label': t('sidebar.hideProject'), title: t('sidebar.hideProject'), onclick: () => { void act.hideProject(repo, true).catch(() => {}); } }, icon('eyeOff'))), body));
     }
   });
 }

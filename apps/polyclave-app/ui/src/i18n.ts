@@ -1,5 +1,17 @@
 export type Lang = 'en' | 'zh-CN';
 const en = {
+  "sidebar.hideProject": "Hide project",
+  "sidebar.projectHidden": "Project hidden",
+  "settings.projects": "Projects",
+  "settings.projectsHint": "Hide projects from the sidebar; show them here at any time. Sessions and history are kept.",
+  "settings.projectPath": "Project path",
+  "settings.projectVisible": "Shown",
+  "settings.projectHiddenState": "Hidden",
+  "settings.hideProject": "Hide",
+  "settings.showProject": "Show",
+  "settings.projectShown": "Project shown",
+  "settings.projectHidden": "Project hidden",
+
   "settings.reviewerUnavailable": "Could not read the reviewer account",
   "settings.overwriteWarning": "Could not read repository settings; saving may overwrite an existing setting. Continue?",
   "settings.automaticMerge": "Automatic merge mode",
@@ -665,6 +677,18 @@ const en = {
   "flows.kindCodebaseFact": "codebase fact",
 } as const;
 const zhCN: { [K in keyof typeof en]: string } = {
+  "sidebar.hideProject": "隐藏项目",
+  "sidebar.projectHidden": "项目已隐藏",
+  "settings.projects": "项目",
+  "settings.projectsHint": "从侧边栏隐藏项目后，可随时在此重新显示。会话和历史记录会保留。",
+  "settings.projectPath": "项目路径",
+  "settings.projectVisible": "已显示",
+  "settings.projectHiddenState": "已隐藏",
+  "settings.hideProject": "隐藏",
+  "settings.showProject": "显示",
+  "settings.projectShown": "项目已显示",
+  "settings.projectHidden": "项目已隐藏",
+
   "settings.reviewerUnavailable": "无法读取审查账号",
   "settings.overwriteWarning": "无法读取仓库设置；保存可能覆盖现有设置。继续吗？",
   "settings.automaticMerge": "自动合并模式",

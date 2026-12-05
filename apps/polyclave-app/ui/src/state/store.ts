@@ -18,6 +18,7 @@ export const S = {
   connection: null as Connection | null,
   online: false,
   sessions: [] as SessionDto[],
+  hiddenProjects: [] as string[],
   runs: [] as RunDto[],
   tickets: [] as TicketIntent[],
   profiles: [] as Profile[],
@@ -58,6 +59,30 @@ export const S = {
 
 export const selectedSession = (): SessionDto | undefined => S.sessions.find(s => s.id === S.selected);
 export const hubSessions = (): SessionDto[] => S.sessions.filter(s => s.role !== 'worker');
+/** Enough trailing segments to distinguish colliding basenames. */
+export function uniqueProjectLabels(paths: string[]): Map<string, string> {
+  const unique = [...new Set(paths)];
+  const parts = new Map(unique.map(path => [path, path.split(/[\\/]+/).filter(Boolean)]));
+  const result = new Map<string, string>();
+  for (const path of unique) {
+    const segments = parts.get(path)!;
+    const base = segments.at(-1) ?? path;
+    const group = unique.filter(other => (parts.get(other)!.at(-1) ?? other) === base);
+    if (group.length === 1) { result.set(path, base); continue; }
+    let depth = 1;
+    while (depth <= segments.length) {
+      const label = segments.slice(-depth).join('/');
+      if (group.every(other => other === path || parts.get(other)!.slice(-depth).join('/') !== label)) {
+        result.set(path, label); break;
+      }
+      depth++;
+    }
+    if (!result.has(path)) result.set(path, path);
+  }
+  return result;
+}
+export const hiddenProject = (repo: string): boolean => S.hiddenProjects.includes(repo);
+export const visibleHubSessions = (): SessionDto[] => hubSessions().filter(s => !hiddenProject(s.repo_cwd));
 export const sessionRuns = (id: string | null = S.selected): RunDto[] => S.runs.filter(r => (id ? r.hub_session_id === id : true));
 export const visibleRuns = (): RunDto[] => (S.global ? S.runs : sessionRuns());
 export const needsReview = (): RunDto[] => S.runs.filter(r => r.status === 'needs_review' || r.status === 'failed');
@@ -116,4 +141,5 @@ export interface Actions {
   tell(message: string, tone?: 'error' | 'info'): void;
   problem(e: unknown): void;
   refresh(): Promise<void>;
+  hideProject(repo_cwd: string, hidden: boolean): Promise<void>;
 }

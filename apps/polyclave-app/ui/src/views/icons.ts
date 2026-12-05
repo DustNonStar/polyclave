@@ -1,5 +1,6 @@
 // Original line icons on a 24-unit grid; stroke only, coloured by currentColor.
 const paths = {
+  eyeOff: 'M3 3l18 18 M10.6 10.6a2 2 0 0 0 2.8 2.8 M9.5 5.4A10.8 10.8 0 0 1 12 5c5 0 8.5 4.5 9.5 7a13 13 0 0 1-3 3.8 M6.1 6.1A13 13 0 0 0 2.5 12c1 2.5 4.5 7 9.5 7 1.4 0 2.7-.3 3.8-.8',
   plus: 'M12 5v14 M5 12h14',
   moon: 'M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z',
   sun: 'M12 3v2 M12 19v2 M3 12h2 M19 12h2 M5.6 5.6l1.4 1.4 M17 17l1.4 1.4 M5.6 18.4L7 17 M17 7l1.4-1.4 M16 12a4 4 0 1 1-8 0a4 4 0 0 1 8 0z',

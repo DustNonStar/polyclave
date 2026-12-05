@@ -75,6 +75,13 @@ const act: Actions = {
     noticeTimer = window.setTimeout(() => { n.hidden = true; }, tone === 'error' ? 8000 : 3200);
   },
   problem(e) { act.tell(e instanceof Error ? e.message : t('app.operationIncomplete')); },
+  async hideProject(repo_cwd, hidden) {
+    try {
+      S.hiddenProjects = await api.setProjectHidden(repo_cwd, hidden);
+      renderSidebar(act);
+      act.tell(t(hidden ? 'settings.projectHidden' : 'settings.projectShown'), 'info');
+    } catch (e) { act.problem(e); throw e; }
+  },
   refresh: () => sync(),
 };
 
@@ -90,13 +97,14 @@ async function loadSession(): Promise<void> {
 
 async function sync(): Promise<void> {
   if (!S.connection) return;
-  const [sessions, runs, profiles, tickets, usage, councils, prGates, pause, devices, meshNodes, meshLimits, notificationChannels, evolutionSuggestions, localSkills, rolePresets, reviewPolicy] = await Promise.all([
+  const [sessions, runs, profiles, tickets, usage, councils, prGates, pause, devices, meshNodes, meshLimits, notificationChannels, evolutionSuggestions, localSkills, rolePresets, reviewPolicy, hiddenProjects] = await Promise.all([
     api.sessions(), api.runs(), api.profiles(), api.tickets().catch(() => S.tickets), api.usage().catch(() => S.usage),
     api.councils().catch(() => S.councils), api.prGates().catch(() => S.prGates), api.pauseState().catch(() => S.pause),
     api.devices().catch(() => S.devices), api.meshNodes().catch(() => S.meshNodes), api.meshLimits().catch(() => S.meshLimits), api.notificationChannels().catch(() => S.notificationChannels),
     api.evolutionSuggestions().catch(() => S.evolutionSuggestions), api.localSkills().catch(() => S.localSkills),
-    api.rolePresets().catch(() => S.rolePresets), api.reviewPolicy().catch(() => S.reviewPolicy),
+    api.rolePresets().catch(() => S.rolePresets), api.reviewPolicy().catch(() => S.reviewPolicy), api.hiddenProjects().catch(() => S.hiddenProjects),
   ]);
+  S.hiddenProjects = hiddenProjects;
   S.sessions = sessions; S.runs = runs; S.profiles = profiles; S.tickets = tickets; S.usage = usage;
   S.councils = councils; S.prGates = prGates; S.pause = pause;
   S.devices = devices; S.meshNodes = meshNodes; S.meshLimits = meshLimits; S.notificationChannels = notificationChannels;

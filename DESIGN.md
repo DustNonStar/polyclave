@@ -480,6 +480,8 @@ Glyphs are drawn on a 14px grid with round caps and joins; interface icons on a 
 - **Fields during live updates:** a field in the side panel, the New task form or the composer is never disturbed by a live update. Each render records the focused field (by its `id`, or the unlock note by its form), its selection and its scroll, and restores all three afterwards, so typing through SSE traffic loses neither focus, caret nor characters; the unlock note's `id` is unique per session (`unlock-note-<session>`).
 
 ### Navigation
+
+Project rows use the shortest distinguishing trailing path segments for colliding names and retain the full path in the head title. An eye-off button hides the project; its touch target is 44 px on narrow screens.
 - **Sidebar:** Rail Black with a 1px Line right border. Brand row (24px logo tile with 14px mark, wordmark, new-session icon button). Search. Nav rows (36px, 10px radius, 16px icon, Text Secondary; hover Raise and silver) for Needs you (orange count badge), Runs (plain Text Tertiary number) and Activity. A section label "Sessions" (12.5px 500 Text Tertiary) with a filter icon button. Footer pinned to the bottom above a Line rule: settings and help icon buttons left, pause-dispatch right.
 - **Session card:** grid of 32px avatar, two text lines (name 600 silver; meta 13px Text Tertiary — for a locked session "Locked · <reason>", ellipsised with the full reason in `title`) and a right cell (12.5px Text Tertiary, or a lock glyph). 12px radius, padding 9px 10px, 12px column gap; hover Raise; selected Raise High with the selected edge. The avatar is a 32px Raise Top rounded square (10px) with the selected edge, initials in silver, and a 13px Rail Black dot at its bottom-right corner (offset -3px) holding a 10px status glyph.
 - **Run rows:** nested under a session card, indented 30px left; 14px glyph, label (13.5px Text Secondary, ellipsised), time in mono; 10px radius, hover Raise.
@@ -647,3 +649,8 @@ Settings uses stacked cards with labelled native selectors and text inputs for e
 # Batch 6B Task 4
 
 Ticket close uses a Second Tap row in the inspector: Done and Cancel ticket send the chosen terminal status, while Cancel or Escape returns without changing it. Refusals appear through the common problem handler. Repository settings offer human, direct and risk-based merge choices and comma-separated sensitive path prefixes; the designated merger disables automatic merge selection. PR Gate cards explain `awaiting_checks` and display the server's `status_detail` when present.
+
+
+## Sidebar cleanup (2026-12-04)
+
+Hiding is host-owned presentation state, reversible in Settings → Projects. It never deletes sessions, Tickets, Runs or history. The attention count excludes hidden projects; Task 3 completes the count rules.
