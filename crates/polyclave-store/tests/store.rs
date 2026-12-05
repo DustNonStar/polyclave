@@ -11,6 +11,92 @@ use serde_json::json;
 use std::sync::{Arc, Barrier};
 
 #[test]
+fn hidden_projects_round_trip() {
+    let (_dir, store) = fixture();
+    assert!(store.list_hidden_projects().unwrap().is_empty());
+    assert_eq!(
+        store.set_project_hidden("/tmp/b", true).unwrap(),
+        ["/tmp/b"]
+    );
+    assert_eq!(
+        store.set_project_hidden("/tmp/a", true).unwrap(),
+        ["/tmp/a", "/tmp/b"]
+    );
+    let timestamp = || {
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT hidden_at FROM hidden_projects WHERE repo_cwd='/tmp/a'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let original = timestamp();
+    assert_eq!(
+        store.set_project_hidden("/tmp/a", true).unwrap(),
+        ["/tmp/a", "/tmp/b"]
+    );
+    assert_eq!(timestamp(), original);
+    assert_eq!(
+        store.set_project_hidden("/tmp/a", false).unwrap(),
+        ["/tmp/b"]
+    );
+    assert!(store
+        .set_project_hidden("/tmp/b", false)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .set_project_hidden("/tmp/b", false)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn hidden_projects_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    store.set_project_hidden("/tmp/a", true).unwrap();
+    drop(store);
+    for _ in 0..2 {
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.list_hidden_projects().unwrap(), ["/tmp/a"]);
+    }
+}
+
+#[test]
+fn hiding_a_project_keeps_its_sessions_and_runs() {
+    let (_dir, store) = fixture();
+    let tickets = serde_json::to_value(store.hub_tickets().unwrap()).unwrap();
+    let counts = || {
+        store
+            .read(|db| {
+                ["sessions", "tickets", "runs", "attempts"]
+                    .map(|table| {
+                        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                    })
+                    .into_iter()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
+            })
+            .unwrap()
+    };
+    let before = counts();
+    for hidden in [true, false] {
+        store.set_project_hidden("repo", hidden).unwrap();
+        assert_eq!(counts(), before);
+        assert_eq!(
+            serde_json::to_value(store.hub_tickets().unwrap()).unwrap(),
+            tickets
+        );
+    }
+}
+
+#[test]
 fn project_hub_returns_the_same_session_for_one_repo() {
     let (_dir, store) = fixture();
     let (first, created) = store.project_hub("/new-project", "First").unwrap();

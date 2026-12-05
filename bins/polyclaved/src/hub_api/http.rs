@@ -134,6 +134,10 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::get(repo_scm_settings).put(save_repo_scm_setting),
         )
         .route(
+            "/settings/hidden-projects",
+            axum::routing::get(hidden_projects).put(save_hidden_project),
+        )
+        .route(
             "/settings/repo-scm/apply-protection",
             post(apply_branch_protection),
         )
@@ -261,6 +265,47 @@ async fn repo_scm_settings(State(hub): State<Hub>) -> Reply {
     let settings =
         run_blocking(move || hub.store.list_repo_scm_settings().map_err(HttpError::from)).await?;
     Ok(Json(json!(settings)))
+}
+
+async fn hidden_projects(State(hub): State<Hub>) -> Reply {
+    let projects =
+        run_blocking(move || hub.store.list_hidden_projects().map_err(HttpError::from)).await?;
+    Ok(Json(json!(projects)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HiddenProjectBody {
+    repo_cwd: String,
+    hidden: bool,
+}
+
+async fn save_hidden_project(
+    State(hub): State<Hub>,
+    body: Result<Json<HiddenProjectBody>, axum::extract::rejection::JsonRejection>,
+) -> Reply {
+    let Json(body) = body.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid hidden project request",
+        )
+    })?;
+    let repo_cwd = body.repo_cwd.trim().to_owned();
+    if !std::path::Path::new(&repo_cwd).is_absolute() {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_cwd must be an absolute path",
+        ));
+    }
+    let projects = run_blocking(move || {
+        hub.store
+            .set_project_hidden(&repo_cwd, body.hidden)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(projects)))
 }
 
 #[derive(Deserialize)]

@@ -10,6 +10,92 @@ use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn hidden_projects_round_trip_route() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let path = "/api/settings/hidden-projects";
+    let request = |body: Value| {
+        Request::put(path)
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = app.clone().oneshot(authed_get(path)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.into_body().collect().await.unwrap().to_bytes())
+            .unwrap(),
+        json!([])
+    );
+    for (body, expected) in [
+        (
+            json!({"repo_cwd":" /tmp/one ","hidden":true}),
+            json!(["/tmp/one"]),
+        ),
+        (
+            json!({"repo_cwd":"/tmp/two","hidden":true}),
+            json!(["/tmp/one", "/tmp/two"]),
+        ),
+        (
+            json!({"repo_cwd":"/tmp/one","hidden":false}),
+            json!(["/tmp/two"]),
+        ),
+    ] {
+        let response = app.clone().oneshot(request(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(
+                &response.into_body().collect().await.unwrap().to_bytes()
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn hidden_projects_refuse_paths_that_cannot_match() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    for path in ["", "   ", "relative/repo"] {
+        let request = Request::put("/api/settings/hidden-projects")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"repo_cwd":path,"hidden":true}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["code"], "invalid_request");
+        assert_eq!(value["message"], "repo_cwd must be an absolute path");
+    }
+    for body in [
+        json!({"repo_cwd":"/tmp/a","hidden":true,"extra":1}),
+        json!({"repo_cwd":"/tmp/a"}),
+    ] {
+        let request = Request::put("/api/settings/hidden-projects")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn manual_ticket_close_refuses_missing_and_closed_tickets() {
     let (_dir, hub, _rx) = test_hub().await;
     insert_ticket(&hub.store, "close-me", "hub", "repo", 1, "active");
