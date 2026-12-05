@@ -2920,3 +2920,12 @@ The remaining half of the manual check (a real `agy` Run reaching `done`) still 
 ### Withdraw puts the text back before it refreshes
 
 The withdraw button wrote the returned text into the composer *after* `act.refresh()`. Since the server has already withdrawn the message when the response arrives, a rejected refresh left the text nowhere and the person lost what they had written; the browser test could also read the empty composer in that gap (macOS CI caught it at `hub-hygiene.mjs:124`). `views/chat.ts` now writes the text, focuses the composer and grows it as soon as `withdrawMessage` resolves, then refreshes; the test waits for `#prompt` to hold the text before asserting. `tsc --noEmit`, `npm run build` and the browser suite (40 checks) pass.
+
+### Merge review verdict: hub-hygiene (merge reviewer, 2026-12-05)
+
+Merged `dot/hub-hygiene` into `main` by fast-forward at `ba179bb` (40 commits, Dot's commits kept). Native CI on that exact head: macOS and Windows green (format, Clippy `-D warnings`, workspace tests, generated protocol check, browser suite, privacy scan).
+
+- **Items 1–7 accepted.** CORS allows PUT; confirm a failed run; withdraw a queued message; Hub idle 300 s with a 5400 s ceiling; turn-scope sweep of left-behind processes; no token in the daemon log; messages carry `created_at` and interleave with run cards.
+- **Three review rounds before the merge.** (1) `kill_scope` killed the sweeping process's own ancestors, so a real `agy` Worker's supervisor would die → `c1a91bf`. (2) The bridge re-used an inherited `POLYCLAVE_TURN_SCOPE` and swept it on teardown; inside a Worker the `acp_bridge` stall tests hung for 68 minutes (the reviewer killed the hung test with the user's OK) → `f6ccf8f`, with the sweep only on the turn's owner. (3) Windows dead code after that refactor (`18108e3`), the Task 4 timer tests counting python start-up against the budget (`7285d7a`), and withdraw writing the text only after `refresh()` (`482ffa3`).
+- **Nit, no change needed.** In `endless_streaming_cli_fails_at_max_ceiling`, `count` starts at 1, so `count > 0` always holds; the `idle: false` assertion still proves lines kept arriving.
+- **Not yet verified.** A real `agy` Run reaching `done` under the new binary (the scratch daemon had no commit identity), and the desktop-window hand check of hide, confirm-failed and withdraw. Both need the live daemon and the Tauri app rebuilt from this `main` and restarted; the reviewer does that next, with the user's OK.
