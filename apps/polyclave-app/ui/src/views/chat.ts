@@ -5,11 +5,10 @@ import type { JsonValue, RunDto } from '../generated/proto.js';
 import { S, hubSessions, runLabel, runTone, selectedSession, sessionRuns, vendorOf } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { withFocusPreserved } from '../state/focus.js';
-import { basename, button, byId, compact, h, richText, short } from './elements.js';
+import { basename, button, byId, compact, growPrompt, h, richText, short } from './elements.js';
 import { icon } from './icons.js';
 import { createTicket, rememberRule } from './flows.js';
 import { currentModelLabel } from './model-select.js';
-import { growPrompt } from '../app.js';
 
 const rendered = new Set<string>();
 

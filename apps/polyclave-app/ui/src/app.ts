@@ -5,7 +5,7 @@ import type { Frame } from './api/sse.js';
 import { api as makeApi } from './api/client.js';
 import { S, attentionPrGates, awaitingCouncils, needsReview, selectedSession } from './state/store.js';
 import type { Actions, Panel, Pane } from './state/store.js';
-import { byId } from './views/elements.js';
+import { byId, growPrompt } from './views/elements.js';
 import { icon, setIcon } from './views/icons.js';
 import { loadCollapsed, renderSidebar } from './views/sidebar.js';
 import { renderChat, renderLive } from './views/chat.js';
@@ -219,12 +219,6 @@ byId('auto').addEventListener('click', () => {
   b.textContent = on ? t('composer.auto') : t('composer.manual');
   b.title = on ? t('composer.autoTitle') : t('composer.manualTitle');
 });
-
-export function growPrompt(): void {
-  const p = byId<HTMLTextAreaElement>('prompt');
-  p.style.height = 'auto';
-  p.style.height = Math.min(200, p.scrollHeight) + 'px';
-}
 
 const prompt = byId<HTMLTextAreaElement>('prompt');
 const grow = growPrompt;

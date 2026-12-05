@@ -7694,7 +7694,49 @@ async fn withdraw_route_refuses_a_started_message_and_accepts_a_queued_one() {
         serde_json::from_slice(&conflict.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(conflict_body["code"], "conflict");
 
-    // 3. Unknown id -> 404.
+    // 3. Queued host observation -> 409 conflict and stays in GET /api/sessions/{id}/messages.
+    let host_msg = hub
+        .store
+        .hub_enqueue_external("hub", "wd-host", "Run r1 is done and verified")
+        .unwrap();
+    let host_conflict = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/sessions/hub/messages/{}/withdraw", host_msg.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(host_conflict.status(), StatusCode::CONFLICT);
+    let host_conflict_body: Value = serde_json::from_slice(
+        &host_conflict
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(host_conflict_body["code"], "conflict");
+    assert_eq!(
+        host_conflict_body["message"],
+        "only your own queued messages can be withdrawn"
+    );
+
+    let list_res = app
+        .clone()
+        .oneshot(authed_get("/api/sessions/hub/messages"))
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_body: Vec<Value> =
+        serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        list_body.iter().any(|m| m["id"] == host_msg.id),
+        "queued host message must remain in GET /api/sessions/hub/messages"
+    );
+
+    // 4. Unknown id -> 404.
     let missing = app
         .oneshot(authed_post(
             "/api/sessions/hub/messages/999999/withdraw",

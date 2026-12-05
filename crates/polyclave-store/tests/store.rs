@@ -2863,3 +2863,31 @@ fn withdraw_removes_only_a_queued_message() {
         Err(polyclave_store::Error::NotFound)
     ));
 }
+
+#[test]
+fn withdraw_refuses_a_queued_host_message() {
+    let (_dir, store) = fixture();
+    let host_msg = store
+        .hub_enqueue_external("hub", "host-obs-1", "Run r1 is done and verified")
+        .unwrap();
+    assert_eq!(host_msg.source, "host");
+    assert!(host_msg.queued);
+    assert!(host_msg.turn_id.is_none());
+
+    let err = store.hub_withdraw_message("hub", host_msg.id).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            polyclave_store::Error::Invalid("only your own queued messages can be withdrawn")
+        ),
+        "expected Invalid(\"only your own queued messages can be withdrawn\"), got {err:?}"
+    );
+    assert!(
+        store
+            .hub_messages("hub")
+            .unwrap()
+            .into_iter()
+            .any(|m| m.id == host_msg.id),
+        "queued host message must survive withdraw"
+    );
+}

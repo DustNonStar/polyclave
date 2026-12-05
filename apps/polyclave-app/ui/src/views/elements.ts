@@ -70,3 +70,9 @@ export function compact(n: number): string {
   if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + 'K';
   return String(n);
 }
+
+export function growPrompt(): void {
+  const p = byId<HTMLTextAreaElement>('prompt');
+  p.style.height = 'auto';
+  p.style.height = Math.min(200, p.scrollHeight) + 'px';
+}

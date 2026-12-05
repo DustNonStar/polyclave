@@ -739,16 +739,21 @@ impl Store {
     pub fn hub_withdraw_message(&self, session: &str, message: i64) -> Result<String> {
         let session = session.to_owned();
         self.write(move |db| {
-            let row: Option<(String, i64, Option<i64>)> = db
+            let row: Option<(String, String, i64, Option<i64>)> = db
                 .query_row(
-                    "SELECT text, queued, turn_id FROM messages WHERE session_id=?1 AND id=?2",
+                    "SELECT text, source, queued, turn_id FROM messages WHERE session_id=?1 AND id=?2",
                     params![session, message],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((text, queued, turn_id)) = row else {
+            let Some((text, source, queued, turn_id)) = row else {
                 return Err(Error::NotFound);
             };
+            if source != "user" {
+                return Err(Error::Invalid(
+                    "only your own queued messages can be withdrawn",
+                ));
+            }
             if queued != 1 || turn_id.is_some() {
                 return Err(Error::Invalid("message already started"));
             }
@@ -757,7 +762,7 @@ impl Store {
                 [message],
             )?;
             let deleted = db.execute(
-                "DELETE FROM messages WHERE session_id=?1 AND id=?2 AND queued=1 AND turn_id IS NULL",
+                "DELETE FROM messages WHERE session_id=?1 AND id=?2 AND source='user' AND queued=1 AND turn_id IS NULL",
                 params![session, message],
             )?;
             if deleted != 1 {
