@@ -1195,3 +1195,15 @@ Nothing is open for the user before batch 9.
 - **What happened:** Run `r5594dc85` (Task 3) stopped with `worker blocked` before changing any file: it read Lead decision 7 and the "one predicate set" constraint as requiring the Review Run/council/PR Gate pickers in `apps/polyclave-app/ui/src/views/inspector.ts` (lines 290-302, 461-475, 559) to switch from `S.councils`, `S.prGates` and `visibleRuns()` to the attention selectors, which is a wider behaviour change than the task listed.
 - **Why:** the constraint conflated the attention surface (count, subtab badges, Needs you navigation) with the Review browsers (history pickers). The browsers never were attention lists: today a "Runs" subtab badge can read 78 while its picker lists 283 Runs.
 - **Resolution (detail level, lead):** the selectors and the three attention consumers change; the Review browsers keep every item, hidden projects' included, so a hidden project's work stays reachable. The work list's Global Constraint and Lead decision 7 now say exactly that. Run `r5594dc85` is resolved `fail` (no commit) and Task 3 is re-dispatched with the scope spelled out.
+
+## [direction, queued 2026-12-05] Hub chat layout: conversation only, inline Run tags, quiet host notices
+
+Recorded now, **not started**: it runs after `hub-hygiene` and before batch 9, on the user's order. A direction change needs a spec decision first, then a work list, and the user is asked before any dispatch.
+
+1. **Middle column = conversation.** A Hub session's middle column shows only what the user wrote and what the Hub replied, the way Claude Code reads. Run and task cards no longer sit there at full size.
+2. **Runs become inline tags.** A task mentioned in a message shows as a small tag such as `@r2e6b1edc`; clicking it opens that Run's detail in the right panel (status, attempts, progress, Open). Cards in the middle column are the thing being replaced.
+3. **Host notices collapse.** `source='host'` notices such as "Host verified Worker status" become one compact line, expandable, and never bury a Hub reply.
+4. **Bug: hiding the open project leaves its session on screen.** When the project whose session is selected is hidden, the window keeps showing that session. Expected: selection moves to a visible project, or to the Global Hub when none is left.
+5. **Bug: another session's live turn leaks into the middle column.** Sitting in `p0b3 bash check`, the user saw `polyclave` Hub's "thinking" text. Expected: live turn text is filtered by `hub_session_id`, and a background session's activity never renders in the selected session's stream.
+
+Open question for the user when it starts: whether the inline tag is written by the Hub in its reply (a mention the UI parses) or attached by the host to the message that dispatched the Run. Recommendation: the host attaches it (it knows the Run id), and the UI renders any `@<run id>` found in text as the same tag so the Hub can refer to a task too.
