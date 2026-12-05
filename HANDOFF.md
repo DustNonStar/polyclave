@@ -2753,3 +2753,55 @@ Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
 
 Not done:
 - Batch 9 (per-vendor managers, model floors, Hub/manager compaction & notebook, Hub model fallback) is next; local `polyclaved` on port 4310 is currently stopped and should be restarted when dispatching Batch 9.
+
+## 2026-12-04 — Sidebar cleanup: unique project labels, hidden projects, and an honest "Needs you" count (`dot/sidebar-cleanup`)
+
+Commits:
+- `6019997` `docs: add sidebar cleanup work list`
+- `84f7ff0` `docs(lead): fix sidebar cleanup Task 1 store test scope`
+- `f83ecf4` `feat(store,daemon): persist hidden projects` (Run `r2ebfb471`)
+- `2f24589` `feat(ui): name colliding projects and hide projects from the sidebar` (Run `r8d5c7ebc`)
+- `b9f92bb` `docs(lead): scope the sidebar cleanup attention surface`
+- `9e8820f` `fix(ui): count only unresolved attention items` (Run `r49869b56`)
+- `18b689f` `docs(review): sidebar cleanup review (agy gemini-4-hydrogen-medium)` (Run `r90e4343a`)
+- `be710a8` `fix(ui): refresh the review panel when a project is hidden and cover review nits` (Run `rc4f84efd`)
+- `f2c2b64` `docs(review): sidebar cleanup round 2 review (agy gemini-4-hydrogen-medium)` (Run `r7e05c9ee`)
+
+Summary:
+- **Unique labels.** `uniqueProjectLabels` (`apps/polyclave-app/ui/src/state/store.ts`) widens only the groups whose basename collides, one segment at a time (`p0b3-bash/repo`), falls back to the full path when a group is still ambiguous at the root, and splits on both `/` and `\`. Every project head keeps the full `repo_cwd` in `title` (`views/sidebar.ts`).
+- **Hidden projects.** New table `hidden_projects(repo_cwd PRIMARY KEY, hidden_at)` created by an idempotent `upgrade()` in `Store::open` (no `user_version` bump), `Store::list_hidden_projects` / `Store::set_project_hidden`, and `GET`/`PUT /api/settings/hidden-projects` (the `PUT` refuses a missing or relative path with `400 invalid_request`). The sidebar row carries an eye-off button (32 px, 44 px under 860 px); Settings → Projects lists every project, including a hidden path with no session, with a Show/Hide toggle. Hiding changes no session, Ticket, Run, attempt, turn or gate row.
+- **Honest count.** `needsReview()` now counts `needs_review` plus `failed` with no resolution, `attentionPrGates()` drops a `failed` gate once a gate for the same Run merged later, and all three selectors drop hidden projects. On the local ledger the badge went from 82 to 23 (20 Runs: 6 `needs_review` + 14 unresolved `failed`; 3 gates: 2 `awaiting_human_approval` + 1 `failed` whose Run never merged).
+- The Review browsers (Run, council and PR Gate pickers) still list every item, hidden projects included, so hidden work stays reachable; the count, the subtab badges and the Needs you navigation read the same three selectors and agree.
+
+Tests:
+- Branch head `f2c2b64`: `scripts/lead/gate.sh dot/sidebar-cleanup sidebar-cleanup` printed `FMT_OK`, `CLIPPY_OK`, `passed 534 failed 0`, `PROTO_CONSISTENT`, `TSC_OK`, `BUILD_OK`, `browser exit=0 ok=37`.
+- New coverage: `hidden_projects_round_trip`, `hidden_projects_survive_reopen`, `hiding_a_project_keeps_its_sessions_and_runs` (store), `hidden_projects_round_trip_route`, `hidden_projects_refuse_paths_that_cannot_match` (daemon), `tests/sidebar-cleanup.mjs` (labels, collapse, exact `PUT` bodies, Settings restore, an orphan hidden path, a three-segment and a backslash collision, an older daemon answering `404`, 1440 and 375) and `tests/attention-count.mjs` (one fixture per count rule, hidden-project exclusion for Runs, gates and councils, 1440 and 375).
+- No existing test was changed.
+- Review: round 1 by `agy` / `gemini-4-hydrogen-medium` (`docs/superpowers/reviews/2026-12-04-sidebar-cleanup/r1-agy-gemini-4-hydrogen-medium.md`) was **APPROVE WITH NITS** (one medium: `hideProject` left the Review badges stale; three nits); all four fixed in `be710a8`. Round 2 (`r2-agy-gemini-4-hydrogen-medium.md`) was **APPROVE** with no new findings.
+- Native macOS and Windows CI on this branch: see the check run for this commit on GitHub (the workflow runs on every `dot/**` push).
+
+Hand check (isolated daemon on port 4401, a copy of the local ledger with every path under `/tmp/polyclave-hc/sidebar-cleanup/fixtures/` and every private repository slug neutralised to `org/repo`; numbers in `handcheck/sidebar-cleanup/measurements.md`):
+- `handcheck/sidebar-cleanup/item1-desktop-labels.jpg` (1440×900): four projects labelled `p0b3-bash/repo`, `p0b3-gh/repo`, `p0b4-free/repo`, `polyclave`, PROJECTS `4`, Needs you `23`, no label overflowing.
+- `item2-desktop-one-hidden.jpg` (1440×900): hiding `p0b4-free/repo` removes its row, PROJECTS `4 -> 3`, Needs you `23 -> 15`; `GET /api/sessions` (296) and `GET /api/runs` (292) unchanged.
+- `item3-desktop-settings-projects.jpg` (1440×900): Settings → Projects lists all four with their full paths; the hidden one reads `Hidden` with a `Show` button.
+- `item4-desktop-shown-again.jpg` (1440×900): after `Show`, four projects and Needs you `23` again.
+- `item5-desktop-needs-you.jpg` (1440×900): Review tab `23`, subtabs `Runs 20` / `Council` (0) / `PR Gates 3`.
+- `item6-phone-labels.jpg` and `item7-phone-one-hidden.jpg` (375×812): the same labels and the same `23 -> 15` drop in the Workspace pane, `scrollWidth = 375 = innerWidth`, eye-off target 44 px.
+- Element sizes at 1440: project head 227×32, eye-off 32×32; at 375: 315×44 and 44×44.
+
+Issues:
+- `PLAN-ISSUES.md`: two lead-side plan defects found by Workers before any code — Task 1's store test asked for a `RunManager` assertion that `polyclave-store` cannot import (`r57120ed6`), and Task 3's "one predicate set" sentence read as a mandate to rewrite the Review browsers (`r5594dc85`). Both are recorded with the resolution; the work list was corrected in `84f7ff0` and `b9f92bb`.
+- Two review attempts died without output (`ra5b8276f`: exit `-9`, `host_lost`, then `cancel`): a second `polyclaved` started for the hand check made the `dsh` Hub provider collide on the MCP server name `polyclave`. Stopping it and dispatching a fresh review Run (`r90e4343a`) fixed it.
+- Commit trailers (decision 38): Gemini's official `Co-authored-by:` address is not published, so the two review commits name Gemini in the body (`Run-Id` only). The Codex commits carry `Co-authored-by: OpenAI Codex` / `Written with OpenAI Codex`; the lead's own commits say `Written with DSH.`
+
+Cleanup:
+- The isolated `polyclaved` on port 4401 is stopped (port 4401 closed); its fixture state stays in `/tmp/polyclave-hc/sidebar-cleanup/` and the gate worktree and target are still under `/tmp/polyclave-hc/gate-sidebar-cleanup*` for the merge reviewer. The live daemon on port 4310 was not restarted and no live Agent run was disturbed except the two review attempts above. Playwright browsers closed.
+
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
+
+Not done:
+- Not merged: `main` is untouched; this is a request for the merge reviewer.
+- The two-step CI record: this commit is pushed first, then its check result is appended in a follow-up docs commit.
+- Stale-item cleanup is deliberately untouched and waits for the user's yes: nothing has been resolved, archived or approved. What the lead would do after the merge, on the user's word:
+  - resolve as superseded (Batch 6B merged) the six `needs_review` Runs from 2026-12-02: `reac65828`, `rf422ab17`, `r87f2c2a6`, `r5b965c0c`, `rbb3d4b4a`, `rf59f4710`;
+  - leave the two sandbox PR gates awaiting approval exactly as they are — `NONXIO/polyclave-free-plan-sandbox#3` (`g6f470abe`, dsh reviewer check) and `#4` (`g318c9d22`, agy reviewer check) — and only close those two PRs on GitHub if the user asks.
