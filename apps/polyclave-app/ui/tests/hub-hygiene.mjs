@@ -62,6 +62,8 @@ try {
   await page.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected', null, { timeout: 5000 });
   await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '1', null, { timeout: 5000 });
 
+  // Needs you opens the failed Run in the Review panel; the button lives there.
+  await page.locator('#needs-you').click();
   await page.locator('[data-focus-key="confirm-failure"]').waitFor({ state: 'visible', timeout: 5000 });
   await page.locator('[data-focus-key="decision-note-r-failed"]').fill('accepted failure after inspection');
   await page.locator('[data-focus-key="confirm-failure"]').click();
