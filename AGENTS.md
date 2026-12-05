@@ -96,21 +96,24 @@ Several agents build this project. The user relays messages between them by hand
 10. **Self-review & honest verification.** Run a self-review pass on your diff before handing back, and explicitly separate in `HANDOFF.md` what was verified only with offline fakes/mocks from what remains unverified in real environments.
 11. **Cleanup.** Stop every host, fake codex and browser you start, and say so in the report.
 
-## Network actions in the Gemini App (one approval per chat)
+## Network actions in the Gemini App (one push approval per job)
 
 In the Gemini App, two kinds of call stop the work for the user's approval:
 
-- a shell command run with `RequiresNetworkAccess=true` (the network card, which offers "Allow for this chat");
-- an MCP call marked destructive. The built-in git MCP marks `git_push` as destructive, so every `git_push` asks again and offers no lasting allow.
+- a shell command run with `RequiresNetworkAccess=true` (the network card);
+- an MCP call marked destructive. The built-in git MCP marks `git_push` as destructive, so each `git_push` asks once.
+
+The shell sandbox cannot read `~/.ssh` and must not be given it: the user's private keys stay out of every folder Gemini is connected to. The git MCP runs outside the sandbox and uses the system's own SSH, so pushes go through it.
 
 So, when you run in the Gemini App:
 
 1. **Local work: shell with `RequiresNetworkAccess=false`.** Edit files, run `scripts/privacy-scan.sh`, and run `git status`, `git diff`, `git log`, `git add` and `git commit` as shell commands with network access off. These need no approval. Do not use the git MCP for them.
-2. **Push: one shell command with `RequiresNetworkAccess=true`.** Run `git fetch origin && git push origin main` as a single shell command, after the privacy scan prints `clean`. The user answers the network card once with "Allow for this chat"; later network commands in the same chat then run without asking. Never call the git MCP's `git_push`.
-3. **Batch the network work.** Do every network step of a job (fetch, push, deleting a remote branch) together, at the end, so the card appears at most once per chat. Do not set `RequiresNetworkAccess=true` for a command that does not need it.
-4. **GitHub and Polyclave: use their MCP servers.** Use the `github` MCP for GitHub reads and writes (files, CI runs, issues, pull requests) and the `polyclave` MCP for tickets, runs, sessions and the PR gate. Never run `gh`, `curl` or `wget` in the shell for these.
-5. **Keep Rust and npm offline.** Run `cargo` with `--offline` added to the commands in the standing rules, for example `cargo test --locked --offline --workspace`. Do not run `npm install`; use the `node_modules` already in the checkout. If a crate or package is missing, stop and ask the user to fetch it.
-6. **A tool is blocked?** Tell the user exactly which step is left (the file and the text to add, or the command), and continue after the user says it is done. Do not try variants of the same command one after another.
+2. **Push: one `git_push` call at the end of the job.** After the privacy scan prints `clean`, push `main` with the git MCP's `git_push`, called once, with `destructiveHint` true. The user confirms it once. Do not push through the shell, and never ask the user to connect `~/.ssh` or any other key folder.
+3. **Push rejected?** If `git_push` fails because the remote moved ahead, stop and tell the user. Do not pull, merge or rebase on your own.
+4. **No other network work in the shell.** Never set `RequiresNetworkAccess=true` for `git fetch`, `git pull`, `git clone`, `gh`, `curl`, `wget`, `npx`, `npm install`, `pip install` or `brew`. If a job truly needs one of them, say which command and why, and ask the user once before you run it.
+5. **GitHub and Polyclave: use their MCP servers.** Use the `github` MCP for GitHub reads and writes (files, CI runs, issues, pull requests) and the `polyclave` MCP for tickets, runs, sessions and the PR gate.
+6. **Keep Rust and npm offline.** Run `cargo` with `--offline` added to the commands in the standing rules, for example `cargo test --locked --offline --workspace`. Do not run `npm install`; use the `node_modules` already in the checkout. If a crate or package is missing, stop and ask the user to fetch it.
+7. **A tool is blocked?** Tell the user exactly which step is left (the file and the text to add, or the command), and continue after the user says it is done. Do not try variants of the same command one after another.
 
 ## Hand checks
 
