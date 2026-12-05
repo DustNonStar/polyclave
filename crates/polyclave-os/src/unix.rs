@@ -696,16 +696,30 @@ fn process_env_has_entry(pid: i32, target_entry: &[u8]) -> bool {
     }
 }
 
-/// Kills every same-uid process whose environment carries `POLYCLAVE_TURN_SCOPE=<marker>`
-/// and returns how many processes were signalled.
+/// Kills every same-uid process whose environment carries `POLYCLAVE_TURN_SCOPE=<marker>`,
+/// excluding the calling process and its ancestor chain, and returns how many processes were signalled.
 pub fn kill_scope(marker: &str) -> usize {
     if marker.is_empty() {
         return 0;
     }
     let target = format!("{TURN_SCOPE_ENV}={marker}");
     let target_bytes = target.as_bytes();
+    let procs = list_same_uid_processes();
+    let ppid_by_pid: HashMap<i32, i32> = procs.iter().copied().collect();
+    let mut protected = HashSet::new();
+    protected.insert(std::process::id() as i32);
+    let mut cur = unsafe { libc::getppid() };
+    while cur > 1 && protected.insert(cur) {
+        match ppid_by_pid.get(&cur).copied() {
+            Some(ppid) if ppid != cur => cur = ppid,
+            _ => break,
+        }
+    }
     let mut killed = Vec::new();
-    for (pid, _) in list_same_uid_processes() {
+    for (pid, _) in procs {
+        if pid <= 1 || protected.contains(&pid) {
+            continue;
+        }
         if process_env_has_entry(pid, target_bytes)
             && unsafe { libc::kill(pid, libc::SIGKILL) } == 0
         {
@@ -992,6 +1006,82 @@ p.wait()
             !pid_alive(grandchild_pid),
             "setsid grandchild {grandchild_pid} survived kill_scope"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_scope_keeps_the_caller_and_its_ancestors() {
+        let marker = "test-scope-ancestors";
+        if std::env::var("POLYCLAVE_TEST_KILL_SCOPE_CHILD").as_deref() == Ok("1") {
+            let inherited = std::env::var(super::super::TURN_SCOPE_ENV).unwrap();
+            let _ = super::kill_scope(&inherited);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let gp_pid_file = dir.path().join("grandparent.pid");
+        let p_pid_file = dir.path().join("parent.pid");
+        let done_file = dir.path().join("done.status");
+        let exe = std::env::current_exe().unwrap();
+
+        let script = r#"
+printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+/bin/sh -c '
+  printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
+  POLYCLAVE_TEST_KILL_SCOPE_CHILD=1 "$2" kill_scope_keeps_the_caller_and_its_ancestors --nocapture >/dev/null 2>&1
+  rc=$?
+  printf "%s\n" "$rc" > "$3.tmp" && mv "$3.tmp" "$3"
+  exec sleep 30
+' _ "$2" "$3" "$4"
+"#;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(&gp_pid_file)
+            .arg(&p_pid_file)
+            .arg(&exe)
+            .arg(&done_file)
+            .env(super::super::TURN_SCOPE_ENV, marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut gp = command.spawn().unwrap();
+        let gp_spawn_pid = gp.id() as i32;
+        let _gp_guard = KillOnDrop(vec![gp_spawn_pid]);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(gp_pid_file.exists() && p_pid_file.exists() && done_file.exists()) {
+            if let Ok(Some(status)) = gp.try_wait() {
+                panic!("grandparent exited early with {status}");
+            }
+            assert!(Instant::now() < deadline, "ancestor chain test timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let gp_pid: i32 = std::fs::read_to_string(&gp_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let p_pid: i32 = std::fs::read_to_string(&p_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup = KillOnDrop(vec![gp_pid, p_pid]);
+
+        let child_rc = std::fs::read_to_string(&done_file).unwrap();
+        assert_eq!(
+            child_rc.trim(),
+            "0",
+            "child should exit cleanly after kill_and_wait"
+        );
+        assert!(pid_alive(gp_pid), "grandparent {gp_pid} was killed");
+        assert!(pid_alive(p_pid), "parent {p_pid} was killed");
+        let _ = gp.kill();
+        let _ = gp.wait();
     }
 
     #[test]

@@ -51,8 +51,22 @@ try {
     assert.deepEqual(await page.locator('.project-head').evaluateAll(els => els.map(e => e.title)), paths);
     assert.equal(await page.locator('.project-head .name').evaluateAll(els => els.every(e => e.scrollWidth <= e.clientWidth)), true);
     await page.locator('.project-head').nth(1).click();
+    await page.waitForFunction(
+      expected => {
+        const els = [...document.querySelectorAll('.project-body')];
+        return els.length === expected.length && els.every((e, i) => (getComputedStyle(e).display === 'none') === expected[i]);
+      },
+      [false, true, false, false],
+    );
     assert.deepEqual(await page.locator('.project-body').evaluateAll(els => els.map(e => getComputedStyle(e).display === 'none')), [false, true, false, false]);
     await page.locator('.project-head').nth(1).click();
+    await page.waitForFunction(
+      expected => {
+        const els = [...document.querySelectorAll('.project-body')];
+        return els.length === expected.length && els.every((e, i) => (getComputedStyle(e).display === 'none') === expected[i]);
+      },
+      [false, false, false, false],
+    );
     assert.deepEqual(await page.locator('.project-body').evaluateAll(els => els.map(e => getComputedStyle(e).display === 'none')), [false, false, false, false]);
     await page.locator('.project-hide[data-repo="/scratch/p0b3-gh/repo"]').click();
     await page.waitForFunction(() => document.getElementById('project-count')?.textContent === '3');
