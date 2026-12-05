@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** six defects the merge review and the user found around the Hub, in the order the user gave; the first one blocks every desktop write today.
+**Goal:** seven defects the merge review and the user found around the Hub, in the order the user gave; the first one blocks every desktop write today, and the seventh buries every Hub reply under a pile of Run cards.
 
 **Architecture:** the CORS gate and the resolve route live in `bins/polyclaved`; the resolution rules and the queued-message queue live in `crates/polyclave-core` and `crates/polyclave-store`; the Hub turn timeout lives in `crates/polyclave-hub`; process cleanup lives in `crates/polyclave-os`; the two buttons and the withdraw affordance live in `apps/polyclave-app/ui`.
 
@@ -10,7 +10,7 @@
 
 - **Base:** `dot/hub-hygiene`, created from `main` at `785691c` and carrying this work list.
 - **Checked against the code** on this branch head: every file and line reference below was read before dispatch. The correction that matters is Task 1's: the daemon test harness the merge review used carries no CORS middleware.
-- **Dispatch:** one Run per Task, in order, `agy` / `gemini-4-hydrogen-medium` (leave `reasoning_effort` empty, as `scripts/lead/README.md` says). One review Run at the end, `dsh` / `deepseek-official/deepseek-flash` / effort `medium`. **Ask the user before the first dispatch.**
+- **Dispatch:** one Run per Task, in this order: **1, 7, 2, 3, 4, 5, 6** (Task 7 is a real bug the user put right after Task 1). Worker `agy` / `gemini-4-hydrogen-medium` (leave `reasoning_effort` empty, as `scripts/lead/README.md` says). One review Run at the end, `dsh` / `deepseek-official/deepseek-flash` / effort `medium`. **Ask the user before the first dispatch.**
 - **Ticket paths (every Task):** `crates`, `bins`, `apps/polyclave-app/ui/src`, `apps/polyclave-app/ui/tests`, `apps/polyclave-app/ui/package.json`, `DESIGN.md`, `PLAN-ISSUES.md`.
 - **Gates (host, every Task):** `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`; under `apps/polyclave-app/ui`: `npx tsc --noEmit`, `npm run build`, `npm run test:browser`; `bash scripts/privacy-scan.sh` must print `clean`; native macOS and Windows CI on the final branch head.
 
@@ -39,9 +39,10 @@
 1. **Desktop PUT (Task 1).** `OPTIONS /api/settings/hidden-projects` with `Origin: tauri://localhost` and `Access-Control-Request-Method: PUT` answers `204` with `access-control-allow-methods` containing `PUT`; the following `PUT` with the same `Origin` and a bearer token answers `200` and the project is hidden. A `PATCH` preflight still answers without `PATCH` in the list.
 2. **Confirm failure (Task 2).** A `failed` Run with no resolution gets a note, becomes `resolution: "confirm_failed"` with `status` still `failed`, leaves `#needs-count`, and its Attempt and result SHA are unchanged. A `needs_review` Run refuses `confirm_failed`; an empty note is refused.
 3. **Withdraw (Task 3).** A queued message disappears from the tray, its text lands in the composer, and the daemon has no row for it; a message a turn already took is refused with `409` and stays in the transcript.
-4. **Timeout (Task 4).** A stream that keeps emitting lines past 300 s is not killed; one that goes silent for the idle window is; neither can exceed the ceiling. The "provider could not complete the request" message names which budget ran out.
-5. **Orphans (Task 5).** A tool that starts `setsid` and a long `sleep` leaves no process after the turn is cancelled, and the same holds when the turn ends normally.
-6. **Token (Task 6).** The daemon's stdout has no 32-hex token after a restart, the token file is still `0600`, and the page still works when opened with the token typed from the file.
+4. **Message order (Task 7).** `GET /api/sessions/{id}/messages` returns `created_at` on every message (ISO 8601, the same `strftime` format as `runs.created_at`), and a session with messages and Runs interleaves them by that time instead of putting every card last.
+5. **Timeout (Task 4).** A stream that keeps emitting lines past 300 s is not killed; one that goes silent for the idle window is; neither can exceed the ceiling. The "provider could not complete the request" message names which budget ran out.
+6. **Orphans (Task 5).** A tool that starts `setsid` and a long `sleep` leaves no process after the turn is cancelled, and the same holds when the turn ends normally.
+7. **Token (Task 6).** The daemon's stdout has no 32-hex token after a restart, the token file is still `0600`, and the page still works when opened with the token typed from the file.
 
 ---
 
@@ -162,6 +163,27 @@ Commit `fix(daemon): print the page address without the token`.
 - [ ] **Step 3:** implement; replace the `println!`.
 - [ ] **Step 4:** gates; commit.
 
+### Task 7: Order messages and Run cards by time
+
+Commit `fix(store,ui): return created_at on hub messages so the stream interleaves`.
+
+**Files:**
+- Modify: `crates/polyclave-store/src/hub.rs` (`MESSAGE_COLUMNS` at line 58, the `HubMessage` struct at 10–17, `row()` at 66–79, and every site that appends columns after the list), `apps/polyclave-app/ui/src/views/chat.ts` (the ordering block at 146–156), `apps/polyclave-app/ui/src/api/client.ts` (`HubMessage`, already declares `created_at?` — keep it required).
+- Test: `crates/polyclave-store/tests/store.rs` (or `hub.rs`'s own tests), `bins/polyclaved/src/hub_api/tests.rs`, `apps/polyclave-app/ui/tests/chat-ordering.mjs` (new), `apps/polyclave-app/ui/package.json`.
+
+**Interfaces:**
+- `HubMessage` gains `pub created_at: String`; `MESSAGE_COLUMNS` becomes `m.id,m.turn_id,m.source,m.text,m.reasoning,m.metadata_json,m.queued,m.created_at`, and `row()` reads index 7.
+- **Index shift:** `hub.rs:219` selects `{MESSAGE_COLUMNS}` plus two extra columns; `same_profile` moves from index 7 to 8 and the replay JSON from 8 to 9. Any other `SELECT {MESSAGE_COLUMNS}, …` site must shift the same way; the plan's test that a message with a same-profile replay still parses is what catches a missed one.
+- No generated protocol type is involved: `HubMessage` is a hand-written struct in `polyclave-store` and the UI's `HubMessage` interface is hand-written in `api/client.ts`, so `apps/polyclave-app/ui/src/generated/proto.ts` must stay byte-identical (the gate's `PROTO_CONSISTENT` line proves it).
+- UI: `chat.ts` already sorts by `created_at` when *every* visible message has one; with the field present that branch becomes the only branch. Delete the fallback that puts all messages before all cards, so a missing timestamp can never silently re-create the pile.
+
+- [ ] **Step 1: failing test (store).** `hub_messages_carry_created_at`: insert two messages, read them back, assert both have a non-empty `created_at` in the `strftime('%Y-%m-%dT%H:%M:%fZ')` shape and that they are ordered by id. `message_with_replay_keeps_its_extra_columns`: the `ApiHistoryRow` path still returns `same_profile` and the replay after the column shift.
+- [ ] **Step 2:** run; it fails.
+- [ ] **Step 3:** add the column, the field and the index shifts.
+- [ ] **Step 4: failing test (route).** `messages_route_returns_created_at`: `GET /api/sessions/{id}/messages` on a fixture Hub answers an array whose first element has a parseable `created_at`.
+- [ ] **Step 5: failing browser test.** `tests/chat-ordering.mjs`, modelled on `tests/needs-you-approval-first.mjs`: one session with three messages and two Runs whose timestamps interleave (message at T, run at T+1, message at T+2, run at T+3, message at T+4); assert the DOM order of `#history` children is exactly that sequence, and that the last child is the newest message, not a card. Add a second case with a message that has no `created_at` to prove the page no longer piles cards at the end (it keeps document order).
+- [ ] **Step 6:** implement the UI change; `npm run test:browser`; commit.
+
 ---
 
 ## Verification before the review Run
@@ -173,5 +195,6 @@ Commit `fix(daemon): print the page address without the token`.
   3. Send two messages to a busy Hub, withdraw the second: it leaves the tray and its text is in the composer.
   4. Cancel a long Hub turn: no `cargo`, `sleep` or vendor CLI process from that turn survives (`ps -Ao pid=,command=` before and after).
   5. Restart the daemon: its log has no token; the page opens after pasting the token from the state directory.
+  6. In the **real Tauri window**, open a long Hub session (the local one has hundreds of messages and Runs): the newest Hub reply is at the bottom, and Run cards sit between the messages that surround them in time, not in one block.
 - Screenshots of 1–3 under `handcheck/hub-hygiene/` at 1440 and 375 for the two UI items.
 - Problem-level decision on Task 4 is recorded in `PLAN-ISSUES.md`, as the user asked.
