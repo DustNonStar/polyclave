@@ -93,15 +93,17 @@ try {
   // that missed posts nothing, so at most one POST can land).
   let confirmed = false;
   for (let attempt = 0; attempt < 4 && !confirmed; attempt++) {
-    const btn = page.locator('[data-focus-key="confirm-failure"]');
-    if (await btn.count() === 0) break;
-    // The panel re-renders once the Run detail arrives and replaces the note
-    // field, so fill it again on every attempt.
-    await page.locator('[data-focus-key="decision-note-r-failed"]').fill('accepted failure after inspection');
-    await btn.click({ timeout: 5000 }).catch(() => {});
+    // Only click while nothing has been posted: a click that landed but whose
+    // re-render is slow must never be repeated, or two decisions are sent.
+    if (posted.length === 0) {
+      const btn = page.locator('[data-focus-key="confirm-failure"]');
+      if (await btn.count() === 0) break;
+      await page.locator('[data-focus-key="decision-note-r-failed"]').fill('accepted failure after inspection');
+      await btn.click({ timeout: 5000 }).catch(() => {});
+    }
     confirmed = await page.waitForFunction(
       () => document.getElementById('needs-count')?.textContent === '0',
-      null, { timeout: 4000 },
+      null, { timeout: 8000 },
     ).then(() => true).catch(() => false);
   }
   assert.equal(confirmed, true, 'confirm failure removes the run from the count');
