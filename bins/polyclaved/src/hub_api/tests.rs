@@ -14,6 +14,10 @@ async fn hidden_projects_round_trip_route() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);
     let path = "/api/settings/hidden-projects";
+    let one = std::env::temp_dir().join("polyclave-hidden-one");
+    let two = std::env::temp_dir().join("polyclave-hidden-two");
+    let one = one.to_str().unwrap();
+    let two = two.to_str().unwrap();
     let request = |body: Value| {
         Request::put(path)
             .header("host", "127.0.0.1:4310")
@@ -31,17 +35,11 @@ async fn hidden_projects_round_trip_route() {
     );
     for (body, expected) in [
         (
-            json!({"repo_cwd":" /tmp/one ","hidden":true}),
-            json!(["/tmp/one"]),
+            json!({"repo_cwd":format!(" {one} "),"hidden":true}),
+            json!([one]),
         ),
-        (
-            json!({"repo_cwd":"/tmp/two","hidden":true}),
-            json!(["/tmp/one", "/tmp/two"]),
-        ),
-        (
-            json!({"repo_cwd":"/tmp/one","hidden":false}),
-            json!(["/tmp/two"]),
-        ),
+        (json!({"repo_cwd":two,"hidden":true}), json!([one, two])),
+        (json!({"repo_cwd":one,"hidden":false}), json!([two])),
     ] {
         let response = app.clone().oneshot(request(body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
