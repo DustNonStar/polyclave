@@ -120,6 +120,10 @@ try {
   await page.locator('[data-focus-key="withdraw-42"]').waitFor({ state: 'visible', timeout: 10000 });
   await page.locator('[data-focus-key="withdraw-42"]').click();
   await page.waitForFunction(() => document.querySelectorAll('#queued-list .queued-item').length === 0, null, { timeout: 10000 });
+  await page.waitForFunction(
+    () => document.getElementById('prompt')?.value === 'queued follow-up text',
+    null, { timeout: 10000 },
+  );
   const promptVal = await page.locator('#prompt').inputValue();
   assert.equal(promptVal, 'queued follow-up text');
   assert.deepEqual(withdrawn, ['/api/sessions/s1/messages/42/withdraw']);

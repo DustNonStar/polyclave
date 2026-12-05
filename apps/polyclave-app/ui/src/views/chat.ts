@@ -145,12 +145,15 @@ export function renderChat(api: Api, act: Actions): void {
         h('span', { class: 'queued-pill', text: '#' + (idx + 1) }),
         button(t('conversation.withdraw'), () => {
           void api.withdrawMessage(s.id, m.id).then(async ({ text }) => {
-            await act.refresh();
+            // The server has already withdrawn it, so put the words back in the
+            // composer before anything that can fail: a rejected refresh must not
+            // cost the person what they wrote.
             const composer = byId<HTMLTextAreaElement>('prompt');
             composer.value = text;
             composer.focus();
             growPrompt();
             act.tell(t('conversation.withdrawn'), 'info');
+            await act.refresh();
           }).catch(act.problem);
         }, 'btn-ghost queued-withdraw', { 'data-focus-key': 'withdraw-' + m.id }))));
   } else {
