@@ -68,6 +68,8 @@
 
 Of the ten Worker commits on the branch, only three carry an AI trailer, and none is well-formed: `af4997b` uses `Co-authored by: Gemini (Google)` (no colon after `Co-authored`), `b893cb9` uses a bare `Co-authored-by: Gemini` with no address, and `86f4baa` names a Google `noreply@` mailbox in its trailer, an address the vendor does not publish — `AGENTS.md` rule 6 says "never invent an address". `5e84053`, `2bacb96`, `c78128f`, `80dad91`, `6bfbd82`, `d8318a1` and `e930022` carry only `Run-Id:`. The lead's own commits are consistent (`Written with DSH.`). This matches how the earlier batches were handled in `HANDOFF.md` (name in the body when no official address exists), so it is a hygiene note rather than a blocker.
 
+**Mapping after the branch rewrite that followed this review:** `86f4baa`, `80dad91`, `6bfbd82`, `d8318a1` and `e930022` are now `d87fed7`, `7e236f3`, `792b489`, `cc60139` and `9bf8a65`. `d87fed7`'s trailer reads `Written with Gemini.` because the mailbox it named is rejected by `scripts/privacy-scan.sh`. The count of trailed commits is unchanged.
+
 ---
 
 ## What I ran and what I only read
