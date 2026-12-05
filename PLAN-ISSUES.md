@@ -1216,3 +1216,9 @@ Open question for the user when it starts: whether the inline tag is written by 
 
 - **Numbers:** idle budget `300 s` (`POLYCLAVE_HUB_TURN_IDLE_SECS`), hard ceiling `5400 s` (`POLYCLAVE_HUB_TURN_MAX_SECS`), read once per turn from the environment; invalid, zero, or empty values fall back to the defaults and log one line naming the variable.
 - **Rationale:** a Hub CLI turn that is still emitting output lines is actively working, whereas a turn that produces nothing for five minutes has stalled. Replacing the fixed 600 s wall-clock `CLI_TIMEOUT` with an idle budget plus a 5400 s ceiling lets long streaming turns finish while still bounding stalled or runaway streams, and `Error::TurnTimeout` surfaces which budget ran out (`Hub turn idle for <N> s` or `Hub turn exceeded <N> s`). Worker turns and Runs are unchanged.
+
+## [detail, resolved] 2026-12-05 hub-hygiene review findings that changed the work list
+
+- **Finding 4 — withdraw's error type.** The work list said `Error::ConflictError` for a message that is not withdrawable. The code returns `Error::Invalid` with a detail text and the route maps it to `409 conflict`, because `ConflictError` carries no message and a refusal must state its cause (Batch 3 Hard rule). The work-list line now says `Invalid`, with the reason.
+- **Finding 5 — an unlisted test file.** `bins/polyclaved/tests/dsh_hub.rs` came with Task 5 but was not named in the list. It is kept: it covers a turn that finishes normally and one that is cancelled, which the `polyclave-os` unit tests cannot.
+- **Finding 6 — commit attribution.** The Gemini Worker commits on this branch carry no `Co-authored-by:` trailer in several cases; Gemini's official trailer address is not published, and inventing one is forbidden (spec decision 38). The two commits that do name a vendor (`f481e0c`, `6bfbd82`, `860d28a0`) were written by hand by the Worker; the rest say `Run-Id` only. Recorded here instead of rewriting pushed commits.
