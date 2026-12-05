@@ -73,7 +73,7 @@ cargo build --locked -p polyclaved -p polyclave-app
 
 ### 3. 启动守护进程或桌面壳
 
-- **仅启动守护进程**（打印 `http://127.0.0.1:<port>/#token=<token>`，浏览器打开即可）：
+- **仅启动守护进程**（启动行打印 `http://127.0.0.1:<port>/` 与令牌文件 `local-auth.token` 的路径；浏览器打开该地址后粘贴令牌，或设置 `POLYCLAVE_PRINT_TOKEN=1` 让它打印一次可点击的 `#token=` 链接——令牌会因此落进日志，仅用于本地开发）：
   ```sh
   cargo run --locked -p polyclaved
   ```

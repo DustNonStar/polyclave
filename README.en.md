@@ -73,7 +73,7 @@ cargo build --locked -p polyclaved -p polyclave-app
 
 ### 3. Run the daemon or desktop shell
 
-- **Daemon only** (prints `http://127.0.0.1:<port>/#token=<token>`; open it in a browser):
+- **Daemon only** (the startup line prints `http://127.0.0.1:<port>/` and the path of `local-auth.token`; open that address and paste the token, or set `POLYCLAVE_PRINT_TOKEN=1` to print a clickable `#token=` link once — that puts the token in the log and is for local development only):
   ```sh
   cargo run --locked -p polyclaved
   ```
