@@ -436,12 +436,17 @@ impl TurnRunner {
                 }
             }
         }
-        let mut env = command.env;
         #[cfg(unix)]
-        env.push((
-            std::ffi::OsString::from(polyclave_os::TURN_SCOPE_ENV),
-            std::ffi::OsString::from(polyclave_adapters::new_turn_scope()),
-        ));
+        let env = {
+            let mut env = command.env;
+            env.push((
+                std::ffi::OsString::from(polyclave_os::TURN_SCOPE_ENV),
+                std::ffi::OsString::from(polyclave_adapters::new_turn_scope()),
+            ));
+            env
+        };
+        #[cfg(not(unix))]
+        let env = command.env;
         let spec = SpawnSpec {
             supervisor: self.supervisor.clone(),
             worker: command.executable,
