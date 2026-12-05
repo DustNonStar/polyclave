@@ -42,11 +42,13 @@ impl ManagedChild {
         platform::ManagedChild::spawn(command).map(Self)
     }
 
-    /// Spawns `command` with piped stdin/stdout, inherited stderr, its own
-    /// isolated process tree, and `POLYCLAVE_TURN_SCOPE=<marker>` in its environment.
+    /// Spawns `command` with piped stdin/stdout, inherited stderr and its own
+    /// isolated process tree, carrying `POLYCLAVE_TURN_SCOPE=<marker>` in its
+    /// environment. The marker is for the turn's own sweep; this child does not
+    /// sweep it when it shuts down.
     pub fn spawn_scoped(command: &mut Command, marker: &str) -> io::Result<Self> {
         command.env(TURN_SCOPE_ENV, marker);
-        platform::ManagedChild::spawn_scoped(command, marker).map(Self)
+        platform::ManagedChild::spawn(command).map(Self)
     }
 
     /// Spawns `command` with piped stdin/stdout and inherited stderr while
@@ -56,10 +58,10 @@ impl ManagedChild {
     }
 
     /// Spawns `command` in the parent's Unix process group with
-    /// `POLYCLAVE_TURN_SCOPE=<marker>` in its environment.
+    /// `POLYCLAVE_TURN_SCOPE=<marker>` in its environment, for the turn's sweep only.
     pub fn spawn_in_parent_group_scoped(command: &mut Command, marker: &str) -> io::Result<Self> {
         command.env(TURN_SCOPE_ENV, marker);
-        platform::ManagedChild::spawn_in_parent_group_scoped(command, marker).map(Self)
+        platform::ManagedChild::spawn_in_parent_group(command).map(Self)
     }
 
     /// Takes the child's stdin pipe handle.

@@ -11,42 +11,18 @@ use std::time::{Duration, Instant};
 pub(crate) struct ManagedChild {
     child: Option<Child>,
     isolated_group: bool,
-    scope: Option<String>,
 }
 
 impl ManagedChild {
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
-        Self::spawn_inner(command, true, None)
-    }
-
-    pub(crate) fn spawn_scoped(command: &mut Command, marker: &str) -> io::Result<Self> {
-        Self::spawn_inner(
-            command,
-            true,
-            (!marker.is_empty()).then(|| marker.to_owned()),
-        )
+        Self::spawn_inner(command, true)
     }
 
     pub(crate) fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
-        Self::spawn_inner(command, false, None)
+        Self::spawn_inner(command, false)
     }
 
-    pub(crate) fn spawn_in_parent_group_scoped(
-        command: &mut Command,
-        marker: &str,
-    ) -> io::Result<Self> {
-        Self::spawn_inner(
-            command,
-            false,
-            (!marker.is_empty()).then(|| marker.to_owned()),
-        )
-    }
-
-    fn spawn_inner(
-        command: &mut Command,
-        isolated_group: bool,
-        scope: Option<String>,
-    ) -> io::Result<Self> {
+    fn spawn_inner(command: &mut Command, isolated_group: bool) -> io::Result<Self> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -57,7 +33,6 @@ impl ManagedChild {
         command.spawn().map(|child| Self {
             child: Some(child),
             isolated_group,
-            scope,
         })
     }
 
@@ -85,17 +60,16 @@ impl ManagedChild {
             }
             let _ = child.kill();
         }
-        if let Some(marker) = self.scope.as_deref() {
-            let _ = kill_scope(marker);
-        }
     }
 
+    /// Kills this child's tree and its process group. It deliberately does not
+    /// sweep `POLYCLAVE_TURN_SCOPE`: a bridge or a Worker is a child of the turn,
+    /// not its owner, and a sweep from here would kill its own supervisor (and, in
+    /// tests, every sibling that shares the inherited marker). The turn's owner —
+    /// `Process`, the supervisor handle the runner holds — does the sweep.
     pub(crate) fn kill_and_wait(&mut self) {
         if let Some(mut child) = self.child.take() {
             kill_and_wait_child(&mut child, self.isolated_group);
-        }
-        if let Some(marker) = self.scope.take() {
-            let _ = kill_scope(&marker);
         }
     }
 }
@@ -1082,6 +1056,58 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
         assert!(pid_alive(p_pid), "parent {p_pid} was killed");
         let _ = gp.kill();
         let _ = gp.wait();
+    }
+
+    #[test]
+    fn dropping_one_scoped_child_does_not_kill_its_sibling() {
+        // A bridge and a Worker both inherit the same turn marker. When one of them
+        // tears its own child down it must not sweep the shared scope, or the other
+        // child dies with it — the bug that stalled the acp bridge tests whenever a
+        // Worker ran the suite.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("sibling.pid");
+        let marker = "test-scope-shared-sibling";
+        let script = r#"printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 30"#;
+
+        let mut sibling_command = Command::new("/bin/sh");
+        sibling_command
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(&pid_file)
+            .env(super::super::TURN_SCOPE_ENV, marker);
+        let mut sibling =
+            super::super::ManagedChild::spawn_scoped(&mut sibling_command, marker).unwrap();
+
+        let mut doomed_command = Command::new("/bin/sleep");
+        doomed_command
+            .arg("30")
+            .env(super::super::TURN_SCOPE_ENV, marker);
+        let mut doomed =
+            super::super::ManagedChild::spawn_scoped(&mut doomed_command, marker).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "sibling did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sibling_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _guard = KillOnDrop(vec![sibling_pid]);
+
+        doomed.kill_and_wait();
+        assert!(
+            pid_alive(sibling_pid),
+            "sibling {sibling_pid} sharing the marker was killed by another child's teardown"
+        );
+        sibling.kill_and_wait();
+        assert!(
+            !pid_alive(sibling_pid),
+            "sibling should die with its own teardown"
+        );
     }
 
     #[test]

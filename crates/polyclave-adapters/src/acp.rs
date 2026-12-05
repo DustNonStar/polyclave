@@ -1211,15 +1211,13 @@ fn spawn_with_control(
         .env("GEMINI_HOME", &opts.gemini_dir)
         .env("AGY_HOME", &opts.gemini_dir)
         .env_remove("POLYCLAVE_MCP_TOKEN");
-    let scope = std::env::var(polyclave_os::TURN_SCOPE_ENV)
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(crate::new_turn_scope);
+    // The agent inherits the turn marker from this process's environment, so the
+    // turn's own sweep still finds it. This bridge is not the turn's owner and must
+    // not sweep that scope when it tears its child down: doing so killed its own
+    // supervisor, and in a test process it killed every sibling sharing the marker.
     let mut child = match mode {
-        ProcessTreeMode::Isolated => ManagedChild::spawn_scoped(&mut command, &scope),
-        ProcessTreeMode::InheritParent => {
-            ManagedChild::spawn_in_parent_group_scoped(&mut command, &scope)
-        }
+        ProcessTreeMode::Isolated => ManagedChild::spawn(&mut command),
+        ProcessTreeMode::InheritParent => ManagedChild::spawn_in_parent_group(&mut command),
     }
     .map_err(|_| BridgeError::Other("could not start agy acp".to_owned()))?;
     let Some(mut stdin) = child.take_stdin() else {
