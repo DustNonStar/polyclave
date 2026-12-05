@@ -2808,3 +2808,11 @@ Not done:
 - Stale-item cleanup is deliberately untouched and waits for the user's yes: nothing has been resolved, archived or approved. What the lead would do after the merge, on the user's word:
   - resolve as superseded (Batch 6B merged) the six `needs_review` Runs from 2026-12-02: `reac65828`, `rf422ab17`, `r87f2c2a6`, `r5b965c0c`, `rbb3d4b4a`, `rf59f4710`;
   - leave the two sandbox PR gates awaiting approval exactly as they are — `NONXIO/polyclave-free-plan-sandbox#3` (`g6f470abe`, dsh reviewer check) and `#4` (`g318c9d22`, agy reviewer check) — and only close those two PRs on GitHub if the user asks.
+
+## Merge review: dot/sidebar-cleanup (Claude, 2026-12-05)
+
+Verdict: merged into `main` by fast-forward at `4c03917` (13 commits, rebased on `12fa3d5`, Dot's commits kept).
+- Code: read the full diff. `hidden_projects` table and `GET/PUT /api/settings/hidden-projects` (absolute path required, 400 otherwise), unique project labels, hide control in the sidebar and Settings, and the honest attention count look correct.
+- CI: run 47465079829 on the exact head, macOS and Windows Rust checks green.
+- Browser check against the rebuilt daemon and UI (real host data): desktop 1440×900 and phone 375×812 both show the labels `p0b3-bash/repo`, `p0b3-gh/repo`, `p0b4-free/repo`, `polyclave`, with the full path in each head's `title`; "Needs you" shows 23 (was 82); no overflow in `.project-row`; hide buttons 32×32 on desktop, 44×44 on phone; no external requests.
+- Not done: the stale-item cleanup listed above still waits for the user's yes.
