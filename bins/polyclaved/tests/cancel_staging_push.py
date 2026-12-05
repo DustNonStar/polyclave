@@ -71,7 +71,9 @@ os.execv(os.environ['REVIEW_REAL_GIT'],[os.environ['REVIEW_REAL_GIT'],*sys.argv[
     process = subprocess.Popen([daemon],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
     try:
         line = process.stdout.readline().strip()
-        endpoint,bearer = line.split('/#token=')
+        endpoint, rest = line.split('/ (token: ', 1)
+        assert rest.endswith(')'), line
+        bearer = pathlib.Path(rest[:-1]).read_text().strip()
         def api(path, body=None):
             data = None if body is None else json.dumps(body).encode()
             req = urllib.request.Request(endpoint+'/api'+path,data,{'Content-Type':'application/json','Authorization':'Bearer '+bearer})
