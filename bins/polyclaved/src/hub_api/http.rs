@@ -1076,11 +1076,13 @@ fn map_hub_err(err: Error) -> HttpError {
             "scm_unconfigured",
             "Required credentials are not configured",
         ),
-        Error::Http { .. } | Error::Transport | Error::Protocol => HttpError(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            "Upstream SCM or provider request failed",
-        ),
+        Error::Http { .. } | Error::Transport | Error::Protocol | Error::TurnTimeout { .. } => {
+            HttpError(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                "Upstream SCM or provider request failed",
+            )
+        }
         _ => HttpError(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",

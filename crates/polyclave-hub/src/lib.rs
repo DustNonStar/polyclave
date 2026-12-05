@@ -31,6 +31,11 @@ pub enum Error {
     NotStarted,
     #[error("provider could not complete the request")]
     Transport,
+    #[error("{}", format_turn_timeout(*idle, *budget))]
+    TurnTimeout {
+        idle: bool,
+        budget: std::time::Duration,
+    },
     #[error("provider returned HTTP {status}{}", if detail.is_empty() { String::new() } else { format!(": {detail}") })]
     Http { status: u16, detail: String },
     #[error("provider returned an invalid or incomplete stream")]
@@ -50,4 +55,18 @@ pub enum Error {
     #[error("the destination branch is not this gate's to publish")]
     Publish,
 }
+
+fn format_turn_timeout(idle: bool, budget: std::time::Duration) -> String {
+    let amount = if budget.subsec_millis() == 0 && budget.as_secs() > 0 {
+        format!("{} s", budget.as_secs())
+    } else {
+        format!("{} ms", budget.as_millis())
+    };
+    if idle {
+        format!("Hub turn idle for {amount}")
+    } else {
+        format!("Hub turn exceeded {amount}")
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;

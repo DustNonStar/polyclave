@@ -51,6 +51,7 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
         Error::CancelledBeforeStart => "the user stopped the Hub turn before release".into(),
         Error::NotStarted => "the provider did not start".into(),
         Error::Transport => "provider could not complete the request".into(),
+        Error::TurnTimeout { .. } => error.to_string(),
         Error::Protocol => "provider returned an invalid or incomplete stream".into(),
         Error::Limit => "provider response exceeded the configured bound".into(),
         Error::Store => "the local conversation ledger could not be accessed".into(),

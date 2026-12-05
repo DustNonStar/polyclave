@@ -587,6 +587,23 @@ impl CliTransport for SupervisedCli {
         conversation: &Conversation,
         events: broadcast::Sender<ProviderEvent>,
     ) -> Result<HubReply> {
+        self.execute_with_budgets(claim, conversation, events, TurnBudgets::from_env())
+    }
+    fn terminal(&self, turn: i64) {
+        let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
+        let _ = std::fs::remove_file(self.tmp.join(format!("dsh-patch-turn-{turn}.yml")));
+        let _ = std::fs::remove_file(self.tmp.join(format!("mcp-turn-{turn}.json")));
+    }
+}
+
+impl SupervisedCli {
+    pub fn execute_with_budgets(
+        &self,
+        claim: &HubTurn,
+        conversation: &Conversation,
+        events: broadcast::Sender<ProviderEvent>,
+        budgets: TurnBudgets,
+    ) -> Result<HubReply> {
         use std::sync::atomic::Ordering;
         let PreparedLaunch {
             spec,
@@ -632,21 +649,9 @@ impl CliTransport for SupervisedCli {
             }
         });
         let mut collector = CliOutputCollector::new(self.vendor);
-        let started = Instant::now();
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                return Err(Error::Cancelled);
-            }
-            if started.elapsed() >= CLI_TIMEOUT {
-                return Err(Error::Transport);
-            }
-            let line = match receive.recv_timeout(std::time::Duration::from_millis(25)) {
-                Ok(line) => line?,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            collector.push_line(&line, &secrets, &self.store, claim, &events)?;
-        }
+        collect_cli_lines(&receive, &self.stop, budgets, |line| {
+            collector.push_line(line, &secrets, &self.store, claim, &events)
+        })?;
         drop(cleanup);
         let status = child.wait().map_err(|_| Error::Transport)?;
         let stderr_text = stderr_handle
@@ -661,13 +666,106 @@ impl CliTransport for SupervisedCli {
             &events,
         )
     }
-    fn terminal(&self, turn: i64) {
-        let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
-        let _ = std::fs::remove_file(self.tmp.join(format!("dsh-patch-turn-{turn}.yml")));
-        let _ = std::fs::remove_file(self.tmp.join(format!("mcp-turn-{turn}.json")));
+}
+
+const DEFAULT_HUB_TURN_IDLE_SECS: u64 = 300;
+const DEFAULT_HUB_TURN_MAX_SECS: u64 = 5400;
+const HUB_TURN_IDLE_SECS_ENV: &str = "POLYCLAVE_HUB_TURN_IDLE_SECS";
+const HUB_TURN_MAX_SECS_ENV: &str = "POLYCLAVE_HUB_TURN_MAX_SECS";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TurnBudgets {
+    pub idle: Duration,
+    pub max: Duration,
+}
+
+impl Default for TurnBudgets {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(DEFAULT_HUB_TURN_IDLE_SECS),
+            max: Duration::from_secs(DEFAULT_HUB_TURN_MAX_SECS),
+        }
     }
 }
-const CLI_TIMEOUT: Duration = Duration::from_secs(600);
+
+impl TurnBudgets {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        Self {
+            idle: Duration::from_secs(parse_budget_secs(
+                HUB_TURN_IDLE_SECS_ENV,
+                DEFAULT_HUB_TURN_IDLE_SECS,
+                lookup(HUB_TURN_IDLE_SECS_ENV).as_deref(),
+            )),
+            max: Duration::from_secs(parse_budget_secs(
+                HUB_TURN_MAX_SECS_ENV,
+                DEFAULT_HUB_TURN_MAX_SECS,
+                lookup(HUB_TURN_MAX_SECS_ENV).as_deref(),
+            )),
+        }
+    }
+}
+
+fn parse_budget_secs(var: &str, default: u64, raw: Option<&str>) -> u64 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        eprintln!("{var} is empty; falling back to default {default} s");
+        return default;
+    }
+    match trimmed.parse::<u64>() {
+        Ok(secs) if secs > 0 => secs,
+        Ok(_) => {
+            eprintln!("{var} must be greater than 0; falling back to default {default} s");
+            default
+        }
+        Err(_) => {
+            eprintln!("{var} is invalid; falling back to default {default} s");
+            default
+        }
+    }
+}
+
+fn collect_cli_lines(
+    receive: &std::sync::mpsc::Receiver<Result<String>>,
+    stop: &std::sync::atomic::AtomicBool,
+    budgets: TurnBudgets,
+    mut on_line: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let started = Instant::now();
+    let mut last_line = started;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if started.elapsed() >= budgets.max {
+            return Err(Error::TurnTimeout {
+                idle: false,
+                budget: budgets.max,
+            });
+        }
+        if last_line.elapsed() >= budgets.idle {
+            return Err(Error::TurnTimeout {
+                idle: true,
+                budget: budgets.idle,
+            });
+        }
+        let line = match receive.recv_timeout(Duration::from_millis(25)) {
+            Ok(line) => line?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        last_line = Instant::now();
+        on_line(&line)?;
+    }
+    Ok(())
+}
 
 struct CliOutputCollector {
     vendor: Vendor,
@@ -1910,5 +2008,168 @@ for line in sys.stdin:
             );
             assert_eq!(launches[1].0.as_deref(), Some("agy-thread-1"));
         }
+    }
+
+    fn spawn_fake_cli_stream(
+        script: &str,
+    ) -> (
+        std::process::Child,
+        std::process::ChildStdin,
+        std::sync::mpsc::Receiver<Result<String>>,
+    ) {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("python3 fake cli must spawn");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (send, receive) = std::sync::mpsc::sync_channel(64);
+        std::thread::spawn(move || loop {
+            let mut line = String::new();
+            match (&mut stdout).take(1024 * 1024).read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) if n < 1024 * 1024 => {
+                    if send.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                _ => {
+                    let _ = send.send(Err(Error::Protocol));
+                    break;
+                }
+            }
+        });
+        (child, stdin, receive)
+    }
+
+    #[test]
+    fn turn_budgets_default_and_invalid_env_fallback() {
+        let defaults = TurnBudgets::from_lookup(|_| None);
+        assert_eq!(defaults.idle, Duration::from_secs(300));
+        assert_eq!(defaults.max, Duration::from_secs(5400));
+
+        let custom = TurnBudgets::from_lookup(|k| match k {
+            "POLYCLAVE_HUB_TURN_IDLE_SECS" => Some("45".into()),
+            "POLYCLAVE_HUB_TURN_MAX_SECS" => Some("900".into()),
+            _ => None,
+        });
+        assert_eq!(custom.idle, Duration::from_secs(45));
+        assert_eq!(custom.max, Duration::from_secs(900));
+
+        for bad in ["0", "-5", "not-a-number", ""] {
+            let fallback = TurnBudgets::from_lookup(|_| Some(bad.into()));
+            assert_eq!(fallback.idle, Duration::from_secs(300), "bad={bad:?}");
+            assert_eq!(fallback.max, Duration::from_secs(5400), "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn streaming_cli_beyond_idle_budget_completes() {
+        let script = r#"
+import sys, time
+for i in range(12):
+    sys.stdout.write(f"line-{i}\n")
+    sys.stdout.flush()
+    time.sleep(0.05)
+"#;
+        let (mut child, _stdin, receive) = spawn_fake_cli_stream(script);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let budgets = TurnBudgets {
+            idle: Duration::from_millis(200),
+            max: Duration::from_secs(5),
+        };
+        let mut lines = Vec::new();
+        let res = collect_cli_lines(&receive, &stop, budgets, |line| {
+            lines.push(line.trim_end().to_owned());
+            Ok(())
+        });
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(res.is_ok(), "streaming beyond idle should succeed: {res:?}");
+        assert_eq!(lines.len(), 12);
+    }
+
+    #[test]
+    fn silent_cli_fails_at_idle_budget() {
+        let script = r#"
+import sys
+sys.stdout.write("first-line\n")
+sys.stdout.flush()
+sys.stdin.read()
+"#;
+        let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let budgets = TurnBudgets {
+            idle: Duration::from_millis(150),
+            max: Duration::from_secs(5),
+        };
+        let started = Instant::now();
+        let mut lines = Vec::new();
+        let err = collect_cli_lines(&receive, &stop, budgets, |line| {
+            lines.push(line.trim_end().to_owned());
+            Ok(())
+        })
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        drop(stdin);
+        let _ = child.wait();
+        assert_eq!(lines, vec!["first-line"]);
+        assert!(
+            matches!(err, Error::TurnTimeout { idle: true, budget } if budget == Duration::from_millis(150)),
+            "expected idle timeout, got {err:?}"
+        );
+        assert_eq!(err.to_string(), "Hub turn idle for 150 ms");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "should fail near idle budget, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn endless_streaming_cli_fails_at_max_ceiling() {
+        let script = r#"
+import select, sys
+i = 0
+while not select.select([sys.stdin], [], [], 0.04)[0]:
+    try:
+        sys.stdout.write(f"tick-{i}\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        break
+    i += 1
+"#;
+        let (mut child, stdin, receive) = spawn_fake_cli_stream(script);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let budgets = TurnBudgets {
+            idle: Duration::from_millis(200),
+            max: Duration::from_millis(450),
+        };
+        let started = Instant::now();
+        let mut count = 0usize;
+        let err = collect_cli_lines(&receive, &stop, budgets, |_| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        drop(stdin);
+        let _ = child.wait();
+        assert!(count > 0, "should have received lines before max ceiling");
+        assert!(
+            matches!(err, Error::TurnTimeout { idle: false, budget } if budget == Duration::from_millis(450)),
+            "expected max ceiling timeout, got {err:?}"
+        );
+        assert_eq!(err.to_string(), "Hub turn exceeded 450 ms");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "should fail near max ceiling, took {elapsed:?}"
+        );
     }
 }

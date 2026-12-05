@@ -1211,3 +1211,8 @@ Open question for the user when it starts: whether the inline tag is written by 
 ## [detail, open] A decision note is lost when the Review panel re-renders
 
 `apps/polyclave-app/ui/src/views/inspector.ts` builds the decision note as a plain `areaField`, and `renderInspector` re-renders after the Run detail arrives (and on every sync). Text typed in that field before the second render is wiped, so a decision can arrive with an empty note — the UI then refuses it with its own hint and the person has to type again. The browser test `tests/hub-hygiene.mjs` now refills the note on each attempt to stay stable, which is the symptom, not the fix. Fix: keep the note per run in module state (as `confirmAccept` already does), or give the field a `data-field` key that `withFocusPreserved` restores. Small; schedule with the hub chat layout or the next UI task.
+
+## [detail, resolved] 2026-12-05 hub-hygiene Task 4 — Hub turn idle timeout and ceiling
+
+- **Numbers:** idle budget `300 s` (`POLYCLAVE_HUB_TURN_IDLE_SECS`), hard ceiling `5400 s` (`POLYCLAVE_HUB_TURN_MAX_SECS`), read once per turn from the environment; invalid, zero, or empty values fall back to the defaults and log one line naming the variable.
+- **Rationale:** a Hub CLI turn that is still emitting output lines is actively working, whereas a turn that produces nothing for five minutes has stalled. Replacing the fixed 600 s wall-clock `CLI_TIMEOUT` with an idle budget plus a 5400 s ceiling lets long streaming turns finish while still bounding stalled or runaway streams, and `Error::TurnTimeout` surfaces which budget ran out (`Hub turn idle for <N> s` or `Hub turn exceeded <N> s`). Worker turns and Runs are unchanged.
