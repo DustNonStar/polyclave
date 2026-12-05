@@ -2820,3 +2820,58 @@ Verdict: merged into `main` by fast-forward at `4c03917` (13 commits, rebased on
 ### Correction to the sidebar-cleanup merge review (Claude, 2026-12-05)
 
 The browser check ran same-origin at `http://127.0.0.1:4310`, so it never exercised CORS. In the Tauri window (a cross-origin page) the hide button fails with "Load failed": the CORS preflight in `bins/polyclaved/src/auth.rs` accepts only `GET | POST | DELETE` and `cors()` advertises `GET, POST, DELETE`, so every `PUT` from the desktop app is refused — the new `PUT /api/settings/hidden-projects` and the four existing `PUT` calls in `ui/src/api/client.ts` (for example the repo SCM settings). The three hand-check projects were hidden by calling the API directly. Fix scheduled in `hub-hygiene`. Future UI merge reviews also check the action in the Tauri window, not only in a same-origin browser.
+
+## 2026-12-05 — Hub hygiene: desktop PUT, message order, confirm a failed Run, withdraw, turn budgets, orphan processes, token in the log (`dot/hub-hygiene`)
+
+Commits (oldest first):
+- `e631a4d` `docs: add hub hygiene work list`, `42f53e8` `docs: queue the hub chat layout job after hub hygiene`, `16e3055` `docs: add the message-ordering fix to the hub hygiene work list`
+- `5e84053` `fix(daemon): allow PUT in the CORS preflight for the desktop window` (Run `r1075ce88`)
+- `af4997b` `fix(store,ui): return created_at on hub messages so the stream interleaves` (Run `r2cbd6309`), `d3d1815` `test(ui): select the fixture session without an overview click`
+- `2bacb96` `feat(core,daemon,ui): confirm a failed run without changing its status` (Run `rad357537`), `56af08b` `test(ui): open the review panel before asserting the confirm-failure button`, `66b1729` `test(ui): widen the hub-hygiene waits for a loaded machine`
+- `c78128f` `feat(store,daemon,ui): withdraw a queued hub message back to the composer` (Run `rc3e325a3`), `08279c5` `test(ui): re-fill the decision note until the confirm-failure click lands`
+- `d8318a1` `fix(store,ui): withdraw only the user's own queued messages` (Run `r4f144d14`, merge-review finding)
+- `b893cb9` `fix(hub): bound hub turns by idle time and a ceiling, not a fixed ten minutes` (Run `r860d28a0`)
+- `86f4baa` `fix(os,runtime): kill every process a turn started, including ones that called setsid` (Run `rf21116d8`), `6bfbd82` `fix(os,core,adapters): one turn marker per turn and let the fixture accept it` (Run `r6fc4fccc`, regression fix)
+- `80dad91` `fix(daemon): print the page address without the token` (Run `r094f37c7`), `975a9f0` `docs: the daemon prints the address and the token path, not the token`, `e930022` `test(daemon): read the cancel fixture's token from the file, not the log` (Run `ra1423d79`)
+- `29941ec` `docs(review): hub hygiene review (dsh deepseek-flash)` (Run `rd9ba9b88`)
+- `736710f` `fix(ui,daemon): finish the token hint, MCP confirm-failure and the message timestamp` (Run `r23d03624`), `24c009b` `docs: record the hub hygiene review corrections`
+
+Summary:
+- **Desktop PUT (1).** `bins/polyclaved/src/auth.rs` accepts `PUT` in the preflight and advertises `GET, POST, PUT, DELETE`; nothing else moved. The route test sends a real preflight from `Origin: tauri://localhost` and then a `PUT` that succeeds.
+- **Message order (7).** `HubMessage` carries `created_at`, `MESSAGE_COLUMNS` includes `m.created_at`, the two extra columns on the replay query shifted to 8 and 9, and `views/chat.ts` always sorts messages and Run cards together. A long Hub session no longer buries the newest reply under every card.
+- **Confirm failure (2).** `Resolution::ConfirmFailed` (`confirm_failed`) is accepted only for a `failed` Run with no resolution; it writes `resolution`, `result_source='user'` and `updated_at` and touches nothing else — status, result SHA, attempts and evidence stay. The Review panel shows "Confirm failure" with the shared note field, and the lead MCP tool now offers the same decision.
+- **Withdraw (3).** `Store::hub_withdraw_message` deletes only a `source='user'`, `queued=1`, `turn_id IS NULL` row and returns its text; a queued host notice or a started message answers `409` with its cause. The queued tray has a Withdraw button that puts the text back into the composer; `growPrompt` moved to `views/elements.ts`, so `chat.ts` no longer imports the entry module.
+- **Hub turn budgets (4).** Idle 300 s and a 5400 s ceiling, both configurable (`POLYCLAVE_HUB_TURN_IDLE_SECS`, `POLYCLAVE_HUB_TURN_MAX_SECS`), invalid values falling back with one log line; the refusal names the budget that ran out. Recorded in `PLAN-ISSUES.md` with the rationale.
+- **Process cleanup (5).** One `POLYCLAVE_TURN_SCOPE` marker per turn, set on every child; at turn end the host kills the CLI's descendants (deepest first), its process group, and then every same-user process carrying the marker (macOS `KERN_PROCARGS2`, Linux `/proc/<pid>/environ`), so a tool that called `setsid` no longer survives. `tests/fixtures/fake_agent.rs` now allows exactly that marker beside `POLYCLAVE_MCP_TOKEN` and still refuses every other `POLYCLAVE_*` and both GitHub tokens.
+- **Token (6).** The startup line prints `http://127.0.0.1:<port>/ (token: <path>)`; `POLYCLAVE_PRINT_TOKEN=1` is the only way to print the `#token=` link, and it warns. Both READMEs and the local-daemon token hint say so.
+
+Tests:
+- Branch head `24c009b`: `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` clean; `cargo test --locked --workspace` **559 passed, 0 failed**; UI `tsc --noEmit`, `npm run build`, `npm run test:browser` **40 checks ok** (two new files: `tests/chat-ordering.mjs`, `tests/hub-hygiene.mjs`).
+- New Rust coverage: `preflight_allows_put_for_a_desktop_origin`, `hidden_projects_put_succeeds_from_a_desktop_origin`, `hub_messages_carry_created_at`, `message_with_replay_keeps_its_extra_columns`, `messages_route_returns_created_at`, `confirm_failed_*` (four cases), `withdraw_removes_only_a_queued_message`, `withdraw_refuses_a_queued_host_message`, `withdraw_route_refuses_a_started_message_and_accepts_a_queued_one`, `turn_budgets_default_and_invalid_env_fallback`, `streaming_cli_beyond_idle_budget_completes`, `idle_cli_fails_on_the_idle_budget`, `max_budget_stops_a_runaway_stream`, `kill_scope_kills_grandchild_that_called_setsid`, `kill_scope_leaves_process_with_different_marker_alive`, `startup_line_has_no_token_by_default`, `startup_line_prints_the_token_only_on_request`, `resolve_run_confirm_failed_accepts_failed_run_and_refuses_needs_review`.
+- No existing test assertion was changed. `tests/fixtures/fake_agent.rs` gained the documented marker exception (reviewed).
+- Review: `agy` was the Worker, so the review used the new model — `dsh` / `deepseek-official/deepseek-flash` / `medium`, `docs/superpowers/reviews/2026-12-05-hub-hygiene/r1-dsh-deepseek-flash.md`: **APPROVE WITH NITS**. Four of its six nits are fixed in `736710f` (the stale token hint in both languages, the lead MCP enum, the dead ordering fallback, and the work-list wording); the other two are recorded in `PLAN-ISSUES.md` (the extra `dsh_hub.rs` test is kept, and Gemini's unpublished trailer address keeps the commits at `Run-Id` only).
+
+Hand check (isolated daemon on port 4411, its own state directory under `/tmp/hh-check/`, no live state touched):
+- **Token.** `cat` of the daemon's stdout shows `http://127.0.0.1:4411/ (token: /private/tmp/hh-check/state/local-auth.token)`; no 32-hex run in the log; the token file is `-rw-------`.
+- **Desktop PUT.** `OPTIONS` with `Origin: tauri://localhost` and `Access-Control-Request-Method: PUT` → `204` with `access-control-allow-methods: GET, POST, PUT, DELETE`; the following `PUT /api/settings/hidden-projects` with the same origin → `200`, and the project is listed.
+- **created_at.** `GET /api/sessions/<id>/messages` returns `"created_at": "2026-12-05T07:50:50.969Z"` on the message.
+- **Withdraw refusal.** A message the Hub had already picked up (`turn_id: 1`, `queued: false`) answers `409 {"code":"conflict","message":"message already started"}` and stays in the transcript. The queued-user and queued-host cases are covered by the store and route tests above.
+
+Issues:
+- `PLAN-ISSUES.md`: the Task 4 decision (idle + ceiling) is recorded as asked; the two plan defects the Workers hit are recorded (`r660fbcd0` needed `tests/fixtures/fake_agent.rs`, which the ticket did not allow, so it moved to a ticket that does); the decision-note-lost-on-re-render bug is recorded as an open detail item.
+- The regression Task 5 introduced is the one the host gate caught: `base_environment()` minted a fresh marker per call and the fake agent refuses every `POLYCLAVE_*` variable, so nine worker tests exited 30 and one hung. `6bfbd82` fixes both (one marker per turn, documented fixture exception).
+- Commit trailers (decision 38): several Gemini Worker commits carry `Run-Id` only for the reason above.
+
+Cleanup:
+- The isolated `polyclaved` on port 4411 is stopped (port closed); its state stays in `/tmp/hh-check/`.
+- No daemon restart was needed on port 4310 and no live Run was disturbed.
+
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)`.
+
+Not done — manual checks only the merge reviewer or the user can do:
+1. **Real Tauri window:** press the eye-off button on a project and save Settings → Repository merge. This is the case the same-origin browser review missed last time; do it in the desktop window, not the browser.
+2. **Confirm failure:** on a real failed Run, write a note, confirm, and watch the "Needs you" badge drop by one while the Run still reads Failed.
+3. **Withdraw:** with a turn running, send two messages, withdraw the second; its text must return to the composer and it must never send.
+4. **Orphans:** cancel a long Hub turn that has spawned `cargo test`, then `ps -Ao pid=,command=` before and after — nothing from that turn may survive.
+5. **Restart:** restart the daemon, confirm the log carries no token, and open the page by pasting the token from the state directory.
+- The `hub-chat-layout` job is queued after this one and before batch 9; it is recorded in the roadmap and `PLAN-ISSUES.md` and not started.
