@@ -266,18 +266,7 @@ impl ManagedChild {
         })
     }
 
-    pub(crate) fn spawn_scoped(command: &mut Command, _marker: &str) -> io::Result<Self> {
-        Self::spawn(command)
-    }
-
     pub(crate) fn spawn_in_parent_group(command: &mut Command) -> io::Result<Self> {
-        Self::spawn(command)
-    }
-
-    pub(crate) fn spawn_in_parent_group_scoped(
-        command: &mut Command,
-        _marker: &str,
-    ) -> io::Result<Self> {
         Self::spawn(command)
     }
 
