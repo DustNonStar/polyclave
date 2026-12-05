@@ -37,7 +37,8 @@
 - [ ] **Step 2:** run them; they fail.
 - [ ] **Step 3:** implement `Liveness` and wire `collect_cli_lines`: remove the ceiling, keep the 25 ms poll, and evaluate the probe only after `quiet` has elapsed, then every `interval`.
 - [ ] **Step 4:** the error carries the quiet and limit numbers; `Error::TurnTimeout { idle, budget }` becomes `Error::TurnStalled { quiet, limit }` with the message above, and `pr_gate.rs`/`http.rs` map it.
-- [ ] **Step 5:** commit `feat(hub): end a hub turn by activity, not by a wall clock`.
+- [ ] **Step 5: the four hub-hygiene tests move with the budgets.** `crates/polyclave-hub/src/cli_provider.rs` currently carries `turn_budgets_default_and_invalid_env_fallback`, `streaming_cli_beyond_idle_budget_completes`, `silent_cli_fails_at_idle_budget` and `endless_streaming_cli_fails_at_max_ceiling`, which assert `TurnBudgets { idle, max }`. Removing those fields breaks the compile, so this Task rewrites them in the same commit: the defaults/overrides case asserts the new field names, the streaming case keeps proving that a CLI emitting lines completes, the silent case becomes "silent with a flat probe stops at the limit" driven by the injected clock (no real waiting), and the ceiling case becomes "a silent CLI is not stopped before `limit`". Nothing is deleted without that replacement. (Task 5 existed for this and is withdrawn — a branch must compile at every commit.)
+- [ ] **Step 6:** commit `feat(hub): end a hub turn by activity, not by a wall clock`.
 
 ## Task 2: the probes in polyclave-os
 
@@ -63,13 +64,9 @@
 - [ ] **Step 2:** implement with the existing `turn` fields; no new polling loop (the SSE stream already carries turn changes).
 - [ ] **Step 3:** commit `feat(ui): show a live hub turn's work time, quiet time and a stop control`.
 
-## Task 5: replace the tests the budget change invalidates
+## Task 5: withdrawn
 
-**Files:** `crates/polyclave-hub/src/cli_provider.rs` (the four Task 4 tests from hub-hygiene).
-
-- [ ] **Step 1:** the four tests assert the old budgets. Rewrite them to assert the liveness decision (Task 1 already covers the cases; these keep the CLI plumbing honest): a streaming CLI completes, a silent CLI with a busy probe keeps running, a silent CLI with a flat probe stops at the limit, and the message names 15 minutes.
-- [ ] **Step 2:** name the removed work-list line in `HANDOFF.md`: “hub-hygiene Task 4, `POLYCLAVE_HUB_TURN_IDLE_SECS`/`MAX_SECS`”, which spec decision 41 replaces.
-- [ ] **Step 3:** commit `test(hub): assert liveness instead of the removed budgets`.
+The four hub-hygiene budget tests cannot survive without the fields Task 1 removes, so their rewrite moved into Task 1's Step 5 rather than leaving the branch uncompilable between two commits. The `HANDOFF.md` note it owed — “hub-hygiene Task 4, `POLYCLAVE_HUB_TURN_IDLE_SECS`/`MAX_SECS`, replaced by spec decision 41” — moves with it to the report at the end of the branch.
 
 ## Verification before the review Run
 
