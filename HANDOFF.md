@@ -2910,3 +2910,9 @@ The merge review caught a second, sharper form of the same defect: a Worker runn
 - **Regression test.** `dropping_one_scoped_child_does_not_kill_its_sibling`: two children share one marker, one is torn down, and the other is still alive — then dies with its own teardown.
 
 The remaining half of the manual check (a real `agy` Run reaching `done`) still needs a state directory with a commit identity; the scratch daemon on 4412 stops at `commit_and_stage` for that reason, unrelated to this fix.
+
+### Two fixes after the second merge-review round
+
+- **Windows clippy (`18108e3`).** The sweep refactor made `lib.rs` call `platform::ManagedChild::spawn` and `spawn_in_parent_group` on every platform, so the two scoped constructors in `crates/polyclave-os/src/windows.rs` were dead code and `-D warnings` refused the build before any test ran. Removed, matching `unix.rs`.
+- **The three Hub timeout tests (`7285d7a`).** They measured their budgets from `fork`, so on a Windows runner where `python3` takes seconds to start the budget was spent before the fake CLI printed anything: `silent_cli_fails_at_idle_budget` saw no line, `streaming_cli_beyond_idle_budget_completes` got `TurnTimeout { idle: true }`, and `endless_streaming_cli_fails_at_max_ceiling` received none. The tests now wait for the fake CLI's first line — an event, per `AGENTS.md` rule 4 — and start the clocks there; `CLI_TIMING_SCALE` stays for Windows (5) and every assertion is unchanged. These are this branch's own tests from Task 4, so changing them is a fix to the branch, not to an inherited expectation.
+- Verified after both: `POLYCLAVE_TURN_SCOPE=repro-6 cargo test --locked --workspace` → **561 passed, 0 failed**, and clippy clean with `-D warnings`.
