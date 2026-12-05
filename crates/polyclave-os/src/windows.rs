@@ -1,5 +1,8 @@
-use super::{wrapper_arguments, Pipes, ProcessIdentity, SpawnSpec};
-use std::collections::BTreeMap;
+use super::{
+    is_turn_mcp_server, wrapper_arguments, Pipes, ProcessIdentity, ProcessSample, SpawnSpec,
+    TURN_SCOPE_ENV,
+};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -10,6 +13,8 @@ use std::os::windows::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::ptr::{null, null_mut};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -24,9 +29,16 @@ const FOREVER: u32 = u32::MAX;
 const WAIT_SIGNALED: u32 = 0;
 const KILL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+static SCOPE_JOBS: OnceLock<Mutex<HashMap<String, Weak<OwnedHandle>>>> = OnceLock::new();
+
+fn scope_jobs() -> &'static Mutex<HashMap<String, Weak<OwnedHandle>>> {
+    SCOPE_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) struct Process {
     child: OwnedHandle,
-    job: Option<OwnedHandle>,
+    job: Option<Arc<OwnedHandle>>,
+    scope: Option<String>,
     pid: u32,
 }
 
@@ -607,7 +619,15 @@ impl Process {
         self.pid
     }
 
+    fn clear_scope_registration(&mut self) {
+        if let Some(marker) = self.scope.take() {
+            let mut map = scope_jobs().lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&marker);
+        }
+    }
+
     pub(crate) fn cancel(&mut self) -> io::Result<()> {
+        self.clear_scope_registration();
         if let Some(job) = self.job.take() {
             // Drop still executes KILL_ON_JOB_CLOSE even if the explicit termination fails.
             ok(unsafe { TerminateJobObject(raw(&job), 125) })?;
@@ -630,6 +650,7 @@ impl Process {
         let mut code = 0;
         ok(unsafe { GetExitCodeProcess(raw(&self.child), &mut code) })?;
         // No background descendant should outlive the authorized turn.
+        self.clear_scope_registration();
         self.job.take();
         let exit = if code >= 0x8000_0000 {
             (code & 0x7fff_ffff).max(1) as i32
@@ -640,6 +661,7 @@ impl Process {
     }
 
     pub(crate) fn reap_on_drop(&mut self) {
+        self.clear_scope_registration();
         self.job.take();
     }
 
@@ -648,7 +670,9 @@ impl Process {
         let _ = self.wait();
     }
 
-    pub(crate) fn cleanup_scope(&mut self) {}
+    pub(crate) fn cleanup_scope(&mut self) {
+        self.clear_scope_registration();
+    }
 }
 
 fn w(s: &OsStr) -> Vec<u16> {
@@ -775,7 +799,15 @@ pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
     pairs.sort_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
     let env = environment_block(pairs.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())))?;
 
-    let job = kill_on_close_job()?;
+    let scope = spec
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == TURN_SCOPE_ENV)
+        .and_then(|(_, v)| v.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let job = Arc::new(kill_on_close_job()?);
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
     ok(unsafe {
         CreateProcessW(
@@ -806,10 +838,16 @@ pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
         }
         return Err(error);
     }
+    if let Some(marker) = scope.as_ref() {
+        let mut map = scope_jobs().lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.insert(marker.clone(), Arc::downgrade(&job));
+    }
     Ok(Pipes {
         process: Process {
             child,
             job: Some(job),
+            scope,
             pid: pi.dwProcessId,
         },
         control: Box::new(File::from(input_host)),
@@ -870,6 +908,89 @@ pub(crate) fn finish_parent_guard() -> io::Result<()> {
 
 pub(crate) fn sync_marker_parent(_path: &Path) -> io::Result<()> {
     Ok(())
+}
+
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+fn process_image_name(handle: &OwnedHandle) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let rc = unsafe { QueryFullProcessImageNameW(raw(handle), 0, buf.as_mut_ptr(), &mut len) };
+    if rc == 0 || len == 0 {
+        return None;
+    }
+    String::from_utf16(&buf[..len as usize]).ok()
+}
+
+/// Returns live processes belonging to the turn identified by `marker`.
+///
+/// The environment on Windows is not readable for other processes without
+/// reading remote PEB memory, so on Windows the signal comes from the turn's
+/// Job Object process list (`JobObjectBasicProcessIdList`) plus
+/// `GetProcessTimes` instead of scanning process environments.
+/// `QueryFullProcessImageNameW` provides the executable path as `command_line`
+/// (per-process argv is not exposed here). Processes that cannot be inspected
+/// are skipped, and an unknown marker returns an empty list.
+pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
+    if marker.is_empty() {
+        return Vec::new();
+    }
+    let job = {
+        let mut map = scope_jobs().lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.get(marker).and_then(Weak::upgrade)
+    };
+    let Some(job) = job else {
+        return Vec::new();
+    };
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let (handles, _) = job_members_best_effort(&job);
+    let mut samples = Vec::new();
+    for handle in handles {
+        let pid = unsafe { GetProcessId(raw(&handle)) };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        if unsafe { WaitForSingleObject(raw(&handle), 0) } == WAIT_SIGNALED {
+            continue;
+        }
+        let (mut created, mut exited, mut kernel, mut user): (
+            FILETIME,
+            FILETIME,
+            FILETIME,
+            FILETIME,
+        ) = unsafe { zeroed() };
+        if ok(unsafe {
+            GetProcessTimes(
+                raw(&handle),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        })
+        .is_err()
+        {
+            continue;
+        }
+        let ticks =
+            u128::from(filetime_to_u64(kernel)).saturating_add(u128::from(filetime_to_u64(user)));
+        let nanos = ticks.saturating_mul(100);
+        let cpu_time = Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64);
+        let command_line = process_image_name(&handle).into_iter().collect::<Vec<_>>();
+        if is_turn_mcp_server(&command_line) {
+            continue;
+        }
+        samples.push(ProcessSample {
+            pid,
+            ppid: 0,
+            command_line,
+            cpu_time,
+        });
+    }
+    samples
 }
 
 pub fn process_identity(pid: u32) -> io::Result<Option<ProcessIdentity>> {

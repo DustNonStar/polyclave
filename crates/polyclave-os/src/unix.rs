@@ -1,4 +1,7 @@
-use super::{wrapper_arguments, Pipes, ProcessIdentity, SpawnSpec, TURN_SCOPE_ENV};
+use super::{
+    is_turn_mcp_server, wrapper_arguments, Pipes, ProcessIdentity, ProcessSample, SpawnSpec,
+    TURN_SCOPE_ENV,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -569,39 +572,44 @@ fn signal_descendants_deepest_first(root: i32) {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn procargs2_env_has_entry(buf: &[u8], target_entry: &[u8]) -> bool {
+fn parse_procargs2_with_env(buf: &[u8]) -> Option<(Vec<String>, &[u8])> {
     if buf.len() < std::mem::size_of::<i32>() {
-        return false;
+        return None;
     }
     let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if argc < 0 {
-        return false;
+        return None;
     }
     let mut pos = std::mem::size_of::<i32>();
-    // Skip exec_path\0
-    let Some(exec_end) = buf[pos..].iter().position(|&b| b == 0) else {
-        return false;
-    };
+    let exec_end = buf[pos..].iter().position(|&b| b == 0)?;
+    let exec_path = String::from_utf8_lossy(&buf[pos..pos + exec_end]).into_owned();
     pos += exec_end + 1;
     // Skip NUL alignment padding between exec_path and argv[0]
     while pos < buf.len() && buf[pos] == 0 {
         pos += 1;
     }
-    // Skip argc argument strings
+    let mut argv = Vec::new();
     for _ in 0..argc {
-        let Some(arg_end) = buf[pos..].iter().position(|&b| b == 0) else {
-            return false;
-        };
+        let arg_end = buf[pos..].iter().position(|&b| b == 0)?;
+        argv.push(String::from_utf8_lossy(&buf[pos..pos + arg_end]).into_owned());
         pos += arg_end + 1;
     }
-    // Scan NUL-terminated environment entries
-    while pos < buf.len() {
-        let end = buf[pos..]
+    if argv.is_empty() && !exec_path.is_empty() {
+        argv.push(exec_path);
+    }
+    Some((argv, &buf[pos..]))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn env_tail_has_entry(env_tail: &[u8], target_entry: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < env_tail.len() {
+        let end = env_tail[pos..]
             .iter()
             .position(|&b| b == 0)
             .map(|rel| pos + rel)
-            .unwrap_or(buf.len());
-        let entry = &buf[pos..end];
+            .unwrap_or(env_tail.len());
+        let entry = &env_tail[pos..end];
         if entry.is_empty() {
             break;
         }
@@ -613,40 +621,57 @@ fn procargs2_env_has_entry(buf: &[u8], target_entry: &[u8]) -> bool {
     false
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn procargs2_env_has_entry(buf: &[u8], target_entry: &[u8]) -> bool {
+    let Some((_, env_tail)) = parse_procargs2_with_env(buf) else {
+        return false;
+    };
+    env_tail_has_entry(env_tail, target_entry)
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_procargs2(pid: i32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: usize = 0;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size.saturating_add(1024).min(MAX_ENV_INSPECT_BYTES)];
+    let mut actual = buf.len();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut actual,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(actual.min(buf.len()));
+    Some(buf)
+}
+
 fn process_env_has_entry(pid: i32, target_entry: &[u8]) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-        let mut size: usize = 0;
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as u32,
-                std::ptr::null_mut(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 || size == 0 {
+        let Some(buf) = read_macos_procargs2(pid) else {
             return false;
-        }
-        let mut buf = vec![0u8; size.saturating_add(1024).min(MAX_ENV_INSPECT_BYTES)];
-        let mut actual = buf.len();
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as u32,
-                buf.as_mut_ptr().cast(),
-                &mut actual,
-                std::ptr::null_mut(),
-                0,
-            )
         };
-        if rc != 0 {
-            return false;
-        }
-        procargs2_env_has_entry(&buf[..actual.min(buf.len())], target_entry)
+        procargs2_env_has_entry(&buf, target_entry)
     }
     #[cfg(target_os = "linux")]
     {
@@ -670,15 +695,132 @@ fn process_env_has_entry(pid: i32, target_entry: &[u8]) -> bool {
     }
 }
 
-/// Kills every same-uid process whose environment carries `POLYCLAVE_TURN_SCOPE=<marker>`,
-/// excluding the calling process and its ancestor chain, and returns how many processes were signalled.
-pub fn kill_scope(marker: &str) -> usize {
-    if marker.is_empty() {
-        return 0;
+fn process_cmdline_if_in_scope(pid: i32, target_entry: &[u8]) -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let buf = read_macos_procargs2(pid)?;
+        let (argv, env_tail) = parse_procargs2_with_env(&buf)?;
+        env_tail_has_entry(env_tail, target_entry).then_some(argv)
     }
-    let target = format!("{TURN_SCOPE_ENV}={marker}");
-    let target_bytes = target.as_bytes();
-    let procs = list_same_uid_processes();
+    #[cfg(target_os = "linux")]
+    {
+        if !process_env_has_entry(pid, target_entry) {
+            return None;
+        }
+        let Ok(file) = File::open(format!("/proc/{pid}/cmdline")) else {
+            return Some(Vec::new());
+        };
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_ENV_INSPECT_BYTES as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return Some(Vec::new());
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            return Some(Vec::new());
+        }
+        Some(
+            buf.split(|&b| b == 0)
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect(),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, target_entry);
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mach_timebase() -> (u128, u128) {
+    use std::sync::OnceLock;
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+    extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
+    }
+    static TIMEBASE: OnceLock<(u128, u128)> = OnceLock::new();
+    *TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc == 0 && info.denom != 0 {
+            return (u128::from(info.numer), u128::from(info.denom));
+        }
+        (1, 1)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_stat_cpu_ticks(stat: &str) -> Option<u64> {
+    let (_, tail) = stat.rsplit_once(')')?;
+    let mut parts = tail.split_whitespace();
+    if parts.next() == Some("Z") {
+        return None;
+    }
+    let _ppid = parts.next()?;
+    let utime: u64 = parts.nth(9)?.parse().ok()?;
+    let stime: u64 = parts.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+fn process_cpu_time(pid: i32) -> Option<Duration> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+        let info_len = std::mem::size_of::<libc::proc_taskinfo>() as i32;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                info_len,
+            )
+        };
+        if got != info_len {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let ticks =
+            u128::from(info.pti_total_user).saturating_add(u128::from(info.pti_total_system));
+        let (numer, denom) = mach_timebase();
+        let nanos = ticks.saturating_mul(numer) / denom;
+        Some(Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static CLK_TCK: OnceLock<u128> = OnceLock::new();
+        let clk_tck = *CLK_TCK.get_or_init(|| {
+            let v = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            if v > 0 {
+                v as u128
+            } else {
+                100
+            }
+        });
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let ticks = u128::from(parse_linux_stat_cpu_ticks(&stat)?);
+        let nanos = ticks.saturating_mul(1_000_000_000) / clk_tck;
+        Some(Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn caller_and_ancestors(procs: &[(i32, i32)]) -> HashSet<i32> {
     let ppid_by_pid: HashMap<i32, i32> = procs.iter().copied().collect();
     let mut protected = HashSet::new();
     protected.insert(std::process::id() as i32);
@@ -689,6 +831,55 @@ pub fn kill_scope(marker: &str) -> usize {
             _ => break,
         }
     }
+    protected
+}
+
+/// Returns every same-uid live process carrying `POLYCLAVE_TURN_SCOPE=<marker>`,
+/// excluding the caller, its ancestor chain, and this turn's own long-lived MCP
+/// server children (matched by executable and argv). Processes that cannot be
+/// inspected are skipped.
+pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
+    if marker.is_empty() {
+        return Vec::new();
+    }
+    let target = format!("{TURN_SCOPE_ENV}={marker}");
+    let target_bytes = target.as_bytes();
+    let procs = list_same_uid_processes();
+    let protected = caller_and_ancestors(&procs);
+    let mut samples = Vec::new();
+    for (pid, ppid) in procs {
+        if pid <= 1 || protected.contains(&pid) {
+            continue;
+        }
+        let Some(command_line) = process_cmdline_if_in_scope(pid, target_bytes) else {
+            continue;
+        };
+        if is_turn_mcp_server(&command_line) {
+            continue;
+        }
+        let Some(cpu_time) = process_cpu_time(pid) else {
+            continue;
+        };
+        samples.push(ProcessSample {
+            pid: pid as u32,
+            ppid: u32::try_from(ppid).unwrap_or(0),
+            command_line,
+            cpu_time,
+        });
+    }
+    samples
+}
+
+/// Kills every same-uid process whose environment carries `POLYCLAVE_TURN_SCOPE=<marker>`,
+/// excluding the calling process and its ancestor chain, and returns how many processes were signalled.
+pub fn kill_scope(marker: &str) -> usize {
+    if marker.is_empty() {
+        return 0;
+    }
+    let target = format!("{TURN_SCOPE_ENV}={marker}");
+    let target_bytes = target.as_bytes();
+    let procs = list_same_uid_processes();
+    let protected = caller_and_ancestors(&procs);
     let mut killed = Vec::new();
     for (pid, _) in procs {
         if pid <= 1 || protected.contains(&pid) {
@@ -1166,5 +1357,212 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
         buf.extend_from_slice(target.as_bytes());
         buf.extend_from_slice(b"\0\0");
         assert!(super::procargs2_env_has_entry(&buf, target.as_bytes()));
+    }
+
+    #[test]
+    fn parse_procargs2_extracts_argv_and_env() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(b"/usr/local/bin/polyclaved\0\0");
+        buf.extend_from_slice(b"polyclaved\0");
+        buf.extend_from_slice(b"mcp-lead\0");
+        buf.extend_from_slice(b"POLYCLAVE_TURN_SCOPE=scope-abc\0\0");
+        let (argv, env_tail) = super::parse_procargs2_with_env(&buf).unwrap();
+        assert_eq!(argv, vec!["polyclaved", "mcp-lead"]);
+        assert!(super::env_tail_has_entry(
+            env_tail,
+            b"POLYCLAVE_TURN_SCOPE=scope-abc"
+        ));
+    }
+
+    #[test]
+    fn parse_linux_stat_cpu_ticks_extracts_utime_plus_stime() {
+        let sample = "42 (my (proc)) S 1 42 42 0 -1 4194304 10 0 0 0 123 45 0 0 20 0 1 0 999 0 0";
+        assert_eq!(super::parse_linux_stat_cpu_ticks(sample), Some(168));
+        let zombie = "42 (proc) Z 1 42 42 0 -1 0 0 0 0 0 50 10 0 0 20 0 1 0 999 0 0";
+        assert_eq!(super::parse_linux_stat_cpu_ticks(zombie), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_children_reports_a_running_command() {
+        let marker = "test-scope-children-running-cmd";
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .env(super::super::TURN_SCOPE_ENV, marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let _guard = KillOnDrop(vec![child_pid as i32]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let found = loop {
+            let samples = super::scope_children(marker);
+            if let Some(sample) = samples.into_iter().find(|s| s.pid == child_pid) {
+                break sample;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scope_children did not report running sleep command"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(found.pid, child_pid);
+        assert_eq!(found.ppid, std::process::id());
+        assert!(
+            found.command_line.iter().any(|arg| arg.contains("sleep")),
+            "expected sleep in command_line, got {:?}",
+            found.command_line
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let after = super::scope_children(marker);
+        assert!(
+            !after.iter().any(|s| s.pid == child_pid),
+            "exited child {child_pid} should no longer be reported"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_children_excludes_the_turn_owner_and_its_ancestors() {
+        let marker = "test-scope-children-ancestors";
+        if std::env::var("POLYCLAVE_TEST_SCOPE_CHILDREN_OWNER").as_deref() == Ok("1") {
+            let inherited = std::env::var(super::super::TURN_SCOPE_ENV).unwrap();
+            let samples = super::scope_children(&inherited);
+            assert!(
+                samples.is_empty(),
+                "caller and its ancestors must be excluded, got {samples:?}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let done_file = dir.path().join("done.status");
+        let exe = std::env::current_exe().unwrap();
+        let script = r#"
+/bin/sh -c '
+  POLYCLAVE_TEST_SCOPE_CHILDREN_OWNER=1 "$1" scope_children_excludes_the_turn_owner_and_its_ancestors --nocapture >/dev/null 2>&1
+  rc=$?
+  printf "%s\n" "$rc" > "$2.tmp" && mv "$2.tmp" "$2"
+' _ "$1" "$2"
+"#;
+        let mut gp = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(&exe)
+            .arg(&done_file)
+            .env(super::super::TURN_SCOPE_ENV, marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _gp_guard = KillOnDrop(vec![gp.id() as i32]);
+        let status = gp.wait().unwrap();
+        assert!(status.success(), "grandparent exited with {status}");
+        let child_rc = std::fs::read_to_string(&done_file).unwrap();
+        assert_eq!(child_rc.trim(), "0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_children_excludes_a_long_lived_mcp_child() {
+        let marker = "test-scope-children-mcp-excluded";
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_bin = dir.path().join("polyclaved");
+        std::os::unix::fs::symlink("/bin/cat", &mcp_bin).unwrap();
+        std::fs::write(dir.path().join("mcp-lead"), b"").unwrap();
+
+        let mut child = Command::new(&mcp_bin)
+            .current_dir(dir.path())
+            .arg("mcp-lead")
+            .arg("-")
+            .env(super::super::TURN_SCOPE_ENV, marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let _guard = KillOnDrop(vec![child_pid as i32]);
+
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        stdin.write_all(b"ping\n").unwrap();
+        stdin.flush().unwrap();
+        let mut ack = [0u8; 5];
+        stdout.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack, b"ping\n");
+
+        let samples = super::scope_children(marker);
+        assert!(
+            !samples.iter().any(|s| s.pid == child_pid),
+            "long-lived MCP server child {child_pid} must be excluded, got {samples:?}"
+        );
+
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_cpu_time_grows_while_a_child_burns_cpu() {
+        let marker = "test-scope-tree-cpu-grows";
+        let dir = tempfile::tempdir().unwrap();
+        let stop_file = dir.path().join("stop");
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"while [ ! -f "$1" ]; do :; done"#)
+            .arg("_")
+            .arg(&stop_file)
+            .env(super::super::TURN_SCOPE_ENV, marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _guard = KillOnDrop(vec![child.id() as i32]);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let initial = super::super::tree_cpu_time(&super::scope_children(marker));
+        let mut prev = initial;
+        let mut grew = false;
+        while Instant::now() < deadline {
+            let current = super::super::tree_cpu_time(&super::scope_children(marker));
+            if current > initial {
+                assert!(
+                    current >= prev,
+                    "tree_cpu_time must be monotonic while child runs"
+                );
+                grew = true;
+                break;
+            }
+            prev = current;
+            std::thread::yield_now();
+        }
+        std::fs::write(&stop_file, b"stop").unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert!(grew, "tree_cpu_time did not grow while child burned CPU");
+
+        let after_one = super::super::tree_cpu_time(&super::scope_children(marker));
+        let after_two = super::super::tree_cpu_time(&super::scope_children(marker));
+        assert_eq!(after_one, Duration::ZERO);
+        assert_eq!(after_two, Duration::ZERO);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_children_and_tree_cpu_time_return_empty_for_unknown_marker() {
+        assert!(super::scope_children("test-scope-unknown-marker-xyz").is_empty());
+        assert!(super::scope_children("").is_empty());
+        assert_eq!(super::super::tree_cpu_time(&[]), Duration::ZERO);
     }
 }

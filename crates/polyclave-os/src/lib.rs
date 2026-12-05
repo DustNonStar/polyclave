@@ -28,8 +28,95 @@ pub use path::{
     augmented_path_env, canonical_real_path, prepare_isolated_link, resolve_cli_binary,
 };
 pub use platform::{
-    boot_epoch, create_private_dir, desktop_idle_secs, process_identity, write_private_file,
+    boot_epoch, create_private_dir, desktop_idle_secs, process_identity, scope_children,
+    write_private_file,
 };
+
+/// Sample of a live process belonging to a turn scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessSample {
+    pub pid: u32,
+    pub ppid: u32,
+    pub command_line: Vec<String>,
+    pub cpu_time: Duration,
+}
+
+/// Returns the cumulative CPU time across `samples`.
+///
+/// Monotonically non-decreasing for a live process tree; returns
+/// `Duration::ZERO` for an empty slice.
+pub fn tree_cpu_time(samples: &[ProcessSample]) -> Duration {
+    samples.iter().fold(Duration::ZERO, |acc, sample| {
+        acc.saturating_add(sample.cpu_time)
+    })
+}
+
+/// Returns `true` if `command_line` identifies a turn's own long-lived MCP
+/// server child, which must be excluded from `scope_children`.
+///
+/// Rule:
+/// 1. `polyclaved` (or `polyclaved.exe`) invoked with subcommand `mcp-lead`,
+///    `mcp`, or `mcp-server` as `argv[1]`.
+/// 2. A dedicated MCP server executable whose basename is `mcp-lead`,
+///    `mcp-server`, starts with `mcp-`, or ends with `-mcp` / `-mcp-server`.
+/// 3. A script/package runner (`node`, `npx`, `python`, `python3`, `uv`,
+///    `uvx`, `bun`, `deno`) whose non-inline-script argument names an MCP
+///    server entrypoint (`mcp-lead`, `mcp-server`, `mcp-server-*`, `*-mcp`,
+///    `*-mcp-server`, or `@modelcontextprotocol/server-*`).
+pub(crate) fn is_turn_mcp_server(command_line: &[String]) -> bool {
+    let Some(program) = command_line.first() else {
+        return false;
+    };
+    let exe = normalized_exe_name(program);
+    if exe == "polyclaved" {
+        return command_line
+            .get(1)
+            .is_some_and(|arg| matches!(arg.as_str(), "mcp-lead" | "mcp" | "mcp-server"));
+    }
+    if is_mcp_server_name(&exe) {
+        return true;
+    }
+    if matches!(
+        exe.as_str(),
+        "node" | "npx" | "python" | "python3" | "uv" | "uvx" | "bun" | "deno"
+    ) {
+        let mut skip_next = false;
+        for arg in &command_line[1..] {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if matches!(arg.as_str(), "-c" | "-e" | "--eval") {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with('-') || arg.contains(char::is_whitespace) {
+                continue;
+            }
+            if arg.starts_with("@modelcontextprotocol/server-") {
+                return true;
+            }
+            let name = normalized_exe_name(arg);
+            if is_mcp_server_name(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalized_exe_name(arg: &str) -> String {
+    let base = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn is_mcp_server_name(name: &str) -> bool {
+    matches!(name, "mcp-lead" | "mcp-server")
+        || (name.starts_with("mcp-") && name != "mcp-setup")
+        || name.ends_with("-mcp")
+        || name.ends_with("-mcp-server")
+}
 
 /// Child process handle whose entire process tree (process group on Unix, Job
 /// Object on Windows) is terminated and drained on explicit cleanup or drop.
@@ -639,5 +726,74 @@ mod credential_cache_tests {
             .unwrap(),
             "loaded"
         );
+    }
+}
+
+#[cfg(test)]
+mod scope_probe_tests {
+    use super::*;
+
+    #[test]
+    fn tree_cpu_time_sums_samples_and_returns_zero_for_empty() {
+        assert_eq!(tree_cpu_time(&[]), Duration::ZERO);
+        let samples = vec![
+            ProcessSample {
+                pid: 10,
+                ppid: 1,
+                command_line: vec!["cargo".into(), "test".into()],
+                cpu_time: Duration::from_millis(120),
+            },
+            ProcessSample {
+                pid: 11,
+                ppid: 10,
+                command_line: vec!["rustc".into()],
+                cpu_time: Duration::from_millis(380),
+            },
+        ];
+        assert_eq!(tree_cpu_time(&samples), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn is_turn_mcp_server_matches_mcp_lead_and_servers_not_ordinary_commands() {
+        assert!(is_turn_mcp_server(&[
+            "/usr/local/bin/polyclaved".into(),
+            "mcp-lead".into(),
+            "--port".into(),
+            "4310".into(),
+        ]));
+        assert!(is_turn_mcp_server(&[
+            r"C:\Program Files\Polyclave\polyclaved.exe".into(),
+            "mcp-lead".into(),
+        ]));
+        assert!(is_turn_mcp_server(&[
+            "/usr/local/bin/playwright-mcp".into(),
+        ]));
+        assert!(is_turn_mcp_server(&[
+            "npx".into(),
+            "-y".into(),
+            "@modelcontextprotocol/server-filesystem".into(),
+            "/tmp".into(),
+        ]));
+
+        assert!(!is_turn_mcp_server(&[]));
+        assert!(!is_turn_mcp_server(&[
+            "/usr/local/bin/polyclaved".into(),
+            "mcp-setup".into(),
+        ]));
+        assert!(!is_turn_mcp_server(&[
+            "grep".into(),
+            "mcp-lead".into(),
+            "src/".into(),
+        ]));
+        assert!(!is_turn_mcp_server(&[
+            "/bin/sh".into(),
+            "-c".into(),
+            "cargo test mcp-lead".into(),
+        ]));
+        assert!(!is_turn_mcp_server(&[
+            "python3".into(),
+            "-c".into(),
+            "print('mcp-server')".into(),
+        ]));
     }
 }
