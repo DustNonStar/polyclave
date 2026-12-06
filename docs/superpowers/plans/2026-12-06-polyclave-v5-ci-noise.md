@@ -24,8 +24,14 @@
 
 ## Task 2: the two flaky tests
 
-- [ ] **Step 1: `scm_events_route_to_the_owning_hub_and_wake_it`** (`bins/polyclaved/src/hub_api/tests.rs:2865`). On macOS CI `hub-b` ends with two host observations for one event (`left 2, right 1`); locally it passes every time. Find what records the second one — a second `poll_once`, a wake path that observes again, or an event replayed by the mock — and make the observation idempotent per event id (or prove the second write is correct and fix the assertion's premise). Drive it with a barrier, not a sleep.
-- [ ] **Step 2: `revision_commit_and_stage_preserves_prior_attempt_changes_with_partial_paths`** (`crates/polyclave-core/tests/worker.rs:704`). On `windows-latest` the fake worker's loopback connect times out with `Os { code: 10060 }`. Give the fake worker a bounded retry with a documented reason (a Windows connect to a listening socket can lose the first SYN on a loaded runner), or make the listener ready before the worker starts — an event, not a longer sleep.
+**Impact scan (lesson 44, before writing this Task):** both failures live in existing tests, so this Task is the one place where a test may change. Authorized by name, and nothing else:
+- `bins/polyclaved/src/hub_api/tests.rs`: `scm_events_route_to_the_owning_hub_and_wake_it` — the counting assertions may change only if the fix shows that two observations are correct; otherwise the product change keeps them as they are.
+- `crates/polyclave-core/tests/worker.rs`: `revision_commit_and_stage_preserves_prior_attempt_changes_with_partial_paths` and the helper at `:694-710` that opens the loopback connection.
+- `tests/fixtures/fake_agent.rs` (the fake Worker) — in scope: its `TcpStream::connect` calls at `:75` and `:182` are the shape that must copy the real Worker's launch, and it is the fixture the Windows failure goes through.
+- No other test, fixture or assertion is authorized. If the change contradicts one, do not edit it: finish the change, run the full suite, and report every conflict in **one** `PLAN-ISSUES.md` entry (lesson 44), not one per Run.
+
+- [ ] **Step 1: `scm_events_route_to_the_owning_hub_and_wake_it`.** On macOS CI `hub-b` ends with two host observations for one event (`left 2, right 1`); locally it passes every time. Find what records the second one — a second `poll_once`, a wake path that observes again, or an event replayed by the mock — and make the observation idempotent per event id, or prove the second write is correct and say so before touching the assertion. Drive it with a barrier, not a sleep.
+- [ ] **Step 2: `revision_commit_and_stage_preserves_prior_attempt_changes_with_partial_paths`.** On `windows-latest` the fake Worker's loopback connect times out with `Os { code: 10060 }`. Fix it at the fake, the way the real Worker connects (lesson 38): a bounded retry with a documented reason, or a listener that is provably ready before the Worker starts — an event, never a longer sleep.
 - [ ] **Step 3:** run both tests in a loop (20×) on macOS, and record the Windows result from CI.
 - [ ] **Step 4:** commit `test: stop the two flaky failures CI keeps reporting`.
 
