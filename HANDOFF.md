@@ -453,3 +453,12 @@ Not done — for the merge reviewer or the user:
 1. A live Worker run per vendor on the new profile: log in, edit, `cargo test` in the worktree, and `npm run test:browser` in a `claude` or `dsh` Worker (loopback is what unblocks it).
 2. Decide what to do about `agy`'s `localhost:*` exposure (`9230`, `5432`) — pin the language server, wrap it, or accept it.
 3. `KERN_PROCARGS2`: start the daemon with a clean environment and move the Codex Hub MCP token to a private file (separate job).
+
+## Merge reviewer verdict — worker-sandbox (2026-12-06): MERGED
+
+Rebased onto `main` without conflicts; the code is identical to `5ffa446`, whose native macOS and Windows CI is green (`52b1dda` and `e6b5d16` are docs-only; the privacy scan passes on `e6b5d16`). Checked on this Mac with real logins present:
+- fmt, clippy `-D warnings` clean; `cargo test --locked --workspace` 605 passed, 0 failed; sha256 of `~/.dsh/.credentials.yaml` and `~/.codex/auth.json` unchanged before and after.
+- The four shipped Seatbelt profiles, probed under `sandbox-exec` (Run window 47460-47479): claude, dsh and codex bind and connect inside the window, are refused (`EPERM`) on their own server outside it, reach the daemon's MCP port, are refused on the dsh inspector (9230), postgres (5432) and Discord (6463), reach outbound :80/:443 and are refused on :8080; the local auth token, `~/.zsh_history`, `~/Library/Cookies` and the other vendors' logins are hidden; each vendor reads only its own login; writes to `~/.dsh` are refused.
+- `e6b5d16` moved the pre-December history to `docs/handoff-2026-11.md` (HANDOFF.md had crossed the privacy scan's 400 KB limit); every non-empty line of the old file is present in one of the two files.
+
+Open, for the user (not blocking; unchanged from `main`): agy keeps `(remote tcp "localhost:*")` because its language server port cannot be pinned, so an agy Worker still reaches every loopback service, including the DeepSeek Harness inspector on 9230.
