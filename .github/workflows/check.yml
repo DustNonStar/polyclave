@@ -64,9 +64,3 @@ jobs:
         run: |
           cargo test --locked -p polyclave-proto generated_types_match_source_control
           git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts
-      - name: Privacy scan
-        shell: bash
-        run: |
-          git rev-parse --verify origin/main^{commit}
-          git log --format=%H origin/main..HEAD >/dev/null
-          scripts/privacy-scan.sh

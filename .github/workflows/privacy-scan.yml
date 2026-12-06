@@ -1,0 +1,28 @@
+name: privacy-scan
+on:
+  push:
+    branches: [main, 'dot/**']
+permissions:
+  contents: read
+jobs:
+  privacy-scan:
+    name: Privacy scan
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Privacy scan
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_NAME" = "main" ] && [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$EVENT_BEFORE"
+          else
+            git rev-parse --verify origin/main^{commit}
+            base="origin/main"
+          fi
+          git log --format=%H "$base"..HEAD >/dev/null
+          scripts/privacy-scan.sh "$base"
