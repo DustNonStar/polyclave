@@ -1331,3 +1331,7 @@ Recorded now, **not started**: it runs after every job already queued is merged 
 **Wiring:** the Worker's instructions (or the host's Worker preamble) point to `docs/lessons/worker.md`, the manager's to `manager.md`, `scripts/lead/README.md` to `lead.md`. The lead playbook gains a step: when a job merges, add any new reusable lesson to the right role document in the same docs commit as the merge notes.
 
 **Split:** Task 1 is the analysis and the three or four documents (docs only); Task 2 is the wiring into the Worker preamble and the playbooks, with a test that a dispatched Worker's instructions reference `worker.md`. Report `early check ready` after Task 1 so the content is reviewed before the wiring.
+
+## [detail, open] `connect_loopback` busy-spins on a refused connection
+
+`crates/polyclave-core/tests/worker.rs` retries transient loopback errors with `yield_now()`, so a listener that never starts spins for the full 10 s. Not blocking (it only runs on failure), but a short `park_timeout` between attempts is kinder to a loaded runner. Fold it into the next change that touches that file.
