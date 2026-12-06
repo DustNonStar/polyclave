@@ -999,7 +999,7 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
 }
 #[cfg(target_os = "macos")]
 #[test]
-fn claude_worker_seatbelt_isolates_host_state_and_cannot_read_the_token() {
+fn claude_worker_seatbelt_isolates_host_state_and_cannot_reach_the_daemon() {
     polyclave_adapters::set_claude_keychain_disabled(true);
     use polyclave_adapters::MacosSeatbeltIsolation;
     use std::{ffi::OsStr, net::TcpListener, process::Command};
@@ -1092,10 +1092,9 @@ fn claude_worker_seatbelt_isolates_host_state_and_cannot_read_the_token() {
     assert!(!write(&state.join("forbidden")));
     assert!(!write(&mirror.join("forbidden")));
     assert!(!write(&primary.join("forbidden")));
-    // Loopback is open to every vendor now (decision 19 as extended): a Worker can reach
-    // the daemon's port, but it cannot read the token, so an unauthenticated request is
-    // refused. That is the guarantee this test keeps.
-    assert!(connect(&main_api));
+    // Outbound loopback is limited to the MCP port and the Worker's dev window, so the
+    // daemon's own port stays out of reach — and even if it were, the token is unreadable.
+    assert!(!connect(&main_api));
     assert!(
         !run("/bin/cat", &[state.join("local-auth.token").as_os_str()],)
             .status
