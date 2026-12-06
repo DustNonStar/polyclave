@@ -12,10 +12,13 @@
 | 8 | One Hub per project; heterogeneity by model vendor; revise limit 2 with a signed report and the routing function | 21, 22, 36 | done (merged 2026-12-04) |
 | 8.1 | Hub hygiene: desktop PUT over CORS, confirm a failed Run, withdraw a queued message, Hub turn idle timeout, orphan processes, the token in the log | — | merged 2026-12-05 |
 | 8.1.1 | Hub turn liveness: a turn ends by activity, not by a wall clock | 41 | merged 2026-12-06 (`2026-12-05-polyclave-v5-hub-turn-liveness.md`) |
-| 8.1.2 | Worker sandbox: keep the sandbox, keep every permission work needs, tighten only what work does not | 19 (extends) | hub turn liveness merged |
-| 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch, hidden-session polling and cross-session "thinking" bugs | new decision | worker sandbox merged |
+| 8.1.1a | CI noise: docs-only pushes skip CI, the two flaky tests fixed, push at milestones | — | hub turn liveness merged (`2026-12-06-polyclave-v5-ci-noise.md`) |
+| 8.1.1b | The lead as secretary: a turn that dispatches and ends, a turn that starts while Runs run, every queued message in one claim, a concurrency cap | 42, 44, 45 | ci-noise merged (`2026-12-06-polyclave-v5-hub-secretary-loop.md`) |
+| 8.1.2 | Worker sandbox: keep the sandbox, keep every permission work needs, tighten only what work does not | 19 (extends) | hub secretary loop merged |
+| 8.1.3 | Gate pipeline: every result through review, the host's push and CI, a stop for the human merge review | 43 | worker sandbox merged (`2026-12-06-polyclave-v5-gate-pipeline.md`) |
+| 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch, hidden-session polling and cross-session "thinking" bugs | new decision | gate pipeline merged |
 | 8.3 | Project delete: remove every Polyclave record of one project from Settings, in one transaction, refusing while work is live | new decision | hub chat layout merged |
-| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.3 merged (the user's order: liveness, worker sandbox, chat layout, project delete, then batch 9) |
+| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.3 merged (the user's order: liveness, ci-noise, secretary loop, worker sandbox, gate pipeline, chat layout, project delete, then batch 9) |
 | 10 | Design phase: research tasks, signed reports, Hub integration, design decisions with owners | 29, 30, 31 | batch 9 merged |
 | 11 | Problem routing: owners, priority list, quota fallback, two-stage consultation, manager↔Worker messages | 22, 32, 33, 34 | batch 10 merged |
 | 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |

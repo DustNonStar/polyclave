@@ -1277,3 +1277,16 @@ What no permission of work loses (tighten):
 7. **A limit to state plainly.** A same-user process's environment is readable through `sysctl KERN_PROCARGS2`, and Seatbelt cannot block it (seven variants tried). So the daemon must be started with a clean environment, and the Codex Hub MCP token must be passed by a private file rather than `POLYCLAVE_MCP_TOKEN` in the environment.
 
 **Acceptance.** For every vendor, a live Worker run still logs in, edits, runs `cargo test` and `npm run test:browser`, starts and stops its own dev server, and fails cleanly — not by hanging — on an action it is refused; plus profile unit tests for each rule change.
+
+## [direction, queued 2026-12-05] The lead as secretary, every result through the gate, parallel jobs, turns that do not wait (D1–D4)
+
+The user's decisions, recorded as spec decisions 42–45 after turn 930 ran for hours inside one turn: it dispatched Runs one after another and waited for each, then did gates and CI by hand, so the user's and the reviewer's messages queued behind it for hours. The host already wakes a turn with a worker receipt when a Run ends, and the product already has a PR gate pipeline.
+
+- **D1 (decision 42).** The lead is the user's secretary: discuss direction, write plans, Tickets and work lists, dispatch, report progress and problems. It does **not** edit code, switch branches in the main checkout, run `gate.sh`, push or watch CI. After dispatching it ends its turn; results arrive as host notices, which start a new turn.
+- **D2 (decision 43).** Every Worker result goes heterogeneous review → fix rounds (at most 2, then the lead) → the host pushes, opens the PR and watches CI → the gate stops at `awaiting_human_approval`. The merge reviewer checks the diff, the CI and the UI at 1440 and 375, approves, and the host merges, closes the Ticket and notifies the lead. push and merge use the host's own credentials; no agent sandbox holds GitHub credentials. **Never auto-merge** until the user switches it on after the pipeline has run cleanly.
+- **D3 (decision 44).** Standard git flow for parallel work: each job gets its own branch from the latest `main`; two jobs run in parallel only if they touch no common files; when one merges, the other rebases onto the new `main` and re-runs CI before approval. Concurrency is configurable, default 2 jobs and 3 local Runs.
+- **D4 (decision 45).** Hub turns must not be blocked by running Runs: `hub_claim` refuses today while a Run of the session is pending or running (`crates/polyclave-store/src/hub.rs:268-276`), so ending a turn after dispatch would let no new message in and early receipts would wait for the last Run.
+
+Queue: `hub-turn-liveness` (merged) → **ci-noise** (`2026-12-06-polyclave-v5-ci-noise.md`) → **hub-secretary-loop** (`2026-12-06-polyclave-v5-hub-secretary-loop.md`) → **worker-sandbox** → **gate-pipeline** (`2026-12-06-polyclave-v5-gate-pipeline.md`) → hub-chat-layout → project-delete → batch 9.
+
+**Interim, effective now and needing no code:** do not wait for Runs inside a turn — dispatch, report briefly and end the turn; the worker receipt wakes the lead. Until item 1 of the secretary loop merges this helps only between Runs, because a new turn still needs the session's Runs to be quiet. `hub-turn-liveness` finishes the current way for its gates and CI.

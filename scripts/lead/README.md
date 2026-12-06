@@ -13,6 +13,8 @@ This file is for the agent the user makes **lead** (主控). The lead plans each
 
   If a vendor hits its spend cap beyond the configured fallback, stop and ask the user before switching vendors.
 - **Secrets:** never ask for, read, print or repeat a token, API key or password. Do not read keychain secret values.
+- **The lead as secretary (spec decision 42, becomes complete with `hub-secretary-loop`).** From the next turn: dispatch, report briefly and **end the turn** — do not wait for Runs inside a turn; the worker receipt wakes the lead. Until the secretary loop's item 1 merges, a new turn still needs the session's Runs to be quiet, so this helps between Runs. Once that job and `gate-pipeline` land, the lead stops running `gate.sh`, pushing and watching CI altogether: every result goes through the gate, and the host pushes, opens the PR and waits.
+- **Push at milestones (spec decision 43).** Run the gates locally first, then push a branch when a Task is done and reviewed, and for the final report — not after every small commit. A docs-only push is skipped by CI once `ci-noise` lands; until then the merge rule is "the head is green, or every commit after the last green commit touches only docs".
 - **Privacy:** the repository is public. Run `scripts/privacy-scan.sh` before every push; it must print `clean`. Docs never contain local user paths, account names, e-mails or private repository names.
 - **Git:**
   - never push with `--force`;
