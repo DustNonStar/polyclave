@@ -1211,6 +1211,12 @@ fn spawn_with_control(
         .env("GEMINI_HOME", &opts.gemini_dir)
         .env("AGY_HOME", &opts.gemini_dir)
         .env_remove("POLYCLAVE_MCP_TOKEN");
+    if opts.permission_policy == PermissionPolicy::Worker {
+        let (start, end) = crate::dev_port_range_for_worktree(&opts.cwd);
+        command
+            .env("POLYCLAVE_DEV_PORTS", format!("{start}-{end}"))
+            .env("PORT", start.to_string());
+    }
     // The agent inherits the turn marker from this process's environment, so the
     // turn's own sweep still finds it. This bridge is not the turn's owner and must
     // not sweep that scope when it tears its child down: doing so killed its own

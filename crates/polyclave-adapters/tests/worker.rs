@@ -2149,7 +2149,14 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
         "dsh keeps the keychain denial"
     );
     assert!(dsh_profile.contains("(allow network-bind (local ip \"localhost:*\"))"));
-    assert!(dsh_profile.contains("(remote tcp \"localhost:*\")"));
+    assert!(!dsh_profile.contains("(remote tcp \"localhost:*\")"));
+    let (dev_start, dev_end) = polyclave_adapters::dev_port_range_for_worktree(&work);
+    for port in dev_start..=dev_end {
+        assert!(
+            dsh_profile.contains(&format!("(remote tcp \"localhost:{port}\")")),
+            "dsh profile missing dev port {port}"
+        );
+    }
 
     // Claude: the same metadata allowance, keychain still denied, loopback allowed.
     let (_, claude_args) =
@@ -2257,6 +2264,17 @@ fn macos_seatbelt_allows_loopback_and_http_for_every_vendor() {
 
     let iso = MacosSeatbeltIsolation::detect(&state).expect("sandbox-exec on macOS");
 
+    let mcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mcp_port = mcp_listener.local_addr().unwrap().port();
+    let outside_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let outside_port = outside_listener.local_addr().unwrap().port();
+    let (dev_start, dev_end) = polyclave_adapters::dev_port_range_for_worktree(&work);
+    assert!(
+        !(dev_start..=dev_end).contains(&outside_port) && outside_port != mcp_port,
+        "test ephemeral outside port {outside_port} collided with dev/mcp ports"
+    );
+    let mcp_url = format!("http://127.0.0.1:{mcp_port}/mcp");
+
     let scratch = root.join("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
     let render_and_write = |vendor: Vendor, name: &str| {
@@ -2268,14 +2286,7 @@ fn macos_seatbelt_allows_loopback_and_http_for_every_vendor() {
             &[work.clone(), stage.clone(), scratch.clone()]
         };
         let (_, args) = iso
-            .verified_worker_command_for(
-                vendor,
-                &fake_cli,
-                &[],
-                roots,
-                None,
-                "http://127.0.0.1:4310/mcp",
-            )
+            .verified_worker_command_for(vendor, &fake_cli, &[], roots, None, &mcp_url)
             .unwrap();
         let profile = args[1].to_str().unwrap();
         let path = root.join(format!("{name}.sb"));
@@ -2296,10 +2307,18 @@ fn macos_seatbelt_allows_loopback_and_http_for_every_vendor() {
             .unwrap()
     };
 
-    let loopback_accept_py = "\
-import socket, threading
+    let loopback_accept_py = format!(
+        "\
+import errno, socket, threading
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.bind(('127.0.0.1', 0))
+for p in range({dev_start}, {dev_end} + 1):
+    try:
+        srv.bind(('127.0.0.1', p))
+        break
+    except OSError:
+        continue
+else:
+    raise RuntimeError('no free port in dev range')
 srv.listen(1)
 port = srv.getsockname()[1]
 def client():
@@ -2312,7 +2331,22 @@ conn, _ = srv.accept()
 conn.close()
 srv.close()
 t.join()
-";
+
+# MCP port connects.
+m = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+m.connect(('127.0.0.1', {mcp_port}))
+m.close()
+
+# Loopback listener outside the dev range and MCP port is refused with EPERM.
+o = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+o.setblocking(False)
+try:
+    err_out = o.connect_ex(('127.0.0.1', {outside_port}))
+finally:
+    o.close()
+assert err_out == errno.EPERM, f'outside-range loopback unexpectedly allowed: {{err_out}}'
+"
+    );
 
     let outbound_checks_py = "\
 import errno, socket
@@ -2351,7 +2385,7 @@ raise SystemExit(1)
 
     for (vendor, name) in [(Vendor::Claude, "claude"), (Vendor::Dsh, "dsh")] {
         let profile_path = render_and_write(vendor, name);
-        let loopback = run_py(&profile_path, loopback_accept_py);
+        let loopback = run_py(&profile_path, &loopback_accept_py);
         assert!(
             loopback.status.success(),
             "{name}: loopback bind+accept failed: {}",
@@ -2379,5 +2413,91 @@ raise SystemExit(1)
         // buy is isolation from the machine's other interfaces.
         let wildcard = run_py(&profile_path, bind_wildcard_py);
         let _ = (vendor, wildcard);
+    }
+}
+
+#[test]
+fn dev_port_range_is_deterministic_per_run_and_claude_worker_exports_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work_r1_a1 = state.join("worktrees").join("r1-a1");
+    let work_r1_a2 = state.join("worktrees").join("r1-a2");
+    let work_r2_a1 = state.join("worktrees").join("r2-a1");
+    let stage = state.join("staging").join("r1-a1.git");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    for d in [
+        &state.join("tmp"),
+        &work_r1_a1,
+        &work_r1_a2,
+        &work_r2_a1,
+        &stage,
+        &primary,
+        &mirror,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let (s1, e1) = polyclave_adapters::dev_port_range_for_worktree(&work_r1_a1);
+    let (s1_a2, e1_a2) = polyclave_adapters::dev_port_range_for_worktree(&work_r1_a2);
+    let (s2, e2) = polyclave_adapters::dev_port_range_for_worktree(&work_r2_a1);
+    assert!(s1 >= 42000 && e1 < 48000 && e1 == s1 + 19);
+    assert_eq!((s1, e1), (s1_a2, e1_a2));
+    assert_ne!((s1, e1), (s2, e2));
+
+    let fake_cli = root.join(if cfg!(windows) {
+        "fake-cli.cmd"
+    } else {
+        "fake-cli"
+    });
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let ctx = WorkerContext {
+        executable: &fake_cli,
+        state_dir: &state,
+        worktree: &work_r1_a1,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 77,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+    let isolation = MockWorkerIsolation;
+    let cmd = claude_worker(&ctx, Uuid::new_v4(), Some(&isolation)).unwrap();
+    let expected_range = format!("{s1}-{e1}");
+    let expected_port = s1.to_string();
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "POLYCLAVE_DEV_PORTS" && v == expected_range.as_str()));
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "PORT" && v == expected_port.as_str()));
+
+    #[cfg(target_os = "macos")]
+    {
+        let iso = polyclave_adapters::MacosSeatbeltIsolation::detect(&state).unwrap();
+        let iso_ctx = WorkerContext { turn_id: 78, ..ctx };
+        let claude_cmd = claude_worker(&iso_ctx, Uuid::new_v4(), Some(&iso)).unwrap();
+        let profile = claude_cmd.args[1].to_str().unwrap();
+        assert!(!profile.contains("(remote tcp \"localhost:*\")"));
+        assert!(profile.contains("(remote tcp \"localhost:4310\")"));
+        for port in s1..=e1 {
+            assert!(
+                profile.contains(&format!("(remote tcp \"localhost:{port}\")")),
+                "claude profile missing dev port {port}"
+            );
+        }
     }
 }

@@ -207,7 +207,7 @@ impl MacosSeatbeltIsolation {
     }
 
     pub fn build_profile(&self, roots: &[PathBuf]) -> Result<String, Error> {
-        self.profile_for_vendor(Vendor::Claude, roots, None, None)
+        self.profile_for_vendor(Vendor::Claude, roots, None, None, None)
     }
 
     fn profile_for_vendor(
@@ -216,6 +216,7 @@ impl MacosSeatbeltIsolation {
         roots: &[PathBuf],
         config: Option<&Path>,
         mcp_port: Option<u16>,
+        dev_ports: Option<(u16, u16)>,
     ) -> Result<String, Error> {
         if roots.is_empty() {
             return Err(Error::Invalid);
@@ -280,10 +281,21 @@ impl MacosSeatbeltIsolation {
                 }
             }
         }
-        // Workers may run local helper servers (for example language servers or
-        // dev servers) on ephemeral loopback ports, so every vendor gets
-        // loopback bind, accept, and outbound TCP.
-        loopback_rules.push("(remote tcp \"localhost:*\")".to_owned());
+        if let Some((start, end)) = dev_ports {
+            for port in start..=end {
+                let rule = format!("(remote tcp \"localhost:{port}\")");
+                if !loopback_rules.contains(&rule) {
+                    loopback_rules.push(rule);
+                }
+            }
+        }
+        // agy's language server binds an OS-chosen ephemeral port (127.0.0.1:0)
+        // and `agy` / `agy acp` has no CLI flag to pin it (see PLAN-ISSUES.md),
+        // so agy keeps wildcard outbound loopback while other vendors are
+        // restricted to their MCP port and reserved dev range.
+        if vendor == Vendor::Agy {
+            loopback_rules.push("(remote tcp \"localhost:*\")".to_owned());
+        }
         // agy and dsh run shell commands through a pseudo-terminal. Allow only
         // terminals the sandboxed process allocates itself (the pty extension),
         // never another session's /dev/ttys*.
@@ -421,7 +433,9 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
             };
             vec![worktree.clone(), staging.clone(), scratch.clone()]
         };
-        let mut profile = self.profile_for_vendor(vendor, &write_roots, config, Some(port))?;
+        let dev_ports = crate::dev_port_range_for_worktree(&roots[0]);
+        let mut profile =
+            self.profile_for_vendor(vendor, &write_roots, config, Some(port), Some(dev_ports))?;
         let git = Self::escape_sbpl_path(&roots[0].join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
         Ok(self.wrap(worker, args, profile))
@@ -543,6 +557,7 @@ pub fn claude_worker(
     )?;
     let mut env = base_environment();
     apply_staging_temp_env(&paths[1], &mut env, &["CLAUDE_CODE_TMPDIR"])?;
+    crate::apply_dev_ports_env(&paths[0], &mut env);
     env.push((
         "CLAUDE_CONFIG_DIR".into(),
         prepare_isolated_home(ctx.state_dir, Vendor::Claude)?.into_os_string(),

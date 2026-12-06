@@ -408,6 +408,12 @@ pub fn new_turn_scope() -> String {
 }
 
 /// Returns the minimal environment allowlist shared by Worker and Hub CLI subprocesses.
+///
+/// Worker subprocesses additionally receive `POLYCLAVE_DEV_PORTS=<start>-<end>`
+/// and `PORT=<start>` (via [`apply_dev_ports_env`] or the ACP bridge) so any dev
+/// server or browser test started by a Worker listens inside its reserved
+/// loopback window — the only outbound loopback ports Seatbelt permits besides
+/// the host MCP port.
 pub fn base_environment() -> Vec<(OsString, OsString)> {
     const KEYS: &[&str] = &[
         "HOME",
@@ -534,4 +540,59 @@ pub(crate) fn apply_temp_dir_env(
         env.push((key.into(), temp.as_os_str().to_owned()));
     }
     Ok(())
+}
+
+const DEV_PORT_BASE: u16 = 42000;
+const DEV_PORT_WINDOW: u16 = 20;
+const DEV_PORT_SLOTS: u64 = 300;
+
+/// Extracts the Run id from a worktree path (`.../worktrees/<run_id>-a<N>`),
+/// falling back to the directory name (or full path) for custom test paths.
+fn run_id_from_worktree(worktree: &Path) -> &str {
+    let Some(name) = worktree.file_name().and_then(|n| n.to_str()) else {
+        return worktree.to_str().unwrap_or("");
+    };
+    if let Some((prefix, attempt)) = name.rsplit_once("-a") {
+        if !prefix.is_empty() && !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit())
+        {
+            return prefix;
+        }
+    }
+    name
+}
+
+/// Returns the reserved 20-port loopback dev range `(start, end)` (inclusive)
+/// for a Run's worktree.
+///
+/// Arithmetic:
+/// - Base port: `42000`, window size: `20` ports (`start..=start + 19`).
+/// - Slots: `300`, covering `42000..=47999` (below the `49152..=65535` ephemeral
+///   range).
+/// - The Run id extracted from `worktree` is hashed with FNV-1a 64-bit;
+///   `slot = hash % 300`, `start = 42000 + slot * 20`, `end = start + 19`.
+///   Two parallel Runs rarely share a slot, while all turns/attempts of the
+///   same Run share the same window.
+pub fn dev_port_range_for_worktree(worktree: &Path) -> (u16, u16) {
+    let run_id = run_id_from_worktree(worktree);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in run_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let slot = (hash % DEV_PORT_SLOTS) as u16;
+    let start = DEV_PORT_BASE + slot * DEV_PORT_WINDOW;
+    (start, start + DEV_PORT_WINDOW - 1)
+}
+
+/// Sets `POLYCLAVE_DEV_PORTS=<start>-<end>` and `PORT=<start>` in `env` so a
+/// Worker's dev servers and browser tests listen inside its Seatbelt-allowed
+/// loopback range.
+pub(crate) fn apply_dev_ports_env(worktree: &Path, env: &mut Vec<(OsString, OsString)>) {
+    let (start, end) = dev_port_range_for_worktree(worktree);
+    env.retain(|(key, _)| key != "POLYCLAVE_DEV_PORTS" && key != "PORT");
+    env.push((
+        OsString::from("POLYCLAVE_DEV_PORTS"),
+        OsString::from(format!("{start}-{end}")),
+    ));
+    env.push((OsString::from("PORT"), OsString::from(start.to_string())));
 }
