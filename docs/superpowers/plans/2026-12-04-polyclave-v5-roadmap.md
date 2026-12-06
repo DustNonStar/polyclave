@@ -18,7 +18,8 @@
 | 8.1.3 | Gate pipeline: every result through review, the host's push and CI, a stop for the human merge review | 43 | worker sandbox merged (`2026-12-06-polyclave-v5-gate-pipeline.md`) |
 | 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch, hidden-session polling and cross-session "thinking" bugs | new decision | gate pipeline merged |
 | 8.3 | Project delete: remove every Polyclave record of one project from Settings, in one transaction, refusing while work is live | new decision | hub chat layout merged |
-| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.3 merged (the user's order: liveness, ci-noise, secretary loop, worker sandbox, gate pipeline, chat layout, project delete, then batch 9) |
+| 8.4 | CLI edition: two editions on one daemon — one-step install, daemon lifecycle, first run and attention without a window | 46 | project delete merged (2–3 jobs, split as written when it comes up) |
+| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.4 merged (the user's order: liveness, ci-noise, secretary loop, worker sandbox, gate pipeline, chat layout, project delete, CLI edition, then batch 9) |
 | 10 | Design phase: research tasks, signed reports, Hub integration, design decisions with owners | 29, 30, 31 | batch 9 merged |
 | 11 | Problem routing: owners, priority list, quota fallback, two-stage consultation, manager↔Worker messages | 22, 32, 33, 34 | batch 10 merged |
 | 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |

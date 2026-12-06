@@ -236,6 +236,19 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 会话里有 Run 在跑时，主控仍要能开始新回合（每会话仍然只有一个运行中的回合）。
     - 因此 `hub_claim` 不得因该会话还有 pending / running 的 Run 而拒绝；同时所有会改变运行中 Run 的主控工具（`resolve_run`、取消、用同一 Ticket 继续派发）必须串行化或在有纠错轮 / manager 回合进行时安全拒绝。
 
+46. **两个版本，同一个守护进程**（2026-12-06 用户决定）：
+    - **桌面版**：就是今天的 Polyclave.app。
+    - **CLI 版**：完全没有窗口。只有 Claude Code、Codex 或其他支持 MCP 的 agent CLI 的人，装上 Polyclave 后在那位 agent 内部驱动一切——“把这件事派给 codex”、看结果、审查、合并。守护进程仍是唯一的事实来源；CLI 版不引入第二套引擎。
+    - 今天已有的基础：守护进程可脱离 UI 运行；`polyclaved mcp-setup` 打印带设备令牌的 MCP 配置；`polyclaved mcp-lead` 暴露 12 个工具（会话、Ticket、派发、`wait_runs`、`resolve_run`、PR gate 的开/读/批）。
+    - 待补的缺口（按 #1223 的速度规则拆成 2–3 个可独立合并的作业）：
+      1. **一步安装**：`polyclaved setup` 之类的命令签发令牌并把 MCP 条目写进 Claude Code 与 Codex 自己的配置——先展示将写入的差异、写前征得同意、绝不覆盖既有条目；配套可安装形态（Homebrew formula 或发行 tarball），用户不需要 `cargo build`。
+      2. **守护进程生命周期**：`mcp-lead` 今天遇到未运行的守护进程只会报错；改为按需启动（同一二进制、脱离终端、仅 loopback、沿用既有锁保证单实例），并提供可选的登录自启（macOS 用 launchd）、停止与状态命令。
+      3. **无界面的首次运行**：注册项目（仓库路径 → 项目 + Hub 会话，校验与 UI 相同）、列出与隐藏项目、读写审查策略与 SCM 策略。UI 引导能做的事，工具都能做。
+      4. **无界面的注意力**：Run 失败、停滞或需要批准时，CLI 用户靠什么知道——至少 `wait_runs` 的结果里要有，另可选系统通知；不允许静默等待。
+      5. 一份简短的“CLI 快速开始”：安装、setup、第一次派发、批准、合并。
+    - **顺序**：`worker-sandbox`（独立家目录、凭据读取收窄）要在 CLI 版对外提供之前合并，因为 CLI 版会扩大跑 Worker 的人群。
+    - **验收（真实路径，按 #1223）**：在干净的 HOME 上、PATH 里只有假的 `claude` 与假的 `codex`，从打包产物安装、跑 setup，然后在一个 MCP 客户端里注册仓库、建 Ticket、派一个 codex Run、等它结束并读到结果——全程没有浏览器、没有手工启动守护进程；并断言该测试在今天的 `main` 上失败。
+
 ---
 
 ## 3. Cargo Workspace 模块架构与边界

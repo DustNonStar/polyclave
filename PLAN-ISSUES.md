@@ -1290,3 +1290,22 @@ The user's decisions, recorded as spec decisions 42–45 after turn 930 ran for 
 Queue: `hub-turn-liveness` (merged) → **ci-noise** (`2026-12-06-polyclave-v5-ci-noise.md`) → **hub-secretary-loop** (`2026-12-06-polyclave-v5-hub-secretary-loop.md`) → **worker-sandbox** → **gate-pipeline** (`2026-12-06-polyclave-v5-gate-pipeline.md`) → hub-chat-layout → project-delete → batch 9.
 
 **Interim, effective now and needing no code:** do not wait for Runs inside a turn — dispatch, report briefly and end the turn; the worker receipt wakes the lead. Until item 1 of the secretary loop merges this helps only between Runs, because a new turn still needs the session's Runs to be quiet. `hub-turn-liveness` finishes the current way for its gates and CI.
+
+## [direction, queued 2026-12-06] CLI edition: two editions on one daemon (spec decision 46)
+
+Recorded now, **not started**: queued after `project-delete` and before batch 9, split into 2–3 jobs under the speed rules (#1223) when it comes up.
+
+Polyclave ships in two editions on the same daemon. The desktop edition is today's `Polyclave.app`. The CLI edition has no window at all: someone who has only Claude Code and Codex (or any MCP-capable agent CLI) installs Polyclave and drives everything from inside that agent — "dispatch this to codex", review, merge. The daemon stays the single source of truth; the CLI edition adds no second engine.
+
+What exists today (checked on `main` `b2ccc87`): the daemon runs without the UI; `polyclaved mcp-setup` prints an MCP config with a device token; `polyclaved mcp-lead` exposes 12 tools (`list_sessions`, `list_tickets`, `create_ticket`, `extend_ticket`, `close_ticket`, `dispatch_run`, `get_run`, `wait_runs`, `resolve_run`, `open_pr_gate`, `get_pr_gate`, `approve_pr_gate`).
+
+Gaps, each its own mergeable slice:
+1. **Install and setup in one step.** A `polyclaved setup` that issues the token and writes the MCP entry into Claude Code's and Codex's own config — show the diff, ask before writing, never overwrite other entries — plus a packaged install path (Homebrew formula or a release tarball), so nobody runs `cargo build`.
+2. **Daemon lifecycle.** `mcp-lead` today fails with "The local daemon is not running". Start the daemon on demand from `mcp-lead` (same binary, detached, loopback only, one instance through the existing lock), offer an opt-in login service (launchd on macOS), and add stop and status commands.
+3. **First run without a UI.** MCP tools to register a project (repo path → project + Hub session, the same validation as the UI), list and hide projects, read and set the review policy and the SCM policy — everything the UI's onboarding does must be reachable by tool.
+4. **Attention without a UI.** What reaches a CLI user when a Run fails, stalls or needs approval: at least the tool results (`wait_runs` returns it) and an optional system notification. No silent waits.
+5. **A short "CLI quick start"** doc: install, setup, first dispatch, approve, merge.
+
+**Order note:** `worker-sandbox` (separate homes, narrowed credential reads) merges before the CLI edition is offered to other people, because the CLI edition widens who runs Workers.
+
+**Acceptance (real path, per #1223):** on a clean `HOME` with only a fake `claude` and a fake `codex` on `PATH`, install from the packaged artifact, run setup, then from an MCP client register a repo, create a Ticket, dispatch a codex Run, wait for it and read the result — with no browser and no manual daemon start; and assert the test fails on today's `main`.
