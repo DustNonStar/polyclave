@@ -687,6 +687,35 @@ async fn commit_and_stage_uses_only_the_authorized_attempt_and_preserves_r1() {
     server.abort();
 }
 
+/// Connects to a local test listener with a bounded retry on transient loopback
+/// errors (`TimedOut` / Windows `WSAETIMEDOUT` 10060, `ConnectionRefused`,
+/// `ConnectionReset`, `Interrupted`) under parallel test load.
+fn connect_loopback(addr: std::net::SocketAddr) -> std::net::TcpStream {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return std::net::TcpStream::connect(addr).unwrap();
+        }
+        let timeout = remaining.min(Duration::from_secs(2));
+        match std::net::TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::yield_now();
+            }
+            Err(err) => panic!("loopback connect to {addr} failed: {err}"),
+        }
+    }
+}
+
 fn staging_rpc(
     addr: std::net::SocketAddr,
     token: &str,
@@ -694,7 +723,7 @@ fn staging_rpc(
     args: serde_json::Value,
 ) -> serde_json::Value {
     use std::io::Write;
-    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    let mut stream = connect_loopback(addr);
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();

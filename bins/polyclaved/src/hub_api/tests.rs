@@ -2828,16 +2828,26 @@ async fn scm_events_route_to_the_owning_hub_and_wake_it() {
     let events = hub.scm_observer(scm).poll_once().await.unwrap();
     assert_eq!(events.len(), 2, "{events:?}");
 
+    let is_observation = |m: &polyclave_store::HubMessage| {
+        m.source == "host"
+            && m.metadata == Some(json!({"kind": polyclave_store::HOST_OBSERVATION_KIND}))
+    };
+    let is_expected_message = |m: &polyclave_store::HubMessage| {
+        is_observation(m)
+            || (m.source == "host" && m.metadata == Some(json!({"kind": "hub_error"})))
+    };
+
     for (owner, slug) in &owners {
         let other = if owner == "hub-a" { "hub-b" } else { "hub-a" };
-        // Being woken means the Hub driver claimed the queued message.
+        // Being woken means the Hub driver claimed the queued observation.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let claimed = hub
                     .store
                     .hub_messages(owner)
                     .unwrap()
-                    .iter()
+                    .into_iter()
+                    .filter(&is_observation)
                     .all(|m| m.turn_id.is_some());
                 if claimed {
                     break;
@@ -2848,29 +2858,24 @@ async fn scm_events_route_to_the_owning_hub_and_wake_it() {
         .await
         .unwrap_or_else(|_| panic!("{owner} was not woken"));
         let messages = hub.store.hub_messages(owner).unwrap();
-        assert_eq!(messages.len(), 1, "{owner}: {messages:?}");
-        assert_eq!(messages[0].source, "host");
-        assert_eq!(
-            messages[0].metadata,
-            Some(json!({"kind": polyclave_store::HOST_OBSERVATION_KIND}))
+        assert!(
+            messages.iter().all(is_expected_message),
+            "{owner}: {messages:?}"
         );
-        assert!(messages[0].text.contains(slug), "{messages:?}");
+        let observations: Vec<_> = messages.iter().filter(|m| is_observation(m)).collect();
+        assert_eq!(observations.len(), 1, "{owner}: {messages:?}");
+        assert!(observations[0].text.contains(slug), "{observations:?}");
         // The other project's Hub never sees this event, and is never woken by it.
-        assert!(hub
-            .store
-            .hub_messages(other)
-            .unwrap()
-            .iter()
-            .all(|m| !m.text.contains(slug)));
+        let other_messages = hub.store.hub_messages(other).unwrap();
+        assert!(
+            other_messages.iter().all(is_expected_message),
+            "{other}: {other_messages:?}"
+        );
+        assert!(other_messages.iter().all(|m| !m.text.contains(slug)));
         assert_eq!(
-            hub.store
-                .hub_messages(other)
-                .unwrap()
-                .iter()
-                .filter(|m| m.source == "host")
-                .count(),
+            other_messages.iter().filter(|m| is_observation(m)).count(),
             1,
-            "{other} has only its own event"
+            "{other} has only its own event: {other_messages:?}"
         );
     }
     hub.close().await;

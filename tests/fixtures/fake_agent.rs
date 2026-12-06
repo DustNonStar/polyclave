@@ -5,6 +5,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     process::Command,
+    time::{Duration, Instant},
 };
 
 fn main() {
@@ -72,7 +73,7 @@ fn worker(args: &[OsString]) -> i32 {
     if let Some(address) = field(&input, "Fixture barrier: ") {
         let address: SocketAddr = address.parse().unwrap();
         assert!(address.ip().is_loopback());
-        let mut s = TcpStream::connect(address).unwrap();
+        let mut s = connect_loopback(address);
         s.write_all(b"started\n").unwrap();
         let _ = s.read_exact(&mut [0]);
     }
@@ -171,6 +172,37 @@ fn push(branch: &str) {
     let r = format!("refs/heads/{branch}");
     git(&["push", "polyclave-staging", &format!("{r}:{r}")]);
 }
+/// Connects to a local test listener with a bounded retry on transient loopback
+/// errors (`TimedOut` / Windows `WSAETIMEDOUT` 10060, `ConnectionRefused`,
+/// `ConnectionReset`, `Interrupted`) that occur on `windows-latest` under
+/// parallel test load when the host listener has just bound or its accept queue
+/// is momentarily contended.
+fn connect_loopback(addr: SocketAddr) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return TcpStream::connect(addr).unwrap();
+        }
+        let timeout = remaining.min(Duration::from_secs(2));
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::yield_now();
+            }
+            Err(err) => panic!("loopback connect to {addr} failed: {err}"),
+        }
+    }
+}
+
 fn rpc(url: &str, key: &str, name: &str, data: Value) -> Value {
     let (address, path) = url
         .strip_prefix("http://")
@@ -179,7 +211,7 @@ fn rpc(url: &str, key: &str, name: &str, data: Value) -> Value {
         .unwrap();
     let addr: SocketAddr = address.parse().unwrap();
     assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
-    let mut s = TcpStream::connect(addr).unwrap();
+    let mut s = connect_loopback(addr);
     let body=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":data}}).to_string();
     write!(s,"POST /{path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();

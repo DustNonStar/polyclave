@@ -1,5 +1,11 @@
 # Plan issues
 
+## [detail, resolved] 2026-12-06 CI noise Task 2 — `scm_events_route_to_the_owning_hub_and_wake_it` second `source == "host"` row is `hub_error`, not a duplicate observation
+
+1. **What happened.** On macOS CI, `scm_events_route_to_the_owning_hub_and_wake_it` (`bins/polyclaved/src/hub_api/tests.rs:2865`) failed with `left 2, right 1` on `hub.store.hub_messages(other).unwrap().iter().filter(|m| m.source == "host").count()`.
+2. **Why.** `ScmObserver::poll_once` emits one `scm_observation` row per gate (`hub_enqueue_external` is already idempotent per `intent = "scm:{repo_slug}:{pr_number}:{dedupe_key}"`) and calls `hub.kick("hub-a")` / `hub.kick("hub-b")`. Each kicked `Hub::drain` task claims the message (`hub_claim`) and calls `Hub::process`, which fails in `ApiHubProvider::from_registered` because `test_hub()` inserts profile `'api'` (`openai_compat`) without `base_url` or `keyring_account`. `Hub::drain` then calls `finish_error` (`bins/polyclaved/src/hub_api.rs:2716-2718`), which inserts a second `source = 'host'` message with `metadata_json = '{"kind":"hub_error"}'`. Because the test only waits for `turn_id.is_some()` (set by `hub_claim`), it races with `finish_error`: locally the assertions run before `finish_error`, whereas on macOS CI `hub-b`'s `drain` task finishes `finish_error` first.
+3. **Resolution.** Keep `ScmObserver` unchanged and update the counting assertions in `scm_events_route_to_the_owning_hub_and_wake_it` (`bins/polyclaved/src/hub_api/tests.rs:2836-2875`) to filter host observations by `metadata == {"kind": HOST_OBSERVATION_KIND}` while asserting that any other `source == "host"` row is `{"kind": "hub_error"}`.
+
 ## Batch 8 Task 3 review — authorized existing-test change
 
 - `crates/polyclave-hub/src/cli_provider.rs`, `agy_hub_launch_uses_acp_bridge_with_host_tools_only_and_no_disk_config`: the `hub-default` fixture's `repo_cwd` changes from `repo_str` to `repo_str` plus `-second`; the `hub-model` fixture and assertions remain unchanged.
