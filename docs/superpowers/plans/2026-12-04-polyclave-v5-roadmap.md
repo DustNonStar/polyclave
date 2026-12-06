@@ -132,6 +132,7 @@ First use: the three hidden hand-check projects under `/private/tmp/polyclave-hc
 
 - This is a natural first use of the design phase: run `start_research` on "how to use `google/agentmesh` in Polyclave" with every manager, then record the decisions.
 - Then close the adopted gaps and add a two-daemon test on one machine (two state directories and ports) for `worker_run`, `run_status`, token scope and the per-node concurrency limit. The user runs the real two-machine test.
+- **Run preview (user decision, 2026-12-06).** LAN and phone preview is not a Worker feature: a Worker binds its dev server to `127.0.0.1` inside its reserved window and nothing more. The preview comes here, through the daemon: an authenticated **Preview** link on the Run page that proxies to that Run's reserved dev port, the same way remote access works — so a phone on the LAN reaches a Worker's dev server only through the daemon, with its token, and never by a port the Worker opened to the world.
 
 ## Batch 16 — lead work inside Polyclave
 
