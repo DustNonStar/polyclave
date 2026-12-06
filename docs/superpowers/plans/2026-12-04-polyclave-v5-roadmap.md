@@ -11,7 +11,7 @@
 |---|---|---|---|
 | 8 | One Hub per project; heterogeneity by model vendor; revise limit 2 with a signed report and the routing function | 21, 22, 36 | done (merged 2026-12-04) |
 | 8.1 | Hub hygiene: desktop PUT over CORS, confirm a failed Run, withdraw a queued message, Hub turn idle timeout, orphan processes, the token in the log | — | merged 2026-12-05 |
-| 8.1.1 | Hub turn liveness: a turn ends by activity, not by a wall clock | 41 | branch `dot/hub-turn-liveness` (`2026-12-05-polyclave-v5-hub-turn-liveness.md`) |
+| 8.1.1 | Hub turn liveness: a turn ends by activity, not by a wall clock | 41 | merged 2026-12-06 (`2026-12-05-polyclave-v5-hub-turn-liveness.md`) |
 | 8.1.2 | Worker sandbox: keep the sandbox, keep every permission work needs, tighten only what work does not | 19 (extends) | hub turn liveness merged |
 | 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch, hidden-session polling and cross-session "thinking" bugs | new decision | worker sandbox merged |
 | 8.3 | Project delete: remove every Polyclave record of one project from Settings, in one transaction, refusing while work is live | new decision | hub chat layout merged |

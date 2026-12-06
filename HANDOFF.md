@@ -3009,3 +3009,16 @@ Round 2's exclusion by executable name did not survive a real CLI: a `dsh` run i
 - **Consequence to state plainly.** A turn whose CLI prints nothing and starts nothing for the whole `limit` now stalls, which is decision 41's wording ("no output, no tool call, no running command"). The reviewer's earlier check 1 — a silent `sleep 150` under `QUIET=30`/`LIMIT=90` — would now end at 90 s; with the defaults (10/15 min) a 150 s sleep still completes.
 - **UI test timing (`dad20fc`).** The two macOS CI failures were the branch's own new test racing: it waited a fixed 1150 ms for a tick (150 ms of margin), then asserted the Stop POST had landed without waiting for the fetch. Both now wait for the event.
 - **Noted for the worker-sandbox job, not fixed here:** the Hub's `dsh` home starts `@modelcontextprotocol/server-github` (seen on live Hub turn 956, `npm exec … & node`), so a Hub turn inherits GitHub tooling from a shared vendor home. Separate homes belong to that job.
+
+## Merge reviewer verdict — hub-turn-liveness (2026-12-06): MERGED
+
+Reviewed at `5c1546b` (native macOS and Windows CI success, run 47612805450), rebased onto `main` (three docs-only commits; the rebased tree differs from `5c1546b` only in `PLAN-ISSUES.md` and the roadmap, both Markdown). Dot's commits are kept; the rebase's `PLAN-ISSUES.md` conflicts were resolved by taking the branch's text and adding `main`'s two real changes (hub-chat-layout items 6–9 and the worker-sandbox section).
+
+Hand checks, scratch daemon built from `5c1546b`, state in `/tmp/polyclave-hc/liveness-review`, `POLYCLAVE_HUB_TURN_QUIET_SECS=30`, `POLYCLAVE_HUB_TURN_LIMIT_SECS=90`. The fake `dsh` now has the real one's shape: a `/bin/sh` launcher that `exec`s `python3` (the process runs as `Python`, not `dsh`), which starts a resident `/bin/sleep` helper before its first line, like an MCP server.
+- Check 2 (frozen turn) PASS: the CLI was frozen with `kill -STOP` 4 s after start; the turn ended at 90 s with `Stopped after 90 s with no activity (no output, no tool call, no running command). Send a message to continue.`, and the CLI and its helper both exited.
+- Check 1 (long command) PASS: a CLI that runs `sleep 150` after its first line kept the turn alive past the 90 s limit and completed at 150 s with its reply.
+- Check 3 (page) PASS at 1440 and 375: the live line reads `working 33 s · quiet 33 s` and ticks (33 s → 36 s three seconds later); no element overflows; no request in a 3 s idle window; Stop at 1440 ended the turn (`the user stopped the Hub turn.`) and every process of it exited.
+
+Follow-ups, not blockers:
+- The baseline is taken at the first line, so a helper that the agent starts after its first line and that `scope_children`'s MCP argv rule does not recognise would count as work for the whole turn. Real `dsh` starts its GitHub MCP server within about a second of launch, and that server matches the argv rule anyway; worth one live observation on the merged daemon.
+- After a stall, the daemon logged `kill_and_wait_child second signal_group refused pid=…: Operation not permitted` (the group was already gone). Harmless; it could be quieted.
