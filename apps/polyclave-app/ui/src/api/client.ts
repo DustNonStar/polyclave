@@ -9,6 +9,13 @@ import type {
   PrGateDefaultsDto, PrGateDto, RepoScmSettingDto, RunDto, RunEvidenceDto, SessionDto, Vendor, RolePresetDto, ReviewPolicyDto, ReviewMode,
 } from '../generated/proto.js';
 
+export interface LiveTurnSummary {
+  id: number;
+  started_at: string;
+  work_secs: number;
+  quiet_secs: number;
+}
+export type SessionWithTurn = SessionDto & { live_turn?: LiveTurnSummary | null };
 export interface Profile { id: string; display_name: string; kind: string; models: string[] }
 /** Hub message as the daemon serializes it (`metadata`); older fixtures may use `metadata_json`. */
 export interface HubMessage {
@@ -51,7 +58,7 @@ export function api(connection: () => Connection | null) {
     scmAccounts: () => call<{ reviewer_account: boolean }>('/api/settings/scm-accounts'),
     saveRepoScmSetting: (body: Omit<RepoScmSettingDto, 'updated_at' | 'merge_mode' | 'extra_sensitive_paths'> & Partial<Pick<RepoScmSettingDto, 'merge_mode' | 'extra_sensitive_paths'>>) => { const c = connection(); return c ? request<RepoScmSettingDto>(c, '/api/settings/repo-scm', body, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
     applyProtection: (repo_slug: string, base_branch: string) => call<{ required_approving_review_count: number }>('/api/settings/repo-scm/apply-protection', { repo_slug, base_branch, confirm: true }),
-    sessions: () => call<SessionDto[]>('/api/sessions'),
+    sessions: () => call<SessionWithTurn[]>('/api/sessions'),
     register: (name: string, repo_cwd: string) => call<SessionDto>('/api/sessions', { name, repo_cwd }),
     profiles: () => call<Profile[]>('/api/profiles'),
     switchProfile: (id: string, profile_id: string, model: string) => call<{ updated: boolean }>(s(id) + '/profile', { profile_id, model }),

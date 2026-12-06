@@ -673,6 +673,7 @@ impl SupervisedCli {
         );
         let mut collector = CliOutputCollector::new(self.vendor);
         if let Err(err) = collect_cli_lines(&receive, &self.stop, liveness, |line| {
+            self.store.record_hub_turn_activity(claim.id);
             collector.push_line(line, &secrets, &self.store, claim, &events)
         }) {
             if !matches!(err, Error::Cancelled) {

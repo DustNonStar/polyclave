@@ -489,14 +489,45 @@ async fn exchange_pairing(
 }
 
 async fn sessions(State(app): State<App>) -> Reply {
-    Ok(Json(json!(blocking(move||app.store.read(|db|{
-        let mut q=db.prepare("SELECT id,name,role,repo_cwd,profile_id,provider_model,vendor,rolling_summary,agent_thread_id,created_at FROM sessions ORDER BY id")?;
-        let list=q.query_map([],|r|Ok(json!({
-            "id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"role":r.get::<_,String>(2)?,
-            "repo_cwd":r.get::<_,String>(3)?,"profile_id":r.get::<_,String>(4)?,"provider_model":r.get::<_,String>(5)?,
-            "vendor":r.get::<_,Option<String>>(6)?,"rolling_summary":r.get::<_,String>(7)?,
-            "agent_thread_id":r.get::<_,Option<String>>(8)?,"created_at":r.get::<_,String>(9)?
-        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let store = app.store.clone();
+    Ok(Json(json!(blocking(move || app.store.read(|db| {
+        let mut q = db.prepare(
+            "SELECT s.id,s.name,s.role,s.repo_cwd,s.profile_id,s.provider_model,s.vendor,
+                    s.rolling_summary,s.agent_thread_id,s.created_at,
+                    t.id,t.started_at,
+                    COALESCE(CAST(MAX(0, (julianday('now') - julianday(t.started_at)) * 86400) AS INTEGER), 0)
+             FROM sessions s
+             LEFT JOIN turns t
+               ON t.session_id = s.id AND t.status = 'running' AND t.run_id IS NULL AND t.mode != 'consult'
+             ORDER BY s.id",
+        )?;
+        let list = q.query_map([], |r| {
+            let live_turn = match r.get::<_, Option<i64>>(10)? {
+                Some(turn_id) => {
+                    let started_at: String = r.get(11)?;
+                    let work_secs: i64 = r.get(12)?;
+                    let quiet_secs = store
+                        .last_hub_turn_activity(turn_id)
+                        .map(|ts| i64::try_from(ts.elapsed().as_secs()).unwrap_or(i64::MAX))
+                        .unwrap_or(work_secs)
+                        .min(work_secs);
+                    Some(json!({
+                        "id": turn_id,
+                        "started_at": started_at,
+                        "work_secs": work_secs,
+                        "quiet_secs": quiet_secs,
+                    }))
+                }
+                None => None,
+            };
+            Ok(json!({
+                "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "role": r.get::<_, String>(2)?,
+                "repo_cwd": r.get::<_, String>(3)?, "profile_id": r.get::<_, String>(4)?, "provider_model": r.get::<_, String>(5)?,
+                "vendor": r.get::<_, Option<String>>(6)?, "rolling_summary": r.get::<_, String>(7)?,
+                "agent_thread_id": r.get::<_, Option<String>>(8)?, "created_at": r.get::<_, String>(9)?,
+                "live_turn": live_turn,
+            }))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(list)
     })).await?)))
 }
@@ -1106,5 +1137,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn sessions_exposes_live_hub_turn_work_and_quiet_times() {
+        let (_dir, store, app) = fixture();
+        store.builtin_profiles().unwrap();
+        let (hub_id, _) = store.project_hub("/repo/live-turn", "LiveHub").unwrap();
+        store
+            .hub_enqueue(&hub_id, "req-live-turn", "work on it")
+            .unwrap();
+        let claim = store
+            .hub_claim(&hub_id, "host-1", "boot-1")
+            .unwrap()
+            .unwrap();
+        store.hub_authorize(claim.id, None).unwrap();
+        store
+            .write({
+                let hub_id = hub_id.clone();
+                move |db| {
+                    db.execute(
+                        "UPDATE turns SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-180 seconds') WHERE id = ?1 AND session_id = ?2",
+                        rusqlite::params![claim.id, hub_id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/sessions")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let list: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        let hub = list.iter().find(|s| s["id"] == hub_id).unwrap();
+        let live = &hub["live_turn"];
+        assert_eq!(live["id"], claim.id);
+        assert!(live["work_secs"].as_i64().unwrap() >= 179);
+        assert!(live["quiet_secs"].as_i64().unwrap() <= 5);
+
+        store.hub_end_without_reply(claim.id, "exit").unwrap();
+        let after_resp = app
+            .oneshot(
+                Request::get("/api/sessions")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_resp.status(), StatusCode::OK);
+        let after_body = after_resp.into_body().collect().await.unwrap().to_bytes();
+        let after_list: Vec<serde_json::Value> = serde_json::from_slice(&after_body).unwrap();
+        let after_hub = after_list.iter().find(|s| s["id"] == hub_id).unwrap();
+        assert!(after_hub["live_turn"].is_null());
     }
 }

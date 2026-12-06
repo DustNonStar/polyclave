@@ -1,5 +1,5 @@
 // Center pane: breadcrumb, message stream with thinking cards, tool calls and Worker run cards, live turn.
-import type { Api, HubMessage } from '../api/client.js';
+import type { Api, HubMessage, SessionWithTurn } from '../api/client.js';
 import { t } from '../i18n.js';
 import type { JsonValue, RunDto } from '../generated/proto.js';
 import { S, hubSessions, runLabel, runTone, selectedSession, sessionRuns, vendorOf } from '../state/store.js';
@@ -11,6 +11,52 @@ import { createTicket, rememberRule } from './flows.js';
 import { currentModelLabel } from './model-select.js';
 
 const rendered = new Set<string>();
+const liveTiming = new Map<string, { turnId: number; startedAtMs: number; lastActivityMs: number; seenDelta: boolean; lastLen: number }>();
+let liveApi: Api | null = null;
+let liveAct: Actions | null = null;
+let liveTick = 0;
+
+function formatElapsed(ms: number): string {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 60) return t('conversation.durationSec', { n: secs });
+  if (secs < 3600) return t('conversation.durationMin', { n: Math.floor(secs / 60) });
+  return t('conversation.durationHour', { n: Math.floor(secs / 3600) });
+}
+
+function updateLiveTimingDisplay(sessionId: string): void {
+  const el = document.getElementById('live-timing');
+  if (!el) return;
+  const entry = liveTiming.get(sessionId);
+  if (!entry) { el.textContent = ''; return; }
+  const now = Date.now();
+  el.textContent = t('conversation.liveTurnTiming', {
+    work: formatElapsed(now - entry.startedAtMs),
+    quiet: formatElapsed(now - entry.lastActivityMs),
+  });
+}
+
+function ensureLiveControls(): void {
+  const head = byId('live').querySelector('.msg-head');
+  if (!head) return;
+  if (!document.getElementById('live-timing')) {
+    const timing = h('span', { id: 'live-timing', class: 'live-timing' });
+    const spacer = h('span', { class: 'spacer' });
+    const stopBtn = button([icon('stop', 'ic--sm'), h('span', { id: 'live-stop-label', text: t('conversation.stop') })], () => {
+      if (!S.selected || !liveApi) return;
+      stopBtn.disabled = true;
+      void liveApi.cancelTurn(S.selected)
+        .then(() => liveAct?.tell(t('conversation.stoppingTurn'), 'info'))
+        .catch(e => liveAct?.problem(e))
+        .finally(() => { stopBtn.disabled = false; });
+    }, 'btn-ghost live-stop', { id: 'live-stop', 'data-focus-key': 'live-stop', 'aria-label': t('composer.stopTurn') });
+    head.append(timing, spacer, stopBtn);
+  } else {
+    const stopBtn = document.getElementById('live-stop');
+    const stopLabel = document.getElementById('live-stop-label');
+    if (stopBtn) stopBtn.setAttribute('aria-label', t('composer.stopTurn'));
+    if (stopLabel) stopLabel.textContent = t('conversation.stop');
+  }
+}
 
 interface ToolCall { name: string; args: string }
 function toolCalls(m: HubMessage): ToolCall[] {
@@ -118,7 +164,24 @@ function welcome(): HTMLElement {
 }
 
 export function renderChat(api: Api, act: Actions): void {
-  const s = selectedSession();
+  liveApi = api;
+  liveAct = act;
+  const s = selectedSession() as SessionWithTurn | undefined;
+  if (s && !S.global) {
+    if (s.live_turn) {
+      const now = Date.now();
+      const prev = liveTiming.get(s.id);
+      liveTiming.set(s.id, {
+        turnId: s.live_turn.id,
+        startedAtMs: now - Math.max(0, s.live_turn.work_secs) * 1000,
+        lastActivityMs: now - Math.max(0, s.live_turn.quiet_secs) * 1000,
+        seenDelta: prev?.seenDelta ?? S.live.has(s.id),
+        lastLen: prev?.lastLen ?? 0,
+      });
+    } else if (s.live_turn === null) {
+      liveTiming.delete(s.id);
+    }
+  }
   byId('crumb-project').textContent = S.global ? t('chat.allProjects') : s ? basename(s.repo_cwd) : 'Polyclave';
   byId('title').textContent = S.global ? t('chat.globalHub') : s?.name ?? t('chat.workspaceHub');
 
@@ -195,15 +258,49 @@ export function renderChat(api: Api, act: Actions): void {
 
 /** Update only the live turn (called on every delta, so it never rebuilds history). */
 export function renderLive(): void {
-  const live = S.selected && !S.global ? S.live.get(S.selected) : undefined;
+  const sid = S.selected && !S.global ? S.selected : null;
+  const s = sid ? (selectedSession() as SessionWithTurn | undefined) : undefined;
+  const streamLive = sid ? S.live.get(sid) : undefined;
+  if (sid && streamLive) {
+    const len = streamLive.text.length + streamLive.reasoning.length;
+    const prev = liveTiming.get(sid);
+    const now = Date.now();
+    if (!prev) {
+      liveTiming.set(sid, { turnId: 0, startedAtMs: now, lastActivityMs: now, seenDelta: true, lastLen: len });
+    } else {
+      prev.seenDelta = true;
+      if (len > prev.lastLen) {
+        prev.lastActivityMs = now;
+        prev.lastLen = len;
+      }
+    }
+  } else if (sid && !streamLive) {
+    const prev = liveTiming.get(sid);
+    if (prev?.seenDelta) liveTiming.delete(sid);
+  }
+  const serverTurn = sid && s?.live_turn ? s.live_turn : null;
+  const active = Boolean(streamLive || serverTurn);
   const box = byId('live');
-  box.hidden = !live;
-  byId('cancel').hidden = !live;
-  if (!live) return;
+  box.hidden = !active;
+  byId('cancel').hidden = !active;
+  if (!active || !sid) {
+    if (liveTick) { clearInterval(liveTick); liveTick = 0; }
+    return;
+  }
+  ensureLiveControls();
+  updateLiveTimingDisplay(sid);
+  if (!liveTick) {
+    liveTick = window.setInterval(() => {
+      if (S.selected && !S.global && !byId('live').hidden) updateLiveTimingDisplay(S.selected);
+      else if (liveTick) { clearInterval(liveTick); liveTick = 0; }
+    }, 1000);
+  }
   const think = byId<HTMLDetailsElement>('live-think');
-  think.hidden = !live.reasoning;
-  byId('live-reasoning').textContent = live.reasoning;
-  byId('live-state').textContent = live.text ? t('conversation.writing') : t('conversation.thinking');
+  const reasoning = streamLive?.reasoning ?? '';
+  const text = streamLive?.text ?? '';
+  think.hidden = !reasoning;
+  byId('live-reasoning').textContent = reasoning;
+  byId('live-state').textContent = text ? t('conversation.writing') : t('conversation.thinking');
   const stream = byId('stream');
-  if (stream.textContent !== live.text) stream.textContent = live.text;
+  if (stream.textContent !== text) stream.textContent = text;
 }

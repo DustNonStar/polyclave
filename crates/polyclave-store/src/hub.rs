@@ -295,9 +295,16 @@ impl Store {
                 WHERE id=?1 AND phase='prepared' AND status='running' AND mode IN ('hub','manager')",params![turn,pid,start])?!=1 {
                 return Err(Error::ConflictError);
             }
+            Store::append_change(
+                db,
+                ChangeTopic::Turn,
+                &turn.to_string(),
+                &json!({"id": turn, "status": "running", "phase": "authorized"}),
+            )?;
             Ok(())
         })?;
         self.clear_hub_mcp_activity(turn);
+        self.record_hub_turn_activity(turn);
         Ok(())
     }
 

@@ -23,6 +23,7 @@ struct Inner {
     thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
     mcp_activity: Mutex<HashMap<i64, Instant>>,
+    turn_activity: Mutex<HashMap<i64, Instant>>,
 }
 
 impl Drop for Inner {
@@ -165,17 +166,27 @@ impl Store {
             thread: Some(thread),
             readers: Mutex::new(Vec::new()),
             mcp_activity: Mutex::new(HashMap::new()),
+            turn_activity: Mutex::new(HashMap::new()),
         })))
     }
 
     /// Record the monotonic timestamp of the latest authenticated MCP request for `turn_id`.
     pub fn record_hub_mcp_activity(&self, turn_id: i64) {
-        let mut map = self
+        let now = Instant::now();
+        {
+            let mut map = self
+                .0
+                .mcp_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(turn_id, now);
+        }
+        let mut turn_map = self
             .0
-            .mcp_activity
+            .turn_activity
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.insert(turn_id, Instant::now());
+        turn_map.insert(turn_id, now);
     }
 
     /// Return the monotonic timestamp of the latest authenticated MCP request for `turn_id`, if any.
@@ -188,14 +199,42 @@ impl Store {
         map.get(&turn_id).copied()
     }
 
-    /// Remove any recorded MCP activity timestamp for `turn_id`.
-    pub fn clear_hub_mcp_activity(&self, turn_id: i64) {
+    /// Record the monotonic timestamp of any observed activity (output line, MCP call) for `turn_id`.
+    pub fn record_hub_turn_activity(&self, turn_id: i64) {
         let mut map = self
             .0
-            .mcp_activity
+            .turn_activity
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.remove(&turn_id);
+        map.insert(turn_id, Instant::now());
+    }
+
+    /// Return the monotonic timestamp of the latest observed activity for `turn_id`, if any.
+    pub fn last_hub_turn_activity(&self, turn_id: i64) -> Option<Instant> {
+        let map = self
+            .0
+            .turn_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&turn_id).copied()
+    }
+
+    /// Remove any recorded MCP and turn activity timestamps for `turn_id`.
+    pub fn clear_hub_mcp_activity(&self, turn_id: i64) {
+        {
+            let mut map = self
+                .0
+                .mcp_activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&turn_id);
+        }
+        let mut turn_map = self
+            .0
+            .turn_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        turn_map.remove(&turn_id);
     }
 
     pub fn write<T, F>(&self, job: F) -> Result<T>

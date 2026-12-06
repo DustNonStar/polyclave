@@ -63,6 +63,14 @@
 
 .msg { display: grid; gap: 8px; min-width: 0; }
 .msg-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-xs); color: var(--faint); font-family: var(--mono); letter-spacing: .02em; }
+.msg--live .msg-head { flex-wrap: wrap; }
+.live-timing { color: var(--mute); font-variant-numeric: tabular-nums; }
+.live-stop {
+  min-height: 32px; min-width: 32px; padding: 0 10px;
+  font-size: var(--fs-xs); color: var(--mute); border-radius: var(--r-pill);
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+}
+.live-stop:hover { color: var(--ink); }
 .msg-who { color: var(--mute); font-weight: 600; text-transform: uppercase; letter-spacing: .08em; }
 .msg-head .spacer { flex: 1; }
 .msg-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.62; color: var(--ink); }
@@ -139,7 +147,7 @@
   .model-trigger { max-width: 170px; min-height: 44px; }
   .history-scroll { padding: 14px 12px 6px; }
   .msg--user .msg-tools { opacity: 1; }
-  .msg-tools button, .run-card .run-actions button { min-height: 44px; height: 44px; }
+  .msg-tools button, .run-card .run-actions button, .live-stop { min-height: 44px; height: 44px; }
   .think-card > summary { min-height: 44px; }
   .model-option { min-height: 44px; }
 }
