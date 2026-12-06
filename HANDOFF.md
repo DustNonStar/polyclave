@@ -3022,3 +3022,5 @@ Hand checks, scratch daemon built from `5c1546b`, state in `/tmp/polyclave-hc/li
 Follow-ups, not blockers:
 - The baseline is taken at the first line, so a helper that the agent starts after its first line and that `scope_children`'s MCP argv rule does not recognise would count as work for the whole turn. Real `dsh` starts its GitHub MCP server within about a second of launch, and that server matches the argv rule anyway; worth one live observation on the merged daemon.
 - After a stall, the daemon logged `kill_and_wait_child second signal_group refused pid=…: Operation not permitted` (the group was already gone). Harmless; it could be quieted.
+
+- `ebd039a` ci: skip the gate for docs-only pushes — Task 1 done; the two pushes below are its acceptance.
