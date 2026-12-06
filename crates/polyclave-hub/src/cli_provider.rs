@@ -2440,22 +2440,21 @@ for i in range(12):
         let (mut child, _stdin, receive) = spawn_fake_cli_stream(script);
         let stop = std::sync::atomic::AtomicBool::new(false);
         let base = Instant::now();
-        let clock = std::cell::Cell::new(base);
-        // Advance the injected clock past `quiet` (600s) and `limit` (900s) across lines;
-        // each received line resets the quiet clock so the turn completes.
+        // The clock moves only when a line arrives, 100 s per line: twelve lines carry
+        // the turn past `limit` (900 s), and only the reset on each line keeps it alive.
+        // Moving the clock per `now()` call instead would advance it on every 25 ms poll
+        // and stall a turn whose CLI is merely slow to print on a loaded machine.
+        let seen = std::cell::Cell::new(0u64);
         let liveness = Liveness::new(
             TurnBudgets::default(),
-            || {
-                let t = clock.get();
-                clock.set(t + Duration::from_secs(100));
-                t
-            },
+            || base + Duration::from_secs(100 * seen.get()),
             StubLivenessProbe,
             || None,
         );
         let mut lines = Vec::new();
         let res = collect_cli_lines(&receive, &stop, liveness, |line| {
             lines.push(line.trim_end().to_owned());
+            seen.set(seen.get() + 1);
             Ok(())
         });
         let status = child.wait().unwrap();
