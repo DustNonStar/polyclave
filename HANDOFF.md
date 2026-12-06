@@ -3026,3 +3026,31 @@ Follow-ups, not blockers:
 - `ebd039a` ci: skip the gate for docs-only pushes — Task 1 done; the two pushes below are its acceptance.
 
 - `74d69dc` ci: the privacy scan in its own workflow — proof push: docs-only below.
+
+## 2026-12-06 — CI noise: docs-only pushes skip the gate, the two flaky tests fixed, pushes at milestones (`dot/ci-noise`)
+
+Commits (oldest first):
+- `6e7026e` `docs: name ci-noise's real-path acceptance and its early check`
+- `ebd039a` `ci: skip the gate for docs-only pushes, and say so in the merge rule` (Run `r46aead16`)
+- `0464c16` `docs: ci-noise task 2 gets its impact scan and named authorizations`
+- `b69bb16` `docs: the privacy scan keeps running on docs-only pushes` (early-check finding)
+- `74d69dc` `ci: run the privacy scan on every push, docs-only included` (Run `r05318c81`)
+- `f205faf` `test: stop the two flaky failures CI keeps reporting` (Run `rb27a0cf6`)
+- `366310d` `docs: push a branch at milestones, not after every commit`
+
+Summary:
+- **Docs-only pushes skip the matrix.** `.github/workflows/check.yml` gained `paths-ignore` for `docs/**`, `HANDOFF.md`, `PLAN-ISSUES.md`, `NEXT.md`, `REVIEWER.md`, `DESIGN.md` and `handcheck/**` on `push` and `pull_request`, with the branch filter unchanged.
+- **The privacy scan still runs on every push** (early-check finding): it moved out of the matrix job into `.github/workflows/privacy-scan.yml`, ubuntu, no `paths-ignore`; on a `main` push it scans `github.event.before..HEAD`, on a `dot/**` push `origin/main..HEAD`.
+- **The two flaky tests are fixed at their cause.** `scm_events_route_to_the_owning_hub_and_wake_it` counted every `source='host'` row, but a kicked Hub whose provider cannot start also writes a `hub_error` row (`finish_error`, `hub_api.rs:2716`); the test raced that write. It now counts the observation rows by `metadata.kind` and asserts any other host row is `hub_error` — the product code is unchanged. The Windows `10060` failure came from `staging_rpc`'s single `TcpStream::connect`; it now uses a bounded `connect_loopback` retry on transient error kinds, the same shape the real Worker uses.
+- **Milestone pushes** are what the lead playbook now says, replacing "push after each commit".
+
+Tests:
+- `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` clean; `cargo test --locked --workspace` **586 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set.
+- `scm_events_route_to_the_owning_hub_and_wake_it` ran **20 times, 20 passed** on this machine.
+- Both workflows parse (`YAML_OK`).
+- Live evidence on real pushes: `ebd039a` started `check`; the docs-only pushes `7ed56ea`, `0464c16` and `6bf55a6` started **no** `check` run, and `6bf55a6` started `privacy-scan` alone, which passed. `f205faf` started both.
+
+Issues:
+- The early check found the scan sitting inside the job that `paths-ignore` skips; that is fixed here, not deferred.
+- The Windows fix is a retry on transient connect errors, not a proof of why Windows loses the first connection under load; the real result is CI's next Windows run.
+- `PLAN-ISSUES.md` holds the Task 2 analysis (`[detail, resolved]`), including why two host rows appear.
