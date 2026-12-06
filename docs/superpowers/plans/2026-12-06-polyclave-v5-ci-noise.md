@@ -12,6 +12,8 @@
 - Never weaken an assertion; a flaky test is fixed, not relaxed.
 - Timing in tests comes from barriers and events, never from sleeps (`AGENTS.md` rule 4).
 - `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, and the UI suite where it applies.
+- **Acceptance through the real path (user rule 2, 2026-12-06):** every Task names a check that exercises production, not an inner helper — Task 1 by two real pushes (one docs-only, one code) and the runs they do or do not start; Task 2 by the tests themselves, run in a loop here and on the platform where they failed; Task 3 by the playbook text the next job actually follows.
+- **Early check (user rule 3):** after Task 1 is on the branch, the lead tells the user `early check ready: dot/ci-noise @ <sha>` with the two pushes to try, and the merge reviewer runs it before Task 2 starts.
 
 ## Task 1: docs-only pushes skip CI
 
