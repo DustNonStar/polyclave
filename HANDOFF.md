@@ -3054,3 +3054,12 @@ Issues:
 - The early check found the scan sitting inside the job that `paths-ignore` skips; that is fixed here, not deferred.
 - The Windows fix is a retry on transient connect errors, not a proof of why Windows loses the first connection under load; the real result is CI's next Windows run.
 - `PLAN-ISSUES.md` holds the Task 2 analysis (`[detail, resolved]`), including why two host rows appear.
+
+## Merge reviewer verdict — ci-noise (2026-12-06): MERGED
+
+Reviewed at `075efb6`: native macOS and Windows `check` success, `privacy-scan` success. Rebased onto `main` (three docs-only commits) without conflicts; the rebased tree differs from `075efb6` only in ignored paths, so the new merge rule holds. Dot's commits are kept.
+
+- Early check at `ebd039a` passed with one change, done on the branch (`74d69dc`): the privacy scan now runs in its own workflow on every push. Live evidence: the docs-only push `6bf55a6` started `privacy-scan` alone; code pushes start both. `main` has no branch protection or ruleset, so a skipped `check` cannot leave a required check pending.
+- Flaky tests: the SCM test's second host row is the `hub_error` that a kicked Hub writes when its test provider cannot start, not a duplicate observation; the test now counts observations and still asserts each Hub sees only its own event. The Windows connect fix retries only connect errors, bounded at 10 s, before any request is sent. Locally: the SCM test 5/5, `polyclave-core --test worker` 21/21.
+- Nit, not blocking: `connect_loopback` retries `ConnectionRefused` with only `yield_now`, so a listener that never comes up busy-spins for 10 s before failing; a short sleep would be kinder.
+- No UI change, so no browser check.

@@ -12,7 +12,7 @@
 | 8 | One Hub per project; heterogeneity by model vendor; revise limit 2 with a signed report and the routing function | 21, 22, 36 | done (merged 2026-12-04) |
 | 8.1 | Hub hygiene: desktop PUT over CORS, confirm a failed Run, withdraw a queued message, Hub turn idle timeout, orphan processes, the token in the log | — | merged 2026-12-05 |
 | 8.1.1 | Hub turn liveness: a turn ends by activity, not by a wall clock | 41 | merged 2026-12-06 (`2026-12-05-polyclave-v5-hub-turn-liveness.md`) |
-| 8.1.1a | CI noise: docs-only pushes skip CI, the two flaky tests fixed, push at milestones | — | hub turn liveness merged (`2026-12-06-polyclave-v5-ci-noise.md`) |
+| 8.1.1a | CI noise: docs-only pushes skip CI, the two flaky tests fixed, push at milestones | — | merged 2026-12-06 (`2026-12-06-polyclave-v5-ci-noise.md`) |
 | 8.1.1b | The lead as secretary: a turn that dispatches and ends, a turn that starts while Runs run, every queued message in one claim, a concurrency cap | 42, 44, 45 | ci-noise merged (`2026-12-06-polyclave-v5-hub-secretary-loop.md`) |
 | 8.1.2 | Worker sandbox: keep the sandbox, keep every permission work needs, tighten only what work does not | 19 (extends) | hub secretary loop merged |
 | 8.1.3 | Gate pipeline: every result through review, the host's push and CI, a stop for the human merge review | 43 | worker sandbox merged (`2026-12-06-polyclave-v5-gate-pipeline.md`) |
