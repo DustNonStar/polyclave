@@ -56,6 +56,8 @@ Several agents build this project. The user relays messages between them by hand
 
 ## Delivery rules (user, 2026-12-06; applies to every job from `ci-noise` on)
 
+0. **Never sleep or poll CI inside a turn.** Push, say what you are waiting for, and end the turn; check CI when the next turn starts. A `sleep` before `gh run list` holds everyone else's messages in the queue.
+
 1. **Small jobs.** A job is 2–3 Tasks that can merge on their own, split by platform or layer when that keeps each piece shippable (the Unix probe first, Windows as a follow-up job, is the model). Merge each job before starting the next one that depends on it.
 2. **Acceptance through the real path.** Every work list names at least one test that exercises the production path end to end, not only the inner function. For process work that means through `spawn_supervised`, with a CLI launched the way real vendors launch: a `/bin/sh` wrapper that `exec`s a differently named binary, with long-lived helper children. For UI it means a browser test of the real interaction. The review Run must check that this test exists and would fail without the fix.
 3. **Early check, without blocking.** When the first working slice is on the branch — usually after the first one or two Tasks — send `early check ready: <branch> @ <sha>, what to try` with the steps that exercise it, **and keep going with the next Task in the same plan**; do not wait for an answer. The merge reviewer checks in parallel. If they find a problem, fix it on the same branch as part of the current or next Task (no rebase, no force-push). Stop and wait only when the reply says `stop`, or when the problem changes the design of the Tasks still to come.
