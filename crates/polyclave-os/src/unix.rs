@@ -344,6 +344,10 @@ fn kill_and_wait_child_with<FG, FK, FR>(
                             report(&format!(
                                 "polyclave-os: kill_and_wait_child kill also refused pid={pid}: {kill_err}"
                             ));
+                            // Nothing could be signalled: reap whatever has already
+                            // exited so a later exit cannot become a zombie, and never
+                            // wait past the bound.
+                            reap_bounded(child, wait_timeout, &mut report);
                             return;
                         }
                         _ => {

@@ -105,7 +105,8 @@ pub(crate) fn is_turn_mcp_server(command_line: &[String]) -> bool {
     false
 }
 
-pub(crate) fn normalized_exe_name(arg: &str) -> String {
+/// Normalized executable name: the last path component, lowercased, without `.exe`.
+pub fn normalized_exe_name(arg: &str) -> String {
     let base = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
     let lower = base.to_ascii_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
