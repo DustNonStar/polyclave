@@ -3088,3 +3088,11 @@ Not done — manual checks only the merge reviewer or the user can do:
 2. While that turn is live, `resolve_run` or cancel the same Run: the tool must refuse with `BusyError`, not race.
 3. Send three messages (one of them a host notice) to an idle session: one turn must answer all three in the order they were written.
 4. With the cap at 3, dispatch four Runs: the fourth must be refused with the cap's own message.
+
+### Merge review round 2 — Stop must never be refused, and the baseline by tree
+
+- **`d548d00` the Stop button was refused (blocker).** `POST /api/runs/{id}/cancel` — what the UI's `cancelRun` calls — went through `ensure_cancel_allowed`, which answers `BusyError` while the Run's Worker is in a correction turn or any manager turn runs in the same repo. That is exactly when a person needs Stop, with a Worker looping. The guard now covers only the lead's own tools (`resolve_run`, a dispatch reusing the same Ticket); the cancel route always reaches the runner. `cancel_route_refuses_while_correction_or_manager_turn_runs` became `cancel_route_is_never_refused_while_a_turn_runs`, which proves Stop is not "busy" during a correction turn and during a manager turn, while `resolve_run` still refuses.
+- **`d548d00` the liveness baseline missed a just-forked helper.** `scope_children` skips a process whose environment marker or CPU time cannot be read at that instant — normal for a helper that is mid-`exec` — so a baseline taken only from marker-readable processes could omit it, and every later probe then counted it as new work: the turn never stalled, in production too. `capture_baseline` now takes the union of the marker set and the root's whole parent-pid tree (Unix `scope_subtree`, Windows the job's member list), and keeps the marker filter for later samples.
+- The test that exposed it no longer races: the "work starts later" case waits for a gate file the test creates *after* the baseline is taken, so "after the first line" is an event. It ran **50 times, 50 passed**, and it no longer needs a wait in the stall case.
+
+Gates at `d548d00`: fmt and clippy `-D warnings` clean; `cargo test --locked --workspace` **596 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set.
