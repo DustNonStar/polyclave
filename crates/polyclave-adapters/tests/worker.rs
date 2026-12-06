@@ -2616,6 +2616,32 @@ except PermissionError as e:
     }
 }
 
+/// Writes a login file into a home **only if that home is a real directory**.
+///
+/// `prepare_isolated_home` links a login to the person's own file (a symlink), so a plain
+/// `fs::write` here would follow the link and destroy real credentials — which is exactly
+/// how the dsh login was overwritten once. A symlink is removed first, never written
+/// through, and a path that is still a symlink afterwards is left alone.
+fn write_login_fixture(home: &std::path::Path, login_file: &str, content: &[u8]) {
+    let path = home.join(login_file);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        assert!(
+            !meta.file_type().is_symlink(),
+            "refusing to write a fixture through the symlink {}",
+            path.display()
+        );
+    }
+    std::fs::create_dir_all(home).unwrap();
+    assert!(
+        !std::fs::symlink_metadata(home)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false),
+        "refusing to write a fixture into the symlinked home {}",
+        home.display()
+    );
+    std::fs::write(&path, content).unwrap();
+}
+
 #[test]
 fn worker_and_hub_homes_are_separate_and_sandbox_refuses_hub_home_writes() {
     let dir = tempfile::tempdir().unwrap();
@@ -2755,19 +2781,8 @@ for mode in ('w', 'r'):
             // them — but never through a symlink: `prepare_isolated_link` may point the
             // Worker's home at the real `~/.<vendor>`, and writing there would destroy the
             // person's login. Only a directory that is not a symlink is ours to populate.
-            let is_link = |p: &std::path::Path| {
-                std::fs::symlink_metadata(p)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-            };
-            if !is_link(&worker_home) {
-                std::fs::create_dir_all(&worker_home).unwrap();
-                std::fs::write(worker_home.join(login_file), b"worker-login").unwrap();
-            }
-            if !is_link(&hub_home) {
-                std::fs::create_dir_all(&hub_home).unwrap();
-                std::fs::write(hub_home.join(login_file), b"hub-login").unwrap();
-            }
+            write_login_fixture(&worker_home, login_file, b"worker-login");
+            write_login_fixture(&hub_home, login_file, b"hub-login");
             let out = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", profile, "/usr/bin/python3", "-c", check_py])
                 .arg(&worker_home)
@@ -2988,4 +3003,51 @@ fn seatbelt_profiles_derive_vendor_credential_denials_from_one_table() {
             );
         }
     }
+}
+
+/// Regression for the overwritten dsh login: provisioning links a home's login to the
+/// person's own file, and no fixture may ever write through that link.
+#[cfg(unix)]
+#[test]
+fn provisioning_a_home_never_lets_a_fixture_write_the_users_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_home = dir.path().join("user-home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let sentinel = user_home.join(".credentials.yaml");
+    std::fs::write(&sentinel, b"real-login-do-not-touch\n").unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    // The real provisioning path, with the person's directory as its source.
+    let home =
+        polyclave_adapters::prepare_isolated_home_from(&state, Vendor::Dsh, Some(&user_home))
+            .expect("provision dsh home");
+    let linked = home.join(".credentials.yaml");
+    assert!(
+        std::fs::symlink_metadata(&linked)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false),
+        "provisioning is expected to link the login, not copy it"
+    );
+
+    // The guard refuses to write through it; the person's file is untouched either way.
+    let refused =
+        std::panic::catch_unwind(|| write_login_fixture(&home, ".credentials.yaml", b"fixture"));
+    assert!(
+        refused.is_err(),
+        "the fixture must refuse a symlinked login"
+    );
+    assert_eq!(
+        std::fs::read(&sentinel).unwrap(),
+        b"real-login-do-not-touch\n",
+        "the user's login must be byte-identical"
+    );
+
+    // And a home that is not a symlink still accepts a fixture.
+    let plain = dir.path().join("plain-home");
+    write_login_fixture(&plain, ".credentials.yaml", b"fixture");
+    assert_eq!(
+        std::fs::read(plain.join(".credentials.yaml")).unwrap(),
+        b"fixture"
+    );
 }
