@@ -2940,3 +2940,40 @@ The live daemon (signed, from `032c048`) and the desktop app were rebuilt and re
 - **Confirm-failed and withdraw.** Not exercised live: the live store has no unresolved failed Run and no queued message. They are covered by `tests/hub-hygiene.mjs` (green on `ba179bb`) and the store/core tests.
 - **New defect (not from this branch).** After showing a project from Settings the sidebar lists it for a moment, then drops it again (project count 2 → 1 within 250 ms, with no new sync and no second PUT); a reload shows it. At the same moment the page polls `GET /api/sessions/s2b2a9348/messages` and `/memory` about every 180 ms: `s2b2a9348` is a session of the hidden project `p0b3-bash`, still selected after its project was hidden. This belongs with the "hidden session stays selected" fix in the hub-chat-layout job: deselect a session when its project is hidden, stop loading hidden sessions, and keep the sidebar on the server's hidden list.
 - **Cleanup.** 127 orphan processes from earlier Worker turns (47 roots: stale `cargo test` runs, test binaries, fake `agy`/`dsh` scripts, `os-fixture` trees and two `polyclaved` from worktree `ra1423d79-a1`) were stopped; the live daemon and app were left running.
+
+## 2026-12-05 — Hub turn liveness: a turn ends by activity, not by a wall clock (`dot/hub-turn-liveness`)
+
+Spec decision 41; work list `docs/superpowers/plans/2026-12-05-polyclave-v5-hub-turn-liveness.md`.
+
+Commits (oldest first):
+- `6ebdae4` `docs: spec decision 41 and the work list for hub turn liveness`
+- `66ff59a` `docs: record the activity-based hub turn decision`
+- `327343d` `docs: fold the budget-test rewrite into task 1`
+- `9c24c13` `feat(hub): end a hub turn by activity, not by a wall clock` (Run `r419bb1ff`)
+- `ef57afb` `feat(os): report the processes and CPU time of a turn scope` (Run `rdef36fcd`)
+- `fd3b0a7` `feat(daemon): record the last MCP activity of a hub turn` (Run `r95c3c9a7`)
+- `f920723` `feat(ui): show a live hub turn's work time, quiet time and a stop control` (Run `rb29576fe`)
+- `631511c` `docs(review): hub turn liveness review (dsh deepseek-flash)` (Run `r79c696ac`)
+- `a54a183` `fix(hub,os,ui): exclude the turn's own process from the liveness probe` (Run `r799ddded`)
+
+Summary:
+- **No wall clock.** `TurnTimeout` and the 300 s idle / 5400 s ceiling are gone; `TurnBudgets` is `quiet` 10 min, `limit` 15 min and a 60 s probe interval, from `POLYCLAVE_HUB_TURN_QUIET_SECS` and `POLYCLAVE_HUB_TURN_LIMIT_SECS` (an invalid value falls back with one line; a `quiet` larger than `limit` is clamped with one line). A turn ends when its provider exits; exit or crash fails at once with that reason.
+- **The decision.** `Liveness` stays quiet until `quiet` has elapsed, then checks every `interval`: a new output line, an MCP request of this turn since the last check, a process of the turn's scope other than its own MCP server children, or an increase in the tree's CPU time all reset the clock. Only `limit` with none of them returns `TurnStalled`: `Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue.` The clock, the probe and the MCP reader are injected; no test sleeps.
+- **The probes.** `polyclave_os::scope_children(marker, root_pid)` returns the scope's processes minus the caller, its ancestors, the turn's own root process and its MCP server children (documented argv rule on Unix; image-name rule on Windows, where argv is unavailable), and `tree_cpu_time` sums their CPU. macOS uses `KERN_PROCARGS2` and `PROC_PIDTASKINFO`, Linux `/proc`, Windows the job object plus `GetProcessTimes`; an unreadable process is skipped, never an error.
+- **MCP activity.** One in-memory write per authenticated lead-MCP request, keyed to the turn the token belongs to, cleared at authorize, finish, end-without-reply and recovery. `wait_runs` therefore keeps a lead turn alive by itself.
+- **The UI.** The live turn shows `working 3 min · quiet 12 s` and a Stop control on the existing cancel path, in both languages at 1440 and 375. No timer and no polling: the text is computed whenever the view renders, which the SSE stream drives.
+
+Tests:
+- `cargo test --locked --workspace` with `POLYCLAVE_TURN_SCOPE` set: **582 passed, 0 failed**; the same suite passes without it. `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` clean. UI: `tsc --noEmit`, `npm run build`, `npm run test:browser` **41 checks ok**, including the new `tests/turn-liveness.mjs`.
+- New coverage: the five liveness decisions plus budget parsing (`crates/polyclave-hub/src/cli_provider.rs`), `scope_children`/`tree_cpu_time` including "the root is not a child and its grandchild is" (`crates/polyclave-os/src/unix.rs`), MCP activity round-trip and clearing (`crates/polyclave-store/tests/store.rs`, `bins/polyclaved/src/hub_api/tests.rs`), the live-turn payload (`bins/polyclaved/src/routes.rs`), and the UI test above.
+- Review (`dsh` / `deepseek-official/deepseek-flash` / medium, `docs/superpowers/reviews/2026-12-05-hub-turn-liveness/r1-dsh-deepseek-flash.md`): **REQUEST CHANGES** on one blocker — the turn's own CLI carried the marker and was returned by `scope_children`, so no turn could ever stall. Fixed in `a54a183` (root pid threaded into the probe and excluded on every platform, Windows MCP exclusion by image name, the 1 s UI timer removed, `quiet` clamped, CPU compared with `max`, recovery clears the activity entry, the routes test compares against `work_secs`). Findings 7 and 8 are left as documented behaviour and naming.
+
+Issues:
+- The hub-hygiene Task 4 budgets this replaces are named in `PLAN-ISSUES.md` (`hub-hygiene Task 4, POLYCLAVE_HUB_TURN_IDLE_SECS / MAX_SECS`), and the work list's Task 5 was withdrawn because the branch must compile at every commit; its rewrite lives in Task 1 Step 5.
+- While a Worker ran Task 1, its `cargo test -p polyclaved --bin polyclaved` hung for 92 minutes (that binary needs boot identity); the lead stopped the test binary so the Run could continue, and later Runs were told not to run it.
+- The live daemon still carries the interim `POLYCLAVE_HUB_TURN_IDLE_SECS=7200` / `POLYCLAVE_HUB_TURN_MAX_SECS=86400`, which this branch no longer reads; restarting it on the merged build is the way to drop them.
+
+Not done — manual checks only the merge reviewer or the user can do in the desktop window:
+1. A turn that runs `sleep 700 && echo done` stays alive well past 10 minutes and finishes.
+2. `kill -STOP` on a turn's CLI: the turn stops at about 15 minutes with the message above, and the session is free afterwards.
+3. The live line shows both times and its Stop button ends the turn; nothing ticks when the stream is idle.
