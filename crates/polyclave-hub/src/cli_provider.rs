@@ -852,13 +852,24 @@ impl LivenessProbe for OsLivenessProbe {
         let (Some(marker), Some(root)) = (self.marker.as_deref(), self.root_pid) else {
             return;
         };
-        if self.baseline.borrow().is_some() {
+        if marker.is_empty() || self.baseline.borrow().is_some() {
             return;
         }
-        let pids = polyclave_os::scope_children(marker, Some(root))
-            .into_iter()
-            .map(|sample| sample.pid)
-            .collect();
+        // Two sources on purpose: the whole subtree by parent pid (a helper that was just
+        // forked may be mid-exec, so its marker cannot be read yet, and a marker-only
+        // baseline would miss it and later call it new work) plus every marker-carrying
+        // process that has escaped the tree. `scope_subtree` needs the root; when it is
+        // absent only the marker set is available.
+        let mut pids: std::collections::HashSet<u32> =
+            polyclave_os::scope_children(marker, Some(root))
+                .into_iter()
+                .map(|sample| sample.pid)
+                .collect();
+        pids.extend(
+            polyclave_os::scope_subtree(root)
+                .into_iter()
+                .map(|sample| sample.pid),
+        );
         *self.baseline.borrow_mut() = Some(pids);
     }
 }
@@ -2792,6 +2803,7 @@ for i in range(12):
         fn run_case(script: &str, expect_stall: bool) {
             let dir = tempfile::tempdir().unwrap();
             let wrapper = dir.path().join("launcher");
+            let gate = dir.path().join("work-may-start");
             std::fs::write(&wrapper, script).unwrap();
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2805,6 +2817,7 @@ for i in range(12):
                 .arg("_")
                 .arg(&wrapper)
                 .env(polyclave_os::TURN_SCOPE_ENV, &marker)
+                .env("POLYCLAVE_TEST_GATE", &gate)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -2820,7 +2833,7 @@ for i in range(12):
             let clock = std::cell::Cell::new(base);
             let mut liveness =
                 Liveness::new(TurnBudgets::default(), || clock.get(), probe, || None);
-            // The CLI prints one line: that is when the baseline is taken.
+            // The CLI prints its first line; that is when the baseline is taken.
             {
                 use std::io::Read;
                 let mut stdout = root.stdout.take().unwrap();
@@ -2831,22 +2844,11 @@ for i in range(12):
                     "the CLI never printed its first line"
                 );
             }
-            // The real agent's helpers are already running when it prints its first
-            // line; wait until this one is visible to the scope scan, then take the
-            // baseline on it. The other case starts its command after the line, so
-            // nothing is visible yet.
-            if expect_stall {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while liveness.probe.children() == 0 {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the CLI's long-lived helper never appeared in the scope"
-                    );
-                    std::thread::park_timeout(Duration::from_millis(20));
-                }
-            }
             liveness.record_line();
+            // The wrapper starts its command only after this gate exists, so "after the
+            // first line" is an event rather than a race. The stall case never opens it.
             if !expect_stall {
+                std::fs::write(&gate, b"go").unwrap();
                 let deadline = Instant::now() + Duration::from_secs(10);
                 while liveness.probe.children() == 0 {
                     assert!(
@@ -2880,15 +2882,16 @@ for i in range(12):
             }
         }
 
-        // A helper that exists before the first line is a long-lived part of the turn:
-        // nothing else appears, so the turn stalls.
+        // A helper that is already running when the CLI prints is a long-lived part of the
+        // turn; nothing else ever appears, so the turn stalls at the limit.
         run_case(
             "#!/bin/sh\n/bin/sleep 60 &\necho first-line\nexec /bin/sleep 60\n",
             true,
         );
-        // Work that starts after the first line keeps the turn alive.
+        // Work that starts after the first line, once the test opens the gate, keeps the
+        // turn alive.
         run_case(
-            "#!/bin/sh\necho first-line\n/bin/sleep 60 &\nexec /bin/sleep 60\n",
+            "#!/bin/sh\necho first-line\nwhile [ ! -f \"$POLYCLAVE_TEST_GATE\" ]; do :; done\n/bin/sleep 60 &\nexec /bin/sleep 60\n",
             false,
         );
     }

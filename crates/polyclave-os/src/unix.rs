@@ -864,6 +864,37 @@ fn process_env_has_entry(pid: i32, target_entry: &[u8]) -> bool {
     }
 }
 
+/// Reads a process's command line without asking for the environment marker.
+fn process_cmdline(pid: i32) -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    {
+        let buf = read_macos_procargs2(pid)?;
+        let (argv, _) = parse_procargs2_with_env(&buf)?;
+        Some(argv)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let file = File::open(format!("/proc/{pid}/cmdline")).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_ENV_INSPECT_BYTES as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        Some(
+            buf.split(|&b| b == 0)
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect(),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 fn process_cmdline_if_in_scope(pid: i32, target_entry: &[u8]) -> Option<Vec<String>> {
     #[cfg(target_os = "macos")]
     {
@@ -1040,6 +1071,47 @@ pub fn scope_children(marker: &str, root_pid: Option<u32>) -> Vec<ProcessSample>
         });
     }
     samples
+}
+
+/// Returns every live descendant of `root_pid` by the parent-pid tree, without asking
+/// for the environment marker.
+///
+/// A helper that was just forked can be mid-`exec` when the environment is read, and
+/// `scope_children` skips such a process; a baseline taken only from marker-readable
+/// processes would then miss it, and the next probe would call it new work. Walking the
+/// parent-pid tree at capture time sees the process as soon as it exists.
+pub fn scope_subtree(root_pid: u32) -> Vec<ProcessSample> {
+    let procs = list_same_uid_processes();
+    let protected = caller_and_ancestors(&procs);
+    let root = i32::try_from(root_pid).unwrap_or(0);
+    if root <= 1 {
+        return Vec::new();
+    }
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    for (pid, ppid) in &procs {
+        children.entry(*ppid).or_default().push(*pid);
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(root);
+    while let Some(pid) = stack.pop() {
+        for child in children.get(&pid).cloned().unwrap_or_default() {
+            if !seen.insert(child) || child <= 1 || protected.contains(&child) {
+                continue;
+            }
+            stack.push(child);
+            let command_line = process_cmdline(child).unwrap_or_default();
+            let cpu_time = process_cpu_time(child).unwrap_or_default();
+            out.push(ProcessSample {
+                pid: child as u32,
+                ppid: pid as u32,
+                command_line,
+                cpu_time,
+            });
+        }
+    }
+    out
 }
 
 /// Kills every same-uid process whose environment carries `POLYCLAVE_TURN_SCOPE=<marker>`,

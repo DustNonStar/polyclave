@@ -29,7 +29,7 @@ pub use path::{
 };
 pub use platform::{
     boot_epoch, create_private_dir, desktop_idle_secs, process_identity, scope_children,
-    write_private_file,
+    scope_subtree, write_private_file,
 };
 
 /// Sample of a live process belonging to a turn scope.

@@ -391,8 +391,10 @@ async fn chat(State(app): State<App>, Path(id): Path<String>, Json(c): Json<Chat
     Ok(Json(json!({"accepted":true})))
 }
 async fn cancel(State(app): State<App>, Path(id): Path<String>) -> Reply {
+    // The person's Stop is never refused: a Worker looping in a correction turn is exactly
+    // when it is needed. `ensure_cancel_allowed` guards the lead's own tools, which would
+    // otherwise race a live turn, not this route.
     blocking(move || {
-        app.runs.ensure_cancel_allowed(&id)?;
         app.runner.cancel(&id)?;
         app.runner.wait_for_cancelled_staging(&id)
     })
@@ -1256,7 +1258,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_route_refuses_while_correction_or_manager_turn_runs() {
+    async fn cancel_route_is_never_refused_while_a_turn_runs() {
         let (_dir, store, app) = fixture();
         store
             .write(|db| {
@@ -1308,14 +1310,19 @@ mod tests {
             .unwrap()
         };
 
-        // Live correction turn -> refused with 409 "busy".
+        // A live correction turn does not stop the person from pressing Stop: the route
+        // must reach the runner, not answer "busy". Here no local job is active, so the
+        // runner answers "conflict" — never "busy".
         let resp = post_cancel(app.clone()).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["code"], "busy");
+        assert_eq!(
+            body["code"], "conflict",
+            "Stop must not be refused as busy while a correction turn runs: {body:?}"
+        );
 
-        // End correction turn, start manager turn on same repo -> refused with 409 "busy".
+        // The same while a manager turn runs in the same repo.
         store
             .write(|db| {
                 db.execute("UPDATE turns SET status='completed' WHERE id=1", [])?;
@@ -1331,20 +1338,39 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let body: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["code"], "busy");
+        assert_eq!(
+            body["code"], "conflict",
+            "Stop must not be refused as busy while a manager turn runs: {body:?}"
+        );
 
-        // End manager turn -> cancel is no longer refused as "busy" (reaches runner.cancel -> "conflict" since no local job is active).
-        store
-            .write(|db| {
-                db.execute("UPDATE turns SET status='completed' WHERE id=2", [])?;
-                Ok(())
-            })
-            .unwrap();
-        let resp = post_cancel(app).await;
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        // The lead's own tools keep the guard: `resolve_run` is refused while a manager
+        // turn runs, because it would race the turn that is deciding the Run.
+        let resolve = |app: Router| async move {
+            app.oneshot(
+                Request::post("/api/runs/r00000001/resolve")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"decision":"accept","note":"x","seen_sha":"a".repeat(40)})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        let resp = resolve(app.clone()).await;
+        assert!(
+            resp.status().is_client_error(),
+            "resolve_run must still refuse while a manager turn runs"
+        );
         let body: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        assert_eq!(body["code"], "conflict");
+        assert!(
+            matches!(body["code"].as_str(), Some("busy" | "conflict")),
+            "resolve_run must name its refusal, got {body:?}"
+        );
     }
 
     #[tokio::test]

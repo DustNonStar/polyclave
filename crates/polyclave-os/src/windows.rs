@@ -939,6 +939,64 @@ fn process_image_name(handle: &OwnedHandle) -> Option<String> {
 /// matched by `is_turn_mcp_server`; runner-invoked MCP servers (e.g. `node` or
 /// `python`) are only matched by argv on Unix. Processes that cannot be
 /// inspected are skipped, and an unknown marker returns an empty list.
+/// Returns every live member of the turn's job object without asking for a marker.
+///
+/// A helper that was just created can be missing from a marker-based read; the baseline
+/// is taken from the job's member list instead, so a process that exists is a process
+/// that is in the baseline.
+pub fn scope_subtree(root_pid: u32) -> Vec<ProcessSample> {
+    let job = {
+        let mut map = scope_jobs().lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        map.values().find_map(Weak::upgrade)
+    };
+    let Some(job) = job else {
+        return Vec::new();
+    };
+    let self_pid = unsafe { GetCurrentProcessId() };
+    let (handles, _) = job_members_best_effort(&job);
+    let mut samples = Vec::new();
+    for handle in handles {
+        let pid = unsafe { GetProcessId(raw(&handle)) };
+        if pid == 0 || pid == self_pid || pid == root_pid {
+            continue;
+        }
+        if unsafe { WaitForSingleObject(raw(&handle), 0) } == WAIT_SIGNALED {
+            continue;
+        }
+        let (mut created, mut exited, mut kernel, mut user): (
+            FILETIME,
+            FILETIME,
+            FILETIME,
+            FILETIME,
+        ) = unsafe { zeroed() };
+        if ok(unsafe {
+            GetProcessTimes(
+                raw(&handle),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        })
+        .is_err()
+        {
+            continue;
+        }
+        let ticks =
+            u128::from(filetime_to_u64(kernel)).saturating_add(u128::from(filetime_to_u64(user)));
+        let cpu_time =
+            Duration::from_nanos(ticks.saturating_mul(100).min(u128::from(u64::MAX)) as u64);
+        samples.push(ProcessSample {
+            pid,
+            ppid: 0,
+            command_line: process_image_name(&handle).into_iter().collect(),
+            cpu_time,
+        });
+    }
+    samples
+}
+
 pub fn scope_children(marker: &str, root_pid: Option<u32>) -> Vec<ProcessSample> {
     if marker.is_empty() {
         return Vec::new();
