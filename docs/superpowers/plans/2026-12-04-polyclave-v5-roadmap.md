@@ -25,6 +25,7 @@
 | 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |
 | 13 | Project identity across agents, then Run sessions exported into the vendors' own history | 37, 23 | batch 8 merged; spike 13.0 answered |
 | 14 | Real embedding model for memory | 25 | the user has picked the model |
+| 15 | Role lessons: one short lessons document per role, wired into what each role reads | 47 | every job queued before it merged, batch 9 included |
 | 15 | Mesh against `google/agentmesh`, and a two-daemon test | 10, 13, 26 | batch 8 merged |
 | 16 | Lead work inside Polyclave: Worker gates, `allowed_paths`, Task splitting | PLAN-ISSUES detail items | the user's own lead-job decision is settled |
 | 17 | Non-code tasks | 24 | the user approves a short design note first |

@@ -1309,3 +1309,19 @@ Gaps, each its own mergeable slice:
 **Order note:** `worker-sandbox` (separate homes, narrowed credential reads) merges before the CLI edition is offered to other people, because the CLI edition widens who runs Workers.
 
 **Acceptance (real path, per #1223):** on a clean `HOME` with only a fake `claude` and a fake `codex` on `PATH`, install from the packaged artifact, run setup, then from an MCP client register a repo, create a Ticket, dispatch a codex Run, wait for it and read the result — with no browser and no manual daemon start; and assert the test fails on today's `main`.
+
+## [direction, queued 2026-12-06] Role lessons: every role learns from its own mistakes (spec decision 47)
+
+Recorded now, **not started**: it runs after every job already queued is merged — `ci-noise`, `hub-secretary-loop`, `worker-sandbox`, `gate-pipeline`, `hub-chat-layout`, `project-delete`, `cli-edition`, and Batch 9.
+
+`docs/LESSONS.md` is one shared history written mostly from the lead's and reviewer's view. This job adds one short lessons document per role, so each role reads only what changes how it works.
+
+**Documents:** `docs/lessons/lead.md` (planning, splitting jobs, work lists, dispatching, reporting), `docs/lessons/manager.md` (Batch 9's per-vendor manager: models and effort, reviewing Worker output, when to escalate), `docs/lessons/worker.md` (implementing a Task: reading the list against the code, conflicts, tests, sandbox limits, receipts), and `docs/lessons/reviewer.md` only if the material supports it. `docs/LESSONS.md` stays as the full history; each role item is a one- or two-line rule, titled as the rule, linking to the LESSONS entry or evidence it comes from.
+
+**Sources, all of them, not a sample:** every Worker Run in the daemon — status, attempts and, for each non-done Run, the evidence (`blocked_reason`, `receipt_not_done`, `worker_claim`, test results) through `GET /api/runs` and `/api/runs/<id>` (318 Runs as of 2026-12-06; ignore the fake-codex fixture Runs of 2026-11-30); every report in `docs/superpowers/reviews/` for what reviewers caught and missed; `PLAN-ISSUES.md` and `HANDOFF.md` for Worker conflicts, flakes, self-review findings and merge verdicts; and `docs/LESSONS.md` 1–45 so nothing is duplicated.
+
+**What goes in (the user's standard):** only lessons reusable on a different task — if it would not change how that role plans or checks the next task, leave it out. No duplicates: when a pattern recurs, add the evidence to the existing item instead of a new one. Each document stays at 1–2 pages, because a Worker reads it at the start of every Run and token cost matters.
+
+**Wiring:** the Worker's instructions (or the host's Worker preamble) point to `docs/lessons/worker.md`, the manager's to `manager.md`, `scripts/lead/README.md` to `lead.md`. The lead playbook gains a step: when a job merges, add any new reusable lesson to the right role document in the same docs commit as the merge notes.
+
+**Split:** Task 1 is the analysis and the three or four documents (docs only); Task 2 is the wiring into the Worker preamble and the playbooks, with a test that a dispatched Worker's instructions reference `worker.md`. Report `early check ready` after Task 1 so the content is reviewed before the wiring.

@@ -249,6 +249,18 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - **顺序**：`worker-sandbox`（独立家目录、凭据读取收窄）要在 CLI 版对外提供之前合并，因为 CLI 版会扩大跑 Worker 的人群。
     - **验收（真实路径，按 #1223）**：在干净的 HOME 上、PATH 里只有假的 `claude` 与假的 `codex`，从打包产物安装、跑 setup，然后在一个 MCP 客户端里注册仓库、建 Ticket、派一个 codex Run、等它结束并读到结果——全程没有浏览器、没有手工启动守护进程；并断言该测试在今天的 `main` 上失败。
 
+47. **每个角色从自己的错误里学习，而不只是主控**（2026-12-06 用户决定）：
+    - 今天只有一份共享的 `docs/LESSONS.md`，内容多是从主控与审查的视角写的。新增**每个角色一份短教训文档**，让每个角色只读会改变它工作方式的部分：
+      - `docs/lessons/lead.md`：规划、拆分任务、写工作清单、派发、汇报。
+      - `docs/lessons/manager.md`：Batch 9 的 per-vendor manager 角色——选模型与推理强度、审阅 Worker 产出、判断何时升级。
+      - `docs/lessons/worker.md`：实现一个 Task——拿清单对照代码、冲突、测试、沙箱限制、receipt。
+      - `docs/lessons/reviewer.md`：材料足够时再写——审查与合并审查的检查项。
+    - `docs/LESSONS.md` 保留为完整历史；每个角色条目是一到两行的**规则**（标题写规则而不是事件），链接到对应 LESSONS 条目或证据。
+    - **收录标准**：只收能在别的任务上复用的；如果它不会改变该角色下一个任务的规划或检查方式，就不收。与既有教训重复时，把新证据并入既有条目，不新开一条。
+    - **长度**：每份控制在 1–2 页内——Worker 每次 Run 都要读，token 成本要紧。
+    - **接线**：Worker 的指令（或宿主 preamble）指向 `docs/lessons/worker.md`，manager 指向 `manager.md`，`scripts/lead/README.md` 指向 `lead.md`；主控 playbook 增加一步——作业合并时，把新的可复用教训写进对应角色文档，与合并记录同一个 docs 提交。
+    - **拆分**（按 #1223 速度规则）：Task 1 做分析与三到四份文档（纯 docs）；Task 2 接线（Worker preamble 与各 playbook，并有一条测试断言派发的 Worker 指令引用了 `worker.md`）。Task 1 完成后先给用户 “early check ready”，由合并审查先看内容，再做接线。
+
 ---
 
 ## 3. Cargo Workspace 模块架构与边界
