@@ -85,7 +85,7 @@ All calls send `Authorization: Bearer <token>` and JSON.
 1. Create `dot/<job>` from the latest `main` with the Worker and review commits.
 2. Append the `HANDOFF.md` report in the `AGENTS.md` format, committed as `chore: <job>`.
 3. Reset the commit author to the project account: `git rebase -q --exec 'git commit -q --amend --no-edit --reset-author' main`. The Worker placeholder e-mail fails the privacy scan.
-4. Run `scripts/privacy-scan.sh` and push the branch.
+4. Run `scripts/privacy-scan.sh`, then **push at a milestone** — when a Task is done and reviewed, or for the final report — never after every small commit. Docs-only pushes start only the privacy scan, which must pass every time; they start no matrix run.
 5. Watch native CI: `gh run list -b <branch>`, then `gh run watch <id> --exit-status`.
 6. When the merge rule holds (the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push):
    1. run `git merge --ff-only` on `main`;
