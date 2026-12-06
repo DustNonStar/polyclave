@@ -501,3 +501,25 @@ Merged into `main` by rebase, keeping the lead's commits; `dot/hub-home-migrate`
 - CI green on the branch head; the migration tests pass locally.
 - Hand check on the live daemon, running the merged build: the first Hub turn wrote `hub-homes/dsh/.migrated-from-isolated` and copied nothing (the hand copy was already complete); lead turn 1032 resumed its existing session and completed.
 - Follow-up (not blocking): the one-time copy takes every file in the vendor's state directories, including Workers' history. On this machine that would be 23 MB for claude, 150 MB for codex and 1.0 GB for agy, on the first Hub turn of that vendor. It should copy only the Hub's own state: the `hub-read-only` cwd entries for dsh and claude, and the thread ids in `hub_provider_threads` for codex and agy.
+
+## 2026-12-06 — agy-loopback: agy does not need outbound loopback either (`dot/agy-loopback`)
+
+Commits:
+- `f911533` `docs: the agy-loopback work list`
+- `a5d55f7` `feat(adapters): agy does not need outbound loopback either` (Run `r9d9fdc35`)
+
+Summary:
+- `agy` was the last vendor with `(remote tcp "localhost:*")`, so its Worker could reach every local service — the 9230 inspector above all. It never needed it: `agy acp` runs the language server in the same pid, listens on two random loopback ports and never connects to them; with all outbound loopback denied, `initialize`, `session/new` and a prompt still work (evidence recorded in the work list, checked by Gemini and the merge reviewer on agy 1.5.25).
+- `profile_for_vendor` no longer pushes that rule for agy, so all four vendors take the same outbound loopback: the MCP port plus the per-Run dev window. `network-bind` and `network-inbound` on `localhost:*` stay for everyone, because agy binds its language server.
+- The profile test that asserted agy's `localhost:*` now asserts its absence, and a sandbox test shows a child under the rendered agy profile may listen on a random port but cannot connect to a listener outside the sandbox on a port that is not allowed (`EPERM`).
+- `PLAN-ISSUES.md` item closed with this evidence; spec decision 19's note corrected; one line added: **re-run the agy smoke check after each major agy upgrade**, in case a future agy starts using loopback between processes.
+
+Hand acceptance (real agy Worker Run, scratch daemon on 4417 built from this branch):
+- `r3495483a` finished **done** with commit `a004a8b` (`docs: agy smoke`) under the narrowed profile: it created `NOTES.txt`, ran a shell command in the worktree, and called the host's `commit_and_stage` — the three things the language-server denial could have broken.
+- The fourth check (a connect from inside the Worker to a disallowed loopback port must be `EPERM`) is covered by the automated sandbox test in this commit, which runs the shipped agy profile and connects to an outside listener. A hand probe through the profile builder was not possible from an external crate — `verified_worker_command_for` sits on an internal trait — so the test is the record.
+
+Tests: `cargo test --locked -p polyclave-adapters` **40 passed, 0 failed**; the `agy` subset 7 passed; `cargo test --locked --workspace` **605 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set; fmt and clippy `-D warnings` clean.
+
+Issues: the scratch state under `/tmp/agy-smoke` needed a git identity in its mirror before `commit_and_stage` could work (a scratch-state artefact, not a product defect); the daemon on 4417 is stopped.
+
+Privacy scan: `privacy-scan: clean`.
