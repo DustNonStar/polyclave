@@ -1238,3 +1238,40 @@ Recorded now, **not started**: it runs after `hub-chat-layout` and before batch 
 7. **Manual check in the real Tauri window.** Deleting from the desktop window is also the first `DELETE` on a new route, so it proves the batch 8.1 CORS fix for that method the way `PUT` was proven for the hidden switch.
 
 First use: the three hidden hand-check projects under `/private/tmp/polyclave-hc/` — `p0b3-bash/repo`, `p0b3-gh/repo` and `p0b4-free/repo`, which hold 6 sessions, 22 Runs, 11 PR gates and 103 messages between them. They are the fixture for the browser and manual checks, and deleting them is the acceptance the user cares about.
+
+## [direction, 2026-12-05] Hub turns end by activity, not by a wall clock (spec decision 41)
+
+The user's decision after turn 928 recorded `53d2ca1` and was then killed by `Hub turn idle for 300 s` with no reply: the hub-hygiene Task 4 budgets only count stdout lines, while much real lead work is silent (`cargo build`, `cargo test`, a CI wait, `wait_runs` with its own 300 s default). The 5400 s ceiling also ends long but healthy turns. T3 Code and Orca have no wall-clock limit on a turn and pause the clock while a tool is open.
+
+Replaced by activity (work list: `docs/superpowers/plans/2026-12-05-polyclave-v5-hub-turn-liveness.md`):
+
+- **No ceiling.** A turn ends when the provider process exits; exit or crash fails at once with that reason.
+- **Quiet is not stuck.** After 10 minutes without a line the host checks every 60 s, and the quiet clock resets when any of these holds: a line arrived; an MCP request of this turn arrived (the daemon records it per turn); a descendant under `POLYCLAVE_TURN_SCOPE` is running other than the turn's own long-lived MCP server children; the process tree's CPU time went up.
+- **Only 15 minutes with none of those ends it**, with `Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue.` The turn holds the session while the person is often away, so it ends rather than only warns.
+- **Configuration:** `POLYCLAVE_HUB_TURN_QUIET_SECS` (10 min) and `POLYCLAVE_HUB_TURN_LIMIT_SECS` (15 min), check interval 60 s; `POLYCLAVE_HUB_TURN_IDLE_SECS` and `POLYCLAVE_HUB_TURN_MAX_SECS` are gone.
+- Until this merges, the live daemon runs with the stop-gap `POLYCLAVE_HUB_TURN_IDLE_SECS=7200` and `POLYCLAVE_HUB_TURN_MAX_SECS=86400`.
+
+## [detail, open] `scm_events_route_to_the_owning_hub_and_wake_it` is flaky on a loaded runner
+
+On 2026-12-06, macOS CI failed on `bins/polyclaved/src/hub_api/tests.rs:2865` with `hub-b has only its own event: left 2, right 1` — the other project's Hub had two host observations where the test expects one. The same commit's parent (a code change) had passed the identical test, the test is not new on this branch (it came with `0909e68` on `main`), and a re-run was green. Something records the SCM observation twice when the event and a poll race; the test should either wait for the count to settle or the recorder should de-duplicate by event id. Not fixed here: it is outside this branch's scope.
+
+On the same day, `windows-latest` failed on `crates/polyclave-core/tests/worker.rs:704` in `revision_commit_and_stage_preserves_prior_attempt_changes_with_partial_paths` with `Os { code: 10060, kind: TimedOut }` — a loopback connection that timed out on a loaded runner; the test is unchanged by this branch (`1255106` on `main`) and the re-run was green. Two pre-existing flakes hit this branch's gate in one evening; both pass on re-run, both are worth hardening (de-duplicate by event id; give the fake worker's connect a retry or a longer timeout) before either is relied on as a gate signal.
+
+## [direction, queued 2026-12-05] Worker sandbox: keep the sandbox, keep every permission work needs
+
+Recorded now, **not started**: it runs right after `hub-turn-liveness` and before `hub-chat-layout`, on the user's order, and its work list is written when the liveness branch merges. Windows process isolation stays out of scope for now (the user: "later").
+
+What holds today, checked with `sandbox-exec` and the same rule lines as `MacosSeatbeltIsolation::profile_for_vendor` (markers only, no secret values printed): writes outside the roots are refused; `launchctl submit` and a LaunchServices `open` of a planted `.app` are refused; a Worker's environment is the `base_environment` allowlist; host git runs with an empty `hooksPath` and no system or global config; the PR gate re-reads touched paths from the authoritative mirror.
+
+What work needs and does not get (loosen):
+1. Signals to the Worker's own children — already Task 6 of the liveness branch (`750f3c7`, `(allow signal (target same-sandbox))`).
+2. Loopback for **every** vendor the way `agy` has it: `network-bind`/`network-inbound` on `localhost:*` and outbound to `localhost:*`. Today only `agy` has it, so `npm run test:browser` and a dev server cannot run in a `claude` or `dsh` Worker. Spec decision 19 already accepts this for `agy`, and the daemon still requires its bearer token, which a Worker cannot read.
+3. Outbound `tcp :80`, with the same localhost-by-IP exclusion `:443` already has.
+
+What no permission of work loses (tighten):
+4. **Separate homes.** The Worker gets a Worker-writable vendor home; the Hub and the one-shot reviewer, both of which run outside Seatbelt, get a home a Worker cannot write. Today both use `isolated-homes/<vendor>` (`hub_api.rs:2541` versus the Worker write root), so a Worker can plant settings, skills, plugins or profiles (`agy` settings and skills, `dsh` profiles/plugins/skills) that an unsandboxed Hub turn then loads. Claude's Hub is covered by `--setting-sources ""`; `agy` and `dsh` loading was not verified. Logins, sessions, memory and skills must keep working in both homes — link or copy the login as today.
+5. **Write scope.** `agy` and `dsh` Workers write only `<staging>/polyclave-tmp`, like Claude (`claude.rs:422-425`; `agy` also passes staging in `add_dirs`). Spec decision 19 already says worktree + vendor home + state tmp. Commits go through the host tool, so no capability is lost.
+6. **Credential reads.** Each vendor may read only its own login. Add the other vendors' login files to the deny list (`~/.dsh/.credentials.yaml` is readable from any Worker today; `~/.gemini`, Claude and Codex logins likewise, per vendor), plus shell histories, browser profiles, `~/Library/Cookies`, Mail and Messages. Do **not** switch `$HOME` to default-deny, and keep package-manager configs (npm, cargo, pip) readable — installs need them.
+7. **A limit to state plainly.** A same-user process's environment is readable through `sysctl KERN_PROCARGS2`, and Seatbelt cannot block it (seven variants tried). So the daemon must be started with a clean environment, and the Codex Hub MCP token must be passed by a private file rather than `POLYCLAVE_MCP_TOKEN` in the environment.
+
+**Acceptance.** For every vendor, a live Worker run still logs in, edits, runs `cargo test` and `npm run test:browser`, starts and stops its own dev server, and fails cleanly — not by hanging — on an action it is refused; plus profile unit tests for each rule change.

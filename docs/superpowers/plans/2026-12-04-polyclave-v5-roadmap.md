@@ -10,10 +10,12 @@
 | Batch | Theme | Spec | Entry condition |
 |---|---|---|---|
 | 8 | One Hub per project; heterogeneity by model vendor; revise limit 2 with a signed report and the routing function | 21, 22, 36 | done (merged 2026-12-04) |
-| 8.1 | Hub hygiene: desktop PUT over CORS, confirm a failed Run, withdraw a queued message, Hub turn idle timeout, orphan processes, the token in the log | — | now (`2026-12-05-polyclave-v5-hub-hygiene.md`) |
-| 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch and cross-session "thinking" bugs | new decision | hub hygiene merged |
+| 8.1 | Hub hygiene: desktop PUT over CORS, confirm a failed Run, withdraw a queued message, Hub turn idle timeout, orphan processes, the token in the log | — | merged 2026-12-05 |
+| 8.1.1 | Hub turn liveness: a turn ends by activity, not by a wall clock | 41 | branch `dot/hub-turn-liveness` (`2026-12-05-polyclave-v5-hub-turn-liveness.md`) |
+| 8.1.2 | Worker sandbox: keep the sandbox, keep every permission work needs, tighten only what work does not | 19 (extends) | hub turn liveness merged |
+| 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch, hidden-session polling and cross-session "thinking" bugs | new decision | worker sandbox merged |
 | 8.3 | Project delete: remove every Polyclave record of one project from Settings, in one transaction, refusing while work is live | new decision | hub chat layout merged |
-| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.3 merged (the user's order: hub hygiene, then the chat layout, then project delete, then batch 9) |
+| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | batch 8.3 merged (the user's order: liveness, worker sandbox, chat layout, project delete, then batch 9) |
 | 10 | Design phase: research tasks, signed reports, Hub integration, design decisions with owners | 29, 30, 31 | batch 9 merged |
 | 11 | Problem routing: owners, priority list, quota fallback, two-stage consultation, manager↔Worker messages | 22, 32, 33, 34 | batch 10 merged |
 | 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |
@@ -33,7 +35,16 @@ Superseded: the earlier batch 8 Task 3 ("the Hub reviews council proposals") is 
 - Task 3: `MAX_REVISE_ROUNDS = 2`; the reviewer writes a signed four-part `EscalationReport`; `route_problem()` exists and returns the Hub until batch 11.
 - Task 4: lead live check.
 
-## Batch 8.2 — hub chat layout (queued 2026-12-05, after hub hygiene and before batch 9)
+## Batch 8.1.2 — worker sandbox (queued 2026-12-05, after hub turn liveness and before the chat layout)
+
+A **user direction decision**: keep the Worker sandbox, keep every permission an agent needs to actually work, and tighten only what work does not need. The work list is written when hub-turn-liveness merges; Windows process isolation stays out of scope for now ("later", per the user).
+
+- **Loosen what work needs.** Signal to the Worker's own children (already Task 6 of the liveness branch); loopback bind/inbound and outbound to `localhost:*` for every vendor the way `agy` has it, so `npm run test:browser` and a dev server can run; outbound `tcp :80` with the same localhost-by-IP exclusion `:443` already has.
+- **Tighten what it does not.** Separate the Worker's vendor home from the one the Hub and the one-shot reviewer use (today they share `isolated-homes/<vendor>`, so a Worker can plant settings, skills or plugins an unsandboxed Hub turn then loads); `agy` and `dsh` Workers write only `polyclave-tmp` under staging like Claude; each vendor reads only its own login file, with other vendors' logins, shell histories, browser profiles, `~/Library/Cookies`, Mail and Messages denied while package-manager configs stay readable.
+- **A limit to state plainly.** A same-user process's environment is readable through `sysctl KERN_PROCARGS2` and Seatbelt cannot block it (seven variants tried), so the daemon must start with a clean environment and pass the Codex Hub MCP token by a private file rather than in the environment.
+- **Acceptance.** For every vendor, a live Worker run still logs in, edits, runs `cargo test` and `npm run test:browser`, starts and stops its own dev server, and fails cleanly rather than hanging on a refused action, plus profile unit tests for each rule change.
+
+## Batch 8.2 — hub chat layout (queued 2026-12-05, after the worker sandbox and before batch 9)
 
 A **direction change** for the UI; it needs a spec decision before a work list, and the user is asked before any dispatch.
 
