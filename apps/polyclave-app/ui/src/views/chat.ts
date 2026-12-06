@@ -14,29 +14,16 @@ const rendered = new Set<string>();
 const liveTiming = new Map<string, { turnId: number; startedAtMs: number; lastActivityMs: number; seenDelta: boolean; lastLen: number }>();
 let liveApi: Api | null = null;
 let liveAct: Actions | null = null;
-let liveTimerId: number | null = null;
-let liveTimerSessionId: string | null = null;
-
-function stopLiveTimer(): void {
-  if (liveTimerId !== null) {
-    window.clearInterval(liveTimerId);
-    liveTimerId = null;
-  }
-  liveTimerSessionId = null;
-}
-
-function startLiveTimer(sessionId: string): void {
-  liveTimerSessionId = sessionId;
-  if (liveTimerId !== null) return;
-  liveTimerId = window.setInterval(() => {
-    const box = document.getElementById('live');
-    if (!box || box.hidden || !liveTimerSessionId) {
-      stopLiveTimer();
-      return;
-    }
-    updateLiveTimingDisplay(liveTimerSessionId);
-  }, 1000);
-}
+// One local clock for the page: it rewrites the live turn's timings while the box is
+// visible and does nothing otherwise. A start/stop pair around renders lost the timer
+// whenever a render saw no live turn for a moment, which froze the numbers exactly
+// when they mattered.
+window.setInterval(() => {
+  if (!S.selected || S.global) return;
+  const box = document.getElementById('live');
+  if (!box || box.hidden) return;
+  updateLiveTimingDisplay(S.selected);
+}, 1000);
 
 function formatElapsed(ms: number): string {
   const secs = Math.max(0, Math.floor(ms / 1000));
@@ -45,15 +32,31 @@ function formatElapsed(ms: number): string {
   return t('conversation.durationHour', { n: Math.floor(secs / 3600) });
 }
 
+// The server's numbers are a snapshot: keep the moment it arrived, once per turn, so
+// every later render and tick can advance from it instead of re-reading the snapshot.
+let liveAnchor: { turnId: number; at: number; workMs: number; quietMs: number } | null = null;
+
+function anchorLiveTurn(turn: { id: number; work_secs: number; quiet_secs: number }): void {
+  if (liveAnchor?.turnId === turn.id) return;
+  liveAnchor = {
+    turnId: turn.id,
+    at: Date.now(),
+    workMs: Math.max(0, turn.work_secs) * 1000,
+    quietMs: Math.max(0, turn.quiet_secs) * 1000,
+  };
+}
+
 function updateLiveTimingDisplay(sessionId: string): void {
   const el = document.getElementById('live-timing');
   if (!el) return;
-  const entry = liveTiming.get(sessionId);
-  if (!entry) { el.textContent = ''; return; }
+  const s = selectedSession() as SessionWithTurn | undefined;
+  if (s?.live_turn) anchorLiveTurn(s.live_turn);
+  if (!liveAnchor) { el.textContent = ''; return; }
   const now = Date.now();
+  const elapsed = now - liveAnchor.at;
   el.textContent = t('conversation.liveTurnTiming', {
-    work: formatElapsed(now - entry.startedAtMs),
-    quiet: formatElapsed(now - entry.lastActivityMs),
+    work: formatElapsed(liveAnchor.workMs + elapsed),
+    quiet: formatElapsed(liveAnchor.quietMs + elapsed),
   });
 }
 
@@ -320,13 +323,9 @@ export function renderLive(): void {
   const box = byId('live');
   box.hidden = !active;
   byId('cancel').hidden = !active;
-  if (!active || !sid) {
-    stopLiveTimer();
-    return;
-  }
+  if (!active || !sid) return;
   ensureLiveControls();
   updateLiveTimingDisplay(sid);
-  startLiveTimer(sid);
   const think = byId<HTMLDetailsElement>('live-think');
   const reasoning = streamLive?.reasoning ?? '';
   const text = streamLive?.text ?? '';
