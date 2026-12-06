@@ -25,7 +25,8 @@ This file is for the agent the user makes **lead** (主控). The lead is the use
 - **Git:**
   - leave the shared checkout on `main` (the lead never switches branches in the main checkout, never pushes, and never merges directly);
   - never push with `--force`;
-  - all changes (code, test, UI, CI, and docs) go through a `dot/<job>` branch from the latest `main` and the PR gate pipeline; the host pushes, opens the PR, waits for native macOS/Windows CI and the privacy scan, and merges after approval.
+  - code, test, UI and CI changes go through a `dot/<job>` branch from the latest `main` and, once the gate pipeline carries them, through the gate; today the lead pushes that branch at milestones, the merge reviewer merges it after native macOS/Windows CI and the privacy scan, and the report says which of the two modes was in force;
+  - docs-only changes (plans, `NEXT.md`, `HANDOFF.md`, `PLAN-ISSUES.md`, specs, reviews, `docs/LESSONS.md`, `docs/lessons/`) still go straight to `main` after a clean privacy scan — CI skips them, the scan does not.
 - **Ask first:**
   - anything outward-facing: GitHub settings, merges on GitHub, deleting remote branches, posting;
   - anything destructive.
