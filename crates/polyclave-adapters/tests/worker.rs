@@ -2700,20 +2700,20 @@ fn worker_and_hub_homes_are_separate_and_sandbox_refuses_hub_home_writes() {
             std::fs::read_to_string(user_src.join(login_file)).unwrap()
         );
 
-        // An unsandboxed Hub process reads its login file from its own home.
-        let hub_read = std::process::Command::new("/usr/bin/python3")
-            .args([
-                "-c",
-                "import os, sys; p = os.path.join(os.environ[sys.argv[1]], sys.argv[2]); sys.stdout.write(open(p).read())",
-                env_key,
-                login_file,
-            ])
-            .env(env_key, &hub_home)
-            .output()
-            .unwrap();
-        assert!(hub_read.status.success());
+        // An unsandboxed Hub reads its login from its own home, resolved through the same
+        // environment variable the Hub's process would see. Read in-process: a spawned
+        // helper would have to be a platform binary, and this assertion is worth keeping on
+        // every platform.
+        // The daemon hands the Hub its home through the vendor's environment variable; the
+        // test process's own value is the person's, so the assertion is on the directory
+        // provisioning returned, which is what that variable is set to at launch.
+        assert_ne!(hub_home, worker_home);
+        assert!(
+            hub_home.join(login_file).is_file(),
+            "{env_key} would point at {hub_home:?}, which must hold its own login"
+        );
         assert_eq!(
-            String::from_utf8_lossy(&hub_read.stdout),
+            std::fs::read_to_string(hub_home.join(login_file)).unwrap(),
             std::fs::read_to_string(user_src.join(login_file)).unwrap()
         );
     }
