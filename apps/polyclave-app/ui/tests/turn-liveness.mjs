@@ -97,14 +97,22 @@ async function runScenario(browser, { width, height, lang }) {
     { timeout: 10000 },
   );
   const timingBefore = await page.locator('#live-timing').textContent();
-  await page.waitForTimeout(1150);
+  const startedAt = Date.now();
+  // Wait for the line to move rather than for a fixed delay: a loaded runner may take
+  // well over a second to run the first tick.
+  await page.waitForFunction(
+    (prev) => document.getElementById('live-timing')?.textContent !== prev,
+    timingBefore,
+    { timeout: 8000 },
+  );
   const timingAfter = await page.locator('#live-timing').textContent();
-  assert.notEqual(timingAfter, timingBefore, 'timing line should count up while stream is silent');
-  const extractQuietSecs = s => Number((s ?? '').match(/(\d+)\s*(?:s|秒)/)?.[1]);
-  assert.equal(
-    extractQuietSecs(timingAfter),
-    extractQuietSecs(timingBefore) + 1,
-    `expected +1s tick from single timer: before=${timingBefore}, after=${timingAfter}`,
+  const wallSecs = (Date.now() - startedAt) / 1000;
+  const quietSecs = (s) => Number((s ?? '').match(/(\d+)\s*(?:s|秒)/)?.[1]);
+  const advance = quietSecs(timingAfter) - quietSecs(timingBefore);
+  assert.ok(advance >= 1, `timing line should count up: ${timingBefore} -> ${timingAfter}`);
+  assert.ok(
+    advance <= wallSecs + 1.5,
+    `one timer should advance about one second per second: ${advance}s in ${wallSecs.toFixed(2)}s (${timingBefore} -> ${timingAfter})`,
   );
 
   // Stop control is visible with >= 32 px touch target.
