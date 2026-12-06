@@ -68,6 +68,19 @@
 
 The four hub-hygiene budget tests cannot survive without the fields Task 1 removes, so their rewrite moved into Task 1's Step 5 rather than leaving the branch uncompilable between two commits. The `HANDOFF.md` note it owed — “hub-hygiene Task 4, `POLYCLAVE_HUB_TURN_IDLE_SECS`/`MAX_SECS`, replaced by spec decision 41” — moves with it to the report at the end of the branch.
 
+## Task 6: let a Worker manage the processes it started
+
+**Why:** the first Run of this branch hung ~50 minutes. The Worker's Seatbelt profile allows `(allow signal (target self))`, so a test process inside a Worker cannot signal the fake CLI it started; `kill_and_wait_child` ignored the failed `SIGKILL` and blocked in `wait_for_exit_without_reaping` (a `waitid` with no deadline), and the test waited forever. Reproduced by the merge reviewer on `main`: plain run 0.34 s, with `POLYCLAVE_TURN_SCOPE` set 0.34 s, with `(deny signal)(allow signal (target same-sandbox))` 0.34 s, with `(allow signal (target self))` hangs. The user's decision: a Worker may manage the processes it starts.
+
+**Files:** `crates/polyclave-adapters/src/claude.rs` (the profile at `:327`), `crates/polyclave-os/src/unix.rs` (`kill_tree`, `kill_and_wait_child`, `wait_for_exit_without_reaping`), tests beside both; `PLAN-ISSUES.md` if the second test cannot be fixed.
+
+- [ ] **Step 1: failing test for the profile.** Whatever test pins the profile text must assert `(allow signal (target same-sandbox))`; if none exists, add one that renders the profile and asserts the line and that `(allow signal (target self))` is gone. State which work-list line allows the change: Task 6 of this list, on the user's decision recorded above.
+- [ ] **Step 2: failing test for the refused signal.** Drive `kill_and_wait_child` against a child that refuses `SIGKILL` (a fake that the sandbox lets us create: a child whose own signal is denied to us, or a probe that reports EPERM) and assert it returns within the bound with the failure reported rather than blocking. No real sleeps: the wait is bounded and the test takes the bound as a parameter.
+- [ ] **Step 3: the profile.** `(allow signal (target same-sandbox))`: a sandboxed process may signal its own children; another instance of the same profile (another Worker) and any unsandboxed process (the daemon, the user's applications) are still refused with `EPERM`.
+- [ ] **Step 4: no hang when a signal is refused.** Check the result of `kill` / `killpg`; on `EPERM` log one line and return instead of waiting. Bound `wait_for_exit_without_reaping` (5 s) so a child that cannot be killed is reported, never waited on forever.
+- [ ] **Step 5: the two tests that were skipped.** `agy_one_shot_reviewer_times_out_and_cancels_stalled_child` and `cancelling_a_one_shot_dsh_review_kills_it_and_removes_the_overlay` must run unfiltered inside a Worker and pass. Do not skip them again. If the second still fails, put its cause in `PLAN-ISSUES.md` instead of skipping it.
+- [ ] **Step 6:** commit `fix(adapters,os): let a worker signal its own children and never wait on a refused kill`.
+
 ## Verification before the review Run
 
 - `cargo test --locked --workspace` with and without `POLYCLAVE_TURN_SCOPE` set in the environment (the marker case is what hid the acp bridge defect).
