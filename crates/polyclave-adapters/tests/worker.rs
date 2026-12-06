@@ -2623,6 +2623,7 @@ except PermissionError as e:
 /// how the dsh login was overwritten once. This removes any existing entry first (an unlink
 /// of the link, never of its target) and only then writes a regular file, so a machine with
 /// real logins is as safe as a bare CI runner.
+#[cfg(target_os = "macos")]
 fn write_login_fixture(home: &std::path::Path, login_file: &str, content: &[u8]) {
     std::fs::create_dir_all(home).unwrap();
     assert!(
