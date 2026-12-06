@@ -264,19 +264,7 @@ impl TurnRunner {
     ) -> Result<RunDto> {
         loop {
             let token = Uuid::new_v4().simple().to_string();
-            let delivery = if crate::runs::uses_host_staging(work.run.vendor) {
-                "Use the host commit_and_stage tool with a commit message and optional repository-relative paths within the Ticket scope. Then call submit_result with the SHA it returned. Pass complete: false if you stop before the requested work is finished, and list what remains in not_done. Do not commit or push with shell Git. If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
-            } else {
-                let refspec = work.id.full_ref();
-                format!(
-                    "Only git push polyclave-staging {refspec}:{refspec}. Commit with Run-Id: {} in every commit, then use the host submit_result tool. If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.",
-                    work.run.id
-                )
-            };
-            let input = format!(
-                "Run: {}\nAttempt branch: {}\n{delivery}\n\n{prompt}",
-                work.run.id, work.attempt.branch
-            );
+            let input = worker_instructions(&work, &prompt);
             let turn = self.prepare(&work, mode, &token)?;
             let step = (|| -> Result<Option<RunDto>> {
                 let outcome = self.run_process(&work, turn, &token, input, cancel);
@@ -949,6 +937,27 @@ fn worker_effort(vendor: Vendor, effort: Option<ReasoningEffort>) -> Option<Reas
     }
 }
 
+fn worker_instructions(work: &RunWork, prompt: &str) -> String {
+    let delivery = if crate::runs::uses_host_staging(work.run.vendor) {
+        "Use the host commit_and_stage tool with a commit message and optional repository-relative paths within the Ticket scope. Then call submit_result with the SHA it returned. Pass complete: false if you stop before the requested work is finished, and list what remains in not_done. Do not commit or push with shell Git. If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
+    } else {
+        let refspec = work.id.full_ref();
+        format!(
+            "Only git push polyclave-staging {refspec}:{refspec}. Commit with Run-Id: {} in every commit, then use the host submit_result tool. If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.",
+            work.run.id
+        )
+    };
+    let (port_start, port_end) =
+        polyclave_adapters::dev_port_range_for_worktree(&work.workspace.cwd);
+    let dev_ports = format!(
+        "Dev server ports: POLYCLAVE_DEV_PORTS={port_start}-{port_end}, PORT={port_start}. Bind dev servers to 127.0.0.1 (e.g. Vite without --host), not 0.0.0.0."
+    );
+    format!(
+        "Run: {}\nAttempt branch: {}\n{delivery}\n{dev_ports}\n\n{prompt}",
+        work.run.id, work.attempt.branch
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{redact_stderr_tail, reported_worker_error};
@@ -1004,6 +1013,87 @@ mod tests {
             r#"{"type":"final","sessionId":"s1","reason":{"kind":"completed"},"text":"finished"}"#;
         assert_eq!(reported_worker_error(dsh_final_ok), None);
         assert_eq!(reported_worker_error("not json"), None);
+    }
+
+    #[test]
+    fn worker_instructions_include_dev_ports_and_loopback_bind() {
+        use super::worker_instructions;
+        use crate::mirror::{AttemptGit, RunGit};
+        use crate::runs::RunWork;
+        use crate::worktree::Workspace;
+        use polyclave_proto::{AttemptDto, AttemptStatus, RunDto, RunStatus, Vendor};
+        use std::path::PathBuf;
+
+        let worktree = PathBuf::from("/tmp/polyclave-test/worktrees/run-1-a1");
+        let (start, end) = polyclave_adapters::dev_port_range_for_worktree(&worktree);
+        let work = RunWork {
+            run: RunDto {
+                id: "run-1".into(),
+                ticket_id: "t-1".into(),
+                hub_session_id: "hub-1".into(),
+                worker_session_id: "w-1".into(),
+                request_id: "req-1".into(),
+                repo_cwd: "/tmp/polyclave-test/repo".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                instructions: "task".into(),
+                context_refs_json: None,
+                base_branch: "main".into(),
+                base_sha: "abc123".into(),
+                status: RunStatus::Running,
+                current_attempt: 1,
+                max_attempts: 1,
+                accepted_attempt_id: None,
+                detail: None,
+                result_sha: None,
+                observed_sha: None,
+                result_source: None,
+                resolution: None,
+                created_at: "now".into(),
+                updated_at: "now".into(),
+            },
+            attempt: AttemptDto {
+                id: 1,
+                run_id: "run-1".into(),
+                attempt_no: 1,
+                branch: "agent/run-1/a1".into(),
+                worktree_path: worktree.to_string_lossy().into_owned(),
+                agent_thread_id: None,
+                corrections: 0,
+                status: AttemptStatus::Running,
+                created_at: "now".into(),
+                ended_at: None,
+            },
+            id: AttemptGit {
+                run: RunGit {
+                    repo: PathBuf::from("/tmp/polyclave-test/repo"),
+                    mirror: PathBuf::from("/tmp/polyclave-test/mirror.git"),
+                    id: "run-1".into(),
+                    base: "main".into(),
+                },
+                number: 1,
+            },
+            workspace: Workspace {
+                cwd: worktree,
+                staging: PathBuf::from("/tmp/polyclave-test/staging"),
+                branch: "agent/run-1/a1".into(),
+            },
+            reasoning_effort: None,
+        };
+
+        let text = worker_instructions(&work, "do the task");
+        assert!(
+            text.contains(&format!("POLYCLAVE_DEV_PORTS={start}-{end}")),
+            "missing port range in: {text}"
+        );
+        assert!(
+            text.contains(&format!("PORT={start}")),
+            "missing PORT in: {text}"
+        );
+        assert!(
+            text.contains("127.0.0.1") && text.contains("0.0.0.0"),
+            "missing loopback-bind instruction in: {text}"
+        );
     }
 
     #[test]
