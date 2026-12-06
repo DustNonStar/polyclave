@@ -20,6 +20,7 @@
 - [ ] **Step 1:** in `.github/workflows/check.yml`, add a `paths-ignore` for `docs/**`, `HANDOFF.md`, `PLAN-ISSUES.md`, `NEXT.md`, `REVIEWER.md`, `DESIGN.md` and `handcheck/**` on `push` and `pull_request`, keeping `branches: [main, 'dot/**']`.
 - [ ] **Step 2:** the merge rule must still hold, and it is now: *the branch head is green, or every commit after the last green commit touches only ignored paths*. Write exactly that sentence in `AGENTS.md` (the user approved this wording) and in `scripts/lead/README.md`.
 - [ ] **Step 3:** prove it — push a docs-only commit and show no run was created, then push a one-line code commit and show a run was. Record both in `HANDOFF.md`.
+- [ ] **Step 3b (early-check finding): the privacy scan must still run on every push, docs-only included.** It lives inside the job that `paths-ignore` now skips (`check.yml` line ~56), and `docs/`, `HANDOFF.md` and `handcheck/` are exactly where local paths and long file names have leaked before (LESSONS 35). Move `scripts/privacy-scan.sh` into its own small job or workflow with **no** `paths-ignore` (ubuntu, seconds), keep it named in the merge rule, and show it running on a docs-only push.
 - [ ] **Step 4:** commit `ci: skip the gate for docs-only pushes, and say so in the merge rule`.
 
 ## Task 2: the two flaky tests
