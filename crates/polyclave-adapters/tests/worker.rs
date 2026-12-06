@@ -2132,7 +2132,15 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
     let agy_profile = agy.args[1].to_str().unwrap();
     assert!(agy_profile.contains("(allow network-bind (local ip \"localhost:*\"))"));
     assert!(agy_profile.contains("(allow network-inbound (local ip \"localhost:*\"))"));
-    assert!(agy_profile.contains("(remote tcp \"localhost:*\")"));
+    assert!(!agy_profile.contains("(remote tcp \"localhost:*\")"));
+    assert!(agy_profile.contains("(remote tcp \"localhost:4310\")"));
+    let (dev_start, dev_end) = polyclave_adapters::dev_port_range_for_worktree(&work);
+    for port in dev_start..=dev_end {
+        assert!(
+            agy_profile.contains(&format!("(remote tcp \"localhost:{port}\")")),
+            "agy profile missing dev port {port}"
+        );
+    }
     assert!(
         !agy_profile.contains(&keychain),
         "agy must read its login keychain"
@@ -2246,7 +2254,8 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
 #[test]
 fn macos_seatbelt_allows_loopback_and_http_for_every_vendor() {
     use polyclave_adapters::MacosSeatbeltIsolation;
-    use std::process::Command;
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
 
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
     let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
@@ -2384,7 +2393,11 @@ except PermissionError:
 raise SystemExit(1)
 ";
 
-    for (vendor, name) in [(Vendor::Claude, "claude"), (Vendor::Dsh, "dsh")] {
+    for (vendor, name) in [
+        (Vendor::Claude, "claude"),
+        (Vendor::Dsh, "dsh"),
+        (Vendor::Agy, "agy"),
+    ] {
         let profile_path = render_and_write(vendor, name);
         let loopback = run_py(&profile_path, &loopback_accept_py);
         assert!(
@@ -2397,6 +2410,58 @@ raise SystemExit(1)
             outbound.status.success(),
             "{name}: outbound check failed: {}",
             String::from_utf8_lossy(&outbound.stderr)
+        );
+    }
+
+    // agy's language server binds an ephemeral loopback port (127.0.0.1:0) and
+    // accepts connections; verify random loopback bind+accept works under the
+    // rendered agy profile while outbound connect to an outside listener is EPERM.
+    {
+        let agy_profile_path = render_and_write(Vendor::Agy, "agy-ephemeral");
+        let agy_profile = std::fs::read_to_string(&agy_profile_path).unwrap();
+        let py_script = format!(
+            "\
+import errno, socket
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(('127.0.0.1', 0))
+srv.listen(1)
+print(srv.getsockname()[1], flush=True)
+conn, _ = srv.accept()
+conn.close()
+srv.close()
+
+o = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+o.setblocking(False)
+try:
+    err_out = o.connect_ex(('127.0.0.1', {outside_port}))
+finally:
+    o.close()
+assert err_out == errno.EPERM, f'outside-range loopback unexpectedly allowed: {{err_out}}'
+"
+        );
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "exec /usr/bin/sandbox-exec -p \"$1\" /usr/bin/python3 -c \"$2\"",
+                "sh",
+                &agy_profile,
+                &py_script,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port_line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut port_line)
+            .unwrap();
+        let ephemeral_port: u16 = port_line.trim().parse().expect("ephemeral port on stdout");
+        std::net::TcpStream::connect(("127.0.0.1", ephemeral_port)).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "agy random loopback bind+accept / outside EPERM failed: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 

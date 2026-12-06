@@ -364,13 +364,6 @@ impl MacosSeatbeltIsolation {
                 }
             }
         }
-        // agy's language server binds an OS-chosen ephemeral port (127.0.0.1:0)
-        // and `agy` / `agy acp` has no CLI flag to pin it (see PLAN-ISSUES.md),
-        // so agy keeps wildcard outbound loopback while other vendors are
-        // restricted to their MCP port and reserved dev range.
-        if vendor == Vendor::Agy {
-            loopback_rules.push("(remote tcp \"localhost:*\")".to_owned());
-        }
         // agy and dsh run shell commands through a pseudo-terminal. Allow only
         // terminals the sandboxed process allocates itself (the pty extension),
         // never another session's /dev/ttys*.
