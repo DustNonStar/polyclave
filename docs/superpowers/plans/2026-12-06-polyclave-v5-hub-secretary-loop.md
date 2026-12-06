@@ -13,6 +13,17 @@
 - One running turn per session stays a hard rule.
 - Every change that lets a turn start while Runs are live must also keep the lead's own tools safe: a correction round or a manager turn must not be raced by a `resolve_run`, a cancel, or a dispatch on the same Ticket.
 
+## Impact scan (lesson 44, written before Task 1)
+
+Task 1 removes a refusal in `Store::hub_claim` (`crates/polyclave-store/src/hub.rs:272-276`: a hub session with a `pending` or `running` Run gets `Ok(None)`). The tests and fixtures it touches, authorized by name:
+
+- `crates/polyclave-store/tests/store.rs`: every test that expects `hub_claim` to return `Ok(None)` while a Run is live — search `hub_claim` and the Run fixtures there; they are authorized to gain the new expectation (a claim while a Run is live), and the ones that assert the old refusal must be listed and changed with a comment saying which decision moved them.
+- `bins/polyclaved/src/hub_api/tests.rs`: any test that dispatches a Run and then waits for the next turn (search `hub_claim`, `queued`, `kick`), and the `scm_events_route_to_the_owning_hub_and_wake_it` family, which depends on a Hub turn being claimable after an observation.
+- `crates/polyclave-hub/src/pr_gate.rs` and `crates/polyclave-hub/src/cli_provider.rs` tests that assume a session is idle when a turn starts.
+- No fixture outside `crates/polyclave-store`, `bins/polyclaved` and `crates/polyclave-hub` is expected. If one is needed, `tests/fixtures/` is in `allowed_paths` — name it in a `PLAN-ISSUES.md` entry rather than editing an unauthorized test.
+
+If a change contradicts a test not on this list: finish the change, run the whole suite, and report every conflict in **one** `PLAN-ISSUES.md` entry (lesson 44), not one per Run.
+
 ## Task 1: a Hub turn may start while Runs run
 
 **Files:** `crates/polyclave-store/src/hub.rs` (`hub_claim`, `:268-276` today), `bins/polyclaved/src/lead_mcp_tools.rs`, `crates/polyclave-core` where a Run's state is read, tests beside each.
