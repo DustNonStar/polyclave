@@ -3057,3 +3057,76 @@ fn provisioning_a_home_never_lets_a_fixture_write_the_users_login() {
         b"fixture"
     );
 }
+
+#[test]
+fn prepare_hub_home_copies_dsh_session_state_idempotently_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let user_src = dir.path().join("user-dsh");
+    let iso_dsh = state.join("isolated-homes").join("dsh");
+    let iso_sessions = iso_dsh.join("sessions");
+    let iso_cache = iso_dsh.join("llm-deepseek");
+    std::fs::create_dir_all(&user_src).unwrap();
+    std::fs::create_dir_all(&iso_sessions).unwrap();
+    std::fs::create_dir_all(&iso_cache).unwrap();
+
+    let src_s1 = iso_sessions.join("s1.json");
+    let src_cache = iso_cache.join("cache.bin");
+    let s1_bytes = br#"{"id":"s1","messages":[]}"#;
+    let cache_bytes = b"\x00\x01\x02deepseek-cache";
+    std::fs::write(&src_s1, s1_bytes).unwrap();
+    std::fs::write(&src_cache, cache_bytes).unwrap();
+
+    let src_s1_mtime = std::fs::metadata(&src_s1).unwrap().modified().unwrap();
+    let src_cache_mtime = std::fs::metadata(&src_cache).unwrap().modified().unwrap();
+
+    let hub_home = prepare_hub_home_from(&state, Vendor::Dsh, Some(&user_src)).unwrap();
+    let dst_s1 = hub_home.join("sessions").join("s1.json");
+    let dst_cache = hub_home.join("llm-deepseek").join("cache.bin");
+
+    assert_eq!(std::fs::read(&dst_s1).unwrap(), s1_bytes);
+    assert_eq!(std::fs::read(&dst_cache).unwrap(), cache_bytes);
+    assert_eq!(std::fs::read(&src_s1).unwrap(), s1_bytes);
+    assert_eq!(std::fs::read(&src_cache).unwrap(), cache_bytes);
+    assert_eq!(
+        std::fs::metadata(&src_s1).unwrap().modified().unwrap(),
+        src_s1_mtime
+    );
+    assert_eq!(
+        std::fs::metadata(&src_cache).unwrap().modified().unwrap(),
+        src_cache_mtime
+    );
+
+    let dst_s1_mtime = std::fs::metadata(&dst_s1).unwrap().modified().unwrap();
+    let dst_cache_mtime = std::fs::metadata(&dst_cache).unwrap().modified().unwrap();
+
+    // A second call must be a no-op: destination mtimes stay identical.
+    prepare_hub_home_from(&state, Vendor::Dsh, Some(&user_src)).unwrap();
+    assert_eq!(
+        std::fs::metadata(&dst_s1).unwrap().modified().unwrap(),
+        dst_s1_mtime
+    );
+    assert_eq!(
+        std::fs::metadata(&dst_cache).unwrap().modified().unwrap(),
+        dst_cache_mtime
+    );
+
+    // An existing destination file with different bytes keeps its bytes.
+    let existing_bytes = br#"{"id":"s1","messages":["hub-only"]}"#;
+    std::fs::write(&dst_s1, existing_bytes).unwrap();
+    prepare_hub_home_from(&state, Vendor::Dsh, Some(&user_src)).unwrap();
+    assert_eq!(std::fs::read(&dst_s1).unwrap(), existing_bytes);
+}
+
+#[test]
+fn prepare_hub_home_succeeds_when_vendor_has_no_isolated_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    for vendor in [Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh] {
+        let hub_home = prepare_hub_home_from(&state, vendor, None).unwrap();
+        assert!(hub_home.is_dir());
+        assert!(hub_home.join("skills").is_dir());
+    }
+}

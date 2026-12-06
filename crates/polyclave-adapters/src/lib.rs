@@ -282,6 +282,15 @@ pub fn prepare_hub_home_from(
     prepare_home_under(state_dir, "hub-homes", vendor, source_dir)
 }
 
+const fn vendor_session_state_dirs(vendor: Vendor) -> &'static [&'static str] {
+    match vendor {
+        Vendor::Codex => &["sessions", "archived_sessions"],
+        Vendor::Claude => &["projects"],
+        Vendor::Agy => &["antigravity-cli"],
+        Vendor::Dsh => &["sessions", "llm-deepseek", "attachments"],
+    }
+}
+
 fn prepare_home_under(
     state_dir: &Path,
     bucket: &str,
@@ -317,7 +326,67 @@ fn prepare_home_under(
         }
         sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
     }
+    if bucket == "hub-homes" {
+        migrate_hub_session_state(state_dir, vendor, &isolated)?;
+    }
     Ok(isolated)
+}
+
+fn migrate_hub_session_state(
+    state_dir: &Path,
+    vendor: Vendor,
+    dst_home: &Path,
+) -> Result<(), Error> {
+    let vendor_name = vendor_capabilities(vendor).cli_name;
+    let src_home = state_dir.join("isolated-homes").join(vendor_name);
+    if !src_home.is_dir() {
+        return Ok(());
+    }
+    let mut copied_bytes = 0u64;
+    for dir_name in vendor_session_state_dirs(vendor) {
+        let src_dir = src_home.join(dir_name);
+        if !src_dir.is_dir() {
+            continue;
+        }
+        copied_bytes += copy_dir_missing(&src_dir, &dst_home.join(dir_name))?;
+    }
+    if copied_bytes > 0 {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "migrated {vendor_name} hub session state: {copied_bytes} bytes"
+        );
+    }
+    Ok(())
+}
+
+fn copy_dir_missing(src: &Path, dst: &Path) -> Result<u64, Error> {
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Ok(0);
+        }
+    } else {
+        private_dir(dst)?;
+    }
+    let mut copied = 0u64;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copied += copy_dir_missing(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            if std::fs::symlink_metadata(&dst_path).is_ok() {
+                continue;
+            }
+            copied += std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(copied)
 }
 
 fn normalize_link_target(target: &Path) -> PathBuf {
