@@ -3063,3 +3063,28 @@ Reviewed at `075efb6`: native macOS and Windows `check` success, `privacy-scan` 
 - Flaky tests: the SCM test's second host row is the `hub_error` that a kicked Hub writes when its test provider cannot start, not a duplicate observation; the test now counts observations and still asserts each Hub sees only its own event. The Windows connect fix retries only connect errors, bounded at 10 s, before any request is sent. Locally: the SCM test 5/5, `polyclave-core --test worker` 21/21.
 - Nit, not blocking: `connect_loopback` retries `ConnectionRefused` with only `yield_now`, so a listener that never comes up busy-spins for 10 s before failing; a short sleep would be kinder.
 - No UI change, so no browser check.
+
+## 2026-12-06 — The lead as secretary: turns that start while Runs run, one claim for every queued message, a concurrency cap (`dot/hub-secretary-loop`)
+
+Commits (oldest first):
+- `15c471c` `docs: hub-secretary-loop gets its impact scan`
+- `7bcccaa` `feat(store,daemon): let a hub turn start while runs are running` (Run `r6fdd1051`)
+- `77703b8` `feat(store): claim every queued hub message into one turn` (Run `rf39012da`)
+- `133fc63` `feat(core,daemon): cap how many local runs run at once` (Run `rc7822651`)
+- `c9cb371` `docs: the lead dispatches and ends its turn` (Run `r364eb6eb`), `dc22894` `docs: reconcile the playbook with what runs today`
+
+Summary:
+- **A Hub turn no longer waits for Runs.** `Store::hub_claim` dropped the `pending`/`running` Run refusal (`hub.rs:272-276`); the one-running-turn-per-session, role and queued-message guards stay. The lead's own mutating tools — `resolve_run`, `POST /api/runs/{id}/cancel`, and a dispatch reusing the same Ticket — refuse with `BusyError` while a correction or manager turn is in flight, so nothing races a live Run.
+- **One claim, every message.** `hub_claim` takes all queued `user` and `host` messages of the session in id order into one turn instead of `LIMIT 1`; a message that arrives after the claim stays queued for the next turn.
+- **A cap on local Runs.** Default 3 (configurable), with its own refusal naming the cap; `max_runs` per Ticket and the mesh limit are unchanged and finished Runs do not count. Lesson 45 applied: every source of the effective value was traced and the real dispatch path is tested.
+- **The playbook is the secretary's.** `scripts/lead/README.md` now says the lead discusses, plans, dispatches, reports and ends its turn; it does not edit code, switch branches in the main checkout, run `gate.sh`, push or watch CI. It also records the parallel-job flow (own branch, no shared files, rebase and re-run after a merge, default 2 jobs / 3 Runs) and keeps the model policy, the dispatch recipes, the early-check rule and the privacy rules. `dc22894` reconciles the two places where the first rewrite contradicted today's reality (docs still go straight to `main`; the lead still pushes at milestones until the gate pipeline carries the push).
+
+Tests:
+- `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` clean; `cargo test --locked --workspace` **596 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set.
+- New coverage: `hub_claim` starts a turn while a Run runs and still refuses a second turn; each serialized tool refuses while a correction or manager turn is live; three queued inputs land in one turn in id order and a later one waits; the cap refuses a third Run at a cap of 2 and accepts it once one finishes, with the default proven through the real dispatch path.
+
+Not done — manual checks only the merge reviewer or the user can do:
+1. Dispatch a Run on a real Hub session, then send it a message while the Run is still running: a new turn must answer, and the session must still show only one running turn.
+2. While that turn is live, `resolve_run` or cancel the same Run: the tool must refuse with `BusyError`, not race.
+3. Send three messages (one of them a host notice) to an idle session: one turn must answer all three in the order they were written.
+4. With the cap at 3, dispatch four Runs: the fourth must be refused with the cap's own message.
