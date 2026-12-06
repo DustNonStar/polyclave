@@ -2616,21 +2616,14 @@ except PermissionError as e:
     }
 }
 
-/// Writes a login file into a home **only if that home is a real directory**.
+/// Writes a login fixture into a home without ever writing the person's own file.
 ///
-/// `prepare_isolated_home` links a login to the person's own file (a symlink), so a plain
-/// `fs::write` here would follow the link and destroy real credentials — which is exactly
-/// how the dsh login was overwritten once. A symlink is removed first, never written
-/// through, and a path that is still a symlink afterwards is left alone.
+/// `prepare_isolated_home` links a home's login to the person's file (a symlink), so a
+/// plain `fs::write` would follow the link and destroy real credentials — which is exactly
+/// how the dsh login was overwritten once. This removes any existing entry first (an unlink
+/// of the link, never of its target) and only then writes a regular file, so a machine with
+/// real logins is as safe as a bare CI runner.
 fn write_login_fixture(home: &std::path::Path, login_file: &str, content: &[u8]) {
-    let path = home.join(login_file);
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        assert!(
-            !meta.file_type().is_symlink(),
-            "refusing to write a fixture through the symlink {}",
-            path.display()
-        );
-    }
     std::fs::create_dir_all(home).unwrap();
     assert!(
         !std::fs::symlink_metadata(home)
@@ -2639,6 +2632,15 @@ fn write_login_fixture(home: &std::path::Path, login_file: &str, content: &[u8])
         "refusing to write a fixture into the symlinked home {}",
         home.display()
     );
+    let path = home.join(login_file);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        assert!(
+            !meta.file_type().is_dir(),
+            "refusing to replace the directory {}",
+            path.display()
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
     std::fs::write(&path, content).unwrap();
 }
 
@@ -3030,12 +3032,15 @@ fn provisioning_a_home_never_lets_a_fixture_write_the_users_login() {
         "provisioning is expected to link the login, not copy it"
     );
 
-    // The guard refuses to write through it; the person's file is untouched either way.
-    let refused =
-        std::panic::catch_unwind(|| write_login_fixture(&home, ".credentials.yaml", b"fixture"));
+    // The helper unlinks the link and writes a regular file; the person's file keeps its
+    // bytes, because an unlink removes the link, never its target.
+    write_login_fixture(&home, ".credentials.yaml", b"fixture");
+    assert_eq!(std::fs::read(&linked).unwrap(), b"fixture");
     assert!(
-        refused.is_err(),
-        "the fixture must refuse a symlinked login"
+        !std::fs::symlink_metadata(&linked)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false),
+        "the fixture must replace the link with a regular file"
     );
     assert_eq!(
         std::fs::read(&sentinel).unwrap(),
