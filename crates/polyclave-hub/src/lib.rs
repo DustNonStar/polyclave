@@ -66,8 +66,10 @@ fn format_turn_stalled(limit: std::time::Duration) -> String {
     } else {
         format!("{} ms", limit.as_millis())
     };
+    // The host prefixes the error and ends the sentence, so this text carries no
+    // trailing full stop of its own.
     format!(
-        "Stopped after {amount} with no activity (no output, no tool call, no running command). Send a message to continue."
+        "Stopped after {amount} with no activity (no output, no tool call, no running command). Send a message to continue"
     )
 }
 

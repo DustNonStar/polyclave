@@ -2471,7 +2471,7 @@ for line in sys.stdin:
         ));
         assert_eq!(
             err.to_string(),
-            "Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue."
+            "Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue"
         );
     }
 
@@ -2569,7 +2569,7 @@ for i in range(12):
         );
         assert_eq!(
             err.to_string(),
-            "Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue."
+            "Stopped after 15 min with no activity (no output, no tool call, no running command). Send a message to continue"
         );
     }
 
