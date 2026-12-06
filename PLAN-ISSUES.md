@@ -1339,3 +1339,7 @@ Recorded now, **not started**: it runs after every job already queued is merged 
 ## [detail, open] `connect_loopback` busy-spins on a refused connection
 
 `crates/polyclave-core/tests/worker.rs` retries transient loopback errors with `yield_now()`, so a listener that never starts spins for the full 10 s. Not blocking (it only runs on failure), but a short `park_timeout` between attempts is kinder to a loaded runner. Fold it into the next change that touches that file.
+
+## [detail, open] Seatbelt's localhost bind rule also permits a wildcard bind
+
+`(allow network-bind (local ip "localhost:*"))` — now given to every vendor's Worker — accepts a bind to `0.0.0.0`, not only to `127.0.0.1`: the sandbox language has no token that means "loopback addresses only" (a literal `127.0.0.1` address is rejected by `sandbox-exec` as "host must be * or localhost"). So a Worker's dev server answers on the machine's other interfaces unless the port is firewalled. The rule still buys the permission work needs; it does not buy interface isolation. Deciding whether that matters (a personal machine, loopback-only daemon) is for the user; if it does, the narrowing has to come from something other than Seatbelt — binding through a helper that binds loopback, or a host firewall rule.
