@@ -1,7 +1,7 @@
 use crate::{
     apply_temp_dir_env, base_environment, dsh_user_home, prepare_isolated_home_from,
-    prepare_worker_scratch_dir, push_option, roots, tmp_dsh_patch_path, Error, WorkerCommand,
-    WorkerContext, WorkerIsolation,
+    prepare_staging_tmp_dir, prepare_worker_scratch_dir, push_option, roots, tmp_dsh_patch_path,
+    Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{resolve_cli_binary, write_private_file};
 use polyclave_proto::{AgentEvent, Vendor};
@@ -170,6 +170,7 @@ pub fn dsh_worker_from(
 ) -> Result<WorkerCommand, Error> {
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Dsh))?;
     let paths = roots(ctx)?;
+    let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let yaml = render_dsh_patch_yaml(
         Some((ctx.mcp_url, ctx.token)),
         dsh_model_override(ctx.model),
@@ -185,7 +186,8 @@ pub fn dsh_worker_from(
         patches.push(user_patch.as_path());
     }
     patches.push(&patch);
-    let args = dsh_args_with_patches(&patches, &paths, ctx.thread);
+    let dsh_roots = [paths[0].clone(), staging_tmp];
+    let args = dsh_args_with_patches(&patches, &dsh_roots, ctx.thread);
     let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
     let (executable, args) = isolation.verified_worker_command_for(
         Vendor::Dsh,

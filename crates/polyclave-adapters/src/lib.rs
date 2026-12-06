@@ -232,7 +232,7 @@ pub fn claude_secure_storage_dir() -> OsString {
 }
 
 /// Creates a private directory, tolerating one that already exists as a real directory.
-fn private_dir(path: &Path) -> Result<(), Error> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), Error> {
     match create_private_dir(path) {
         Ok(()) => Ok(()),
         Err(e)
@@ -245,7 +245,14 @@ fn private_dir(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// Prepares `<state_dir>/isolated-homes/<vendor>` and links only credentials and `skills`.
+/// Ensures `<staging>/polyclave-tmp` exists (`0700`) and returns its path.
+pub(crate) fn prepare_staging_tmp_dir(staging: &Path) -> Result<PathBuf, Error> {
+    let dir = staging.join("polyclave-tmp");
+    private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Prepares `<state_dir>/isolated-homes/<vendor>` for a Worker and links only credentials and `skills`.
 pub fn prepare_isolated_home(state_dir: &Path, vendor: Vendor) -> Result<PathBuf, Error> {
     prepare_isolated_home_from(state_dir, vendor, default_vendor_source(vendor).as_deref())
 }
@@ -256,6 +263,31 @@ pub fn prepare_isolated_home_from(
     vendor: Vendor,
     source_dir: Option<&Path>,
 ) -> Result<PathBuf, Error> {
+    prepare_home_under(state_dir, "isolated-homes", vendor, source_dir)
+}
+
+/// Prepares `<state_dir>/hub-homes/<vendor>` for the Hub and one-shot reviewer
+/// (a directory a sandboxed Worker cannot read or write) and links only
+/// credentials and `skills`.
+pub fn prepare_hub_home(state_dir: &Path, vendor: Vendor) -> Result<PathBuf, Error> {
+    prepare_hub_home_from(state_dir, vendor, default_vendor_source(vendor).as_deref())
+}
+
+/// Variant of `prepare_hub_home` with an explicit source directory for deterministic tests.
+pub fn prepare_hub_home_from(
+    state_dir: &Path,
+    vendor: Vendor,
+    source_dir: Option<&Path>,
+) -> Result<PathBuf, Error> {
+    prepare_home_under(state_dir, "hub-homes", vendor, source_dir)
+}
+
+fn prepare_home_under(
+    state_dir: &Path,
+    bucket: &str,
+    vendor: Vendor,
+    source_dir: Option<&Path>,
+) -> Result<PathBuf, Error> {
     let vendor_name = vendor_capabilities(vendor).cli_name;
     let entries: &[&str] = match vendor {
         Vendor::Codex => &["auth.json"],
@@ -263,7 +295,7 @@ pub fn prepare_isolated_home_from(
         Vendor::Agy => &["credentials.json", "oauth_creds.json"],
         Vendor::Dsh => &[".credentials.yaml", "auth.json", "credentials.json"],
     };
-    let parent = state_dir.join("isolated-homes");
+    let parent = state_dir.join(bucket);
     let isolated = parent.join(vendor_name);
     for p in [&parent, &isolated] {
         private_dir(p)?;
@@ -516,7 +548,8 @@ pub(crate) fn apply_staging_temp_env(
     env: &mut Vec<(OsString, OsString)>,
     extra_keys: &[&str],
 ) -> Result<(), Error> {
-    apply_temp_dir_env(&staging.join("polyclave-tmp"), env, extra_keys)
+    let dir = prepare_staging_tmp_dir(staging)?;
+    apply_temp_dir_env(&dir, env, extra_keys)
 }
 
 /// Ensures `temp` exists (`0700`) and sets `TMPDIR`, `TMP`, `TEMP` (plus any

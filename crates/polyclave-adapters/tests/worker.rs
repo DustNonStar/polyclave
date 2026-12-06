@@ -1,9 +1,9 @@
 use polyclave_adapters::{
     agy_acp_worker, claude_args, claude_worker, codex_args, codex_worker, dsh_args,
     dsh_args_with_patch, dsh_args_with_patches, dsh_split_provider_model, dsh_worker,
-    dsh_worker_from, parse_agy, parse_claude, parse_codex, parse_dsh, prepare_isolated_home_from,
-    render_dsh_patch_yaml, tmp_dsh_patch_path, vendor_capabilities, Error, McpInjection,
-    WorkerContext, WorkerIsolation, ALL_VENDORS,
+    dsh_worker_from, parse_agy, parse_claude, parse_codex, parse_dsh, prepare_hub_home_from,
+    prepare_isolated_home_from, render_dsh_patch_yaml, tmp_dsh_patch_path, vendor_capabilities,
+    Error, McpInjection, WorkerContext, WorkerIsolation, ALL_VENDORS,
 };
 use polyclave_proto::{AgentEvent, Vendor};
 use std::ffi::OsString;
@@ -1725,7 +1725,7 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
                 state.join("isolated-homes/agy").display()
             ),
             format!("(subpath \"{}\")", work.display()),
-            format!("(subpath \"{}\")", stage.display()),
+            format!("(subpath \"{}\")", stage.join("polyclave-tmp").display()),
             format!("(subpath \"{}\")", scratch.display()),
             format!(
                 "(deny file-write* (subpath \"{}\"))",
@@ -1738,6 +1738,7 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
                 "agy profile missing {expected}: {agy_profile}"
             );
         }
+        assert!(!agy_profile.contains(&format!("(subpath \"{}\")", stage.display())));
         assert!(!agy_profile.contains(&tmp_subpath));
         assert!(!agy_profile.contains("mcp-turn-"));
         assert!(!agy_profile.contains("dsh-patch-turn-"));
@@ -1758,7 +1759,7 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
                 state.join("isolated-homes/dsh").display()
             ),
             format!("(subpath \"{}\")", work.display()),
-            format!("(subpath \"{}\")", stage.display()),
+            format!("(subpath \"{}\")", stage.join("polyclave-tmp").display()),
             format!("(subpath \"{}\")", scratch.display()),
             format!("(literal \"{}\")", own_patch.display()),
             format!(
@@ -1774,6 +1775,7 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
                 "dsh profile missing {expected}: {dsh_profile}"
             );
         }
+        assert!(!dsh_profile.contains(&format!("(subpath \"{}\")", stage.display())));
         assert!(!dsh_profile.contains(&tmp_subpath));
         assert!(!dsh_profile.contains("mcp-turn-"));
         assert!(!dsh_profile.contains("dsh-patch-turn-32"));
@@ -2496,6 +2498,267 @@ fn dev_port_range_is_deterministic_per_run_and_claude_worker_exports_env() {
             assert!(
                 profile.contains(&format!("(remote tcp \"localhost:{port}\")")),
                 "claude profile missing dev port {port}"
+            );
+        }
+    }
+}
+
+#[test]
+fn agy_and_dsh_narrow_staging_write_scope_to_polyclave_tmp_while_claude_keeps_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("worktrees").join("r9-a1");
+    let stage = root.join("staging").join("r9-a1.git");
+    let stage_tmp = stage.join("polyclave-tmp");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    for d in [&state.join("tmp"), &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let fake_cli = root.join(if cfg!(windows) {
+        "fake-cli.cmd"
+    } else {
+        "fake-cli"
+    });
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let ctx = WorkerContext {
+        executable: &fake_cli,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 91,
+        token: "fixture-turn-key",
+        model: None,
+        reasoning_effort: None,
+        thread: None,
+    };
+    let isolation = MockWorkerIsolation;
+
+    let agy_cmd = agy_acp_worker(&ctx, Path::new("polyclaved"), Some(&isolation)).unwrap();
+    let agy_add_dirs: Vec<&Path> = agy_cmd
+        .args
+        .windows(2)
+        .filter(|w| w[0] == "--add-dir")
+        .map(|w| Path::new(&w[1]))
+        .collect();
+    assert_eq!(agy_add_dirs, vec![stage_tmp.as_path()]);
+
+    let dsh_cmd = dsh_worker(&ctx, Some(&isolation)).unwrap();
+    let dsh_add_dirs: Vec<&Path> = dsh_cmd
+        .args
+        .windows(2)
+        .filter(|w| w[0] == "--add-dir")
+        .map(|w| Path::new(&w[1]))
+        .collect();
+    assert_eq!(dsh_add_dirs, vec![work.as_path(), stage_tmp.as_path()]);
+
+    #[cfg(target_os = "macos")]
+    {
+        let iso = polyclave_adapters::MacosSeatbeltIsolation::detect(&state).unwrap();
+        let agy_iso = agy_acp_worker(
+            &WorkerContext { turn_id: 92, ..ctx },
+            Path::new("polyclaved"),
+            Some(&iso),
+        )
+        .unwrap();
+        let dsh_iso = dsh_worker(&WorkerContext { turn_id: 93, ..ctx }, Some(&iso)).unwrap();
+        let claude_iso =
+            claude_worker(&WorkerContext { turn_id: 94, ..ctx }, Uuid::new_v4(), Some(&iso))
+                .unwrap();
+
+        let check_py = "\
+import errno, os, sys
+allowed_dir, blocked_file = sys.argv[1], sys.argv[2]
+with open(os.path.join(allowed_dir, 'ok.txt'), 'w') as f:
+    f.write('ok')
+try:
+    with open(blocked_file, 'w') as f:
+        f.write('escape')
+    raise SystemExit('unexpectedly wrote outside polyclave-tmp')
+except PermissionError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM, got {e.errno}'
+";
+        for (name, cmd) in [("agy", agy_iso), ("dsh", dsh_iso), ("claude", claude_iso)] {
+            let profile = cmd.args[1].to_str().unwrap();
+            assert!(
+                !profile.contains(&format!("(subpath \"{}\")", stage.display())),
+                "{name} profile must not grant whole staging repo"
+            );
+            assert!(
+                profile.contains(&format!("(subpath \"{}\")", stage_tmp.display())),
+                "{name} profile must grant <staging>/polyclave-tmp"
+            );
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", profile, "/usr/bin/python3", "-c", check_py])
+                .arg(&stage_tmp)
+                .arg(stage.join(format!("escape-{name}.txt")))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{name} sandboxed staging check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn worker_and_hub_homes_are_separate_and_sandbox_refuses_hub_home_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("worktrees").join("r10-a1");
+    let stage = root.join("staging").join("r10-a1.git");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let user_src = root.join("user-src");
+    for d in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &user_src,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for (file, contents) in [
+        ("auth.json", "{\"token\":\"codex-login\"}"),
+        (".credentials.json", "{\"token\":\"claude-login\"}"),
+        ("oauth_creds.json", "{\"token\":\"agy-login\"}"),
+        (".credentials.yaml", "token: dsh-login\n"),
+    ] {
+        std::fs::write(user_src.join(file), contents).unwrap();
+    }
+
+    for (vendor, login_file, env_key) in [
+        (Vendor::Codex, "auth.json", "CODEX_HOME"),
+        (Vendor::Claude, ".credentials.json", "CLAUDE_CONFIG_DIR"),
+        (Vendor::Agy, "oauth_creds.json", "GEMINI_HOME"),
+        (Vendor::Dsh, ".credentials.yaml", "DSH_HOME"),
+    ] {
+        let worker_home = prepare_isolated_home_from(&state, vendor, Some(&user_src)).unwrap();
+        let hub_home = prepare_hub_home_from(&state, vendor, Some(&user_src)).unwrap();
+        assert_ne!(worker_home, hub_home);
+        assert!(worker_home.ends_with(format!(
+            "isolated-homes/{}",
+            vendor_capabilities(vendor).cli_name
+        )));
+        assert!(hub_home.ends_with(format!(
+            "hub-homes/{}",
+            vendor_capabilities(vendor).cli_name
+        )));
+        assert_eq!(
+            std::fs::read_to_string(worker_home.join(login_file)).unwrap(),
+            std::fs::read_to_string(user_src.join(login_file)).unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(hub_home.join(login_file)).unwrap(),
+            std::fs::read_to_string(user_src.join(login_file)).unwrap()
+        );
+
+        // An unsandboxed Hub process reads its login file from its own home.
+        let hub_read = std::process::Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import os, sys; p = os.path.join(os.environ[sys.argv[1]], sys.argv[2]); sys.stdout.write(open(p).read())",
+                env_key,
+                login_file,
+            ])
+            .env(env_key, &hub_home)
+            .output()
+            .unwrap();
+        assert!(hub_read.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&hub_read.stdout),
+            std::fs::read_to_string(user_src.join(login_file)).unwrap()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let fake_cli = root.join("fake-cli");
+        std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let ctx = WorkerContext {
+            executable: &fake_cli,
+            state_dir: &state,
+            worktree: &work,
+            staging: &stage,
+            primary_repo: &primary,
+            final_mirror: &mirror,
+            mcp_url: "http://127.0.0.1:4310/mcp",
+            turn_id: 92,
+            token: "fixture-turn-key",
+            model: None,
+            reasoning_effort: None,
+            thread: None,
+        };
+        let iso = polyclave_adapters::MacosSeatbeltIsolation::detect(&state).unwrap();
+        let check_py = "\
+import errno, os, sys
+worker_home, hub_home, login_file = sys.argv[1], sys.argv[2], sys.argv[3]
+assert open(os.path.join(worker_home, login_file)).read()
+with open(os.path.join(worker_home, 'worker-marker.txt'), 'w') as f:
+    f.write('ok')
+for mode in ('w', 'r'):
+    try:
+        open(os.path.join(hub_home, 'probe.txt' if mode == 'w' else login_file), mode).close()
+        raise SystemExit(f'unexpected {mode} access to hub home')
+    except PermissionError as e:
+        assert e.errno == errno.EPERM, f'expected EPERM on {mode}, got {e.errno}'
+";
+        for (vendor, login_file, cmd) in [
+            (
+                Vendor::Claude,
+                ".credentials.json",
+                claude_worker(&ctx, Uuid::new_v4(), Some(&iso)).unwrap(),
+            ),
+            (
+                Vendor::Agy,
+                "oauth_creds.json",
+                agy_acp_worker(
+                    &WorkerContext { turn_id: 95, ..ctx },
+                    Path::new("polyclaved"),
+                    Some(&iso),
+                )
+                .unwrap(),
+            ),
+            (
+                Vendor::Dsh,
+                ".credentials.yaml",
+                dsh_worker(&WorkerContext { turn_id: 96, ..ctx }, Some(&iso)).unwrap(),
+            ),
+        ] {
+            let profile = cmd.args[1].to_str().unwrap();
+            let vendor_name = vendor_capabilities(vendor).cli_name;
+            let worker_home = state.join("isolated-homes").join(vendor_name);
+            let hub_home = state.join("hub-homes").join(vendor_name);
+            let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", profile, "/usr/bin/python3", "-c", check_py])
+                .arg(&worker_home)
+                .arg(&hub_home)
+                .arg(login_file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{vendor_name} sandboxed home separation check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
         }
     }

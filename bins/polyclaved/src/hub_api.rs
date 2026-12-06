@@ -348,8 +348,8 @@ impl OneShotCliModelProvider {
         let candidate = override_executable.unwrap_or_else(|| FsPath::new(bin_name));
         let executable =
             polyclave_os::resolve_cli_binary(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-        let isolated_home = polyclave_adapters::prepare_isolated_home(state, vendor)
-            .map_err(|_| Error::NotStarted)?;
+        let isolated_home =
+            polyclave_adapters::prepare_hub_home(state, vendor).map_err(|_| Error::NotStarted)?;
         Ok(Self {
             vendor,
             executable,
@@ -407,8 +407,8 @@ impl HubModelProvider for OneShotCliModelProvider {
                     polyclave_adapters::dsh_model_override(Some(&model)),
                 )
                 .map_err(|_| Error::Profile)?;
-                // `prepare_isolated_home` lays homes out as
-                // `<state>/isolated-homes/<vendor>`; private per-run files
+                // `prepare_hub_home` lays homes out as
+                // `<state>/hub-homes/<vendor>`; private per-run files
                 // belong in `<state>/tmp`.
                 let dir = isolated_home
                     .parent()
@@ -2538,7 +2538,7 @@ impl Hub {
                     .as_ref()
                     .filter(|p| p.vendor == vendor)
                     .and_then(|p| p.reasoning_effort);
-                let home = polyclave_adapters::prepare_isolated_home(&hub.state, vendor)
+                let home = polyclave_adapters::prepare_hub_home(&hub.state, vendor)
                     .map_err(|_| Error::NotStarted)?;
                 let scratch = hub.state.join("hub-read-only");
                 ensure_private(&scratch)?;
@@ -3091,7 +3091,7 @@ mod stage2_host_executors_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let work = dir.path().join("worktree");
-        let isolated_home = state.join("isolated-homes/agy");
+        let isolated_home = state.join("hub-homes/agy");
         std::fs::create_dir_all(&isolated_home).unwrap();
         std::fs::create_dir_all(&work).unwrap();
         let stale_mcp = isolated_home.join("mcp_config.json");
@@ -3325,7 +3325,7 @@ for line in sys.stdin:
         std::fs::write(&fake_agy, script).unwrap();
         std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let isolated_home = polyclave_adapters::prepare_isolated_home(&state, Vendor::Agy).unwrap();
+        let isolated_home = polyclave_adapters::prepare_hub_home(&state, Vendor::Agy).unwrap();
         let (tx, _) = broadcast::channel(16);
         let started = std::time::Instant::now();
         let timed_out = run_agy_one_shot(
@@ -3462,7 +3462,7 @@ for line in sys.stdin:
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let work = dir.path().join("work");
-        let iso = state.join("isolated-homes/dsh");
+        let iso = state.join("hub-homes/dsh");
         let tmp = state.join("tmp");
         std::fs::create_dir_all(&iso).unwrap();
         std::fs::create_dir_all(&tmp).unwrap();
@@ -3656,7 +3656,7 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"
 
     fn review_state(dir: &FsPath) -> (PathBuf, PathBuf) {
         let state = dir.join("state");
-        std::fs::create_dir_all(state.join("isolated-homes/dsh")).unwrap();
+        std::fs::create_dir_all(state.join("hub-homes/dsh")).unwrap();
         std::fs::create_dir_all(state.join("tmp")).unwrap();
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
@@ -3920,5 +3920,70 @@ os.open({gate:?}, os.O_RDONLY)
         let outcome = parse_review_outcome(&reply.text).unwrap();
         assert_eq!(outcome.verdict, ReviewVerdict::Approve);
         assert_eq!(outcome.comments, "dsh cli ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hub_and_one_shot_reviewer_use_hub_home_separate_from_worker_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("work");
+        let user_src = dir.path().join("user-dsh");
+        for d in [&state.join("tmp"), &work, &user_src] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(user_src.join(".credentials.yaml"), "token: hub-login\n").unwrap();
+
+        let worker_home =
+            polyclave_adapters::prepare_isolated_home_from(&state, Vendor::Dsh, Some(&user_src))
+                .unwrap();
+        let hub_home =
+            polyclave_adapters::prepare_hub_home_from(&state, Vendor::Dsh, Some(&user_src))
+                .unwrap();
+        assert_ne!(worker_home, hub_home);
+        assert!(worker_home.ends_with("isolated-homes/dsh"));
+        assert!(hub_home.ends_with("hub-homes/dsh"));
+
+        let seen_home = dir.path().join("seen-dsh-home.txt");
+        let fake_dsh = dir.path().join("fake-dsh-home");
+        let review = r#"{"verdict":"approve","comments":"hub home ok"}"#;
+        let json_review = serde_json::to_string(review).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$DSH_HOME\" > \"{}\"\ncat \"$DSH_HOME/.credentials.yaml\" > /dev/null\nprintf '%s\\n' '{{\"type\":\"text\",\"text\":{}}}'\nprintf '%s\\n' '{{\"type\":\"final\",\"sessionId\":\"dsh-rev-home\",\"reason\":{{\"kind\":\"completed\"}},\"text\":{}}}'\n",
+            seen_home.display(),
+            json_review,
+            json_review,
+        );
+        std::fs::write(&fake_dsh, script).unwrap();
+        std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let provider =
+            OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake_dsh, &state, &work)
+                .unwrap();
+        assert_eq!(provider.isolated_home, hub_home);
+        let (tx, _) = broadcast::channel(16);
+        let reply = provider
+            .complete(
+                HubRequest {
+                    model: "default".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_review_outcome(&reply.text).unwrap().comments,
+            "hub home ok"
+        );
+        let recorded = std::fs::read_to_string(&seen_home).unwrap();
+        assert_eq!(
+            polyclave_os::canonical_real_path(FsPath::new(&recorded)).unwrap(),
+            polyclave_os::canonical_real_path(&hub_home).unwrap()
+        );
     }
 }

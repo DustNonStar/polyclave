@@ -1,6 +1,6 @@
 use crate::{
-    apply_temp_dir_env, base_environment, prepare_isolated_home, prepare_worker_scratch_dir, roots,
-    Error, WorkerCommand, WorkerContext, WorkerIsolation,
+    apply_temp_dir_env, base_environment, prepare_isolated_home, prepare_staging_tmp_dir,
+    prepare_worker_scratch_dir, roots, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{AgentEvent, Vendor};
@@ -22,6 +22,7 @@ pub fn agy_acp_worker(
 ) -> Result<WorkerCommand, Error> {
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Agy))?;
     let paths = roots(ctx)?;
+    let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let agy = resolve_cli_binary(ctx.executable)?;
     let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Agy)?;
     // The print-mode Worker left a token-bearing MCP file here; never keep one.
@@ -30,7 +31,7 @@ pub fn agy_acp_worker(
         agy,
         gemini_dir: isolated_home,
         cwd: paths[0].clone(),
-        add_dirs: paths[1..].to_vec(),
+        add_dirs: vec![staging_tmp],
         model: ctx.model.map(str::to_owned),
         resume: ctx.thread.map(str::to_owned),
         mcp_url: Some(ctx.mcp_url.to_owned()),

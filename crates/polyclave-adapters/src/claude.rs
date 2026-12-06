@@ -431,7 +431,11 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
             let [worktree, staging, scratch] = roots else {
                 return Err(Error::Invalid);
             };
-            vec![worktree.clone(), staging.clone(), scratch.clone()]
+            vec![
+                worktree.clone(),
+                staging.join("polyclave-tmp"),
+                scratch.clone(),
+            ]
         };
         let dev_ports = crate::dev_port_range_for_worktree(&roots[0]);
         let mut profile =
