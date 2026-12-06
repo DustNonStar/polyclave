@@ -2772,3 +2772,209 @@ for mode in ('w', 'r'):
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn each_vendor_reads_only_its_own_credential_and_keeps_package_configs_readable() {
+    use polyclave_adapters::{vendor_capabilities, MacosSeatbeltIsolation, WorkerIsolation};
+    use polyclave_proto::Vendor;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("worktrees").join("r11-a1");
+    let stage = root.join("staging").join("r11-a1.git");
+    let scratch = state.join("tmp/turn-1");
+    let fake_home = root.join("fake-home");
+    for d in [&state, &work, &stage, &scratch, &fake_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let vendor_creds = [
+        (Vendor::Claude, fake_home.join(".claude/.credentials.json")),
+        (Vendor::Codex, fake_home.join(".codex/auth.json")),
+        (Vendor::Agy, fake_home.join(".gemini/oauth_creds.json")),
+        (Vendor::Dsh, fake_home.join(".dsh/.credentials.yaml")),
+    ];
+    let always_denied = [
+        fake_home.join(".zsh_history"),
+        fake_home.join(".bash_history"),
+        fake_home.join("Library/Cookies/Cookies.binarycookies"),
+        fake_home.join("Library/Mail/V10/test.mbox"),
+        fake_home.join("Library/Messages/chat.db"),
+        fake_home.join("Library/Safari/Bookmarks.plist"),
+        fake_home.join("Library/Application Support/Google/Chrome/Default/Cookies"),
+    ];
+    let pkg_configs = [
+        fake_home.join(".npmrc"),
+        fake_home.join(".cargo/config.toml"),
+        fake_home.join("pip.conf"),
+        fake_home.join(".config/pip/pip.conf"),
+    ];
+    for file in vendor_creds
+        .iter()
+        .map(|(_, p)| p)
+        .chain(always_denied.iter())
+        .chain(pkg_configs.iter())
+    {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"fixture-data").unwrap();
+    }
+
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(fake_home.clone())
+        .with_dsh_home(fake_home.join(".dsh"));
+    let fake_cli = Path::new("/usr/bin/python3");
+    let mcp_url = "http://127.0.0.1:4310/mcp";
+    let config = state.join("tmp/mcp-turn-1.json");
+
+    let check_py = "\
+import errno, json, sys
+spec = json.loads(sys.argv[1])
+for path in spec['allow']:
+    with open(path, 'rb') as f:
+        assert f.read() == b'fixture-data', f'unexpected content in {path}'
+for path in spec['deny']:
+    try:
+        with open(path, 'rb') as f:
+            f.read()
+        raise SystemExit(f'sandbox unexpectedly allowed reading {path}')
+    except PermissionError as e:
+        assert e.errno == errno.EPERM, f'expected EPERM for {path}, got {e.errno}'
+";
+
+    for &(vendor, ref own_cred) in &vendor_creds {
+        let vendor_name = vendor_capabilities(vendor).cli_name;
+        let roots: Vec<PathBuf> = if vendor == Vendor::Claude {
+            vec![work.clone(), stage.clone()]
+        } else {
+            vec![work.clone(), stage.clone(), scratch.clone()]
+        };
+        let (exe, args) = iso
+            .verified_worker_command_for(
+                vendor,
+                fake_cli,
+                &[],
+                &roots,
+                (vendor == Vendor::Claude).then_some(config.as_path()),
+                mcp_url,
+            )
+            .unwrap();
+        let profile = args[1].to_str().unwrap();
+
+        let mut allow: Vec<String> = vec![own_cred.display().to_string()];
+        allow.extend(pkg_configs.iter().map(|p| p.display().to_string()));
+        let mut deny: Vec<String> = vendor_creds
+            .iter()
+            .filter(|(v, _)| *v != vendor)
+            .map(|(_, p)| p.display().to_string())
+            .collect();
+        deny.extend(always_denied.iter().map(|p| p.display().to_string()));
+
+        let spec = serde_json::json!({ "allow": allow, "deny": deny }).to_string();
+        let out = Command::new(&exe)
+            .args(["-p", profile, "/usr/bin/python3", "-c", check_py, &spec])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{vendor_name} credential isolation check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_profiles_derive_vendor_credential_denials_from_one_table() {
+    use polyclave_adapters::{MacosSeatbeltIsolation, WorkerIsolation};
+    use polyclave_proto::Vendor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("worktrees/r12-a1");
+    let stage = root.join("staging/r12-a1.git");
+    let scratch = root.join("tmp/turn-1");
+    let fake_home = root.join("fake-home");
+    for d in [&state, &work, &stage, &scratch, &fake_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(fake_home.clone())
+        .with_dsh_home(fake_home.join(".dsh"));
+    let fake_cli = Path::new("/usr/bin/true");
+    let mcp_url = "http://127.0.0.1:4310/mcp";
+    let config = state.join("tmp/mcp-turn-1.json");
+
+    let cases = [
+        (Vendor::Claude, ".claude"),
+        (Vendor::Codex, ".codex"),
+        (Vendor::Agy, ".gemini"),
+        (Vendor::Dsh, ".dsh"),
+    ];
+    for &(vendor, own_rel) in &cases {
+        let roots: Vec<PathBuf> = if vendor == Vendor::Claude {
+            vec![work.clone(), stage.clone()]
+        } else {
+            vec![work.clone(), stage.clone(), scratch.clone()]
+        };
+        let (_, args) = iso
+            .verified_worker_command_for(
+                vendor,
+                fake_cli,
+                &[],
+                &roots,
+                (vendor == Vendor::Claude).then_some(config.as_path()),
+                mcp_url,
+            )
+            .unwrap();
+        let profile = args[1].to_str().unwrap();
+        let sensitive_line = profile
+            .lines()
+            .find(|line| line.contains("(deny file-read* (subpath \"/Library/Keychains\")"))
+            .expect("sensitive_reads line missing");
+
+        assert!(
+            !sensitive_line.contains(&format!(
+                "(subpath \"{}\")",
+                fake_home.join(own_rel).display()
+            )),
+            "{vendor:?} must not deny its own {own_rel}"
+        );
+        for &(other, other_rel) in &cases {
+            if other != vendor {
+                assert!(
+                    sensitive_line.contains(&format!(
+                        "(subpath \"{}\")",
+                        fake_home.join(other_rel).display()
+                    )),
+                    "{vendor:?} must deny {other:?}'s {other_rel}"
+                );
+            }
+        }
+        for shared in [
+            ".zsh_history",
+            ".bash_history",
+            "Library/Cookies",
+            "Library/Mail",
+            "Library/Messages",
+            "Library/Safari",
+            "Library/Application Support/Google/Chrome",
+        ] {
+            assert!(
+                sensitive_line.contains(&fake_home.join(shared).display().to_string()),
+                "{vendor:?} missing shared denial {shared}"
+            );
+        }
+        for pkg in [".npmrc", ".cargo", "pip.conf", ".config/pip"] {
+            assert!(
+                !sensitive_line.contains(pkg),
+                "{vendor:?} must not deny package-manager config {pkg}"
+            );
+        }
+    }
+}

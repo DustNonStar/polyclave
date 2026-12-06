@@ -13,6 +13,67 @@ use std::{os::unix::fs::MetadataExt, path::PathBuf};
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
+struct VendorSensitivePaths {
+    vendor: Vendor,
+    home_subpaths: &'static [&'static str],
+    home_literals: &'static [&'static str],
+}
+
+#[cfg(target_os = "macos")]
+const VENDOR_CREDENTIAL_PATHS: &[VendorSensitivePaths] = &[
+    VendorSensitivePaths {
+        vendor: Vendor::Codex,
+        home_subpaths: &[".codex"],
+        home_literals: &[],
+    },
+    VendorSensitivePaths {
+        vendor: Vendor::Claude,
+        home_subpaths: &[".claude"],
+        home_literals: &[".claude.json"],
+    },
+    VendorSensitivePaths {
+        vendor: Vendor::Agy,
+        // agy keeps its login in ~/.gemini and the user's login keychain.
+        home_subpaths: &[".gemini", "Library/Keychains"],
+        home_literals: &[],
+    },
+    VendorSensitivePaths {
+        vendor: Vendor::Dsh,
+        home_subpaths: &[".dsh"],
+        home_literals: &[],
+    },
+];
+
+#[cfg(target_os = "macos")]
+const ALWAYS_DENIED_HOME_SUBPATHS: &[&str] = &[
+    ".ssh",
+    ".config/gh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/gcloud",
+    ".zsh_sessions",
+    "Library/Safari",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/BraveSoftware/Brave-Browser",
+    "Library/Application Support/Arc",
+    "Library/Application Support/Firefox",
+    "Library/Cookies",
+    "Library/Mail",
+    "Library/Messages",
+];
+
+#[cfg(target_os = "macos")]
+const ALWAYS_DENIED_HOME_LITERALS: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".zsh_history",
+    ".bash_history",
+];
+
+#[cfg(target_os = "macos")]
 pub struct MacosSeatbeltIsolation {
     sandbox_exec: PathBuf,
     state_dir: PathBuf,
@@ -252,21 +313,35 @@ impl MacosSeatbeltIsolation {
             "(subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\")",
         );
         if let Some(home) = &self.home_dir {
-            // agy keeps its login in the user's login keychain, so an agy
-            // Worker must be able to read it; every other vendor is denied.
-            if vendor != Vendor::Agy {
-                let path = Self::escape_sbpl_path(&home.join("Library").join("Keychains"))?;
-                sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
+            for entry in VENDOR_CREDENTIAL_PATHS {
+                if entry.vendor == vendor {
+                    continue;
+                }
+                for rel in entry.home_subpaths {
+                    let path = Self::escape_sbpl_path(&home.join(rel))?;
+                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
+                }
+                for rel in entry.home_literals {
+                    let path = Self::escape_sbpl_path(&home.join(rel))?;
+                    sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
+                }
             }
-            for rel in [".ssh", ".codex", ".config/gh", ".aws", ".gnupg", ".kube"] {
+            for rel in ALWAYS_DENIED_HOME_SUBPATHS {
                 let path = Self::escape_sbpl_path(&home.join(rel))?;
                 sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
             }
-            let path = Self::escape_sbpl_path(&home.join(".config").join("gcloud"))?;
-            sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
-            for rel in [".netrc", ".git-credentials"] {
+            for rel in ALWAYS_DENIED_HOME_LITERALS {
                 let path = Self::escape_sbpl_path(&home.join(rel))?;
                 sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
+            }
+        }
+        if vendor != Vendor::Dsh {
+            if let Some(dsh_home) = &self.dsh_home {
+                let default_dsh = self.home_dir.as_ref().map(|h| h.join(".dsh"));
+                if default_dsh.as_ref() != Some(dsh_home) {
+                    let path = Self::escape_sbpl_path(dsh_home)?;
+                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
+                }
             }
         }
         let mut loopback_rules = Vec::new();
