@@ -24,7 +24,7 @@
 
 ## Task 1: loopback and port 80 for every vendor
 
-- [ ] **Step 1: failing test.** Render the profile for `claude` and for `dsh`, run a sandboxed child that binds `127.0.0.1:0` and accepts one connection: refused today, allowed after. The same child binding `0.0.0.0` must stay refused for every vendor, and so must a connection to a non-loopback address on `:80`.
+- [ ] **Step 1: failing test.** Render the profile for `claude` and for `dsh`, run a sandboxed child that binds `127.0.0.1:0` and accepts one connection: refused today, allowed after. The same child binding `0.0.0.0` must stay refused for every vendor. For the outbound rule the assertion is the opposite way round — a connection to a non-loopback address on `:80` is *refused today and allowed after* (that is what the rule adds: plain HTTP to the internet), while an outbound connection to a non-loopback address on a port that is neither `:80` nor `:443` stays refused, and so does any outbound connection to a loopback address by IP.
 - [ ] **Step 2:** give every vendor the loopback rules `agy` has (network-bind and network-inbound on `localhost:*`, outbound to `localhost:*`), and allow outbound `tcp :80` with the same localhost-by-IP exclusion `:443` already has. Keep the daemon's bearer requirement: a Worker still cannot read the token.
 - [ ] **Step 3:** commit `feat(adapters): loopback and plain http for every vendor's worker`.
 
