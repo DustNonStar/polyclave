@@ -133,7 +133,13 @@ async function runScenario(browser, { width, height, lang }) {
 
   // Clicking Stop posts to /api/sessions/s1/cancel exactly once, and when the turn ends the line disappears.
   await stopBtn.click();
-  assert.deepEqual(cancelCalls, ['/api/sessions/s1/cancel']);
+  // The POST is asynchronous: wait for it instead of assuming it landed.
+  const cancelDeadline = Date.now() + 8000;
+  while (cancelCalls.length === 0) {
+    assert.ok(Date.now() < cancelDeadline, 'Stop never reached /api/sessions/s1/cancel');
+    await page.waitForTimeout(50);
+  }
+  assert.deepEqual(cancelCalls, ['/api/sessions/s1/cancel'], 'Stop must post exactly once');
 
   // Trigger SSE reconnect / change event so the UI syncs the ended turn without polling.
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
