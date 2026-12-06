@@ -2751,12 +2751,23 @@ for mode in ('w', 'r'):
             let vendor_name = vendor_capabilities(vendor).cli_name;
             let worker_home = state.join("isolated-homes").join(vendor_name);
             let hub_home = state.join("hub-homes").join(vendor_name);
-            // The host provisions both homes and copies the login into each; a fresh state
-            // directory has neither, so stand them up the way a real Run finds them.
-            std::fs::create_dir_all(&worker_home).unwrap();
-            std::fs::create_dir_all(&hub_home).unwrap();
-            std::fs::write(worker_home.join(login_file), b"worker-login").unwrap();
-            std::fs::write(hub_home.join(login_file), b"hub-login").unwrap();
+            // A fresh state directory has no homes, so stand them up the way a Run finds
+            // them — but never through a symlink: `prepare_isolated_link` may point the
+            // Worker's home at the real `~/.<vendor>`, and writing there would destroy the
+            // person's login. Only a directory that is not a symlink is ours to populate.
+            let is_link = |p: &std::path::Path| {
+                std::fs::symlink_metadata(p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            };
+            if !is_link(&worker_home) {
+                std::fs::create_dir_all(&worker_home).unwrap();
+                std::fs::write(worker_home.join(login_file), b"worker-login").unwrap();
+            }
+            if !is_link(&hub_home) {
+                std::fs::create_dir_all(&hub_home).unwrap();
+                std::fs::write(hub_home.join(login_file), b"hub-login").unwrap();
+            }
             let out = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", profile, "/usr/bin/python3", "-c", check_py])
                 .arg(&worker_home)
