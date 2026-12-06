@@ -2,7 +2,23 @@ name: check
 on:
   push:
     branches: [main, 'dot/**']
+    paths-ignore:
+      - 'docs/**'
+      - 'HANDOFF.md'
+      - 'PLAN-ISSUES.md'
+      - 'NEXT.md'
+      - 'REVIEWER.md'
+      - 'DESIGN.md'
+      - 'handcheck/**'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'HANDOFF.md'
+      - 'PLAN-ISSUES.md'
+      - 'NEXT.md'
+      - 'REVIEWER.md'
+      - 'DESIGN.md'
+      - 'handcheck/**'
 permissions:
   contents: read
 jobs:

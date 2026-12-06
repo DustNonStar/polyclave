@@ -14,7 +14,7 @@ This file is for the agent the user makes **lead** (主控). The lead plans each
   If a vendor hits its spend cap beyond the configured fallback, stop and ask the user before switching vendors.
 - **Secrets:** never ask for, read, print or repeat a token, API key or password. Do not read keychain secret values.
 - **The lead as secretary (spec decision 42, becomes complete with `hub-secretary-loop`).** From the next turn: dispatch, report briefly and **end the turn** — do not wait for Runs inside a turn; the worker receipt wakes the lead. Until the secretary loop's item 1 merges, a new turn still needs the session's Runs to be quiet, so this helps between Runs. Once that job and `gate-pipeline` land, the lead stops running `gate.sh`, pushing and watching CI altogether: every result goes through the gate, and the host pushes, opens the PR and waits.
-- **Push at milestones (spec decision 43).** Run the gates locally first, then push a branch when a Task is done and reviewed, and for the final report — not after every small commit. A docs-only push is skipped by CI once `ci-noise` lands; until then the merge rule is "the head is green, or every commit after the last green commit touches only docs".
+- **Push at milestones (spec decision 43).** Run the gates locally first, then push a branch when a Task is done and reviewed, and for the final report — not after every small commit. A docs-only push is skipped by CI; the merge rule is: the branch head is green, or every commit after the last green commit touches only ignored paths.
 - **Small jobs (user, 2026-12-06).** A job is 2–3 Tasks that can merge on their own; split by platform or layer when that keeps each piece shippable (the Unix probe first, Windows as a follow-up, is the model). Merge each job before starting the next one that depends on it.
 - **Acceptance through the real path.** Every work list names at least one test that drives the production path end to end — for process work through `spawn_supervised` with a `/bin/sh` wrapper that `exec`s a differently named binary and long-lived helper children, for UI a browser test of the real interaction — and the review Run checks it fails without the fix.
 - **Early check.** After the first one or two Tasks are on the branch, tell the user `early check ready: <branch> @ <sha>, what to try` with the steps; the merge reviewer builds and runs that head before the rest of the job. Never wait for the whole job.
@@ -87,7 +87,7 @@ All calls send `Authorization: Bearer <token>` and JSON.
 3. Reset the commit author to the project account: `git rebase -q --exec 'git commit -q --amend --no-edit --reset-author' main`. The Worker placeholder e-mail fails the privacy scan.
 4. Run `scripts/privacy-scan.sh` and push the branch.
 5. Watch native CI: `gh run list -b <branch>`, then `gh run watch <id> --exit-status`.
-6. When both macOS and Windows are green:
+6. When the merge rule holds (the branch head is green, or every commit after the last green commit touches only ignored paths):
    1. run `git merge --ff-only` on `main`;
    2. push `main`;
    3. delete the branch locally and on origin;
