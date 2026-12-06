@@ -3024,3 +3024,5 @@ Follow-ups, not blockers:
 - After a stall, the daemon logged `kill_and_wait_child second signal_group refused pid=…: Operation not permitted` (the group was already gone). Harmless; it could be quieted.
 
 - `ebd039a` ci: skip the gate for docs-only pushes — Task 1 done; the two pushes below are its acceptance.
+
+- `74d69dc` ci: the privacy scan in its own workflow — proof push: docs-only below.
