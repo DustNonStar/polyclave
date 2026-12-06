@@ -2831,6 +2831,20 @@ for i in range(12):
                     "the CLI never printed its first line"
                 );
             }
+            // The real agent's helpers are already running when it prints its first
+            // line; wait until this one is visible to the scope scan, then take the
+            // baseline on it. The other case starts its command after the line, so
+            // nothing is visible yet.
+            if expect_stall {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while liveness.probe.children() == 0 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the CLI's long-lived helper never appeared in the scope"
+                    );
+                    std::thread::park_timeout(Duration::from_millis(20));
+                }
+            }
             liveness.record_line();
             if !expect_stall {
                 let deadline = Instant::now() + Duration::from_secs(10);
