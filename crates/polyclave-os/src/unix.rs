@@ -292,6 +292,28 @@ fn kill_and_wait_child(child: &mut Child, isolated_group: bool) {
     );
 }
 
+/// Reaps a child without ever blocking past `timeout`: `child.wait()` on a process
+/// that cannot be killed would hang the caller, and a child left unreaped stays a
+/// zombie that `kill(pid, 0)` reports as alive.
+fn reap_bounded(child: &mut Child, timeout: Duration, report: &mut impl FnMut(&str)) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    report(&format!(
+                        "polyclave-os: child {} still running after SIGKILL; leaving it to the OS",
+                        child.id()
+                    ));
+                    return;
+                }
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 fn kill_and_wait_child_with<FG, FK, FR>(
     child: &mut Child,
     isolated_group: bool,
@@ -311,10 +333,24 @@ fn kill_and_wait_child_with<FG, FK, FR>(
         if isolated_group {
             if let Err(err) = signal_group_fn(pid, libc::SIGKILL) {
                 if is_eperm(&err) {
+                    // The group cannot be signalled, but the child itself may still be
+                    // killable: fall back to it and reap, rather than leaving a live
+                    // child behind.
                     report(&format!(
                         "polyclave-os: kill_and_wait_child signal_group refused pid={pid}: {err}"
                     ));
-                    return;
+                    match kill_child_fn(child) {
+                        Err(kill_err) if is_eperm(&kill_err) => {
+                            report(&format!(
+                                "polyclave-os: kill_and_wait_child kill also refused pid={pid}: {kill_err}"
+                            ));
+                            return;
+                        }
+                        _ => {
+                            reap_bounded(child, wait_timeout, &mut report);
+                            return;
+                        }
+                    }
                 }
             }
             if let Err(err) = kill_child_fn(child) {
@@ -328,20 +364,27 @@ fn kill_and_wait_child_with<FG, FK, FR>(
             // Keep `child` unreaped while signaling the group a second time so
             // the kernel cannot recycle `pgid` before any concurrent fork dies.
             if let Err(err) = wait_for_exit_without_reaping(pid, wait_timeout) {
+                // The child did not exit within the bound. Reap whatever we can and
+                // report: a refused signal must never turn into an unbounded wait.
                 report(&format!(
                     "polyclave-os: wait_for_exit_without_reaping pid={pid}: {err}"
                 ));
+                let _ = kill_child_fn(child);
+                reap_bounded(child, wait_timeout, &mut report);
                 return;
             }
+            // Opportunistic second signal: the kernel cannot recycle `pgid` before a
+            // concurrent fork dies. A refusal here is reported, never fatal — macOS
+            // answers EPERM once the leader has exited, and the child still needs
+            // reaping.
             if let Err(err) = signal_group_fn(pid, libc::SIGKILL) {
                 if is_eperm(&err) {
                     report(&format!(
                         "polyclave-os: kill_and_wait_child second signal_group refused pid={pid}: {err}"
                     ));
-                    return;
                 }
             }
-            let _ = child.wait();
+            reap_bounded(child, wait_timeout, &mut report);
             wait_for_group_gone(pid);
             return;
         }
@@ -1762,7 +1805,9 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
 
     #[cfg(unix)]
     #[test]
-    fn kill_and_wait_child_returns_immediately_on_eperm_and_reports_it() {
+    fn kill_and_wait_child_reaps_the_child_when_the_group_signal_is_refused() {
+        // A refused group signal must not leave a live child behind: the child is
+        // the fallback, and it is reaped within the bound rather than waited on.
         let mut child = Command::new("/bin/sleep")
             .arg("30")
             .stdin(Stdio::null())
@@ -1775,21 +1820,34 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
 
         let mut reports = Vec::new();
         let start = Instant::now();
+        let mut killed_child = false;
         super::kill_and_wait_child_with(
             &mut child,
             true,
             Duration::from_secs(5),
             |_, _| Err(io::Error::from_raw_os_error(libc::EPERM)),
-            |_| panic!("should not call kill_child after signal_group EPERM"),
+            |child| {
+                killed_child = true;
+                child.kill()
+            },
             |msg| reports.push(msg.to_owned()),
         );
         assert!(
-            start.elapsed() < Duration::from_millis(500),
+            start.elapsed() < Duration::from_secs(2),
             "kill_and_wait_child_with took too long on EPERM: {:?}",
             start.elapsed()
         );
-        assert_eq!(reports.len(), 1, "expected 1 report line, got {reports:?}");
-        assert!(reports[0].contains(&pid.to_string()), "{reports:?}");
+        assert!(killed_child, "the child must still be killed on its own");
+        assert!(
+            reports
+                .iter()
+                .any(|msg| msg.contains("signal_group refused") && msg.contains(&pid.to_string())),
+            "expected a report naming the refused group signal for pid {pid}, got {reports:?}"
+        );
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the child must be reaped, not left as a zombie"
+        );
 
         let mut reports = Vec::new();
         let start = Instant::now();
@@ -1863,11 +1921,15 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
             elapsed < Duration::from_secs(1),
             "bounded wait exceeded 1s: {elapsed:?}"
         );
-        assert_eq!(
-            reports.len(),
-            1,
-            "expected 1 timeout report, got {reports:?}"
+        assert!(
+            reports
+                .iter()
+                .any(|msg| msg.contains("timed out waiting") && msg.contains(&pid.to_string())),
+            "expected a timeout report naming pid {pid}, got {reports:?}"
         );
-        assert!(reports[0].contains(&pid.to_string()), "{reports:?}");
+        assert!(
+            !reports.iter().any(|msg| msg.contains("unbounded")),
+            "no report should claim an unbounded wait: {reports:?}"
+        );
     }
 }
