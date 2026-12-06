@@ -32,6 +32,7 @@ pub struct HubTurn {
     pub repo: String,
     pub summary: String,
     pub input: HubMessage,
+    pub inputs: Vec<HubMessage>,
     mcp_token: String,
 }
 impl HubTurn {
@@ -267,17 +268,23 @@ impl Store {
             if !matches!(role.as_str(),"hub"|"manager"){return Err(Error::ConflictError);}
             if db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running' AND run_id IS NULL AND mode!='consult')",
                 [&session],|r|r.get::<_,bool>(0))?{return Err(Error::BusyError);}
-            let input:Option<i64>=db.query_row("SELECT id FROM messages WHERE session_id=?1 AND source IN ('user','host') AND queued=1
-                AND turn_id IS NULL ORDER BY id LIMIT 1",[&session],|r|r.get(0)).optional()?;
-            let Some(input)=input else{return Ok(None);};
+            let mut q = db.prepare("SELECT id FROM messages WHERE session_id=?1 AND source IN ('user','host') AND queued=1
+                AND turn_id IS NULL ORDER BY id")?;
+            let input_ids = q.query_map([&session], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            if input_ids.is_empty() { return Ok(None); }
             let key=uuid::Uuid::new_v4().simple().to_string();
             db.execute("INSERT INTO turns(session_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
                 VALUES(?1,?2,'running','prepared',?3,?4,?5,?6)",params![session,role,host,boot,key,now(db)?])?;
             let id=db.last_insert_rowid();
             db.execute("INSERT INTO hub_turn_profiles(turn_id,profile_id) VALUES(?1,?2)",params![id,profile])?;
-            db.execute("UPDATE messages SET turn_id=?2,queued=0 WHERE id=?1",params![input,id])?;
-            publish(db,input)?;
-            Ok(Some(HubTurn{id,session,profile,model,repo,summary,input:message(db,input)?,mcp_token:key}))
+            let mut inputs = Vec::with_capacity(input_ids.len());
+            for msg_id in input_ids {
+                db.execute("UPDATE messages SET turn_id=?2,queued=0 WHERE id=?1",params![msg_id,id])?;
+                publish(db,msg_id)?;
+                inputs.push(message(db,msg_id)?);
+            }
+            let input = inputs[0].clone();
+            Ok(Some(HubTurn{id,session,profile,model,repo,summary,input,inputs,mcp_token:key}))
         })
     }
 
@@ -355,9 +362,19 @@ impl Store {
             claim.id=db.last_insert_rowid();
             claim.mcp_token=key;
             db.execute("INSERT INTO hub_turn_profiles(turn_id,profile_id) VALUES(?1,?2)",params![claim.id,claim.profile])?;
-            db.execute("UPDATE messages SET turn_id=?2 WHERE id=?1",params![claim.input.id,claim.id])?;
-            claim.input=message(db,claim.input.id)?;
-            publish(db,claim.input.id)?;
+            let mut refreshed = Vec::with_capacity(claim.inputs.len().max(1));
+            let ids: Vec<i64> = if claim.inputs.is_empty() {
+                vec![claim.input.id]
+            } else {
+                claim.inputs.iter().map(|m| m.id).collect()
+            };
+            for msg_id in ids {
+                db.execute("UPDATE messages SET turn_id=?2 WHERE id=?1",params![msg_id,claim.id])?;
+                publish(db,msg_id)?;
+                refreshed.push(message(db,msg_id)?);
+            }
+            claim.input = refreshed[0].clone();
+            claim.inputs = refreshed;
             Ok(claim)
         })?;
         self.clear_hub_mcp_activity(old_turn_id);

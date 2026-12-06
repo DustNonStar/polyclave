@@ -2960,3 +2960,78 @@ fn hub_claim_claims_while_run_is_running_and_refuses_while_turn_is_running() {
     store.hub_end_without_reply(claim2.id, "exit").unwrap();
     assert!(store.hub_claim("hub", "host", "boot").unwrap().is_none());
 }
+
+#[test]
+fn hub_claim_claims_every_queued_message_in_id_order() {
+    let (_dir, store) = fixture();
+    let u1 = store
+        .hub_enqueue("hub", "req-batch-1", "first user")
+        .unwrap();
+    let h1 = store
+        .hub_enqueue_external("hub", "req-batch-2", "PR #1 comment by alice")
+        .unwrap();
+    let u2 = store
+        .hub_enqueue("hub", "req-batch-3", "second user")
+        .unwrap();
+    assert!(u1.id < h1.id && h1.id < u2.id);
+
+    let claim = store
+        .hub_claim("hub", "host", "boot")
+        .unwrap()
+        .expect("should claim all queued messages into one turn");
+    assert_eq!(claim.input.id, u1.id);
+    assert_eq!(
+        claim.inputs.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![u1.id, h1.id, u2.id]
+    );
+    assert_eq!(
+        claim
+            .inputs
+            .iter()
+            .map(|m| (m.source.as_str(), m.text.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("user", "first user"),
+            ("host", "PR #1 comment by alice"),
+            ("user", "second user"),
+        ]
+    );
+    assert_eq!(claim.inputs[0].metadata, None);
+    assert_eq!(
+        claim.inputs[1].metadata,
+        Some(json!({"kind": polyclave_store::HOST_OBSERVATION_KIND}))
+    );
+    assert_eq!(claim.inputs[2].metadata, None);
+    for m in &claim.inputs {
+        assert!(!m.queued);
+        assert_eq!(m.turn_id, Some(claim.id));
+    }
+
+    // A message arriving after the claim stays queued=1, turn_id=NULL for the next turn.
+    let u3 = store
+        .hub_enqueue("hub", "req-batch-4", "after claim")
+        .unwrap();
+    let all = store.hub_messages("hub").unwrap();
+    let after = all.iter().find(|m| m.id == u3.id).unwrap();
+    assert!(after.queued);
+    assert_eq!(after.turn_id, None);
+
+    // One-running-turn guard still refuses a second turn while the first runs.
+    assert!(matches!(
+        store.hub_claim("hub", "host", "boot"),
+        Err(polyclave_store::Error::BusyError)
+    ));
+
+    // Finishing the first turn lets the next turn claim the post-claim message.
+    store.hub_authorize(claim.id, None).unwrap();
+    store.hub_end_without_reply(claim.id, "exit").unwrap();
+    let next = store
+        .hub_claim("hub", "host", "boot")
+        .unwrap()
+        .expect("post-claim message should be claimed by next turn");
+    assert_eq!(next.input.id, u3.id);
+    assert_eq!(
+        next.inputs.iter().map(|m| m.id).collect::<Vec<_>>(),
+        vec![u3.id]
+    );
+}

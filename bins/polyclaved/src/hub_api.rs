@@ -2570,12 +2570,23 @@ impl Hub {
         let store = self.store.clone();
         let (claim, provider, messages) = blocking(move ||{
             let provider = ApiHubProvider::from_registered(&store, &claim.profile)?;
-            let saved = store.hub_api_history(&claim.session, &claim.profile, claim.input.id).map_err(|_| Error::Store)?;
+            let turn_inputs = if claim.inputs.is_empty() {
+                std::slice::from_ref(&claim.input)
+            } else {
+                &claim.inputs
+            };
+            let mut saved = store.hub_api_history(&claim.session, &claim.profile, claim.input.id).map_err(|_| Error::Store)?;
+            saved.retain(|r| !turn_inputs.iter().any(|c| c.id == r.message.id));
             let history = restore_api_history(saved, provider.is_official_deepseek())?;
             let system_prompt = build_system_prompt(&store);
-            let messages = assemble(&system_prompt, &memory, &claim.summary, &history,
+            let mut inputs = turn_inputs
+                .iter()
+                .map(|m| ChatMessage::text(Role::User, polyclave_hub::provider::prompt_text(m)));
+            let first_input = inputs.next().expect("at least one turn input");
+            let mut messages = assemble(&system_prompt, &memory, &claim.summary, &history,
                 &json!({"hub_session_id":claim.session,"repo_cwd":claim.repo,"current_event":claim.input.metadata}),
-                ChatMessage::text(Role::User, polyclave_hub::provider::prompt_text(&claim.input)))?;
+                first_input)?;
+            messages.extend(inputs);
             store.hub_authorize(claim.id, None).map_err(|_|Error::Store)?;
             Ok((claim,provider,messages))
         }).await?;

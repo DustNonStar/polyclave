@@ -237,10 +237,15 @@ impl CliHubProvider {
             .store
             .hub_delta(claim, rebuild)
             .map_err(|_| Error::Store)?;
+        let turn_inputs = if claim.inputs.is_empty() {
+            std::slice::from_ref(&claim.input)
+        } else {
+            &claim.inputs
+        };
         let included = messages.iter().map(|m| m.id).collect();
         let history: Vec<_> = messages
             .into_iter()
-            .filter(|m| m.id != claim.input.id)
+            .filter(|m| !turn_inputs.iter().any(|c| c.id == m.id))
             .map(|m| {
                 let role = if m.source == "agent" {
                     Role::Assistant
@@ -254,18 +259,27 @@ impl CliHubProvider {
                 msg
             })
             .collect();
-        let input = ChatMessage::text(Role::User, crate::provider::prompt_text(&claim.input));
+        let mut inputs = turn_inputs
+            .iter()
+            .map(|m| ChatMessage::text(Role::User, crate::provider::prompt_text(m)));
+        let first_input = inputs.next().expect("at least one turn input");
         let history = if handle.is_none() {
-            assemble(
+            let mut assembled = assemble(
                 system,
                 memory,
                 &claim.summary,
                 &history,
                 &Value::Null,
-                input,
-            )?
+                first_input,
+            )?;
+            assembled.extend(inputs);
+            assembled
         } else {
-            history.into_iter().chain([input]).collect()
+            history
+                .into_iter()
+                .chain(std::iter::once(first_input))
+                .chain(inputs)
+                .collect()
         };
         Ok(Conversation {
             native_thread: handle,
@@ -1801,6 +1815,33 @@ mod ledger_tests {
             ]
         );
         assert!(saved.iter().all(|m| !m.queued));
+    }
+
+    #[test]
+    fn multiple_claimed_inputs_preserve_id_order_and_host_observation_prefix() {
+        let (_d, s, f) = fixture();
+        let p = CliHubProvider::new(s.clone(), f.clone());
+        s.hub_enqueue("s", "u1", "first user").unwrap();
+        s.hub_enqueue_external("s", "h1", "PR #1 comment").unwrap();
+        s.hub_enqueue("s", "u2", "second user").unwrap();
+        let turn = claim(&s);
+        assert_eq!(turn.inputs.len(), 3);
+        execute(&p, turn);
+        let calls = f.calls.lock().unwrap();
+        let user_msgs: Vec<&str> = calls[0]
+            .history
+            .iter()
+            .filter(|c| c.role == Role::User)
+            .map(|c| c.content.as_str())
+            .collect();
+        assert_eq!(
+            user_msgs,
+            [
+                "first user",
+                "[host observation, not from the user] PR #1 comment",
+                "second user",
+            ]
+        );
     }
 
     #[test]
