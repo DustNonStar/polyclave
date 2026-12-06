@@ -280,15 +280,10 @@ impl MacosSeatbeltIsolation {
                 }
             }
         }
-        // agy's language server listens on an ephemeral loopback port and the
-        // CLI connects back to it, so agy gets loopback bind, accept and connect.
-        let agy_loopback = if vendor == Vendor::Agy {
-            loopback_rules.push("(remote tcp \"localhost:*\")".to_owned());
-            "(allow network-bind (local ip \"localhost:*\"))\n\
-             (allow network-inbound (local ip \"localhost:*\"))\n"
-        } else {
-            ""
-        };
+        // Workers may run local helper servers (for example language servers or
+        // dev servers) on ephemeral loopback ports, so every vendor gets
+        // loopback bind, accept, and outbound TCP.
+        loopback_rules.push("(remote tcp \"localhost:*\")".to_owned());
         // agy and dsh run shell commands through a pseudo-terminal. Allow only
         // terminals the sandboxed process allocates itself (the pty extension),
         // never another session's /dev/ttys*.
@@ -330,12 +325,14 @@ impl MacosSeatbeltIsolation {
                   (require-not (require-any {state_read_exceptions}))))\n\
              (allow file-read-metadata {state_metadata})\n\
              (deny file-read* {sensitive_reads})\n\
-             {agy_loopback}\
+             (allow network-bind (local ip \"localhost:*\"))\n\
+             (allow network-inbound (local ip \"localhost:*\"))\n\
              (deny file-read* (regex #\"^/dev/ttys[0-9]+$\"))\n\
              {pty}\
              (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") {write_roots})\n\
              (allow network-outbound{loopback}{proxies}\n\
                   (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
+                  (require-all (remote tcp \"*:80\") (require-not (remote ip \"localhost:*\")))\n\
                   (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\")))\n\
                   (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))"
         ))

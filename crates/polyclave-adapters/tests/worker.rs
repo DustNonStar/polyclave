@@ -2140,10 +2140,10 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
         dsh_profile.contains(&keychain),
         "dsh keeps the keychain denial"
     );
-    assert!(!dsh_profile.contains("network-bind"));
-    assert!(!dsh_profile.contains("(remote tcp \"localhost:*\")"));
+    assert!(dsh_profile.contains("(allow network-bind (local ip \"localhost:*\"))"));
+    assert!(dsh_profile.contains("(remote tcp \"localhost:*\")"));
 
-    // Claude: the same metadata allowance, keychain still denied, no agy loopback.
+    // Claude: the same metadata allowance, keychain still denied, loopback allowed.
     let (_, claude_args) =
         WorkerIsolation::verified_command(&iso, &fake_cli, &[], &[work.clone(), stage.clone()])
             .unwrap();
@@ -2151,7 +2151,7 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
     assert!(metadata_for(claude_profile, &state));
     assert!(metadata_for(claude_profile, &state.join("worktrees")));
     assert!(claude_profile.contains(&keychain));
-    assert!(!claude_profile.contains("network-bind"));
+    assert!(claude_profile.contains("(allow network-bind (local ip \"localhost:*\"))"));
     assert!(!claude_profile.contains("pseudo-tty"));
 
     // Keep a separately allocated terminal alive while probing its slave.
@@ -2224,4 +2224,143 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
     }
     drop(other_session.stdin.take());
     other_session.wait().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_allows_loopback_and_http_for_every_vendor() {
+    use polyclave_adapters::MacosSeatbeltIsolation;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let fake_cli = root.join("fake-cli");
+    for d in [&state, &state.join("tmp"), &work, &stage] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let iso = MacosSeatbeltIsolation::detect(&state).expect("sandbox-exec on macOS");
+    let roots = [work, stage];
+
+    let render_and_write = |vendor: Vendor, name: &str| {
+        let (_, args) = iso
+            .verified_worker_command_for(
+                vendor,
+                &fake_cli,
+                &[],
+                &roots,
+                None,
+                "http://127.0.0.1:4310/mcp",
+            )
+            .unwrap();
+        let profile = args[1].to_str().unwrap();
+        let path = root.join(format!("{name}.sb"));
+        std::fs::write(&path, profile).unwrap();
+        path
+    };
+
+    let run_py = |profile_path: &Path, script: &str| {
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "exec /usr/bin/sandbox-exec -p \"$(cat \"$1\")\" /usr/bin/python3 -c \"$2\"",
+                "sh",
+            ])
+            .arg(profile_path)
+            .arg(script)
+            .output()
+            .unwrap()
+    };
+
+    let loopback_accept_py = "\
+import socket, threading
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(('127.0.0.1', 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+def client():
+    c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    c.connect(('127.0.0.1', port))
+    c.close()
+t = threading.Thread(target=client)
+t.start()
+conn, _ = srv.accept()
+conn.close()
+srv.close()
+t.join()
+";
+
+    let outbound_checks_py = "\
+import errno, socket
+def check_tcp(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setblocking(False)
+    try:
+        return s.connect_ex((host, port))
+    finally:
+        s.close()
+
+err_80 = check_tcp('192.0.2.1', 80)
+assert err_80 != errno.EPERM, f'port 80 refused: {err_80}'
+
+err_8080 = check_tcp('192.0.2.1', 8080)
+assert err_8080 == errno.EPERM, f'port 8080 unexpectedly allowed: {err_8080}'
+
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.setblocking(False)
+try:
+    err_lo = u.connect_ex(('127.0.0.1', 53))
+finally:
+    u.close()
+assert err_lo == errno.EPERM, f'loopback UDP by IP unexpectedly allowed: {err_lo}'
+";
+
+    let bind_wildcard_py = "\
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(('0.0.0.0', 0))
+except PermissionError:
+    raise SystemExit(0)
+raise SystemExit(1)
+";
+
+    for (vendor, name) in [(Vendor::Claude, "claude"), (Vendor::Dsh, "dsh")] {
+        let profile_path = render_and_write(vendor, name);
+        let loopback = run_py(&profile_path, loopback_accept_py);
+        assert!(
+            loopback.status.success(),
+            "{name}: loopback bind+accept failed: {}",
+            String::from_utf8_lossy(&loopback.stderr)
+        );
+        let outbound = run_py(&profile_path, outbound_checks_py);
+        assert!(
+            outbound.status.success(),
+            "{name}: outbound check failed: {}",
+            String::from_utf8_lossy(&outbound.stderr)
+        );
+    }
+
+    for (vendor, name) in [
+        (Vendor::Claude, "claude"),
+        (Vendor::Dsh, "dsh"),
+        (Vendor::Agy, "agy"),
+        (Vendor::Codex, "codex"),
+    ] {
+        let profile_path = render_and_write(vendor, name);
+        let wildcard = run_py(&profile_path, bind_wildcard_py);
+        assert!(
+            wildcard.status.success(),
+            "{name}: binding 0.0.0.0:0 was not refused: {}",
+            String::from_utf8_lossy(&wildcard.stderr)
+        );
+    }
 }
