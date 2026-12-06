@@ -669,8 +669,6 @@ impl SupervisedCli {
             TurnProbeInput {
                 scope: turn_scope,
                 root_pid: Some(identity.pid),
-                worker_exe: Some(spec.worker.to_string_lossy().into_owned()),
-                vendor: self.vendor,
             },
             self.store.clone(),
             claim.id,
@@ -781,24 +779,30 @@ fn parse_budget_secs(var: &str, default: u64, raw: Option<&str>) -> u64 {
 /// Task 2 replaces [`StubLivenessProbe`] with the `polyclave_os` implementation
 /// for `scope_children` and `tree_cpu_time`.
 pub trait LivenessProbe {
-    /// Processes of this turn's scope other than its own long-lived MCP server children.
+    /// Processes of this turn's scope other than its own long-lived helpers.
     fn children(&self) -> usize;
-    /// Cumulative CPU time of this turn's process tree.
+    /// Cumulative CPU time of the same processes.
     fn cpu(&self) -> Duration;
+    /// Called once, when the CLI prints its first line. Everything in scope at that
+    /// moment is a long-lived helper of the turn — the agent itself, whatever name a
+    /// launcher gave it, and the MCP servers it opened before answering — so it is
+    /// excluded from the work signal for the rest of the turn.
+    fn capture_baseline(&self) {}
 }
 
 /// Process-tree probe backed by `polyclave_os::scope_children` and `tree_cpu_time`.
 ///
-/// The turn's own CLI and its bridge carry the marker and live for the whole turn,
-/// so counting every scope member would report work forever and no turn could ever
-/// stall. The probe therefore counts only members whose executable is **not** one of
-/// the turn's own long-lived processes — this daemon, the worker executable the
-/// supervisor released, and the vendor's agent binary — while everything the agent
-/// starts (a compile, a test, a shell command, a dev server) is counted.
+/// A turn's own processes — the supervisor's child, whatever a launcher renamed it to,
+/// and the MCP servers opened before the first answer — live for the whole turn, so
+/// counting every scope member would report work forever and no turn could stall.
+/// The probe therefore records those processes as a baseline when the CLI prints its
+/// first line (by pid, never by name, because a real CLI may run under an Electron or
+/// wrapper name) and reports only what appeared afterwards: a compile, a test, a shell
+/// command, a dev server.
 struct OsLivenessProbe {
     marker: Option<String>,
     root_pid: Option<u32>,
-    excluded_exe: Vec<String>,
+    baseline: std::cell::RefCell<Option<std::collections::HashSet<u32>>>,
 }
 
 impl OsLivenessProbe {
@@ -809,13 +813,13 @@ impl OsLivenessProbe {
         if marker.is_empty() {
             return Vec::new();
         }
+        let baseline = self.baseline.borrow();
         polyclave_os::scope_children(marker, Some(root))
             .into_iter()
             .filter(|sample| {
-                !sample.command_line.first().is_some_and(|program| {
-                    let name = polyclave_os::normalized_exe_name(program);
-                    self.excluded_exe.contains(&name)
-                })
+                !baseline
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&sample.pid))
             })
             .collect()
     }
@@ -829,16 +833,19 @@ impl LivenessProbe for OsLivenessProbe {
     fn cpu(&self) -> Duration {
         polyclave_os::tree_cpu_time(&self.sample())
     }
-}
 
-/// The executable name a vendor's agent runs under, so its own process is not
-/// mistaken for work it is doing.
-fn vendor_agent_exe(vendor: Vendor) -> &'static str {
-    match vendor {
-        Vendor::Codex => "codex",
-        Vendor::Claude => "claude",
-        Vendor::Agy => "agy",
-        Vendor::Dsh => "dsh",
+    fn capture_baseline(&self) {
+        let (Some(marker), Some(root)) = (self.marker.as_deref(), self.root_pid) else {
+            return;
+        };
+        if self.baseline.borrow().is_some() {
+            return;
+        }
+        let pids = polyclave_os::scope_children(marker, Some(root))
+            .into_iter()
+            .map(|sample| sample.pid)
+            .collect();
+        *self.baseline.borrow_mut() = Some(pids);
     }
 }
 
@@ -846,8 +853,6 @@ fn vendor_agent_exe(vendor: Vendor) -> &'static str {
 struct TurnProbeInput {
     scope: Option<String>,
     root_pid: Option<u32>,
-    worker_exe: Option<String>,
-    vendor: Vendor,
 }
 
 fn build_turn_liveness<C>(
@@ -860,30 +865,13 @@ fn build_turn_liveness<C>(
 where
     C: FnMut() -> Instant,
 {
-    let TurnProbeInput {
-        scope: turn_scope,
-        root_pid,
-        worker_exe,
-        vendor,
-    } = input;
-    let mut excluded_exe = vec![
-        polyclave_os::normalized_exe_name(
-            &std::env::current_exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        ),
-        vendor_agent_exe(vendor).to_owned(),
-    ];
-    if let Some(exe) = worker_exe {
-        excluded_exe.push(polyclave_os::normalized_exe_name(&exe));
-    }
     Liveness::new(
         budgets,
         now,
         OsLivenessProbe {
-            marker: turn_scope,
-            root_pid,
-            excluded_exe,
+            marker: input.scope,
+            root_pid: input.root_pid,
+            baseline: std::cell::RefCell::new(None),
         },
         move || store.last_hub_mcp_activity(turn_id),
     )
@@ -918,6 +906,7 @@ pub struct Liveness<C, P, M> {
     last_probe_at: Option<Instant>,
     last_cpu: Option<Duration>,
     last_mcp: Option<Instant>,
+    baseline_captured: bool,
 }
 
 impl<C, P, M> Liveness<C, P, M>
@@ -937,11 +926,18 @@ where
             last_probe_at: None,
             last_cpu: None,
             last_mcp: None,
+            baseline_captured: false,
         }
     }
 
-    /// Record a new output line from the CLI, resetting the quiet clock.
+    /// Record a new output line from the CLI, resetting the quiet clock. The first
+    /// line also freezes the probe's baseline: from then on only new processes and
+    /// their CPU count as work.
     pub fn record_line(&mut self) {
+        if !self.baseline_captured {
+            self.probe.capture_baseline();
+            self.baseline_captured = true;
+        }
         self.last_activity = (self.now)();
         self.last_probe_at = None;
         self.last_cpu = None;
@@ -2692,8 +2688,6 @@ for i in range(12):
             TurnProbeInput {
                 scope: None,
                 root_pid: None,
-                worker_exe: None,
-                vendor: Vendor::Dsh,
             },
             store.clone(),
             turn_id,
@@ -2747,60 +2741,31 @@ for i in range(12):
         let err = liveness.check().unwrap_err();
         assert!(matches!(err, Error::TurnStalled { .. }));
     }
-
+    /// The shape the daemon really has: a supervisor (excluded by pid as the root) whose
+    /// child is a CLI launched through a wrapper and running under a name nobody knows,
+    /// with a long-lived helper started before its first line. Before the pid baseline,
+    /// the CLI counted as work at every probe and no turn could ever stall.
     #[cfg(unix)]
     #[test]
-    fn os_liveness_probe_with_only_root_stalls_at_limit() {
-        let marker = format!("test-hub-only-root-{}", std::process::id());
-        let mut root = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .env(polyclave_os::TURN_SCOPE_ENV, &marker)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let root_pid = root.id();
-
-        let base = Instant::now();
-        let clock = std::cell::Cell::new(base);
-        let probe = OsLivenessProbe {
-            marker: Some(marker),
-            root_pid: Some(root_pid),
-            excluded_exe: Vec::new(),
-        };
-        let mut liveness = Liveness::new(TurnBudgets::default(), || clock.get(), probe, || None);
-
-        for secs in [600, 660, 720, 840, 899] {
-            clock.set(base + Duration::from_secs(secs));
-            assert!(
-                liveness.check().is_ok(),
-                "turn should not stall before limit at {secs}s"
-            );
-        }
-        clock.set(base + Duration::from_secs(900));
-        let err = liveness.check().unwrap_err();
-        let _ = root.kill();
-        let _ = root.wait();
-        assert!(
-            matches!(err, Error::TurnStalled { .. }),
-            "probe with only the turn root must stall at limit, got {err:?}"
-        );
-    }
-
-    /// The shape the daemon really has: a supervisor (excluded as root) whose child is
-    /// the CLI (excluded by executable), which may or may not have started work. Before
-    /// this test, the CLI itself counted as a running child and no turn could ever stall.
-    #[cfg(unix)]
-    #[test]
-    fn os_liveness_probe_ignores_the_cli_itself_and_counts_what_it_starts() {
-        fn run_case(command: &[&str], excluded: &[&str], expect_stall: bool) {
-            let marker = format!("test-hub-cli-{}", std::process::id());
-            let mut root = std::process::Command::new(command[0])
-                .args(&command[1..])
+    fn os_liveness_probe_counts_only_work_that_starts_after_the_first_line() {
+        fn run_case(script: &str, expect_stall: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let wrapper = dir.path().join("launcher");
+            std::fs::write(&wrapper, script).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let marker = format!("test-hub-baseline-{}", std::process::id());
+            // The root stands in for `polyclaved --supervisor-exec`; its child is the CLI.
+            let mut root = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("exec \"$1\"")
+                .arg("_")
+                .arg(&wrapper)
                 .env(polyclave_os::TURN_SCOPE_ENV, &marker)
                 .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
@@ -2808,13 +2773,27 @@ for i in range(12):
             let probe = OsLivenessProbe {
                 marker: Some(marker),
                 root_pid: Some(root_pid),
-                excluded_exe: excluded.iter().map(|exe| (*exe).to_owned()).collect(),
+                baseline: std::cell::RefCell::new(None),
             };
+            let base = Instant::now();
+            let clock = std::cell::Cell::new(base);
+            let mut liveness =
+                Liveness::new(TurnBudgets::default(), || clock.get(), probe, || None);
+            // The CLI prints one line: that is when the baseline is taken.
+            {
+                use std::io::Read;
+                let mut stdout = root.stdout.take().unwrap();
+                let mut buf = [0u8; 64];
+                let n = stdout.read(&mut buf).unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n]).contains("first-line"),
+                    "the CLI never printed its first line"
+                );
+            }
+            liveness.record_line();
             if !expect_stall {
-                // Let the command appear before the first probe; the probe decides, not
-                // the wait.
                 let deadline = Instant::now() + Duration::from_secs(10);
-                while probe.children() == 0 {
+                while liveness.probe.children() == 0 {
                     assert!(
                         Instant::now() < deadline,
                         "the CLI's command never appeared"
@@ -2822,15 +2801,6 @@ for i in range(12):
                     std::thread::park_timeout(Duration::from_millis(20));
                 }
             }
-            let base = Instant::now();
-            let clock = std::cell::Cell::new(base);
-            let probe = OsLivenessProbe {
-                marker: probe.marker.clone(),
-                root_pid: probe.root_pid,
-                excluded_exe: probe.excluded_exe.clone(),
-            };
-            let mut liveness =
-                Liveness::new(TurnBudgets::default(), || clock.get(), probe, || None);
             for secs in [600, 660, 720, 840, 899] {
                 clock.set(base + Duration::from_secs(secs));
                 assert!(
@@ -2845,7 +2815,7 @@ for i in range(12):
             if expect_stall {
                 assert!(
                     matches!(result, Err(Error::TurnStalled { .. })),
-                    "an idle CLI must stall at the limit, got {result:?}"
+                    "a frozen or idle agent must stall at the limit, got {result:?}"
                 );
             } else {
                 assert!(
@@ -2855,21 +2825,15 @@ for i in range(12):
             }
         }
 
-        // The CLI (`sh`, excluded by executable) started only a `sleep`, which is also
-        // excluded here: nothing in scope is work, so the turn stalls at the limit.
+        // A helper that exists before the first line is a long-lived part of the turn:
+        // nothing else appears, so the turn stalls.
         run_case(
-            &["/bin/sh", "-c", "/bin/sleep 30 & wait"],
-            &["sh", "sleep"],
+            "#!/bin/sh\n/bin/sleep 60 &\necho first-line\nexec /bin/sleep 60\n",
             true,
         );
-        // The same CLI started something that is not one of the turn's own processes.
+        // Work that starts after the first line keeps the turn alive.
         run_case(
-            &[
-                "/bin/sh",
-                "-c",
-                "/bin/sleep 30 & /usr/bin/yes >/dev/null & wait",
-            ],
-            &["sh", "sleep"],
+            "#!/bin/sh\necho first-line\n/bin/sleep 60 &\nexec /bin/sleep 60\n",
             false,
         );
     }
