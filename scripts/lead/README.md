@@ -1,11 +1,11 @@
 # Lead playbook (on the user's machine)
 
-This file is for the agent the user makes **lead** (主控). The lead plans each batch, dispatches the work through Polyclave Runs on this Mac, runs the host gates, reviews, merges into `main`, and runs the live checks. It is the "merge reviewer" of `AGENTS.md`, plus planning and dispatch. Read `AGENTS.md`, `NEXT.md` and the active work list first.
+This file is for the agent the user makes **lead** (主控). The lead is the user's secretary: it discusses direction, writes plans, Tickets and work lists, dispatches work through Polyclave Runs on this Mac, reports progress and problems, and **ends its turn** after dispatching. It does **not** edit code, does **not** switch branches in the main checkout, does **not** run `gate.sh`, does **not** push, and does **not** watch CI — every result goes through the PR gate pipeline, and the host pushes, opens the PR, waits for CI, and merges after approval. Leave the shared checkout on `main`. Read `AGENTS.md`, `NEXT.md` and the active work list first.
 
 ## Standing rules from the user
 
 - **Language:** reply to the user in Chinese. Repository docs, commit messages and Worker prompts stay in English.
-- **Who writes what:** work is done by Polyclave Runs, not by the lead's own editor. The lead writes code itself only when a Worker cannot, for example when an adapter is broken. When it does, it says so in `HANDOFF.md`.
+- **Who writes what:** all code, test and review changes are done by Polyclave Runs, never by the lead's own editor. The lead does not edit code or switch branches in the main checkout (the shared checkout stays on `main`). If a Worker cannot complete a task, report the blocker to the user.
 - **Models** (user, 2026-12-05; all models default to `medium` effort unless the user specifies otherwise):
   - lead (Hub): `dsh` profile `dsh-cli`, model `default`, which is `deepseek-official/deepseek-flash` in the dsh headless profile;
   - code (Worker): `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id; leave `reasoning_effort` empty). Run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before `commit_and_stage`;
@@ -13,19 +13,19 @@ This file is for the agent the user makes **lead** (主控). The lead plans each
 
   If a vendor hits its spend cap beyond the configured fallback, stop and ask the user before switching vendors.
 - **Secrets:** never ask for, read, print or repeat a token, API key or password. Do not read keychain secret values.
-- **The lead as secretary (spec decision 42, becomes complete with `hub-secretary-loop`).** From the next turn: dispatch, report briefly and **end the turn** — do not wait for Runs inside a turn; the worker receipt wakes the lead. Until the secretary loop's item 1 merges, a new turn still needs the session's Runs to be quiet, so this helps between Runs. Once that job and `gate-pipeline` land, the lead stops running `gate.sh`, pushing and watching CI altogether: every result goes through the gate, and the host pushes, opens the PR and waits.
-- **Push at milestones (spec decision 43).** Run the gates locally first, then push a branch when a Task is done and reviewed, and for the final report — not after every small commit. A docs-only push is skipped by Rust CI (the privacy scan still runs on every push); the merge rule is: the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push.
+- **The lead as secretary (spec decision 42).** Discuss direction, write plans, Tickets and work lists, dispatch Runs, report progress and problems briefly, and **end the turn**. Do not wait for Runs inside a turn, do not edit code, do not switch branches in the main checkout, do not run `gate.sh`, do not push, and do not watch CI. Results (Run completions, PR gate events, CI and review outcomes) arrive as host notices and start a new turn. Ending a turn does not stop background Runs, and live Runs do not block a new Hub turn.
+- **PR gate pipeline & milestone pushes (spec decision 43).** Every Worker result goes through the PR gate pipeline: heterogeneous review → fix rounds (up to 2 rounds, then escalate to the lead) → the host pushes `dot/<job>` at milestones (when a Task is done and reviewed, or for the final report — never after every small commit), opens the PR, and watches CI → the gate stops at `awaiting_human_approval`. The merge reviewer (Claude) does the final check (diff, CI, browser check at 1440 and 375 px for UI) and approves; the host then merges, closes the Ticket, and notifies the lead. Push and merge are performed by the host using its own credentials; no agent sandbox holds GitHub credentials. Never auto-merge until the pipeline is stable and the user explicitly enables it. A docs-only push is skipped by Rust CI (the privacy scan still runs on every push); the merge rule is: the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push.
+- **Parallel jobs (spec decision 44).** Each job uses its own `dot/<job>` branch from the latest `main`. Two jobs may run in parallel **only when they touch no common files**; after one merges, the other rebases onto the new `main` and re-runs CI before approval. Default concurrency is **2 jobs** and **3 local Runs** at once (configurable).
 - **Small jobs (user, 2026-12-06).** A job is 2–3 Tasks that can merge on their own; split by platform or layer when that keeps each piece shippable (the Unix probe first, Windows as a follow-up, is the model). Merge each job before starting the next one that depends on it.
 - **Acceptance through the real path.** Every work list names at least one test that drives the production path end to end — for process work through `spawn_supervised` with a `/bin/sh` wrapper that `exec`s a differently named binary and long-lived helper children, for UI a browser test of the real interaction — and the review Run checks it fails without the fix.
 - **Early check, without blocking.** After the first one or two Tasks are on the branch, send `early check ready: <branch> @ <sha>, what to try` with the steps **and keep going with the next Task**; do not wait for an answer. The merge reviewer checks in parallel; a problem they find is fixed on the same branch as part of the current or next Task (no rebase, no force-push). Wait only on `stop`, or when the problem would change the design of the remaining Tasks.
 - **Never sleep or poll CI inside a turn.** Push, say in one line what you are waiting for, and end the turn. Check CI at the start of the next turn — a Worker receipt, a host notice or a user message starts it. A turn that runs `sleep 480; gh run list …` keeps the user's and the reviewer's messages in the queue and out of the conversation, which is exactly what the secretary loop exists to stop.
 - **Leave the shared checkout on `main`.** When a job is done — merged, reported, or handed back — the shared working copy at the repository root must be on `main`, because the merge reviewer fast-forwards it. Gate a branch in a separate worktree (`scripts/lead/gate.sh` already does), and switch back to `main` before the final report.
-- **Privacy:** the repository is public. Run `scripts/privacy-scan.sh` before every push; it must print `clean`. Docs never contain local user paths, account names, e-mails or private repository names.
+- **Privacy:** the repository is public. Run `scripts/privacy-scan.sh` before every push; it must print `clean`. Docs, commit messages and Worker prompts never contain local user paths, account names, e-mails, tokens, secrets or private repository names.
 - **Git:**
+  - leave the shared checkout on `main` (the lead never switches branches in the main checkout, never pushes, and never merges directly);
   - never push with `--force`;
-  - only the lead merges into `main`;
-  - code, test, UI or CI changes go through a `dot/<job>` branch and native macOS and Windows CI before a fast-forward merge;
-  - docs-only changes (plans, `NEXT.md`, `HANDOFF.md`, `PLAN-ISSUES.md`, specs, reviews, `docs/LESSONS.md`) go straight to `main` after a clean privacy scan.
+  - all changes (code, test, UI, CI, and docs) go through a `dot/<job>` branch from the latest `main` and the PR gate pipeline; the host pushes, opens the PR, waits for native macOS/Windows CI and the privacy scan, and merges after approval.
 - **Ask first:**
   - anything outward-facing: GitHub settings, merges on GitHub, deleting remote branches, posting;
   - anything destructive.
@@ -68,35 +68,21 @@ All calls send `Authorization: Bearer <token>` and JSON.
    - `base_branch`: a *local* branch, usually `main`;
    - `instructions`.
 
-   The instructions name the work list Task, the commit message, the gates to run inside the sandbox, and "commit with `commit_and_stage`".
-4. **Wait** with `scripts/lead/wait.sh <run>...`. `done` means the host verified the commit (R1). `needs_review` carries the Worker's blocked reason in `detail` (`GET /api/runs/{id}`).
-5. **Fetch the result.** Worker commits are on `polyclave/<runId>` in the repository's mirror under `mirrors/`. Run `git fetch <mirror> polyclave/<runId>`, then branch from `FETCH_HEAD`.
-6. **Review.** Dispatch one review Run with the reviewer model. Its instructions:
-   - give the commit range;
-   - say "review only, do not change files";
-   - name what to check;
-   - ask it to write the review to `docs/superpowers/reviews/<date>-<batch>/<task>-<model>.md` and commit it.
-
-   Fix rounds go back to a Codex Run with the review findings. Keep re-review scope tiered:
+   The instructions name the work list Task, the commit message, the gates to run inside the sandbox, and "commit with `commit_and_stage`". Respect the default concurrency cap (**2 jobs** and **3 local Runs** at once); if the host refuses a Run because the cap is full, wait for a host notice before dispatching the next one.
+4. **End the turn.** After dispatching, report briefly to the user and **end the turn** — do not wait for Runs inside a turn or poll. When a Run finishes, the host wakes the lead with a notice and starts a new turn. `done` means the host verified the commit (R1) and handed it to the PR gate; `needs_review` carries the Worker's blocked reason in `detail` (`GET /api/runs/{id}`).
+5. **PR gate review and fix rounds.** Every Worker result enters the PR gate automatically (do not fetch mirror branches into the main checkout, do not switch branches, and do not run `scripts/lead/gate.sh`). The gate dispatches a heterogeneous review Run with the reviewer model (`docs/superpowers/reviews/<date>-<batch>/<task>-<model>.md`, "review only, do not change files", naming the commit range and what to check). Fix rounds (up to 2 rounds) go back to a Worker Run with the review findings; if still unresolved after 2 rounds, the gate escalates to the lead. Keep re-review scope tiered:
    - **Task-level re-review (Round 2+):** review the full scope of *that task's* changes (not just the narrow fix diff, and without expanding to unrelated tasks)—verify that every finding from the prior round was properly fixed AND that neither the fix commits nor the resulting task code introduced new bugs, regressions, or edge-case failures.
    - **Batch-level full-branch review (on demand):** run once after consolidating multiple tasks onto `dot/<job>` only when there are unreviewed cross-task follow-up fixes or when a unified full-workspace gate check is still needed.
-7. **Gates.** Run `scripts/lead/gate.sh <branch> <name>`. Every line must be OK, and the failed count must be 0. Then do the hand check from `AGENTS.md` for UI work, at 1440 and 375 in the browser.
 
-## Merging
+## Approval and merging (PR gate)
 
-1. Create `dot/<job>` from the latest `main` with the Worker and review commits.
-2. Append the `HANDOFF.md` report in the `AGENTS.md` format, committed as `chore: <job>`.
-3. Reset the commit author to the project account: `git rebase -q --exec 'git commit -q --amend --no-edit --reset-author' main`. The Worker placeholder e-mail fails the privacy scan.
-4. Run `scripts/privacy-scan.sh`, then **push at a milestone** — when a Task is done and reviewed, or for the final report — never after every small commit. Docs-only pushes start only the privacy scan, which must pass every time; they start no matrix run.
-5. Watch native CI: `gh run list -b <branch>`, then `gh run watch <id> --exit-status`.
-6. When the merge rule holds (the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push):
-   1. run `git merge --ff-only` on `main`;
-   2. push `main`;
-   3. delete the branch locally and on origin;
-   4. remove its gate worktree and target dir.
-7. Close what is finished:
+1. **Host push, PR and CI:** Once review passes, the host pushes `dot/<job>` at milestones (when a Task is done and reviewed, or for the final report — never after every small commit), opens the PR, and watches native macOS/Windows CI and the privacy scan. The lead does not push and does not watch CI.
+2. **Parallel jobs:** Each job has its own `dot/<job>` branch from the latest `main`. Two jobs run in parallel only when they touch no common files; after one merges, the other rebases onto the new `main` and re-runs CI before approval.
+3. **Final check & approval:** When CI passes and the gate pauses at `awaiting_human_approval`, the merge reviewer (Claude) checks the diff, CI status (the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push), and runs a browser check at 1440 and 375 px for UI changes, then approves (`POST /api/pr-gates/{id}/approve {expected_sha}` or via UI). Never auto-merge until the pipeline is proven and the user explicitly switches it on.
+4. **Host merge & notification:** After approval, the host merges using its own credentials, closes the Ticket, and notifies the lead in a new turn.
+5. **Manual resolution / closing (if needed):**
    - a Run left in `needs_review` whose work landed: `POST /api/runs/{id}/resolve {decision, note}`;
-   - Tickets: from batch 6, `POST /api/tickets/{id}/close`.
+   - a Ticket that needs explicit closing: `POST /api/tickets/{id}/close`.
 
 ## Live checks
 
