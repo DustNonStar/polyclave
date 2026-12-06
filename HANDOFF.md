@@ -3113,7 +3113,47 @@ Nits for a later job (not blocking):
 ## Blocker on `dot/worker-sandbox`: a test fixture wrote the user's real dsh login
 
 - **What happened.** `worker_and_hub_homes_are_separate_and_sandbox_refuses_hub_home_writes` wrote a login fixture with `fs::write(home.join(file), …)`. `prepare_isolated_home` links a home's login to the person's own file (`prepare_isolated_link` → `symlink`, `crates/polyclave-os/src/unix.rs:469`), so the write followed the link and replaced `~/.dsh/.credentials.yaml` with the 12-byte fixture. Every lead turn then failed in two seconds (`dsh-credentials-local: … must be a mapping`). The user restored an October backup; the clobbered copy was kept beside it.
-- **Fix in the tests (`20602da`, `6a9ebe7` follow-up).** A fixture helper, `write_login_fixture`, **refuses to write a path that is a symlink and refuses a home that is a symlink**, and `create_dir_all` + `write` only ever touch a directory the test owns.
+- **Fix in the tests (`20602da`, then `94e4351`).** A fixture helper, `write_login_fixture`, **unlinks an existing entry first and then writes a plain file** — an unlink removes the link, never its target — and refuses a home that is itself a symlink. (The first version asserted instead of unlinking, which made the test red on any machine with real logins; `94e4351` replaced the assertion, and the README-style doc comment now matches the code.)
 - **Regression test (`provisioning_a_home_never_lets_a_fixture_write_the_users_login`).** It runs the real provisioning (`prepare_isolated_home_from(state, Dsh, Some(&user_home))`) against a temp "user home" holding a sentinel login, asserts provisioning produced a symlink, asserts the fixture helper panics on it, and asserts the sentinel's bytes are unchanged; a plain directory still accepts a fixture.
 - **Production check (item 2).** Every write under `isolated-homes/` and `hub-homes/` was grepped across `crates/polyclave-adapters/src`, `crates/polyclave-hub/src` and `bins/polyclaved/src`: the homes themselves are built by `private_dir` + `prepare_isolated_link` (symlinks only), `sync_isolated_skills_dir` and `evolution.rs` write only under `<home>/skills/`, and the only `fs::write` that names a login file is a **test** writing into its own temp `user-dsh` source (`bins/polyclaved/src/hub_api.rs:3937`). No production path writes through a home symlink.
-- **Not run.** `worker_and_hub_homes_are_separate_and_sandbox_refuses_hub_home_writes` was not executed on this machine (Workers included), per the merge review. Everything else in that test binary: **36 passed, 0 failed**; fmt and clippy `-D warnings` clean.
+- **Run, and safe.** `worker_and_hub_homes_are_separate_and_sandbox_refuses_hub_home_writes` has since been run on this Mac — by the lead and by the merge reviewer — with `~/.dsh/.credentials.yaml` byte-identical before and after (sha256 `2f747bfc…`, 810 bytes, mtime unchanged). The full test binary: **37 passed, 0 failed**.
+
+## 2026-12-06 — Worker sandbox: loopback and dev ports, separate homes, one credential per vendor (`dot/worker-sandbox`)
+
+Commits (oldest first):
+- `0f0fe3c` `docs: the worker-sandbox work list, split into three mergeable tasks`, `776c70c` `docs: fix task 1's contradiction about outbound port 80`
+- `f5f9b64` `feat(adapters): loopback and plain http for every vendor's worker` (Run `r661dd86d`), `67f1a83` `docs: authorize the loopback assertion change task 1 makes`, `5181dbf` `test(adapters): the loopback rules as shipped, with the wildcard limit recorded`
+- `5b84fb9` `docs: task 1 narrows loopback to the mcp port and a dev range`, `ac67671` `fix(adapters): a worker reaches only its mcp port and its dev range` (Run `rb19ba2d0`), `574256c` `test(adapters): the daemon port is out of the worker's window again`
+- `2e188f1` `docs: the wildcard bind is accepted by the user`, `aef8581` `feat(adapters): tell a worker to bind its dev server to loopback` (Run `re9e438da`)
+- `69cdf49` `feat(adapters,daemon): give workers their own home and a narrow write scope` (Run `rd8edb035`), `6a9ebe7` `test(adapters): stand up both homes the way a run finds them`
+- `b78c7de` `feat(adapters): each vendor reads only its own credential` (Run `r711bae4b`)
+- `20602da` `fix(test): never write a login through a symlinked home`, `1fb153b` `fix(test): a login fixture can never write the user's real credentials`, `94e4351` `test(adapters): the login fixture unlinks the link instead of refusing it`, `b4c5039` `test(adapters): gate the login fixture helper like its callers`, `5ffa446` `test(adapters): read the hub home in-process instead of spawning python`
+
+Summary:
+- **Loopback is the MCP port plus a per-Run dev window.** Every Worker may bind and connect on loopback, but only the MCP port and a 20-port window (from 42000, offset by a slot derived from the Run id) are reachable, so a Worker dev server works while postgres, Discord RPC and an unsandboxed app's inspector socket stay `EPERM`. The window is in the Worker's prompt as `POLYCLAVE_DEV_PORTS=<start>-<end>`, `PORT=<start>`, with the instruction to bind `127.0.0.1` (Vite without `--host`). Outbound `:80` joins `:443`/`:53` with the localhost-by-IP exclusion. `agy` keeps `localhost:*` because its language server binds an OS-chosen port and the CLI has no flag to pin it — recorded in `PLAN-ISSUES.md`.
+- **Separate homes.** `isolated-homes/<vendor>` is the Worker's, `hub-homes/<vendor>` is the Hub's and the one-shot reviewer's; a sandboxed Worker cannot read or write the Hub's home, both still log in, and `agy`/`dsh` now write only `<staging>/polyclave-tmp` like `claude`, with commits still going through the host tool.
+- **One credential per vendor.** A table derives the deny list: each vendor reads its own login and nothing of the other three, no shell histories, browser profiles, `~/Library/Cookies`, Mail or Messages; package-manager configuration stays readable because installs need it. `KERN_PROCARGS2` remains an unfixable read of a same-user process's environment and is recorded as a separate job (clean daemon environment, MCP token by file).
+
+Tests:
+- `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings` clean on macOS; `cargo test --locked --workspace` **605 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set, on a machine with real logins.
+- Real-path tests under `sandbox-exec` with the shipped profile: bind+accept inside the window works for `claude` and `dsh`; a connect outside the window is `EPERM`; the daemon's port is out of reach; `:80`/`:443` connect while `:8080` does not; each vendor reads only its own login and is refused the others, the histories, cookies and writes into the Hub home.
+- `provisioning_a_home_never_lets_a_fixture_write_the_users_login` proves the fixture path cannot touch a real login: real provisioning against a temp user home, sentinel bytes identical after the write.
+
+Hand check:
+- The merge reviewer probed the shipped profiles for all four vendors on this Mac with real logins present: window rules, outbound ports, hidden credentials and refused writes all as above; `~/.dsh/.credentials.yaml` and `~/.codex/auth.json` sha256 identical before and after. The lead repeated the `~/.dsh` sha256 check around a local run of the home-separation test: unchanged.
+- `agy` still reaches `9230`/`5432` through `localhost:*`; the reviewer raises that with the user and it does not block this merge.
+
+Issues:
+- **The fixture incident.** `6a9ebe7` wrote a login fixture through a symlink that provisioning creates, replacing the user's `~/.dsh/.credentials.yaml` with 12 bytes; every lead turn then failed in two seconds. The user restored a backup. The helper now unlinks the link first and writes a plain file, the regression test holds, and production was checked: homes are built by `private_dir` + `prepare_isolated_link` (symlinks only), skills are the only thing written under a home (`evolution.rs`, `sync_isolated_skills_dir`), and the one `fs::write` naming a login lives in a **test** writing into its own temp source (`bins/polyclaved/src/hub_api.rs:3937`).
+- A wildcard bind (`0.0.0.0`) is allowed by Seatbelt's `localhost` token; the user accepted it (Mesh will need LAN access anyway) and LAN preview is queued for the Mesh work as an authenticated Preview link on the Run page, not a Worker feature.
+- `agy`'s language-server port cannot be pinned; recorded.
+
+Cleanup:
+- No daemon restart was needed; the scratch state used by the tests lives under `tempfile` directories and is removed with them. `~/.dsh/.credentials.yaml` verified unchanged (sha256 `2f747bfc…`).
+
+Privacy scan: `privacy-scan: clean (origin/main..HEAD)` at every push.
+
+Not done — for the merge reviewer or the user:
+1. A live Worker run per vendor on the new profile: log in, edit, `cargo test` in the worktree, and `npm run test:browser` in a `claude` or `dsh` Worker (loopback is what unblocks it).
+2. Decide what to do about `agy`'s `localhost:*` exposure (`9230`, `5432`) — pin the language server, wrap it, or accept it.
+3. `KERN_PROCARGS2`: start the daemon with a clean environment and move the Codex Hub MCP token to a private file (separate job).
