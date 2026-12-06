@@ -267,13 +267,6 @@ impl Store {
             if !matches!(role.as_str(),"hub"|"manager"){return Err(Error::ConflictError);}
             if db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running' AND run_id IS NULL AND mode!='consult')",
                 [&session],|r|r.get::<_,bool>(0))?{return Err(Error::BusyError);}
-            // The persisted Run spans gaps between its correction turns.
-            // Do not release the user's queued continuation into that gap.
-            if role=="hub" && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE hub_session_id=?1 AND status IN ('pending','running'))",
-                [&session],|r|r.get::<_,bool>(0))?{
-                return Ok(None);
-            }
             let input:Option<i64>=db.query_row("SELECT id FROM messages WHERE session_id=?1 AND source IN ('user','host') AND queued=1
                 AND turn_id IS NULL ORDER BY id LIMIT 1",[&session],|r|r.get(0)).optional()?;
             let Some(input)=input else{return Ok(None);};

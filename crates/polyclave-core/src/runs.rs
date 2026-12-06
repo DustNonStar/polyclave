@@ -278,6 +278,7 @@ impl RunManager {
         let repo = canonical_real_path(&request.repo_cwd)
             .map_err(|_| Error::Invalid("repository is unavailable"))?;
         let repo_text = path_text(&repo)?;
+        let ticket_ref = request.ticket_id.clone();
         let id = new_id('r');
         self.store.read(|db| {
             let hub: Option<(String, String)> = db
@@ -291,6 +292,13 @@ impl RunManager {
                 != Some(("hub", repo_text.as_str()))
             {
                 return Err(Error::ConflictError);
+            }
+            if let Some(ticket) = ticket_ref.as_deref() {
+                if has_live_correction_turn_for_ticket(db, ticket)?
+                    || has_live_manager_turn(db, &repo_text)?
+                {
+                    return Err(Error::BusyError);
+                }
             }
             Ok(())
         })?;
@@ -307,6 +315,11 @@ impl RunManager {
             let ticket=if let Some(ticket)=request.ticket_id {
                 let owner:Option<String>=db.query_row("SELECT hub_session_id FROM tickets WHERE id=?1",[&ticket],|r|r.get(0)).optional()?;
                 if owner.as_deref()!=Some(&request.hub_session_id) {return Err(Error::ConflictError);}
+                if has_live_correction_turn_for_ticket(db, &ticket)?
+                    || has_live_manager_turn(db, &repo_text)?
+                {
+                    return Err(Error::BusyError);
+                }
                 ticket
             } else {
                 let ticket=new_id('t');
@@ -779,6 +792,22 @@ impl RunManager {
             })
     }
 
+    /// Refuses `/api/runs/{id}/cancel` while a correction turn on the Run or
+    /// a manager turn on its repository is live.
+    pub fn ensure_cancel_allowed(&self, id: &str) -> Result<()> {
+        let repo_cwd = match self.get(id) {
+            Ok(run) => run.repo_cwd,
+            Err(Error::NotFound) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        self.store.read(|db| {
+            if has_live_correction_turn_for_run(db, id)? || has_live_manager_turn(db, &repo_cwd)? {
+                return Err(Error::BusyError);
+            }
+            Ok(())
+        })
+    }
+
     pub fn resolve(&self, id: &str, decision: Resolution, note: &str) -> Result<RunDto> {
         self.resolve_seen(id, decision, note, None)
     }
@@ -798,11 +827,12 @@ impl RunManager {
             return Err(Error::ConflictError);
         }
         let busy = self.store.read(|db| {
-            Ok(db.query_row(
+            let run_busy = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",
                 [id],
                 |r| r.get::<_, bool>(0),
-            )?)
+            )?;
+            Ok(run_busy || has_live_manager_turn(db, &run.repo_cwd)?)
         })?;
         if busy {
             return Err(Error::BusyError);
@@ -824,7 +854,9 @@ impl RunManager {
             }
             let stamp=now(db)?;
             let attempt=current_attempt(db,&r)?;
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",[&id],|r|r.get::<_,bool>(0))? {
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",[&id],|r|r.get::<_,bool>(0))?
+                || has_live_manager_turn(db, &r.repo_cwd)?
+            {
                 return Err(Error::BusyError);
             }
             if matches!(decision, Resolution::ConfirmFailed) {
@@ -1151,6 +1183,41 @@ fn current_attempt(db: &Connection, r: &RunDto) -> Result<Option<AttemptDto>> {
     id.map(|a| load_attempt(db, a)).transpose()
 }
 
+fn has_live_manager_turn(db: &Connection, repo_cwd: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM turns t
+            JOIN sessions s ON s.id = t.session_id
+            WHERE t.status='running' AND t.mode='manager' AND s.role='manager' AND s.repo_cwd=?1
+        )",
+        [repo_cwd],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
+fn has_live_correction_turn_for_run(db: &Connection, run_id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM turns
+            WHERE run_id=?1 AND status='running' AND mode='correction'
+        )",
+        [run_id],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
+fn has_live_correction_turn_for_ticket(db: &Connection, ticket_id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM turns t
+            JOIN runs r ON r.id = t.run_id
+            WHERE r.ticket_id=?1 AND t.status='running' AND t.mode='correction'
+        )",
+        [ticket_id],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
 fn resolution_allowed(run: &RunDto, decision: Resolution) -> bool {
     match decision {
         Resolution::ConfirmFailed => run.status == RunStatus::Failed && run.resolution.is_none(),
@@ -1341,5 +1408,188 @@ mod tests {
             runs.resolve_seen("r00000004", Resolution::ConfirmFailed, "second note", None),
             Err(Error::ConflictError)
         ));
+    }
+
+    #[test]
+    fn resolve_seen_refuses_while_correction_or_manager_turn_runs_and_recovers_after() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000005", "needs_review", None);
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr','Manager','manager','/repo','p','default','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(1,'r00000005','r00000005',1,'correction','running','authorized','h','b','tok-corr','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            runs.resolve_seen("r00000005", Resolution::Fail, "note", None),
+            Err(Error::BusyError)
+        ));
+
+        // End the correction turn, start a manager turn on the same repo.
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET status='completed' WHERE id=1", [])?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(2,'mgr',NULL,NULL,'manager','running','authorized','h','b','tok-mgr','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            runs.resolve_seen("r00000005", Resolution::Fail, "note", None),
+            Err(Error::BusyError)
+        ));
+
+        // Once the manager turn ends, resolve_seen succeeds.
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET status='completed' WHERE id=2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let resolved = runs
+            .resolve_seen("r00000005", Resolution::Fail, "note", None)
+            .unwrap();
+        assert_eq!(resolved.status, RunStatus::Failed);
+    }
+
+    #[test]
+    fn accept_reusing_ticket_refuses_while_correction_or_manager_turn_runs_and_recovers_after() {
+        let (dir, store, runs) = test_manager();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        std::fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let repo_canonical = polyclave_os::canonical_real_path(&repo_dir).unwrap();
+        let repo_str = repo_canonical.to_string_lossy().into_owned();
+
+        store
+            .write({
+                let repo_str = repo_str.clone();
+                move |db| {
+                    db.execute(
+                        "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                         VALUES('p','Test','codex_cli','[]','now')",
+                        [],
+                    )?;
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('hub','Hub','hub',?1,'p','default','now'),
+                               ('w1','Worker','worker',?1,'p','default','now'),
+                               ('mgr','Manager','manager',?1,'p','default','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+                         VALUES('t1','hub',?1,'Test','{\"goal\":\"g\",\"allowed_paths\":[\"README.md\"]}','explicit_user',4,'active','now','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                         VALUES('r1','t1','hub','w1','req-1',?1,'codex','do','/mirror','main','base','running','now','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                         VALUES(1,'r1',1,'agent/r1/a1','/tmp/wt','running','now')",
+                        [],
+                    )?;
+                    db.execute(
+                        "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                         VALUES(1,'w1','r1',1,'correction','running','authorized','h','b','tok-corr','now')",
+                        [],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let make_req = |req_id: &str| RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: req_id.into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: repo_canonical.clone(),
+            instructions: "second".into(),
+            base_branch: "main".into(),
+            ticket_id: Some("t1".into()),
+        };
+
+        // Refused while correction turn is running on Ticket's Run.
+        assert!(matches!(
+            runs.accept(make_req("req-2")),
+            Err(Error::BusyError)
+        ));
+
+        // End correction turn, start manager turn on same repo.
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET status='completed' WHERE id=1", [])?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(2,'mgr',NULL,NULL,'manager','running','authorized','h','b','tok-mgr','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches!(
+            runs.accept(make_req("req-3")),
+            Err(Error::BusyError)
+        ));
+
+        // End manager turn -> dispatch reusing the same Ticket succeeds.
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET status='completed' WHERE id=2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let (created_run, created) = runs.accept(make_req("req-4")).unwrap();
+        assert!(created);
+        assert_eq!(created_run.ticket_id, "t1");
     }
 }

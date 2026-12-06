@@ -2915,3 +2915,48 @@ fn hub_mcp_activity_returns_none_before_first_call_and_clears_on_authorize() {
     store.hub_authorize(claim.id, None).unwrap();
     assert!(store.last_hub_mcp_activity(claim.id).is_none());
 }
+
+#[test]
+fn hub_claim_claims_while_run_is_running_and_refuses_while_turn_is_running() {
+    let (_dir, store) = fixture();
+    // fixture() seeds `run` with status='pending'; set it to 'running'.
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='running' WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let msg1 = store.hub_enqueue("hub", "req-live-1", "first").unwrap();
+    let claim1 = store
+        .hub_claim("hub", "host", "boot")
+        .unwrap()
+        .expect("decision 45: hub_claim must claim queued message while a Run is running");
+    assert_eq!(claim1.input.id, msg1.id);
+
+    // While a hub turn is running, hub_claim must still refuse with BusyError.
+    let msg2 = store.hub_enqueue("hub", "req-live-2", "second").unwrap();
+    assert!(matches!(
+        store.hub_claim("hub", "host", "boot"),
+        Err(polyclave_store::Error::BusyError)
+    ));
+
+    // Role guard stays intact: worker session cannot be claimed as hub/manager.
+    assert!(matches!(
+        store.hub_claim("worker", "host", "boot"),
+        Err(polyclave_store::Error::ConflictError)
+    ));
+
+    // Once the running hub turn finishes, the next queued message is claimed even while the Run is still running.
+    store.hub_authorize(claim1.id, None).unwrap();
+    store.hub_end_without_reply(claim1.id, "exit").unwrap();
+    let claim2 = store
+        .hub_claim("hub", "host", "boot")
+        .unwrap()
+        .expect("next queued message should be claimed after turn ends");
+    assert_eq!(claim2.input.id, msg2.id);
+
+    // Empty queue still returns Ok(None).
+    store.hub_authorize(claim2.id, None).unwrap();
+    store.hub_end_without_reply(claim2.id, "exit").unwrap();
+    assert!(store.hub_claim("hub", "host", "boot").unwrap().is_none());
+}

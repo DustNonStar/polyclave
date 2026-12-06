@@ -347,6 +347,7 @@ async fn chat(State(app): State<App>, Path(id): Path<String>, Json(c): Json<Chat
 }
 async fn cancel(State(app): State<App>, Path(id): Path<String>) -> Reply {
     blocking(move || {
+        app.runs.ensure_cancel_allowed(&id)?;
         app.runner.cancel(&id)?;
         app.runner.wait_for_cancelled_staging(&id)
     })
@@ -1207,5 +1208,220 @@ mod tests {
         let after_list: Vec<serde_json::Value> = serde_json::from_slice(&after_body).unwrap();
         let after_hub = after_list.iter().find(|s| s["id"] == hub_id).unwrap();
         assert!(after_hub["live_turn"].is_null());
+    }
+
+    #[tokio::test]
+    async fn cancel_route_refuses_while_correction_or_manager_turn_runs() {
+        let (_dir, store, app) = fixture();
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','Test','codex_cli','[]','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub','/repo','p','default','now'),
+                           ('w1','Worker','worker','/repo','p','default','now'),
+                           ('mgr','Manager','manager','/repo','p','default','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                     VALUES('t1','hub','/repo','Test','{}','explicit_user','active','now','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES('r00000001','t1','hub','w1','req-1','/repo','codex','do','/mirror','main','base','running','now','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES(1,'r00000001',1,'agent/r1/a1','/tmp/wt','running','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(1,'w1','r00000001',1,'correction','running','authorized','h','b','tok-corr','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let post_cancel = |app: Router| async move {
+            app.oneshot(
+                Request::post("/api/runs/r00000001/cancel")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        // Live correction turn -> refused with 409 "busy".
+        let resp = post_cancel(app.clone()).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["code"], "busy");
+
+        // End correction turn, start manager turn on same repo -> refused with 409 "busy".
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET status='completed' WHERE id=1", [])?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(2,'mgr',NULL,NULL,'manager','running','authorized','h','b','tok-mgr','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let resp = post_cancel(app.clone()).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["code"], "busy");
+
+        // End manager turn -> cancel is no longer refused as "busy" (reaches runner.cancel -> "conflict" since no local job is active).
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET status='completed' WHERE id=2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let resp = post_cancel(app).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["code"], "conflict");
+    }
+
+    #[tokio::test]
+    async fn stale_turn_lock_does_not_deadlock_wait_runs_and_clears_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let runs = RunManager::new(
+            store.clone(),
+            Arc::new(MirrorManager::new(dir.path()).unwrap()),
+        );
+        let runner = TurnRunner::new(
+            runs.clone(),
+            dir.path(),
+            "current-host".into(),
+            RunnerConfig {
+                supervisor: "offline".into(),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex: "offline".into(),
+                claude: "offline".into(),
+                worker_isolation: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let (stream, _) = broadcast::channel(8);
+        let app = router(
+            App {
+                store: store.clone(),
+                runs,
+                runner: runner.clone(),
+                stream,
+                hub: None,
+            },
+            LocalAuth::new("test-only".into(), 4310),
+        );
+
+        store
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','Test','codex_cli','[]','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub','/repo','p','default','now'),
+                           ('w1','Worker','worker','/repo','p','default','now'),
+                           ('mgr','Manager','manager','/repo','p','default','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                     VALUES('t1','hub','/repo','Test','{}','explicit_user','active','now','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES('r00000001','t1','hub','w1','req-1','/repo','codex','do','/mirror','main','base','running','now','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES(1,'r00000001',1,'agent/r1/a1','/tmp/wt','running','now')",
+                    [],
+                )?;
+                // Stale manager turn from a previous host instance.
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(10,'mgr',NULL,NULL,'manager','running','authorized','old-host','old-boot','tok-stale-mgr','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // A turn waiting for the Run via /api/runs/wait must not deadlock on the stale manager turn.
+        let store_bg = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            store_bg
+                .write(|db| {
+                    db.execute(
+                        "UPDATE runs SET status='needs_review' WHERE id='r00000001'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let wait_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/runs/wait?ids=r00000001&timeout=2")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wait_resp.status(), StatusCode::OK);
+        let wait_body: serde_json::Value =
+            serde_json::from_slice(&wait_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(wait_body["runs"][0]["status"], "needs_review");
+
+        // Recovery clears the stale turn lock so resolve_run works again.
+        runner.recover().unwrap();
+        store.hub_recover_inputs().unwrap();
+        let resolve_resp = app
+            .oneshot(
+                Request::post("/api/runs/r00000001/resolve")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"decision":"fail","note":"cleared stale lock"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolve_resp.status(), StatusCode::OK);
     }
 }
