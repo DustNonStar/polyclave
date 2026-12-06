@@ -12,7 +12,7 @@ use axum::{
 };
 use polyclave_core::{
     runner::TurnRunner,
-    runs::{Resolution, RunManager, RunRequest},
+    runs::{is_local_run_cap_error, Resolution, RunManager, RunRequest, DEFAULT_LOCAL_RUN_CAP},
 };
 use polyclave_proto::{ApiError, RunStatus, TurnMode};
 use polyclave_store::{Changes, Error, Store};
@@ -46,6 +46,10 @@ pub fn router(app: App, auth: LocalAuth) -> Router {
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/retry", post(retry))
         .route("/runs/{id}/resolve", post(resolve))
+        .route(
+            "/settings/local-runs",
+            get(local_run_settings).put(save_local_run_settings),
+        )
         .route("/events", get(events))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(app);
@@ -148,6 +152,11 @@ impl From<Error> for HttpError {
         match error {
             Error::NotFound => HttpError(StatusCode::NOT_FOUND, "not_found", "Not found"),
             Error::Missing(detail) => HttpError(StatusCode::NOT_FOUND, "not_found", detail),
+            err @ Error::Refused(_) if is_local_run_cap_error(&err) => HttpError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "local_concurrency_limit",
+                err.to_string(),
+            ),
             Error::Refused(detail) => HttpError(StatusCode::CONFLICT, "conflict", detail),
             Error::BusyError => HttpError(StatusCode::CONFLICT, "busy", "The run is busy"),
             Error::BudgetExceededError => HttpError(
@@ -188,6 +197,42 @@ async fn blocking<T: Send + 'static>(
 }
 async fn runs(State(app): State<App>) -> Reply {
     Ok(Json(json!(blocking(move || app.runs.list()).await?)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalRunSettingsBody {
+    max_concurrent_runs: u32,
+}
+async fn local_run_settings(State(app): State<App>) -> Reply {
+    Ok(Json(
+        blocking(move || {
+            let max_concurrent_runs = app.runs.local_run_cap()?;
+            let active_runs = app.runs.active_local_runs()?;
+            Ok(json!({
+                "max_concurrent_runs": max_concurrent_runs,
+                "active_runs": active_runs,
+                "default": DEFAULT_LOCAL_RUN_CAP,
+            }))
+        })
+        .await?,
+    ))
+}
+async fn save_local_run_settings(
+    State(app): State<App>,
+    Json(body): Json<LocalRunSettingsBody>,
+) -> Reply {
+    Ok(Json(
+        blocking(move || {
+            let max_concurrent_runs = app.runs.set_local_run_cap(body.max_concurrent_runs)?;
+            let active_runs = app.runs.active_local_runs()?;
+            Ok(json!({
+                "max_concurrent_runs": max_concurrent_runs,
+                "active_runs": active_runs,
+                "default": DEFAULT_LOCAL_RUN_CAP,
+            }))
+        })
+        .await?,
+    ))
 }
 #[derive(Deserialize)]
 struct RunsWaitQuery {
@@ -1423,5 +1468,197 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resolve_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn local_run_cap_default_and_setting_override_over_http() {
+        let (dir, store, app) = fixture();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.invalid"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let repo_canonical = polyclave_os::canonical_real_path(&repo).unwrap();
+        let repo_str = repo_canonical.to_string_lossy().into_owned();
+
+        store
+            .write({
+                let repo_str = repo_str.clone();
+                move |db| {
+                    db.execute_batch(
+                        "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                         VALUES('p','Test','codex_cli','[]','now');",
+                    )?;
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('hub','Hub','hub',?1,'p','fixture','now'),
+                               ('w1','W1','worker',?1,'p','fixture','now'),
+                               ('w2','W2','worker',?1,'p','fixture','now'),
+                               ('w3','W3','worker',?1,'p','fixture','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+                         VALUES('t1','hub',?1,'Test','{\"goal\":\"g\",\"allowed_paths\":[\"README.md\"]}','explicit_user',10,'active','now','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                         VALUES('r_1','t1','hub','w1','req-1',?1,'codex','edit','mirror','main','base','running','now','now'),
+                               ('r_2','t1','hub','w2','req-2',?1,'codex','edit','mirror','main','base','pending','now','now'),
+                               ('r_3','t1','hub','w3','req-3',?1,'codex','edit','mirror','main','base','running','now','now')",
+                        [&repo_str],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        // With nothing configured, GET /api/settings/local-runs reports the default cap of 3.
+        let get_default = app
+            .clone()
+            .oneshot(
+                Request::get("/api/settings/local-runs")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_default.status(), StatusCode::OK);
+        let default_json: Value =
+            serde_json::from_slice(&get_default.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(default_json["max_concurrent_runs"], 3);
+        assert_eq!(default_json["default"], 3);
+        assert_eq!(default_json["active_runs"], 3);
+
+        // A 4th dispatch with nothing configured hits the default cap of 3.
+        let post_run = |req_id: &str| {
+            Request::post("/api/runs")
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", "Bearer test-only")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "hub_session_id": "hub",
+                        "request_id": req_id,
+                        "vendor": "codex",
+                        "repo_cwd": repo_canonical,
+                        "instructions": "edit",
+                        "base_branch": "main",
+                        "ticket_id": "t1"
+                    })
+                    .to_string(),
+                ))
+                .unwrap()
+        };
+        let refused_default = app.clone().oneshot(post_run("req-4")).await.unwrap();
+        assert_eq!(refused_default.status(), StatusCode::TOO_MANY_REQUESTS);
+        let refused_json: Value = serde_json::from_slice(
+            &refused_default
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(refused_json["code"], "local_concurrency_limit");
+        assert!(
+            refused_json["message"].as_str().unwrap().contains('3'),
+            "expected cap 3 in message: {refused_json}"
+        );
+
+        // Invalid cap values are rejected.
+        for bad in [0_u32, 17_u32] {
+            let bad_resp = app
+                .clone()
+                .oneshot(
+                    Request::put("/api/settings/local-runs")
+                        .header("host", "127.0.0.1:4310")
+                        .header("authorization", "Bearer test-only")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"max_concurrent_runs": bad}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Override the setting to 2.
+        let put_resp = app
+            .clone()
+            .oneshot(
+                Request::put("/api/settings/local-runs")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", "Bearer test-only")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"max_concurrent_runs": 2}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_json: Value =
+            serde_json::from_slice(&put_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(put_json["max_concurrent_runs"], 2);
+        assert_eq!(put_json["default"], 3);
+
+        // Finish one run so 2 remain active; a 3rd is still refused naming 2.
+        store
+            .write(|db| {
+                db.execute("UPDATE runs SET status='done' WHERE id='r_1'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let refused_two = app.clone().oneshot(post_run("req-5")).await.unwrap();
+        assert_eq!(refused_two.status(), StatusCode::TOO_MANY_REQUESTS);
+        let refused_two_json: Value =
+            serde_json::from_slice(&refused_two.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(refused_two_json["code"], "local_concurrency_limit");
+        assert!(
+            refused_two_json["message"].as_str().unwrap().contains('2'),
+            "expected cap 2 in message: {refused_two_json}"
+        );
+
+        // Finish another run so 1 remains active; now the dispatch is accepted.
+        store
+            .write(|db| {
+                db.execute("UPDATE runs SET status='failed' WHERE id='r_2'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let accepted = app.clone().oneshot(post_run("req-5")).await.unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
     }
 }

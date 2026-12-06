@@ -23,6 +23,68 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Default maximum number of local Runs (`pending` or `running`) allowed at once.
+pub const DEFAULT_LOCAL_RUN_CAP: u32 = 3;
+/// Highest local Run concurrency cap an owner may configure.
+pub const MAX_LOCAL_RUN_CAP: u32 = 16;
+const LOCAL_RUN_CAP_ERROR_PREFIX: &str = "local run concurrency cap of ";
+
+/// Returns `true` if `error` is a local Run concurrency cap refusal.
+pub fn is_local_run_cap_error(error: &Error) -> bool {
+    matches!(error, Error::Refused(msg) if msg.starts_with(LOCAL_RUN_CAP_ERROR_PREFIX))
+}
+
+fn ensure_local_run_settings_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS local_run_settings(
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            max_concurrent_runs INTEGER NOT NULL CHECK (max_concurrent_runs BETWEEN 1 AND 16),
+            updated_at TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+fn read_local_run_cap(db: &Connection) -> Result<u32> {
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_run_settings')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(DEFAULT_LOCAL_RUN_CAP);
+    }
+    let cap = db
+        .query_row(
+            "SELECT max_concurrent_runs FROM local_run_settings WHERE id=1",
+            [],
+            |r| r.get::<_, u32>(0),
+        )
+        .optional()?;
+    Ok(cap.unwrap_or(DEFAULT_LOCAL_RUN_CAP))
+}
+
+fn count_active_local_runs(db: &Connection) -> Result<u32> {
+    Ok(db.query_row(
+        "SELECT COUNT(*) FROM runs r
+         WHERE r.status IN ('pending', 'running')
+           AND NOT EXISTS (SELECT 1 FROM mesh_admissions a WHERE a.run_id = r.id)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn check_local_run_cap(db: &Connection) -> Result<()> {
+    let cap = read_local_run_cap(db)?;
+    let active = count_active_local_runs(db)?;
+    if active >= cap {
+        return Err(Error::Refused(format!(
+            "{LOCAL_RUN_CAP_ERROR_PREFIX}{cap} Runs reached ({active} active)"
+        )));
+    }
+    Ok(())
+}
+
 fn blocked_reason(db: &Connection, attempt: i64, turn: Option<i64>) -> Result<Option<String>> {
     Ok(db.query_row(
         "SELECT json_extract(payload_json,'$.reason') FROM results WHERE attempt_id=?1 AND error='blocked' AND (?2 IS NULL OR turn_id=?2) ORDER BY id DESC LIMIT 1",
@@ -105,6 +167,37 @@ impl RunManager {
             ))?;
             let rows = s.query_map([], row_run)?.collect::<rusqlite::Result<_>>()?;
             Ok(rows)
+        })
+    }
+
+    /// Effective local Run concurrency cap (`DEFAULT_LOCAL_RUN_CAP` when unconfigured).
+    pub fn local_run_cap(&self) -> Result<u32> {
+        self.store.read(read_local_run_cap)
+    }
+
+    /// Number of local Runs currently `pending` or `running` (excludes mesh Runs).
+    pub fn active_local_runs(&self) -> Result<u32> {
+        self.store.read(count_active_local_runs)
+    }
+
+    /// Persists the local Run concurrency cap (`1..=MAX_LOCAL_RUN_CAP`).
+    pub fn set_local_run_cap(&self, cap: u32) -> Result<u32> {
+        if !(1..=MAX_LOCAL_RUN_CAP).contains(&cap) {
+            return Err(Error::InvalidDetail(format!(
+                "max_concurrent_runs must be between 1 and {MAX_LOCAL_RUN_CAP}"
+            )));
+        }
+        self.store.write(move |db| {
+            ensure_local_run_settings_table(db)?;
+            let stamp = now(db)?;
+            db.execute(
+                "INSERT INTO local_run_settings(id, max_concurrent_runs, updated_at)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET max_concurrent_runs=excluded.max_concurrent_runs,
+                    updated_at=excluded.updated_at",
+                params![cap, stamp],
+            )?;
+            Ok(cap)
         })
     }
 
@@ -227,6 +320,22 @@ impl RunManager {
         guard: Option<Arc<dyn AdmissionGuard>>,
         require_staging_scope: bool,
     ) -> Result<(RunDto, bool)> {
+        let hub_session_id = request.hub_session_id.clone();
+        let res = self.accept_inner_impl(request, guard, require_staging_scope);
+        if let Err(ref err) = res {
+            if is_local_run_cap_error(err) {
+                eprintln!("refusing local run dispatch for session {hub_session_id}: {err}");
+            }
+        }
+        res
+    }
+
+    fn accept_inner_impl(
+        &self,
+        request: RunRequest,
+        guard: Option<Arc<dyn AdmissionGuard>>,
+        require_staging_scope: bool,
+    ) -> Result<(RunDto, bool)> {
         let _gate = self.gate.lock().map_err(|_| Error::Closed)?;
         if request.request_id.trim().is_empty()
             || request.request_id.len() > 256
@@ -274,6 +383,8 @@ impl RunManager {
         }
         if let Some(guard) = &guard {
             self.store.read(|db| guard.check(db))?;
+        } else {
+            self.store.read(check_local_run_cap)?;
         }
         let repo = canonical_real_path(&request.repo_cwd)
             .map_err(|_| Error::Invalid("repository is unavailable"))?;
@@ -328,6 +439,9 @@ impl RunManager {
                     params![ticket,request.hub_session_id,repo_text,stamp])?;
                 ticket
             };
+            if guard.is_none() {
+                check_local_run_cap(db)?;
+            }
             reserve_ticket(db,&ticket,&repo_text)?;
             let worker=new_id('s');
             let vendor=enum_value(request.vendor)?;
@@ -1591,5 +1705,216 @@ mod tests {
         let (created_run, created) = runs.accept(make_req("req-4")).unwrap();
         assert!(created);
         assert_eq!(created_run.ticket_id, "t1");
+    }
+
+    fn init_git_repo(repo_dir: &Path) -> PathBuf {
+        std::fs::create_dir_all(repo_dir).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.invalid"],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        std::fs::write(repo_dir.join("README.md"), "hi\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(repo_dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(repo_dir)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        polyclave_os::canonical_real_path(repo_dir).unwrap()
+    }
+
+    fn seed_hub_and_ticket(store: &Store, repo_str: &str, ticket_id: &str, max_runs: u32) {
+        store
+            .write({
+                let repo_str = repo_str.to_owned();
+                let ticket_id = ticket_id.to_owned();
+                move |db| {
+                    db.execute(
+                        "INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                         VALUES('p','Test','codex_cli','[]','now')",
+                        [],
+                    )?;
+                    db.execute(
+                        "INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('hub','Hub','hub',?1,'p','default','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+                         VALUES(?1,'hub',?2,'Test','{\"goal\":\"g\",\"allowed_paths\":[\"README.md\"]}','explicit_user',?3,'active','now','now')",
+                        params![ticket_id, repo_str, max_runs],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn local_run_cap_at_2_refuses_third_and_accepts_after_one_finishes() {
+        let (dir, store, runs) = test_manager();
+        let repo = init_git_repo(&dir.path().join("repo"));
+        let repo_str = repo.to_string_lossy().into_owned();
+        seed_hub_and_ticket(&store, &repo_str, "t1", 10);
+
+        assert_eq!(runs.local_run_cap().unwrap(), DEFAULT_LOCAL_RUN_CAP);
+        assert_eq!(runs.set_local_run_cap(2).unwrap(), 2);
+        assert_eq!(runs.local_run_cap().unwrap(), 2);
+
+        let make_req = |req_id: &str| RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: req_id.into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: repo.clone(),
+            instructions: "do work".into(),
+            base_branch: "main".into(),
+            ticket_id: Some("t1".into()),
+        };
+
+        let (r1, created1) = runs.accept(make_req("req-1")).unwrap();
+        assert!(created1);
+        let (r2, created2) = runs.accept(make_req("req-2")).unwrap();
+        assert!(created2);
+
+        // Move r2 to running; both pending and running count toward the cap.
+        store
+            .write({
+                let r2_id = r2.id.clone();
+                move |db| {
+                    db.execute("UPDATE runs SET status='running' WHERE id=?1", [&r2_id])?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let err = runs.accept(make_req("req-3")).unwrap_err();
+        assert!(is_local_run_cap_error(&err), "unexpected error: {err:?}");
+        assert!(
+            err.to_string().contains('2'),
+            "error must name the cap: {err}"
+        );
+
+        // Idempotent replay of req-1 still succeeds even at the cap.
+        let (replayed, created_replay) = runs.accept(make_req("req-1")).unwrap();
+        assert!(!created_replay);
+        assert_eq!(replayed.id, r1.id);
+
+        // When one finishes, the next is accepted.
+        store
+            .write({
+                let r1_id = r1.id.clone();
+                move |db| {
+                    db.execute("UPDATE runs SET status='done' WHERE id=?1", [&r1_id])?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let (r3, created3) = runs.accept(make_req("req-3")).unwrap();
+        assert!(created3);
+        assert_ne!(r3.id, r1.id);
+    }
+
+    #[test]
+    fn local_run_cap_defaults_to_3_ignores_done_failed_and_mesh_and_keeps_ticket_max_runs() {
+        let (dir, store, runs) = test_manager();
+        let repo = init_git_repo(&dir.path().join("repo"));
+        let repo_str = repo.to_string_lossy().into_owned();
+        seed_hub_and_ticket(&store, &repo_str, "t_big", 10);
+        seed_hub_and_ticket(&store, &repo_str, "t_one", 1);
+
+        let make_req = |ticket_id: &str, req_id: &str| RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: req_id.into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: repo.clone(),
+            instructions: "do work".into(),
+            base_branch: "main".into(),
+            ticket_id: Some(ticket_id.into()),
+        };
+
+        // Insert a done Run, a failed Run, and a mesh-admitted pending Run: none count toward local cap.
+        store
+            .write({
+                let repo_str = repo_str.clone();
+                move |db| {
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('w_done','W','worker',?1,'p','default','now'),
+                               ('w_fail','W','worker',?1,'p','default','now'),
+                               ('w_mesh','W','worker',?1,'p','default','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                         VALUES('r_done','t_big','hub','w_done','done-req',?1,'codex','do','/m','main','b','done','now','now'),
+                               ('r_fail','t_big','hub','w_fail','fail-req',?1,'codex','do','/m','main','b','failed','now','now'),
+                               ('r_mesh','t_big','hub','w_mesh','mesh-req',?1,'codex','do','/m','main','b','pending','now','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO mesh_admissions(run_id,node_id,created_at) VALUES('r_mesh','node-1','now')",
+                        [],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        // Default cap is 3: 3 local dispatches succeed, 4th is refused naming 3.
+        let (r1, _) = runs.accept(make_req("t_big", "l-1")).unwrap();
+        let (_, _) = runs.accept(make_req("t_big", "l-2")).unwrap();
+        let (_, _) = runs.accept(make_req("t_big", "l-3")).unwrap();
+        let err = runs.accept(make_req("t_big", "l-4")).unwrap_err();
+        assert!(is_local_run_cap_error(&err), "unexpected error: {err:?}");
+        assert!(
+            err.to_string().contains('3'),
+            "error must name default cap 3: {err}"
+        );
+
+        // Free two slots: one done, one failed.
+        store
+            .write({
+                let r1_id = r1.id.clone();
+                move |db| {
+                    db.execute("UPDATE runs SET status='failed' WHERE id=?1", [&r1_id])?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        // t_one has max_runs=1: first dispatch succeeds, second is refused by BudgetExceededError (not local cap).
+        let (t1_run, _) = runs.accept(make_req("t_one", "one-1")).unwrap();
+        store
+            .write(move |db| {
+                db.execute("UPDATE runs SET status='done' WHERE id=?1", [&t1_run.id])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            runs.accept(make_req("t_one", "one-2")),
+            Err(Error::BudgetExceededError)
+        ));
     }
 }
