@@ -3096,3 +3096,16 @@ Not done — manual checks only the merge reviewer or the user can do:
 - The test that exposed it no longer races: the "work starts later" case waits for a gate file the test creates *after* the baseline is taken, so "after the first line" is an event. It ran **50 times, 50 passed**, and it no longer needs a wait in the stall case.
 
 Gates at `d548d00`: fmt and clippy `-D warnings` clean; `cargo test --locked --workspace` **596 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set.
+
+### Merge review verdict — hub-secretary-loop (merge reviewer, 2026-12-06)
+
+**Merged.** Rebased onto `main` (two conflicts in `scripts/lead/README.md`, resolved by keeping `main`'s newer rules: early check without blocking, never sleep or poll CI inside a turn, leave the shared checkout on `main`, and the privacy line). Apart from those `AGENTS.md`/README lines, the merged tree is identical to the reviewed head `d548d00`, whose native macOS and Windows CI is green; `7e1bb3d` and later are docs-only.
+
+Checked by hand on a scratch daemon with a wrapper-launched fake Worker (`/bin/sh` launcher that `exec`s a renamed binary, a helper started before the first line):
+- the liveness test that raced before: 40/40 sequential and 40/40 with four in parallel;
+- Stop during a real correction turn: `200`, the turn is cancelled, the Worker exits, no helper is left, the Run goes to `needs_review`; `resolve_run` still refuses while that turn is live;
+- turn-while-Run, claim-all in id order and the local Run cap are covered by the branch's store, core and dispatch-path tests, which ran green in CI.
+
+Nits for a later job (not blocking):
+- `scripts/lead/README.md` lines 3 and 17 describe the PR gate pipeline (host pushes, opens the PR, merges) as if it ran today, while line 28 says the lead still pushes at milestones. Make them agree when `gate-pipeline` lands.
+- The `local_run_settings` table is created lazily on first use; fold it into the schema migration next time the schema moves.
