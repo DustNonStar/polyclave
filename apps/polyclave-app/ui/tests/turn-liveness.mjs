@@ -79,14 +79,33 @@ async function runScenario(browser, { width, height, lang }) {
     { timeout: 10000 },
   );
 
-  // Live turn line is visible and shows work time + quiet time in the chosen language.
+  // Live turn line is visible and shows work time + quiet time in the chosen language, even with no stream text.
   await page.locator('#live').waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await page.locator('#stream').textContent(), '');
   const timing = await page.locator('#live-timing').textContent();
   if (lang === 'zh-CN') {
     assert.match(timing ?? '', /已工作 3 分钟 · 静默 1[23] 秒/);
   } else {
     assert.match(timing ?? '', /working 3 min · quiet 1[23] s/);
   }
+
+  // Trigger a second render while the stream is silent; only one 1s timer must run and count up once per second.
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForFunction(
+    () => document.getElementById('conn-dot')?.dataset.state === 'online',
+    null,
+    { timeout: 10000 },
+  );
+  const timingBefore = await page.locator('#live-timing').textContent();
+  await page.waitForTimeout(1150);
+  const timingAfter = await page.locator('#live-timing').textContent();
+  assert.notEqual(timingAfter, timingBefore, 'timing line should count up while stream is silent');
+  const extractQuietSecs = s => Number((s ?? '').match(/(\d+)\s*(?:s|秒)/)?.[1]);
+  assert.equal(
+    extractQuietSecs(timingAfter),
+    extractQuietSecs(timingBefore) + 1,
+    `expected +1s tick from single timer: before=${timingBefore}, after=${timingAfter}`,
+  );
 
   // Stop control is visible with >= 32 px touch target.
   const stopBtn = page.locator('#live-stop');
@@ -115,6 +134,10 @@ async function runScenario(browser, { width, height, lang }) {
     null,
     { timeout: 10000 },
   );
+  // Hiding the live box clears the timer so the timing text stops changing.
+  const timingHidden = await page.locator('#live-timing').textContent();
+  await page.waitForTimeout(1150);
+  assert.equal(await page.locator('#live-timing').textContent(), timingHidden);
   assert.equal(cancelCalls.length, 1);
   assert.deepEqual(errors, []);
   await context.close();

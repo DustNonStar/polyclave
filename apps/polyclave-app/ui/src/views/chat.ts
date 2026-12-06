@@ -14,6 +14,29 @@ const rendered = new Set<string>();
 const liveTiming = new Map<string, { turnId: number; startedAtMs: number; lastActivityMs: number; seenDelta: boolean; lastLen: number }>();
 let liveApi: Api | null = null;
 let liveAct: Actions | null = null;
+let liveTimerId: number | null = null;
+let liveTimerSessionId: string | null = null;
+
+function stopLiveTimer(): void {
+  if (liveTimerId !== null) {
+    window.clearInterval(liveTimerId);
+    liveTimerId = null;
+  }
+  liveTimerSessionId = null;
+}
+
+function startLiveTimer(sessionId: string): void {
+  liveTimerSessionId = sessionId;
+  if (liveTimerId !== null) return;
+  liveTimerId = window.setInterval(() => {
+    const box = document.getElementById('live');
+    if (!box || box.hidden || !liveTimerSessionId) {
+      stopLiveTimer();
+      return;
+    }
+    updateLiveTimingDisplay(liveTimerSessionId);
+  }, 1000);
+}
 
 function formatElapsed(ms: number): string {
   const secs = Math.max(0, Math.floor(ms / 1000));
@@ -260,12 +283,13 @@ export function renderLive(): void {
   const sid = S.selected && !S.global ? S.selected : null;
   const s = sid ? (selectedSession() as SessionWithTurn | undefined) : undefined;
   const streamLive = sid ? S.live.get(sid) : undefined;
+  const serverTurn = sid && s?.live_turn ? s.live_turn : null;
   if (sid && streamLive) {
     const len = streamLive.text.length + streamLive.reasoning.length;
     const prev = liveTiming.get(sid);
     const now = Date.now();
     if (!prev) {
-      liveTiming.set(sid, { turnId: 0, startedAtMs: now, lastActivityMs: now, seenDelta: true, lastLen: len });
+      liveTiming.set(sid, { turnId: serverTurn?.id ?? 0, startedAtMs: now, lastActivityMs: now, seenDelta: true, lastLen: len });
     } else {
       prev.seenDelta = true;
       if (len > prev.lastLen) {
@@ -275,18 +299,34 @@ export function renderLive(): void {
     }
   } else if (sid && !streamLive) {
     const prev = liveTiming.get(sid);
-    if (prev?.seenDelta) liveTiming.delete(sid);
+    if (serverTurn) {
+      if (!prev) {
+        const now = Date.now();
+        liveTiming.set(sid, {
+          turnId: serverTurn.id,
+          startedAtMs: now - Math.max(0, serverTurn.work_secs) * 1000,
+          lastActivityMs: now - Math.max(0, serverTurn.quiet_secs) * 1000,
+          seenDelta: false,
+          lastLen: 0,
+        });
+      } else {
+        prev.seenDelta = false;
+      }
+    } else if (prev?.seenDelta) {
+      liveTiming.delete(sid);
+    }
   }
-  const serverTurn = sid && s?.live_turn ? s.live_turn : null;
   const active = Boolean(streamLive || serverTurn);
   const box = byId('live');
   box.hidden = !active;
   byId('cancel').hidden = !active;
   if (!active || !sid) {
+    stopLiveTimer();
     return;
   }
   ensureLiveControls();
   updateLiveTimingDisplay(sid);
+  startLiveTimer(sid);
   const think = byId<HTMLDetailsElement>('live-think');
   const reasoning = streamLive?.reasoning ?? '';
   const text = streamLive?.text ?? '';
