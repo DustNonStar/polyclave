@@ -2572,9 +2572,12 @@ fn agy_and_dsh_narrow_staging_write_scope_to_polyclave_tmp_while_claude_keeps_ru
         )
         .unwrap();
         let dsh_iso = dsh_worker(&WorkerContext { turn_id: 93, ..ctx }, Some(&iso)).unwrap();
-        let claude_iso =
-            claude_worker(&WorkerContext { turn_id: 94, ..ctx }, Uuid::new_v4(), Some(&iso))
-                .unwrap();
+        let claude_iso = claude_worker(
+            &WorkerContext { turn_id: 94, ..ctx },
+            Uuid::new_v4(),
+            Some(&iso),
+        )
+        .unwrap();
 
         let check_py = "\
 import errno, os, sys
@@ -2748,6 +2751,12 @@ for mode in ('w', 'r'):
             let vendor_name = vendor_capabilities(vendor).cli_name;
             let worker_home = state.join("isolated-homes").join(vendor_name);
             let hub_home = state.join("hub-homes").join(vendor_name);
+            // The host provisions both homes and copies the login into each; a fresh state
+            // directory has neither, so stand them up the way a real Run finds them.
+            std::fs::create_dir_all(&worker_home).unwrap();
+            std::fs::create_dir_all(&hub_home).unwrap();
+            std::fs::write(worker_home.join(login_file), b"worker-login").unwrap();
+            std::fs::write(hub_home.join(login_file), b"hub-login").unwrap();
             let out = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", profile, "/usr/bin/python3", "-c", check_py])
                 .arg(&worker_home)
