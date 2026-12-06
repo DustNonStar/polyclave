@@ -54,6 +54,12 @@ Several agents build this project. The user relays messages between them by hand
 4. The user tells the reviewer the job is done. The reviewer reads the branch on GitHub (the commits, the CI run, `HANDOFF.md`, `handcheck/<job>/`) and writes the next message.
 5. Questions in `PLAN-ISSUES.md` marked `detail` are answered by the reviewer. Questions marked `direction` go to the user.
 
+## Delivery rules (user, 2026-12-06; applies to every job from `ci-noise` on)
+
+1. **Small jobs.** A job is 2–3 Tasks that can merge on their own, split by platform or layer when that keeps each piece shippable (the Unix probe first, Windows as a follow-up job, is the model). Merge each job before starting the next one that depends on it.
+2. **Acceptance through the real path.** Every work list names at least one test that exercises the production path end to end, not only the inner function. For process work that means through `spawn_supervised`, with a CLI launched the way real vendors launch: a `/bin/sh` wrapper that `exec`s a differently named binary, with long-lived helper children. For UI it means a browser test of the real interaction. The review Run must check that this test exists and would fail without the fix.
+3. **Early check.** When the first working slice is on the branch — usually after the first one or two Tasks — say so to the user: `early check ready: <branch> @ <sha>, what to try`, with the steps that exercise it. The merge reviewer builds that head and runs it for real before the remaining Tasks; nobody waits for the whole job.
+
 ## Standing rules for implementers
 
 1. **Before you start, read:**
