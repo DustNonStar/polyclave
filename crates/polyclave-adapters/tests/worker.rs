@@ -1266,6 +1266,28 @@ fn seatbelt_profile_denies_gcloud_home_subpath() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn seatbelt_profile_allows_signal_to_same_sandbox_not_self() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let home = state.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let profile = polyclave_adapters::MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(home)
+        .build_profile(&[state.join("work")])
+        .unwrap();
+    assert!(
+        profile.contains("(allow signal (target same-sandbox))"),
+        "expected same-sandbox signal rule in profile:\n{profile}"
+    );
+    assert!(
+        !profile.contains("(allow signal (target self))"),
+        "unexpected (allow signal (target self)) in profile:\n{profile}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn claude_worker_seatbelt_allows_claude_uid_tmp_and_blocks_sibling_tmp() {
     use polyclave_adapters::MacosSeatbeltIsolation;
     use std::{ffi::OsStr, os::unix::fs::MetadataExt, process::Command};

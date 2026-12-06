@@ -55,13 +55,13 @@ impl ManagedChild {
 
     pub(crate) fn kill_tree(&mut self) {
         if let Some(child) = self.child.as_mut() {
-            if let Ok(pid) = i32::try_from(child.id()) {
-                signal_descendants_deepest_first(pid);
-                if self.isolated_group {
-                    let _ = signal_group(pid, libc::SIGKILL);
-                }
-            }
-            let _ = child.kill();
+            kill_tree_with(
+                child,
+                self.isolated_group,
+                signal_group,
+                Child::kill,
+                report_stderr,
+            );
         }
     }
 
@@ -83,20 +83,86 @@ impl Drop for ManagedChild {
     }
 }
 
-fn wait_for_exit_without_reaping(pid: i32) {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn is_eperm(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EPERM)
+}
+
+fn report_stderr(msg: &str) {
+    // A best-effort write: `eprintln!` panics when stderr is broken, and
+    // this runs from `Drop`, so a panic here could abort while unwinding.
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
+fn kill_tree_with<FG, FK, FR>(
+    child: &mut Child,
+    isolated_group: bool,
+    mut signal_group_fn: FG,
+    mut kill_child_fn: FK,
+    mut report: FR,
+) where
+    FG: FnMut(i32, i32) -> io::Result<()>,
+    FK: FnMut(&mut Child) -> io::Result<()>,
+    FR: FnMut(&str),
+{
+    if let Ok(pid) = i32::try_from(child.id()) {
+        signal_descendants_deepest_first(pid);
+        if isolated_group {
+            if let Err(err) = signal_group_fn(pid, libc::SIGKILL) {
+                if is_eperm(&err) {
+                    report(&format!(
+                        "polyclave-os: kill_tree signal_group refused pid={pid}: {err}"
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+    if let Err(err) = kill_child_fn(child) {
+        if is_eperm(&err) {
+            report(&format!(
+                "polyclave-os: kill_tree kill refused pid={}: {err}",
+                child.id()
+            ));
+        }
+    }
+}
+
+fn wait_for_exit_without_reaping(pid: i32, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
                 pid as libc::id_t,
                 &mut info,
-                libc::WEXITED | libc::WNOWAIT,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
             )
         };
-        if rc == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-            break;
+        if rc == 0 {
+            if info.si_pid != 0 {
+                return Ok(());
+            }
+        } else {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => return Ok(()),
+                _ => return Err(err),
+            }
         }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "timed out waiting for pid {pid} to exit after {}ms",
+                    timeout.as_millis()
+                ),
+            ));
+        }
+        std::thread::park_timeout(Duration::from_millis(10));
     }
 }
 
@@ -216,23 +282,79 @@ impl Process {
 }
 
 fn kill_and_wait_child(child: &mut Child, isolated_group: bool) {
+    kill_and_wait_child_with(
+        child,
+        isolated_group,
+        KILL_WAIT_TIMEOUT,
+        signal_group,
+        Child::kill,
+        report_stderr,
+    );
+}
+
+fn kill_and_wait_child_with<FG, FK, FR>(
+    child: &mut Child,
+    isolated_group: bool,
+    wait_timeout: Duration,
+    mut signal_group_fn: FG,
+    mut kill_child_fn: FK,
+    mut report: FR,
+) where
+    FG: FnMut(i32, i32) -> io::Result<()>,
+    FK: FnMut(&mut Child) -> io::Result<()>,
+    FR: FnMut(&str),
+{
     if let Ok(pid) = i32::try_from(child.id()) {
         for _ in 0..2 {
             signal_descendants_deepest_first(pid);
         }
         if isolated_group {
-            let _ = signal_group(pid, libc::SIGKILL);
-            let _ = child.kill();
+            if let Err(err) = signal_group_fn(pid, libc::SIGKILL) {
+                if is_eperm(&err) {
+                    report(&format!(
+                        "polyclave-os: kill_and_wait_child signal_group refused pid={pid}: {err}"
+                    ));
+                    return;
+                }
+            }
+            if let Err(err) = kill_child_fn(child) {
+                if is_eperm(&err) {
+                    report(&format!(
+                        "polyclave-os: kill_and_wait_child kill refused pid={pid}: {err}"
+                    ));
+                    return;
+                }
+            }
             // Keep `child` unreaped while signaling the group a second time so
             // the kernel cannot recycle `pgid` before any concurrent fork dies.
-            wait_for_exit_without_reaping(pid);
-            let _ = signal_group(pid, libc::SIGKILL);
+            if let Err(err) = wait_for_exit_without_reaping(pid, wait_timeout) {
+                report(&format!(
+                    "polyclave-os: wait_for_exit_without_reaping pid={pid}: {err}"
+                ));
+                return;
+            }
+            if let Err(err) = signal_group_fn(pid, libc::SIGKILL) {
+                if is_eperm(&err) {
+                    report(&format!(
+                        "polyclave-os: kill_and_wait_child second signal_group refused pid={pid}: {err}"
+                    ));
+                    return;
+                }
+            }
             let _ = child.wait();
             wait_for_group_gone(pid);
             return;
         }
     }
-    let _ = child.kill();
+    if let Err(err) = kill_child_fn(child) {
+        if is_eperm(&err) {
+            report(&format!(
+                "polyclave-os: kill_and_wait_child kill refused pid={}: {err}",
+                child.id()
+            ));
+            return;
+        }
+    }
     let _ = child.wait();
 }
 
@@ -1636,5 +1758,116 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
         assert!(super::scope_children("test-scope-unknown-marker-xyz", None).is_empty());
         assert!(super::scope_children("", None).is_empty());
         assert_eq!(super::super::tree_cpu_time(&[]), Duration::ZERO);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_and_wait_child_returns_immediately_on_eperm_and_reports_it() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let _guard = KillOnDrop(vec![pid]);
+
+        let mut reports = Vec::new();
+        let start = Instant::now();
+        super::kill_and_wait_child_with(
+            &mut child,
+            true,
+            Duration::from_secs(5),
+            |_, _| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |_| panic!("should not call kill_child after signal_group EPERM"),
+            |msg| reports.push(msg.to_owned()),
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "kill_and_wait_child_with took too long on EPERM: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(reports.len(), 1, "expected 1 report line, got {reports:?}");
+        assert!(reports[0].contains(&pid.to_string()), "{reports:?}");
+
+        let mut reports = Vec::new();
+        let start = Instant::now();
+        super::kill_and_wait_child_with(
+            &mut child,
+            false,
+            Duration::from_secs(5),
+            |_, _| Ok(()),
+            |_| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |msg| reports.push(msg.to_owned()),
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "kill_and_wait_child_with(isolated=false) took too long on EPERM: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(reports.len(), 1, "expected 1 report line, got {reports:?}");
+        assert!(reports[0].contains(&pid.to_string()), "{reports:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_tree_returns_immediately_on_eperm_and_reports_it() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let _guard = KillOnDrop(vec![pid]);
+
+        let mut reports = Vec::new();
+        super::kill_tree_with(
+            &mut child,
+            true,
+            |_, _| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |_| panic!("should not call kill_child after signal_group EPERM"),
+            |msg| reports.push(msg.to_owned()),
+        );
+        assert_eq!(reports.len(), 1, "expected 1 report line, got {reports:?}");
+        assert!(reports[0].contains(&pid.to_string()), "{reports:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_exit_without_reaping_times_out_within_bound_and_reports_it() {
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let _guard = KillOnDrop(vec![pid]);
+
+        let mut reports = Vec::new();
+        let start = Instant::now();
+        super::kill_and_wait_child_with(
+            &mut child,
+            true,
+            Duration::from_millis(30),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            |msg| reports.push(msg.to_owned()),
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded wait exceeded 1s: {elapsed:?}"
+        );
+        assert_eq!(
+            reports.len(),
+            1,
+            "expected 1 timeout report, got {reports:?}"
+        );
+        assert!(reports[0].contains(&pid.to_string()), "{reports:?}");
     }
 }

@@ -324,7 +324,7 @@ impl MacosSeatbeltIsolation {
              (allow sysctl-read)\n\
              (allow mach-lookup)\n\
              (allow ipc-posix*)\n\
-             (allow signal (target self))\n\
+             (allow signal (target same-sandbox))\n\
              (allow file-read*)\n\
              (deny file-read* (require-all (subpath \"{state}\")\n\
                   (require-not (require-any {state_read_exceptions}))))\n\
