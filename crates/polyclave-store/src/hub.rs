@@ -439,14 +439,22 @@ impl Store {
 
     /// Worker recovery has already classified and cleared the actual release markers.
     pub fn hub_recover_inputs(&self) -> Result<()> {
-        self.write(|db|{
-            let mut q=db.prepare("SELECT t.id,t.end_reason FROM turns t WHERE t.mode IN ('hub','manager') AND
+        let cleared = self.write(|db| {
+            let mut q = db.prepare("SELECT t.id,t.end_reason FROM turns t WHERE t.mode IN ('hub','manager') AND
                 t.end_reason IN ('never_started','host_lost') AND NOT EXISTS (SELECT 1 FROM hub_input_recovery a WHERE a.turn_id=t.id)
                 ORDER BY t.id")?;
-            let stale=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for (turn,why) in stale {end_without_reply(db,turn,&why,true)?;}
-            Ok(())
-        })
+            let stale = q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut ids = Vec::with_capacity(stale.len());
+            for (turn, why) in stale {
+                end_without_reply(db, turn, &why, true)?;
+                ids.push(turn);
+            }
+            Ok(ids)
+        })?;
+        for turn in cleared {
+            self.clear_hub_mcp_activity(turn);
+        }
+        Ok(())
     }
 }
 

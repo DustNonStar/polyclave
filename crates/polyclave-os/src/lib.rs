@@ -43,7 +43,7 @@ pub struct ProcessSample {
 
 /// Returns the cumulative CPU time across `samples`.
 ///
-/// Monotonically non-decreasing for a live process tree; returns
+/// Monotonically non-decreasing while the set of processes only grows; returns
 /// `Duration::ZERO` for an empty slice.
 pub fn tree_cpu_time(samples: &[ProcessSample]) -> Duration {
     samples.iter().fold(Duration::ZERO, |acc, sample| {
@@ -105,7 +105,7 @@ pub(crate) fn is_turn_mcp_server(command_line: &[String]) -> bool {
     false
 }
 
-fn normalized_exe_name(arg: &str) -> String {
+pub(crate) fn normalized_exe_name(arg: &str) -> String {
     let base = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
     let lower = base.to_ascii_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()

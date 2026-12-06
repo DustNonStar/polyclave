@@ -14,7 +14,6 @@ const rendered = new Set<string>();
 const liveTiming = new Map<string, { turnId: number; startedAtMs: number; lastActivityMs: number; seenDelta: boolean; lastLen: number }>();
 let liveApi: Api | null = null;
 let liveAct: Actions | null = null;
-let liveTick = 0;
 
 function formatElapsed(ms: number): string {
   const secs = Math.max(0, Math.floor(ms / 1000));
@@ -284,17 +283,10 @@ export function renderLive(): void {
   box.hidden = !active;
   byId('cancel').hidden = !active;
   if (!active || !sid) {
-    if (liveTick) { clearInterval(liveTick); liveTick = 0; }
     return;
   }
   ensureLiveControls();
   updateLiveTimingDisplay(sid);
-  if (!liveTick) {
-    liveTick = window.setInterval(() => {
-      if (S.selected && !S.global && !byId('live').hidden) updateLiveTimingDisplay(S.selected);
-      else if (liveTick) { clearInterval(liveTick); liveTick = 0; }
-    }, 1000);
-  }
   const think = byId<HTMLDetailsElement>('live-think');
   const reasoning = streamLive?.reasoning ?? '';
   const text = streamLive?.text ?? '';

@@ -1,6 +1,6 @@
 use super::{
-    is_turn_mcp_server, wrapper_arguments, Pipes, ProcessIdentity, ProcessSample, SpawnSpec,
-    TURN_SCOPE_ENV,
+    is_turn_mcp_server, normalized_exe_name, wrapper_arguments, Pipes, ProcessIdentity,
+    ProcessSample, SpawnSpec, TURN_SCOPE_ENV,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_void, OsStr};
@@ -924,16 +924,22 @@ fn process_image_name(handle: &OwnedHandle) -> Option<String> {
     String::from_utf16(&buf[..len as usize]).ok()
 }
 
-/// Returns live processes belonging to the turn identified by `marker`.
+/// Returns live processes belonging to the turn identified by `marker`,
+/// excluding the caller, the turn's own `root_pid` (if provided), and the
+/// turn's own long-lived MCP server children.
 ///
 /// The environment on Windows is not readable for other processes without
 /// reading remote PEB memory, so on Windows the signal comes from the turn's
 /// Job Object process list (`JobObjectBasicProcessIdList`) plus
 /// `GetProcessTimes` instead of scanning process environments.
 /// `QueryFullProcessImageNameW` provides the executable path as `command_line`
-/// (per-process argv is not exposed here). Processes that cannot be inspected
-/// are skipped, and an unknown marker returns an empty list.
-pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
+/// (per-process argv is not exposed here). Because argv is unavailable, job
+/// members whose image name starts with `polyclaved` are excluded as the
+/// turn's `polyclaved mcp-lead` MCP child, alongside dedicated MCP binaries
+/// matched by `is_turn_mcp_server`; runner-invoked MCP servers (e.g. `node` or
+/// `python`) are only matched by argv on Unix. Processes that cannot be
+/// inspected are skipped, and an unknown marker returns an empty list.
+pub fn scope_children(marker: &str, root_pid: Option<u32>) -> Vec<ProcessSample> {
     if marker.is_empty() {
         return Vec::new();
     }
@@ -950,7 +956,7 @@ pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
     let mut samples = Vec::new();
     for handle in handles {
         let pid = unsafe { GetProcessId(raw(&handle)) };
-        if pid == 0 || pid == self_pid {
+        if pid == 0 || pid == self_pid || root_pid == Some(pid) {
             continue;
         }
         if unsafe { WaitForSingleObject(raw(&handle), 0) } == WAIT_SIGNALED {
@@ -980,7 +986,7 @@ pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
         let nanos = ticks.saturating_mul(100);
         let cpu_time = Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64);
         let command_line = process_image_name(&handle).into_iter().collect::<Vec<_>>();
-        if is_turn_mcp_server(&command_line) {
+        if is_windows_turn_mcp_image(&command_line) {
             continue;
         }
         samples.push(ProcessSample {
@@ -991,6 +997,13 @@ pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
         });
     }
     samples
+}
+
+fn is_windows_turn_mcp_image(command_line: &[String]) -> bool {
+    is_turn_mcp_server(command_line)
+        || command_line
+            .first()
+            .is_some_and(|image| normalized_exe_name(image).starts_with("polyclaved"))
 }
 
 pub fn process_identity(pid: u32) -> io::Result<Option<ProcessIdentity>> {
@@ -1527,5 +1540,18 @@ mod tests {
         managed.try_kill_and_wait().unwrap();
         assert!(managed.child.is_none());
         assert!(managed.job.is_none());
+    }
+
+    #[test]
+    fn is_windows_turn_mcp_image_excludes_polyclaved_without_argv() {
+        assert!(super::is_windows_turn_mcp_image(&[
+            r"C:\Program Files\Polyclave\polyclaved.exe".to_owned(),
+        ]));
+        assert!(super::is_windows_turn_mcp_image(&[
+            r"C:\tools\mcp-server.exe".to_owned(),
+        ]));
+        assert!(!super::is_windows_turn_mcp_image(&[
+            r"C:\Windows\System32\cmd.exe".to_owned(),
+        ]));
     }
 }

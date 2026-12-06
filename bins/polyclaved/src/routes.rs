@@ -1151,6 +1151,7 @@ mod tests {
             .hub_claim(&hub_id, "host-1", "boot-1")
             .unwrap()
             .unwrap();
+        let before_authorize = std::time::Instant::now();
         store.hub_authorize(claim.id, None).unwrap();
         store
             .write({
@@ -1181,8 +1182,14 @@ mod tests {
         let hub = list.iter().find(|s| s["id"] == hub_id).unwrap();
         let live = &hub["live_turn"];
         assert_eq!(live["id"], claim.id);
-        assert!(live["work_secs"].as_i64().unwrap() >= 179);
-        assert!(live["quiet_secs"].as_i64().unwrap() <= 5);
+        let work_secs = live["work_secs"].as_i64().unwrap();
+        let quiet_secs = live["quiet_secs"].as_i64().unwrap();
+        let elapsed_secs = before_authorize.elapsed().as_secs() as i64;
+        assert!(work_secs >= 179);
+        assert!(
+            quiet_secs >= 0 && quiet_secs < work_secs && quiet_secs <= elapsed_secs + 2,
+            "quiet_secs={quiet_secs}, work_secs={work_secs}, elapsed_secs={elapsed_secs}"
+        );
 
         store.hub_end_without_reply(claim.id, "exit").unwrap();
         let after_resp = app

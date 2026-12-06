@@ -835,10 +835,10 @@ fn caller_and_ancestors(procs: &[(i32, i32)]) -> HashSet<i32> {
 }
 
 /// Returns every same-uid live process carrying `POLYCLAVE_TURN_SCOPE=<marker>`,
-/// excluding the caller, its ancestor chain, and this turn's own long-lived MCP
-/// server children (matched by executable and argv). Processes that cannot be
-/// inspected are skipped.
-pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
+/// excluding the caller, its ancestor chain, the turn's own `root_pid` (if
+/// provided), and this turn's own long-lived MCP server children (matched by
+/// executable and argv). Processes that cannot be inspected are skipped.
+pub fn scope_children(marker: &str, root_pid: Option<u32>) -> Vec<ProcessSample> {
     if marker.is_empty() {
         return Vec::new();
     }
@@ -848,7 +848,10 @@ pub fn scope_children(marker: &str) -> Vec<ProcessSample> {
     let protected = caller_and_ancestors(&procs);
     let mut samples = Vec::new();
     for (pid, ppid) in procs {
-        if pid <= 1 || protected.contains(&pid) {
+        if pid <= 1
+            || protected.contains(&pid)
+            || root_pid.is_some_and(|r| u32::try_from(pid) == Ok(r))
+        {
             continue;
         }
         let Some(command_line) = process_cmdline_if_in_scope(pid, target_bytes) else {
@@ -1386,8 +1389,80 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
     #[cfg(unix)]
     #[test]
     fn scope_children_reports_a_running_command() {
+        // The turn's root process is excluded; its grandchild (`sleep 30`) is reported.
         let marker = "test-scope-children-running-cmd";
-        let mut child = Command::new("/bin/sleep")
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut root = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"/bin/sleep 30 & echo "$!" > "$1.tmp" && mv "$1.tmp" "$1" && wait"#)
+            .arg("_")
+            .arg(&pid_file)
+            .env(super::super::TURN_SCOPE_ENV, marker)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let root_pid = root.id();
+        let _root_guard = KillOnDrop(vec![root_pid as i32]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "root did not record grandchild sleep pid"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _grandchild_guard = KillOnDrop(vec![grandchild_pid as i32]);
+
+        let found = loop {
+            let samples = super::scope_children(marker, Some(root_pid));
+            assert!(
+                !samples.iter().any(|s| s.pid == root_pid),
+                "turn root {root_pid} must be excluded from scope_children"
+            );
+            if let Some(sample) = samples.into_iter().find(|s| s.pid == grandchild_pid) {
+                break sample;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scope_children did not report running grandchild sleep command"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(found.pid, grandchild_pid);
+        assert_eq!(found.ppid, root_pid);
+        assert!(
+            found.command_line.iter().any(|arg| arg.contains("sleep")),
+            "expected sleep in command_line, got {:?}",
+            found.command_line
+        );
+
+        unsafe {
+            libc::kill(grandchild_pid as i32, libc::SIGKILL);
+        }
+        let _ = root.kill();
+        let _ = root.wait();
+        let after = super::scope_children(marker, Some(root_pid));
+        assert!(
+            !after.iter().any(|s| s.pid == grandchild_pid),
+            "exited grandchild {grandchild_pid} should no longer be reported"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scope_children_reports_nothing_when_the_scope_is_only_the_root() {
+        let marker = "test-scope-children-only-root";
+        let mut root = Command::new("/bin/sleep")
             .arg("30")
             .env(super::super::TURN_SCOPE_ENV, marker)
             .stdin(Stdio::null())
@@ -1395,36 +1470,33 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let child_pid = child.id();
-        let _guard = KillOnDrop(vec![child_pid as i32]);
+        let root_pid = root.id();
+        let _guard = KillOnDrop(vec![root_pid as i32]);
 
+        // Confirm the process is visible when root_pid is not excluded, then
+        // verify it is excluded when passed as root_pid.
         let deadline = Instant::now() + Duration::from_secs(5);
-        let found = loop {
-            let samples = super::scope_children(marker);
-            if let Some(sample) = samples.into_iter().find(|s| s.pid == child_pid) {
-                break sample;
+        loop {
+            if super::scope_children(marker, None)
+                .iter()
+                .any(|s| s.pid == root_pid)
+            {
+                break;
             }
             assert!(
                 Instant::now() < deadline,
-                "scope_children did not report running sleep command"
+                "root process did not appear in scope"
             );
             std::thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(found.pid, child_pid);
-        assert_eq!(found.ppid, std::process::id());
+        }
+        let samples = super::scope_children(marker, Some(root_pid));
         assert!(
-            found.command_line.iter().any(|arg| arg.contains("sleep")),
-            "expected sleep in command_line, got {:?}",
-            found.command_line
+            samples.is_empty(),
+            "scope_children must return empty when only the root is running, got {samples:?}"
         );
 
-        let _ = child.kill();
-        let _ = child.wait();
-        let after = super::scope_children(marker);
-        assert!(
-            !after.iter().any(|s| s.pid == child_pid),
-            "exited child {child_pid} should no longer be reported"
-        );
+        let _ = root.kill();
+        let _ = root.wait();
     }
 
     #[cfg(unix)]
@@ -1433,7 +1505,7 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
         let marker = "test-scope-children-ancestors";
         if std::env::var("POLYCLAVE_TEST_SCOPE_CHILDREN_OWNER").as_deref() == Ok("1") {
             let inherited = std::env::var(super::super::TURN_SCOPE_ENV).unwrap();
-            let samples = super::scope_children(&inherited);
+            let samples = super::scope_children(&inherited, None);
             assert!(
                 samples.is_empty(),
                 "caller and its ancestors must be excluded, got {samples:?}"
@@ -1500,7 +1572,7 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
         stdout.read_exact(&mut ack).unwrap();
         assert_eq!(&ack, b"ping\n");
 
-        let samples = super::scope_children(marker);
+        let samples = super::scope_children(marker, None);
         assert!(
             !samples.iter().any(|s| s.pid == child_pid),
             "long-lived MCP server child {child_pid} must be excluded, got {samples:?}"
@@ -1531,11 +1603,11 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
         let _guard = KillOnDrop(vec![child.id() as i32]);
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let initial = super::super::tree_cpu_time(&super::scope_children(marker));
+        let initial = super::super::tree_cpu_time(&super::scope_children(marker, None));
         let mut prev = initial;
         let mut grew = false;
         while Instant::now() < deadline {
-            let current = super::super::tree_cpu_time(&super::scope_children(marker));
+            let current = super::super::tree_cpu_time(&super::scope_children(marker, None));
             if current > initial {
                 assert!(
                     current >= prev,
@@ -1552,8 +1624,8 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
         assert!(status.success());
         assert!(grew, "tree_cpu_time did not grow while child burned CPU");
 
-        let after_one = super::super::tree_cpu_time(&super::scope_children(marker));
-        let after_two = super::super::tree_cpu_time(&super::scope_children(marker));
+        let after_one = super::super::tree_cpu_time(&super::scope_children(marker, None));
+        let after_two = super::super::tree_cpu_time(&super::scope_children(marker, None));
         assert_eq!(after_one, Duration::ZERO);
         assert_eq!(after_two, Duration::ZERO);
     }
@@ -1561,8 +1633,8 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
     #[cfg(unix)]
     #[test]
     fn scope_children_and_tree_cpu_time_return_empty_for_unknown_marker() {
-        assert!(super::scope_children("test-scope-unknown-marker-xyz").is_empty());
-        assert!(super::scope_children("").is_empty());
+        assert!(super::scope_children("test-scope-unknown-marker-xyz", None).is_empty());
+        assert!(super::scope_children("", None).is_empty());
         assert_eq!(super::super::tree_cpu_time(&[]), Duration::ZERO);
     }
 }

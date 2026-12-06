@@ -668,6 +668,7 @@ impl SupervisedCli {
             budgets,
             Instant::now,
             turn_scope,
+            Some(identity.pid),
             self.store.clone(),
             claim.id,
         );
@@ -726,17 +727,25 @@ impl TurnBudgets {
     }
 
     fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let mut quiet = parse_budget_secs(
+            HUB_TURN_QUIET_SECS_ENV,
+            DEFAULT_HUB_TURN_QUIET_SECS,
+            lookup(HUB_TURN_QUIET_SECS_ENV).as_deref(),
+        );
+        let limit = parse_budget_secs(
+            HUB_TURN_LIMIT_SECS_ENV,
+            DEFAULT_HUB_TURN_LIMIT_SECS,
+            lookup(HUB_TURN_LIMIT_SECS_ENV).as_deref(),
+        );
+        if quiet > limit {
+            eprintln!(
+                "{HUB_TURN_QUIET_SECS_ENV} ({quiet} s) exceeds {HUB_TURN_LIMIT_SECS_ENV} ({limit} s); clamping quiet to {limit} s"
+            );
+            quiet = limit;
+        }
         Self {
-            quiet: Duration::from_secs(parse_budget_secs(
-                HUB_TURN_QUIET_SECS_ENV,
-                DEFAULT_HUB_TURN_QUIET_SECS,
-                lookup(HUB_TURN_QUIET_SECS_ENV).as_deref(),
-            )),
-            limit: Duration::from_secs(parse_budget_secs(
-                HUB_TURN_LIMIT_SECS_ENV,
-                DEFAULT_HUB_TURN_LIMIT_SECS,
-                lookup(HUB_TURN_LIMIT_SECS_ENV).as_deref(),
-            )),
+            quiet: Duration::from_secs(quiet),
+            limit: Duration::from_secs(limit),
             interval: Duration::from_secs(DEFAULT_HUB_TURN_INTERVAL_SECS),
         }
     }
@@ -778,6 +787,7 @@ pub trait LivenessProbe {
 /// Process-tree probe backed by `polyclave_os::scope_children` and `tree_cpu_time`.
 struct OsLivenessProbe {
     marker: Option<String>,
+    root_pid: Option<u32>,
 }
 
 impl LivenessProbe for OsLivenessProbe {
@@ -785,14 +795,14 @@ impl LivenessProbe for OsLivenessProbe {
         let Some(marker) = self.marker.as_deref() else {
             return 0;
         };
-        polyclave_os::scope_children(marker).len()
+        polyclave_os::scope_children(marker, self.root_pid).len()
     }
 
     fn cpu(&self) -> Duration {
         let Some(marker) = self.marker.as_deref() else {
             return Duration::ZERO;
         };
-        let samples = polyclave_os::scope_children(marker);
+        let samples = polyclave_os::scope_children(marker, self.root_pid);
         polyclave_os::tree_cpu_time(&samples)
     }
 }
@@ -801,6 +811,7 @@ fn build_turn_liveness<C>(
     budgets: TurnBudgets,
     now: C,
     turn_scope: Option<String>,
+    root_pid: Option<u32>,
     store: Store,
     turn_id: i64,
 ) -> Liveness<C, OsLivenessProbe, impl FnMut() -> Option<Instant>>
@@ -810,7 +821,10 @@ where
     Liveness::new(
         budgets,
         now,
-        OsLivenessProbe { marker: turn_scope },
+        OsLivenessProbe {
+            marker: turn_scope,
+            root_pid,
+        },
         move || store.last_hub_mcp_activity(turn_id),
     )
 }
@@ -901,7 +915,7 @@ where
                     return Ok(());
                 }
                 self.last_probe_at = Some(now);
-                self.last_cpu = Some(cpu);
+                self.last_cpu = Some(self.last_cpu.map_or(cpu, |prev| prev.max(cpu)));
             }
         }
         if now.saturating_duration_since(self.last_activity) >= self.budgets.limit {
@@ -2277,6 +2291,14 @@ for line in sys.stdin:
             assert_eq!(fallback.limit, Duration::from_secs(900), "bad={bad:?}");
             assert_eq!(fallback.interval, Duration::from_secs(60), "bad={bad:?}");
         }
+
+        let clamped = TurnBudgets::from_lookup(|k| match k {
+            "POLYCLAVE_HUB_TURN_QUIET_SECS" => Some("1200".into()),
+            "POLYCLAVE_HUB_TURN_LIMIT_SECS" => Some("300".into()),
+            _ => None,
+        });
+        assert_eq!(clamped.quiet, Duration::from_secs(300));
+        assert_eq!(clamped.limit, Duration::from_secs(300));
     }
 
     #[test]
@@ -2593,6 +2615,7 @@ for i in range(12):
             TurnBudgets::default(),
             || clock.get(),
             None,
+            None,
             store.clone(),
             turn_id,
         );
@@ -2617,5 +2640,71 @@ for i in range(12):
         clock.set(base + Duration::from_secs(1560));
         let err = liveness.check().unwrap_err();
         assert!(matches!(err, Error::TurnStalled { .. }));
+    }
+
+    #[test]
+    fn liveness_cpu_dip_does_not_masquerade_as_later_increase() {
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let probe = FakeProbe::new(0, Duration::from_secs(10));
+        let mut liveness = Liveness::new(TurnBudgets::default(), || clock.get(), &probe, || None);
+
+        // Baseline at 600s: CPU is 10s.
+        clock.set(base + Duration::from_secs(600));
+        assert!(liveness.check().is_ok());
+
+        // Short-lived child exits, so CPU dips to 3s at 660s.
+        probe.cpu.set(Duration::from_secs(3));
+        clock.set(base + Duration::from_secs(660));
+        assert!(liveness.check().is_ok());
+
+        // Later CPU reads 5s at 720s (still below the 10s high-water mark): must NOT reset.
+        probe.cpu.set(Duration::from_secs(5));
+        clock.set(base + Duration::from_secs(720));
+        assert!(liveness.check().is_ok());
+
+        // At 900s, the turn still stalls because 5s never exceeded the 10s peak.
+        clock.set(base + Duration::from_secs(900));
+        let err = liveness.check().unwrap_err();
+        assert!(matches!(err, Error::TurnStalled { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_liveness_probe_with_only_root_stalls_at_limit() {
+        let marker = format!("test-hub-only-root-{}", std::process::id());
+        let mut root = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .env(polyclave_os::TURN_SCOPE_ENV, &marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let root_pid = root.id();
+
+        let base = Instant::now();
+        let clock = std::cell::Cell::new(base);
+        let probe = OsLivenessProbe {
+            marker: Some(marker),
+            root_pid: Some(root_pid),
+        };
+        let mut liveness = Liveness::new(TurnBudgets::default(), || clock.get(), probe, || None);
+
+        for secs in [600, 660, 720, 840, 899] {
+            clock.set(base + Duration::from_secs(secs));
+            assert!(
+                liveness.check().is_ok(),
+                "turn should not stall before limit at {secs}s"
+            );
+        }
+        clock.set(base + Duration::from_secs(900));
+        let err = liveness.check().unwrap_err();
+        let _ = root.kill();
+        let _ = root.wait();
+        assert!(
+            matches!(err, Error::TurnStalled { .. }),
+            "probe with only the turn root must stall at limit, got {err:?}"
+        );
     }
 }
