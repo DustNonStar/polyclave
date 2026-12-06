@@ -282,6 +282,17 @@ pub fn prepare_hub_home_from(
     prepare_home_under(state_dir, "hub-homes", vendor, source_dir)
 }
 
+/// Test-only entry point that provisions `hub-homes/<vendor>` without migrating
+/// session state from `isolated-homes/<vendor>`.
+#[doc(hidden)]
+pub fn prepare_hub_home_without_migration_for_test(
+    state_dir: &Path,
+    vendor: Vendor,
+    source_dir: Option<&Path>,
+) -> Result<PathBuf, Error> {
+    prepare_home_under_with_migration(state_dir, "hub-homes", vendor, source_dir, false)
+}
+
 const fn vendor_session_state_dirs(vendor: Vendor) -> &'static [&'static str] {
     match vendor {
         Vendor::Codex => &["sessions", "archived_sessions"],
@@ -296,6 +307,16 @@ fn prepare_home_under(
     bucket: &str,
     vendor: Vendor,
     source_dir: Option<&Path>,
+) -> Result<PathBuf, Error> {
+    prepare_home_under_with_migration(state_dir, bucket, vendor, source_dir, bucket == "hub-homes")
+}
+
+fn prepare_home_under_with_migration(
+    state_dir: &Path,
+    bucket: &str,
+    vendor: Vendor,
+    source_dir: Option<&Path>,
+    migrate_hub_state: bool,
 ) -> Result<PathBuf, Error> {
     let vendor_name = vendor_capabilities(vendor).cli_name;
     let entries: &[&str] = match vendor {
@@ -326,7 +347,7 @@ fn prepare_home_under(
         }
         sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
     }
-    if bucket == "hub-homes" {
+    if migrate_hub_state {
         migrate_hub_session_state(state_dir, vendor, &isolated)?;
     }
     Ok(isolated)

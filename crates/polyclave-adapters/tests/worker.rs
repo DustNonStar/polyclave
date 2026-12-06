@@ -3130,3 +3130,168 @@ fn prepare_hub_home_succeeds_when_vendor_has_no_isolated_state() {
         assert!(hub_home.join("skills").is_dir());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn hub_dsh_turn_requires_and_starts_from_migrated_session_state() {
+    use polyclave_adapters::{base_environment, prepare_hub_home_without_migration_for_test};
+    use polyclave_os::{spawn_supervised, write_private_file, SpawnSpec};
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let scratch = state.join("hub-read-only");
+    let tmp = state.join("tmp");
+    let user_src = root.join("user-dsh");
+    let iso_sessions = state.join("isolated-homes").join("dsh").join("sessions");
+    for path in [&scratch, &tmp, &user_src, &iso_sessions] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::fs::write(user_src.join(".credentials.yaml"), "token: test\n").unwrap();
+
+    let session_id = "session-202900f8-test";
+    let session_bytes = br#"{"id":"session-202900f8-test","messages":[]}"#;
+    std::fs::write(
+        iso_sessions.join(format!("{session_id}.json")),
+        session_bytes,
+    )
+    .unwrap();
+
+    let supervisor = root.join("fake-supervisor");
+    std::fs::write(
+        &supervisor,
+        r#"#!/usr/bin/env python3
+import ctypes, os, struct, subprocess, sys
+
+assert sys.argv[1] == "--supervisor-exec", sys.argv
+marker, worker, *worker_args = sys.argv[2:]
+pid = os.getpid()
+if sys.platform == "darwin":
+    libc = ctypes.CDLL("libc.dylib")
+    buf = ctypes.create_string_buffer(136)
+    assert libc.proc_pidinfo(pid, 3, 0, buf, 136) == 136
+    sec, usec = struct.unpack_from("<QQ", buf.raw, 120)
+    started_at = f"{sec}.{usec:06d}"
+else:
+    with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
+        tail = fh.read().rsplit(")", 1)[1].split()
+    started_at = tail[19]
+
+sys.stdout.write(f"ready\t{started_at}\n")
+sys.stdout.flush()
+
+go_line = sys.stdin.buffer.readline()
+if go_line != b"go\n":
+    sys.exit(125)
+length = int(sys.stdin.buffer.readline().strip())
+prompt = sys.stdin.buffer.read(length)
+with open(marker, "wb") as fh:
+    fh.write(b"released\n")
+
+proc = subprocess.run([worker, *worker_args], input=prompt)
+sys.exit(proc.returncode)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&supervisor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let fake_dsh = root.join("fake-dsh");
+    std::fs::write(
+        &fake_dsh,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+argv = sys.argv[1:]
+assert "--session-id" in argv, argv
+session_id = argv[argv.index("--session-id") + 1]
+dsh_home = os.environ["DSH_HOME"]
+session_file = os.path.join(dsh_home, "sessions", f"{session_id}.json")
+if not os.path.isfile(session_file):
+    sys.stderr.write(f'session "{session_id}" does not exist\n')
+    sys.exit(1)
+
+_prompt = sys.stdin.read()
+for ev in (
+    {"type": "session", "sessionId": session_id},
+    {"type": "text", "text": "resumed from migrated hub session"},
+    {"type": "final", "reason": {"kind": "completed"}},
+):
+    print(json.dumps(ev), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let run_hub_turn = |turn_id: i64, hub_home: &Path| -> (i32, String, String) {
+        let patch_path = tmp.join(format!("dsh-patch-turn-{turn_id}.yml"));
+        let yaml =
+            render_dsh_patch_yaml(Some(("http://127.0.0.1:4310/mcp", "hub-turn-token")), None)
+                .unwrap();
+        write_private_file(&patch_path, yaml.as_bytes()).unwrap();
+        let args = dsh_args_with_patches(&[&patch_path], &[], Some(session_id));
+        let mut env = base_environment();
+        env.push(("DSH_HOME".into(), hub_home.as_os_str().to_owned()));
+        env.push(("DSH_PERMISSION_MODE".into(), "read-only".into()));
+        let marker = tmp.join(format!("turn-{turn_id}.released"));
+        let mut child = spawn_supervised(&SpawnSpec {
+            supervisor: supervisor.clone(),
+            worker: fake_dsh.clone(),
+            args,
+            cwd: scratch.clone(),
+            env,
+            released: marker,
+        })
+        .unwrap();
+        let mut stdout = child.take_stdout().unwrap();
+        let mut stderr = child.take_stderr().unwrap();
+        child.go(b"continue").unwrap();
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).unwrap();
+        let mut err = String::new();
+        stderr.read_to_string(&mut err).unwrap();
+        let code = child.wait().unwrap();
+        (code, out, err)
+    };
+
+    // Shape 1 (regression): with migration disabled, the session exists only in
+    // isolated-homes/dsh/sessions, so the Hub turn fails with "does not exist".
+    let unmigrated_home =
+        prepare_hub_home_without_migration_for_test(&state, Vendor::Dsh, Some(&user_src)).unwrap();
+    assert!(!unmigrated_home
+        .join("sessions")
+        .join(format!("{session_id}.json"))
+        .exists());
+    let (code, _out, err) = run_hub_turn(1, &unmigrated_home);
+    assert_ne!(code, 0, "unmigrated hub turn must fail");
+    assert!(
+        err.contains(&format!("session \"{session_id}\" does not exist")),
+        "unexpected stderr: {err:?}"
+    );
+
+    // Shape 2: with migration enabled, prepare_hub_home_from copies the session
+    // into hub-homes/dsh/sessions and the Hub turn completes.
+    let migrated_home = prepare_hub_home_from(&state, Vendor::Dsh, Some(&user_src)).unwrap();
+    let migrated_session = migrated_home
+        .join("sessions")
+        .join(format!("{session_id}.json"));
+    assert_eq!(std::fs::read(&migrated_session).unwrap(), session_bytes);
+
+    let (code, out, err) = run_hub_turn(2, &migrated_home);
+    assert_eq!(code, 0, "migrated hub turn failed: {err:?}");
+    assert!(err.is_empty(), "unexpected stderr: {err:?}");
+    let events: Vec<_> = out.lines().filter_map(parse_dsh).collect();
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::Session {
+                id: session_id.into(),
+            },
+            AgentEvent::TextDelta {
+                text: "resumed from migrated hub session".into(),
+            },
+            AgentEvent::Finished { success: true },
+        ]
+    );
+}
