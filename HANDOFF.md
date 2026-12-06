@@ -462,3 +462,27 @@ Rebased onto `main` without conflicts; the code is identical to `5ffa446`, whose
 - `e6b5d16` moved the pre-December history to `docs/handoff-2026-11.md` (HANDOFF.md had crossed the privacy scan's 400 KB limit); every non-empty line of the old file is present in one of the two files.
 
 Open, for the user (not blocking; unchanged from `main`): agy keeps `(remote tcp "localhost:*")` because its language server port cannot be pinned, so an agy Worker still reaches every loopback service, including the DeepSeek Harness inspector on 9230.
+
+## 2026-12-06 — hub-home-migrate: a vendor's Hub session state follows it into its own home (`dot/hub-home-migrate`)
+
+Commits (oldest first):
+- `fee2d2a` `docs: the hub-home-migrate work list`
+- `d33c71b` `feat(adapters): carry a vendor's hub session state into its own home` (Run `rad56469f`)
+- `9a0ffd3` `test(adapters): a hub turn starts from the migrated session state` (Run `rd4501532`)
+
+Summary:
+- **Why.** `worker-sandbox` moved the Hub to `hub-homes/<vendor>` but left its session state in `isolated-homes/<vendor>`, so a dsh Hub turn failed with `session "session-202900f8-…" does not exist`; the user copied `sessions/`, `llm-deepseek/` and `attachments/` by hand to keep working. This job makes that automatic.
+- **Copy, never move, never overwrite.** When the Hub home is created, the vendor's session-state directories are copied from the Worker's home only where the destination lacks them; originals keep their mtimes, an existing destination entry keeps its bytes, and a second call rewrites nothing. One line reports the copied byte count; a vendor with no state provisions silently.
+- **One table per vendor:** dsh `sessions/`, `llm-deepseek/`, `attachments/`; claude `projects/`; codex `sessions/`, `archived_sessions/`; agy `antigravity-cli/` — the names each adapter actually reads.
+
+Tests:
+- `crates/polyclave-adapters`: the migration copies byte-identically, is idempotent, keeps a differing destination file, and provisions a vendor that has no state; **40 passed, 0 failed** in that binary, and `cargo test --locked --workspace` **608 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set.
+- Task 2 goes through `spawn_supervised`: a fake `dsh` resolves `--session-id` only inside `hub-homes/dsh/sessions`, and the test shows the turn failing before the migration and completing after it.
+
+Hand check (for the merge reviewer): one real Hub turn on a scratch daemon whose session was created **before** the migration — the lesson from tonight is to run one real Hub turn after changing where sessions live, before asking for a merge.
+
+Issues:
+- The migration copies real bytes (about 62 MB of `sessions/`, 20 KB of `llm-deepseek/` and 327 MB of `attachments/` on this machine), once per vendor, and only what the destination lacks.
+- `agy` still keeps `localhost:*` in its sandbox and so can still reach the 9230 inspector; the user is deciding, nothing was changed here.
+
+Privacy scan: `privacy-scan: clean`.
