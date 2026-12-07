@@ -1880,6 +1880,7 @@ impl Hub {
                 let mut stmt = db.prepare(
                     "SELECT r.id FROM runs r
                      WHERE r.status='done'
+                       AND r.result_sha IS NOT NULL
                        AND r.updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)
                        AND NOT EXISTS (SELECT 1 FROM pr_gates g WHERE g.run_id=r.id)
                        AND NOT EXISTS (SELECT 1 FROM hub_input_requests h
@@ -1914,7 +1915,7 @@ impl Hub {
         let Ok(run) = self.runs.get(id) else {
             return;
         };
-        if run.status != polyclave_proto::RunStatus::Done {
+        if run.status != polyclave_proto::RunStatus::Done || run.result_sha.is_none() {
             return;
         }
         let run_id = id.to_owned();

@@ -1,5 +1,7 @@
 use crate::{Error, Result};
 use polyclave_core::runs::RunManager;
+use polyclave_proto::{AttemptStatus, EndReason, RunStatus};
+use polyclave_store::parse_review_report_verdict;
 use serde::Serialize;
 use std::{
     fs,
@@ -9,6 +11,26 @@ use std::{
 
 const MAX_FILE: usize = 256 * 1024;
 const MAX_ENTRIES: usize = 10_000;
+pub const MAX_RUN_REPORT_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Serialize)]
+pub struct RunReportView {
+    pub run_id: String,
+    pub ticket_id: String,
+    pub status: RunStatus,
+    pub review_only: bool,
+    pub current_attempt: u32,
+    pub attempt_status: Option<AttemptStatus>,
+    pub end_reason: Option<EndReason>,
+    pub detail: Option<String>,
+    pub blocked_reason: Option<String>,
+    pub result_sha: Option<String>,
+    pub observed_sha: Option<String>,
+    pub report: Option<String>,
+    pub report_truncated: bool,
+    pub verdict: Option<String>,
+    pub worker_claim: Option<String>,
+}
 
 pub struct RepoScope(PathBuf);
 impl RepoScope {
@@ -184,6 +206,107 @@ impl RepoScope {
         check_review_diff(&result.1)?;
         Ok(result)
     }
+
+    pub fn get_run(
+        &self,
+        runs: &RunManager,
+        caller_session: &str,
+        caller_role: &str,
+        id: &str,
+    ) -> Result<RunReportView> {
+        let run = match runs.get(id) {
+            Ok(run) => run,
+            Err(polyclave_store::Error::NotFound) => {
+                return Err(Error::Refused("run not found".into()));
+            }
+            Err(e) => return Err(Error::Refused(format!("run lookup refused: {e}"))),
+        };
+        let run_repo = polyclave_os::canonical_real_path(Path::new(&run.repo_cwd))
+            .unwrap_or_else(|_| PathBuf::from(&run.repo_cwd));
+        if run_repo != self.0 {
+            return Err(Error::Refused(
+                "run belongs to a different repository".into(),
+            ));
+        }
+        if caller_role == "hub" && run.hub_session_id != caller_session {
+            return Err(Error::Refused(
+                "run belongs to a different hub session".into(),
+            ));
+        }
+
+        let evidence = runs
+            .evidence_for_run(&run)
+            .map_err(|e| Error::Refused(format!("cannot load run evidence: {e}")))?;
+
+        let details = runs
+            .store
+            .run_report_details(&run.id, run.current_attempt)
+            .map_err(|e| Error::Refused(format!("cannot load run details: {e}")))?;
+
+        let verdict = details.review_verdict.or_else(|| {
+            details
+                .report_text
+                .as_deref()
+                .and_then(parse_review_report_verdict)
+                .map(str::to_owned)
+        });
+        let redact_opt =
+            |text: Option<String>| text.map(|t| redact_run_text(&t, &details.turn_tokens));
+        let redacted_report = redact_opt(details.report_text);
+        let (report, report_truncated) = match redacted_report {
+            Some(mut text) => {
+                if text.len() > MAX_RUN_REPORT_BYTES {
+                    let cut = text.floor_char_boundary(MAX_RUN_REPORT_BYTES);
+                    text.truncate(cut);
+                    (Some(text), true)
+                } else {
+                    (Some(text), false)
+                }
+            }
+            None => (None, false),
+        };
+
+        Ok(RunReportView {
+            run_id: run.id,
+            ticket_id: run.ticket_id,
+            status: run.status,
+            review_only: details.review_only,
+            current_attempt: run.current_attempt,
+            attempt_status: details.attempt_status,
+            end_reason: details.end_reason,
+            detail: redact_opt(run.detail),
+            blocked_reason: redact_opt(evidence.blocked_reason),
+            result_sha: run.result_sha,
+            observed_sha: run.observed_sha,
+            report,
+            report_truncated,
+            verdict,
+            worker_claim: redact_opt(evidence.worker_claim),
+        })
+    }
+}
+
+fn redact_run_text(raw: &str, tokens: &[String]) -> String {
+    let mut sanitized = raw.to_owned();
+    for token in tokens {
+        if !token.is_empty() {
+            sanitized = sanitized.replace(token, "[redacted]");
+        }
+    }
+    let mut bearer_redacted = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(pos) = rest.to_ascii_lowercase().find("bearer ") {
+        bearer_redacted.push_str(&rest[..pos]);
+        bearer_redacted.push_str("Bearer [redacted]");
+        let after = &rest[pos + "bearer ".len()..];
+        let token_len = after
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(after.len());
+        rest = &after[token_len..];
+    }
+    bearer_redacted.push_str(rest);
+    let sanitized = bearer_redacted.replace("PRIVATE KEY-----", "[redacted-key]");
+    crate::evolution::redact_text(&sanitized).0
 }
 
 pub(crate) fn check_review_diff(diff: &str) -> Result<()> {
@@ -293,5 +416,159 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].line, 2);
         assert!(r.search_repo("PRIVATE KEY", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_run_returns_bounded_redacted_report_and_refuses_other_hub_or_repo() {
+        use polyclave_core::mirror::MirrorManager;
+        use polyclave_store::Store;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let repo_a = polyclave_os::canonical_real_path(&repo_a).unwrap();
+        let repo_b = polyclave_os::canonical_real_path(&repo_b).unwrap();
+        let repo_a_str = repo_a.to_string_lossy().into_owned();
+        let repo_b_str = repo_b.to_string_lossy().into_owned();
+
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let mirror = Arc::new(MirrorManager::new(dir.path()).unwrap());
+        let runs = RunManager::new(store.clone(), mirror);
+
+        let long_prefix = "x".repeat(MAX_RUN_REPORT_BYTES + 200);
+        let sk_secret = format!("sk-{}", "x".repeat(24));
+        let auth_header = format!("Authorization: {} {}", "Bearer", "x".repeat(24));
+        let pem_header = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let full_report = format!(
+            "{long_prefix}\n{auth_header}\ntok=turn-tok-1\n{sk_secret}\n{pem_header}\nVERDICT: APPROVE WITH NITS\n1. Minor doc nit"
+        );
+        let repo_c = dir.path().join("repo-c");
+        fs::create_dir_all(&repo_c).unwrap();
+        let repo_c = polyclave_os::canonical_real_path(&repo_c).unwrap();
+        let repo_c_str = repo_c.to_string_lossy().into_owned();
+        store
+            .write({
+                let repo_a_str = repo_a_str.clone();
+                let repo_b_str = repo_b_str.clone();
+                let repo_c_str = repo_c_str.clone();
+                let full_report = full_report.clone();
+                move |db| {
+                    db.execute_batch(
+                        "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                         VALUES('p','Test','codex_cli','[]','now');",
+                    )?;
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('hub-a','Hub A','hub',?1,'p','default','now'),
+                               ('hub-a2','Hub A2','hub',?3,'p','default','now'),
+                               ('hub-b','Hub B','hub',?2,'p','default','now'),
+                               ('w-1','W1','worker',?1,'p','default','now'),
+                               ('w-2','W2','worker',?1,'p','default','now')",
+                        [&repo_a_str, &repo_b_str, &repo_c_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                         VALUES('t-a','hub-a',?1,'T','{}','explicit_user','active','now','now')",
+                        [&repo_a_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,review_only,status,current_attempt,accepted_attempt_id,result_source,created_at,updated_at)
+                         VALUES('r-rev','t-a','hub-a','w-1','req-1',?1,'codex','review only','/m','main','base',1,'done',1,1,'agent','now','now'),
+                               ('r-blk','t-a','hub-a','w-2','req-2',?1,'codex','do work','/m','main','base',0,'needs_review',1,NULL,NULL,'now','now')",
+                        [&repo_a_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,report_text,review_verdict,status,created_at,ended_at)
+                         VALUES(1,'r-rev',1,'agent/r-rev/a1','/tmp/wt1',?1,'APPROVE WITH NITS','completed','now','now'),
+                               (2,'r-blk',1,'agent/r-blk/a1','/tmp/wt2',NULL,NULL,'interrupted','now','now')",
+                        [full_report],
+                    )?;
+                    db.execute(
+                        "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,end_reason,started_at,ended_at)
+                         VALUES(1,'w-1','r-rev',1,'start','completed','authorized','h','b','turn-tok-1','exit','now','now'),
+                               (2,'w-2','r-blk',2,'start','completed','authorized','h','b','turn-tok-2','exit','now','now')",
+                        [],
+                    )?;
+                    let blocked_payload =
+                        format!("{{\"reason\":\"blocked by {} secret-blk\"}}", "Bearer");
+                    db.execute(
+                        "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,error,created_at)
+                         VALUES('r-blk',2,2,0,?1,'blocked','now')",
+                        [blocked_payload],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let scope_a = RepoScope::from_registered(&repo_a).unwrap();
+        let scope_b = RepoScope::from_registered(&repo_b).unwrap();
+
+        // Missing run, cross-repo, and cross-hub are refused with clear reasons.
+        assert!(scope_a
+            .get_run(&runs, "hub-a", "hub", "missing")
+            .unwrap_err()
+            .to_string()
+            .contains("not found"));
+        assert!(scope_b
+            .get_run(&runs, "hub-b", "hub", "r-rev")
+            .unwrap_err()
+            .to_string()
+            .contains("different repository"));
+        assert!(scope_a
+            .get_run(&runs, "hub-a2", "hub", "r-rev")
+            .unwrap_err()
+            .to_string()
+            .contains("different hub session"));
+
+        // Owning Hub sees bounded, redacted report and full verdict.
+        let view = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
+        assert_eq!(view.status, RunStatus::Done);
+        assert!(view.review_only);
+        assert_eq!(view.current_attempt, 1);
+        assert_eq!(view.attempt_status, Some(AttemptStatus::Completed));
+        assert_eq!(view.end_reason, Some(EndReason::Exit));
+        assert_eq!(view.verdict.as_deref(), Some("APPROVE WITH NITS"));
+        assert!(view.report_truncated);
+        assert!(view.report.as_ref().unwrap().len() <= MAX_RUN_REPORT_BYTES);
+        assert_eq!(view.ticket_id, "t-a");
+        assert_eq!(view.result_sha, None);
+
+        // Short report with secrets verifies redaction directly.
+        let short_sk = format!("sk-{}", "s".repeat(24));
+        let short_bearer = format!("{} my-jwt", "Bearer");
+        let short_pem = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let short_report = format!(
+            "{short_bearer} tok=turn-tok-1 {short_sk} {short_pem}\nVERDICT: APPROVE\n1. Verified callers"
+        );
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE attempts SET report_text=?1, review_verdict=NULL WHERE id=1",
+                    [short_report],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let clean = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
+        let text = clean.report.as_deref().unwrap();
+        assert!(!clean.report_truncated);
+        assert_eq!(clean.verdict.as_deref(), Some("APPROVE"));
+        assert!(!text.contains("my-jwt"), "{text}");
+        assert!(!text.contains("turn-tok-1"), "{text}");
+        assert!(!text.contains(&short_sk), "{text}");
+        assert!(!text.contains("PRIVATE KEY-----"), "{text}");
+        assert!(text.contains("Bearer [redacted]"), "{text}");
+
+        // Blocked non-review run exposes blocked_reason (also redacted) and end_reason.
+        let blk = scope_a.get_run(&runs, "hub-a", "hub", "r-blk").unwrap();
+        assert_eq!(blk.status, RunStatus::NeedsReview);
+        assert_eq!(blk.end_reason, Some(EndReason::Exit));
+        let blocked = blk.blocked_reason.as_deref().unwrap();
+        assert!(!blocked.contains("secret-blk"), "{blocked}");
+        assert!(blocked.contains("Bearer [redacted]"), "{blocked}");
     }
 }

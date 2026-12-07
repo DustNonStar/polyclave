@@ -24,6 +24,7 @@ pub const HUB_TOOLS: &[&str] = &[
     "read_repo_file",
     "search_repo",
     "get_run_diff",
+    "get_run",
     "list_branches",
     "branch_commits",
     "read_branch_file",

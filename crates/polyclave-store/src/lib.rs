@@ -20,6 +20,7 @@ pub mod stage3;
 pub mod stage4;
 mod writer;
 
+pub use attempts::{parse_review_report_verdict, RunReportDetails};
 pub use memory::{CandidateMemory, Curator, MemoryAction, MemoryFilter};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};

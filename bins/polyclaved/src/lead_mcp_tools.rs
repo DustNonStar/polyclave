@@ -155,7 +155,8 @@ pub(crate) fn lead_tool_list() -> Value {
                     "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
                     "repo_cwd": { "type": "string" },
                     "base_branch": { "type": "string" },
-                    "instructions": { "type": "string" }
+                    "instructions": { "type": "string" },
+                    "review_only": { "type": "boolean", "description": "Mark this Run review-only so it can submit a report without a commit." }
                 }
             }
         },
@@ -594,6 +595,12 @@ fn tool_dispatch_run(
     }
     if let Some(effort) = optional_enum(args, "reasoning_effort", ALLOWED_EFFORTS)? {
         body["reasoning_effort"] = json!(effort);
+    }
+    if let Some(v) = args.get("review_only") {
+        let b = v
+            .as_bool()
+            .ok_or_else(|| "review_only must be a boolean".to_owned())?;
+        body["review_only"] = json!(b);
     }
     daemon_request_with_cancel(
         config.port,

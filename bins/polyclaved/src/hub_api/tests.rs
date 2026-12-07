@@ -263,6 +263,77 @@ async fn readonly_branch_tools_explain_unconfigured_github() {
 }
 
 #[tokio::test]
+async fn get_run_refuses_missing_run_id_and_other_project_runs() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let other_repo = dir.path().join("other-repo");
+    std::fs::create_dir_all(&other_repo).unwrap();
+    let other_repo_str = polyclave_os::canonical_real_path(&other_repo)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    hub.store
+        .write({
+            let other_repo_str = other_repo_str.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub-other','Other Hub','hub',?1,'api','m1','now'),
+                           ('w-other','Other Worker','worker',?1,'api','m1','now')",
+                    [&other_repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES('t-other','hub-other',?1,'Other','{}','explicit_user',1,1,'active','now','now')",
+                    [&other_repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES('r-other','t-other','hub-other','w-other','req-other',?1,'codex','review','/m','main','base','done','now','now')",
+                    [&other_repo_str],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let caller = ToolScope::new(1, "hub", "hub", repo.to_str().unwrap());
+    for bad in [json!({}), json!({"run_id": ""}), json!({"run_id": "   "})] {
+        assert!(
+            hub.call_tool(&caller, "get_run", bad.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("run_id is required"),
+            "{bad}"
+        );
+    }
+    assert!(hub
+        .call_tool(&caller, "get_run", json!({"run_id": "r-missing"}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("run not found"));
+    assert!(hub
+        .call_tool(&caller, "get_run", json!({"run_id": "r-other"}))
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("different repository"));
+    assert!(hub
+        .call_tool(
+            &caller,
+            "get_run",
+            json!({"run_id": "r-other", "repo_cwd": other_repo_str}),
+        )
+        .await
+        .is_err());
+
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn local_run_branch_and_mirror_include_exact_host_check() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, sha) = setup_git_run_fixture(dir.path(), &hub);
@@ -3056,6 +3127,7 @@ async fn pr_gate_revision_turns_a_verified_run_into_a_new_attempt_with_its_own_r
             instructions: "Fixture: first delivery".into(),
             base_branch: "main".into(),
             ticket_id: Some(ticket.id.clone()),
+            review_only: false,
         })
         .unwrap();
     let run_id = run.id.clone();
@@ -6590,6 +6662,7 @@ fn cli_hub_model_surface_matches_declared_tools_and_noninteractive_permissions()
         "branch_commits",
         "read_branch_file",
         "branch_ci_runs",
+        "get_run",
     ] {
         assert!(hub_declared.contains(name), "missing {name}");
     }
@@ -6930,6 +7003,7 @@ async fn hub_close_cancels_active_workers_and_waits_for_settlement() {
             instructions: "block on barrier".into(),
             request_id: "close-wait-1".into(),
             ticket_id: Some(ticket.id),
+            review_only: false,
         })
         .unwrap();
 
@@ -8118,6 +8192,7 @@ async fn completion_sink_offers_gate_once_per_settled_run() {
             instructions: "Fixture: first delivery".into(),
             base_branch: "main".into(),
             ticket_id: Some(ticket.id.clone()),
+            review_only: false,
         })
         .unwrap();
     let run_id = run.id.clone();
@@ -8330,5 +8405,263 @@ async fn lead_mcp_request_updates_turn_last_mcp_activity() {
         "second MCP request must move last_hub_mcp_activity forward"
     );
 
+    hub.close().await;
+}
+
+/// Real-path acceptance (Job A Task A2):
+/// 1. A non-dsh fake Hub CLI dispatches a review-only Run via `dispatch_task`.
+/// 2. The supervised Worker (`polyclave-fake-agent`) makes no commit and calls
+///    `submit_result` without a SHA, submitting a report ending in
+///    `VERDICT: APPROVE WITH NITS`.
+/// 3. The Hub reads that Run via the new read-only `get_run` tool through `/mcp`
+///    and observes `status == "done"`, the report text, and verdict
+///    `APPROVE WITH NITS`.
+#[cfg(unix)]
+#[tokio::test]
+async fn review_only_run_dispatches_submits_report_and_hub_reads_via_get_run() {
+    use polyclave_hub::cli_provider::{CliHubProvider, SupervisedCli};
+    use std::future::IntoFuture;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let (dir, hub, repo_str, worker_server) = worker_hub().await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
+    for name in ["scratch", "home", "tmp"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+    }
+    hub.store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('api','API','openai_compat','[]','now')",
+                [],
+            )?;
+            db.execute(
+                "UPDATE sessions SET profile_id='api', provider_model='default' WHERE id='hub'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let msg = hub
+        .store
+        .hub_enqueue("hub", "review-dispatch-1", "dispatch review only")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "Review-only run",
+            json!({
+                "goal": "review README.md without editing files",
+                "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"],
+                "acceptance_criteria": ["report submitted"]
+            }),
+            4,
+        )
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let mcp_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/mcp", axum::routing::post(super::http::mcp))
+                .with_state(hub.clone()),
+        )
+        .into_future(),
+    );
+
+    let cli = dir.path().join("fake-claude-review-hub");
+    std::fs::write(
+        &cli,
+        format!(
+            r##"#!/usr/bin/env python3
+import json, sys, urllib.request
+args = sys.argv[1:]
+config = json.load(open(args[args.index('--mcp-config') + 1]))['mcpServers']['host']
+allowed = args[args.index('--allowedTools') + 1].split(',')
+assert 'mcp__host__dispatch_task' in allowed, allowed
+assert 'mcp__host__get_run' in allowed, allowed
+prompt = sys.stdin.read()
+
+def call_tool(name, arguments):
+    data = json.dumps({{'jsonrpc':'2.0','id':1,'method':'tools/call','params':{{'name':name,'arguments':arguments}}}}).encode()
+    req = urllib.request.Request(config['url'], data=data, headers={{**config['headers'], 'Content-Type':'application/json'}})
+    res = json.load(urllib.request.urlopen(req))['result']
+    assert res['isError'] is False, res
+    return json.loads(res['content'][0]['text'])
+
+if 'PHASE:GET_RUN:' in prompt:
+    run_id = prompt.split('PHASE:GET_RUN:', 1)[1].strip().splitlines()[0].strip()
+    out = call_tool('get_run', {{'run_id': run_id}})
+else:
+    out = call_tool('dispatch_task', {{
+        'ticket_id': {ticket_id},
+        'hub_session_id': 'hub',
+        'request_id': 'rev-only-accept-1',
+        'vendor': 'codex',
+        'repo_cwd': {repo_cwd},
+        'base_branch': 'main',
+        'review_only': True,
+        'instructions': 'Review only, do not change files\nFixture: review only report\nFixture report: Callers verified at call sites; minor doc nit.\\nVERDICT: APPROVE WITH NITS'
+    }})
+
+print(json.dumps({{'type':'system','subtype':'init','session_id':'fixture-hub'}}), flush=True)
+print(json.dumps({{'type':'assistant','message':{{'content':[{{'type':'text','text':json.dumps(out)}}]}}}}), flush=True)
+print(json.dumps({{'type':'result','is_error':False}}), flush=True)
+"##,
+            ticket_id = serde_json::to_string(&ticket.id).unwrap(),
+            repo_cwd = serde_json::to_string(&repo_str).unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            "polyclaved",
+            "--bin",
+            "polyclaved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let supervisor = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|v| {
+            (v["reason"] == "compiler-artifact" && v["target"]["name"] == "polyclaved")
+                .then(|| v["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .unwrap();
+
+    let make_provider = || {
+        CliHubProvider::new(
+            hub.store.clone(),
+            Arc::new(SupervisedCli {
+                store: hub.store.clone(),
+                vendor: Vendor::Claude,
+                supervisor: supervisor.clone(),
+                executable: cli.clone(),
+                home: dir.path().join("home"),
+                scratch: dir.path().join("scratch"),
+                tmp: dir.path().join("tmp"),
+                mcp_url: mcp_url.clone(),
+                manager: false,
+                stop: Arc::new(AtomicBool::new(false)),
+            }),
+        )
+    };
+
+    // Turn 1: Hub dispatches the review-only Run via `dispatch_task`.
+    let claim1 = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let provider1 = make_provider();
+    let (tx1, _) = broadcast::channel(16);
+    let reply1 = tokio::task::spawn_blocking(move || provider1.reply(claim1, "system", &[], tx1))
+        .await
+        .unwrap()
+        .unwrap();
+    let dispatched: Value = serde_json::from_str(&reply1.text).unwrap();
+    let run_id = dispatched["id"].as_str().unwrap().to_owned();
+
+    // Wait for the Worker Run to settle off the single-threaded Tokio executor
+    // so `worker_server` can accept and handle `submit_result`, claim the
+    // worker_receipt idempotently so `track()` cannot kick later, and drain
+    // any already-started Hub drain.
+    let runner = hub.runner.clone();
+    assert!(tokio::task::spawn_blocking(move || {
+        runner.wait_idle(std::time::Duration::from_secs(60))
+    })
+    .await
+    .unwrap());
+    let claimed_here = hub.triage.worker_receipt(&run_id).unwrap().is_some();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let drained = hub.lifecycle.drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            let active = hub.lifecycle.sessions.lock().unwrap().contains_key("hub");
+            let track_pending = !claimed_here && !hub.store.hub_idle_sessions().unwrap().is_empty();
+            if !active && !track_pending {
+                break;
+            }
+            if active {
+                drained.await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Turn 2: Hub inspects the Run through the new `get_run` tool over `/mcp`.
+    hub.store
+        .hub_enqueue("hub", "review-get-1", &format!("PHASE:GET_RUN:{run_id}"))
+        .unwrap();
+    let claim2 = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let provider2 = make_provider();
+    let (tx2, _) = broadcast::channel(16);
+    let reply2 = tokio::task::spawn_blocking(move || provider2.reply(claim2, "system", &[], tx2))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let run_view: Value = serde_json::from_str(&reply2.text).unwrap();
+    assert_eq!(run_view["run_id"], run_id);
+    assert_eq!(run_view["ticket_id"], ticket.id);
+    assert_eq!(run_view["status"], "done", "{run_view}");
+    assert_eq!(run_view["review_only"], true);
+    assert_eq!(run_view["current_attempt"], 1);
+    assert_eq!(run_view["attempt_status"], "completed");
+    assert_eq!(run_view["end_reason"], "exit");
+    assert!(run_view["result_sha"].is_null());
+    assert!(run_view["observed_sha"].is_null());
+    assert_eq!(run_view["report_truncated"], false);
+    assert_eq!(
+        run_view["report"],
+        "Callers verified at call sites; minor doc nit.\nVERDICT: APPROVE WITH NITS"
+    );
+    assert_eq!(run_view["verdict"], "APPROVE WITH NITS");
+
+    // Confirm no commit or result branch was created in the repo.
+    let has_branch = std::process::Command::new("git")
+        .current_dir(&repo_str)
+        .args(["rev-parse", "--verify", &format!("polyclave/{run_id}")])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(
+        !has_branch,
+        "review-only run must not create a commit branch"
+    );
+
+    mcp_server.abort();
+    worker_server.abort();
     hub.close().await;
 }

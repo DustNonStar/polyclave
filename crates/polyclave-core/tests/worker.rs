@@ -1170,6 +1170,7 @@ fn run_reasoning_effort_persists_across_reopen_and_revision_reuses_worker_sessio
         instructions: "do work".into(),
         base_branch: "main".into(),
         ticket_id: None,
+        review_only: false,
     };
     let (run, created) = manager.accept(req.clone()).unwrap();
     assert!(created);

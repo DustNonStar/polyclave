@@ -76,6 +76,7 @@ pub fn repository() -> (tempfile::TempDir, RunManager, RunRequest) {
         instructions: "change worktree".into(),
         base_branch: "main".into(),
         ticket_id: None,
+        review_only: false,
     };
     (tmp, rm, request)
 }

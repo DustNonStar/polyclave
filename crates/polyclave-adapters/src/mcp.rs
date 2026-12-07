@@ -31,6 +31,7 @@ struct ActiveTurn {
     id: i64,
     mode: String,
     can_stage: bool,
+    review_only: bool,
     attempt: Option<AttemptScope>,
 }
 
@@ -124,10 +125,12 @@ impl Mcp {
                 json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":"polyclave-host","version":"0.1.0"}})
             }
             "ping" => json!({}),
-            "tools/list" => json!({"tools":definitions(turn.mode == "consult", turn.can_stage)}),
+            "tools/list" => {
+                json!({"tools":definitions(turn.mode == "consult", turn.can_stage, turn.review_only)})
+            }
             "tools/call" => {
                 let name = request["params"]["name"].as_str().unwrap_or_default();
-                if !definitions(turn.mode == "consult", turn.can_stage)
+                if !definitions(turn.mode == "consult", turn.can_stage, turn.review_only)
                     .iter()
                     .any(|t| t["name"] == name)
                 {
@@ -207,13 +210,44 @@ impl Mcp {
                         true,
                     ));
                 }
-                if data.sha.len() != 40
-                    || !data
-                        .sha
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                {
-                    return Ok(tool_text("Rejected: invalid commit id", true));
+                let sha = data
+                    .sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let report = match data.report.as_deref() {
+                    None => None,
+                    Some(raw) if raw.trim().is_empty() => None,
+                    Some(raw) => Some(safe_text(raw.to_owned(), token, 128 * 1024)?),
+                };
+                if turn.review_only {
+                    if sha.is_some() {
+                        return Ok(tool_text(
+                            "Rejected: review-only Runs cannot submit a commit; omit sha and provide report",
+                            true,
+                        ));
+                    }
+                    if report.is_none() {
+                        return Ok(tool_text(
+                            "Rejected: review-only Runs must submit a non-empty report",
+                            true,
+                        ));
+                    }
+                } else {
+                    let Some(ref sha_val) = sha else {
+                        return Ok(tool_text(
+                            "Rejected: commit SHA is required for non-review Runs",
+                            true,
+                        ));
+                    };
+                    if sha_val.len() != 40
+                        || !sha_val
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                    {
+                        return Ok(tool_text("Rejected: invalid commit id", true));
+                    }
                 }
                 let claim = match claim_notes(&data, token) {
                     Ok(claim) => claim,
@@ -229,36 +263,58 @@ impl Mcp {
                         different_receipt()
                     });
                 }
-                let valid = self.tools.verified_tip(attempt, &data.sha);
-                if self.auth(token)? != Some(turn.clone()) {
-                    return Err(CallError::Expired);
-                }
-                if !valid? {
-                    return Ok(tool_text(
-                        "Rejected: commit does not match the verified mirror tip",
-                        true,
-                    ));
+                if let Some(ref sha_val) = sha {
+                    let valid = self.tools.verified_tip(attempt, sha_val);
+                    if self.auth(token)? != Some(turn.clone()) {
+                        return Err(CallError::Expired);
+                    }
+                    if !valid? {
+                        return Ok(tool_text(
+                            "Rejected: commit does not match the verified mirror tip",
+                            true,
+                        ));
+                    }
                 }
                 // The claim is recorded for the submitted SHA only, labelled as
                 // the Worker's own statement.
-                let claim_row = claim.tests.map(|summary| {
-                    (
-                        data.run_id.clone(),
-                        data.sha.clone(),
-                        claim.status.unwrap_or(polyclave_proto::TestStatus::Pending),
-                        summary,
-                    )
+                let claim_row = sha.as_ref().and_then(|sha_val| {
+                    claim.tests.map(|summary| {
+                        (
+                            data.run_id.clone(),
+                            sha_val.clone(),
+                            claim.status.unwrap_or(polyclave_proto::TestStatus::Pending),
+                            summary,
+                        )
+                    })
                 });
+                let verdict = report
+                    .as_deref()
+                    .and_then(polyclave_store::parse_review_report_verdict)
+                    .map(str::to_owned);
                 let (id, token, host) = (attempt.id, token.to_owned(), self.host_id.clone());
-                let outcome=self.store.write(move |db| {
-                    if active(db,&token,&host)? != Some(turn.clone()) {return Ok(None);}
-                    if let Some(previous)=receipt(db,id)? {return Ok(Some(if previous.same_receipt(&data) {
-                        // A resend that only rewords its notes does not replace the
-                        // first receipt, so the same claim is kept once.
-                        return Ok(Some(1));
-                    } else {2}));}
-                    db.execute("INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES(?1,?2,?3,1,?4,?5)",
-                        params![data.run_id,id,turn.id,serde_json::to_string(&data)?,now(db)?])?;
+                let outcome = self.store.write(move |db| {
+                    if active(db, &token, &host)? != Some(turn.clone()) {
+                        return Ok(None);
+                    }
+                    if let Some(previous) = receipt(db, id)? {
+                        return Ok(Some(if previous.same_receipt(&data) {
+                            // A resend that only rewords its notes does not replace the
+                            // first receipt, so the same claim is kept once.
+                            return Ok(Some(1));
+                        } else {
+                            2
+                        }));
+                    }
+                    db.execute(
+                        "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES(?1,?2,?3,1,?4,?5)",
+                        params![data.run_id, id, turn.id, serde_json::to_string(&data)?, now(db)?],
+                    )?;
+                    if report.is_some() || verdict.is_some() {
+                        db.execute(
+                            "UPDATE attempts SET report_text=?2, review_verdict=?3 WHERE id=?1",
+                            params![id, report, verdict],
+                        )?;
+                    }
                     if let Some((run, sha, status, summary)) = claim_row {
                         polyclave_store::record_test_result(
                             db,
@@ -463,7 +519,7 @@ pub fn memory_tool_result(
 
 fn active(db: &Connection, token: &str, host: &str) -> Result<Option<ActiveTurn>> {
     Ok(db.query_row(
-        "SELECT t.id,t.mode,a.id,r.id,r.repo_cwd,a.branch,r.mirror_remote,r.base_sha,a.attempt_no,r.vendor
+        "SELECT t.id,t.mode,a.id,r.id,r.repo_cwd,a.branch,r.mirror_remote,r.base_sha,a.attempt_no,r.vendor,COALESCE(r.review_only,0)
          FROM turns t LEFT JOIN runs r ON r.id=t.run_id LEFT JOIN attempts a ON a.id=t.attempt_id AND a.run_id=r.id
          WHERE t.mcp_token=?1 AND t.host_instance_id=?2 AND t.status='running' AND t.phase='authorized' AND t.mcp_revoked=0
            AND (t.run_id IS NULL OR (a.attempt_no=r.current_attempt AND a.status NOT IN ('superseded','cancelled')
@@ -471,18 +527,20 @@ fn active(db: &Connection, token: &str, host: &str) -> Result<Option<ActiveTurn>
         [token,host], |r| {
             let mode: String = r.get(1)?;
             let vendor: Option<String> = r.get(9)?;
-            let can_stage = vendor
-                .as_deref()
-                .and_then(|v| polyclave_store::decode_enum::<polyclave_proto::Vendor>(v).ok())
-                .is_some_and(|v| {
-                    crate::vendor_capabilities(v).uses_host_staging
-                        && matches!(mode.as_str(), "start" | "retry" | "correction" | "worker_chat")
-                });
+            let review_only: bool = r.get::<_, Option<bool>>(10)?.unwrap_or(false);
+            let can_stage = !review_only
+                && vendor
+                    .as_deref()
+                    .and_then(|v| polyclave_store::decode_enum::<polyclave_proto::Vendor>(v).ok())
+                    .is_some_and(|v| {
+                        crate::vendor_capabilities(v).uses_host_staging
+                            && matches!(mode.as_str(), "start" | "retry" | "correction" | "worker_chat")
+                    });
             let attempt=match r.get::<_,Option<i64>>(2)? {
                 Some(id)=>Some(AttemptScope{id,run:r.get(3)?,repo:r.get(4)?,branch:r.get(5)?,mirror:r.get(6)?,base:r.get(7)?,number:r.get(8)?}),
                 None=>None,
             };
-            Ok(ActiveTurn{id:r.get(0)?,mode,attempt,can_stage})
+            Ok(ActiveTurn{id:r.get(0)?,mode,attempt,can_stage,review_only})
         }
     ).optional()?)
 }
@@ -543,7 +601,8 @@ struct Blocked {
 struct Submit {
     run_id: String,
     branch: String,
-    sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha: Option<String>,
     /// The Worker's own test summary. Never a host check; stored labelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tests: Option<String>,
@@ -554,6 +613,9 @@ struct Submit {
     not_done: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     complete: Option<bool>,
+    /// Final report text (required for review-only submissions with no commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<String>,
 }
 
 impl Submit {
@@ -561,7 +623,15 @@ impl Submit {
     /// the Worker's notes: a resend that words them differently is still the same
     /// receipt, so the first accepted receipt stays authoritative.
     fn same_receipt(&self, other: &Self) -> bool {
-        self.run_id == other.run_id && self.branch == other.branch && self.sha == other.sha
+        fn norm_sha(s: Option<&str>) -> Option<&str> {
+            s.map(str::trim).filter(|v| !v.is_empty())
+        }
+        let a_sha = norm_sha(self.sha.as_deref());
+        let b_sha = norm_sha(other.sha.as_deref());
+        self.run_id == other.run_id
+            && self.branch == other.branch
+            && a_sha == b_sha
+            && (a_sha.is_some() || self.report == other.report)
     }
 }
 /// The Worker's optional notes, validated. `None` means "not sent".
@@ -621,7 +691,7 @@ struct Proposal {
     tags: Vec<String>,
 }
 
-fn definitions(read_only: bool, can_stage: bool) -> Vec<Value> {
+fn definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value> {
     let str_type = json!({"type":"string"});
     let mut result = vec![];
     let mut tool = |name, description, p: Value, required: Value| {
@@ -648,13 +718,24 @@ fn definitions(read_only: bool, can_stage: bool) -> Vec<Value> {
                 json!(["message"]),
             );
         }
+        let (submit_desc, submit_required) = if review_only {
+            (
+                "Submit a review report without a commit for host verification",
+                json!(["run_id", "branch", "report"]),
+            )
+        } else {
+            (
+                "Submit a pushed commit for host verification",
+                json!(["run_id", "branch", "sha"]),
+            )
+        };
         tool(
             "submit_result",
-            "Submit a pushed commit for host verification",
-            json!({"run_id":str_type,"branch":str_type,"sha":str_type,
+            submit_desc,
+            json!({"run_id":str_type,"branch":str_type,"sha":str_type,"report":str_type,
                 "tests":str_type,"tests_status":str_type,"not_done":str_type,
                 "complete":{"type":"boolean","description":"false if the requested work is not finished; omit or true when it is"}}),
-            json!(["run_id", "branch", "sha"]),
+            submit_required,
         );
         tool(
             "report_blocked",
@@ -727,5 +808,239 @@ async fn handle(State(mcp): State<Mcp>, req: Request<Body>) -> Response {
     match tokio::task::spawn_blocking(move || mcp.dispatch(request, &token)).await {
         Ok(response) => response,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    const WORKER: &str = "fixture-active";
+
+    struct DummyHost;
+    impl HostTools for DummyHost {
+        fn verified_tip(&self, _attempt: &AttemptScope, sha: &str) -> Result<bool> {
+            Ok(sha == "a".repeat(40))
+        }
+        fn consult_read_only(&self, attempt: &AttemptScope, q: &str) -> Result<String> {
+            Ok(format!("{}: {q}", attempt.run))
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, Store, Router) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("temp.sqlite")).unwrap();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "
+                    INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                        VALUES('p','Test','codex_cli','[]','now');
+                    INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                        VALUES('s','Hub','hub','repo','p','test','now'), ('w','Worker','worker','repo','p','test','now');
+                    INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                        VALUES('t','s','repo','Test','{}','explicit_user','active','now','now');
+                    INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                        mirror_remote,base_branch,base_sha,status,current_attempt,created_at,updated_at)
+                        VALUES('run','t','s','w','request','repo','codex','test','host-mirror','main','base','running',1,'now','now');
+                    INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at)
+                        VALUES('run',1,'agent/run/a1','worktree','running','now');
+                    INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                        VALUES(1,'w','run',1,'start','running','authorized','host','boot','fixture-active','now');
+                    ",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let app = Mcp::new(store.clone(), "host", Arc::new(DummyHost)).router();
+        (dir, store, app)
+    }
+
+    async fn rpc(app: Router, token: &str, method: &str, args: Value) -> (StatusCode, Value) {
+        let request = Request::post("/mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":args}).to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        (
+            response.status(),
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                .unwrap_or(Value::Null),
+        )
+    }
+
+    async fn call(app: Router, token: &str, name: &str, args: Value) -> (StatusCode, Value) {
+        rpc(
+            app,
+            token,
+            "tools/call",
+            json!({"name":name,"arguments":args}),
+        )
+        .await
+    }
+
+    fn accepted(store: &Store) -> i64 {
+        store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT count(*) FROM results WHERE accepted=1", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn non_review_run_without_commit_is_still_refused() {
+        let (_dir, store, app) = fixture();
+        for missing_sha in [
+            json!({"run_id":"run","branch":"agent/run/a1","complete":true,"report":"VERDICT: APPROVE"}),
+            json!({"run_id":"run","branch":"agent/run/a1","sha":"","complete":true,"report":"VERDICT: APPROVE"}),
+        ] {
+            let (status, body) = call(app.clone(), WORKER, "submit_result", missing_sha).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["result"]["isError"], true, "{body}");
+            assert!(
+                body["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("commit SHA is required"),
+                "{body}"
+            );
+        }
+        assert_eq!(accepted(&store), 0);
+    }
+
+    #[tokio::test]
+    async fn review_only_run_accepts_report_without_commit_and_stores_verdict() {
+        let (_dir, store, app) = fixture();
+        store
+            .write(|db| {
+                db.execute("UPDATE runs SET review_only=1 WHERE id='run'", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (status, listed) = rpc(app.clone(), WORKER, "tools/list", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|t| t["name"] == "commit_and_stage"));
+        let submit_tool = tools.iter().find(|t| t["name"] == "submit_result").unwrap();
+        let required: Vec<&str> = submit_tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(required, vec!["run_id", "branch", "report"]);
+
+        // Submitting a commit SHA or empty report on a review-only Run is refused.
+        let (_, with_sha) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","sha":"a".repeat(40),"report":"VERDICT: APPROVE"}),
+        )
+        .await;
+        assert_eq!(with_sha["result"]["isError"], true, "{with_sha}");
+
+        let (_, empty_report) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","report":"   "}),
+        )
+        .await;
+        assert_eq!(empty_report["result"]["isError"], true, "{empty_report}");
+
+        let (_, leaked_token) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","report":format!("leak {WORKER}\nVERDICT: APPROVE")}),
+        )
+        .await;
+        assert_eq!(leaked_token["error"]["code"], -32602, "{leaked_token}");
+        assert_eq!(accepted(&store), 0);
+
+        // Submitting a valid report without a commit succeeds and stores report + parsed verdict.
+        let report = "Checked callers and frequency.\nVERDICT: APPROVE WITH NITS";
+        let (status, ok_body) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","complete":true,"report":report}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ok_body["result"]["isError"], false, "{ok_body}");
+        assert_eq!(accepted(&store), 1);
+
+        let (stored_report, stored_verdict): (Option<String>, Option<String>) = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT report_text, review_verdict FROM attempts WHERE id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored_report.as_deref(), Some(report));
+        assert_eq!(stored_verdict.as_deref(), Some("APPROVE WITH NITS"));
+
+        // Idempotent resend with identical report succeeds; conflicting report is rejected.
+        let (_, resend) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","complete":true,"report":report}),
+        )
+        .await;
+        assert_eq!(resend["result"]["content"][0]["text"], "Already accepted.");
+        let (_, conflict) = call(
+            app,
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","complete":true,"report":"Different\nVERDICT: REQUEST CHANGES"}),
+        )
+        .await;
+        assert_eq!(conflict["result"]["isError"], true, "{conflict}");
+    }
+
+    #[tokio::test]
+    async fn review_only_submit_result_parses_last_verdict_before_findings() {
+        let (_dir, store, app) = fixture();
+        store
+            .write(|db| {
+                db.execute("UPDATE runs SET review_only=1 WHERE id='run'", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let report = "VERDICT: APPROVE\nSummary\nVERDICT: REQUEST CHANGES\n\n1. Missing caller check\n2. Fix edge case";
+        let (status, ok_body) = call(
+            app,
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","complete":true,"report":report}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ok_body["result"]["isError"], false, "{ok_body}");
+
+        let stored_verdict: Option<String> = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT review_verdict FROM attempts WHERE id=1", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(stored_verdict.as_deref(), Some("REQUEST CHANGES"));
     }
 }

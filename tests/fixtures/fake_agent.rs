@@ -93,6 +93,25 @@ fn worker(args: &[OsString]) -> i32 {
         .find_map(|s| s.strip_prefix("mcp_servers.host.url="))
         .unwrap();
     let url: String = serde_json::from_str(raw).unwrap();
+    if input.contains("Fixture: review only report") {
+        let report = field(&input, "Fixture report: ")
+            .map(|s| s.replace("\\n", "\n"))
+            .unwrap_or_else(|| {
+                "Reviewed diff; callers and bounds look sound, one minor nit.\nVERDICT: APPROVE WITH NITS".to_owned()
+            });
+        let receipt = json!({
+            "run_id": run,
+            "branch": branch,
+            "complete": true,
+            "report": report,
+        });
+        let response = rpc(&url, &key, "submit_result", receipt);
+        assert!(
+            matches!(response["result"]["isError"].as_bool(), Some(false)),
+            "{response}"
+        );
+        return 0;
+    }
     if input.contains("Fixture: report blocked") {
         let response = rpc(
             &url,

@@ -543,6 +543,19 @@ impl Hub {
                 let truncated = files.len() == 100 || diff.ends_with("[Diff truncated by host]");
                 Ok(json!({"files":files,"diff":diff,"truncated":truncated}))
             }
+            "get_run" => {
+                let run_id = args["run_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::Refused("run_id is required".into()))?;
+                Ok(json!(scope.get_run(
+                    &self.runs,
+                    session,
+                    &caller.role,
+                    run_id
+                )?))
+            }
             "memory_search" | "memory_brief" => {
                 polyclave_adapters::mcp::memory_tool_result(&self.store, name, repo, args)
                     .map_err(|_| Error::Policy)
@@ -825,6 +838,12 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
             &["run_id"],
         ),
         tool(
+            "get_run",
+            "Read a Run's status, current Attempt status, end reason, report and parsed verdict",
+            json!({"run_id":string}),
+            &["run_id"],
+        ),
+        tool(
             "list_branches",
             "List GitHub branches by prefix",
             json!({"prefix":string}),
@@ -870,7 +889,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                 json!({"ticket_id":string,"message_id":line,"title":string,"mandate":mandate,"max_runs":{"type":"integer","minimum":1,"maximum":polyclave_store::MAX_TICKET_RUNS},
                     "status":{"enum":["active","blocked_on_user","done","cancelled"]}}),&[]),
             tool("dispatch_task","Dispatch only under an approved Ticket",json!({"ticket_id":string,"hub_session_id":string,"request_id":string,"vendor":string,
-                "model":string,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"repo_cwd":string,"base_branch":string,"instructions":string}),&["ticket_id","hub_session_id","request_id","repo_cwd","base_branch","instructions"]),
+                "model":string,"reasoning_effort":{"enum":["low","medium","high","xhigh","max"]},"repo_cwd":string,"base_branch":string,"instructions":string,"review_only":{"type":"boolean"}}),&["ticket_id","hub_session_id","request_id","repo_cwd","base_branch","instructions"]),
             tool("memory_commit","Promote an eligible candidate",json!({"id":string}),&["id"]),
             tool("memory_supersede","Version a verified project rule",json!({"id":string,"prior":string}),&["id","prior"]),
             tool("memory_archive","Archive an eligible rule",json!({"id":string}),&["id"]),

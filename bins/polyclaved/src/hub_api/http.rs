@@ -1994,6 +1994,7 @@ async fn mesh_worker_run(
                 instructions: req.instructions,
                 base_branch,
                 ticket_id: None,
+                review_only: false,
             };
             // At most N Runs from this node may be pending or running here; a resend
             // of an admitted request_id still returns its Run, even at the limit.

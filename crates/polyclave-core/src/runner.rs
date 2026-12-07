@@ -509,7 +509,11 @@ impl TurnRunner {
                 Ok(None) => {
                     work = self.runs.old_work(&work.run.id, work.attempt.id)?;
                     mode = TurnMode::Correction;
-                    prompt = "The host did not see a result. Finish the requested changes, follow the delivery steps above, and submit the exact commit.".into();
+                    prompt = if work.review_only {
+                        "The host did not see a submitted review report. Complete the review without changing files and call submit_result with run_id, branch, complete: true, and report.".into()
+                    } else {
+                        "The host did not see a result. Finish the requested changes, follow the delivery steps above, and submit the exact commit.".into()
+                    };
                     continue;
                 }
                 Err(err) => {
@@ -1108,7 +1112,9 @@ fn worker_effort(vendor: Vendor, effort: Option<ReasoningEffort>) -> Option<Reas
 }
 
 fn worker_instructions(work: &RunWork, prompt: &str) -> String {
-    let delivery = if crate::runs::uses_host_staging(work.run.vendor) {
+    let delivery = if work.review_only {
+        "This is a review-only Run: do not modify or commit files. Call submit_result with run_id, branch, complete: true, and report (including a 'VERDICT: APPROVE', 'VERDICT: APPROVE WITH NITS', or 'VERDICT: REQUEST CHANGES' line). If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
+    } else if crate::runs::uses_host_staging(work.run.vendor) {
         "Use the host commit_and_stage tool with a commit message and optional repository-relative paths within the Ticket scope. Then call submit_result with the SHA it returned. Pass complete: false if you stop before the requested work is finished, and list what remains in not_done. Do not commit or push with shell Git. If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
     } else {
         let refspec = work.id.full_ref();
@@ -1249,6 +1255,7 @@ mod tests {
                 branch: "agent/run-1/a1".into(),
             },
             reasoning_effort: None,
+            review_only: false,
         };
 
         let text = worker_instructions(&work, "do the task");
@@ -1264,6 +1271,12 @@ mod tests {
             text.contains("127.0.0.1") && text.contains("0.0.0.0"),
             "missing loopback-bind instruction in: {text}"
         );
+
+        let mut review_work = work;
+        review_work.review_only = true;
+        let review_text = worker_instructions(&review_work, "review the diff");
+        assert!(review_text.contains("review-only Run"));
+        assert!(review_text.contains("VERDICT: APPROVE"));
     }
 
     #[test]

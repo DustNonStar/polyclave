@@ -129,6 +129,16 @@ pub struct RunRequest {
     pub instructions: String,
     pub base_branch: String,
     pub ticket_id: Option<String>,
+    #[serde(default)]
+    pub review_only: bool,
+}
+
+pub const REVIEW_ONLY_FLAG_REQUIRED: &str = "instructions say review only; pass review_only=true";
+
+/// Returns `true` when task instructions begin with a "Review only" directive.
+pub fn instructions_begin_with_review_only(instructions: &str) -> bool {
+    let lower = instructions.trim_start().to_ascii_lowercase();
+    lower.starts_with("review only") || lower.starts_with("review-only")
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -147,6 +157,7 @@ pub struct RunWork {
     pub id: AttemptGit,
     pub workspace: Workspace,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub review_only: bool,
 }
 
 impl RunManager {
@@ -462,6 +473,10 @@ impl RunManager {
         {
             return Err(Error::Invalid("missing or oversized admission fields"));
         }
+        if !request.review_only && instructions_begin_with_review_only(&request.instructions) {
+            return Err(Error::Refused(REVIEW_ONLY_FLAG_REQUIRED.into()));
+        }
+        let review_only = request.review_only;
         let existing = self.store.read(|db| {
             Ok(db
                 .query_row(
@@ -473,7 +488,12 @@ impl RunManager {
         })?;
         if let Some(id) = existing {
             let saved = self.get(&id)?;
-            let saved_effort = self.store.read(|db| load_run_reasoning_effort(db, &id))?;
+            let (saved_effort, saved_review_only) = self.store.read(|db| {
+                Ok((
+                    load_run_reasoning_effort(db, &id)?,
+                    load_run_review_only(db, &id)?,
+                ))
+            })?;
             let same_repo = Path::new(&saved.repo_cwd) == request.repo_cwd
                 || canonical_real_path(&request.repo_cwd)
                     .is_ok_and(|path| path == Path::new(&saved.repo_cwd));
@@ -481,6 +501,7 @@ impl RunManager {
                 || saved.vendor != request.vendor
                 || saved.model != request.model
                 || saved_effort != request.reasoning_effort
+                || saved_review_only != review_only
                 || saved.instructions != request.instructions
                 || saved.base_branch != request.base_branch
                 || request
@@ -570,10 +591,10 @@ impl RunManager {
                 VALUES(?1,?2,'worker',?3,?4,?5,?6,?7)",
                 params![worker,format!("Worker {id}"),vendor,repo_text,profile,request.model.as_deref().unwrap_or("default"),stamp])?;
             db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,reasoning_effort,instructions,
-                mirror_remote,base_branch,base_sha,status,created_at,updated_at)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'pending',?14,?14)",
+                mirror_remote,base_branch,base_sha,review_only,status,created_at,updated_at)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'pending',?15,?15)",
                 params![id,ticket,request.hub_session_id,worker,request.request_id,repo_text,vendor,
-                        request.model,effort.map(enum_value).transpose()?,request.instructions,path_text(&run_git.mirror)?,request.base_branch,run_git.base,stamp])?;
+                        request.model,effort.map(enum_value).transpose()?,request.instructions,path_text(&run_git.mirror)?,request.base_branch,run_git.base,i32::from(review_only),stamp])?;
             insert_run_origin_snapshot(db,&id,&origin)?;
             if let Some(guard)=&guard { guard.admitted(db,&id)?; }
             change(db,ChangeTopic::Ticket,&ticket,&ticket_state(db,&ticket)?)?;
@@ -614,7 +635,12 @@ impl RunManager {
         if occupied {
             return Err(Error::BusyError);
         }
-        let reasoning_effort = self.store.read(|db| load_run_reasoning_effort(db, id))?;
+        let (reasoning_effort, review_only) = self.store.read(|db| {
+            Ok((
+                load_run_reasoning_effort(db, id)?,
+                load_run_review_only(db, id)?,
+            ))
+        })?;
         let previous = self.store.read(|db| current_attempt(db, &run))?;
         let new = match mode {
             TurnMode::Start if run.status == RunStatus::Pending && previous.is_none() => true,
@@ -687,6 +713,7 @@ impl RunManager {
                 id: git,
                 workspace,
                 reasoning_effort,
+                review_only,
             });
         }
         let (attempt, git) = self.create_attempt(&run, previous, None, false, None)?;
@@ -704,6 +731,7 @@ impl RunManager {
             id: git,
             workspace,
             reasoning_effort,
+            review_only,
         })
     }
 
@@ -790,7 +818,12 @@ impl RunManager {
         if occupied {
             return Err(Error::BusyError);
         }
-        let reasoning_effort = self.store.read(|db| load_run_reasoning_effort(db, id))?;
+        let (reasoning_effort, review_only) = self.store.read(|db| {
+            Ok((
+                load_run_reasoning_effort(db, id)?,
+                load_run_review_only(db, id)?,
+            ))
+        })?;
         let previous = self.store.read(|db| current_attempt(db, &run))?;
         let inherit_thread_id = previous.as_ref().and_then(|a| a.agent_thread_id.clone());
         let (attempt, git) = self.create_attempt(
@@ -814,6 +847,7 @@ impl RunManager {
             id: git,
             workspace,
             reasoning_effort,
+            review_only,
         })
     }
 
@@ -1154,15 +1188,87 @@ impl RunManager {
         writer: WriterCheck,
         turn: Option<i64>,
     ) -> Result<Verdict> {
-        let current=self.store.read(|db|Ok(db.query_row(
-            "SELECT json_extract(payload_json,'$.sha'), json_type(payload_json,'$.complete') FROM results WHERE attempt_id=?1 AND accepted=1",[work.attempt.id],|r|Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?))).optional()?))?;
+        let current = self.store.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT json_extract(payload_json,'$.sha'),
+                            json_type(payload_json,'$.complete'),
+                            json_extract(payload_json,'$.report')
+                     FROM results WHERE attempt_id=?1 AND accepted=1",
+                    [work.attempt.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })?;
         let branch = self.git.reconcile(&work.id);
         let safety = writer == WriterCheck::Possible || branch == BranchCheck::Unreadable;
-        let mut verdict = classify_run(
-            writer,
-            current.as_ref().map(|(sha, _)| sha.as_str()),
-            branch,
-        );
+        let mut verdict = if work.review_only {
+            let mut v = Verdict {
+                status: RunStatus::NeedsReview,
+                observed_sha: None,
+                result_sha: None,
+                detail: None,
+            };
+            if branch == BranchCheck::Unreadable {
+                v.status = RunStatus::Interrupted;
+                v.detail = Some("mirror check failed".into());
+                v
+            } else {
+                if let BranchCheck::Present { tip, .. } = &branch {
+                    v.observed_sha = Some(tip.clone());
+                }
+                if writer == WriterCheck::Possible {
+                    v.detail = Some("a writer may still have access to the old Attempt".into());
+                } else {
+                    match (&current, &branch) {
+                        (Some((None, _, Some(report))), BranchCheck::Absent)
+                            if !report.trim().is_empty() =>
+                        {
+                            v.status = RunStatus::Done;
+                        }
+                        (None, BranchCheck::Absent) => {
+                            v.status = RunStatus::Interrupted;
+                            v.detail = Some(crate::classify::RETRYABLE_DETAIL.into());
+                        }
+                        (
+                            _,
+                            BranchCheck::Present {
+                                problem: Some(problem),
+                                ..
+                            },
+                        ) => {
+                            v.detail = Some(problem.clone());
+                        }
+                        (_, BranchCheck::Present { .. }) => {
+                            v.detail =
+                                Some("review-only run pushed unexpected branch commits".into());
+                        }
+                        (Some((Some(_), _, _)), BranchCheck::Absent) => {
+                            v.detail = Some(
+                                "review-only receipt unexpectedly included a commit SHA".into(),
+                            );
+                        }
+                        (Some((None, _, _)), BranchCheck::Absent) => {
+                            v.detail = Some("review-only submission lacked a report".into());
+                        }
+                        (_, BranchCheck::Unreadable) => unreachable!("handled before evaluation"),
+                    }
+                }
+                v
+            }
+        } else {
+            classify_run(
+                writer,
+                current.as_ref().and_then(|(sha, _, _)| sha.as_deref()),
+                branch,
+            )
+        };
         if current.is_none() && !safety {
             let reason = self.store.read(|db| {
                 let turn = match turn {
@@ -1192,7 +1298,7 @@ impl RunManager {
         if verdict.status == RunStatus::Done
             && current
                 .as_ref()
-                .is_some_and(|(_, complete)| complete.as_deref() == Some("false"))
+                .is_some_and(|(_, complete, _)| complete.as_deref() == Some("false"))
         {
             verdict.status = RunStatus::NeedsReview;
             verdict.result_sha = None;
@@ -1203,7 +1309,12 @@ impl RunManager {
 
     pub(crate) fn old_work(&self, id: &str, attempt_id: i64) -> Result<RunWork> {
         let run = self.get(id)?;
-        let reasoning_effort = self.store.read(|db| load_run_reasoning_effort(db, id))?;
+        let (reasoning_effort, review_only) = self.store.read(|db| {
+            Ok((
+                load_run_reasoning_effort(db, id)?,
+                load_run_review_only(db, id)?,
+            ))
+        })?;
         let attempt = self.store.read(|db| load_attempt(db, attempt_id))?;
         if attempt.run_id != run.id {
             return Err(Error::ConflictError);
@@ -1220,6 +1331,7 @@ impl RunManager {
             id: a,
             workspace,
             reasoning_effort,
+            review_only,
         })
     }
 }
@@ -1233,6 +1345,9 @@ impl HostTools for RunManager {
         paths: Option<&[String]>,
     ) -> Result<String> {
         let work = self.old_work(&scope.run, scope.id)?;
+        if work.review_only {
+            return Err(Error::Invalid("review-only Runs cannot commit or stage"));
+        }
         if work.run.current_attempt != scope.number
             || work.attempt.attempt_no != scope.number
             || work.attempt.branch != scope.branch
@@ -1396,6 +1511,17 @@ fn load_run_reasoning_effort(db: &Connection, id: &str) -> Result<Option<Reasoni
         .optional()?
         .flatten();
     Ok(raw.as_deref().map(decode_enum).transpose()?)
+}
+
+fn load_run_review_only(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT COALESCE(review_only,0) FROM runs WHERE id=?1",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 pub(crate) fn load_attempt(db: &Connection, id: i64) -> Result<AttemptDto> {
@@ -1644,6 +1770,7 @@ mod tests {
             instructions: "do".into(),
             base_branch: "main".into(),
             ticket_id: None,
+            review_only: false,
         };
         assert!(low.check_new_dispatch(&request).is_ok());
         let mut new_request = request;
@@ -2038,6 +2165,7 @@ mod tests {
             instructions: "second".into(),
             base_branch: "main".into(),
             ticket_id: Some("t1".into()),
+            review_only: false,
         };
 
         // Refused while correction turn is running on Ticket's Run.
@@ -2157,6 +2285,7 @@ mod tests {
             instructions: "do work".into(),
             base_branch: "main".into(),
             ticket_id: Some("t1".into()),
+            review_only: false,
         };
 
         let (r1, created1) = runs.accept(make_req("req-1")).unwrap();
@@ -2221,6 +2350,7 @@ mod tests {
             instructions: "do work".into(),
             base_branch: "main".into(),
             ticket_id: Some(ticket_id.into()),
+            review_only: false,
         };
 
         // Insert a done Run, a failed Run, and a mesh-admitted pending Run: none count toward local cap.
@@ -2285,5 +2415,151 @@ mod tests {
             runs.accept(make_req("t_one", "one-2")),
             Err(Error::BudgetExceededError)
         ));
+    }
+
+    #[test]
+    fn review_only_flag_and_verdict_allow_report_without_commit_and_refuse_normal_run() {
+        let (dir, store, runs) = test_manager();
+        let repo = init_git_repo(&dir.path().join("repo"));
+        let repo_str = repo.to_string_lossy().into_owned();
+        seed_hub_and_ticket(&store, &repo_str, "t1", 10);
+
+        for directive in [
+            "Review only, do not change files",
+            "  review-only: inspect main",
+        ] {
+            let err = runs
+                .accept(RunRequest {
+                    hub_session_id: "hub".into(),
+                    request_id: "rev-refused".into(),
+                    vendor: Vendor::Codex,
+                    model: None,
+                    reasoning_effort: None,
+                    repo_cwd: repo.clone(),
+                    instructions: directive.into(),
+                    base_branch: "main".into(),
+                    ticket_id: Some("t1".into()),
+                    review_only: false,
+                })
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "instructions say review only; pass review_only=true",
+                "{directive}"
+            );
+        }
+
+        // Explicit `review_only: true` is honoured independent of instruction text.
+        let (rev_run, _) = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "rev-1".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo.clone(),
+                instructions: "inspect main and summarize findings".into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: true,
+            })
+            .unwrap();
+        let work = runs.begin(&rev_run.id, TurnMode::Start).unwrap();
+        assert!(work.review_only);
+        assert!(runs
+            .commit_and_stage(
+                &polyclave_adapters::mcp::AttemptScope {
+                    id: work.attempt.id,
+                    number: work.attempt.attempt_no,
+                    run: work.run.id.clone(),
+                    repo: work.run.repo_cwd.clone(),
+                    branch: work.attempt.branch.clone(),
+                    mirror: String::new(),
+                    base: work.run.base_sha.clone(),
+                },
+                1,
+                "commit",
+                None,
+            )
+            .is_err());
+        store
+            .write({
+                let run_id = work.run.id.clone();
+                let worker_session_id = work.run.worker_session_id.clone();
+                let branch = work.attempt.branch.clone();
+                let attempt_id = work.attempt.id;
+                move |db| {
+                    db.execute(
+                        "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                         VALUES(10,?1,?2,?3,'start','running','authorized','h','b','tok-rev','now')",
+                        params![worker_session_id, run_id, attempt_id],
+                    )?;
+                    db.execute(
+                        "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                         VALUES(?1,?2,10,1,?3,'now')",
+                        params![
+                            run_id,
+                            attempt_id,
+                            json!({"run_id": run_id, "branch": branch, "complete": true, "report": "All good\nVERDICT: APPROVE"}).to_string()
+                        ],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let v = runs
+            .verdict(&work, WriterCheck::Excluded, Some(10))
+            .unwrap();
+        assert_eq!(v.status, RunStatus::Done);
+        assert_eq!(v.result_sha, None);
+        assert_eq!(v.observed_sha, None);
+
+        // A non-review Run with a commitless receipt must NOT become Done, even
+        // if its body mentions "review only" after the opening text.
+        let (norm_run, _) = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "norm-1".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo,
+                instructions: "implement feature\nNote: not review only".into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap();
+        let norm_work = runs.begin(&norm_run.id, TurnMode::Start).unwrap();
+        assert!(!norm_work.review_only);
+        store
+            .write({
+                let run_id = norm_work.run.id.clone();
+                let worker_session_id = norm_work.run.worker_session_id.clone();
+                let branch = norm_work.attempt.branch.clone();
+                let attempt_id = norm_work.attempt.id;
+                move |db| {
+                    db.execute(
+                        "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                         VALUES(11,?1,?2,?3,'start','running','authorized','h','b','tok-norm','now')",
+                        params![worker_session_id, run_id, attempt_id],
+                    )?;
+                    db.execute(
+                        "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                         VALUES(?1,?2,11,1,?3,'now')",
+                        params![
+                            run_id,
+                            attempt_id,
+                            json!({"run_id": run_id, "branch": branch, "complete": true, "report": "No commit"}).to_string()
+                        ],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let v_norm = runs
+            .verdict(&norm_work, WriterCheck::Excluded, Some(11))
+            .unwrap();
+        assert_ne!(v_norm.status, RunStatus::Done);
     }
 }

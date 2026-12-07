@@ -168,6 +168,13 @@ impl Triage {
         Ok((saved.repo, under_mandate(&mandate, instructions)))
     }
     pub fn dispatch(&self, mut request: RunRequest) -> Result<(RunDto, bool)> {
+        if !request.review_only
+            && polyclave_core::runs::instructions_begin_with_review_only(&request.instructions)
+        {
+            return Err(Error::Refused(
+                polyclave_core::runs::REVIEW_ONLY_FLAG_REQUIRED.into(),
+            ));
+        }
         let ticket = request.ticket_id.as_ref().ok_or(Error::Policy)?.clone();
         let repo =
             polyclave_os::canonical_real_path(&request.repo_cwd).map_err(|_| Error::Policy)?;
@@ -195,6 +202,7 @@ impl Triage {
                 let _ = self.store.hub_close_ticket_budget(&ticket);
                 Err(Error::Policy)
             }
+            Err(polyclave_store::Error::Refused(msg)) => Err(Error::Refused(msg)),
             Err(_) => Err(Error::Policy),
         }
     }
@@ -263,6 +271,7 @@ mod tests {
             instructions: "change one file".into(),
             base_branch: "main".into(),
             ticket_id: None,
+            review_only: false,
         };
         (t, store, triage, req)
     }
@@ -375,5 +384,38 @@ mod tests {
             triage.inferred(&saved.repo, "human", true, false).unwrap(),
             InferredAdmission::Eligible
         );
+    }
+
+    #[test]
+    fn dispatch_refuses_review_only_instructions_without_flag_and_honors_flag() {
+        let (_t, s, triage, mut req) = fixture();
+        let id = s.hub_enqueue("hub", "ticket-rev", "review").unwrap().id;
+        let ticket = triage.explicit("hub", id, "review", mandate(), 4).unwrap();
+        req.ticket_id = Some(ticket.id);
+
+        req.instructions = "Review only, inspect main without edits".into();
+        req.review_only = false;
+        let err = triage.dispatch(req.clone()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "instructions say review only; pass review_only=true"
+        );
+        let saved = s
+            .hub_ticket_mandate(req.ticket_id.as_deref().unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(saved.used, 0);
+
+        // Explicit review_only=true succeeds regardless of instruction wording.
+        req.request_id = "dispatch-rev-explicit".into();
+        req.instructions = "Inspect main and summarize findings".into();
+        req.review_only = true;
+        let (run, created) = triage.dispatch(req).unwrap();
+        assert!(created);
+        let work = triage
+            .runs
+            .begin(&run.id, polyclave_proto::TurnMode::Start)
+            .unwrap();
+        assert!(work.review_only);
     }
 }
