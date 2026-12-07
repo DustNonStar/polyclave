@@ -599,3 +599,18 @@ Merged `dot/hub-readonly-tools` @ `e8d005f` into `main` by fast-forward (based o
 - CI on `e8d005f`: check green on macos-latest and windows-latest, privacy-scan green.
 - Follow-up raised by the user: read branches, commits and files from the project's local git first (no network), fall back to GitHub when a branch is not local, and label the source; CI stays on GitHub.
 - Not yet checked live: the trial lead switch (one Hub turn on a non-dsh vendor) is the live check.
+
+## Merge review: hub-local-git (2026-12-07)
+
+Merged `lead/hub-local-git` into `main` by rebase, keeping the lead's commits. `cba0fb0` (CI on `lead/**`) was dropped as a duplicate of `main`'s `53977e1`. This was the first job led on Claude Code / Opus (agy Opus quota ran out mid-job), and the first where the lead had no shell, so the merge reviewer moved the job branch to the Run result `polyclave/r6e009621 @ 951d104` after checking it.
+
+- **Design:** as agreed. The four read tools read local git refs first (`refs/heads`, `refs/remotes`), then the Run mirrors (`agent/*`, `bases/*`), then GitHub. Every result carries `source` and, for git refs, `commit_time`. Only objects and refs are read, with no fetch or write. `GIT_*` is cleared, every git argument starts with a sha, and output is capped. Without GitHub, `branch_ci_runs` answers "no CI" and adds the host check for `polyclave/<runId>` at that exact sha.
+- **Real path:** `non_dsh_hub_turn_reads_local_branch_without_github` drives a non-dsh Hub turn through the real Hub MCP with no GitHub server at all.
+- **One round of fixes:** the review found that the mirror list and the host check compared `runs.repo_cwd` (stored canonical) with the raw caller path. On macOS (`/var` → `/private/var`) and for any project path through a symlink, both came back empty, which failed `local_run_branch_and_mirror_include_exact_host_check` on the host. Fixed in `fix(hub): match runs by the canonical project path` (`scope.root()`).
+- **Private-key guard:** `rd268238b` was unreadable through `get_run_diff` because the new code repeated the guard literal. `cdc5cdf` reuses the existing `check_review_diff`, and no added line against `main` contains the literal. The guard still refuses diffs that delete or show it as context (recorded in PLAN-ISSUES).
+- **Host gate at `951d104`:** fmt clean; Clippy `-D warnings` clean; `cargo test --locked --workspace --no-fail-fast` 34 suites, 642 passed, 0 failed; privacy scan clean.
+- **CI at `951d104`:** privacy scan green; Windows green. macOS failed once on `scm_events_route_to_the_owning_hub_and_wake_it` (the 10 s wake timeout), a test this branch does not touch, which also failed on `main @ 53977e1`. It passed on rerun.
+- **Follow-ups:**
+  - `scm_events_route_to_the_owning_hub_and_wake_it` is flaky again on macOS CI: it times out waiting for the Hub driver to claim the observation. It needs its own fix job.
+  - A mirror path that no longer exists makes the whole read tool fail instead of being skipped; the project-delete job should handle it.
+  - The audit items in PLAN-ISSUES: the Hub cannot see Run status or events, has no `resolve_run` tool for a Claude Code lead, Ticket paths cannot be widened, and a no-shell lead cannot move its job branch.
