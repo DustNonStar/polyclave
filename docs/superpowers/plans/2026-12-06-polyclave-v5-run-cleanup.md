@@ -17,8 +17,11 @@
 ## Task 1: clean up a finished Run's build output
 
 - [ ] **Step 1: failing test.** A Run through `spawn_supervised` whose Worker creates `target/debug/x` (and `node_modules/`, and any `dist/` the work list names) inside its worktree: when the Run reaches `done`, `target/` and `node_modules/` are gone and every source file, `.git` and the commit are still there, and the bytes freed are logged once.
-- [ ] **Step 2:** implement the sweep for the final states `done`, `failed`, `cancelled`, `superseded`. Delete with `symlink_metadata` checks so a symlink inside the worktree is unlinked, never followed. Nothing outside `worktrees/<run>-<attempt>/`.
-- [ ] **Step 3: failing test.** A Run in `needs_review` keeps its `target/` after the sweep, and a subsequent revise round can still build.
+- [ ] **Step 2 (corrected after the Worker's block):** the Run statuses are `pending`, `running`, `done`, `interrupted`, `failed`, `needs_review` (`crates/polyclave-proto/src/dto.rs:171`); `cancelled` and `superseded` are **Attempt** statuses, not Run statuses. A `done` Run is also the input to a PR-gate revise round (`crates/polyclave-core/src/runs.rs:659,762`), so it may still need its build output. Sweep a Run's worktree only when:
+  - the Run is `failed` or `interrupted`; or
+  - the Run is `done` and no gate can still revise it: there is no gate for that Run in a non-final state, or its gate reached merged or rejected.
+  Keep `needs_review`, `pending`, `running` and any `done` Run whose gate is still open. Delete with `symlink_metadata` checks so a symlink inside the worktree is unlinked, never followed. Nothing outside `worktrees/<run>-<attempt>/`.
+- [ ] **Step 3: failing test.** A Run in `needs_review` keeps its `target/`, a `done` Run whose gate is still open keeps it, and a subsequent revise round can still build; a `done` Run whose gate is merged loses it.
 - [ ] **Step 4:** on daemon startup, run the same sweep over worktrees whose Run is already final, so a crash leaves nothing behind. Test: a state directory with a final Run whose `target/` survives a restart is cleaned at boot.
 - [ ] **Step 5:** commit `feat(daemon): a finished run leaves no build output`.
 
