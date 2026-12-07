@@ -58,9 +58,14 @@ pub struct RunnerConfig {
 
 impl TurnRunner {
     pub fn sweep_build_caches(&self) -> Result<()> {
-        let jobs = self.active.lock().map_err(|_| Error::Closed)?;
-        self.runs
-            .sweep_build_caches_excluding(&jobs.keys().cloned().collect::<Vec<_>>())
+        let active = self
+            .active
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        self.runs.sweep_build_caches_excluding(&active)
     }
     pub fn new(
         runs: RunManager,
