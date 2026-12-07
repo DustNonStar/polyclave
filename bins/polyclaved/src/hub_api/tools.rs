@@ -60,131 +60,16 @@ impl Hub {
         }
         match name {
             "list_branches" | "branch_commits" | "read_branch_file" | "branch_ci_runs" => {
-                if name != "list_branches"
-                    && args.get("branch").and_then(Value::as_str).is_none()
-                    && self.scm().is_none()
+                let hub = self.clone();
+                let caller_repo = caller.repo.clone();
+                let tool_name = name.to_owned();
+                let (scm, slug, args) = match blocking(move || {
+                    hub.read_local_branch_data(&caller_repo, &tool_name, args)
+                })
+                .await?
                 {
-                    return Err(Error::Refused("GitHub not connected".into()));
-                }
-                let scope = RepoScope::from_registered(FsPath::new(&caller.repo))?;
-                let mut local = None;
-                if name != "branch_ci_runs" {
-                    local = polyclave_hub::local_git::read(scope.root(), name, &args).map_err(
-                        |error| {
-                            if error == "local git read failed" && self.scm().is_none() {
-                                Error::Refused(format!("{error}; GitHub not connected"))
-                            } else {
-                                Error::Refused(error)
-                            }
-                        },
-                    )?;
-                    if name != "list_branches" {
-                        if let Some(value) = local.take() {
-                            return Ok(value);
-                        }
-                    }
-                    let repo = scope.root().to_string_lossy().into_owned();
-                    let mirrors: Vec<String> = self
-                        .store
-                        .read(move |db| {
-                            let mut q = db.prepare(
-                                "SELECT DISTINCT mirror_remote FROM runs WHERE repo_cwd=?1",
-                            )?;
-                            let rows = q.query_map([repo], |r| r.get(0))?;
-                            Ok(rows.collect::<Result<Vec<_>, _>>()?)
-                        })
-                        .map_err(|_| Error::Store)?;
-                    for mirror in mirrors {
-                        let found = polyclave_hub::local_git::read_mirror(
-                            FsPath::new(&mirror),
-                            name,
-                            &args,
-                        )
-                        .map_err(Error::Refused)?;
-                        if let Some(mut value) = found {
-                            if name == "list_branches" {
-                                if let Some(current) = local.as_mut() {
-                                    let target =
-                                        current["branches"].as_array_mut().ok_or(Error::Store)?;
-                                    for mut item in
-                                        value["branches"].as_array().ok_or(Error::Store)?.clone()
-                                    {
-                                        if !target.iter().any(|old| old["name"] == item["name"])
-                                            && target.len() < 100
-                                        {
-                                            item["source"] = json!("mirror");
-                                            target.push(item);
-                                        } else if target.len() >= 100 {
-                                            current["truncated"] = json!(true);
-                                            break;
-                                        }
-                                    }
-                                    if value["truncated"] == true {
-                                        current["truncated"] = json!(true);
-                                    }
-                                }
-                            } else {
-                                value["source"] = json!("mirror");
-                                return Ok(value);
-                            }
-                        }
-                    }
-                    if let Some(value) = local.as_ref() {
-                        if !value["branches"].as_array().is_none_or(Vec::is_empty)
-                            || value["truncated"] == true
-                        {
-                            return Ok(value.clone());
-                        }
-                    }
-                }
-                let snapshot = self.runs.git.origin_snapshot(scope.root());
-                let slug = match snapshot.urls.as_slice() {
-                    [url] => polyclave_hub::publish_origin::github_slug(url),
-                    _ => None,
-                }
-                .map(|(owner, repo)| format!("{owner}/{repo}"));
-                if slug.is_some() && self.scm().is_none() {
-                    if let Some(value) = local {
-                        return Ok(value);
-                    }
-                    return Err(Error::Refused("GitHub not connected".into()));
-                }
-                let (Some(scm), Some(slug)) = (self.scm(), slug) else {
-                    if name == "branch_ci_runs" {
-                        let branch = args["branch"].as_str().ok_or(Error::Policy)?;
-                        if !polyclave_hub::scm::valid_branch_name(branch) || branch.len() > 200 {
-                            return Err(Error::Policy);
-                        }
-                        let mut result = json!({"source":"local", "message":"no CI for this project; see the host verification of the Run", "runs":[], "truncated":false});
-                        let reference = polyclave_hub::local_git::read(
-                            scope.root(),
-                            "list_branches",
-                            &json!({"prefix":branch}),
-                        )
-                        .map_err(Error::Refused)?
-                        .and_then(|v| {
-                            v["branches"].as_array().and_then(|items| {
-                                items.iter().find(|v| v["name"] == branch).cloned()
-                            })
-                        });
-                        if let Some(reference) = &reference {
-                            result["commit_time"] = reference["commit_time"].clone();
-                        }
-                        if let Some(run_id) = branch.strip_prefix("polyclave/") {
-                            let run_id = run_id.to_owned();
-                            let repo = scope.root().to_string_lossy().into_owned();
-                            let head = reference.and_then(|r| r["sha"].as_str().map(str::to_owned));
-                            let check = self.store.read(move |db| {
-                                db.query_row("SELECT t.sha,t.status,t.summary,t.recorded_at FROM runs r JOIN test_results t ON t.run_id=r.id AND t.sha=?3 AND t.source='host_run' WHERE r.id=?1 AND r.repo_cwd=?2 ORDER BY t.recorded_at DESC LIMIT 1", params![run_id,repo,head], |r| Ok(json!({"sha":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"summary":r.get::<_,String>(2)?,"recorded_at":r.get::<_,String>(3)?}))).optional().map_err(Into::into)
-                            }).map_err(|_| Error::Store)?;
-                            result["host_check"] = json!(check);
-                        }
-                        return Ok(result);
-                    }
-                    if let Some(value) = local {
-                        return Ok(value);
-                    }
-                    return Err(Error::Refused("GitHub not connected".into()));
+                    BranchReadStep::Ready(value) => return Ok(value),
+                    BranchReadStep::GitHub { scm, slug, args } => (scm, slug, args),
                 };
                 let mut result =
                     scm.read_branch_data(&slug, name, &args)
@@ -201,22 +86,15 @@ impl Hub {
                 Ok(result)
             }
             "start_council" => {
-                let scope = RepoScope::from_registered(FsPath::new(&caller.repo))?;
-                if let Some(path) = args
-                    .as_object_mut()
-                    .ok_or(Error::Policy)?
-                    .remove("repo_cwd")
-                {
-                    scope.matches_requested(FsPath::new(path.as_str().ok_or(Error::Policy)?))?;
-                }
-                let req_input: StartCouncilTool =
-                    serde_json::from_value(args).map_err(|_| Error::Policy)?;
-                if req_input.seats.as_ref().is_some_and(Vec::is_empty) {
-                    return Err(Error::Policy);
-                }
                 let hub = self.clone();
                 let caller_clone = caller.clone();
                 let req = blocking(move || {
+                    validate_caller_repo_scope(&caller_clone.repo, &mut args)?;
+                    let req_input: StartCouncilTool =
+                        serde_json::from_value(args).map_err(|_| Error::Policy)?;
+                    if req_input.seats.as_ref().is_some_and(Vec::is_empty) {
+                        return Err(Error::Policy);
+                    }
                     if hub
                         .store
                         .pause_state()
@@ -263,28 +141,21 @@ impl Hub {
                 serde_json::to_value(council).map_err(|_| Error::Store)
             }
             "run_pr_gate" => {
-                let scope = RepoScope::from_registered(FsPath::new(&caller.repo))?;
-                if let Some(path) = args
-                    .as_object_mut()
-                    .ok_or(Error::Policy)?
-                    .remove("repo_cwd")
-                {
-                    scope.matches_requested(FsPath::new(path.as_str().ok_or(Error::Policy)?))?;
-                }
-                let req_input: RunPrGateTool =
-                    serde_json::from_value(args).map_err(|_| Error::Policy)?;
-                let reviewers = req_input.reviewers.map(|list| {
-                    list.into_iter()
-                        .map(|r| ReviewerSpec {
-                            reasoning_effort: r.reasoning_effort,
-                            vendor: r.vendor,
-                            model: r.model,
-                        })
-                        .collect()
-                });
                 let hub = self.clone();
                 let caller_clone = caller.clone();
                 let (req, deps) = blocking(move || {
+                    validate_caller_repo_scope(&caller_clone.repo, &mut args)?;
+                    let req_input: RunPrGateTool =
+                        serde_json::from_value(args).map_err(|_| Error::Policy)?;
+                    let reviewers = req_input.reviewers.map(|list| {
+                        list.into_iter()
+                            .map(|r| ReviewerSpec {
+                                reasoning_effort: r.reasoning_effort,
+                                vendor: r.vendor,
+                                model: r.model,
+                            })
+                            .collect()
+                    });
                     let (req, deps, run) = hub
                         .prepare_pr_gate_run(PrGateRunInputs {
                             target_id: req_input.run_id,
@@ -501,6 +372,134 @@ impl Hub {
             }
         }
     }
+    fn read_local_branch_data(
+        &self,
+        caller_repo: &str,
+        name: &str,
+        args: Value,
+    ) -> HubResult<BranchReadStep> {
+        if name != "list_branches"
+            && args.get("branch").and_then(Value::as_str).is_none()
+            && self.scm().is_none()
+        {
+            return Err(Error::Refused("GitHub not connected".into()));
+        }
+        let scope = RepoScope::from_registered(FsPath::new(caller_repo))?;
+        let mut local = None;
+        if name != "branch_ci_runs" {
+            local = polyclave_hub::local_git::read(scope.root(), name, &args).map_err(|error| {
+                if error == "local git read failed" && self.scm().is_none() {
+                    Error::Refused(format!("{error}; GitHub not connected"))
+                } else {
+                    Error::Refused(error)
+                }
+            })?;
+            if name != "list_branches" {
+                if let Some(value) = local.take() {
+                    return Ok(BranchReadStep::Ready(value));
+                }
+            }
+            let repo = scope.root().to_string_lossy().into_owned();
+            let mirrors: Vec<String> = self
+                .store
+                .read(move |db| {
+                    let mut q =
+                        db.prepare("SELECT DISTINCT mirror_remote FROM runs WHERE repo_cwd=?1")?;
+                    let rows = q.query_map([repo], |r| r.get(0))?;
+                    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                })
+                .map_err(|_| Error::Store)?;
+            for mirror in mirrors {
+                let found =
+                    polyclave_hub::local_git::read_mirror(FsPath::new(&mirror), name, &args)
+                        .map_err(Error::Refused)?;
+                if let Some(mut value) = found {
+                    if name == "list_branches" {
+                        if let Some(current) = local.as_mut() {
+                            let target = current["branches"].as_array_mut().ok_or(Error::Store)?;
+                            for mut item in
+                                value["branches"].as_array().ok_or(Error::Store)?.clone()
+                            {
+                                if !target.iter().any(|old| old["name"] == item["name"])
+                                    && target.len() < 100
+                                {
+                                    item["source"] = json!("mirror");
+                                    target.push(item);
+                                } else if target.len() >= 100 {
+                                    current["truncated"] = json!(true);
+                                    break;
+                                }
+                            }
+                            if value["truncated"] == true {
+                                current["truncated"] = json!(true);
+                            }
+                        }
+                    } else {
+                        value["source"] = json!("mirror");
+                        return Ok(BranchReadStep::Ready(value));
+                    }
+                }
+            }
+            if let Some(value) = local.as_ref() {
+                if !value["branches"].as_array().is_none_or(Vec::is_empty)
+                    || value["truncated"] == true
+                {
+                    return Ok(BranchReadStep::Ready(value.clone()));
+                }
+            }
+        }
+        let snapshot = self.runs.git.origin_snapshot(scope.root());
+        let slug = match snapshot.urls.as_slice() {
+            [url] => polyclave_hub::publish_origin::github_slug(url),
+            _ => None,
+        }
+        .map(|(owner, repo)| format!("{owner}/{repo}"));
+        if slug.is_some() && self.scm().is_none() {
+            if let Some(value) = local {
+                return Ok(BranchReadStep::Ready(value));
+            }
+            return Err(Error::Refused("GitHub not connected".into()));
+        }
+        let (Some(scm), Some(slug)) = (self.scm(), slug) else {
+            if name == "branch_ci_runs" {
+                let branch = args["branch"].as_str().ok_or(Error::Policy)?;
+                if !polyclave_hub::scm::valid_branch_name(branch) || branch.len() > 200 {
+                    return Err(Error::Policy);
+                }
+                let mut result = json!({"source":"local", "message":"no CI for this project; see the host verification of the Run", "runs":[], "truncated":false});
+                let reference = polyclave_hub::local_git::read(
+                    scope.root(),
+                    "list_branches",
+                    &json!({"prefix":branch}),
+                )
+                .map_err(Error::Refused)?
+                .and_then(|v| {
+                    v["branches"]
+                        .as_array()
+                        .and_then(|items| items.iter().find(|v| v["name"] == branch).cloned())
+                });
+                if let Some(reference) = &reference {
+                    result["commit_time"] = reference["commit_time"].clone();
+                }
+                if let Some(run_id) = branch.strip_prefix("polyclave/") {
+                    let run_id = run_id.to_owned();
+                    let repo = scope.root().to_string_lossy().into_owned();
+                    let head = reference.and_then(|r| r["sha"].as_str().map(str::to_owned));
+                    let check = self.store.read(move |db| {
+                        db.query_row("SELECT t.sha,t.status,t.summary,t.recorded_at FROM runs r JOIN test_results t ON t.run_id=r.id AND t.sha=?3 AND t.source='host_run' WHERE r.id=?1 AND r.repo_cwd=?2 ORDER BY t.recorded_at DESC LIMIT 1", params![run_id,repo,head], |r| Ok(json!({"sha":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"summary":r.get::<_,String>(2)?,"recorded_at":r.get::<_,String>(3)?}))).optional().map_err(Into::into)
+                    }).map_err(|_| Error::Store)?;
+                    result["host_check"] = json!(check);
+                }
+                return Ok(BranchReadStep::Ready(result));
+            }
+            if let Some(value) = local {
+                return Ok(BranchReadStep::Ready(value));
+            }
+            return Err(Error::Refused("GitHub not connected".into()));
+        };
+        Ok(BranchReadStep::GitHub { scm, slug, args })
+    }
+
     pub(super) fn tool(&self, caller: &ToolScope, name: &str, mut args: Value) -> HubResult<Value> {
         let session = caller.session.as_str();
         let repo = caller.repo.as_str();
@@ -510,14 +509,7 @@ impl Hub {
         {
             return Err(Error::Policy);
         }
-        let scope = RepoScope::from_registered(FsPath::new(repo))?;
-        if let Some(path) = args
-            .as_object_mut()
-            .ok_or(Error::Policy)?
-            .remove("repo_cwd")
-        {
-            scope.matches_requested(FsPath::new(path.as_str().ok_or(Error::Policy)?))?;
-        }
+        let scope = validate_caller_repo_scope(repo, &mut args)?;
         let field = |key: &str| args[key].as_str().ok_or(Error::Policy);
         match name {
             "list_repo_files" => Ok(json!(scope.list_repo_files(
@@ -700,6 +692,28 @@ impl Hub {
         Ok(json!(ticket))
     }
 }
+
+enum BranchReadStep {
+    Ready(Value),
+    GitHub {
+        scm: Arc<dyn ScmClient>,
+        slug: String,
+        args: Value,
+    },
+}
+
+fn validate_caller_repo_scope(repo: &str, args: &mut Value) -> HubResult<RepoScope> {
+    let scope = RepoScope::from_registered(FsPath::new(repo))?;
+    if let Some(path) = args
+        .as_object_mut()
+        .ok_or(Error::Policy)?
+        .remove("repo_cwd")
+    {
+        scope.matches_requested(FsPath::new(path.as_str().ok_or(Error::Policy)?))?;
+    }
+    Ok(scope)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartCouncilTool {
