@@ -1425,6 +1425,7 @@ async fn run_pr_gate(
             .collect()
     });
     let hub_for_prep = hub.clone();
+    let target_id = id.clone();
     let (req, deps, _) = run_blocking(move || {
         hub_for_prep
             .prepare_pr_gate_run(PrGateRunInputs {
@@ -1456,6 +1457,9 @@ async fn run_pr_gate(
                 PrGatePrepError::Invalid(detail) => {
                     HttpError(StatusCode::BAD_REQUEST, "invalid_request", detail)
                 }
+                PrGatePrepError::InvalidDetail(detail) => {
+                    HttpError(StatusCode::BAD_REQUEST, "invalid_request", detail)
+                }
                 PrGatePrepError::Internal => HttpError(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",
@@ -1465,7 +1469,7 @@ async fn run_pr_gate(
     })
     .await?;
     let gate = hub
-        .start_pr_gate_async(deps, req)
+        .start_or_resume_pr_gate_async(&target_id, deps, req)
         .await
         .map_err(map_hub_err)?;
     Ok(Json(json!(gate)))

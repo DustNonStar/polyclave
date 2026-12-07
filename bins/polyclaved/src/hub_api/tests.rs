@@ -9204,6 +9204,9 @@ async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
         .unwrap();
 
     hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
         .set_review_policy(
             ReviewMode::DailyHeterogeneous,
             vec![],
@@ -9337,12 +9340,14 @@ async fn job_branch_auto_offer_populates_work_list_and_revises_via_worker_run() 
 
     let (dir, hub, repo, server) = worker_hub().await;
     let repo_path = polyclave_os::canonical_real_path(FsPath::new(&repo)).unwrap();
-    let base_sha = git_cmd(&repo_path, &["rev-parse", "main"]);
-    git_cmd(&repo_path, &["checkout", "-b", "lead/auto-job", &base_sha]);
     std::fs::write(repo_path.join("result-0.txt"), "prior\n").unwrap();
-    git_cmd(&repo_path, &["add", "."]);
-    git_cmd(&repo_path, &["commit", "-m", "prior job commit"]);
-    git_cmd(&repo_path, &["checkout", "main"]);
+    git_cmd(&repo_path, &["add", "result-0.txt"]);
+    git_cmd(&repo_path, &["commit", "-m", "seed result-0"]);
+    let base_sha = git_cmd(&repo_path, &["rev-parse", "main"]);
+    git_cmd(&repo_path, &["branch", "lead/auto-job", &base_sha]);
+    hub.store
+        .set_job_branch_host_checks_enabled(repo_path.to_str().unwrap(), true)
+        .unwrap();
 
     let message = hub
         .store
@@ -9676,6 +9681,9 @@ async fn local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_st
     assert!(git_cmd(&repo, &["remote"]).is_empty());
 
     hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
         .set_review_policy(
             ReviewMode::DailyHeterogeneous,
             vec![],
@@ -9918,6 +9926,9 @@ async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
         })
         .unwrap();
     hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
         .set_review_policy(
             ReviewMode::DailyHeterogeneous,
             vec![],
@@ -10123,8 +10134,11 @@ async fn job_branch_gate_refuses_caller_base_branch_per_run_job_branch_and_forei
 #[tokio::test]
 async fn job_branch_gate_hub_recovers_awaiting_checks_on_restart() {
     let (dir, hub, _rx) = test_hub().await;
-    let (_repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+    let (repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
         setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/hub-restart");
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
     hub.store
         .set_review_policy(
             ReviewMode::DailyHeterogeneous,
@@ -10266,16 +10280,23 @@ async fn get_run_blocking_offload_lets_concurrent_runtime_task_progress() {
         .unwrap();
 
     let caller = ToolScope::new(1, "hub", "hub", &repo_str);
+    let runtime_thread = std::thread::current().id();
 
     for via_execute_tool in [false, true] {
         let entered = Arc::new(AtomicBool::new(false));
         let unblocked = Arc::new(AtomicBool::new(false));
+        let off_runtime = Arc::new(AtomicBool::new(false));
         let progressed = Arc::new(AtomicBool::new(false));
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let entered_hook = entered.clone();
         let unblocked_hook = unblocked.clone();
-        hub.store.gate_next_read(move || {
+        let off_runtime_hook = off_runtime.clone();
+        hub.gate_next_get_run(move || {
+            off_runtime_hook.store(
+                std::thread::current().id() != runtime_thread,
+                Ordering::Release,
+            );
             entered_hook.store(true, Ordering::Release);
             if release_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
                 unblocked_hook.store(true, Ordering::Release);
@@ -10305,6 +10326,10 @@ async fn get_run_blocking_offload_lets_concurrent_runtime_task_progress() {
                 .await
         };
         releaser.await.unwrap();
+        assert!(
+            off_runtime.load(Ordering::Acquire),
+            "get_run executed on the async runtime thread (via_execute_tool={via_execute_tool})"
+        );
         assert!(
             progressed.load(Ordering::Acquire),
             "concurrent task failed to run (via_execute_tool={via_execute_tool})"
@@ -10419,6 +10444,9 @@ async fn local_only_job_branch_approve_handles_main_in_linked_worktree_clean_and
     assert!(!wt_main.join("src/one.rs").exists());
 
     hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
         .set_review_policy(
             ReviewMode::DailyHeterogeneous,
             vec![],
@@ -10532,6 +10560,9 @@ async fn local_only_job_branch_approve_refuses_when_main_moves_after_approval_re
         setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-local-race");
 
     hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
         .set_review_policy(
             ReviewMode::DailyHeterogeneous,
             vec![],
@@ -10621,3 +10652,6 @@ async fn local_only_job_branch_approve_refuses_when_main_moves_after_approval_re
 
     hub.close().await;
 }
+
+#[path = "job_branch_tests.rs"]
+mod job_branch_tests;

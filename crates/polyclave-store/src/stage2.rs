@@ -130,7 +130,20 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
            recorded_at TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);",
+         CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);
+         CREATE TABLE IF NOT EXISTS pr_gate_fix_commits (
+           pr_gate_id  TEXT NOT NULL REFERENCES pr_gates(id),
+           ticket_id   TEXT NOT NULL REFERENCES tickets(id),
+           sha         TEXT NOT NULL,
+           recorded_at TEXT NOT NULL,
+           PRIMARY KEY (pr_gate_id, sha)
+         );
+         CREATE INDEX IF NOT EXISTS pr_gate_fix_commits_by_ticket ON pr_gate_fix_commits(ticket_id, sha);
+         CREATE TABLE IF NOT EXISTS project_settings (
+           repo_cwd                       TEXT PRIMARY KEY,
+           job_branch_host_checks_enabled INTEGER NOT NULL DEFAULT 0 CHECK (job_branch_host_checks_enabled IN (0, 1)),
+           updated_at                     TEXT NOT NULL
+         );",
     )?;
     let has_check_status: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gate_checks') WHERE name='status')",
@@ -1203,6 +1216,172 @@ impl Store {
                 params![gate_id, detail],
             )?;
             publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    pub fn set_pr_gate_awaiting_checks_detail(
+        &self,
+        gate_id: &str,
+        detail: &str,
+    ) -> Result<PrGateDto> {
+        let gate_id = gate_id.to_owned();
+        let detail = detail.to_owned();
+        self.write(move |db| {
+            let (status, armed, _) = gate_state(db, &gate_id)?;
+            if armed {
+                return Err(Error::ConflictError);
+            }
+            if matches!(
+                status,
+                PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed
+            ) {
+                return load_pr_gate(db, &gate_id);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status='awaiting_checks', status_detail=?2 WHERE id=?1",
+                params![gate_id, detail],
+            )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// Records a commit SHA produced by a gate's own fix round for `ticket_id`.
+    pub fn record_pr_gate_fix_commit(
+        &self,
+        gate_id: &str,
+        ticket_id: &str,
+        sha: &str,
+    ) -> Result<()> {
+        ensure(
+            !gate_id.trim().is_empty() && !ticket_id.trim().is_empty() && !sha.trim().is_empty(),
+            "gate id, ticket id, and commit sha are required",
+        )?;
+        let (gate_id, ticket_id, sha) = (gate_id.to_owned(), ticket_id.to_owned(), sha.to_owned());
+        self.write(move |db| {
+            let gate_ticket: Option<String> = db
+                .query_row(
+                    "SELECT ticket_id FROM pr_gates WHERE id=?1",
+                    [&gate_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(gate_ticket) = gate_ticket else {
+                return Err(Error::NotFound);
+            };
+            if gate_ticket != ticket_id {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO pr_gate_fix_commits(pr_gate_id, ticket_id, sha, recorded_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![gate_id, ticket_id, sha, now(db)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn pr_gate_fix_commits_for_ticket(&self, ticket_id: &str) -> Result<Vec<String>> {
+        let ticket_id = ticket_id.to_owned();
+        self.read(move |db| {
+            let mut stmt =
+                db.prepare("SELECT DISTINCT sha FROM pr_gate_fix_commits WHERE ticket_id=?1")?;
+            let rows = stmt
+                .query_map([&ticket_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Returns `(run_base_sha, result_sha, attempt_from_sha)` for every R1-verified
+    /// Run of `ticket_id` whose `submit_result` receipt matches `result_sha`.
+    pub fn trusted_ticket_run_commit_ranges(
+        &self,
+        ticket_id: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let ticket = ticket_id.to_owned();
+        self.read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT r.base_sha, r.result_sha, COALESCE(a.from_sha, '')
+                 FROM runs r
+                 JOIN attempts a ON a.id = r.accepted_attempt_id
+                 JOIN results res ON res.attempt_id = a.id AND res.accepted = 1
+                 WHERE r.ticket_id = ?1
+                   AND r.status = 'done'
+                   AND r.result_source = 'agent'
+                   AND r.detail IS NULL
+                   AND r.result_sha IS NOT NULL
+                   AND TRIM(r.result_sha) != ''
+                   AND json_extract(res.payload_json, '$.sha') = r.result_sha",
+            )?;
+            let rows = stmt
+                .query_map([&ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn other_ticket_for_result_sha(
+        &self,
+        sha: &str,
+        ticket_id: &str,
+    ) -> Result<Option<String>> {
+        let (sha, ticket_id) = (sha.to_owned(), ticket_id.to_owned());
+        self.read(move |db| {
+            let other: Option<String> = db
+                .query_row(
+                    "SELECT ticket_id FROM runs WHERE result_sha=?1 AND ticket_id!=?2 LIMIT 1",
+                    params![sha, ticket_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(other)
+        })
+    }
+
+    pub fn job_branch_host_checks_enabled(&self, repo_cwd: &str) -> Result<bool> {
+        let raw = repo_cwd.to_owned();
+        let canonical = std::fs::canonicalize(repo_cwd)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| raw.clone());
+        self.read(move |db| {
+            let enabled: Option<i64> = db
+                .query_row(
+                    "SELECT job_branch_host_checks_enabled FROM project_settings
+                     WHERE repo_cwd=?1 OR repo_cwd=?2
+                     ORDER BY CASE WHEN repo_cwd=?1 THEN 0 ELSE 1 END LIMIT 1",
+                    params![canonical, raw],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(enabled.unwrap_or(0) != 0)
+        })
+    }
+
+    pub fn set_job_branch_host_checks_enabled(
+        &self,
+        repo_cwd: &str,
+        enabled: bool,
+    ) -> Result<bool> {
+        ensure(!repo_cwd.trim().is_empty(), "repository path is required")?;
+        let raw = repo_cwd.to_owned();
+        let canonical = std::fs::canonicalize(repo_cwd)
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| raw.clone());
+        self.write(move |db| {
+            if canonical != raw {
+                db.execute("DELETE FROM project_settings WHERE repo_cwd=?1", [&raw])?;
+            }
+            db.execute(
+                "INSERT INTO project_settings(repo_cwd, job_branch_host_checks_enabled, updated_at)
+                 VALUES(?1, ?2, ?3)
+                 ON CONFLICT(repo_cwd) DO UPDATE SET
+                   job_branch_host_checks_enabled=excluded.job_branch_host_checks_enabled,
+                   updated_at=excluded.updated_at",
+                params![canonical, i64::from(enabled), now(db)?],
+            )?;
+            Ok(enabled)
         })
     }
 

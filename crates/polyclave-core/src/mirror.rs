@@ -635,6 +635,66 @@ impl MirrorManager {
         })
     }
 
+    /// Lists every commit SHA in `base_sha..head_sha` in chronological order (`--reverse`)
+    /// after verifying `base_sha` is an ancestor of `head_sha`. Works on both checkouts
+    /// and bare mirrors.
+    pub fn commit_range_hashes_in_dir(
+        dir: &Path,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<Vec<String>> {
+        validate_oid(base_sha)?;
+        validate_oid(head_sha)?;
+        let mgr = MirrorManager {
+            root: PathBuf::new(),
+            git: resolve_cli_binary(Path::new("git"))?,
+            hooks: PathBuf::new(),
+            locks: Arc::default(),
+            output: None,
+        };
+        let dir = canonical_real_path(dir)?;
+        ensure_real(&dir)?;
+        mgr.verify_is_ancestor(
+            &dir,
+            base_sha,
+            head_sha,
+            "job branch does not descend from base commit",
+            "verify commit range ancestry",
+        )?;
+        let range = format!("{base_sha}..{head_sha}");
+        let out = mgr.require(
+            &dir,
+            ["log", "--reverse", "--format=%H", &range],
+            "list commit range",
+        )?;
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Resolves the current commit OID of `refs/heads/<branch>` in `repo`, if present.
+    pub fn branch_tip_oid(repo: &Path, branch: &str) -> Result<Option<String>> {
+        let mgr = MirrorManager {
+            root: PathBuf::new(),
+            git: resolve_cli_binary(Path::new("git"))?,
+            hooks: PathBuf::new(),
+            locks: Arc::default(),
+            output: None,
+        };
+        let repo = canonical_real_path(repo)?;
+        ensure_real(&repo)?;
+        let full_ref = format!("refs/heads/{branch}");
+        mgr.require(
+            &repo,
+            ["check-ref-format", &full_ref],
+            "invalid branch name",
+        )?;
+        mgr.ref_tip(&repo, &full_ref)
+    }
+
     /// Validates that `job_branch` has `lead/<job>` form and is a valid git branch name.
     pub fn validate_job_branch_name(&self, repo: &Path, job_branch: &str) -> Result<()> {
         let Some(job) = job_branch.strip_prefix("lead/") else {

@@ -143,10 +143,11 @@ impl Hub {
             "run_pr_gate" => {
                 let hub = self.clone();
                 let caller_clone = caller.clone();
-                let (req, deps) = blocking(move || {
+                let (target_id, req, deps) = blocking(move || {
                     validate_caller_repo_scope(&caller_clone.repo, &mut args)?;
                     let req_input: RunPrGateTool =
                         serde_json::from_value(args).map_err(|_| Error::Policy)?;
+                    let target_id = req_input.run_id.clone();
                     let reviewers = req_input.reviewers.map(|list| {
                         list.into_iter()
                             .map(|r| ReviewerSpec {
@@ -175,6 +176,7 @@ impl Hub {
                             PrGatePrepError::ScmUnconfigured => Error::Credential,
                             PrGatePrepError::Internal => Error::Store,
                             PrGatePrepError::Invalid(msg) => Error::Refused(msg.to_owned()),
+                            PrGatePrepError::InvalidDetail(msg) => Error::Refused(msg),
                             PrGatePrepError::Paused => Error::Policy,
                             PrGatePrepError::NotFound => Error::Refused("run not found".into()),
                         })?;
@@ -188,10 +190,12 @@ impl Hub {
                     if run.hub_session_id != caller_clone.session || !same_repo {
                         return Err(Error::Policy);
                     }
-                    Ok((req, deps))
+                    Ok((target_id, req, deps))
                 })
                 .await?;
-                let gate = self.start_pr_gate_async(deps, req).await?;
+                let gate = self
+                    .start_or_resume_pr_gate_async(&target_id, deps, req)
+                    .await?;
                 serde_json::to_value(gate).map_err(|_| Error::Store)
             }
             "dispatch_remote" => {
@@ -551,6 +555,8 @@ impl Hub {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::Refused("run_id is required".into()))?;
+                #[cfg(test)]
+                self.fire_get_run_hook();
                 Ok(json!(scope.get_run(
                     &self.runs,
                     session,

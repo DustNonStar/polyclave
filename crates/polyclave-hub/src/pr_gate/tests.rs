@@ -5319,6 +5319,90 @@ async fn gate_rejects_approving_review_missing_callers_section_and_counts_revise
     assert_eq!(gate3.status, PrGateStatus::Escalated);
 }
 
+fn compare_workflow_and_host_checks(
+    check_yml: &str,
+    privacy_yml: &str,
+    checks: &[HostCheckCommand],
+) -> std::result::Result<(), String> {
+    let mut expected_from_workflows = Vec::new();
+    let lines: Vec<&str> = check_yml.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+        let after_run = trimmed
+            .strip_prefix("- run:")
+            .or_else(|| trimmed.strip_prefix("run:"));
+        if let Some(rest) = after_run {
+            let block_anchor_indent = if trimmed.starts_with("- run:") {
+                indent + 2
+            } else {
+                indent
+            };
+            let rest = rest.trim();
+            if matches!(rest, "|" | "|-" | "|+") {
+                i += 1;
+                while i < lines.len() {
+                    let sub = lines[i];
+                    let sub_trimmed = sub.trim();
+                    if sub_trimmed.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    let sub_indent = sub.len() - sub.trim_start().len();
+                    if sub_indent <= block_anchor_indent {
+                        break;
+                    }
+                    if !sub_trimmed.starts_with('#')
+                        && !sub_trimmed.starts_with("rustup ")
+                        && !sub_trimmed.starts_with("npm ci")
+                    {
+                        expected_from_workflows.push(sub_trimmed.to_owned());
+                    }
+                    i += 1;
+                }
+                continue;
+            } else if !rest.is_empty()
+                && !rest.starts_with("npm ci")
+                && !rest.starts_with("rustup ")
+            {
+                expected_from_workflows.push(rest.to_owned());
+            }
+        }
+        i += 1;
+    }
+    if !privacy_yml.contains("scripts/privacy-scan.sh") {
+        return Err("privacy-scan.yml missing scripts/privacy-scan.sh".to_owned());
+    }
+    expected_from_workflows.push("scripts/privacy-scan.sh".to_owned());
+
+    let code_cmds: Vec<String> = checks
+        .iter()
+        .map(|c| {
+            let mut parts = vec![c.program.as_str()];
+            parts.extend(c.args.iter().map(String::as_str));
+            parts.join(" ")
+        })
+        .collect();
+
+    for expected in &expected_from_workflows {
+        if !code_cmds.contains(expected) {
+            return Err(format!(
+                "workflow check command missing from ci_aligned_host_checks(): {expected:?} (have {code_cmds:?})"
+            ));
+        }
+    }
+    for code in &code_cmds {
+        if !expected_from_workflows.contains(code) {
+            return Err(format!(
+                "ci_aligned_host_checks() command not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn ci_aligned_host_checks_match_github_workflows() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -5336,55 +5420,28 @@ fn ci_aligned_host_checks_match_github_workflows() {
     );
 
     let checks = ci_aligned_host_checks();
-    let mut expected_from_workflows = Vec::new();
-    for line in check_yml.lines() {
-        let trimmed = line.trim();
-        if let Some(cmd) = trimmed
-            .strip_prefix("- run:")
-            .or_else(|| trimmed.strip_prefix("run:"))
-        {
-            let cmd = cmd.trim();
-            if cmd != "|" && !cmd.starts_with("npm ci") {
-                expected_from_workflows.push(cmd.to_owned());
-            }
-        } else if trimmed
-            == "cargo test --locked -p polyclave-proto generated_types_match_source_control"
-            || trimmed == "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts"
-        {
-            expected_from_workflows.push(trimmed.to_owned());
-        }
-    }
-    assert!(privacy_yml.contains("scripts/privacy-scan.sh"));
-    expected_from_workflows.push("scripts/privacy-scan.sh".to_owned());
+    compare_workflow_and_host_checks(&check_yml, &privacy_yml, &checks).unwrap();
 
-    let code_cmds: Vec<String> = checks
-        .iter()
-        .map(|c| {
-            let mut parts = vec![c.program.as_str()];
-            parts.extend(c.args.iter().map(String::as_str));
-            parts.join(" ")
-        })
-        .collect();
-
-    for expected in &expected_from_workflows {
-        assert!(
-            code_cmds.contains(expected),
-            "workflow check command missing from ci_aligned_host_checks(): {expected:?} (have {code_cmds:?})"
-        );
-    }
-    for code in &code_cmds {
-        assert!(
-            expected_from_workflows.contains(code),
-            "ci_aligned_host_checks() command not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
-        );
-    }
-
+    // UI checks run unconditionally, matching check.yml.
     let runner = RealHostCheckRunner::ci_aligned();
     let rust_only = runner.commands_for_range(&["crates/polyclave-hub/src/pr_gate.rs".into()]);
-    assert!(!rust_only.iter().any(|c| c.workdir_rel.is_some()));
+    assert_eq!(rust_only, checks);
     let with_ui =
         runner.commands_for_range(&["apps/polyclave-app/ui/src/views/inspector.ts".into()]);
-    assert_eq!(with_ui.len(), checks.len());
+    assert_eq!(with_ui, checks);
+
+    // Mutation test: adding an extra command inside a multi-line `run: |` block fails comparison.
+    let mutated = check_yml.replacen(
+        "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts",
+        "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts\n          cargo test --locked -p polyclave-core --smoke-extra",
+        1,
+    );
+    assert_ne!(mutated, check_yml);
+    let drift = compare_workflow_and_host_checks(&mutated, &privacy_yml, &checks).unwrap_err();
+    assert!(
+        drift.contains("cargo test --locked -p polyclave-core --smoke-extra"),
+        "{drift}"
+    );
 }
 
 struct JobScratchFixture {
@@ -5574,6 +5631,9 @@ fn job_branch_request(
 #[tokio::test]
 async fn job_branch_gate_real_path_reviews_two_commits_runs_checks_and_stops_at_approval() {
     let fix = setup_job_branch_scratch("lead/gate-local");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let reviewer = Arc::new(CapturingJobReviewer {
         verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
         seen: Mutex::new(Vec::new()),
@@ -5648,6 +5708,9 @@ async fn job_branch_gate_real_path_reviews_two_commits_runs_checks_and_stops_at_
 #[tokio::test]
 async fn job_branch_gate_on_single_account_never_pushes_or_opens_pr() {
     let fix = setup_job_branch_scratch("lead/gh-no-push");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let scm = RacingScm::new(EnableAnswer::Armed);
     let pusher = Arc::new(MockPusher {
         pushed: Mutex::new(Vec::new()),
@@ -5692,6 +5755,9 @@ async fn job_branch_gate_on_single_account_never_pushes_or_opens_pr() {
 #[tokio::test]
 async fn job_branch_gate_failing_check_keeps_gate_and_names_command() {
     let fix = setup_job_branch_scratch("lead/failing-check");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let failing_cmd = "sh -c echo check-boom >&2; exit 7";
     let check_runner = Arc::new(RealHostCheckRunner::with_commands(vec![
         HostCheckCommand {
@@ -5733,7 +5799,7 @@ async fn job_branch_gate_failing_check_keeps_gate_and_names_command() {
     let gate = run_pr_gate(&deps, req).await.unwrap();
 
     assert_ne!(gate.status, PrGateStatus::AwaitingHumanApproval);
-    assert_eq!(gate.status, PrGateStatus::Failed);
+    assert_eq!(gate.status, PrGateStatus::AwaitingChecks);
     assert!(
         gate.status_detail
             .as_deref()
@@ -5985,6 +6051,9 @@ async fn job_branch_gate_revise_advances_fast_forward_and_escalates_on_third_rou
 #[tokio::test]
 async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
     let fix = setup_job_branch_scratch("lead/gh-approve-refuse");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let scm = RacingScm::new(EnableAnswer::Armed);
     let deps = PrGateDeps {
         store: fix.store.clone(),
@@ -6048,6 +6117,9 @@ async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
 #[tokio::test]
 async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_guard() {
     let fix = setup_job_branch_scratch("lead/cargo-cache");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let cache_dir = fix._dir.path().join("polyclave-cache");
     let shared_target = polyclave_core::worktree::shared_cargo_target_dir(&cache_dir, &fix.repo);
     assert!(shared_target.starts_with(&cache_dir));
@@ -6080,7 +6152,7 @@ async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_gu
     };
     let low_req = job_branch_request(&fix, "lead/cargo-cache", &fix.c2_sha, ScmPolicy::LocalOnly);
     let low_gate = run_pr_gate(&low_deps, low_req).await.unwrap();
-    assert_eq!(low_gate.status, PrGateStatus::Failed);
+    assert_eq!(low_gate.status, PrGateStatus::AwaitingChecks);
     assert_eq!(low_gate.host_checks.len(), 1);
     assert!(!low_gate.host_checks[0].passed);
     assert!(
@@ -6093,6 +6165,9 @@ async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_gu
     // 2. Above threshold: `CARGO_TARGET_DIR` points to the host-owned per-project cache dir,
     // NOT the checkout's `target/`.
     let fix2 = setup_job_branch_scratch("lead/cargo-cache-ok");
+    fix2.store
+        .set_job_branch_host_checks_enabled(fix2.repo.to_str().unwrap(), true)
+        .unwrap();
     let cache_dir2 = fix2._dir.path().join("polyclave-cache");
     let shared_target2 = polyclave_core::worktree::shared_cargo_target_dir(&cache_dir2, &fix2.repo);
     let ok_runner = RealHostCheckRunner::with_commands(vec![HostCheckCommand {
@@ -6283,6 +6358,9 @@ async fn ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_sta
 async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_without_duplicate_review(
 ) {
     let fix = setup_job_branch_scratch("lead/restart-checks");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let req = job_branch_request(
         &fix,
         "lead/restart-checks",
@@ -6387,6 +6465,9 @@ async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_
 #[tokio::test]
 async fn job_branch_gate_awaiting_checks_resumes_without_reviewer_lookup() {
     let fix = setup_job_branch_scratch("lead/resume-no-reviewer");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let mut req = job_branch_request(
         &fix,
         "lead/resume-no-reviewer",
@@ -6476,6 +6557,9 @@ async fn ci_aligned_host_checks_include_browser_channel_and_report_missing_brows
     );
 
     let fix = setup_job_branch_scratch("lead/missing-browser");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
     let runner = RealHostCheckRunner::with_commands(Vec::new());
 
     // 1. Missing Playwright Chromium reports "browser not installed".
@@ -6641,11 +6725,180 @@ async fn ci_aligned_host_checks_include_browser_channel_and_report_missing_brows
         ScmPolicy::LocalOnly,
     );
     let failed_gate = run_pr_gate(&deps, req).await.unwrap();
-    assert_eq!(failed_gate.status, PrGateStatus::Failed);
+    assert_eq!(failed_gate.status, PrGateStatus::AwaitingChecks);
     let detail = failed_gate.status_detail.as_deref().unwrap_or("");
     assert!(detail.contains("browser not installed"), "{detail}");
     assert!(
         detail.contains(&missing_chromium.display_command()),
         "{detail}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn host_check_streams_bounded_output_without_buffering_megabytes() {
+    let fix = setup_job_branch_scratch("lead/bounded-output");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
+    let check_runner = Arc::new(RealHostCheckRunner::with_commands(vec![HostCheckCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "yes 0123456789abcdef | head -c 20971520; yes err0123456789abc | head -c 10485760 >&2; exit 0".into(),
+        ],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    }]));
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(check_runner),
+    };
+    let req = job_branch_request(
+        &fix,
+        "lead/bounded-output",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate.host_checks.len(), 1);
+    assert!(gate.host_checks[0].passed);
+    assert_eq!(gate.host_checks[0].exit_status, 0);
+    assert!(
+        gate.host_checks[0].output.len() < 8300,
+        "output len was {}",
+        gate.host_checks[0].output.len()
+    );
+    assert!(
+        gate.host_checks[0].output.contains("[output truncated]"),
+        "{}",
+        gate.host_checks[0].output
+    );
+}
+
+#[tokio::test]
+async fn job_branch_gate_host_checks_off_by_default_and_enabled_when_opted_in() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRunner(AtomicUsize);
+    impl HostCheckRunner for CountingRunner {
+        fn commands_for_range(&self, _touched_files: &[String]) -> Vec<HostCheckCommand> {
+            vec![HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            }]
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let command = cmd.display_command();
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "ok".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    // 1. Default-off path through execute_admitted_pr_gate.
+    let fix_off = setup_job_branch_scratch("lead/checks-default-off");
+    assert!(!fix_off
+        .store
+        .job_branch_host_checks_enabled(fix_off.repo.to_str().unwrap())
+        .unwrap());
+    let off_runner = Arc::new(CountingRunner(AtomicUsize::new(0)));
+    let deps_off = PrGateDeps {
+        store: fix_off.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(off_runner.clone()),
+    };
+    let req_off = job_branch_request(
+        &fix_off,
+        "lead/checks-default-off",
+        &fix_off.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted_off, selected_off) = admit_pr_gate(&deps_off.store, &req_off).unwrap();
+    let gate_off = execute_admitted_pr_gate(&deps_off, admitted_off, req_off, selected_off)
+        .await
+        .unwrap();
+    assert_eq!(gate_off.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(
+        gate_off.status_detail.as_deref(),
+        Some("host checks not run: sandboxing not yet available")
+    );
+    assert!(gate_off.host_checks.is_empty());
+    assert_eq!(off_runner.0.load(Ordering::SeqCst), 0);
+
+    // 2. Enabled path through execute_admitted_pr_gate still runs checks.
+    let fix_on = setup_job_branch_scratch("lead/checks-opted-in");
+    fix_on
+        .store
+        .set_job_branch_host_checks_enabled(fix_on.repo.to_str().unwrap(), true)
+        .unwrap();
+    let on_runner = Arc::new(CountingRunner(AtomicUsize::new(0)));
+    let deps_on = PrGateDeps {
+        store: fix_on.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(on_runner.clone()),
+    };
+    let req_on = job_branch_request(
+        &fix_on,
+        "lead/checks-opted-in",
+        &fix_on.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted_on, selected_on) = admit_pr_gate(&deps_on.store, &req_on).unwrap();
+    let gate_on = execute_admitted_pr_gate(&deps_on, admitted_on, req_on, selected_on)
+        .await
+        .unwrap();
+    assert_eq!(gate_on.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate_on.status_detail, None);
+    assert_eq!(gate_on.host_checks.len(), 1);
+    assert!(gate_on.host_checks[0].passed);
+    assert_eq!(on_runner.0.load(Ordering::SeqCst), 1);
 }

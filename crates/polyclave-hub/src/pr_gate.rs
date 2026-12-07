@@ -738,7 +738,7 @@ pub fn ci_aligned_host_checks() -> Vec<HostCheckCommand> {
         program: program.to_owned(),
         args: args.iter().map(|s| (*s).to_owned()).collect(),
         workdir_rel: Some("apps/polyclave-app/ui".to_owned()),
-        when_touches_prefix: Some("apps/polyclave-app/ui".to_owned()),
+        when_touches_prefix: None,
         pass_base_sha: false,
         env: env
             .into_iter()
@@ -1158,13 +1158,16 @@ impl HostCheckRunner for RealHostCheckRunner {
                 }
                 child
                     .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
                     .current_dir(&workdir)
                     .args(&cmd_spec.args);
                 if cmd_spec.pass_base_sha {
                     child.arg(&base_sha);
                 }
-                let output = match child.output() {
-                    Ok(out) => out,
+                const MAX_OUTPUT_BYTES: usize = 8192;
+                let mut spawned = match child.spawn() {
+                    Ok(child) => child,
                     Err(err) => {
                         return Ok(HostCheckOutcome {
                             command: display,
@@ -1174,22 +1177,96 @@ impl HostCheckRunner for RealHostCheckRunner {
                         });
                     }
                 };
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
+                fn drain_bounded_pipe(
+                    reader: Option<impl std::io::Read>,
+                    max_bytes: usize,
+                ) -> std::io::Result<(Vec<u8>, bool)> {
+                    let Some(mut reader) = reader else {
+                        return Ok((Vec::new(), false));
+                    };
+                    let mut buf = Vec::new();
+                    let mut truncated = false;
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match reader.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if buf.len() < max_bytes {
+                                    let take = (max_bytes - buf.len()).min(n);
+                                    buf.extend_from_slice(&chunk[..take]);
+                                    if take < n {
+                                        truncated = true;
+                                    }
+                                } else {
+                                    truncated = true;
+                                }
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    Ok((buf, truncated))
+                }
+                let stdout_pipe = spawned.stdout.take();
+                let stderr_pipe = spawned.stderr.take();
+                let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+                    let stdout_handle =
+                        scope.spawn(|| drain_bounded_pipe(stdout_pipe, MAX_OUTPUT_BYTES));
+                    let stderr_res = drain_bounded_pipe(stderr_pipe, MAX_OUTPUT_BYTES);
+                    let stdout_res = stdout_handle
+                        .join()
+                        .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
+                    (stdout_res, stderr_res)
+                });
+                let status = match spawned.wait() {
+                    Ok(status) => status,
+                    Err(err) => {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: format!("failed to wait for check command: {err}"),
+                            passed: false,
+                        });
+                    }
+                };
+                let (stdout_bytes, stdout_truncated) = match stdout_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: format!("failed to read check stdout: {err}"),
+                            passed: false,
+                        });
+                    }
+                };
+                let (stderr_bytes, stderr_truncated) = match stderr_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: format!("failed to read check stderr: {err}"),
+                            passed: false,
+                        });
+                    }
+                };
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 let combined = match (stdout.trim(), stderr.trim()) {
                     ("", "") => String::new(),
                     (_, "") => stdout.into_owned(),
                     ("", _) => stderr.into_owned(),
                     _ => format!("{stdout}\n{stderr}"),
                 };
-                const MAX_OUTPUT_BYTES: usize = 8192;
-                let bounded = if combined.len() <= MAX_OUTPUT_BYTES {
+                let stream_truncated = stdout_truncated || stderr_truncated;
+                let bounded = if !stream_truncated && combined.len() <= MAX_OUTPUT_BYTES {
                     combined.clone()
                 } else {
                     let cut = combined.floor_char_boundary(MAX_OUTPUT_BYTES);
                     format!("{}\n[output truncated]", &combined[..cut])
                 };
-                let final_output = if !output.status.success()
+                let final_output = if !status.success()
                     && is_browser_check(&cmd_spec)
                     && is_missing_browser_error(&combined)
                 {
@@ -1209,9 +1286,9 @@ impl HostCheckRunner for RealHostCheckRunner {
                 };
                 Ok(HostCheckOutcome {
                     command: display,
-                    exit_status: output.status.code().unwrap_or(-1),
+                    exit_status: status.code().unwrap_or(-1),
                     output: final_output,
-                    passed: output.status.success(),
+                    passed: status.success(),
                 })
             })
             .await
@@ -3162,6 +3239,162 @@ fn reviewable_diff_job_branch(
     .map(Some)
 }
 
+fn load_ticket_trusted_commits(
+    store: &Store,
+    ticket_id: &str,
+    git_dir: &Path,
+    mirror_dir: Option<&Path>,
+) -> std::result::Result<std::collections::HashSet<String>, String> {
+    let verified_runs = store
+        .trusted_ticket_run_commit_ranges(ticket_id)
+        .map_err(|_| "could not read ticket commit records".to_owned())?;
+    let fix_commits = store
+        .pr_gate_fix_commits_for_ticket(ticket_id)
+        .map_err(|_| "could not read ticket fix commit records".to_owned())?;
+
+    let mut trusted: std::collections::HashSet<String> = fix_commits.into_iter().collect();
+    for (run_base, result_sha, attempt_from) in verified_runs {
+        let result_sha = result_sha.trim().to_owned();
+        if result_sha.is_empty() {
+            continue;
+        }
+        trusted.insert(result_sha.clone());
+        let start = if !attempt_from.trim().is_empty() {
+            attempt_from.trim()
+        } else {
+            run_base.trim()
+        };
+        if is_full_oid(start) && is_full_oid(&result_sha) && start != result_sha {
+            let range = polyclave_core::mirror::MirrorManager::commit_range_hashes_in_dir(
+                git_dir,
+                start,
+                &result_sha,
+            )
+            .or_else(|_| match mirror_dir {
+                Some(mirror) => polyclave_core::mirror::MirrorManager::commit_range_hashes_in_dir(
+                    mirror,
+                    start,
+                    &result_sha,
+                ),
+                None => Ok(Vec::new()),
+            })
+            .unwrap_or_default();
+            for sha in range {
+                trusted.insert(sha);
+            }
+        }
+    }
+    Ok(trusted)
+}
+
+/// Verifies that every commit in `base_sha..head_sha` is accounted for by a
+/// trusted host record of `ticket_id` (an R1-verified Worker result and any
+/// accepted-Attempt commits reachable from it, or a commit created by a gate's
+/// fix rounds for `ticket_id`). Refuses with a message naming the first foreign
+/// commit.
+pub fn verify_job_branch_ticket_ownership(
+    store: &Store,
+    ticket_id: &str,
+    git_dir: &Path,
+    mirror_dir: Option<&Path>,
+    base_sha: &str,
+    head_sha: &str,
+) -> std::result::Result<(), String> {
+    let commits = polyclave_core::mirror::MirrorManager::commit_range_hashes_in_dir(
+        git_dir, base_sha, head_sha,
+    )
+    .map_err(|err| match err {
+        GitError::Invalid(msg) => msg.to_owned(),
+        _ => "could not inspect job branch commits".to_owned(),
+    })?;
+    if commits.is_empty() {
+        return Err("job_branch has no commits belonging to this ticket".to_owned());
+    }
+    let trusted = load_ticket_trusted_commits(store, ticket_id, git_dir, mirror_dir)?;
+    for sha in commits {
+        if !trusted.contains(&sha) {
+            return Err(format!(
+                "job_branch commit {sha} does not belong to ticket {ticket_id}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_and_record_job_branch_fix_round(
+    deps: &PrGateDeps,
+    gate: &PrGateDto,
+    hub_session_id: Option<&str>,
+    mirror: &Path,
+    prev_head: &str,
+    new_head: &str,
+    phase: &str,
+) -> Result<Option<PrGateDto>> {
+    let added = polyclave_core::mirror::MirrorManager::commit_range_hashes_in_dir(
+        mirror, prev_head, new_head,
+    )
+    .map_err(map_git_err)?;
+    if added.is_empty() {
+        return escalate_job_branch_with_detail(
+            deps,
+            &gate.id,
+            hub_session_id,
+            &format!("{phase}_empty"),
+            &format!(
+                "the {phase} Worker produced no new commit on {}",
+                gate.branch
+            ),
+        )
+        .map(Some);
+    }
+    let trusted = load_ticket_trusted_commits(&deps.store, &gate.ticket_id, mirror, None)
+        .map_err(|_| Error::Store)?;
+    if added.iter().all(|sha| trusted.contains(sha)) {
+        let _ = deps
+            .store
+            .record_pr_gate_fix_commit(&gate.id, &gate.ticket_id, new_head);
+        return Ok(None);
+    }
+    let foreign_run = deps
+        .store
+        .other_ticket_for_result_sha(new_head, &gate.ticket_id)
+        .map_err(map_store_err)?;
+    if let Some(other_ticket) = foreign_run {
+        return escalate_job_branch_with_detail(
+            deps,
+            &gate.id,
+            hub_session_id,
+            &format!("{phase}_foreign_commit"),
+            &format!(
+                "job_branch commit {new_head} belongs to ticket {other_ticket}, not {}",
+                gate.ticket_id
+            ),
+        )
+        .map(Some);
+    }
+    if added.len() == 1 && added[0] == new_head {
+        deps.store
+            .record_pr_gate_fix_commit(&gate.id, &gate.ticket_id, new_head)
+            .map_err(map_store_err)?;
+        return Ok(None);
+    }
+    let first_foreign = added
+        .into_iter()
+        .find(|sha| !trusted.contains(sha))
+        .unwrap_or_else(|| new_head.to_owned());
+    escalate_job_branch_with_detail(
+        deps,
+        &gate.id,
+        hub_session_id,
+        &format!("{phase}_foreign_commit"),
+        &format!(
+            "job_branch commit {first_foreign} does not belong to ticket {}",
+            gate.ticket_id
+        ),
+    )
+    .map(Some)
+}
+
 /// Executes a job-branch gate (`lead/<job>` against `main`):
 /// AI review + up to 2 fast-forward fix rounds first, then CI-aligned host
 /// checks in a disposable worktree, stopping at `awaiting_human_approval`.
@@ -3280,6 +3513,17 @@ async fn execute_job_branch_gate(
                         scope2.violations.join(", ")
                     ),
                 );
+            }
+            if let Some(escalated) = verify_and_record_job_branch_fix_round(
+                deps,
+                &gate,
+                notice_hub.as_deref(),
+                &req.mirror_path,
+                &current_head,
+                &bounced,
+                "bounce",
+            )? {
+                return Ok(escalated);
             }
             if let Some(repo_cwd) = req.repo_cwd.as_deref() {
                 if let Err(err) =
@@ -3763,6 +4007,18 @@ async fn execute_job_branch_gate(
                 return Ok(escalated);
             }
 
+            if let Some(escalated) = verify_and_record_job_branch_fix_round(
+                deps,
+                &gate,
+                notice_hub.as_deref(),
+                &req.mirror_path,
+                &current_head,
+                &new_head,
+                "revise",
+            )? {
+                return Ok(escalated);
+            }
+
             if let Some(repo_cwd) = req.repo_cwd.as_deref() {
                 if let Err(err) =
                     polyclave_core::mirror::MirrorManager::fast_forward_job_branch_in_repo(
@@ -3794,8 +4050,58 @@ async fn execute_job_branch_gate(
         }
     }
 
-    // Review passed: run CI-aligned host checks in a disposable worktree at
-    // `current_head` before waiting for human approval.
+    // Review passed. Host checks are off by default until gate-sandbox lands
+    // unless explicitly enabled in the project's ledger settings.
+    let project_repo_cwd: Option<String> = match req.repo_cwd.as_deref().and_then(|p| p.to_str()) {
+        Some(s) => Some(s.to_owned()),
+        None => {
+            let run_id = gate.run_id.clone();
+            deps.store
+                .read(move |db| {
+                    let mut stmt = db.prepare("SELECT repo_cwd FROM runs WHERE id=?1")?;
+                    let mut rows = stmt.query([&run_id])?;
+                    Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
+                })
+                .map_err(map_store_err)?
+        }
+    };
+    let host_checks_enabled = match project_repo_cwd.as_deref() {
+        Some(repo) => deps
+            .store
+            .job_branch_host_checks_enabled(repo)
+            .map_err(map_store_err)?,
+        None => false,
+    };
+    if !host_checks_enabled {
+        gate = deps
+            .store
+            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
+            .map_err(map_store_err)?;
+        if gate.status != PrGateStatus::Approved {
+            return Ok(gate);
+        }
+        let waiting = deps
+            .store
+            .await_human_approval_with_detail(
+                &gate.id,
+                &current_head,
+                Some("host checks not run: sandboxing not yet available"),
+            )
+            .map_err(map_store_err)?;
+        enqueue_hub_notice(
+            &deps.store,
+            notice_hub.as_deref(),
+            &format!("pr_gate:{}:awaiting_human", waiting.id),
+            &format!(
+                "PR gate {} passed review on {}; host checks not run: sandboxing not yet available; awaiting human approval",
+                waiting.id, waiting.branch
+            ),
+        );
+        return Ok(waiting);
+    }
+
+    // Run CI-aligned host checks in a disposable worktree at `current_head`
+    // before waiting for human approval.
     gate = deps
         .store
         .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::AwaitingChecks)
@@ -3899,28 +4205,28 @@ async fn execute_job_branch_gate(
         } else {
             format!("host check failed: {}", failed.command)
         };
-        let failed_gate = deps
+        let awaiting_gate = deps
             .store
-            .set_pr_gate_failed(&gate.id, &detail)
+            .set_pr_gate_awaiting_checks_detail(&gate.id, &detail)
             .map_err(map_store_err)?;
         let notice = if missing_browser {
             format!(
                 "PR gate {} host check failed ({}, exit {}): browser not installed",
-                failed_gate.id, failed.command, failed.exit_status
+                awaiting_gate.id, failed.command, failed.exit_status
             )
         } else {
             format!(
                 "PR gate {} host check failed ({}, exit {})",
-                failed_gate.id, failed.command, failed.exit_status
+                awaiting_gate.id, failed.command, failed.exit_status
             )
         };
         enqueue_hub_notice(
             &deps.store,
             notice_hub.as_deref(),
-            &format!("pr_gate:{}:host_check_failed", failed_gate.id),
+            &format!("pr_gate:{}:host_check_failed", awaiting_gate.id),
             &notice,
         );
-        return Ok(failed_gate);
+        return Ok(awaiting_gate);
     }
 
     let waiting = deps

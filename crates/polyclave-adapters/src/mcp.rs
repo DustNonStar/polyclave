@@ -700,6 +700,10 @@ struct Proposal {
     tags: Vec<String>,
 }
 
+pub fn worker_tool_definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value> {
+    definitions(read_only, can_stage, review_only)
+}
+
 fn definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value> {
     let str_type = json!({"type":"string"});
     let mut result = vec![];

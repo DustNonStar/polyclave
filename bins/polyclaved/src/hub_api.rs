@@ -1163,6 +1163,8 @@ struct Stage2Deps {
     check_runner: Mutex<Option<Arc<dyn HostCheckRunner>>>,
     council_participants: Mutex<Option<Vec<CouncilParticipant>>>,
     default_reviewers: Mutex<Option<Vec<ReviewerSpec>>>,
+    #[cfg(test)]
+    get_run_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Stage2Deps {
@@ -1175,6 +1177,8 @@ impl Stage2Deps {
             check_runner: Mutex::new(None),
             council_participants: Mutex::new(None),
             default_reviewers: Mutex::new(None),
+            #[cfg(test)]
+            get_run_hook: Mutex::new(None),
         }
     }
 }
@@ -1970,6 +1974,56 @@ impl Hub {
                     .unwrap_or_else(|| "main".to_owned());
                 let expected_base_sha = gate.base_sha.clone();
                 let head = gate.head_sha.clone();
+                let repo_cwd_owned = run.repo_cwd.clone();
+                let mirror_owned = mirror.clone();
+                let ticket_owned = gate.ticket_id.clone();
+                let store_for_verify = self.store.clone();
+                let jb_for_verify = job_branch.clone();
+                let head_for_verify = head.clone();
+                let base_for_verify = expected_base_sha.clone();
+                blocking(move || {
+                    let live_head = polyclave_core::mirror::MirrorManager::branch_tip_oid(
+                        FsPath::new(&repo_cwd_owned),
+                        &jb_for_verify,
+                    )
+                    .map_err(|err| match err {
+                        polyclave_core::GitError::Invalid(msg) => Error::Http {
+                            status: 409,
+                            detail: msg.to_owned(),
+                        },
+                        _ => Error::Store,
+                    })?
+                    .ok_or_else(|| Error::Http {
+                        status: 409,
+                        detail: format!("job branch {jb_for_verify} does not exist"),
+                    })?;
+                    polyclave_hub::pr_gate::verify_job_branch_ticket_ownership(
+                        &store_for_verify,
+                        &ticket_owned,
+                        FsPath::new(&repo_cwd_owned),
+                        Some(FsPath::new(&mirror_owned)),
+                        &base_for_verify,
+                        &live_head,
+                    )
+                    .map_err(|detail| Error::Http {
+                        status: 409,
+                        detail,
+                    })?;
+                    polyclave_hub::pr_gate::verify_job_branch_ticket_ownership(
+                        &store_for_verify,
+                        &ticket_owned,
+                        FsPath::new(&repo_cwd_owned),
+                        Some(FsPath::new(&mirror_owned)),
+                        &base_for_verify,
+                        &head_for_verify,
+                    )
+                    .map_err(|detail| Error::Http {
+                        status: 409,
+                        detail,
+                    })?;
+                    Ok(())
+                })
+                .await?;
                 let runs = self.runs.clone();
                 let jb_for_git = job_branch.clone();
                 let bb_for_git = base_branch.clone();
@@ -1995,10 +2049,21 @@ impl Hub {
                         })
                 })
                 .await?;
-                let detail = format!(
-                    "merged {job_branch} into {base_branch} at {}",
-                    gate.head_sha
-                );
+                let had_host_checks = gate
+                    .host_checks
+                    .iter()
+                    .any(|c| c.checked_sha == gate.head_sha);
+                let detail = if had_host_checks {
+                    format!(
+                        "merged {job_branch} into {base_branch} at {}",
+                        gate.head_sha
+                    )
+                } else {
+                    format!(
+                        "merged {job_branch} into {base_branch} at {} (host checks not run)",
+                        gate.head_sha
+                    )
+                };
                 let merged = self
                     .store
                     .record_local_job_branch_merged(gate_id, expected_sha, &gate.head_sha, &detail)
@@ -2024,6 +2089,7 @@ impl Hub {
 
     /// Admits a PR gate synchronously (I1/I3) and runs its long lifecycle in a
     /// lifecycle-owned background task, returning the `pending` gate immediately.
+    #[cfg(test)]
     pub async fn start_pr_gate_async(
         &self,
         deps: PrGateDeps,
@@ -2036,7 +2102,28 @@ impl Hub {
         };
         let lock = self.lifecycle.gate_lock(&id);
         let guard = lock.lock().await;
-        let result = self.start_pr_gate_locked(deps, req).await;
+        let result = self.start_pr_gate_locked(None, deps, req).await;
+        drop(guard);
+        self.lifecycle.release_gate_lock(&id, &lock);
+        result
+    }
+
+    /// Admits a PR gate or safely retries checks on an existing `AwaitingChecks`
+    /// job-branch gate when `target_id` names that gate.
+    pub async fn start_or_resume_pr_gate_async(
+        &self,
+        target_id: &str,
+        deps: PrGateDeps,
+        req: RunPrGateRequest,
+    ) -> HubResult<PrGateDto> {
+        let id = if req.kind == polyclave_proto::PrGateKind::JobBranch {
+            format!("job:{}", req.branch)
+        } else {
+            req.run_id.clone()
+        };
+        let lock = self.lifecycle.gate_lock(&id);
+        let guard = lock.lock().await;
+        let result = self.start_pr_gate_locked(Some(target_id), deps, req).await;
         drop(guard);
         self.lifecycle.release_gate_lock(&id, &lock);
         result
@@ -2085,9 +2172,57 @@ impl Hub {
 
     async fn start_pr_gate_locked(
         &self,
+        resume_gate_id: Option<&str>,
         deps: PrGateDeps,
         req: RunPrGateRequest,
     ) -> HubResult<PrGateDto> {
+        if let Some(gid) = resume_gate_id {
+            if let Ok(existing) = self.store.pr_gate(gid) {
+                if existing.id == gid
+                    && existing.kind == polyclave_proto::PrGateKind::JobBranch
+                    && existing.status == polyclave_proto::PrGateStatus::AwaitingChecks
+                    && existing.head_sha == req.head_sha
+                {
+                    let already_running = {
+                        let tasks = self.lifecycle.pr_gate_tasks.lock().await;
+                        tasks
+                            .get(&existing.id)
+                            .is_some_and(|handle| !handle.is_finished())
+                    };
+                    if already_running {
+                        return Err(Error::Http {
+                            status: 409,
+                            detail: "PR gate checks are already running".into(),
+                        });
+                    }
+                    let gate_id = existing.id.clone();
+                    let store_for_clear = self.store.clone();
+                    let refreshed = blocking(move || {
+                        store_for_clear
+                            .set_pr_gate_status_unless_terminal(
+                                &gate_id,
+                                polyclave_proto::PrGateStatus::AwaitingChecks,
+                            )
+                            .map_err(|_| Error::Store)
+                    })
+                    .await?;
+                    let gate_id = refreshed.id.clone();
+                    let gate_for_task = refreshed.clone();
+                    let hub_session_id = req.hub_session_id.clone();
+                    let task_deps = deps.clone();
+                    self.spawn_pr_gate_task(gate_id, hub_session_id, deps, async move {
+                        polyclave_hub::pr_gate::recover_and_resume_job_branch_gate(
+                            &task_deps,
+                            gate_for_task,
+                            req,
+                        )
+                        .await
+                    })
+                    .await;
+                    return Ok(refreshed);
+                }
+            }
+        }
         let store = deps.store.clone();
         let req_for_admit = req.clone();
         let (gate, selected_reviewers) =
@@ -2129,8 +2264,31 @@ impl Hub {
             if already_running {
                 continue;
             }
-            let Ok((req, deps)) = self.prepare_job_branch_resume(&gate) else {
-                continue;
+            let (req, deps) = match self.prepare_job_branch_resume(&gate) {
+                Ok(ok) => ok,
+                Err(PrGatePrepError::Invalid(detail)) => {
+                    let _ = self.store.set_pr_gate_escalated_detail(&gate.id, detail);
+                    if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
+                        let _ = self.store.hub_enqueue_external(
+                            &hub_id,
+                            &format!("pr_gate:{}:resume_refused", gate.id),
+                            &format!("PR gate {} escalated on resume: {detail}", gate.id),
+                        );
+                    }
+                    continue;
+                }
+                Err(PrGatePrepError::InvalidDetail(detail)) => {
+                    let _ = self.store.set_pr_gate_escalated_detail(&gate.id, &detail);
+                    if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
+                        let _ = self.store.hub_enqueue_external(
+                            &hub_id,
+                            &format!("pr_gate:{}:resume_refused", gate.id),
+                            &format!("PR gate {} escalated on resume: {detail}", gate.id),
+                        );
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
             let gate_id = gate.id.clone();
             let hub_session_id = req.hub_session_id.clone();
@@ -2183,6 +2341,43 @@ impl Hub {
         };
         let base_branch =
             self.resolve_job_branch_base(&gate.ticket_id, FsPath::new(&run.repo_cwd), Some(gate))?;
+        let job_branch = gate
+            .job_branch
+            .as_deref()
+            .unwrap_or(&gate.branch)
+            .to_owned();
+        let (_, live_head_sha) = self
+            .runs
+            .git
+            .resolve_job_branch_range(
+                FsPath::new(&run.repo_cwd),
+                FsPath::new(&mirror_remote),
+                &base_branch,
+                &job_branch,
+            )
+            .map_err(|err| match err {
+                polyclave_core::GitError::Invalid(msg) => PrGatePrepError::Invalid(msg),
+                _ => PrGatePrepError::Invalid("could not resolve job branch range"),
+            })?;
+        self.verify_job_branch_belongs_to_ticket(
+            &gate.ticket_id,
+            FsPath::new(&run.repo_cwd),
+            Some(FsPath::new(&mirror_remote)),
+            &gate.base_sha,
+            &live_head_sha,
+        )?;
+        if live_head_sha != gate.head_sha {
+            self.verify_job_branch_belongs_to_ticket(
+                &gate.ticket_id,
+                FsPath::new(&run.repo_cwd),
+                Some(FsPath::new(&mirror_remote)),
+                &gate.base_sha,
+                &gate.head_sha,
+            )?;
+            return Err(PrGatePrepError::Invalid(
+                "job branch head changed while offline",
+            ));
+        }
         let repo_cwd = Some(PathBuf::from(&run.repo_cwd));
         let cargo_target_dir = repo_cwd
             .as_deref()
@@ -2228,6 +2423,19 @@ impl Hub {
             },
             deps,
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_next_get_run(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.stage2.get_run_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fire_get_run_hook(&self) {
+        let hook = self.stage2.get_run_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     #[cfg(test)]
@@ -2384,7 +2592,7 @@ impl Hub {
         };
         let started = match self.prepare_pr_gate_run(inputs) {
             Ok((req, deps, _)) => self
-                .start_pr_gate_locked(deps, req)
+                .start_pr_gate_locked(None, deps, req)
                 .await
                 .map(|_| ())
                 .map_err(|err| err.to_string()),
@@ -2773,11 +2981,19 @@ impl Hub {
                 self.verify_job_branch_belongs_to_ticket(
                     &run.ticket_id,
                     FsPath::new(&run.repo_cwd),
-                    &job_branch,
+                    Some(FsPath::new(&mirror_remote)),
                     &base_sha,
                     &head_sha,
-                    existing_gate.as_ref(),
                 )?;
+                if existing_gate.as_ref().is_some_and(|g| {
+                    g.kind == polyclave_proto::PrGateKind::JobBranch
+                        && g.status == polyclave_proto::PrGateStatus::AwaitingChecks
+                        && g.head_sha != head_sha
+                }) {
+                    return Err(PrGatePrepError::Invalid(
+                        "job branch head changed since review; open a new gate",
+                    ));
+                }
                 if inputs
                     .head_sha
                     .as_deref()
@@ -2818,13 +3034,24 @@ impl Hub {
         // Path scope is the Ticket's mandate, never the caller's list.
         let touched_paths = mandate_paths;
         let is_high_risk = inputs.is_high_risk.unwrap_or(false);
-        let mode = inputs.review_mode.unwrap_or(policy.mode);
+        let mode = inputs
+            .review_mode
+            .or_else(|| existing_gate.as_ref().and_then(|g| g.review_mode))
+            .unwrap_or(policy.mode);
         if kind == polyclave_proto::PrGateKind::JobBranch && mode == ReviewMode::Off {
             return Err(PrGatePrepError::Invalid(
                 "job-branch gates require a reviewer",
             ));
         }
-        let reviewers = self.resolve_gate_reviewers(&run, mode, inputs.reviewers, &policy)?;
+        let resuming_awaiting_checks = existing_gate.as_ref().is_some_and(|g| {
+            g.kind == polyclave_proto::PrGateKind::JobBranch
+                && g.status == polyclave_proto::PrGateStatus::AwaitingChecks
+        });
+        let reviewers = if resuming_awaiting_checks {
+            Vec::new()
+        } else {
+            self.resolve_gate_reviewers(&run, mode, inputs.reviewers, &policy)?
+        };
         let hub_session_id = inputs
             .hub_session_id
             .or_else(|| Some(run.hub_session_id.clone()));
@@ -2975,87 +3202,19 @@ impl Hub {
         &self,
         ticket_id: &str,
         repo_cwd: &FsPath,
-        job_branch: &str,
+        mirror_cwd: Option<&FsPath>,
         base_sha: &str,
         head_sha: &str,
-        existing_gate: Option<&PrGateDto>,
     ) -> Result<(), PrGatePrepError> {
-        if existing_gate.is_some_and(|g| {
-            g.ticket_id == ticket_id && g.job_branch.as_deref() == Some(job_branch)
-        }) {
-            return Ok(());
-        }
-        let ticket = ticket_id.to_owned();
-        let jb = job_branch.to_owned();
-        let repo_canon =
-            polyclave_os::canonical_real_path(repo_cwd).unwrap_or_else(|_| repo_cwd.to_path_buf());
-        let (ticket_uses_branch, other_repos, ticket_runs): (
-            bool,
-            Vec<String>,
-            Vec<(String, String, String)>,
-        ) = self
-            .store
-            .read(move |db| {
-                let ticket_uses: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND base_branch=?2)",
-                    params![ticket, jb],
-                    |r| r.get(0),
-                )?;
-                let mut other_stmt = db.prepare(
-                    "SELECT DISTINCT repo_cwd FROM runs WHERE ticket_id!=?1 AND base_branch=?2",
-                )?;
-                let others = other_stmt
-                    .query_map(params![ticket, jb], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut runs_stmt = db.prepare(
-                    "SELECT id, COALESCE(result_sha,''), COALESCE(observed_sha,'')
-                     FROM runs WHERE ticket_id=?1",
-                )?;
-                let runs = runs_stmt
-                    .query_map([&ticket], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok((ticket_uses, others, runs))
-            })
-            .map_err(|_| PrGatePrepError::Internal)?;
-
-        let claimed_by_other = other_repos.into_iter().any(|other| {
-            let other_canon = polyclave_os::canonical_real_path(FsPath::new(&other))
-                .unwrap_or_else(|_| PathBuf::from(other));
-            other_canon == repo_canon
-        });
-        if claimed_by_other {
-            return Err(PrGatePrepError::Invalid(
-                "job_branch belongs to another ticket",
-            ));
-        }
-        if ticket_uses_branch {
-            return Ok(());
-        }
-
-        let commits = self
-            .runs
-            .git
-            .job_branch_range_commits(repo_cwd, base_sha, head_sha)
-            .map_err(|err| match err {
-                polyclave_core::GitError::Invalid(msg) => PrGatePrepError::Invalid(msg),
-                _ => PrGatePrepError::Invalid("could not inspect job branch commits"),
-            })?;
-        if commits.is_empty() {
-            return Err(PrGatePrepError::Invalid(
-                "job_branch has no commits belonging to this ticket",
-            ));
-        }
-        let all_belong_to_ticket = commits.iter().all(|(sha, trailers)| {
-            ticket_runs.iter().any(|(id, result_sha, observed_sha)| {
-                result_sha == sha || observed_sha == sha || trailers.iter().any(|t| t == id)
-            })
-        });
-        if !all_belong_to_ticket {
-            return Err(PrGatePrepError::Invalid(
-                "job_branch does not belong to this ticket",
-            ));
-        }
-        Ok(())
+        polyclave_hub::pr_gate::verify_job_branch_ticket_ownership(
+            &self.store,
+            ticket_id,
+            repo_cwd,
+            mirror_cwd,
+            base_sha,
+            head_sha,
+        )
+        .map_err(PrGatePrepError::InvalidDetail)
     }
     pub async fn close(&self) {
         self.runner.set_completion_sink(None);
@@ -3718,6 +3877,7 @@ pub(crate) enum PrGatePrepError {
     NotFound,
     ScmUnconfigured,
     Invalid(&'static str),
+    InvalidDetail(String),
     Internal,
 }
 

@@ -6,10 +6,9 @@ use rusqlite::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
-};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,6 +19,7 @@ const MAX_IDLE_READERS: usize = 4;
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
+#[cfg(test)]
 type ReadGate = Box<dyn FnOnce() + Send>;
 
 struct Inner {
@@ -27,7 +27,9 @@ struct Inner {
     sender: Option<mpsc::SyncSender<Job>>,
     thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
+    #[cfg(test)]
     read_gate_armed: AtomicBool,
+    #[cfg(test)]
     read_gate: Mutex<Option<ReadGate>>,
     mcp_activity: Mutex<HashMap<i64, Instant>>,
     turn_activity: Mutex<HashMap<i64, Instant>>,
@@ -172,14 +174,16 @@ impl Store {
             sender: Some(tx),
             thread: Some(thread),
             readers: Mutex::new(Vec::new()),
+            #[cfg(test)]
             read_gate_armed: AtomicBool::new(false),
+            #[cfg(test)]
             read_gate: Mutex::new(None),
             mcp_activity: Mutex::new(HashMap::new()),
             turn_activity: Mutex::new(HashMap::new()),
         })))
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn gate_next_read(&self, gate: impl FnOnce() + Send + 'static) {
         let mut slot = self.0.read_gate.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(Box::new(gate));
@@ -285,6 +289,7 @@ impl Store {
     }
 
     pub fn read<T>(&self, job: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        #[cfg(test)]
         if self.0.read_gate_armed.load(Ordering::Acquire)
             && self.0.read_gate_armed.swap(false, Ordering::AcqRel)
         {
@@ -589,4 +594,30 @@ fn upgrade_runs_vendor(db: &mut Connection) -> Result<()> {
     })();
     let _ = db.pragma_update(None, "foreign_keys", true);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn gate_next_read_fires_once_and_disarms() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("writer-gate.sqlite")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = calls.clone();
+        store.gate_next_read(move || {
+            calls_hook.fetch_add(1, Ordering::SeqCst);
+        });
+        let first: i64 = store
+            .read(|db| Ok(db.query_row("SELECT 1", [], |r| r.get(0))?))
+            .unwrap();
+        let second: i64 = store
+            .read(|db| Ok(db.query_row("SELECT 2", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }
