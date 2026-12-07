@@ -10,6 +10,96 @@ use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
 #[tokio::test]
+async fn readonly_branch_tools_explain_unconfigured_github() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let caller = ToolScope::new(1, "hub", "hub", repo.to_str().unwrap());
+    for name in [
+        "list_branches",
+        "branch_commits",
+        "read_branch_file",
+        "branch_ci_runs",
+    ] {
+        assert!(hub
+            .call_tool(&caller, name, json!({}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("GitHub not connected"));
+    }
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn readonly_branch_tools_use_project_origin_and_scm_client() {
+    async fn fake(uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let path = uri.path();
+        let value = if path == "/repos/o/r/branches" {
+            json!([{"name":"dot/test","commit":{"sha":"abc"}}])
+        } else if path == "/repos/o/r" {
+            json!({"default_branch":"main"})
+        } else if path == "/repos/o/r/compare/main...dot/test" {
+            json!({"commits":[{"sha":"abc","commit":{"message":"change","author":{"name":"test"}}}],"files":[]})
+        } else if path == "/repos/o/r/contents/file" {
+            json!({"type":"file","encoding":"base64","size":2,"content":"aGk="})
+        } else if path == "/repos/o/r/branches/dot/test" {
+            json!({"commit":{"sha":"abc","commit":{"tree":{"sha":"def"}}}})
+        } else if path == "/repos/o/r/git/trees/def" {
+            json!({"truncated":false,"tree":[{"path":"file","mode":"100644","type":"blob","sha":"abc"}]})
+        } else if path == "/repos/o/r/actions/runs" {
+            json!({"total_count":1,"workflow_runs":[{"id":1}]})
+        } else if path == "/repos/o/r/actions/runs/1/jobs" {
+            json!({"total_count":1,"jobs":[{"id":2,"name":"build","conclusion":"success"}]})
+        } else {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(json!({"message":"missing"})),
+            );
+        };
+        (StatusCode::OK, axum::Json(value))
+    }
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().fallback(axum::routing::get(fake)))
+            .await
+            .unwrap()
+    });
+    let client = GitHubScmClient::new(
+        GitHubConfig::new(SecretToken::new("fixture-token"), None).with_base_urls(&base, &base),
+    )
+    .unwrap();
+    hub.set_scm(Arc::new(client));
+    let caller = ToolScope::new(1, "hub", "hub", repo.to_str().unwrap());
+    for (name, args, expected) in [
+        ("list_branches", json!({"prefix":"dot/"}), "dot/test"),
+        ("branch_commits", json!({"branch":"dot/test"}), "change"),
+        (
+            "read_branch_file",
+            json!({"branch":"dot/test","path":"file"}),
+            "hi",
+        ),
+        ("branch_ci_runs", json!({"branch":"dot/test"}), "success"),
+    ] {
+        let result = hub
+            .call_tool(&caller, name, args)
+            .await
+            .unwrap()
+            .to_string();
+        assert!(result.contains(expected), "{name}: {result}");
+    }
+    server.abort();
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn hidden_projects_round_trip_route() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);
@@ -6077,6 +6167,14 @@ fn cli_hub_model_surface_matches_declared_tools_and_noninteractive_permissions()
         .into_iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
+    for name in [
+        "list_branches",
+        "branch_commits",
+        "read_branch_file",
+        "branch_ci_runs",
+    ] {
+        assert!(hub_declared.contains(name), "missing {name}");
+    }
     let cli_hub_surface: BTreeSet<String> = HUB_TOOLS
         .iter()
         .chain(CENTRAL_TOOLS.iter())

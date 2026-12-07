@@ -180,12 +180,19 @@ impl RepoScope {
     pub fn get_run_diff(&self, runs: &RunManager, id: &str) -> Result<(Vec<String>, String)> {
         let result = runs
             .read_review_diff(id, self.root(), |p| p.split('/').all(allow_component))
-            .map_err(|_| Error::Policy)?;
-        if result.1.contains("PRIVATE KEY-----") {
-            return Err(Error::Policy);
-        }
+            .map_err(|e| Error::Refused(format!("run diff refused: {e}")))?;
+        check_review_diff(&result.1)?;
         Ok(result)
     }
+}
+
+fn check_review_diff(diff: &str) -> Result<()> {
+    if diff.contains("PRIVATE KEY-----") {
+        return Err(Error::Refused(
+            "run diff contains private key material".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn allow_component(text: &str) -> bool {
@@ -225,6 +232,10 @@ fn allow_component(text: &str) -> bool {
                 | "aux"
         ))
 }
+
+pub(crate) fn safe_repository_path(path: &str) -> bool {
+    !path.is_empty() && path.len() <= 1024 && path.split('/').all(allow_component)
+}
 #[derive(Debug, Serialize)]
 pub struct RepoMatch {
     pub path: String,
@@ -235,6 +246,14 @@ pub struct RepoMatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn run_diff_refusal_names_private_key_material() {
+        let diff = concat!("+-----BEGIN ", "PRIVATE KEY-----");
+        assert!(check_review_diff(diff)
+            .unwrap_err()
+            .to_string()
+            .contains("private key material"));
+    }
     #[test]
     fn rejects_outside_symlink_secrets_and_binary_while_searching_in_bounds() {
         let root = tempfile::tempdir().unwrap();

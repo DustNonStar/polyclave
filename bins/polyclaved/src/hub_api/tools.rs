@@ -18,7 +18,13 @@ impl Hub {
         stop.check()?;
         if matches!(
             name.as_str(),
-            "start_council" | "run_pr_gate" | "dispatch_remote"
+            "start_council"
+                | "run_pr_gate"
+                | "dispatch_remote"
+                | "list_branches"
+                | "branch_commits"
+                | "read_branch_file"
+                | "branch_ci_runs"
         ) {
             let value = tokio::select! {
                 biased;
@@ -53,6 +59,34 @@ impl Hub {
             return Err(Error::Policy);
         }
         match name {
+            "list_branches" | "branch_commits" | "read_branch_file" | "branch_ci_runs" => {
+                let scm = self
+                    .scm()
+                    .ok_or_else(|| Error::Refused("GitHub not connected".into()))?;
+                let scope = RepoScope::from_registered(FsPath::new(&caller.repo))?;
+                let snapshot = self.runs.git.origin_snapshot(scope.root());
+                let slug = match snapshot.urls.as_slice() {
+                    [url] => polyclave_hub::publish_origin::github_slug(url),
+                    _ => None,
+                }
+                .map(|(owner, repo)| format!("{owner}/{repo}"))
+                .ok_or_else(|| {
+                    Error::Refused(
+                        "GitHub not connected: project origin is not a single GitHub repository"
+                            .into(),
+                    )
+                })?;
+                scm.read_branch_data(&slug, name, &args)
+                    .await
+                    .map_err(|e| match e {
+                        ScmError::Http {
+                            op: "read-only request",
+                            status: 400,
+                            message,
+                        } => Error::Refused(message),
+                        other => Error::Refused(other.to_string()),
+                    })
+            }
             "start_council" => {
                 let scope = RepoScope::from_registered(FsPath::new(&caller.repo))?;
                 if let Some(path) = args
@@ -397,8 +431,12 @@ impl Hub {
                 scope.search_repo(field("pattern")?, args["glob"].as_str())?
             )),
             "get_run_diff" => {
-                let (files, diff) = scope.get_run_diff(&self.runs, field("run_id")?)?;
-                Ok(json!({"files":files,"diff":diff}))
+                let run_id = args["run_id"]
+                    .as_str()
+                    .ok_or_else(|| Error::Refused("run_id is required".into()))?;
+                let (files, diff) = scope.get_run_diff(&self.runs, run_id)?;
+                let truncated = files.len() == 100 || diff.ends_with("[Diff truncated by host]");
+                Ok(json!({"files":files,"diff":diff,"truncated":truncated}))
             }
             "memory_search" | "memory_brief" => {
                 polyclave_adapters::mcp::memory_tool_result(&self.store, name, repo, args)
@@ -658,6 +696,30 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
             "Read verified mirror evidence",
             json!({"run_id":string}),
             &["run_id"],
+        ),
+        tool(
+            "list_branches",
+            "List GitHub branches by prefix",
+            json!({"prefix":string}),
+            &[],
+        ),
+        tool(
+            "branch_commits",
+            "Compare a GitHub branch with its base",
+            json!({"branch":string,"base":string}),
+            &["branch"],
+        ),
+        tool(
+            "read_branch_file",
+            "Read a text file from a GitHub branch",
+            json!({"branch":string,"path":string}),
+            &["branch", "path"],
+        ),
+        tool(
+            "branch_ci_runs",
+            "Read CI runs and jobs for a GitHub branch",
+            json!({"branch":string}),
+            &["branch"],
         ),
         tool("memory_brief", "Read verified memory", json!({}), &[]),
         tool(

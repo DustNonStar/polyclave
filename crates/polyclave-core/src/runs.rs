@@ -1468,23 +1468,90 @@ impl RunManager {
     ) -> Result<(Vec<String>, String)> {
         let r = self.get(id)?;
         if Path::new(&r.repo_cwd) != scope {
-            return Err(Error::ConflictError);
+            return Err(Error::Refused(
+                "run belongs to a different repository".into(),
+            ));
         }
         let tip = r
             .result_sha
             .as_ref()
             .or(r.observed_sha.as_ref())
-            .ok_or(Error::ConflictError)?;
-        let git = self.attempt_git(&r, r.current_attempt)?;
+            .ok_or_else(|| Error::Refused("run has no result or observed SHA".into()))?;
+        let git = self
+            .attempt_git(&r, r.current_attempt)
+            .map_err(|e| Error::Refused(format!("cannot load run attempt: {e}")))?;
         self.git
             .review_diff(&git, tip, allow_path)
-            .map_err(|_| Error::ConflictError)
+            .map_err(|e| Error::Refused(format!("cannot read run diff: {e}")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_diff_explains_repository_mismatch() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000001", "failed", None);
+        assert!(runs
+            .read_review_diff("r00000001", Path::new("/other"), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("different repository"));
+    }
+
+    #[test]
+    fn review_diff_explains_missing_sha() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000001", "failed", None);
+        assert!(runs
+            .read_review_diff("r00000001", Path::new("/repo"), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("no result or observed SHA"));
+    }
+
+    #[test]
+    fn review_diff_explains_git_failure() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000001", "failed", Some("bad"));
+        assert!(runs
+            .read_review_diff("r00000001", Path::new("/repo"), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot read run diff"));
+    }
+
+    #[test]
+    fn review_diff_explains_attempt_metadata_failure() {
+        let (_dir, store, runs) = test_manager();
+        seed_run(&store, "r00000001", "failed", Some("bad"));
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runs SET mirror_remote=x'00' WHERE id='r00000001'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(runs
+            .read_review_diff("r00000001", Path::new("/repo"), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("cannot load run attempt"));
+    }
+
+    #[test]
+    fn review_diff_explains_missing_run() {
+        let (_dir, _store, runs) = test_manager();
+        assert!(runs
+            .read_review_diff("missing", Path::new("/repo"), |_| true)
+            .unwrap_err()
+            .to_string()
+            .contains("not found"));
+    }
 
     fn test_manager() -> (tempfile::TempDir, Store, RunManager) {
         let dir = tempfile::tempdir().unwrap();

@@ -1,3 +1,4 @@
+use futures_util::StreamExt;
 use polyclave_proto::ScmPolicy;
 use reqwest::{header, Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,16 @@ pub enum ScmError {
     GraphQl { op: &'static str, message: String },
     #[error("GitHub API returned an invalid response during {op}")]
     InvalidResponse { op: &'static str },
+}
+
+impl ScmError {
+    fn read_only(message: String) -> Self {
+        Self::Http {
+            op: "read-only request",
+            status: 400,
+            message,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +260,18 @@ pub struct ProtectionOutcome {
 }
 
 pub trait ScmClient: Send + Sync {
+    fn read_branch_data<'a>(
+        &'a self,
+        _repo: &'a str,
+        _tool: &'a str,
+        _args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, ScmError>> {
+        Box::pin(async {
+            Err(ScmError::read_only(
+                "GitHub read-only tools are unavailable".into(),
+            ))
+        })
+    }
     fn apply_branch_protection<'a>(
         &'a self,
         _repo: &'a str,
@@ -374,6 +397,132 @@ impl fmt::Debug for GitHubScmClient {
 }
 
 impl GitHubScmClient {
+    async fn readonly_response(
+        &self,
+        request: reqwest::RequestBuilder,
+        op: &'static str,
+        limit: usize,
+    ) -> Result<(StatusCode, header::HeaderMap, Vec<u8>, bool), ScmError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|_| ScmError::Transport { op })?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let mut stream = response.bytes_stream();
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| ScmError::Transport { op })?;
+            let remaining = limit.saturating_sub(bytes.len());
+            if chunk.len() > remaining {
+                bytes.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((status, headers, bytes, truncated))
+    }
+
+    fn readonly_request(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http
+            .get(format!("{}{}", self.config.rest_base_url, path))
+            .timeout(std::time::Duration::from_secs(20))
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .bearer_auth(self.config.bot_token.expose())
+    }
+
+    async fn readonly_json(
+        &self,
+        path: &str,
+        op: &'static str,
+    ) -> Result<serde_json::Value, ScmError> {
+        let (status, _, bytes, truncated) = self
+            .readonly_response(self.readonly_request(path), op, 2 * 1024 * 1024)
+            .await?;
+        if !status.is_success() {
+            let mut message = self.sanitize_error_body(&bytes);
+            if truncated || bytes.len() > 256 {
+                message.push_str(" [error response may be truncated]");
+            }
+            return Err(ScmError::Http {
+                op,
+                status: status.as_u16(),
+                message,
+            });
+        }
+        if truncated {
+            return Err(ScmError::read_only(format!(
+                "GitHub response for {op} exceeded the size limit and was truncated"
+            )));
+        }
+        serde_json::from_slice(&bytes).map_err(|_| ScmError::InvalidResponse { op })
+    }
+
+    async fn readonly_log(&self, repo: &str, id: u64) -> Result<(String, bool), ScmError> {
+        let path = format!("/repos/{repo}/actions/jobs/{id}/logs");
+        let (mut status, headers, mut bytes, mut truncated) = self
+            .readonly_response(self.readonly_request(&path), "job_log", 512 * 1024)
+            .await?;
+        if status.is_redirection() {
+            let location = headers
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or(ScmError::InvalidResponse {
+                    op: "job_log_redirect",
+                })?;
+            let url = reqwest::Url::parse(location).map_err(|_| ScmError::InvalidResponse {
+                op: "job_log_redirect",
+            })?;
+            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+                return Err(ScmError::read_only(
+                    "GitHub job log redirect is not a safe HTTPS URL".into(),
+                ));
+            }
+            (status, _, bytes, truncated) = self
+                .readonly_response(
+                    self.http
+                        .get(url)
+                        .timeout(std::time::Duration::from_secs(20)),
+                    "job_log_download",
+                    512 * 1024,
+                )
+                .await?;
+        }
+        if !status.is_success() {
+            let mut message = self.sanitize_error_body(&bytes);
+            if truncated || bytes.len() > 256 {
+                message.push_str(" [error response may be truncated]");
+            }
+            return Err(ScmError::Http {
+                op: "job_log",
+                status: status.as_u16(),
+                message,
+            });
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let matches: Vec<_> = text
+            .lines()
+            .filter(|line| {
+                let s = line.to_ascii_lowercase();
+                s.contains("error") || s.contains("panicked") || s.contains("failed")
+            })
+            .collect();
+        let lines = matches
+            .iter()
+            .rev()
+            .take(20)
+            .rev()
+            .map(|s| &s[..s.floor_char_boundary(s.len().min(500))])
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok((
+            self.redact_tokens(&lines),
+            truncated || matches.len() > 20 || matches.iter().any(|s| s.len() > 500),
+        ))
+    }
     pub fn new(config: GitHubConfig) -> Result<Self, ScmError> {
         if config.bot_token.expose().trim().is_empty() {
             return Err(ScmError::EmptyToken("bot"));
@@ -533,6 +682,297 @@ impl GitHubScmClient {
 }
 
 impl ScmClient for GitHubScmClient {
+    fn read_branch_data<'a>(
+        &'a self,
+        repo: &'a str,
+        tool: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value, ScmError>> {
+        Box::pin(async move {
+            use serde_json::json;
+            parse_repo_slug(repo)?;
+            let get = |key: &str| {
+                args.get(key)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ScmError::read_only(format!("{key} is required")))
+            };
+            let branch = || -> Result<&str, ScmError> {
+                let b = get("branch")?;
+                if !valid_branch_name(b) || b.len() > 200 {
+                    return Err(ScmError::InvalidBranchName);
+                }
+                Ok(b)
+            };
+            let value = match tool {
+                "list_branches" => {
+                    let prefix = args.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+                    if prefix.len() > 200 {
+                        return Err(ScmError::read_only("branch prefix is too long".into()));
+                    }
+                    let data = self
+                        .readonly_json(
+                            &format!("/repos/{repo}/branches?per_page=100"),
+                            "list_branches",
+                        )
+                        .await?;
+                    let all = data.as_array().ok_or(ScmError::InvalidResponse {
+                        op: "list_branches",
+                    })?;
+                    let branches: Vec<_> = all.iter().filter(|v| v["name"].as_str().is_some_and(|s| s.starts_with(prefix))).map(|v| json!({"name": bounded(&v["name"], 200), "sha": bounded(&v["commit"]["sha"], 80)})).collect();
+                    json!({"branches":branches,"truncated":all.len() >= 100 || all.iter().any(|v| v["name"].as_str().is_some_and(|s| s.len()>200) || v["commit"]["sha"].as_str().is_some_and(|s| s.len()>80))})
+                }
+                "branch_commits" => {
+                    let branch = branch()?;
+                    let default;
+                    let base = if let Some(base) = args.get("base").and_then(|v| v.as_str()) {
+                        base
+                    } else {
+                        default = self
+                            .readonly_json(&format!("/repos/{repo}"), "repository")
+                            .await?;
+                        default["default_branch"]
+                            .as_str()
+                            .ok_or(ScmError::InvalidResponse { op: "repository" })?
+                    };
+                    if !valid_branch_name(base) || base.len() > 200 {
+                        return Err(ScmError::InvalidBranchName);
+                    }
+                    let data = self
+                        .readonly_json(
+                            &format!(
+                                "/repos/{repo}/compare/{}...{}?per_page=100",
+                                encode_branch_path(base),
+                                encode_branch_path(branch)
+                            ),
+                            "branch_commits",
+                        )
+                        .await?;
+                    let commits = data["commits"]
+                        .as_array()
+                        .ok_or(ScmError::InvalidResponse {
+                            op: "branch_commits",
+                        })?;
+                    let files = data["files"].as_array().ok_or(ScmError::InvalidResponse {
+                        op: "branch_commits",
+                    })?;
+                    let result: Vec<_> = commits.iter().take(100).map(|v| json!({"sha":bounded(&v["sha"],80),"subject":v["commit"]["message"].as_str().unwrap_or("").lines().next().map(|s| truncate_string(s,400)),"author":bounded(&v["commit"]["author"]["name"],200)})).collect();
+                    let changed: Vec<_> = files.iter().take(100).map(|v| json!({"path":bounded(&v["filename"],400),"additions":v["additions"],"deletions":v["deletions"]})).collect();
+                    let clipped = commits.iter().any(|v| {
+                        v["sha"].as_str().is_some_and(|s| s.len() > 80)
+                            || v["commit"]["message"]
+                                .as_str()
+                                .is_some_and(|s| s.lines().next().is_some_and(|s| s.len() > 400))
+                            || v["commit"]["author"]["name"]
+                                .as_str()
+                                .is_some_and(|s| s.len() > 200)
+                    }) || files
+                        .iter()
+                        .any(|v| v["filename"].as_str().is_some_and(|s| s.len() > 400));
+                    json!({"base":base,"branch":branch,"commits":result,"files":changed,"truncated":clipped || commits.len() >= 100 || files.len() > 100 || data["total_commits"].as_u64().unwrap_or(0) > commits.len() as u64})
+                }
+                "read_branch_file" => {
+                    let branch = branch()?;
+                    let path = get("path")?;
+                    if !crate::repo_tools::safe_repository_path(path)
+                        || path.chars().any(char::is_control)
+                    {
+                        return Err(ScmError::read_only(
+                            "path is outside the allowed repository files".into(),
+                        ));
+                    }
+                    let parts: Vec<_> = path.split('/').collect();
+                    if parts.len() > 32 {
+                        return Err(ScmError::read_only("file path is too deep".into()));
+                    }
+                    let head = self
+                        .readonly_json(
+                            &format!("/repos/{repo}/branches/{}", encode_branch_path(branch)),
+                            "branch_head",
+                        )
+                        .await?;
+                    let sha = head["commit"]["sha"]
+                        .as_str()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 64
+                                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        .ok_or(ScmError::InvalidResponse { op: "branch_head" })?;
+                    let mut tree = head["commit"]["commit"]["tree"]["sha"]
+                        .as_str()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 64
+                                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        .ok_or(ScmError::InvalidResponse { op: "branch_tree" })?
+                        .to_owned();
+                    for (index, part) in parts.iter().enumerate() {
+                        let data = self
+                            .readonly_json(&format!("/repos/{repo}/git/trees/{tree}"), "file_tree")
+                            .await?;
+                        if data["truncated"].as_bool() != Some(false) {
+                            return Err(ScmError::read_only(
+                                "GitHub tree was truncated or incomplete".into(),
+                            ));
+                        }
+                        let entries = data["tree"]
+                            .as_array()
+                            .ok_or(ScmError::InvalidResponse { op: "file_tree" })?;
+                        let entry = entries
+                            .iter()
+                            .find(|entry| entry["path"].as_str() == Some(*part))
+                            .ok_or(ScmError::Http {
+                                op: "file_tree",
+                                status: 404,
+                                message: "file path not found".into(),
+                            })?;
+                        let last = index + 1 == parts.len();
+                        if (last
+                            && (!matches!(entry["mode"].as_str(), Some("100644" | "100755"))
+                                || entry["type"] != "blob"))
+                            || (!last && (entry["mode"] != "040000" || entry["type"] != "tree"))
+                        {
+                            return Err(ScmError::read_only(
+                                "file path contains a symlink, submodule, or non-file".into(),
+                            ));
+                        }
+                        tree = entry["sha"]
+                            .as_str()
+                            .filter(|s| {
+                                !s.is_empty()
+                                    && s.len() <= 64
+                                    && s.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                            .ok_or(ScmError::InvalidResponse { op: "file_tree" })?
+                            .to_owned();
+                    }
+                    let data = self
+                        .readonly_json(
+                            &format!(
+                                "/repos/{repo}/contents/{}?ref={}",
+                                encode_branch_path(path),
+                                encode_query(sha)
+                            ),
+                            "read_branch_file",
+                        )
+                        .await?;
+                    if data["type"] != "file" || data["encoding"] != "base64" {
+                        return Err(ScmError::read_only(
+                            "GitHub path is not a supported text file".into(),
+                        ));
+                    }
+                    if data["size"].as_u64().is_none_or(|n| n > 256 * 1024) {
+                        return Err(ScmError::read_only(
+                            "file exceeds the 256 KiB size limit".into(),
+                        ));
+                    }
+                    let bytes = decode_base64(data["content"].as_str().ok_or(
+                        ScmError::InvalidResponse {
+                            op: "read_branch_file",
+                        },
+                    )?)?;
+                    if data["size"].as_u64() != Some(bytes.len() as u64) {
+                        return Err(ScmError::read_only(
+                            "GitHub returned incomplete file content".into(),
+                        ));
+                    }
+                    if bytes.len() > 256 * 1024
+                        || bytes
+                            .iter()
+                            .any(|b| *b < 32 && !matches!(b, b'\n' | b'\r' | b'\t'))
+                    {
+                        return Err(ScmError::read_only(
+                            "file is binary or exceeds the size limit".into(),
+                        ));
+                    }
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| ScmError::read_only("file is binary or not UTF-8".into()))?;
+                    if text.contains("PRIVATE KEY-----") {
+                        return Err(ScmError::read_only(
+                            "file contains private key material".into(),
+                        ));
+                    }
+                    json!({"path":path,"branch":branch,"content":text,"truncated":false})
+                }
+                "branch_ci_runs" => {
+                    let branch = branch()?;
+                    let head = self
+                        .readonly_json(
+                            &format!("/repos/{repo}/branches/{}", encode_branch_path(branch)),
+                            "branch_head",
+                        )
+                        .await?;
+                    let sha = head["commit"]["sha"]
+                        .as_str()
+                        .filter(|s| {
+                            !s.is_empty()
+                                && s.len() <= 64
+                                && s.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                        .ok_or(ScmError::InvalidResponse { op: "branch_head" })?;
+                    let data = self
+                        .readonly_json(
+                            &format!("/repos/{repo}/actions/runs?head_sha={sha}&per_page=10"),
+                            "branch_ci_runs",
+                        )
+                        .await?;
+                    let runs =
+                        data["workflow_runs"]
+                            .as_array()
+                            .ok_or(ScmError::InvalidResponse {
+                                op: "branch_ci_runs",
+                            })?;
+                    let mut output = Vec::new();
+                    let mut truncated = data["total_count"].as_u64().unwrap_or(runs.len() as u64)
+                        > 5
+                        || runs.len() > 5;
+                    for run in runs.iter().take(5) {
+                        let id = run["id"].as_u64().ok_or(ScmError::InvalidResponse {
+                            op: "branch_ci_runs",
+                        })?;
+                        let data = self
+                            .readonly_json(
+                                &format!("/repos/{repo}/actions/runs/{id}/jobs?per_page=100"),
+                                "branch_jobs",
+                            )
+                            .await?;
+                        let jobs = data["jobs"]
+                            .as_array()
+                            .ok_or(ScmError::InvalidResponse { op: "branch_jobs" })?;
+                        truncated |= data["total_count"].as_u64().unwrap_or(jobs.len() as u64) > 10
+                            || jobs.len() > 10;
+                        let mut result = Vec::new();
+                        for job in jobs.iter().take(10) {
+                            let id = job["id"]
+                                .as_u64()
+                                .ok_or(ScmError::InvalidResponse { op: "branch_jobs" })?;
+                            let (excerpt, log_truncated) = if matches!(
+                                job["conclusion"].as_str(),
+                                Some(
+                                    "failure" | "timed_out" | "startup_failure" | "action_required"
+                                )
+                            ) {
+                                let (text, cut) = self.readonly_log(repo, id).await?;
+                                (Some(text), cut)
+                            } else {
+                                (None, false)
+                            };
+                            truncated |= job["name"].as_str().is_some_and(|s| s.len() > 200)
+                                || job["conclusion"].as_str().is_some_and(|s| s.len() > 100);
+                            result.push(json!({"name":bounded(&job["name"],200),"conclusion":job["conclusion"].as_str().map(|s| truncate_string(s,100)),"duration_seconds":duration_seconds(job["started_at"].as_str(),job["completed_at"].as_str()),"log_excerpt":excerpt,"log_truncated":log_truncated}));
+                        }
+                        output.push(json!({"id":id,"jobs":result}));
+                    }
+                    json!({"head_sha":sha,"runs":output,"truncated":truncated})
+                }
+                _ => return Err(ScmError::read_only("unknown GitHub read-only tool".into())),
+            };
+            let mut result = value;
+            redact_value(&mut result, self);
+            Ok(result)
+        })
+    }
     fn apply_branch_protection<'a>(
         &'a self,
         repo: &'a str,
@@ -1344,6 +1784,98 @@ impl ScmClient for GitHubScmClient {
 
 /// Percent-encodes a branch name for a REST path, keeping `/` as the segment
 /// separator GitHub expects, so `#`, `%`, `?` or spaces cannot change the request.
+fn truncate_string(s: &str, limit: usize) -> String {
+    s[..s.floor_char_boundary(s.len().min(limit))].to_owned()
+}
+fn bounded(v: &serde_json::Value, limit: usize) -> String {
+    truncate_string(v.as_str().unwrap_or(""), limit)
+}
+fn redact_value(value: &mut serde_json::Value, client: &GitHubScmClient) {
+    match value {
+        serde_json::Value::String(s) => *s = client.redact_tokens(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| redact_value(v, client)),
+        serde_json::Value::Object(items) => {
+            items.values_mut().for_each(|v| redact_value(v, client))
+        }
+        _ => {}
+    }
+}
+fn encode_query(value: &str) -> String {
+    encode_branch_path(value).replace('/', "%2F")
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, ScmError> {
+    let mut result = Vec::new();
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    let mut padded = false;
+    for c in input.bytes().filter(|c| !c.is_ascii_whitespace()) {
+        if c == b'=' {
+            padded = true;
+            continue;
+        }
+        if padded {
+            return Err(ScmError::InvalidResponse { op: "file_base64" });
+        }
+        let n = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(ScmError::InvalidResponse { op: "file_base64" }),
+        };
+        acc = (acc << 6) | u32::from(n);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            result.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    if bits >= 6 || acc != 0 {
+        return Err(ScmError::InvalidResponse { op: "file_base64" });
+    }
+    Ok(result)
+}
+
+fn timestamp_seconds(value: &str) -> Option<i64> {
+    if value.len() != 20 || !value.is_ascii() || !value.ends_with('Z') {
+        return None;
+    }
+    let n = |a, b| value.get(a..b)?.parse::<i64>().ok();
+    let year = n(0, 4)?;
+    let month = n(5, 7)?;
+    let day = n(8, 10)?;
+    let hour = n(11, 13)?;
+    let minute = n(14, 16)?;
+    let second = n(17, 19)?;
+    if &value[4..5] != "-"
+        || &value[7..8] != "-"
+        || &value[10..11] != "T"
+        || &value[13..14] != ":"
+        || &value[16..17] != ":"
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let days =
+        era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1 - 719468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+fn duration_seconds(start: Option<&str>, end: Option<&str>) -> Option<i64> {
+    let seconds = timestamp_seconds(end?)? - timestamp_seconds(start?)?;
+    (seconds >= 0).then_some(seconds)
+}
+
 fn encode_branch_path(branch: &str) -> String {
     let mut out = String::with_capacity(branch.len());
     for b in branch.bytes() {
@@ -1516,6 +2048,148 @@ mod tests {
         sync::{Arc, Mutex},
     };
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn readonly_tools_use_github_and_report_404() {
+        use axum::{routing::get, Json, Router};
+        async fn reply(uri: axum::http::Uri) -> (StatusCode, Json<serde_json::Value>) {
+            let p = uri.path();
+            if !p.starts_with("/repos/o/r") {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"message":"not found"})),
+                );
+            }
+            let v = if p.ends_with("/branches") {
+                serde_json::json!([{"name":"dot/test","commit":{"sha":"abc"}}])
+            } else if p.ends_with("/branches/dot/test") {
+                serde_json::json!({"commit":{"sha":"abc","commit":{"tree":{"sha":"def"}}}})
+            } else if p.ends_with("/git/trees/def") {
+                serde_json::json!({"truncated":false,"tree":[{"path":"f","mode":"100644","type":"blob","sha":"abc"},{"path":"binary","mode":"100644","type":"blob","sha":"abc"},{"path":"link","mode":"120000","type":"blob","sha":"abc"}]})
+            } else if p.ends_with("/compare/main...dot/test") {
+                serde_json::json!({"commits":[{"sha":"abc","commit":{"message":"subject\nbody","author":{"name":"A"}}}],"files":[{"filename":"f","additions":1,"deletions":2}]})
+            } else if p.ends_with("/contents/f") {
+                serde_json::json!({"type":"file","size":5,"encoding":"base64","content":"aGVsbG8="})
+            } else if p.ends_with("/contents/binary") {
+                serde_json::json!({"type":"file","size":1,"encoding":"base64","content":"AA=="})
+            } else if p.ends_with("/actions/runs") {
+                serde_json::json!({"total_count":1,"workflow_runs":[{"id":7,"head_sha":"abc"}]})
+            } else if p.ends_with("/actions/runs/7/jobs") {
+                serde_json::json!({"total_count":1,"jobs":[{"id":1,"name":"build","conclusion":"failure","started_at":"2026-12-01T00:00:00Z","completed_at":"2026-12-01T00:00:10Z"}]})
+            } else if p.ends_with("/actions/jobs/1/logs") {
+                serde_json::json!("FAILED secret")
+            } else if p.ends_with("/repos/o/r") {
+                serde_json::json!({"default_branch":"main"})
+            } else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"message":"not found"})),
+                );
+            };
+            (StatusCode::OK, Json(v))
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().fallback(get(reply)))
+                .await
+                .unwrap()
+        });
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("secret"), None).with_base_urls(&base, &base),
+        )
+        .unwrap();
+        for (tool, args, expected) in [
+            (
+                "list_branches",
+                serde_json::json!({"prefix":"dot/"}),
+                "dot/test",
+            ),
+            (
+                "branch_commits",
+                serde_json::json!({"branch":"dot/test"}),
+                "subject",
+            ),
+            (
+                "read_branch_file",
+                serde_json::json!({"branch":"dot/test","path":"f"}),
+                "hello",
+            ),
+            (
+                "branch_ci_runs",
+                serde_json::json!({"branch":"dot/test"}),
+                "failure",
+            ),
+        ] {
+            let result = client
+                .read_branch_data("o/r", tool, &args)
+                .await
+                .unwrap()
+                .to_string();
+            assert!(result.contains(expected), "{tool}: {result}");
+            assert!(client
+                .read_branch_data("missing/repo", tool, &args)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("404"));
+        }
+        let ci = client
+            .read_branch_data(
+                "o/r",
+                "branch_ci_runs",
+                &serde_json::json!({"branch":"dot/test"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ci["runs"][0]["jobs"][0]["duration_seconds"], 10);
+        assert!(ci.to_string().contains("[REDACTED]"));
+        assert!(client
+            .read_branch_data(
+                "o/r",
+                "read_branch_file",
+                &serde_json::json!({"branch":"dot/test","path":"binary"})
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("binary"));
+        assert!(client
+            .read_branch_data(
+                "o/r",
+                "read_branch_file",
+                &serde_json::json!({"branch":"dot/test","path":"link"})
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("symlink"));
+        assert!(client
+            .read_branch_data(
+                "o/r",
+                "read_branch_file",
+                &serde_json::json!({"branch":"dot/test","path":"../secret"})
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("outside"));
+        server.abort();
+    }
+
+    #[test]
+    fn readonly_decoding_and_duration_are_bounded() {
+        assert_eq!(decode_base64("aGVs\nbG8=").unwrap(), b"hello");
+        assert!(decode_base64("!!").is_err());
+        assert_eq!(
+            duration_seconds(Some("2026-12-01T00:00:00Z"), Some("2026-12-01T00:00:10Z")),
+            Some(10)
+        );
+        assert_eq!(
+            duration_seconds(Some("éééééééééé"), Some("2026-12-01T00:00:10Z")),
+            None
+        );
+    }
 
     #[derive(Clone, Default)]
     struct MockGitHubState {
