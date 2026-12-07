@@ -590,3 +590,12 @@ Merged `dot/run-cleanup2` @ `c8e1781` into `main` by rebase onto `57d769f` (docs
 - **The Claude Hub can work.** `--max-turns` went from 8 to a default of 100, overridable with `POLYCLAVE_CLAUDE_HUB_MAX_TURNS` (a bad value logs a line and falls back), and the `claude-cli` profile offers explicit models, `claude-opus-5-5` among them.
 - **Acceptance on a non-dsh vendor:** `bins/polyclaved/src/hub_api/tests.rs` drives a Hub turn whose CLI is a fake non-dsh vendor and asserts it reads a `dot/` branch's commits, a file that only that branch has, and a CI job's conclusion.
 - Gates: fmt and clippy `-D warnings` clean; `cargo test --locked --workspace` **638 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set; privacy scan clean. The live check is the trial lead switch after merge: one Hub turn on a non-dsh vendor confirming it sees branches, CI and Run diffs.
+
+### Merge review — hub-readonly-tools (merge reviewer, 2026-12-07)
+Merged `dot/hub-readonly-tools` @ `e8d005f` into `main` by fast-forward (based on `c384b38`; the lead's commits kept). Deleted the branch.
+- Task 1: four Hub tools on every vendor (`list_branches`, `branch_commits`, `read_branch_file`, `branch_ci_runs`) through the existing GitHub SCM client: GET only, bounded output with truncation flags, file reads limited to 256 KiB UTF-8 text, the job-log redirect followed by hand (https, no credentials) and downloaded without the bearer token, errors redacted by the client. `get_run_diff` now returns its underlying reason instead of a bare refusal.
+- Task 2: the Claude Hub turn limit is 100 by default (`POLYCLAVE_CLAUDE_HUB_MAX_TURNS`, invalid values fall back), and the stock `claude-cli` profile offers `claude-opus-5-5`; a user-customized model list is not overwritten.
+- Task 3 (real path): a fake Claude CLI reads the generated MCP config and allow-list and calls the four tools on the real Hub MCP endpoint against a fake GitHub server.
+- CI on `e8d005f`: check green on macos-latest and windows-latest, privacy-scan green.
+- Follow-up raised by the user: read branches, commits and files from the project's local git first (no network), fall back to GitHub when a branch is not local, and label the source; CI stays on GitHub.
+- Not yet checked live: the trial lead switch (one Hub turn on a non-dsh vendor) is the live check.
