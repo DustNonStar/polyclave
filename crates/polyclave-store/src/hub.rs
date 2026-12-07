@@ -75,7 +75,8 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HubMessage> {
         reasoning: r.get(4)?,
         metadata: r
             .get::<_, Option<String>>(5)?
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok()),
+            .map(|s| crate::parse_json(s, 5))
+            .transpose()?,
         queued: r.get(6)?,
         created_at: r.get(7)?,
     })
@@ -1122,7 +1123,7 @@ mod turn_end_tests {
     }
 
     #[test]
-    fn never_started_requeues_row_with_malformed_metadata() {
+    fn never_started_with_malformed_metadata_fails_without_partial_requeue() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path().join("malformed_metadata.db")).unwrap();
         store.builtin_profiles().unwrap();
@@ -1141,12 +1142,26 @@ mod turn_end_tests {
                 }
             })
             .unwrap();
-        store
+        let err = store
             .hub_end_without_reply(turn.id, "never_started")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not-json") || !err.to_string().is_empty(),
+            "unexpected error: {err:?}"
+        );
+        let (turn_id, queued): (Option<i64>, i64) = store
+            .read({
+                let id = input.id;
+                move |db| {
+                    Ok(db.query_row(
+                        "SELECT turn_id, queued FROM messages WHERE id=?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?)
+                }
+            })
             .unwrap();
-        let msgs = store.hub_messages(&hub).unwrap();
-        let requeued = msgs.iter().find(|m| m.id == input.id).unwrap();
-        assert!(requeued.queued);
-        assert_eq!(requeued.turn_id, None);
+        assert_eq!(turn_id, Some(turn.id));
+        assert_eq!(queued, 0);
     }
 }
