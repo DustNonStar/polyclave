@@ -2538,8 +2538,13 @@ impl Hub {
                     .as_ref()
                     .filter(|p| p.vendor == vendor)
                     .and_then(|p| p.reasoning_effort);
-                let home = polyclave_adapters::prepare_hub_home(&hub.state, vendor)
-                    .map_err(|_| Error::NotStarted)?;
+                let hub_thread_ids = hub_thread_ids_for_kind(&hub.store, &kind);
+                let home = polyclave_adapters::prepare_hub_home_for_threads(
+                    &hub.state,
+                    vendor,
+                    &hub_thread_ids,
+                )
+                .map_err(|_| Error::NotStarted)?;
                 let scratch = hub.state.join("hub-read-only");
                 ensure_private(&scratch)?;
                 let transport = SupervisedCli {
@@ -2847,6 +2852,24 @@ impl ToolScope {
             repo: repo.into(),
         }
     }
+}
+
+fn hub_thread_ids_for_kind(store: &polyclave_store::Store, kind: &str) -> Vec<String> {
+    let kind = kind.to_owned();
+    store
+        .read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT h.agent_thread_id \
+                 FROM hub_provider_threads h \
+                 JOIN provider_profiles p ON p.id = h.profile_id \
+                 WHERE p.kind = ?1 AND h.agent_thread_id != ''",
+            )?;
+            let ids = stmt
+                .query_map([&kind], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(ids)
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -3985,5 +4008,40 @@ os.open({gate:?}, os.O_RDONLY)
             polyclave_os::canonical_real_path(FsPath::new(&recorded)).unwrap(),
             polyclave_os::canonical_real_path(&hub_home).unwrap()
         );
+    }
+
+    #[test]
+    fn hub_thread_ids_for_kind_reads_only_matching_provider_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = polyclave_store::Store::open(dir.path().join("polyclave.db")).unwrap();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id, display_name, kind, models_json, created_at)
+                     VALUES
+                       ('p-codex', 'Codex', 'codex_cli', '[]', 'now'),
+                       ('p-agy', 'Agy', 'agy_cli', '[]', 'now');
+                     INSERT INTO sessions(id, name, role, repo_cwd, profile_id, provider_model, created_at)
+                     VALUES
+                       ('hub-1', 'Hub', 'hub', '/repo', 'p-codex', 'default', 'now'),
+                       ('worker-1', 'Worker', 'worker', '/repo', 'p-codex', 'default', 'now');
+                     INSERT INTO hub_provider_threads(session_id, profile_id, agent_thread_id, updated_at)
+                     VALUES
+                       ('hub-1', 'p-codex', 'codex-thread-1', 'now'),
+                       ('hub-1', 'p-agy', 'agy-thread-1', 'now');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            hub_thread_ids_for_kind(&store, "codex_cli"),
+            vec!["codex-thread-1".to_owned()]
+        );
+        assert_eq!(
+            hub_thread_ids_for_kind(&store, "agy_cli"),
+            vec!["agy-thread-1".to_owned()]
+        );
+        assert!(hub_thread_ids_for_kind(&store, "claude_cli").is_empty());
     }
 }

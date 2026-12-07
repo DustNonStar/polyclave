@@ -3416,3 +3416,316 @@ for ev in (
         ]
     );
 }
+/// Claude's real encoding: every character that is not `[A-Za-z0-9]` becomes `-`, so a
+/// drive-letter work path becomes dashes and names. Mapping only separators and dots (an
+/// earlier version of this helper) left the question mark and the drive colon in the name
+/// on Windows; NTFS reads a colon as the start of an alternate data stream, so two fixture
+/// directories collapsed into one and the "worker project is absent" assertion failed for a
+/// reason that does not exist in production.
+fn encode_claude_project_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+#[test]
+fn hub_home_migration_copies_only_hub_claude_project_and_skips_worker_projects() {
+    use polyclave_adapters::prepare_hub_home_from_for_threads;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = polyclave_os::canonical_real_path(&dir.path().join("state")).unwrap_or_else(|_| {
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        polyclave_os::canonical_real_path(&dir.path().join("state")).unwrap()
+    });
+    let hub_cwd = state.join("hub-read-only");
+    let worker_cwd = state.join("worker-repo");
+    std::fs::create_dir_all(&hub_cwd).unwrap();
+    std::fs::create_dir_all(&worker_cwd).unwrap();
+
+    let encoded_hub = encode_claude_project_dir(&hub_cwd);
+    let encoded_worker = encode_claude_project_dir(&worker_cwd);
+    let iso_projects = state.join("isolated-homes").join("claude").join("projects");
+    let hub_project_dir = iso_projects.join(&encoded_hub);
+    let worker_project_dir = iso_projects.join(&encoded_worker);
+    std::fs::create_dir_all(&hub_project_dir).unwrap();
+    std::fs::create_dir_all(&worker_project_dir).unwrap();
+
+    let hub_bytes = br#"{"type":"user","message":"hub"}"#;
+    let worker_bytes = br#"{"type":"user","message":"worker-only"}"#;
+    std::fs::write(hub_project_dir.join("hub-thread-1.jsonl"), hub_bytes).unwrap();
+    std::fs::write(
+        worker_project_dir.join("worker-thread-1.jsonl"),
+        worker_bytes,
+    )
+    .unwrap();
+
+    let hub_home = prepare_hub_home_from_for_threads(&state, Vendor::Claude, None, &[]).unwrap();
+    assert_eq!(
+        std::fs::read(
+            hub_home
+                .join("projects")
+                .join(&encoded_hub)
+                .join("hub-thread-1.jsonl")
+        )
+        .unwrap(),
+        hub_bytes
+    );
+    // Assert on the listing, not on an absent path: on every OS this says the Hub home holds
+    // exactly the Hub's own project.
+    let mut copied: Vec<String> = std::fs::read_dir(hub_home.join("projects"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    copied.sort();
+    assert_eq!(
+        copied,
+        vec![encoded_hub.clone()],
+        "hub-homes/claude/projects must hold only the hub's project, got {copied:?}"
+    );
+    assert!(hub_home.join(".migrated-from-isolated").is_file());
+
+    // When no Hub cwd project exists, nothing is copied and the marker is still written.
+    let dir_empty = tempfile::tempdir().unwrap();
+    let state_empty = dir_empty.path().join("state");
+    let worker_only_dir = state_empty
+        .join("isolated-homes")
+        .join("claude")
+        .join("projects")
+        .join("worker-only-cwd");
+    std::fs::create_dir_all(&worker_only_dir).unwrap();
+    std::fs::write(worker_only_dir.join("w.jsonl"), worker_bytes).unwrap();
+    let empty_hub_home =
+        prepare_hub_home_from_for_threads(&state_empty, Vendor::Claude, None, &[]).unwrap();
+    assert!(!empty_hub_home
+        .join("projects")
+        .join("worker-only-cwd")
+        .exists());
+    assert!(empty_hub_home.join(".migrated-from-isolated").is_file());
+}
+
+#[test]
+fn hub_home_migration_copies_only_hub_codex_and_agy_threads_and_skips_worker_history() {
+    use polyclave_adapters::prepare_hub_home_from_for_threads;
+
+    // Codex: copy only transcripts matching hub_provider_threads ids.
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let iso_codex = state.join("isolated-homes").join("codex");
+    let codex_day = iso_codex
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("06");
+    let codex_arch = iso_codex.join("archived_sessions");
+    std::fs::create_dir_all(&codex_day).unwrap();
+    std::fs::create_dir_all(&codex_arch).unwrap();
+
+    let hub_codex_1 = br#"{"thread_id":"hub-t1"}"#;
+    let hub_codex_2 = br#"{"thread_id":"hub-t2"}"#;
+    let worker_codex = br#"{"thread_id":"worker-t1"}"#;
+    let worker_codex_prefix = br#"{"thread_id":"hub-t10"}"#;
+    std::fs::write(
+        codex_day.join("rollout-2026-12-06T10-00-00-hub-t1.jsonl"),
+        hub_codex_1,
+    )
+    .unwrap();
+    std::fs::write(
+        codex_day.join("rollout-2026-12-06T10-00-00-worker-t1.jsonl"),
+        worker_codex,
+    )
+    .unwrap();
+    std::fs::write(
+        codex_day.join("rollout-2026-12-06T10-00-00-hub-t10.jsonl"),
+        worker_codex_prefix,
+    )
+    .unwrap();
+    std::fs::write(
+        codex_arch.join("rollout-2026-12-05T10-00-00-hub-t2.jsonl"),
+        hub_codex_2,
+    )
+    .unwrap();
+    std::fs::write(
+        codex_arch.join("rollout-2026-12-05T10-00-00-worker-arch.jsonl"),
+        worker_codex,
+    )
+    .unwrap();
+
+    let codex_hub = prepare_hub_home_from_for_threads(
+        &state,
+        Vendor::Codex,
+        None,
+        &["hub-t1".into(), "hub-t2".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(
+            codex_hub
+                .join("sessions")
+                .join("2026")
+                .join("12")
+                .join("06")
+                .join("rollout-2026-12-06T10-00-00-hub-t1.jsonl")
+        )
+        .unwrap(),
+        hub_codex_1
+    );
+    assert_eq!(
+        std::fs::read(
+            codex_hub
+                .join("archived_sessions")
+                .join("rollout-2026-12-05T10-00-00-hub-t2.jsonl")
+        )
+        .unwrap(),
+        hub_codex_2
+    );
+    assert!(!codex_hub
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("06")
+        .join("rollout-2026-12-06T10-00-00-worker-t1.jsonl")
+        .exists());
+    assert!(!codex_hub
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("06")
+        .join("rollout-2026-12-06T10-00-00-hub-t10.jsonl")
+        .exists());
+    assert!(!codex_hub
+        .join("archived_sessions")
+        .join("rollout-2026-12-05T10-00-00-worker-arch.jsonl")
+        .exists());
+    assert!(codex_hub.join(".migrated-from-isolated").is_file());
+
+    // Agy: copy only conversation & brain entries matching hub_provider_threads ids.
+    let iso_agy = state
+        .join("isolated-homes")
+        .join("agy")
+        .join("antigravity-cli");
+    std::fs::create_dir_all(iso_agy.join("conversations")).unwrap();
+    std::fs::create_dir_all(
+        iso_agy
+            .join("brain")
+            .join("agy-hub-1")
+            .join(".system_generated/logs"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(
+        iso_agy
+            .join("brain")
+            .join("agy-worker-1")
+            .join(".system_generated/logs"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(iso_agy.join("code_tracker")).unwrap();
+
+    let agy_pb = b"hub-pb-bytes";
+    let agy_transcript = br#"{"event":"init"}"#;
+    std::fs::write(iso_agy.join("conversations").join("agy-hub-1.pb"), agy_pb).unwrap();
+    std::fs::write(
+        iso_agy.join("conversations").join("agy-worker-1.pb"),
+        b"worker-pb",
+    )
+    .unwrap();
+    std::fs::write(
+        iso_agy
+            .join("brain")
+            .join("agy-hub-1")
+            .join(".system_generated/logs/transcript.jsonl"),
+        agy_transcript,
+    )
+    .unwrap();
+    std::fs::write(
+        iso_agy
+            .join("brain")
+            .join("agy-worker-1")
+            .join(".system_generated/logs/transcript.jsonl"),
+        b"worker-transcript",
+    )
+    .unwrap();
+    std::fs::write(iso_agy.join("code_tracker").join("huge.bin"), b"0123456789").unwrap();
+
+    let agy_hub =
+        prepare_hub_home_from_for_threads(&state, Vendor::Agy, None, &["agy-hub-1".into()])
+            .unwrap();
+    let dst_agy = agy_hub.join("antigravity-cli");
+    assert_eq!(
+        std::fs::read(dst_agy.join("conversations").join("agy-hub-1.pb")).unwrap(),
+        agy_pb
+    );
+    assert_eq!(
+        std::fs::read(
+            dst_agy
+                .join("brain")
+                .join("agy-hub-1")
+                .join(".system_generated/logs/transcript.jsonl")
+        )
+        .unwrap(),
+        agy_transcript
+    );
+    assert!(!dst_agy
+        .join("conversations")
+        .join("agy-worker-1.pb")
+        .exists());
+    assert!(!dst_agy.join("brain").join("agy-worker-1").exists());
+    assert!(!dst_agy.join("code_tracker").exists());
+    assert!(agy_hub.join(".migrated-from-isolated").is_file());
+
+    // Vendor with no Hub thread copies nothing and still writes the marker.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let empty_state = empty_dir.path().join("state");
+    let empty_codex = empty_state
+        .join("isolated-homes")
+        .join("codex")
+        .join("sessions");
+    std::fs::create_dir_all(&empty_codex).unwrap();
+    std::fs::write(empty_codex.join("rollout-worker-only.jsonl"), b"worker").unwrap();
+    let empty_hub =
+        prepare_hub_home_from_for_threads(&empty_state, Vendor::Codex, None, &[]).unwrap();
+    assert!(!empty_hub
+        .join("sessions")
+        .join("rollout-worker-only.jsonl")
+        .exists());
+    assert!(empty_hub.join(".migrated-from-isolated").is_file());
+}
+
+#[test]
+fn hub_home_migration_for_dsh_skips_worker_cwd_sessions_and_keeps_hub_cwd_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    let state = polyclave_os::canonical_real_path(&dir.path().join("state")).unwrap();
+    let hub_cwd = state.join("hub-read-only");
+    std::fs::create_dir_all(&hub_cwd).unwrap();
+
+    let iso_sessions = state.join("isolated-homes").join("dsh").join("sessions");
+    std::fs::create_dir_all(&iso_sessions).unwrap();
+
+    let hub_json = serde_json::json!({
+        "id": "hub-s1",
+        "cwd": hub_cwd.to_string_lossy(),
+        "messages": []
+    })
+    .to_string();
+    let worker_json = serde_json::json!({
+        "id": "worker-s1",
+        "cwd": "/tmp/some-worker-repo",
+        "messages": []
+    })
+    .to_string();
+    std::fs::write(iso_sessions.join("hub-s1.json"), hub_json.as_bytes()).unwrap();
+    std::fs::write(iso_sessions.join("worker-s1.json"), worker_json.as_bytes()).unwrap();
+
+    let hub_home = prepare_hub_home_from(&state, Vendor::Dsh, None).unwrap();
+    assert_eq!(
+        std::fs::read(hub_home.join("sessions").join("hub-s1.json")).unwrap(),
+        hub_json.as_bytes()
+    );
+    assert!(
+        !hub_home.join("sessions").join("worker-s1.json").exists(),
+        "worker-cwd dsh session must be absent from hub-homes/dsh"
+    );
+    assert!(hub_home.join(".migrated-from-isolated").is_file());
+}

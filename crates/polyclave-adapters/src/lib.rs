@@ -272,7 +272,22 @@ pub fn prepare_isolated_home_from(
 /// (a directory a sandboxed Worker cannot read or write) and links only
 /// credentials and `skills`.
 pub fn prepare_hub_home(state_dir: &Path, vendor: Vendor) -> Result<PathBuf, Error> {
-    prepare_hub_home_from(state_dir, vendor, default_vendor_source(vendor).as_deref())
+    prepare_hub_home_for_threads(state_dir, vendor, &[])
+}
+
+/// Variant of `prepare_hub_home` that restricts one-time session migration to
+/// the Hub's own `agent_thread_id`s (from `hub_provider_threads`) and Hub cwd.
+pub fn prepare_hub_home_for_threads(
+    state_dir: &Path,
+    vendor: Vendor,
+    hub_thread_ids: &[String],
+) -> Result<PathBuf, Error> {
+    prepare_hub_home_from_for_threads(
+        state_dir,
+        vendor,
+        default_vendor_source(vendor).as_deref(),
+        hub_thread_ids,
+    )
 }
 
 /// Variant of `prepare_hub_home` with an explicit source directory for deterministic tests.
@@ -281,7 +296,25 @@ pub fn prepare_hub_home_from(
     vendor: Vendor,
     source_dir: Option<&Path>,
 ) -> Result<PathBuf, Error> {
-    prepare_home_under(state_dir, "hub-homes", vendor, source_dir)
+    prepare_hub_home_from_for_threads(state_dir, vendor, source_dir, &[])
+}
+
+/// Variant of `prepare_hub_home_from` with explicit Hub `agent_thread_id`s for
+/// deterministic tests.
+pub fn prepare_hub_home_from_for_threads(
+    state_dir: &Path,
+    vendor: Vendor,
+    source_dir: Option<&Path>,
+    hub_thread_ids: &[String],
+) -> Result<PathBuf, Error> {
+    prepare_home_under_with_migration(
+        state_dir,
+        "hub-homes",
+        vendor,
+        source_dir,
+        true,
+        hub_thread_ids,
+    )
 }
 
 /// Test-only entry point that provisions `hub-homes/<vendor>` without migrating
@@ -292,16 +325,7 @@ pub fn prepare_hub_home_without_migration_for_test(
     vendor: Vendor,
     source_dir: Option<&Path>,
 ) -> Result<PathBuf, Error> {
-    prepare_home_under_with_migration(state_dir, "hub-homes", vendor, source_dir, false)
-}
-
-const fn vendor_session_state_dirs(vendor: Vendor) -> &'static [&'static str] {
-    match vendor {
-        Vendor::Codex => &["sessions", "archived_sessions"],
-        Vendor::Claude => &["projects"],
-        Vendor::Agy => &["antigravity-cli"],
-        Vendor::Dsh => &["sessions", "llm-deepseek", "attachments"],
-    }
+    prepare_home_under_with_migration(state_dir, "hub-homes", vendor, source_dir, false, &[])
 }
 
 fn prepare_home_under(
@@ -310,7 +334,14 @@ fn prepare_home_under(
     vendor: Vendor,
     source_dir: Option<&Path>,
 ) -> Result<PathBuf, Error> {
-    prepare_home_under_with_migration(state_dir, bucket, vendor, source_dir, bucket == "hub-homes")
+    prepare_home_under_with_migration(
+        state_dir,
+        bucket,
+        vendor,
+        source_dir,
+        bucket == "hub-homes",
+        &[],
+    )
 }
 
 fn prepare_home_under_with_migration(
@@ -319,6 +350,7 @@ fn prepare_home_under_with_migration(
     vendor: Vendor,
     source_dir: Option<&Path>,
     migrate_hub_state: bool,
+    hub_thread_ids: &[String],
 ) -> Result<PathBuf, Error> {
     let vendor_name = vendor_capabilities(vendor).cli_name;
     let entries: &[&str] = match vendor {
@@ -350,7 +382,7 @@ fn prepare_home_under_with_migration(
         sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
     }
     if migrate_hub_state {
-        migrate_hub_session_state(state_dir, vendor, &isolated)?;
+        migrate_hub_session_state(state_dir, vendor, &isolated, hub_thread_ids)?;
     }
     Ok(isolated)
 }
@@ -361,6 +393,7 @@ fn migrate_hub_session_state(
     state_dir: &Path,
     vendor: Vendor,
     dst_home: &Path,
+    hub_thread_ids: &[String],
 ) -> Result<(), Error> {
     // The marker lives under `hub-homes/<vendor>/`, which is already out of a
     // sandboxed Worker's reach, so writing it does not make the Hub home
@@ -371,16 +404,26 @@ fn migrate_hub_session_state(
     }
     let vendor_name = vendor_capabilities(vendor).cli_name;
     let src_home = state_dir.join("isolated-homes").join(vendor_name);
-    let mut copied_bytes = 0u64;
-    if src_home.is_dir() {
-        for dir_name in vendor_session_state_dirs(vendor) {
-            let src_dir = src_home.join(dir_name);
-            if !src_dir.is_dir() {
-                continue;
-            }
-            copied_bytes += copy_dir_missing(&src_dir, &dst_home.join(dir_name))?;
+    let ids: Vec<&str> = hub_thread_ids
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let copied_bytes = if src_home.is_dir() {
+        match vendor {
+            Vendor::Claude => migrate_claude_hub_projects(state_dir, &src_home, dst_home)?,
+            Vendor::Dsh => migrate_dsh_hub_state(state_dir, &src_home, dst_home, &ids)?,
+            Vendor::Codex => migrate_thread_subdirs(
+                &src_home,
+                dst_home,
+                &["sessions", "archived_sessions"],
+                &ids,
+            )?,
+            Vendor::Agy => migrate_thread_subdirs(&src_home, dst_home, &["antigravity-cli"], &ids)?,
         }
-    }
+    } else {
+        0
+    };
     if copied_bytes > 0 {
         use std::io::Write;
         let _ = writeln!(
@@ -390,6 +433,268 @@ fn migrate_hub_session_state(
     }
     write_private_file(&marker, b"")?;
     Ok(())
+}
+
+fn hub_cwd_candidates(state_dir: &Path) -> Vec<PathBuf> {
+    let raw = state_dir.join("hub-read-only");
+    let mut out = vec![raw.clone()];
+    let canon = canonical_real_path(&raw).ok().or_else(|| {
+        canonical_real_path(state_dir)
+            .ok()
+            .map(|s| s.join("hub-read-only"))
+    });
+    if let Some(canon) = canon {
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
+fn migrate_claude_hub_projects(
+    state_dir: &Path,
+    src_home: &Path,
+    dst_home: &Path,
+) -> Result<u64, Error> {
+    let src_projects = src_home.join("projects");
+    if !src_projects.is_dir() {
+        return Ok(0);
+    }
+    let mut encoded_names = Vec::new();
+    for cwd in hub_cwd_candidates(state_dir) {
+        let s = cwd.to_string_lossy();
+        let slash_dot: String = s
+            .chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | '.') {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let non_alnum: String = s
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        for name in [slash_dot, non_alnum] {
+            if !encoded_names.contains(&name) {
+                encoded_names.push(name);
+            }
+        }
+    }
+    // Windows reports the state directory with a `\\?\` prefix and the CLI may encode the
+    // drive letter in either case, so the encoded name on disk can differ from any candidate
+    // string. Match the directory names that exist case-insensitively instead of guessing
+    // the exact spelling.
+    let existing: Vec<String> = std::fs::read_dir(&src_projects)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut to_copy: Vec<String> = Vec::new();
+    for name in &existing {
+        if encoded_names
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name))
+            && !to_copy.contains(name)
+        {
+            to_copy.push(name.clone());
+            continue;
+        }
+        // A `\\?\` prefix survives into the encoded name as extra dashes; compare the tail
+        // after them so a verbatim path still matches.
+        let stripped = name.trim_start_matches('-');
+        if encoded_names.iter().any(|candidate| {
+            let c = candidate.trim_start_matches('-');
+            c.eq_ignore_ascii_case(stripped)
+        }) {
+            to_copy.push(name.clone());
+        }
+    }
+    let mut copied = 0u64;
+    let dst_projects = dst_home.join("projects");
+    for name in to_copy {
+        let src_dir = src_projects.join(&name);
+        if std::fs::symlink_metadata(&src_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        private_dir(&dst_projects)?;
+        copied += copy_dir_missing(&src_dir, &dst_projects.join(&name))?;
+    }
+    Ok(copied)
+}
+
+fn migrate_dsh_hub_state(
+    state_dir: &Path,
+    src_home: &Path,
+    dst_home: &Path,
+    thread_ids: &[&str],
+) -> Result<u64, Error> {
+    let mut copied = 0u64;
+    let src_sessions = src_home.join("sessions");
+    if src_sessions.is_dir() {
+        let hub_cwds = hub_cwd_candidates(state_dir);
+        let dst_sessions = dst_home.join("sessions");
+        for entry in std::fs::read_dir(&src_sessions)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let src_path = entry.path();
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            let dst_path = dst_sessions.join(&file_name);
+            if file_type.is_dir() {
+                if matches_any_thread_id(&name, thread_ids) {
+                    private_dir(&dst_sessions)?;
+                    copied += copy_dir_missing(&src_path, &dst_path)?;
+                }
+            } else if file_type.is_file()
+                && dsh_session_belongs_to_hub(&src_path, &name, &hub_cwds, thread_ids)
+            {
+                private_dir(&dst_sessions)?;
+                copied += copy_file_missing(&src_path, &dst_path)?;
+            }
+        }
+    }
+    for dir_name in ["llm-deepseek", "attachments"] {
+        let src_dir = src_home.join(dir_name);
+        if src_dir.is_dir() {
+            copied += copy_dir_missing(&src_dir, &dst_home.join(dir_name))?;
+        }
+    }
+    Ok(copied)
+}
+
+fn dsh_session_belongs_to_hub(
+    path: &Path,
+    file_name: &str,
+    hub_cwds: &[PathBuf],
+    thread_ids: &[&str],
+) -> bool {
+    if matches_any_thread_id(file_name, thread_ids) {
+        return true;
+    }
+    if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            for key in ["cwd", "workingDirectory", "repo_cwd", "workspace"] {
+                if let Some(raw_cwd) = val.get(key).and_then(|v| v.as_str()) {
+                    let p = PathBuf::from(raw_cwd);
+                    let canon = canonical_real_path(&p).ok();
+                    return hub_cwds
+                        .iter()
+                        .any(|h| h == &p || canon.as_ref().is_some_and(|c| c == h));
+                }
+            }
+        }
+    }
+    thread_ids.is_empty()
+}
+
+fn migrate_thread_subdirs(
+    src_home: &Path,
+    dst_home: &Path,
+    subdirs: &[&str],
+    thread_ids: &[&str],
+) -> Result<u64, Error> {
+    if thread_ids.is_empty() {
+        return Ok(0);
+    }
+    let mut copied = 0u64;
+    for dir_name in subdirs {
+        let src_dir = src_home.join(dir_name);
+        if !src_dir.is_dir() {
+            continue;
+        }
+        copied += copy_matching_thread_entries(&src_dir, &dst_home.join(dir_name), thread_ids)?;
+    }
+    Ok(copied)
+}
+
+fn copy_matching_thread_entries(src: &Path, dst: &Path, thread_ids: &[&str]) -> Result<u64, Error> {
+    let mut copied = 0u64;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let src_path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let dst_path = dst.join(&file_name);
+        if file_type.is_dir() {
+            if matches_any_thread_id(&name, thread_ids) {
+                ensure_private_dir_tree(dst)?;
+                copied += copy_dir_missing(&src_path, &dst_path)?;
+            } else {
+                copied += copy_matching_thread_entries(&src_path, &dst_path, thread_ids)?;
+            }
+        } else if file_type.is_file() && matches_any_thread_id(&name, thread_ids) {
+            ensure_private_dir_tree(dst)?;
+            copied += copy_file_missing(&src_path, &dst_path)?;
+        }
+    }
+    Ok(copied)
+}
+
+fn matches_any_thread_id(name: &str, thread_ids: &[&str]) -> bool {
+    thread_ids.iter().any(|id| matches_thread_id(name, id))
+}
+
+fn matches_thread_id(name: &str, thread_id: &str) -> bool {
+    if thread_id.is_empty() {
+        return false;
+    }
+    for (idx, _) in name.match_indices(thread_id) {
+        let before_ok = name[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = name[idx + thread_id.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_private_dir_tree(path: &Path) -> Result<(), Error> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            return Ok(());
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_private_dir_tree(parent)?;
+        }
+    }
+    private_dir(path)
+}
+
+fn copy_file_missing(src: &Path, dst: &Path) -> Result<u64, Error> {
+    if std::fs::symlink_metadata(dst).is_ok() {
+        return Ok(0);
+    }
+    Ok(std::fs::copy(src, dst)?)
 }
 
 fn copy_dir_missing(src: &Path, dst: &Path) -> Result<u64, Error> {
@@ -412,10 +717,7 @@ fn copy_dir_missing(src: &Path, dst: &Path) -> Result<u64, Error> {
         if file_type.is_dir() {
             copied += copy_dir_missing(&src_path, &dst_path)?;
         } else if file_type.is_file() {
-            if std::fs::symlink_metadata(&dst_path).is_ok() {
-                continue;
-            }
-            copied += std::fs::copy(&src_path, &dst_path)?;
+            copied += copy_file_missing(&src_path, &dst_path)?;
         }
     }
     Ok(copied)
