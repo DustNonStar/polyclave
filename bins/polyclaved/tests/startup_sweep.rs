@@ -38,6 +38,7 @@ fn startup_sweeps_failed_worktree_but_keeps_recent_and_review_caches() {
             .env("POLYCLAVE_PORT", "0")
             .env_remove("POLYCLAVE_PRINT_TOKEN")
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -56,6 +57,19 @@ fn startup_sweeps_failed_worktree_but_keeps_recent_and_review_caches() {
         line.starts_with("http://127.0.0.1:"),
         "daemon did not start: {line}"
     );
+    let stderr = daemon.0.stderr.take().unwrap();
+    let (sweep_sender, sweep_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.starts_with("build cache sweep r00000001-a1:") {
+                let _ = sweep_sender.send(());
+                break;
+            }
+        }
+    });
+    sweep_receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("background sweep timed out");
     assert!(!state.path().join("worktrees/r00000001-a1/target").exists());
     assert!(state.path().join("worktrees/r00000002-a1/target").exists());
     assert!(state.path().join("worktrees/r00000003-a1/target").exists());

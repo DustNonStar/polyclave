@@ -101,11 +101,9 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     .with_agy(resolve_cli_binary(Path::new("agy")).unwrap_or_else(|_| PathBuf::from("agy")))
     .with_dsh(resolve_cli_binary(Path::new("dsh")).unwrap_or_else(|_| PathBuf::from("dsh")));
     runner.recover().map_err(io::Error::other)?;
-    runner.sweep_build_caches().map_err(io::Error::other)?;
     let sweep_runner = runner.clone();
     let sweep_task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
-        interval.tick().await;
         loop {
             interval.tick().await;
             let runner = sweep_runner.clone();
