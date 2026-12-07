@@ -150,6 +150,45 @@ pub struct RunWork {
 }
 
 impl RunManager {
+    pub(crate) fn sweep_build_caches_excluding(&self, active: &[String]) -> Result<()> {
+        self.sweep_build_caches_at(std::time::SystemTime::now(), active)
+    }
+
+    fn sweep_build_caches_at(&self, now: std::time::SystemTime, active: &[String]) -> Result<()> {
+        let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
+        let candidates: Vec<(String, u32, String, String)> = self.store.read(|db| {
+            let mut stmt = db.prepare("SELECT r.id,a.attempt_no,a.worktree_path,r.status FROM runs r JOIN attempts a ON a.run_id=r.id WHERE NOT EXISTS (SELECT 1 FROM attempts active WHERE active.run_id=r.id AND active.status='running')")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let parent = self.git.root.join("worktrees");
+        if !std::fs::symlink_metadata(&parent).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(Error::Invalid("invalid worktree directory"));
+        }
+        for (id, number, stored, status) in candidates {
+            if active.contains(&id) {
+                continue;
+            }
+            if !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let path = parent.join(format!("{id}-a{number}"));
+            if path != Path::new(&stored) {
+                continue;
+            }
+            match crate::worktree::sweep_worktree_caches(
+                &path,
+                status == "failed" || status == "interrupted",
+                now,
+            ) {
+                Ok(bytes) => eprintln!("build cache sweep {id}-a{number}: {bytes} bytes freed"),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => eprintln!("build cache sweep {id}-a{number} failed: {err}"),
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(store: Store, git: Arc<MirrorManager>) -> Self {
         Self {
             store,
@@ -1418,6 +1457,44 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn sweep_respects_running_attempt_and_run_age() {
+        let (dir, store, runs) = test_manager();
+        for (id, status, attempt) in [
+            ("r00000001", "failed", "running"),
+            ("r00000002", "failed", "failed"),
+            ("r00000003", "done", "completed"),
+        ] {
+            seed_run(&store, id, status, None);
+            let path = dir.path().join("worktrees").join(format!("{id}-a1"));
+            std::fs::create_dir_all(path.join("target")).unwrap();
+            std::fs::write(path.join("target/data"), b"cache").unwrap();
+            let path = path.to_string_lossy().into_owned();
+            let id = id.to_owned();
+            let attempt = attempt.to_owned();
+            store
+                .write(move |db| {
+                    db.execute(
+                        "UPDATE attempts SET worktree_path=?2,status=?3 WHERE run_id=?1",
+                        params![id, path, attempt],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        runs.sweep_build_caches_at(std::time::SystemTime::now(), &[])
+            .unwrap();
+        assert!(dir.path().join("worktrees/r00000001-a1/target").exists());
+        assert!(!dir.path().join("worktrees/r00000002-a1/target").exists());
+        assert!(dir.path().join("worktrees/r00000003-a1/target").exists());
+        runs.sweep_build_caches_at(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(7 * 3600),
+            &[],
+        )
+        .unwrap();
+        assert!(!dir.path().join("worktrees/r00000003-a1/target").exists());
     }
 
     #[test]

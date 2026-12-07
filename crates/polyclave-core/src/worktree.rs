@@ -9,6 +9,117 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+/// Remove only build caches at the root of an idle Attempt worktree.
+pub(crate) fn sweep_worktree_caches(
+    root: &Path,
+    immediate: bool,
+    now: std::time::SystemTime,
+) -> std::io::Result<u64> {
+    use std::{fs, io, time::Duration};
+    fn visit(path: &Path, cutoff: std::time::SystemTime) -> io::Result<bool> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.modified()? > cutoff {
+            return Ok(false);
+        }
+        if metadata.file_type().is_dir() {
+            for entry in fs::read_dir(path)? {
+                if !visit(&entry?.path(), cutoff)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+    fn bytes(path: &Path) -> io::Result<u64> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_dir() {
+            let mut total = 0u64;
+            for entry in fs::read_dir(path)? {
+                total = total.saturating_add(bytes(&entry?.path())?);
+            }
+            Ok(total)
+        } else if metadata.file_type().is_file() {
+            Ok(metadata.len())
+        } else {
+            Ok(0)
+        }
+    }
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::other("worktree is not a directory"));
+    }
+    let cutoff = now
+        .checked_sub(Duration::from_secs(6 * 3600))
+        .ok_or_else(|| io::Error::other("invalid sweep time"))?;
+    if !immediate && !visit(root, cutoff)? {
+        return Ok(0);
+    }
+    let mut freed = 0u64;
+    for name in ["target", "node_modules", "dist"] {
+        let path = root.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let size = bytes(&path)?;
+        if metadata.file_type().is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+        freed = freed.saturating_add(size);
+    }
+    Ok(freed)
+}
+
+#[cfg(test)]
+mod cache_sweep_tests {
+    use super::*;
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
+
+    #[test]
+    fn idle_worktree_removes_only_root_build_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["target", "node_modules", "dist", "fixtures/dist"] {
+            fs::create_dir_all(dir.path().join(name)).unwrap();
+            fs::write(dir.path().join(name).join("data"), b"data").unwrap();
+        }
+        fs::write(dir.path().join("source"), b"source").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(7 * 3600);
+        assert_eq!(
+            sweep_worktree_caches(dir.path(), false, future).unwrap(),
+            12
+        );
+        for name in ["target", "node_modules", "dist"] {
+            assert!(!dir.path().join(name).exists());
+        }
+        assert!(dir.path().join("fixtures/dist/data").exists());
+        assert!(dir.path().join("source").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_symlinks_do_not_delete_their_targets() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("worktree");
+        let external = dir.path().join("external");
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(external.join("keep"), b"safe").unwrap();
+        symlink(&external, root.join("target/link")).unwrap();
+        symlink(&external, root.join("node_modules")).unwrap();
+        sweep_worktree_caches(&root, true, SystemTime::now()).unwrap();
+        assert_eq!(fs::read(external.join("keep")).unwrap(), b"safe");
+        assert!(!root.join("target").exists());
+        assert!(fs::symlink_metadata(root.join("node_modules")).is_err());
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Workspace {
     pub cwd: PathBuf,
