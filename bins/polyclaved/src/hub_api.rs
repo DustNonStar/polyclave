@@ -127,6 +127,13 @@ struct Lifecycle {
     shutdown: Stop,
     sessions: Mutex<HashMap<String, SessionDispatch>>,
     drained: Notify,
+    #[cfg(test)]
+    claim_fault: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     server: tokio::sync::Mutex<Option<JoinHandle<std::io::Result<()>>>>,
     observer: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     notifier: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
@@ -2442,10 +2449,50 @@ impl Hub {
                 self.host.clone(),
                 self.boot.clone(),
             );
-            let claim = match spawn_blocking(move || store.hub_claim(&id, &host, &boot)).await {
+            #[cfg(test)]
+            let fault = self.lifecycle.claim_fault.lock().unwrap().take();
+            let claim = match spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = fault {
+                    let _ = entered.send(());
+                    let _ = release.blocking_recv();
+                    return Err(polyclave_store::Error::Closed);
+                }
+                store.hub_claim(&id, &host, &boot)
+            })
+            .await
+            {
                 Ok(Ok(Some(claim))) => claim,
                 Ok(Ok(None)) => return true,
-                _ => return false,
+                Ok(Err(error)) => {
+                    use polyclave_store::Error as StoreError;
+                    let kind = match error {
+                        StoreError::BusyError => "busy",
+                        StoreError::ConflictError => "conflict",
+                        StoreError::Refused(_) => "refused",
+                        StoreError::Missing(_) => "missing",
+                        StoreError::TicketMessageNotFound => "ticket_message_not_found",
+                        StoreError::TicketMessageUsed => "ticket_message_used",
+                        StoreError::BudgetExceededError => "budget_exceeded",
+                        StoreError::ConcurrencyLimit(_) => "concurrency_limit",
+                        StoreError::NotFound => "not_found",
+                        StoreError::Invalid(_) | StoreError::InvalidDetail(_) => "invalid",
+                        StoreError::Closed => "closed",
+                        StoreError::Serde(_) => "serialization",
+                        StoreError::Sql(_) => "sql",
+                    };
+                    eprintln!("Hub claim failed for session {session}: {kind}");
+                    return true;
+                }
+                Err(error) => {
+                    let kind = if error.is_panic() {
+                        "task_panic"
+                    } else {
+                        "task_cancelled"
+                    };
+                    eprintln!("Hub claim failed for session {session}: {kind}");
+                    return true;
+                }
             };
             let turn = claim.id;
             let input = claim.input.id;

@@ -3169,6 +3169,39 @@ async fn pr_gate_revision_turns_a_verified_run_into_a_new_attempt_with_its_own_r
     drop(dir);
 }
 
+#[tokio::test]
+async fn claim_error_preserves_a_concurrent_kick() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let message = hub
+        .store
+        .hub_enqueue("hub", "claim-fault", "queued")
+        .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *hub.lifecycle.claim_fault.lock().unwrap() = Some((entered_tx, release_rx));
+    hub.kick("hub".into());
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    hub.kick("hub".into());
+    let drained = hub.lifecycle.drained.notified();
+    tokio::pin!(drained);
+    drained.as_mut().enable();
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), drained)
+        .await
+        .unwrap();
+    let messages = hub.store.hub_messages("hub").unwrap();
+    assert!(messages
+        .iter()
+        .find(|m| m.id == message.id)
+        .unwrap()
+        .turn_id
+        .is_some());
+    hub.close().await;
+}
+
 /// Item 2.6: the daemon starts with an empty database; two projects are
 /// registered afterwards. Each SCM event goes to the Hub that owns the Run, wakes
 /// that Hub, and is stored with the host-observation identity.
@@ -3264,7 +3297,18 @@ async fn scm_events_route_to_the_owning_hub_and_wake_it() {
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{owner} was not woken"));
+        .unwrap_or_else(|_| {
+            let messages = hub.store.hub_messages(owner).map(|messages| {
+                messages.into_iter().map(|m| (m.id, m.source, m.queued, m.turn_id, m.metadata)).collect::<Vec<_>>()
+            });
+            let turns = hub.store.read(|db| {
+                let mut query = db.prepare("SELECT id, status, end_reason FROM turns WHERE session_id=?1 ORDER BY id")?;
+                let rows = query.query_map([owner], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            });
+            let registered = hub.lifecycle.sessions.lock().unwrap().contains_key(owner);
+            panic!("{owner} was not woken; messages (id, source, queued, turn_id, metadata): {messages:?}; turns (id, status, end_reason): {turns:?}; driver registered: {registered}");
+        });
         let messages = hub.store.hub_messages(owner).unwrap();
         assert!(
             messages.iter().all(is_expected_message),

@@ -614,3 +614,14 @@ Merged `lead/hub-local-git` into `main` by rebase, keeping the lead's commits. `
   - `scm_events_route_to_the_owning_hub_and_wake_it` is flaky again on macOS CI: it times out waiting for the Hub driver to claim the observation. It needs its own fix job.
   - A mirror path that no longer exists makes the whole read tool fail instead of being skipped; the project-delete job should handle it.
   - The audit items in PLAN-ISSUES: the Hub cannot see Run status or events, has no `resolve_run` tool for a Claude Code lead, Ticket paths cannot be widened, and a no-shell lead cannot move its job branch.
+## ci-flake
+
+Claim failures now log the session and error kind and preserve a concurrent kick; a barrier-driven regression test covers that race. The SCM wake timeout now prints the owner's messages (id, source, queued, turn_id, metadata), turns (id, status, end_reason), and whether its driver is registered. The flake is **not proven fixed**.
+
+Async audit: read `Hub::kick`, `Hub::drain`, `Hub::process`, `Hub::api_turn`, `forward_events`, `Hub::execute_tool` and `Hub::call_tool`. The API tool path reaches synchronous `RepoScope::from_registered` (bins/polyclaved/src/hub_api/tools.rs:69), `local_git::read` (:72), database `Store::read` (:89), and `origin_snapshot` (:140) in `call_tool`; they remain on the async path. `tools.rs` is outside this Ticket's allowed paths, so moving them requires a scope change. The direct claim and process store operations are already offloaded. The remaining tool branches and their transitive callees were not fully audited.
+
+The two `test_hub` tests require host execution: the sandbox cannot boot their identity. No host, fake CLI, or browser was started. Codex wrote this change; no vendor email identity is known.
+
+Checks: `cargo fmt --all -- --check` passed; `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` passed. Tests above were compiled, not run.
+
+Adversarial self-review: (1) A kick during a failed claim is retained under the sessions lock; a claim failure without another kick unregisters without spinning. The test arms its notification before releasing the claim. (2) Both store and task errors are logged by kind without including error payloads; diagnostics report database read errors rather than hiding them. (3) The existing stop check still prevents retries during shutdown, and the one-shot fault is consumed once. (4) Both regression and SCM tests depend on host identity and remain unverified here; the macOS CI timing failure itself was not reproduced. (5) Formatting and compilation were verified here; runtime behavior and the full transitive tool audit remain for the host and follow-up work.
