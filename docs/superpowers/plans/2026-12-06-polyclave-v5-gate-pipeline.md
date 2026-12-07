@@ -55,23 +55,46 @@ No PR gate has been opened since 2026-12-02: `hub-home-migrate` reached merge re
 
 ## Job B: `gate-local` (after Job A `gate-review` merges)
 
+Decision (merge reviewer, 2026-12-07): option 2 of the resolved A1 item in `PLAN-ISSUES.md`.
+
 Branch: `lead/gate-local`
 
-### Task B1 (was Task 2): the gate runs the checks and stops for a human
+### Task B1 (was Task 2): one gate for the job branch, with host-run checks
 
-- [ ] **Step 1: failing test.** A gate on a branch runs `cargo fmt --all -- --check`, clippy, `cargo test --locked --workspace` and the protocol check, plus `tsc`, `npm run build` and `npm run test:browser` when the diff touches the UI, records each result on the gate, and stops at `awaiting_human_approval` even when every one passed.
-- [ ] **Step 2:** implement, reusing the commands the CI workflow runs so the two cannot drift; a failure keeps the gate where it is and names the command.
-- [ ] **Step 3:** the fix rounds: at most two review rounds, the third escalates to the lead with the diff and the findings.
-- [ ] **Step 4: acceptance (real-path).** Through the real gate execution path on a branch, the gate runs the CI-aligned check commands, records each result on the gate, stops at `awaiting_human_approval` when all pass, names the failing command on failure, and escalates on the third review round.
-- [ ] **Step 5:** commit `feat(hub): the gate runs the checks and waits for a human`.
+- [ ] **Step 1: failing tests.** Write failing tests covering:
+  - `run_pr_gate` (`bins/polyclaved/src/hub_api/tools.rs:143-194`), `POST /api/pr-gates/{id}/run` (`bins/polyclaved/src/hub_api/http.rs:176,1409-1455`), and `open_pr_gate` (`bins/polyclaved/src/lead_mcp_tools.rs:395,448-494`) targeting a job branch `lead/<job>` and base `main` across multiple Tasks' Runs, rejecting a second active gate for the same job branch;
+  - auto-offered gates (`offer_pr_gate_for_done_locked`, `bins/polyclaved/src/hub_api.rs:1910-1988`) passing `work_list` to the Reviewer on every job-branch gate (deferred gate-review item 5);
+  - refusing any `base..lead/<job>` range exceeding the 24-chunk `reviewable_diff` limit (`crates/polyclave-hub/src/pr_gate.rs:1607-1618`) with a message naming both the chunk count and `24`, never reviewing in part;
+  - AI review and up to two fix rounds running *before* any push or PR, and escalating to the lead with the diff and findings on the third `Revise` round;
+  - host-run CI-aligned checks (`cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, protocol check, UI checks when UI files are touched, and `scripts/privacy-scan.sh`) recorded on the gate, failing with the failing command name, and stopping at `awaiting_human_approval` when all pass.
+- [ ] **Step 2: job-branch gate keying and range targeting.** Update `pr_gates` (`crates/polyclave-store/src/stage2.rs:197,777-789`), `pr_gate_defaults` (`bins/polyclaved/src/hub_api.rs:2053-2120`), and `prepare_pr_gate_run` (`hub_api.rs:2123-2271`) so a gate can target a job branch `lead/<job>` against `main` (`base..lead/<job>` across all Tasks' Runs) rather than only a single `polyclave/<runId>`. Key job-branch gates by `(ticket_id, job_branch)` (with `run_id` optional/nullable or the initiating Run) and enforce at most one active gate per job branch. Ensure `work_list` is populated for every job-branch gate, including auto-offered ones (`offer_pr_gate_for_done_locked`).
+- [ ] **Step 3: 24-chunk refusal and review-before-push ordering.** In `execute_admitted_pr_gate` (`crates/polyclave-hub/src/pr_gate.rs:1401`), refuse any range over the 24-chunk `reviewable_diff` limit (`1607-1618`, `2083-2092`) with a clear error naming the chunk count and the 24-chunk limit; never review part of a range. Reorder execution so AI review and fix rounds (`MAX_REVISE_ROUNDS = 2` at `pr_gate.rs:27,1945`; third round escalates to the lead with diff and findings) run *before* `push_verified_sha` (`1626-1655`) and `open_or_find_pr` (`1657-1673`). Each fix round dispatches a Worker Run based on `lead/<job>` and advances `lead/<job>` only by fast-forward to its verified result.
+- [ ] **Step 4: host-run CI-aligned checks.** After review passes (and before stopping at `awaiting_human_approval`), run the CI-aligned check commands on the host, reusing the CI workflow's exact commands so the two cannot drift: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, the protocol check (`git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts` after regeneration), `tsc --noEmit`, `npm run build`, and `npm run test:browser` under `apps/polyclave-app/ui` (when the range touches `apps/polyclave-app/ui`), and `scripts/privacy-scan.sh`. Run all checks without network and without GitHub credentials. Record each result (command, exit status, bounded output) on the gate; a failure keeps the gate where it is and names the failing command. Even when every check passes, stop at `awaiting_human_approval`.
+- [ ] **Step 5: acceptance (real-path).** Through the real gate execution path on a scratch repository with a `lead/<job>` branch containing two commits from two Runs: the whole `main..lead/<job>` range is reviewed (with `work_list`), the CI-aligned checks run and are recorded on the gate, a failing check keeps the gate and names its command, an over-24-chunk range is refused with chunk count and limit, the third review round escalates to the lead, and an all-pass gate stops at `awaiting_human_approval`.
+- [ ] **Step 6:** commit `feat(hub): the gate runs the checks and waits for a human`.
 
 ### Task B2 (was Task 1c, user decision 2026-12-07): a project with no GitHub works end to end
 
-- [ ] **Step 1:** support a `local_only` gate without a PR (a branch and its checks), where host-run checks stand in for CI with output recorded.
-- [ ] **Step 2:** keep the Reviewer required; the human merge review happens locally and the host merges into `main` locally, with no push, no force-push, and no remote branch deletion.
-- [ ] **Step 3:** the merge moves the job branch, so a lead without a shell no longer needs someone to fast-forward `lead/<job>`.
-- [ ] **Step 4: acceptance (real-path).** A `local_only` project with no remote goes from a Worker result to merged `main`, and the gate history shows the checks, the review and the approval.
+- [ ] **Step 1: failing test.** On a `local_only` scratch repository with no remote and a `lead/<job>` branch with Worker commits, approving the gate merges `lead/<job>` into `main` locally by fast-forward only, refuses non-fast-forward or dirty-worktree moves with a clear message, updates `lead/<job>` without touching remote refs, and leaves gate history showing checks, review(s), and approval.
+- [ ] **Step 2: local-only fast-forward merge.** Replace `approve_local_pr_gate` (`bins/polyclaved/src/hub_api.rs:1728-1783`, which today only fast-forwards `polyclave/<runId>` via `publish_result_branch` at `:1754`) so approving a `local_only` job-branch gate merges `lead/<job>` into `main` locally by fast-forward only (refuse with a clear message if not a fast-forward; never rebase, never force), with no push, no force-push, and no remote branch deletion.
+- [ ] **Step 3: job-branch move and worktree safety.** Move `lead/<job>` as part of the local merge so a lead without a shell no longer needs anyone to fast-forward `lead/<job>`. Never move a branch that is checked out in a worktree with uncommitted changes, and never touch the shared checkout's working tree beyond what a clean fast-forward of the checked-out branch (`main` or `lead/<job>`) requires. Keep the Reviewer required; ensure the gate history records the host-run checks, review(s), and approval.
+- [ ] **Step 4: acceptance (real-path).** A `local_only` project with no remote goes end-to-end from Worker results on `lead/<job>` to a local fast-forward merge into `main`, and the gate history shows the checks, the review, and the approval with zero pushes.
 - [ ] **Step 5:** commit `feat(hub): support local_only gates without github`.
+
+### Task B3: review-report follow-ups (deferred from `gate-review`, Run `r75e321ae`)
+
+- [ ] **Step 1: failing tests.** Write failing tests for all four deferred review-report items:
+  - **Item 11:** a test of the `"get_run"` Hub tool arm (`bins/polyclaved/src/hub_api/tools.rs`) that would fail if it ran synchronous SQLite reads on the async runtime (e.g. holding a runtime-blocking check, not a plain `yield_now` join);
+  - **Item 6:** resending `submit_result` with a different report on an already-accepted `sha` receipt returns a `"different result"` refusal (or identical receipt only when unchanged) so a report is never silently dropped or replaced;
+  - **Item 8:** the review-only verdict path and `classify_run` share one helper function with matching edge-case behaviour;
+  - **Item 10:** `get_run` returns `null` (or explicit `"running"`) for `end_reason` on a still-running Attempt rather than a stale value.
+- [ ] **Step 2: implement the four fixes.**
+  - Wrap the `"get_run"` arm's ~10 synchronous SQLite reads in `blocking(..)` like its neighbouring Hub tools.
+  - Enforce report comparison on `submit_result` receipt reuse so a differing report on an already-accepted `sha` is refused with `"different result"`.
+  - Extract and call one shared `classify_run` helper from both the regular and review-only verdict paths.
+  - Return `null` (or `"running"`) for `end_reason` in `get_run` while an Attempt is still running.
+- [ ] **Step 3: acceptance.** All new unit tests pass, and the existing real-path `review_only_run_dispatches_submits_report_and_hub_reads_via_get_run` test still passes.
+- [ ] **Step 4:** commit `fix(hub): review report follow-ups from gate-review`.
 
 ---
 
