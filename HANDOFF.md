@@ -616,30 +616,45 @@ Merged `lead/hub-local-git` into `main` by rebase, keeping the lead's commits. `
   - The audit items in PLAN-ISSUES: the Hub cannot see Run status or events, has no `resolve_run` tool for a Claude Code lead, Ticket paths cannot be widened, and a no-shell lead cannot move its job branch.
 ## ci-flake
 
-Claim failures now log the session and error kind and preserve a concurrent kick; a barrier-driven regression test covers that race. The SCM wake timeout now prints the owner's messages (id, source, queued, turn_id, metadata), turns (id, status, end_reason), and whether its driver is registered. The flake is **not proven fixed**.
+Cause identified; macOS CI proof is still pending — **not proven fixed**.
 
-Follow-up root cause (why `claim_error_preserves_a_concurrent_kick` saw the driver unregistered with `(id 1, source user, turn_id None)` and `(id 2, source host, turn_id None)`):
-- `Hub::kick` (`bins/polyclaved/src/hub_api.rs:2419-2422, 2432-2437`) did set `existing.kicked = true` and did retry `Hub::drain` after `claim_fault` returned `Err(StoreError::Closed)`.
-- On the retry, `store.hub_claim` (`bins/polyclaved/src/hub_api.rs:2461`, `crates/polyclave-store/src/hub.rs:262-289`) succeeded and claimed message 1 onto turn 1.
-- `Hub::drain` then called `self.process` (`bins/polyclaved/src/hub_api.rs:2504`), which called `ApiHubProvider::from_registered` (`bins/polyclaved/src/hub_api.rs:2624`). Because `test_hub()` (`bins/polyclaved/src/hub_api/tests.rs:1814-1821`) creates profile `'api'` (`openai_compat`) with `base_url = NULL` and `keyring_account = NULL`, `from_registered` (`crates/polyclave-hub/src/api_provider.rs:67`) returned `Err(Error::Profile)`.
-- `Hub::drain` (`bins/polyclaved/src/hub_api.rs:2511-2536`) treated `Error::Profile` as `reason = "never_started"` (`pause = true`) and ran `finish_error` (`bins/polyclaved/src/hub_api.rs:2767-2794`), which inserted host message 2 (`metadata_json = '{"kind":"hub_error"}'`, `:2779-2786`) and called `store.hub_end_without_reply(1, "never_started")` (`:2789`).
-- `end_without_reply` (`crates/polyclave-store/src/hub.rs:489-501`) re-queued all `messages WHERE turn_id=?1 AND source IN ('user','host')`, resetting message 1 back to `queued=1, turn_id=NULL` and also re-queuing `hub_error` message 2 with `turn_id=NULL`. `drain` then returned `false`, unregistering `"hub"` and notifying `lifecycle.drained`.
-- Fixes: `end_without_reply` (`crates/polyclave-store/src/hub.rs:490-493`) now excludes `hub_error` messages when re-queuing `"never_started" | "dispatch_closed"` inputs; `Hub` adds a `#[cfg(test)]` `set_test_provider` seam (`bins/polyclaved/src/hub_api.rs`); `claim_error_preserves_a_concurrent_kick` installs `StaticHubProvider` and waits up to 10 s for this session's `message.id` to have `turn_id.is_some()` instead of waiting on the shared `lifecycle.drained`.
+Commits:
+- `7546588` `fix(hub): preserve wakes and diagnose claim timeouts`
+- `681c8b9` `fix(hub): unconfigured test profile triggered never_started unclaim so a kick after a failed claim is retried`
+- `03b97e8` `fix(hub): move blocking calls off the async tool path`
+- `0f24969` `docs(handoff): update ci-flake root cause and offloaded tool calls`
+- `c10b997` `fix(store): tolerate malformed message metadata when requeuing`
+- `1cfff28` `test(hub): wait for driver drain in claim_error_preserves_a_concurrent_kick`
+- `15a0c34` `test(hub): run the SCM-woken hubs on a working provider`
+- `(this commit)` `docs(handoff): rewrite ci-flake report`
 
-Async tool path offloading (`bins/polyclaved/src/hub_api/tools.rs`, line numbers from `7546588`):
-- `"list_branches" | "branch_commits" | "read_branch_file" | "branch_ci_runs"` moved into `blocking` via `Hub::read_local_branch_data`: `RepoScope::from_registered` (`:69`), `polyclave_hub::local_git::read` (`:72` and `:159`), `Store::read` (`:89` and `:177`), `polyclave_hub::local_git::read_mirror` (`:98`), and `origin_snapshot` (`:140`).
-- `"start_council"` moved into its `blocking` closure via `validate_caller_repo_scope`: `RepoScope::from_registered` (`:204`) and `scope.matches_requested` (`:210`).
-- `"run_pr_gate"` moved into its `blocking` closure via `validate_caller_repo_scope`: `RepoScope::from_registered` (`:266`) and `scope.matches_requested` (`:272`).
+Mechanism and fixes:
+- **Original flake mechanism:** `scm_events_route_to_the_owning_hub_and_wake_it` ran both Hubs on `test_hub`'s unconfigured `api` profile. Each Hub claimed the observation (`turn_id` set) -> `ApiHubProvider::from_registered` returned `Error::Profile` -> `never_started` -> `end_without_reply` requeued the observation (`turn_id` back to `NULL`) -> `Hub::drain` paused (returned `false`) and nothing claimed it again. The test passed only if its polling caught the short window between claim and requeue; `hub-a` is checked first and usually caught it, `hub-b` later and often missed it — matching `"hub-b was not woken"` on slower macOS runners.
+- **Claim retry & `never_started` requeue:** `Hub::kick` and `Hub::drain` preserve concurrent kicks across `Store::hub_claim` errors and log the session and error kind; the SCM wake timeout diagnostics print messages, turns, and driver registration. After `claim_fault` triggered a retry, `Hub::process` hit the same `ApiHubProvider::from_registered` -> `Error::Profile` -> `never_started` -> `Hub::finish_error` -> `Store::hub_end_without_reply` path, where `end_without_reply` in `crates/polyclave-store/src/hub.rs` also requeued the `hub_error` row. `end_without_reply` now excludes `hub_error` rows on `never_started` / `dispatch_closed` and guards `json_extract(metadata_json, '$.kind')` with `metadata_json IS NOT NULL AND json_valid(metadata_json)` via `CASE` (with `hub::row` tolerating malformed `metadata_json`). `Hub` adds a `#[cfg(test)]` `set_test_provider` seam so `claim_error_preserves_a_concurrent_kick` and `scm_events_route_to_the_owning_hub_and_wake_it` run on `StaticHubProvider`. `claim_error_preserves_a_concurrent_kick` arms `hub.lifecycle.drained.notified()` before releasing the fault barrier, waits within 10 s, and asserts both `turn_id.is_some()` and driver unregistration from `hub.lifecycle.sessions`.
+- **Async tool path offloading (`bins/polyclaved/src/hub_api/tools.rs`, line numbers at `7546588`):**
+  - `"list_branches" | "branch_commits" | "read_branch_file" | "branch_ci_runs"` moved into `blocking` via `Hub::read_local_branch_data`: `RepoScope::from_registered` (`:69`), `polyclave_hub::local_git::read` (`:72` and `:159`), `Store::read` (`:89` and `:177`), `polyclave_hub::local_git::read_mirror` (`:98`), and `origin_snapshot` (`:140`).
+  - `"start_council"` moved into its `blocking` closure via `validate_caller_repo_scope`: `RepoScope::from_registered` (`:204`) and `scope.matches_requested` (`:210`).
+  - `"run_pr_gate"` moved into its `blocking` closure via `validate_caller_repo_scope` and `Hub::prepare_pr_gate_run`: `RepoScope::from_registered` (`:266`) and `scope.matches_requested` (`:272`).
 
-The `test_hub` tests (`claim_error_preserves_a_concurrent_kick`, `scm_events_route_to_the_owning_hub_and_wake_it`), nested `sandbox-exec` adapter tests, and loopback-bind tests require host execution (the sandbox lacks boot identity, nested Seatbelt, and outbound/bind loopback). No host, fake CLI, or browser was started.
+Tests:
+- Host results (merge reviewer at `0f24969`): **644 passed, 0 failed** (host and macOS CI runs for `c10b997..HEAD` are pending).
+- Sandbox results (at `15a0c34`):
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: passed.
+  - `cargo test --locked --offline -p polyclave-store`: 13 unit + 63 integration passed, 0 failed (includes `hub::turn_end_tests::never_started_requeues_inputs_but_keeps_hub_error_attached_to_turn` and `hub::turn_end_tests::never_started_requeues_row_with_malformed_metadata`).
+  - Skipped in sandbox: `test_hub` runtime tests (`claim_error_preserves_a_concurrent_kick`, `scm_events_route_to_the_owning_hub_and_wake_it`, blocked by `"boot identity unavailable"`), nested `sandbox-exec` adapter tests, and loopback-bind tests.
+- Authorized existing-test change: `scm_events_route_to_the_owning_hub_and_wake_it` (`bins/polyclaved/src/hub_api/tests.rs`) installs `StaticHubProvider` via `hub.set_test_provider(...)` before `poll_once` and accepts the `agent` `"ok"` reply alongside the `host` observation.
 
-Checks in sandbox:
-- `cargo fmt --all -- --check`: passed.
-- `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: passed.
-- `cargo test --locked --offline -p polyclave-store`: 12 unit + 63 integration passed, 0 failed (includes `never_started_requeues_inputs_but_keeps_hub_error_attached_to_turn`).
-- `cargo test --locked --offline -p polyclave-proto`: 9 unit + 1 doc passed, 0 failed.
-- `cargo test --locked --offline -p polyclave-os`: 28 unit + 6 integration passed, 0 failed.
-- `cargo test --locked --offline -p polyclave-mesh --lib`: 4 passed, 1 failed on loopback bind (`mesh_client_talks_to_mock_peer`).
-- `cargo test --locked --offline -p polyclave-hub --lib -- --skip server --skip http --skip scm_client`: 121 passed, 41 failed on loopback bind (`Transport`).
+Hand check: none.
 
-Adversarial self-review: (1) `end_without_reply` excludes only `hub_error` via `COALESCE(json_extract(metadata_json,'$.kind'),'')!='hub_error'`, so user messages (null metadata) and host inputs (`scm_observation`, `worker_receipt`) still re-queue on `never_started`; `validate_caller_repo_scope` preserves argument validation order inside `blocking`. (2) `blocking` maps `JoinError` to `Error::Store` without swallowing tool errors; `ProcessProvider` only bypasses `is_official_deepseek` for `#[cfg(test)] Test(_)`. (3) `execute_tool` retains `tokio::select!` cancellation on `stop.wait()`, and `claim_error_preserves_a_concurrent_kick` shuts down cleanly with `hub.close().await`. (4) `test_hub` runtime tests (`claim_error_preserves_a_concurrent_kick`, `scm_events_route_to_the_owning_hub_and_wake_it`), loopback tests, and `sandbox-exec` tests were not executed in this sandbox; the macOS CI flake is **not proven fixed**. (5) Formatting, Clippy `-D warnings`, and non-loopback unit/store/os/proto tests passed here; full host workspace verification remains for the host.
+Issues:
+- Commit `7546588` has no `Co-authored-by` trailer; history is not rewritten.
+- Commits `681c8b9`, `03b97e8`, `0f24969`, `c10b997`, `1cfff28`, `15a0c34`, and the final handoff commit note Gemini in the commit body rather than a trailer (decision 38).
+
+Cleanup: none (no host, fake CLI, or browser was started).
+
+Privacy scan: `privacy-scan: clean (2a4668e..HEAD)` (run against `2a4668e`, the pre-`ci-flake` base, because `origin/main` is not present in the isolated worktree).
+
+Not done:
+- One `eprintln!` per claim error with no rate limit; acceptable because retries only happen when kicked.
+- Host workspace verification of `c10b997..HEAD` (`claim_error_preserves_a_concurrent_kick`, `scm_events_route_to_the_owning_hub_and_wake_it`) and macOS CI proof remain pending — the flake is **not proven fixed**.
