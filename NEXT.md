@@ -10,7 +10,7 @@
 2. Ask the user before dispatching. Tasks 1 and 2 may run in parallel; Task 3 after Task 1 is merged; then Task 4, the live check.
 3. Optional carryover: Batch 6B Task 5 live check (`polyclaved mcp-setup`, `/api/usage`, Ticket close, mobile `#notice`) and deleting the merged `origin/dot/batch7` branch.
 
-## Models (user, 2026-12-02 and 2026-12-04)
+## Models (user, 2026-12-02, 2026-12-04 and 2026-12-07)
 
 - Workers (user, 2026-12-07): `agy` / `gemini-4-hydrogen-medium`; `gemini-4-hydrogen-high` for hard items. Run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before `commit_and_stage`. Worker instructions say: do the whole Run; `test_hub`, loopback-bind and nested `sandbox-exec` tests run on the host, not in the sandbox. If a vendor hits its quota, stop and ask the user; never switch vendors on your own.
 - Reviewers (user, 2026-12-07): `dsh` / `deepseek-official/deepseek-flash`, one review-only Run per job on the whole job range before the ready line (correctness, callers and frequency, the real-path test exists and fails without the fix, tests not weakened, safety; ends with a `VERDICT` line). Until `gate-pipeline` lands, findings go to a Worker fix Run, and the ready line names the review Run and its verdict. Also the gate's review vendor once `gate-pipeline` lands.
