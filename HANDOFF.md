@@ -668,3 +668,13 @@ Not done:
 - A corrupt-metadata row blocks its turn's requeue until the row is repaired.
 - One `eprintln!` per claim error with no rate limit; acceptable because retries only happen when kicked.
 - Final-head host workspace verification (`f77fc4c..HEAD`) and macOS CI proof remain pending — the flake is **not proven fixed**.
+
+### Merge review: ci-flake (merge reviewer, 2026-12-07)
+
+Merged `lead/ci-flake @ 9554faf` into `main` by fast-forward (11 commits, `7546588..9554faf`). Reviewer Runs: `rfbef88d3` and `rcc9f19d2`, both APPROVE WITH NITS; their must-fix items are in `1cfff28`, `c10b997`, `f77fc4c`, `dfeb419` and the report.
+
+- Host gate at `9554faf`: fmt ok, Clippy `-D warnings` ok, `cargo test --locked --workspace --no-fail-fast` 34 suites 645 passed 0 failed; `claim_error_preserves_a_concurrent_kick` and `scm_events_route_to_the_owning_hub_and_wake_it` 10/10 on repeat; privacy scan clean.
+- CI at `9554faf`: Rust checks macOS and Windows success, privacy-scan success. This is the first macOS pass with the root cause removed; one green run does not prove the flake gone, so keep watching that test on `main`.
+- Root cause accepted: the SCM test ran its Hubs on the unconfigured `api` profile, so each claim ended `never_started`, the observation was requeued and the driver paused; a late check of hub-b missed the window. Separately, `end_without_reply` requeued the `hub_error` row itself; fixed and tested.
+- Nit, not blocking: in `never_started_with_malformed_metadata_fails_without_partial_requeue`, the error assertion `contains("not-json") || !is_empty()` is always true; the rollback assertions carry the test.
+- Audit list additions: review-only Runs cannot submit a result (`submit_result` needs a commit), and the lead has no tool to read a Run's report; both forced the merge reviewer to relay verdicts by hand.
