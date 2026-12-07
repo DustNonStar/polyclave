@@ -12,7 +12,7 @@
 
 ## Models (user, 2026-12-02 and 2026-12-04)
 
-- Workers (user, 2026-12-05): `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id; run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before committing).
-- Reviewers (user, 2026-12-05): `dsh` / `deepseek-official/deepseek-flash` / effort `medium`. If a vendor hits its quota, stop and ask the user.
+- Workers (user, 2026-12-07): `codex` / `gpt-6.1-terra` / effort `medium`; run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before `commit_and_stage`. If codex hits its quota, stop and ask the user; do not switch vendors on your own.
+- Reviewers (user, 2026-12-07): `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id). If a vendor hits its quota, stop and ask the user.
 - Managers (from batch 9): effort `high` by default (spec decision 28). Defaults and floors (spec decision 39): OpenAI Sol (at least Luna), Anthropic Opus (Fable, Opus or Sonnet; Haiku is below the floor), Google Neon (Carbon or Neon; Hydrogen is below the floor), DeepSeek flash (flash or pro).
 - Every AI adds its own `Co-authored-by:` trailer with its vendor's official identity (spec decision 38, `AGENTS.md` rule 6).

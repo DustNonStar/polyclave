@@ -8,8 +8,8 @@ This file is for the agent the user makes **lead** (主控). The lead is the use
 - **Who writes what:** all code, test and review changes are done by Polyclave Runs, never by the lead's own editor. The lead does not edit code or switch branches in the main checkout (the shared checkout stays on `main`). If a Worker cannot complete a task, report the blocker to the user.
 - **Models** (user, 2026-12-05; all models default to `medium` effort unless the user specifies otherwise):
   - lead (Hub): `dsh` profile `dsh-cli`, model `default`, which is `deepseek-official/deepseek-flash` in the dsh headless profile;
-  - code (Worker): `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id; leave `reasoning_effort` empty). Run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before `commit_and_stage`;
-  - review: `dsh` / `deepseek-official/deepseek-flash` / effort `medium`. Every review Run, including PR Gate reviewers. Reviewers must not write local absolute paths, `file://` links, Windows user-profile path literals, or long `task-`-prefixed filenames into reports (the privacy scan rejects them, `docs/LESSONS.md` lesson 35).
+  - code (Worker, user 2026-12-07): `codex` / `gpt-6.1-terra` / effort `medium`. Run the 5-question adversarial self-review from `docs/LESSONS.md` lesson 18 before `commit_and_stage`; a Run already started on the previous vendor finishes as it is;
+  - review (user 2026-12-07): `agy` / `gemini-4-hydrogen-medium` (effort is part of the model id). Every review Run, including PR Gate reviewers. Reviewers must not write local absolute paths, `file://` links, Windows user-profile path literals, or long `task-`-prefixed filenames into reports (the privacy scan rejects them, `docs/LESSONS.md` lesson 35).
 
   If a vendor hits its spend cap beyond the configured fallback, stop and ask the user before switching vendors.
 - **Secrets:** never ask for, read, print or repeat a token, API key or password. Do not read keychain secret values.
