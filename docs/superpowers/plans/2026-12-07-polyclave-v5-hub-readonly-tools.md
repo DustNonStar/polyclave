@@ -19,7 +19,10 @@
   - `read_branch_file { branch | sha, path, start_line, end_line }` — text at that revision, refusing a path outside the repository and saying when the file is binary or truncated;
   - `branch_ci_runs { branch }` — the branch's CI runs with per-job results (name, conclusion, duration) and, for a failed job, a bounded excerpt of its failing log lines;
   - `get_run_diff` fixed — for a Run whose result is on a `dot/` branch as well as a merged one.
-- [ ] **Step 3:** implement them over what the host already has (the mirrors under the state directory, the `gh`/GitHub client the PR gate uses, the existing `gh run view --log-failed` path — reuse, do not add a second HTTP client). Every one must work when the caller is not dsh.
+- [ ] **Step 3:** implement them over what the host already has:
+  - **commits and file text** come from the local mirrors under the state directory — no network;
+  - **CI** comes from the PR gate's `GitHubScmClient` (`crates/polyclave-hub/src/scm.rs`, the check-run type is `CheckRunInfo` at `:201`, the PR call at `:1230`). That client has **no** branch-runs and **no** job-log endpoint today (there is no `gh run view` implementation anywhere: an early draft of this plan said there was — wrong). Extend that client with the two Actions endpoints it lacks — list runs for a branch (`/repos/{owner}/{repo}/actions/runs?branch=`) and a bounded job-log excerpt (`/repos/{owner}/{repo}/actions/jobs/{id}/logs`) — using the same transport, token and error type. **Do not add a second HTTP client and do not shell out to `gh`.**
+  Every tool must work when the caller is not dsh.
 - [ ] **Step 4:** advertise them in the tool list (`bins/polyclaved/src/hub_api/tools.rs:657` is where the list is built) with descriptions that say they are read-only.
 - [ ] **Step 5:** commit `feat(hub): the lead reads branches, files, CI and run diffs on any vendor`.
 
