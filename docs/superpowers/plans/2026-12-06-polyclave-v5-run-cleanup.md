@@ -14,28 +14,28 @@
 - Timing in tests from events, never sleeps.
 - **Acceptance through the real path:** a fake Run through `spawn_supervised` that builds a fake `target/` in its worktree.
 
-## Task 1: sweep build caches from worktrees nobody is building in
+## Task 1: sweep build caches, with an O(1) predicate and no lock across a filesystem walk
 
-`target/`, `node_modules/` and a named `dist/` are **build caches**: deleting them never loses work, and a later revise round or gate build only rebuilds, more slowly. So the rule does not need to know whether a Run is final. It only needs to know that nobody is building here right now.
+The design, in full. Earlier drafts in this file's history are superseded; this section is the only rule.
 
-- [ ] **Step 1: the rule.** Sweep a Run's worktree build output when **all** of these hold, checked at sweep time:
-  - the Run has no running Attempt;
-  - the worktree has not been written for at least **6 hours** — or the Run is `failed`/`interrupted`, which sweeps at once.
+**Predicate: O(1), from the database only, checked under `RunManager.gate`:**
+- the Run is not in the runner's active set and has no `running` Attempt; and
+- the Run is `failed` / `interrupted`, or the Run's `updated_at` is more than 6 h ago.
 
-  **There is no gate condition at all.** Six hours without a write is the evidence that no build, review or revise round is running; asking which gate state means "building" is exactly the lifecycle question this rule exists to avoid. Nothing else gates it: no `done`-completion hook, no gate-finalization hook, no resolution check, no gate lookup.
-- [ ] **Step 1b: exactly three paths are removed**, and only at the top of the Run's own worktree: `target/`, `node_modules/`, and `dist/` (the directory at the worktree root, not a `dist/` nested deeper — a nested one may be fixture data).
-- [ ] **Step 2: when it runs.** At daemon startup, then every hour, and once before each dispatch.
-- [ ] **Step 3: how it deletes.** Only inside `worktrees/<run>-<attempt>/`; never follow a symlink (`symlink_metadata`, then unlink the link itself); never touch `.git`, sources or commits; log the bytes freed per worktree.
-- [ ] **Step 4: tests, written first.**
-  - a Run with a running Attempt keeps `target/`;
-  - an idle `failed` Run loses it immediately;
-  - an idle `done` Run older than 6 h loses it;
-  - a `done` Run newer than 6 h keeps it;
-  - a gate opened after a sweep still builds — the cache is rebuilt, the work is intact;
-  - a symlink inside the worktree is unlinked, its target untouched.
-- [ ] **Step 5: real-path acceptance.** Drive the daemon's startup sweep on a scratch state dir that holds one worktree per case above, and assert the outcomes.
-- [ ] **Step 6:** commit `feat(daemon): sweep build caches from idle run worktrees`.
-- **Files:** `crates/polyclave-core` (runner and the sweep), `bins/polyclaved` (startup, the hourly tick, the pre-dispatch call, the free-space refusal), `crates/polyclave-store` only if a query is needed, and their tests. **No changes in `crates/polyclave-hub`** — no hook in `scm_observer.rs` or `pr_gate.rs`.
+No file mtime walk at all. A gate build later is protected by gate-pipeline's own guard; until then gates do not run.
+
+**Delete: rename under the lock, remove outside it.**
+1. Background only: once at startup **after** the HTTP server listens, then hourly (`spawn_blocking`). Never inside `schedule` / `schedule_revision`.
+2. Read candidate rows and the active-id snapshot with no locks held.
+3. Per candidate: take `gate` briefly, re-check the predicate, and `rename` each existing top-level `target` / `node_modules` / `dist` (`symlink_metadata` first; a symlink is just unlinked) to `.polyclave-swept-<name>-<unix_ts>` in the same worktree. O(1) syscalls, then release `gate`.
+4. Outside every lock: sum bytes and `remove_dir_all` the renamed entries. Also remove any leftover `.polyclave-swept-*` from an earlier crash.
+5. Log once per sweep: duration, worktrees swept, total bytes. Errors logged, never returned to a caller.
+
+**Dispatch guard:** in `schedule` / `schedule_revision`, only a free-space check of the state volume (`statvfs` / `GetDiskFreeSpaceExW`; one default, 20 GB, configurable). Below it, refuse with a reason naming free bytes and the threshold. No sweep call there.
+
+**Tests** (existing ones unchanged unless named here): keep `idle_worktree_removes_only_root_build_caches` as it is; predicate test from database states (running Attempt kept, `failed` swept at once, `done` older than 6 h swept, `done` newer kept); the rename-then-remove leaves no `.polyclave-swept-*`; a `schedule` call completes while a sweep holds a barrier between steps 3 and 4 (barrier, not sleep); low-disk refusal through the real dispatch path with the free-space probe stubbed; keep `bins/polyclaved/tests/startup_sweep.rs` (real daemon) and make it wait for the background sweep through a log line or a barrier.
+
+**Files:** `crates/polyclave-core` (runner, runs, worktree), `bins/polyclaved` (startup, dispatch route) and their tests. Nothing under `crates/polyclave-hub`.
 
 ## Task 2: a full disk refuses a dispatch
 
