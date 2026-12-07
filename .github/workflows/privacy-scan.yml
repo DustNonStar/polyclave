@@ -1,7 +1,7 @@
 name: privacy-scan
 on:
   push:
-    branches: [main, 'dot/**']
+    branches: [main, 'lead/**']
 permissions:
   contents: read
 jobs:
