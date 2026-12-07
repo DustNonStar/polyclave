@@ -134,6 +134,8 @@ struct Lifecycle {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    #[cfg(test)]
+    api_provider: Mutex<Option<Arc<dyn HubModelProvider>>>,
     server: tokio::sync::Mutex<Option<JoinHandle<std::io::Result<()>>>>,
     observer: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     notifier: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
@@ -1247,6 +1249,10 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn set_default_reviewers(&self, reviewers: Vec<ReviewerSpec>) {
         *self.stage2.default_reviewers.lock().unwrap() = Some(reviewers);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_provider(&self, provider: Arc<dyn HubModelProvider>) {
+        *self.lifecycle.api_provider.lock().unwrap() = Some(provider);
     }
     #[cfg(test)]
     pub(crate) fn spawn_test_live_turn(
@@ -2619,9 +2625,38 @@ impl Hub {
             .await;
         }
 
+        enum ProcessProvider {
+            Api(ApiHubProvider),
+            #[cfg(test)]
+            Test(Arc<dyn HubModelProvider>),
+        }
+        impl ProcessProvider {
+            fn is_official_deepseek(&self) -> bool {
+                match self {
+                    Self::Api(api) => api.is_official_deepseek(),
+                    #[cfg(test)]
+                    Self::Test(_) => false,
+                }
+            }
+            fn as_dyn(&self) -> &dyn HubModelProvider {
+                match self {
+                    Self::Api(api) => api,
+                    #[cfg(test)]
+                    Self::Test(provider) => provider.as_ref(),
+                }
+            }
+        }
+        #[cfg(test)]
+        let test_provider = self.lifecycle.api_provider.lock().unwrap().clone();
         let store = self.store.clone();
-        let (claim, provider, messages) = blocking(move ||{
-            let provider = ApiHubProvider::from_registered(&store, &claim.profile)?;
+        let (claim, provider, messages) = blocking(move || {
+            #[cfg(test)]
+            let provider = match test_provider {
+                Some(provider) => ProcessProvider::Test(provider),
+                None => ProcessProvider::Api(ApiHubProvider::from_registered(&store, &claim.profile)?),
+            };
+            #[cfg(not(test))]
+            let provider = ProcessProvider::Api(ApiHubProvider::from_registered(&store, &claim.profile)?);
             let turn_inputs = if claim.inputs.is_empty() {
                 std::slice::from_ref(&claim.input)
             } else {
@@ -2645,7 +2680,14 @@ impl Hub {
         let deepseek = provider.is_official_deepseek();
         let hub_effort = hub_preset.and_then(|p| p.reasoning_effort);
         self.api_turn(
-            &provider, deepseek, claim, &role, messages, hub_effort, stop, events,
+            provider.as_dyn(),
+            deepseek,
+            claim,
+            &role,
+            messages,
+            hub_effort,
+            stop,
+            events,
         )
         .await
     }

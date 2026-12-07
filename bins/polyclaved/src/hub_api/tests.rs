@@ -3169,9 +3169,28 @@ async fn pr_gate_revision_turns_a_verified_run_into_a_new_attempt_with_its_own_r
     drop(dir);
 }
 
+struct StaticHubProvider;
+impl HubModelProvider for StaticHubProvider {
+    fn complete(
+        &self,
+        _request: HubRequest,
+        events: broadcast::Sender<ProviderEvent>,
+    ) -> polyclave_hub::provider::ProviderFuture<'_> {
+        Box::pin(async move {
+            let _ = events.send(ProviderEvent::Text("ok".into()));
+            let _ = events.send(ProviderEvent::Finished);
+            Ok(HubReply {
+                text: "ok".into(),
+                ..Default::default()
+            })
+        })
+    }
+}
+
 #[tokio::test]
 async fn claim_error_preserves_a_concurrent_kick() {
     let (_dir, hub, _rx) = test_hub().await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
     let message = hub
         .store
         .hub_enqueue("hub", "claim-fault", "queued")
@@ -3185,13 +3204,24 @@ async fn claim_error_preserves_a_concurrent_kick() {
         .unwrap()
         .unwrap();
     hub.kick("hub".into());
-    let drained = hub.lifecycle.drained.notified();
-    tokio::pin!(drained);
-    drained.as_mut().enable();
     release_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), drained)
-        .await
-        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let claimed = hub
+                .store
+                .hub_messages("hub")
+                .unwrap()
+                .iter()
+                .find(|m| m.id == message.id)
+                .is_some_and(|m| m.turn_id.is_some());
+            if claimed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let messages = hub.store.hub_messages("hub").unwrap();
     assert!(messages
         .iter()

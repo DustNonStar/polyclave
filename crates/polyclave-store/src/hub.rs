@@ -487,8 +487,10 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
             params![turn,status,reason,now(db)?])?;
     }
     if matches!(reason, "never_started" | "dispatch_closed") {
-        let mut q =
-            db.prepare("SELECT id FROM messages WHERE turn_id=?1 AND source IN ('user','host')")?;
+        let mut q = db.prepare(
+            "SELECT id FROM messages WHERE turn_id=?1 AND source IN ('user','host')
+             AND COALESCE(json_extract(metadata_json,'$.kind'),'')!='hub_error'",
+        )?;
         let ids = q
             .query_map([turn], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1073,5 +1075,39 @@ mod provider_inventory_tests {
             })
             .unwrap();
         assert_eq!(vendor.as_deref(), Some("agy"));
+    }
+
+    #[test]
+    fn never_started_requeues_inputs_but_keeps_hub_error_attached_to_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("never_started.db")).unwrap();
+        store.builtin_profiles().unwrap();
+        let (hub, _) = store.project_hub("/repo", "Hub").unwrap();
+        let input = store.hub_enqueue(&hub, "req-1", "hello").unwrap();
+        let turn = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+        let err_id: i64 = store
+            .write({
+                let hub = hub.clone();
+                let turn_id = turn.id;
+                move |db| {
+                    db.execute(
+                        "INSERT INTO messages(session_id,turn_id,source,text,metadata_json,created_at)
+                         VALUES(?1,?2,'host','Hub turn failed: test.','{\"kind\":\"hub_error\"}',?3)",
+                        params![hub, turn_id, now(db)?],
+                    )?;
+                    Ok(db.last_insert_rowid())
+                }
+            })
+            .unwrap();
+        store
+            .hub_end_without_reply(turn.id, "never_started")
+            .unwrap();
+        let msgs = store.hub_messages(&hub).unwrap();
+        let user_msg = msgs.iter().find(|m| m.id == input.id).unwrap();
+        assert!(user_msg.queued);
+        assert_eq!(user_msg.turn_id, None);
+        let err_msg = msgs.iter().find(|m| m.id == err_id).unwrap();
+        assert!(!err_msg.queued);
+        assert_eq!(err_msg.turn_id, Some(turn.id));
     }
 }
