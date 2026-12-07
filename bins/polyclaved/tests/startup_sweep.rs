@@ -61,7 +61,7 @@ fn startup_sweeps_failed_worktree_but_keeps_recent_and_review_caches() {
     let (sweep_sender, sweep_receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line.starts_with("build cache sweep r00000001-a1:") {
+            if line.starts_with("build cache sweep complete:") {
                 let _ = sweep_sender.send(());
                 break;
             }

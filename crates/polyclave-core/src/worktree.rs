@@ -9,107 +9,94 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-/// Remove only build caches at the root of an idle Attempt worktree.
-pub(crate) fn sweep_worktree_caches(
-    root: &Path,
-    immediate: bool,
-    now: std::time::SystemTime,
-) -> std::io::Result<u64> {
-    use std::{fs, io, time::Duration};
-    fn visit(path: &Path, cutoff: std::time::SystemTime) -> io::Result<bool> {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-            Err(e) => return Err(e),
-        };
-        if metadata.modified()? > cutoff {
-            return Ok(false);
-        }
-        if metadata.file_type().is_dir() {
-            let entries = match fs::read_dir(path) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-                Err(e) => return Err(e),
-            };
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
-                };
-                if !visit(&entry.path(), cutoff)? {
-                    return Ok(false);
-                }
-            }
-        }
-        Ok(true)
-    }
-    fn bytes(path: &Path) -> io::Result<u64> {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e),
-        };
-        if metadata.file_type().is_dir() {
-            let mut total = 0u64;
-            let entries = match fs::read_dir(path) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-                Err(e) => return Err(e),
-            };
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e),
-                };
-                total = total.saturating_add(bytes(&entry.path())?);
-            }
-            Ok(total)
-        } else if metadata.file_type().is_file() {
-            Ok(metadata.len())
-        } else {
-            Ok(0)
-        }
-    }
-    let meta = fs::symlink_metadata(root)?;
-    if !meta.file_type().is_dir() {
+pub(crate) fn rename_build_caches(root: &Path, timestamp: u64) -> std::io::Result<bool> {
+    use std::{fs, io};
+    if !fs::symlink_metadata(root)?.file_type().is_dir() {
         return Err(io::Error::other("worktree is not a directory"));
     }
-    let cutoff = now
-        .checked_sub(Duration::from_secs(6 * 3600))
-        .ok_or_else(|| io::Error::other("invalid sweep time"))?;
-    if !immediate && !visit(root, cutoff)? {
-        return Ok(0);
-    }
-    let mut freed = 0u64;
+    let mut changed = false;
     for name in ["target", "node_modules", "dist"] {
         let path = root.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let size = bytes(&path)?;
-        let result = if metadata.file_type().is_dir() {
-            fs::remove_dir_all(&path)
+        if meta.file_type().is_symlink() {
+            remove_entry(&path, &meta)?;
         } else {
-            #[cfg(windows)]
-            if metadata.file_type().is_symlink_dir() {
-                fs::remove_dir(&path)
-            } else {
-                fs::remove_file(&path)
+            let dest = root.join(format!(".polyclave-swept-{name}-{timestamp}"));
+            if fs::symlink_metadata(&dest).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "sweep destination exists",
+                ));
             }
-            #[cfg(not(windows))]
-            fs::remove_file(&path)
-        };
-        match result {
-            Ok(()) => freed = freed.saturating_add(size),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+            fs::rename(&path, &dest)?;
         }
+        changed = true;
     }
-    Ok(freed)
+    Ok(changed)
+}
+
+fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        #[cfg(windows)]
+        if meta.file_type().is_symlink_dir() {
+            return std::fs::remove_dir(path);
+        }
+        std::fs::remove_file(path)
+    }
+}
+
+fn cache_bytes(path: &Path) -> std::io::Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_dir() {
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(path)? {
+            total = total.saturating_add(cache_bytes(&entry?.path())?);
+        }
+        Ok(total)
+    } else if meta.file_type().is_file() {
+        Ok(meta.len())
+    } else {
+        Ok(0)
+    }
+}
+
+pub(crate) fn remove_swept_caches(root: &Path) -> std::io::Result<(u64, bool)> {
+    let mut bytes = 0u64;
+    let mut removed = false;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".polyclave-swept-")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        let size = cache_bytes(&path)?;
+        remove_entry(&path, &meta)?;
+        bytes = bytes.saturating_add(size);
+        removed = true;
+    }
+    Ok((bytes, removed))
+}
+
+#[cfg(test)]
+fn sweep_worktree_caches(
+    root: &Path,
+    _immediate: bool,
+    now: std::time::SystemTime,
+) -> std::io::Result<u64> {
+    let timestamp = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    rename_build_caches(root, timestamp)?;
+    Ok(remove_swept_caches(root)?.0)
 }
 
 #[cfg(test)]
@@ -138,6 +125,20 @@ mod cache_sweep_tests {
         }
         assert!(dir.path().join("fixtures/dist/data").exists());
         assert!(dir.path().join("source").exists());
+    }
+
+    #[test]
+    fn renamed_and_leftover_caches_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("target/data"), b"new").unwrap();
+        fs::create_dir(dir.path().join(".polyclave-swept-dist-1")).unwrap();
+        fs::write(dir.path().join(".polyclave-swept-dist-1/data"), b"old").unwrap();
+        rename_build_caches(dir.path(), 2).unwrap();
+        assert!(!dir.path().join("target").exists());
+        assert!(dir.path().join(".polyclave-swept-target-2").exists());
+        assert_eq!(remove_swept_caches(dir.path()).unwrap(), (6, true));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]

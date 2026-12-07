@@ -108,8 +108,7 @@ async fn serve(state: PathBuf) -> io::Result<()> {
             interval.tick().await;
             let runner = sweep_runner.clone();
             match tokio::task::spawn_blocking(move || runner.sweep_build_caches()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => eprintln!("build cache sweep failed: {err}"),
+                Ok(()) => {}
                 Err(err) => eprintln!("build cache sweep task failed: {err}"),
             }
         }

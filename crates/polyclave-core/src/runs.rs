@@ -150,25 +150,47 @@ pub struct RunWork {
 }
 
 impl RunManager {
-    pub(crate) fn sweep_build_caches_excluding(&self, active: &[String]) -> Result<()> {
-        self.sweep_build_caches_at(std::time::SystemTime::now(), active)
+    pub(crate) fn sweep_build_caches_excluding(
+        &self,
+        active: &[String],
+        jobs: &Mutex<crate::runner::Active>,
+    ) -> Result<(usize, u64)> {
+        self.sweep_build_caches_with_hook(std::time::SystemTime::now(), active, Some(jobs), || {})
     }
 
-    fn sweep_build_caches_at(&self, now: std::time::SystemTime, active: &[String]) -> Result<()> {
-        let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
-        let candidates: Vec<(String, u32, String, String)> = self.store.read(|db| {
-            let mut stmt = db.prepare("SELECT r.id,a.attempt_no,a.worktree_path,r.status FROM runs r JOIN attempts a ON a.run_id=r.id WHERE NOT EXISTS (SELECT 1 FROM attempts active WHERE active.run_id=r.id AND active.status='running')")?;
-            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+    #[cfg(test)]
+    fn sweep_build_caches_at(
+        &self,
+        now: std::time::SystemTime,
+        active: &[String],
+    ) -> Result<(usize, u64)> {
+        self.sweep_build_caches_with_hook(now, active, None, || {})
+    }
+
+    fn sweep_build_caches_with_hook(
+        &self,
+        now: std::time::SystemTime,
+        active: &[String],
+        jobs: Option<&Mutex<crate::runner::Active>>,
+        after_rename: impl Fn(),
+    ) -> Result<(usize, u64)> {
+        let active: std::collections::HashSet<_> = active.iter().collect();
+        let timestamp = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("invalid sweep time"))?
+            .as_secs();
+        let candidates: Vec<(String, u32, String)> = self.store.read(|db| {
+            let mut stmt = db.prepare("SELECT r.id,a.attempt_no,a.worktree_path FROM runs r JOIN attempts a ON a.run_id=r.id")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })?;
         let parent = self.git.root.join("worktrees");
         if !std::fs::symlink_metadata(&parent).is_ok_and(|m| m.file_type().is_dir()) {
             return Err(Error::Invalid("invalid worktree directory"));
         }
-        for (id, number, stored, status) in candidates {
-            if active.contains(&id) {
-                continue;
-            }
+        let mut count = 0;
+        let mut bytes = 0u64;
+        for (id, number, stored) in candidates {
             if !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
                 continue;
             }
@@ -177,20 +199,49 @@ impl RunManager {
             if stored.file_name() != path.file_name()
                 || stored.parent().and_then(|p| std::fs::canonicalize(p).ok())
                     != Some(parent.clone())
+                || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
             {
                 continue;
             }
-            match crate::worktree::sweep_worktree_caches(
-                &path,
-                status == "failed" || status == "interrupted",
-                now,
-            ) {
-                Ok(bytes) => eprintln!("build cache sweep {id}-a{number}: {bytes} bytes freed"),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => eprintln!("build cache sweep {id}-a{number} failed: {err}"),
+            let mut renamed = false;
+            if !active.contains(&id) {
+                let result = (|| -> Result<()> {
+                    // Scheduling takes the active lock before the gate; use the same order.
+                    let jobs = jobs
+                        .map(|jobs| jobs.lock().map_err(|_| Error::Closed))
+                        .transpose()?;
+                    let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
+                    if jobs.as_ref().is_some_and(|jobs| jobs.contains_key(&id)) {
+                        return Ok(());
+                    }
+                    let eligible: bool = self.store.read(|db| Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runs r WHERE r.id=?1 AND (r.status IN ('failed','interrupted') OR julianday(r.updated_at) < julianday(?2,'unixepoch','-6 hours')) AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id=r.id AND a.status='running'))",
+                        params![id, timestamp as i64], |row| row.get(0))?))?;
+                    if eligible {
+                        match crate::worktree::rename_build_caches(&path, timestamp) {
+                            Ok(changed) => renamed = changed,
+                            Err(err) => eprintln!("build cache sweep rename failed: {err}"),
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    eprintln!("build cache sweep eligibility failed: {err}");
+                }
+            }
+            after_rename();
+            match crate::worktree::remove_swept_caches(&path) {
+                Ok((freed, removed)) => {
+                    bytes = bytes.saturating_add(freed);
+                    count += usize::from(renamed || removed);
+                }
+                Err(err) => {
+                    count += usize::from(renamed);
+                    eprintln!("build cache sweep removal failed: {err}");
+                }
             }
         }
-        Ok(())
+        Ok((count, bytes))
     }
 
     pub fn new(store: Store, git: Arc<MirrorManager>) -> Self {
@@ -1470,6 +1521,7 @@ mod tests {
             ("r00000001", "failed", "running"),
             ("r00000002", "failed", "failed"),
             ("r00000003", "done", "completed"),
+            ("r00000004", "done", "completed"),
         ] {
             seed_run(&store, id, status, None);
             let path = dir.path().join("worktrees").join(format!("{id}-a1"));
@@ -1484,6 +1536,7 @@ mod tests {
                         "UPDATE attempts SET worktree_path=?2,status=?3 WHERE run_id=?1",
                         params![id, path, attempt],
                     )?;
+                    db.execute("UPDATE runs SET updated_at=CASE WHEN id='r00000003' THEN strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 hours') ELSE strftime('%Y-%m-%dT%H:%M:%fZ','now') END WHERE id=?1", [&id])?;
                     Ok(())
                 })
                 .unwrap();
@@ -1492,13 +1545,57 @@ mod tests {
             .unwrap();
         assert!(dir.path().join("worktrees/r00000001-a1/target").exists());
         assert!(!dir.path().join("worktrees/r00000002-a1/target").exists());
-        assert!(dir.path().join("worktrees/r00000003-a1/target").exists());
+        assert!(!dir.path().join("worktrees/r00000003-a1/target").exists());
+        assert!(dir.path().join("worktrees/r00000004-a1/target").exists());
         runs.sweep_build_caches_at(
             std::time::SystemTime::now() + std::time::Duration::from_secs(7 * 3600),
             &[],
         )
         .unwrap();
         assert!(!dir.path().join("worktrees/r00000003-a1/target").exists());
+    }
+
+    #[test]
+    fn schedule_can_acquire_gate_while_sweep_waits_to_remove() {
+        use crate::runner::TurnRunner;
+        let (dir, store, runs) = test_manager();
+        seed_run(&store, "r00000001", "failed", None);
+        let path = dir.path().join("worktrees/r00000001-a1");
+        std::fs::create_dir_all(path.join("target")).unwrap();
+        let stored = path.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE attempts SET worktree_path=?1 WHERE run_id='r00000001'",
+                    [stored],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let runner = TurnRunner::for_sweep_test(runs.clone(), dir.path().to_path_buf());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sweep = std::thread::spawn(move || {
+            runs.sweep_build_caches_with_hook(std::time::SystemTime::now(), &[], None, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let schedule = std::thread::spawn(move || {
+            let result = runner.schedule("missing", TurnMode::Start, String::new());
+            done_tx.send(result.is_err()).unwrap();
+        });
+        let completed = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+        release_tx.send(()).unwrap();
+        sweep.join().unwrap();
+        schedule.join().unwrap();
+        assert!(completed.unwrap());
+        assert!(!path.join("target").exists());
     }
 
     #[cfg(unix)]
@@ -1523,6 +1620,33 @@ mod tests {
         runs.sweep_build_caches_at(std::time::SystemTime::now(), &[])
             .unwrap();
         assert!(!path.join("target").exists());
+    }
+
+    #[test]
+    fn sweep_rechecks_active_set_after_snapshot() {
+        let (dir, store, runs) = test_manager();
+        seed_run(&store, "r00000001", "failed", None);
+        let path = dir.path().join("worktrees/r00000001-a1");
+        std::fs::create_dir_all(path.join("target")).unwrap();
+        let stored = path.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE attempts SET worktree_path=?1 WHERE run_id='r00000001'",
+                    [stored],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut active = crate::runner::Active::new();
+        active.insert(
+            "r00000001".into(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let jobs = Mutex::new(active);
+        runs.sweep_build_caches_with_hook(std::time::SystemTime::now(), &[], Some(&jobs), || {})
+            .unwrap();
+        assert!(path.join("target").exists());
     }
 
     #[test]

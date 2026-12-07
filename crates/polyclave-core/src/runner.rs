@@ -26,7 +26,7 @@ use std::{
 };
 use uuid::Uuid;
 
-type Active = HashMap<String, Arc<AtomicBool>>;
+pub(crate) type Active = HashMap<String, Arc<AtomicBool>>;
 type EventSink = dyn Fn(&str, AgentEvent) + Send + Sync;
 type CompletionSink = dyn Fn(String) + Send + Sync;
 #[derive(Clone)]
@@ -57,15 +57,47 @@ pub struct RunnerConfig {
 }
 
 impl TurnRunner {
-    pub fn sweep_build_caches(&self) -> Result<()> {
-        let active = self
+    #[cfg(test)]
+    pub(crate) fn for_sweep_test(runs: RunManager, state: PathBuf) -> Self {
+        Self {
+            runs,
+            state,
+            host: "test".into(),
+            boot: "test".into(),
+            supervisor: "unused".into(),
+            mcp_url: "unused".into(),
+            codex: "unused".into(),
+            claude: "unused".into(),
+            agy: "unused".into(),
+            dsh: "unused".into(),
+            confinement: None,
+            active: Arc::new(Mutex::new(HashMap::new())),
+            idle: Arc::new(Condvar::new()),
+            events: Arc::new(|_, _| {}),
+            completion: Arc::new(Mutex::new(None)),
+        }
+    }
+    pub fn sweep_build_caches(&self) {
+        let start = Instant::now();
+        let result = self
             .active
             .lock()
-            .map_err(|_| Error::Closed)?
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
-        self.runs.sweep_build_caches_excluding(&active)
+            .map_err(|_| Error::Closed)
+            .and_then(|active| {
+                let ids = active.keys().cloned().collect::<Vec<_>>();
+                drop(active);
+                self.runs.sweep_build_caches_excluding(&ids, &self.active)
+            });
+        let (count, bytes) = result.unwrap_or_else(|err| {
+            eprintln!("build cache sweep failed: {err}");
+            (0, 0)
+        });
+        eprintln!(
+            "build cache sweep complete: duration_ms={} worktrees={} bytes={}",
+            start.elapsed().as_millis(),
+            count,
+            bytes
+        );
     }
     pub fn new(
         runs: RunManager,
