@@ -1806,18 +1806,27 @@ impl Hub {
     }
 
     /// Records a person's approval of exactly `expected_sha` and only then arms
-    /// auto-merge for that same SHA.
+    /// auto-merge for that same SHA, or merges locally for `local_only` gates.
     pub async fn approve_pr_gate(
         &self,
         gate_id: &str,
         expected_sha: &str,
         hub_session_id: Option<String>,
     ) -> HubResult<polyclave_proto::PrGateDto> {
-        let local = self
-            .store
-            .pr_gate(gate_id)
-            .map(|g| g.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly))
-            .unwrap_or(false);
+        let gate = self.store.pr_gate(gate_id).ok();
+        let local = gate
+            .as_ref()
+            .is_some_and(|g| g.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly));
+        if gate
+            .as_ref()
+            .is_some_and(|g| g.kind == polyclave_proto::PrGateKind::JobBranch)
+            && !local
+        {
+            return Err(Error::Http {
+                status: 409,
+                detail: "GitHub push for job-branch gates is a later job".into(),
+            });
+        }
         if local {
             return self
                 .approve_local_pr_gate(gate_id, expected_sha, hub_session_id)
@@ -1836,17 +1845,16 @@ impl Hub {
         .await
     }
 
-    /// Approves a local-only gate: the person's approval of exactly `expected_sha`
-    /// fast-forwards the Run's `polyclave/<runId>` branch in its repository to that
-    /// head. Nothing is pushed or merged; the base branch, `HEAD`, the index and the
-    /// working tree are never touched. Approving the same head again is a no-op.
+    /// Approves a local-only gate for `expected_sha`, routing by gate kind:
+    /// - `PerRun`: fast-forwards `polyclave/<runId>` only (leaving base branch and worktree untouched).
+    /// - `JobBranch`: fast-forwards the base branch (typically `main`) to `lead/<job>` with no push.
     async fn approve_local_pr_gate(
         &self,
         gate_id: &str,
         expected_sha: &str,
         hub_session_id: Option<String>,
     ) -> HubResult<polyclave_proto::PrGateDto> {
-        use polyclave_proto::PrGateStatus;
+        use polyclave_proto::{PrGateKind, PrGateStatus, ReviewMode, ReviewVerdict};
         let _guard = polyclave_hub::pr_gate::auto_merge_locks()
             .lock(gate_id)
             .await;
@@ -1862,39 +1870,155 @@ impl Hub {
             PrGateStatus::AwaitingHumanApproval => {}
             _ => return Err(Error::Policy),
         }
-        let run = self.runs.get(&gate.run_id).map_err(|_| Error::Store)?;
-        let runs = self.runs.clone();
-        let head = gate.head_sha.clone();
-        blocking(move || {
-            runs.publish_result_branch(&run, &head)
-                .map(|_| ())
-                .map_err(|err| match err {
-                    polyclave_store::Error::Invalid(reason) => Error::Http {
-                        status: 409,
-                        detail: format!(
-                            "cannot move the result branch to the approved head: {reason}; nothing was changed"
-                        ),
-                    },
-                    _ => Error::Store,
+        match gate.kind {
+            PrGateKind::PerRun => {
+                let run = self.runs.get(&gate.run_id).map_err(|_| Error::Store)?;
+                let runs = self.runs.clone();
+                let head = gate.head_sha.clone();
+                blocking(move || {
+                    runs.publish_result_branch(&run, &head)
+                        .map(|_| ())
+                        .map_err(|err| match err {
+                            polyclave_store::Error::Invalid(reason) => Error::Http {
+                                status: 409,
+                                detail: format!(
+                                    "cannot move the result branch to the approved head: {reason}; nothing was changed"
+                                ),
+                            },
+                            _ => Error::Store,
+                        })
                 })
-        })
-        .await?;
-        let merged = self
-            .store
-            .set_pr_gate_status(gate_id, PrGateStatus::Merged)
-            .map_err(|_| Error::Store)?;
-        polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
-        if let Some(hub) = hub_session_id.as_deref() {
-            let _ = self.store.hub_enqueue_external(
-                hub,
-                &format!("pr_gate:{gate_id}:local_approved"),
-                &format!(
-                    "PR gate {gate_id} approved locally: branch polyclave/{} now points at {}; it is ready to merge by hand",
-                    merged.run_id, merged.head_sha
-                ),
-            );
+                .await?;
+                let merged = self
+                    .store
+                    .set_pr_gate_status(gate_id, PrGateStatus::Merged)
+                    .map_err(|_| Error::Store)?;
+                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
+                if let Some(hub) = hub_session_id.as_deref() {
+                    let _ = self.store.hub_enqueue_external(
+                        hub,
+                        &format!("pr_gate:{gate_id}:local_approved"),
+                        &format!(
+                            "PR gate {gate_id} approved locally: branch polyclave/{} now points at {}; it is ready to merge by hand",
+                            merged.run_id, merged.head_sha
+                        ),
+                    );
+                }
+                Ok(merged)
+            }
+            PrGateKind::JobBranch => {
+                if gate.review_mode == Some(ReviewMode::Off) {
+                    return Err(Error::Http {
+                        status: 409,
+                        detail: "job-branch gates require a reviewer before merge".into(),
+                    });
+                }
+                if !gate.scope_violations.is_empty() {
+                    return Err(Error::Http {
+                        status: 409,
+                        detail: "job-branch gate has unresolved scope violations".into(),
+                    });
+                }
+                let sha_reviews: Vec<_> = gate
+                    .reviews
+                    .iter()
+                    .filter(|r| r.reviewed_sha == expected_sha)
+                    .collect();
+                if sha_reviews.is_empty()
+                    || sha_reviews
+                        .iter()
+                        .any(|r| r.verdict != ReviewVerdict::Approve)
+                {
+                    return Err(Error::Http {
+                        status: 409,
+                        detail: "job-branch gate requires approving review(s) for the current head before merge".into(),
+                    });
+                }
+                if gate
+                    .host_checks
+                    .iter()
+                    .any(|c| c.checked_sha == expected_sha && !c.passed)
+                {
+                    return Err(Error::Http {
+                        status: 409,
+                        detail: "job-branch gate has failing host checks for the current head"
+                            .into(),
+                    });
+                }
+                let run = self.runs.get(&gate.run_id).map_err(|_| Error::Store)?;
+                let mirror: String = self
+                    .store
+                    .read({
+                        let run_id = gate.run_id.clone();
+                        move |db| {
+                            Ok(db.query_row(
+                                "SELECT mirror_remote FROM runs WHERE id=?1",
+                                [&run_id],
+                                |r| r.get(0),
+                            )?)
+                        }
+                    })
+                    .map_err(|_| Error::Store)?;
+                let job_branch = gate
+                    .job_branch
+                    .clone()
+                    .unwrap_or_else(|| gate.branch.clone());
+                let base_branch = gate
+                    .base_branch
+                    .clone()
+                    .unwrap_or_else(|| "main".to_owned());
+                let expected_base_sha = gate.base_sha.clone();
+                let head = gate.head_sha.clone();
+                let runs = self.runs.clone();
+                let jb_for_git = job_branch.clone();
+                let bb_for_git = base_branch.clone();
+                blocking(move || {
+                    runs.git
+                        .merge_local_job_branch(
+                            FsPath::new(&run.repo_cwd),
+                            FsPath::new(&mirror),
+                            &bb_for_git,
+                            &jb_for_git,
+                            &expected_base_sha,
+                            &head,
+                        )
+                        .map_err(|err| match err {
+                            polyclave_core::GitError::Invalid(reason)
+                            | polyclave_core::GitError::Command(reason) => Error::Http {
+                                status: 409,
+                                detail: format!(
+                                    "cannot fast-forward {bb_for_git} to {jb_for_git}: {reason}; nothing was changed"
+                                ),
+                            },
+                            polyclave_core::GitError::Io(_) => Error::Store,
+                        })
+                })
+                .await?;
+                let detail = format!(
+                    "merged {job_branch} into {base_branch} at {}",
+                    gate.head_sha
+                );
+                let merged = self
+                    .store
+                    .record_local_job_branch_merged(gate_id, expected_sha, &gate.head_sha, &detail)
+                    .map_err(|err| match err {
+                        polyclave_store::Error::ConflictError => Error::Policy,
+                        _ => Error::Store,
+                    })?;
+                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
+                if let Some(hub) = hub_session_id.as_deref() {
+                    let _ = self.store.hub_enqueue_external(
+                        hub,
+                        &format!("pr_gate:{gate_id}:local_approved"),
+                        &format!(
+                            "PR gate {gate_id} approved locally: {job_branch} merged into {base_branch} at {}",
+                            merged.head_sha
+                        ),
+                    );
+                }
+                Ok(merged)
+            }
         }
-        Ok(merged)
     }
 
     /// Admits a PR gate synchronously (I1/I3) and runs its long lifecycle in a
@@ -2525,6 +2649,11 @@ impl Hub {
         let touched_paths = mandate_paths;
         let is_high_risk = inputs.is_high_risk.unwrap_or(false);
         let mode = inputs.review_mode.unwrap_or(policy.mode);
+        if kind == polyclave_proto::PrGateKind::JobBranch && mode == ReviewMode::Off {
+            return Err(PrGatePrepError::Invalid(
+                "job-branch gates require a reviewer",
+            ));
+        }
         let reviewers = match inputs.reviewers {
             Some(reviewers) if reviewers.is_empty() && mode != ReviewMode::Off => {
                 return Err(PrGatePrepError::Invalid("reviewers must not be empty"))

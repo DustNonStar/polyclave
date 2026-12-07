@@ -73,6 +73,9 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "escalation_report_json",
         "escalation_route_json",
         "job_branch",
+        "base_branch",
+        "approved_at",
+        "merged_sha",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -178,13 +181,18 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            merger_comment_sha    TEXT,
            status_detail         TEXT,
            escalation_report_json TEXT,
-           escalation_route_json TEXT);
+           escalation_route_json TEXT,
+           base_branch           TEXT,
+           approved_at           TEXT,
+           merged_sha            TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json)
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
+                  base_branch,approved_at,merged_sha)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
+                  base_branch,approved_at,merged_sha
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -343,6 +351,7 @@ pub struct NewJobBranchPrGate {
     pub ticket_id: String,
     pub repo_slug: String,
     pub job_branch: String,
+    pub base_branch: String,
     pub base_sha: String,
     pub head_sha: String,
     pub touched_paths: Vec<String>,
@@ -467,7 +476,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
         .query_row(
             "SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                     scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy,merger_login,status_detail,escalation_report_json,escalation_route_json,
-                    kind,job_branch
+                    kind,job_branch,base_branch,approved_at,merged_sha
              FROM pr_gates WHERE id=?1",
             [id],
             |r| {
@@ -477,6 +486,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     ticket_id: r.get(2)?,
                     kind: decode_enum(&r.get::<_, String>(20)?)?,
                     job_branch: r.get(21)?,
+                    base_branch: r.get(22)?,
                     repo_slug: r.get(3)?,
                     branch: r.get(4)?,
                     base_sha: r.get(5)?,
@@ -494,6 +504,8 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     escalation_route: r.get::<_, Option<String>>(19)?.map(|v| parse_json(v, 19)).transpose()?,
                     reviews: Vec::new(),
                     host_checks: Vec::new(),
+                    approved_at: r.get(23)?,
+                    merged_sha: r.get(24)?,
                     updated_at: r.get(13)?,
                     review_mode: r
                         .get::<_, Option<String>>(14)?
@@ -928,9 +940,10 @@ impl Store {
             !input.repo_slug.is_empty()
                 && !input.job_branch.is_empty()
                 && input.job_branch.starts_with("lead/")
+                && !input.base_branch.trim().is_empty()
                 && !input.base_sha.is_empty()
                 && !input.head_sha.is_empty(),
-            "job branch gate repository, lead/<job> branch and commits are required",
+            "job branch gate repository, lead/<job> branch, base branch and commits are required",
         )?;
         self.write(move |db| {
             let run_row: Option<(String, String)> = db
@@ -975,14 +988,15 @@ impl Store {
             let id = new_id('g');
             let at = now(db)?;
             db.execute(
-                "INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,status,
+                "INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,base_branch,repo_slug,branch,base_sha,head_sha,status,
                     touched_paths_json,created_at,updated_at,review_mode,scm_policy,merger_login)
-                 VALUES(?1,?2,?3,'job_branch',?4,?5,?4,?6,?7,'pending',?8,?9,?9,?10,?11,?12)",
+                 VALUES(?1,?2,?3,'job_branch',?4,?5,?6,?4,?7,?8,'pending',?9,?10,?10,?11,?12,?13)",
                 params![
                     id,
                     input.run_id,
                     input.ticket_id,
                     input.job_branch,
+                    input.base_branch,
                     input.repo_slug,
                     input.base_sha,
                     input.head_sha,
@@ -1378,9 +1392,51 @@ impl Store {
             if armed || head != expected || status != allowed_status {
                 return Err(Error::ConflictError);
             }
+            let at = now(db)?;
             db.execute(
-                "UPDATE pr_gates SET status='approved',status_detail=NULL WHERE id=?1",
-                [&gate_id],
+                "UPDATE pr_gates SET status='approved',status_detail=NULL,approved_at=COALESCE(approved_at,?2) WHERE id=?1",
+                params![gate_id, at],
+            )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// Records human approval and local fast-forward merge result on a `local_only`
+    /// job-branch gate. Idempotent when already `Merged` at the same `expected_head_sha`.
+    pub fn record_local_job_branch_merged(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        merged_sha: &str,
+        detail: &str,
+    ) -> Result<PrGateDto> {
+        ensure(
+            !expected_head_sha.is_empty() && !merged_sha.is_empty(),
+            "expected head and merged sha are required",
+        )?;
+        let (gate_id, expected, merged_sha, detail) = (
+            gate_id.to_owned(),
+            expected_head_sha.to_owned(),
+            merged_sha.to_owned(),
+            detail.to_owned(),
+        );
+        self.write(move |db| {
+            let (status, armed, head) = gate_state(db, &gate_id)?;
+            if status == PrGateStatus::Merged && head == expected {
+                return load_pr_gate(db, &gate_id);
+            }
+            if armed || head != expected || status != PrGateStatus::AwaitingHumanApproval {
+                return Err(Error::ConflictError);
+            }
+            let at = now(db)?;
+            db.execute(
+                "UPDATE pr_gates
+                 SET status='merged',
+                     status_detail=?2,
+                     approved_at=COALESCE(approved_at, ?3),
+                     merged_sha=?4
+                 WHERE id=?1",
+                params![gate_id, detail, at, merged_sha],
             )?;
             publish_pr_gate(db, &gate_id)
         })
@@ -1659,6 +1715,7 @@ mod tests {
                     ticket_id: "t1".into(),
                     repo_slug: "local/repo-a".into(),
                     job_branch: "lead/gate-local".into(),
+                    base_branch: "main".into(),
                     base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                     head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
                     touched_paths: vec!["src/**".into()],
@@ -1678,6 +1735,7 @@ mod tests {
                 ticket_id: "t1".into(),
                 repo_slug: "local/repo-a".into(),
                 job_branch: "lead/gate-local".into(),
+                base_branch: "main".into(),
                 base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                 head_sha: "cccccccccccccccccccccccccccccccccccccccc".into(),
                 touched_paths: vec!["src/**".into()],
@@ -1731,6 +1789,7 @@ mod tests {
                     ticket_id: "t1".into(),
                     repo_slug: "local/repo-a".into(),
                     job_branch: "lead/gate-local".into(),
+                    base_branch: "main".into(),
                     base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                     head_sha: "cccccccccccccccccccccccccccccccccccccccc".into(),
                     touched_paths: vec!["src/**".into()],

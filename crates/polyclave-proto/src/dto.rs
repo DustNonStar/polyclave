@@ -725,6 +725,8 @@ pub struct PrGateDto {
     pub kind: PrGateKind,
     #[serde(default)]
     pub job_branch: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
     pub repo_slug: String,
     pub branch: String,
     pub base_sha: String,
@@ -744,6 +746,10 @@ pub struct PrGateDto {
     pub reviews: Vec<PrReviewDto>,
     #[serde(default)]
     pub host_checks: Vec<PrGateCheckDto>,
+    #[serde(default)]
+    pub approved_at: Option<String>,
+    #[serde(default)]
+    pub merged_sha: Option<String>,
     pub updated_at: String,
 }
 

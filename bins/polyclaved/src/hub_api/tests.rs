@@ -9503,3 +9503,480 @@ print(json.dumps({{"type": "final", "sessionId": "s-auto", "reason": {{"kind": "
     server.abort();
     hub.close().await;
 }
+
+fn setup_two_run_job_branch_fixture(
+    dir: &FsPath,
+    hub: &Hub,
+    job_branch: &str,
+) -> (PathBuf, String, String, String, String, String) {
+    let repo = polyclave_os::canonical_real_path(&dir.join("repo")).unwrap();
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "user.name", "Fixture"]);
+    git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+    git_cmd(&repo, &["add", "."]);
+    git_cmd(&repo, &["commit", "-m", "main base"]);
+    let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    let mirrors = MirrorManager::new(dir).unwrap();
+    let run1_id = "rb0000001".to_owned();
+    let run_git_1 = mirrors.admit(&repo, &run1_id, "main").unwrap();
+    let work = dir.join("work-b2");
+    git_cmd(
+        dir,
+        &["clone", repo.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    git_cmd(&work, &["config", "user.name", "Worker"]);
+    git_cmd(&work, &["config", "user.email", "worker@example.invalid"]);
+    std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+    git_cmd(&work, &["add", "."]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 1",
+            "--trailer",
+            &format!("Run-Id: {run1_id}"),
+        ],
+    );
+    let c1_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run1_id}/a1"),
+        ],
+    );
+    let job_ref = format!("refs/heads/{job_branch}");
+    git_cmd(&repo, &["branch", job_branch, &base_sha]);
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run1_id}/a1:{job_ref}"),
+        ],
+    );
+
+    let run2_id = "rb0000002".to_owned();
+    let run_git_2 = mirrors.admit(&repo, &run2_id, job_branch).unwrap();
+    git_cmd(&work, &["checkout", "-B", "task2", &c1_sha]);
+    std::fs::write(work.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+    git_cmd(&work, &["add", "."]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 2",
+            "--trailer",
+            &format!("Run-Id: {run2_id}"),
+        ],
+    );
+    let c2_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run2_id}/a1"),
+        ],
+    );
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run2_id}/a1:{job_ref}"),
+        ],
+    );
+
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror_str = run_git_2.mirror.to_str().unwrap().to_owned();
+    let r1 = run1_id.clone();
+    let r2 = run2_id.clone();
+    let b_sha = base_sha.clone();
+    let c1 = c1_sha.clone();
+    let c2 = c2_sha.clone();
+    let jb = job_branch.to_owned();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-b2-1','Worker1','worker','codex',?1,'api','gpt-5','now'),
+                       ('w-b2-2','Worker2','worker','codex',?1,'api','gpt-5','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 VALUES('t-b2','hub',?1,'Job B2','{\"goal\":\"deliver local_only job\",\"allowed_paths\":[\"src/**\"],\"acceptance_criteria\":[\"merged to main\"]}', 'explicit_user',6,2,'active','now','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                 VALUES(?1,'t-b2','hub','w-b2-1','req-b2-1',?3,'codex','gpt-5','task 1',?4,'main',?5,?6,?6,'done',81,'agent','now','now'),
+                       (?2,'t-b2','hub','w-b2-2','req-b2-2',?3,'codex','gpt-5','task 2',?4,?8,?6,?7,?7,'done',82,'agent','now','now')",
+                params![r1, r2, repo_str, mirror_str, b_sha, c1, c2, jb],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                 VALUES(81,?1,1,?3,?5,'completed','now','now'),
+                       (82,?2,1,?4,?5,'completed','now','now')",
+                params![r1, r2, format!("agent/{r1}/a1"), format!("agent/{r2}/a1"), repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at,ended_at)
+                 VALUES(81,'w-b2-1',?1,81,'start','completed','authorized','host','boot','tok-81','now','now'),
+                       (82,'w-b2-2',?2,82,'start','completed','authorized','host','boot','tok-82','now','now')",
+                params![r1, r2],
+            )?;
+            db.execute(
+                "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                 VALUES(?1,81,81,1,?3,'now'),
+                       (?2,82,82,1,?4,'now')",
+                params![
+                    r1,
+                    r2,
+                    format!("{{\"sha\":\"{c1}\",\"tests\":null}}"),
+                    format!("{{\"sha\":\"{c2}\",\"tests\":null}}"),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    (repo, run1_id, run2_id, base_sha, c1_sha, c2_sha)
+}
+
+struct ApprovingB2Reviewer;
+impl polyclave_hub::pr_gate::ReviewerExecutor for ApprovingB2Reviewer {
+    fn check_available(&self, _spec: &ReviewerSpec) -> Result<(), polyclave_hub::Error> {
+        Ok(())
+    }
+    fn run_review<'a>(
+        &'a self,
+        _req: polyclave_hub::pr_gate::ReviewWorktreeRequest,
+    ) -> polyclave_hub::scm::BoxFuture<
+        'a,
+        Result<polyclave_hub::pr_gate::ReviewOutcome, polyclave_hub::Error>,
+    > {
+        Box::pin(async {
+            Ok(polyclave_hub::pr_gate::ReviewOutcome {
+                verdict: ReviewVerdict::Approve,
+                comments: "## Callers\nChecked callers.\n\n## Safety constraints\nChecked safety.\n\n## Frequency claims\nChecked frequency.\n\nVERDICT: APPROVE".into(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_states() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, base_sha, c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-local-b2");
+    // Confirm the scratch project has no remote at all.
+    assert!(git_cmd(&repo, &["remote"]).is_empty());
+
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "test -f src/one.rs && test -f src/two.rs && echo b2-checks-ok".into(),
+                ],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    // Reviewer stays required for job-branch gates: ReviewMode::Off must be refused.
+    let off_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local-b2", "review_mode": "off" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(off_res.status(), StatusCode::BAD_REQUEST);
+    let off_body: Value =
+        serde_json::from_slice(&off_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        off_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("reviewer")),
+        "{off_body:?}"
+    );
+
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local-b2" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    let awaiting = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        awaiting.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // 1. Dirty checked-out `main` is refused, leaves gate at awaiting_human_approval, and preserves file contents.
+    assert_eq!(git_cmd(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    std::fs::write(repo.join("src/base.rs"), "pub fn dirty_user_edit() {}\n").unwrap();
+    std::fs::write(repo.join("scratch.txt"), "keep-me\n").unwrap();
+    let dirty_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dirty_res.status(), StatusCode::CONFLICT);
+    let dirty_body: Value =
+        serde_json::from_slice(&dirty_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        dirty_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("dirty")),
+        "{dirty_body:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_sha);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/base.rs")).unwrap(),
+        "pub fn dirty_user_edit() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("scratch.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Restore clean working tree on main.
+    git_cmd(&repo, &["checkout", "--", "src/base.rs"]);
+    std::fs::remove_file(repo.join("scratch.txt")).unwrap();
+
+    // 2. Non-fast-forward `main` (diverged commit) is refused and leaves main and gate untouched.
+    std::fs::write(repo.join("diverged.txt"), "side\n").unwrap();
+    git_cmd(&repo, &["add", "diverged.txt"]);
+    git_cmd(&repo, &["commit", "-m", "diverged on main"]);
+    let diverged_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let non_ff_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(non_ff_res.status(), StatusCode::CONFLICT);
+    let non_ff_body: Value =
+        serde_json::from_slice(&non_ff_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(
+        non_ff_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("fast-forward")),
+        "{non_ff_body:?}"
+    );
+    assert_eq!(
+        git_cmd(&repo, &["rev-parse", "refs/heads/main"]),
+        diverged_sha
+    );
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Reset main back to base_sha, then test CAS refusal when main moved forward to c1_sha != base_sha.
+    git_cmd(&repo, &["reset", "--hard", &c1_sha]);
+    let cas_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cas_res.status(), StatusCode::CONFLICT);
+    let cas_body: Value =
+        serde_json::from_slice(&cas_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        cas_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("moved")),
+        "{cas_body:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c1_sha);
+
+    // Reset main back to base_sha cleanly.
+    git_cmd(&repo, &["reset", "--hard", &base_sha]);
+
+    // 3. Clean checked-out `main` fast-forwards to c2_sha and updates the working tree.
+    let approve_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::OK);
+    let merged_body: Value =
+        serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(merged_body["status"], "merged");
+    assert_eq!(merged_body["base_branch"], "main");
+    assert_eq!(merged_body["merged_sha"], c2_sha);
+    assert!(merged_body["approved_at"].as_str().is_some());
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c2_sha);
+    assert_eq!(
+        git_cmd(&repo, &["rev-parse", "refs/heads/lead/gate-local-b2"]),
+        c2_sha
+    );
+    assert!(repo.join("src/one.rs").is_file());
+    assert!(repo.join("src/two.rs").is_file());
+    assert!(git_cmd(&repo, &["remote"]).is_empty());
+
+    // 4. Second approval is idempotent and returns the same merged gate.
+    let second_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second_res.status(), StatusCode::OK);
+    let second_body: Value =
+        serde_json::from_slice(&second_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(second_body["status"], "merged");
+    assert_eq!(second_body["merged_sha"], c2_sha);
+    assert_eq!(second_body["approved_at"], merged_body["approved_at"]);
+
+    // 5. Gate history is readable from GET /api/pr-gates/{id}.
+    let get_res = app
+        .clone()
+        .oneshot(authed_get(&format!("/api/pr-gates/{gate_id}")))
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let history: Value =
+        serde_json::from_slice(&get_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(history["status"], "merged");
+    assert_eq!(history["base_branch"], "main");
+    assert_eq!(history["merged_sha"], c2_sha);
+    assert!(history["approved_at"].as_str().is_some());
+    assert!(history["status_detail"]
+        .as_str()
+        .is_some_and(|d| d.contains("lead/gate-local-b2") && d.contains(&c2_sha)));
+    assert_eq!(history["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(history["host_checks"].as_array().unwrap().len(), 1);
+    assert!(history["host_checks"][0]["passed"].as_bool().unwrap());
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-gh-refuse");
+    let r2 = run2_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO run_publish_origins(run_id,urls_json,push_urls_json,captured_at)
+                 VALUES(?1,'[\"https://github.com/org/repo.git\"]','[]','now')",
+                [&r2],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-gh-refuse", "repo_slug": "org/repo" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    let approve_res = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::CONFLICT);
+    let body: Value =
+        serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        body["message"],
+        "GitHub push for job-branch gates is a later job"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_sha);
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    hub.close().await;
+}

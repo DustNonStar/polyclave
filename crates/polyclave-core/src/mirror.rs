@@ -649,6 +649,249 @@ impl MirrorManager {
         mgr.fast_forward_job_branch_inner(&repo, mirror, job_branch, expected_tip, new_head)
     }
 
+    fn verify_is_ancestor(
+        &self,
+        dir: &Path,
+        ancestor: &str,
+        descendant: &str,
+        not_ancestor_msg: &'static str,
+        op: &'static str,
+    ) -> Result<()> {
+        match self
+            .git(dir, ["merge-base", "--is-ancestor", ancestor, descendant])?
+            .status
+            .code()
+        {
+            Some(0) => Ok(()),
+            Some(1) => Err(GitError::Invalid(not_ancestor_msg)),
+            _ => Err(GitError::Command(op)),
+        }
+    }
+
+    fn checked_out_clean_worktree(
+        &self,
+        repo: &Path,
+        branch_ref: &str,
+        dirty_msg: &'static str,
+    ) -> Result<Option<PathBuf>> {
+        let Some(wt_path) = self.checked_out_worktree_for_branch(repo, branch_ref)? else {
+            return Ok(None);
+        };
+        let dirty = self.require(
+            &wt_path,
+            ["status", "--porcelain"],
+            "check worktree cleanliness",
+        )?;
+        if !dirty.trim().is_empty() {
+            return Err(GitError::Invalid(dirty_msg));
+        }
+        Ok(Some(wt_path))
+    }
+
+    fn stage_commit_into_repo(
+        &self,
+        repo: &Path,
+        mirror: &Path,
+        sha: &str,
+        local_tmp: &str,
+    ) -> Result<()> {
+        let staged = format!("refs/polyclave-publish-job/{sha}");
+        self.require(
+            mirror,
+            ["update-ref", "--no-deref", &staged, sha],
+            "stage job branch head",
+        )?;
+        let fetched = self.fetch(repo, mirror, &format!("{staged}:{local_tmp}"));
+        let _ = self.git(mirror, ["update-ref", "-d", &staged]);
+        fetched
+    }
+
+    fn apply_fast_forward_ref(&self, target: FastForwardTarget<'_>) -> Result<()> {
+        if let Some(wt_path) = target.checked_out_wt {
+            let dirty = self.require(
+                wt_path,
+                ["status", "--porcelain"],
+                "check worktree cleanliness",
+            )?;
+            if !dirty.trim().is_empty() {
+                return Err(GitError::Invalid(target.msgs.dirty));
+            }
+            if self.ref_tip(target.repo, target.dest_ref)?.as_deref()
+                != Some(target.expected_old_sha)
+            {
+                return Err(GitError::Invalid(target.msgs.moved));
+            }
+            let merged = self.git(wt_path, ["merge", "--ff-only", target.local_tmp])?;
+            if !merged.status.success() {
+                return Err(GitError::Invalid(target.msgs.merge_failed));
+            }
+        } else {
+            let updated = self.git(
+                target.repo,
+                [
+                    "update-ref",
+                    "--no-deref",
+                    target.dest_ref,
+                    target.new_head,
+                    target.expected_old_sha,
+                ],
+            )?;
+            if !updated.status.success() {
+                return Err(GitError::Invalid(target.msgs.cas_failed));
+            }
+        }
+        if self.ref_tip(target.repo, target.dest_ref)?.as_deref() != Some(target.new_head) {
+            return Err(GitError::Invalid(target.msgs.mismatch));
+        }
+        Ok(())
+    }
+
+    /// Merges an approved `local_only` job branch into `base_branch` (typically `main`)
+    /// in `repo` by fast-forward only, advancing `job_branch` to `head_sha` if needed.
+    ///
+    /// Never pushes, never force-updates, never creates a merge commit, and never
+    /// discards uncommitted changes in any checked-out worktree.
+    pub fn merge_local_job_branch(
+        &self,
+        repo: &Path,
+        mirror: &Path,
+        base_branch: &str,
+        job_branch: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+    ) -> Result<()> {
+        self.with_repo(repo, |repo| {
+            self.merge_local_job_branch_inner(
+                repo,
+                mirror,
+                base_branch,
+                job_branch,
+                expected_base_sha,
+                head_sha,
+            )
+        })
+    }
+
+    fn merge_local_job_branch_inner(
+        &self,
+        repo: &Path,
+        mirror: &Path,
+        base_branch: &str,
+        job_branch: &str,
+        expected_base_sha: &str,
+        head_sha: &str,
+    ) -> Result<()> {
+        if !job_branch.starts_with("lead/") {
+            return Err(GitError::Invalid("job branch must start with lead/"));
+        }
+        if base_branch.trim().is_empty() || base_branch == job_branch {
+            return Err(GitError::Invalid("invalid base branch"));
+        }
+        validate_oid(expected_base_sha)?;
+        validate_oid(head_sha)?;
+        if expected_base_sha == head_sha {
+            return Err(GitError::Invalid(
+                "job branch has no commits ahead of base branch",
+            ));
+        }
+        ensure_real(mirror)?;
+        let base_ref = format!("refs/heads/{base_branch}");
+        let job_ref = format!("refs/heads/{job_branch}");
+        self.require(
+            repo,
+            ["check-ref-format", base_ref.as_str()],
+            "invalid base branch",
+        )?;
+        self.require(
+            repo,
+            ["check-ref-format", job_ref.as_str()],
+            "invalid job branch",
+        )?;
+        if self.oid(mirror, &format!("{head_sha}^{{commit}}"))? != head_sha {
+            return Err(GitError::Invalid("gate head is not a commit of the mirror"));
+        }
+        self.verify_is_ancestor(
+            mirror,
+            expected_base_sha,
+            head_sha,
+            "gate head does not descend from base branch baseline",
+            "verify gate head ancestry",
+        )?;
+
+        let local_tmp = format!("refs/polyclave-ff/{head_sha}");
+        self.stage_commit_into_repo(repo, mirror, head_sha, &local_tmp)?;
+        let outcome = (|| -> Result<()> {
+            let job_tip = self.ref_tip(repo, &job_ref)?;
+            let move_job = job_tip.as_deref() != Some(head_sha);
+            let job_wt = if move_job {
+                if let Some(ref tip) = job_tip {
+                    self.verify_is_ancestor(
+                        repo,
+                        tip,
+                        head_sha,
+                        "job branch has diverged from the approved gate head",
+                        "verify job branch ancestry",
+                    )?;
+                }
+                self.checked_out_clean_worktree(
+                    repo,
+                    &job_ref,
+                    "job branch is checked out in a dirty worktree",
+                )?
+            } else {
+                None
+            };
+
+            let Some(base_tip) = self.ref_tip(repo, &base_ref)? else {
+                return Err(GitError::Invalid(
+                    "base branch does not exist in repository",
+                ));
+            };
+            self.verify_is_ancestor(
+                repo,
+                &base_tip,
+                head_sha,
+                "base branch has diverged from job branch; cannot fast-forward",
+                "verify base branch fast-forward",
+            )?;
+            if base_tip != expected_base_sha {
+                return Err(GitError::Invalid("base branch moved since gate admission"));
+            }
+            let base_wt = self.checked_out_clean_worktree(
+                repo,
+                &base_ref,
+                "base branch is checked out in a dirty worktree",
+            )?;
+
+            if move_job {
+                let old_job = job_tip
+                    .as_deref()
+                    .unwrap_or("0000000000000000000000000000000000000000");
+                self.apply_fast_forward_ref(FastForwardTarget {
+                    repo,
+                    dest_ref: &job_ref,
+                    expected_old_sha: old_job,
+                    new_head: head_sha,
+                    checked_out_wt: job_wt.as_deref(),
+                    local_tmp: &local_tmp,
+                    msgs: JOB_FF_MESSAGES,
+                })?;
+            }
+            self.apply_fast_forward_ref(FastForwardTarget {
+                repo,
+                dest_ref: &base_ref,
+                expected_old_sha: expected_base_sha,
+                new_head: head_sha,
+                checked_out_wt: base_wt.as_deref(),
+                local_tmp: &local_tmp,
+                msgs: BASE_FF_MESSAGES,
+            })?;
+            Ok(())
+        })();
+        let _ = self.git(repo, ["update-ref", "-d", &local_tmp]);
+        outcome
+    }
+
     fn fast_forward_job_branch_inner(
         &self,
         repo: &Path,
@@ -679,74 +922,37 @@ impl MirrorManager {
                 "revised head did not advance past the current job branch tip",
             ));
         }
-        match self
-            .git(
-                mirror,
-                ["merge-base", "--is-ancestor", expected_tip, new_head],
-            )?
-            .status
-            .code()
-        {
-            Some(0) => {}
-            Some(1) => {
-                return Err(GitError::Invalid(
-                    "revised head is not a fast-forward from current job branch head",
-                ))
-            }
-            _ => return Err(GitError::Command("verify job branch fast-forward")),
-        }
+        self.verify_is_ancestor(
+            mirror,
+            expected_tip,
+            new_head,
+            "revised head is not a fast-forward from current job branch head",
+            "verify job branch fast-forward",
+        )?;
         let current = self.ref_tip(repo, &dest)?;
         if current.as_deref() != Some(expected_tip) {
             return Err(GitError::Invalid(
                 "job branch tip moved before fast-forward",
             ));
         }
-        if let Some(wt_path) = self.checked_out_worktree_for_branch(repo, &dest)? {
-            let dirty = self.require(
-                &wt_path,
-                ["status", "--porcelain"],
-                "check worktree cleanliness",
-            )?;
-            if !dirty.trim().is_empty() {
-                return Err(GitError::Invalid(
-                    "job branch is checked out in a dirty worktree",
-                ));
-            }
-            let staged = format!("refs/polyclave-publish-job/{new_head}");
-            let local_tmp = format!("refs/polyclave-ff/{new_head}");
-            self.require(
-                mirror,
-                ["update-ref", "--no-deref", &staged, new_head],
-                "stage job branch head",
-            )?;
-            let fetched = self.fetch(&wt_path, mirror, &format!("{staged}:{local_tmp}"));
-            let _ = self.git(mirror, ["update-ref", "-d", &staged]);
-            fetched?;
-            let merged = self.git(&wt_path, ["merge", "--ff-only", &local_tmp]);
-            let _ = self.git(&wt_path, ["update-ref", "-d", &local_tmp]);
-            let merged = merged?;
-            if !merged.status.success() {
-                return Err(GitError::Invalid(
-                    "job branch fast-forward merge failed in checked-out worktree",
-                ));
-            }
-        } else {
-            let staged = format!("refs/polyclave-publish-job/{new_head}");
-            self.require(
-                mirror,
-                ["update-ref", "--no-deref", &staged, new_head],
-                "stage job branch head",
-            )?;
-            let fetched = self.fetch(repo, mirror, &format!("{staged}:{dest}"));
-            let _ = self.git(mirror, ["update-ref", "-d", &staged]);
-            fetched?;
-        }
-        if self.ref_tip(repo, &dest)?.as_deref() != Some(new_head) {
-            return Err(GitError::Invalid(
-                "job branch differs from revised head after fast-forward",
-            ));
-        }
-        Ok(())
+        let wt_path = self.checked_out_clean_worktree(
+            repo,
+            &dest,
+            "job branch is checked out in a dirty worktree",
+        )?;
+        let local_tmp = format!("refs/polyclave-ff/{new_head}");
+        self.stage_commit_into_repo(repo, mirror, new_head, &local_tmp)?;
+        let outcome = self.apply_fast_forward_ref(FastForwardTarget {
+            repo,
+            dest_ref: &dest,
+            expected_old_sha: expected_tip,
+            new_head,
+            checked_out_wt: wt_path.as_deref(),
+            local_tmp: &local_tmp,
+            msgs: JOB_FF_MESSAGES,
+        });
+        let _ = self.git(repo, ["update-ref", "-d", &local_tmp]);
+        outcome
     }
 
     fn checked_out_worktree_for_branch(
@@ -785,6 +991,41 @@ pub enum PublishOutcome {
     Moved,
     AlreadyAtHead,
 }
+
+struct FastForwardTarget<'a> {
+    repo: &'a Path,
+    dest_ref: &'a str,
+    expected_old_sha: &'a str,
+    new_head: &'a str,
+    checked_out_wt: Option<&'a Path>,
+    local_tmp: &'a str,
+    msgs: FastForwardMessages,
+}
+
+#[derive(Clone, Copy)]
+struct FastForwardMessages {
+    dirty: &'static str,
+    moved: &'static str,
+    merge_failed: &'static str,
+    cas_failed: &'static str,
+    mismatch: &'static str,
+}
+
+const JOB_FF_MESSAGES: FastForwardMessages = FastForwardMessages {
+    dirty: "job branch is checked out in a dirty worktree",
+    moved: "job branch tip moved before fast-forward",
+    merge_failed: "job branch fast-forward merge failed in checked-out worktree",
+    cas_failed: "job branch compare-and-swap update-ref failed",
+    mismatch: "job branch differs from revised head after fast-forward",
+};
+
+const BASE_FF_MESSAGES: FastForwardMessages = FastForwardMessages {
+    dirty: "base branch is checked out in a dirty worktree",
+    moved: "base branch moved since gate admission",
+    merge_failed: "base branch fast-forward merge failed in checked-out worktree",
+    cas_failed: "base branch compare-and-swap update-ref failed",
+    mismatch: "base branch differs from gate head after fast-forward",
+};
 
 #[derive(Debug, Eq, PartialEq, serde::Serialize)]
 pub struct CommitSummary {
@@ -1177,6 +1418,99 @@ exec git "$@"
             .fast_forward_job_branch(&repo, &bare, "lead/job-ff", &c1, &c2)
             .unwrap();
         assert_eq!(git(&["rev-parse", "refs/heads/lead/job-ff"]), c2);
+    }
+
+    #[test]
+    fn merge_local_job_branch_handles_checked_out_cas_dirty_and_non_ff() {
+        use super::{GitError, MirrorManager};
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let mirror_mgr = MirrorManager::new(temp.path()).unwrap();
+        let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+        let git = |args: &[&str]| {
+            mirror_mgr
+                .require(&repo, args.iter().copied(), "git fixture")
+                .unwrap()
+        };
+        git(&["init", "-b", "main", "--template="]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-b", "lead/job-merge"]);
+        fs::write(repo.join("a.txt"), "c1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c1"]);
+        let c1 = git(&["rev-parse", "HEAD"]);
+
+        fs::write(repo.join("b.txt"), "c2\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c2"]);
+        let c2 = git(&["rev-parse", "HEAD"]);
+
+        let bare = temp.path().join("bare.git");
+        mirror_mgr
+            .require(
+                temp.path(),
+                [
+                    "clone",
+                    "--bare",
+                    repo.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+                "clone bare",
+            )
+            .unwrap();
+        let bare = polyclave_os::canonical_real_path(&bare).unwrap();
+
+        // 1. Job branch behind c2 (`c1`) and checked out in dirty worktree -> refused, main untouched.
+        git(&["reset", "--hard", &c1]);
+        fs::write(repo.join("dirty-job.txt"), "keep\n").unwrap();
+        let job_dirty_err = mirror_mgr
+            .merge_local_job_branch(&repo, &bare, "main", "lead/job-merge", &base, &c2)
+            .unwrap_err();
+        assert!(matches!(job_dirty_err, GitError::Invalid(m) if m.contains("dirty")));
+        assert_eq!(git(&["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(
+            fs::read_to_string(repo.join("dirty-job.txt")).unwrap(),
+            "keep\n"
+        );
+        fs::remove_file(repo.join("dirty-job.txt")).unwrap();
+
+        // 2. main NOT checked out (HEAD on lead/job-merge): CAS refuses when main moved forward to c1 != base.
+        git(&["update-ref", "refs/heads/main", &c1, &base]);
+        let cas_err = mirror_mgr
+            .merge_local_job_branch(&repo, &bare, "main", "lead/job-merge", &base, &c2)
+            .unwrap_err();
+        assert!(matches!(cas_err, GitError::Invalid(m) if m.contains("moved")));
+        assert_eq!(git(&["rev-parse", "refs/heads/main"]), c1);
+
+        // Reset main to base while HEAD is still on lead/job-merge (and lead/job-merge is still at c1):
+        // merge_local_job_branch advances both lead/job-merge and main via CAS update-ref.
+        git(&["update-ref", "refs/heads/main", &base, &c1]);
+        mirror_mgr
+            .merge_local_job_branch(&repo, &bare, "main", "lead/job-merge", &base, &c2)
+            .unwrap();
+        assert_eq!(git(&["rev-parse", "refs/heads/main"]), c2);
+        assert_eq!(git(&["rev-parse", "refs/heads/lead/job-merge"]), c2);
+        assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "c2\n");
+
+        // 3. main checked out cleanly updates working tree via `merge --ff-only`.
+        git(&["checkout", "main"]);
+        git(&["reset", "--hard", &base]);
+        assert!(!repo.join("b.txt").exists());
+        mirror_mgr
+            .merge_local_job_branch(&repo, &bare, "main", "lead/job-merge", &base, &c2)
+            .unwrap();
+        assert_eq!(git(&["rev-parse", "refs/heads/main"]), c2);
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "c1\n");
+        assert_eq!(fs::read_to_string(repo.join("b.txt")).unwrap(), "c2\n");
     }
 
     #[test]

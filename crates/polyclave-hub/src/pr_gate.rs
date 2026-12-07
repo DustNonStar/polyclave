@@ -1744,6 +1744,9 @@ pub fn admit_pr_gate(
         .map(|paths| host_high_risk_reason(&paths).is_some())
         .unwrap_or(true);
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    if req.kind == PrGateKind::JobBranch && mode == ReviewMode::Off {
+        return Err(Error::Policy);
+    }
     let selected_reviewers: Vec<ReviewerSpec> = if mode == ReviewMode::Off {
         Vec::new()
     } else {
@@ -1852,6 +1855,7 @@ pub fn admit_pr_gate(
                         ticket_id,
                         repo_slug: req.repo_slug.clone(),
                         job_branch: req.branch.clone(),
+                        base_branch: req.base_branch.clone(),
                         base_sha: req.base_sha.clone(),
                         head_sha: req.head_sha.clone(),
                         touched_paths: req.touched_paths.clone(),
@@ -2889,6 +2893,9 @@ async fn execute_job_branch_gate(
         .clone()
         .or_else(|| gate_owner(&deps.store, &gate.run_id));
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    if mode == ReviewMode::Off {
+        return Err(Error::Policy);
+    }
 
     if mode != ReviewMode::Off {
         let unavailable: Vec<String> = selected_reviewers
@@ -3732,6 +3739,16 @@ pub(crate) async fn merge_or_arm_approved_gate(
     }
     let deps = MergeDeps { store, scm };
     let waiting = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
+    if waiting.kind == PrGateKind::JobBranch {
+        return Err(Error::Http {
+            status: 409,
+            detail: if waiting.scm_policy == Some(ScmPolicy::LocalOnly) {
+                "a local job-branch gate is approved by the host daemon, which fast-forwards its base branch".into()
+            } else {
+                "GitHub push for job-branch gates is a later job".into()
+            },
+        });
+    }
     if waiting.scm_policy == Some(ScmPolicy::LocalOnly) {
         return Err(Error::Http {
             status: 409,
@@ -10327,5 +10344,67 @@ mod tests {
             .status_detail
             .as_deref()
             .is_some_and(|d| d.contains("not a fast-forward")));
+    }
+
+    #[tokio::test]
+    async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
+        let fix = setup_job_branch_scratch("lead/gh-approve-refuse");
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: scm.clone(),
+            reviewer: Arc::new(CapturingJobReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: Some(Arc::new(RealHostCheckRunner::with_commands(vec![
+                HostCheckCommand {
+                    program: "git".into(),
+                    args: vec!["status".into(), "--short".into()],
+                    workdir_rel: None,
+                    when_touches_prefix: None,
+                    pass_base_sha: false,
+                },
+            ]))),
+        };
+
+        // ReviewMode::Off must be refused on job-branch gates.
+        let mut off_req = job_branch_request(
+            &fix,
+            "lead/gh-approve-refuse",
+            &fix.c2_sha,
+            ScmPolicy::LocalOnly,
+        );
+        off_req.review_mode = Some(ReviewMode::Off);
+        assert!(matches!(
+            admit_pr_gate(&deps.store, &off_req),
+            Err(Error::Policy)
+        ));
+
+        // GitHub-mode job-branch gate reaches awaiting_human_approval, then approval is refused.
+        let req = job_branch_request(
+            &fix,
+            "lead/gh-approve-refuse",
+            &fix.c2_sha,
+            ScmPolicy::SingleAccount,
+        );
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        let err = approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Http { status: 409, ref detail } if detail == "GitHub push for job-branch gates is a later job"),
+            "{err:?}"
+        );
+        assert!(scm.ops().is_empty());
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::AwaitingHumanApproval
+        );
     }
 }

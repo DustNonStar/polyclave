@@ -143,6 +143,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
                 ticket_id: "t".into(),
                 kind: PrGateKind::PerRun,
                 job_branch: None,
+                base_branch: None,
                 repo_slug: "a/b".into(),
                 branch: "b".into(),
                 base_sha: "a".into(),
@@ -157,6 +158,8 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
                 review_mode: mode,
                 reviews: vec![],
                 host_checks: vec![],
+                approved_at: None,
+                merged_sha: None,
                 updated_at: "now".into(),
             };
             let json = serde_json::to_string(&gate).unwrap();
