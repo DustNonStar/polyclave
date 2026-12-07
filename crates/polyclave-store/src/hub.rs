@@ -852,7 +852,7 @@ impl Store {
         self.write(|db|{
             for (id,label,kind,base,account,models) in [
                 ("builtin-hub","Codex CLI","codex_cli",None,None,"[\"default\"]"),
-                ("claude-cli","Claude CLI","claude_cli",None,None,"[\"default\"]"),
+                ("claude-cli","Claude CLI","claude_cli",None,None,"[\"default\",\"claude-opus-5-5\"]"),
                 ("agy-cli","Antigravity CLI","agy_cli",None,None,"[\"default\"]"),
                 ("dsh-cli","DeepSeek Harness CLI","dsh_cli",None,None,"[\"default\"]"),
                 ("deepseek-api","DeepSeek API","openai_compat",Some("https://api.deepseek.com"),Some("deepseek"),"[\"deepseek-flash\",\"deepseek-v4-pro\"]"),
@@ -860,6 +860,8 @@ impl Store {
                 db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
                     VALUES(?1,?2,?3,?4,?5,?6,?7)",params![id,label,kind,base,account,models,now(db)?])?;
             }
+            db.execute("UPDATE provider_profiles SET models_json=?1 WHERE id='claude-cli' AND kind='claude_cli' AND base_url IS NULL AND keyring_account IS NULL AND models_json=?2",
+                ["[\"default\",\"claude-opus-5-5\"]", "[\"default\"]"])?;
             let upgraded=db.execute("UPDATE provider_profiles SET models_json=?1
                 WHERE id='deepseek-api' AND kind='openai_compat' AND base_url='https://api.deepseek.com'
                 AND keyring_account='deepseek' AND models_json=?2",
@@ -942,6 +944,36 @@ impl Store {
 #[cfg(test)]
 mod provider_inventory_tests {
     use super::*;
+    #[test]
+    fn claude_stock_profile_upgrades_without_overwriting_custom_models() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("claude.db")).unwrap();
+        store.builtin_profiles().unwrap();
+        let models = || {
+            store
+                .hub_profiles()
+                .unwrap()
+                .into_iter()
+                .find(|p| p["id"] == "claude-cli")
+                .unwrap()["models"]
+                .clone()
+        };
+        assert_eq!(models(), json!(["default", "claude-opus-5-5"]));
+        store.write(|db| { db.execute("UPDATE provider_profiles SET models_json='[\"default\"]' WHERE id='claude-cli'", [])?; Ok(()) }).unwrap();
+        store.builtin_profiles().unwrap();
+        assert_eq!(models(), json!(["default", "claude-opus-5-5"]));
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE provider_profiles SET models_json='[\"custom\"]' WHERE id='claude-cli'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store.builtin_profiles().unwrap();
+        assert_eq!(models(), json!(["custom"]));
+    }
     #[test]
     fn stock_deepseek_prefers_flash_and_only_upgrades_the_unchanged_stock_profile() {
         let root = tempfile::tempdir().unwrap();

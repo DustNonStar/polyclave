@@ -120,11 +120,16 @@ fn args_with_effort(
                 "--tools",
                 "",
                 "--max-turns",
-                "8",
-                "--mcp-config",
             ]
             .map(OsString::from)
             .to_vec();
+            let max_turns = claude_hub_max_turns(
+                std::env::var("POLYCLAVE_CLAUDE_HUB_MAX_TURNS")
+                    .ok()
+                    .as_deref(),
+            );
+            a.push(max_turns.to_string().into());
+            a.push("--mcp-config".into());
             a.push(config.into());
             if model != "default" {
                 a.extend(["--model".into(), model.into()]);
@@ -198,6 +203,22 @@ fn args_with_effort(
             }
             a.push("-".into());
             a
+        }
+    }
+}
+
+fn claude_hub_max_turns(raw: Option<&str>) -> u32 {
+    const DEFAULT: u32 = 100;
+    match raw {
+        None => DEFAULT,
+        Some(value) => {
+            match value.trim().parse::<u32>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("POLYCLAVE_CLAUDE_HUB_MAX_TURNS must be a positive integer; using {DEFAULT}");
+                    DEFAULT
+                }
+            }
         }
     }
 }
@@ -1404,6 +1425,14 @@ impl Drop for Cleanup {
 #[cfg(test)]
 mod tests {
     use super::{cli_hub_args as args, *};
+    #[test]
+    fn claude_turn_limit_defaults_and_rejects_invalid_values() {
+        assert_eq!(claude_hub_max_turns(None), 100);
+        assert_eq!(claude_hub_max_turns(Some(" 123 ")), 123);
+        for invalid in ["0", "-1", "", "abc", "4294967296"] {
+            assert_eq!(claude_hub_max_turns(Some(invalid)), 100);
+        }
+    }
     #[test]
     fn hub_reasoning_effort_preserves_existing_arguments() {
         for (vendor, effort_args) in [
