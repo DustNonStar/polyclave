@@ -174,9 +174,8 @@ fn read_inner(
             return Err("file is binary or exceeds the size limit".into());
         }
         let content = String::from_utf8(bytes).map_err(|_| "file is binary or not UTF-8")?;
-        if content.contains("PRIVATE KEY-----") {
-            return Err("file contains private key material".into());
-        }
+        crate::repo_tools::check_review_diff(&content)
+            .map_err(|_| "file contains private key material")?;
         return Ok(Some(
             json!({"source":"local","commit_time":head.time,"branch":branch,"path":path,"content":content,"truncated":false}),
         ));
@@ -271,6 +270,33 @@ fn read_inner(
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn read_branch_file_refuses_key_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        };
+        git(&["init", "-b", "main", "--template="]);
+        git(&["config", "user.name", "Fixture"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        let marker = ["PRIVATE", " KEY", "-----"].concat();
+        std::fs::write(dir.path().join("file"), marker).unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-m", "fixture"]);
+        let err = read(
+            dir.path(),
+            "read_branch_file",
+            &json!({"branch":"main", "path":"file"}),
+        )
+        .unwrap_err();
+        assert_eq!(err, "file contains private key material");
+    }
 
     #[test]
     fn reads_local_branch_without_remote() {

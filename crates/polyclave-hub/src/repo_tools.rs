@@ -186,7 +186,7 @@ impl RepoScope {
     }
 }
 
-fn check_review_diff(diff: &str) -> Result<()> {
+pub(crate) fn check_review_diff(diff: &str) -> Result<()> {
     if diff.contains("PRIVATE KEY-----") {
         return Err(Error::Refused(
             "run diff contains private key material".into(),
