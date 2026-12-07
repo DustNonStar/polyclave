@@ -20,10 +20,10 @@
 
 - [ ] **Step 1: the rule.** Sweep a Run's worktree build output when **all** of these hold, checked at sweep time:
   - the Run has no running Attempt;
-  - no gate for that Run is in a building or reviewing state right now;
   - the worktree has not been written for at least **6 hours** — or the Run is `failed`/`interrupted`, which sweeps at once.
 
-  Nothing else gates it: no `done`-completion hook, no gate-finalization hook, no resolution check.
+  **There is no gate condition at all.** Six hours without a write is the evidence that no build, review or revise round is running; asking which gate state means "building" is exactly the lifecycle question this rule exists to avoid. Nothing else gates it: no `done`-completion hook, no gate-finalization hook, no resolution check, no gate lookup.
+- [ ] **Step 1b: exactly three paths are removed**, and only at the top of the Run's own worktree: `target/`, `node_modules/`, and `dist/` (the directory at the worktree root, not a `dist/` nested deeper — a nested one may be fixture data).
 - [ ] **Step 2: when it runs.** At daemon startup, then every hour, and once before each dispatch.
 - [ ] **Step 3: how it deletes.** Only inside `worktrees/<run>-<attempt>/`; never follow a symlink (`symlink_metadata`, then unlink the link itself); never touch `.git`, sources or commits; log the bytes freed per worktree.
 - [ ] **Step 4: tests, written first.**
