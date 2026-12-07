@@ -1394,3 +1394,15 @@ Two things to settle, both worth doing before the audit:
      - *Failure modes:* Larger diff ranges increase chunk count (`reviewable_diff` / 24-chunk cap) if a job grows too big, and mid-job `lead/<job>` fast-forwards must remain monotonic so the gate never reviews a stale base.
 
 4. **Recommendation:** **Option 2 (one gate for the job branch `lead/<job>`).** It matches spec decision 43 and the job flow directly, gives the Reviewer the full job diff and callers across Tasks rather than isolated single-Run slices, and cleanly supports both GitHub PRs and `LocalOnly` repositories once host-side checks and local merge (Job B) land.
+
+## [detail, resolved] 2026-12-07 gate-review Task A3 — enforcing the three review sections conflicts with existing gate tests
+
+1. **What happened.** Enforcing the three required review headings (`## Callers`, `## Safety constraints`, `## Frequency claims`), adding `work_list: Option<String>` to `RunPrGateRequest` / `ReviewWorktreeRequest`, and rewording the `"done and verified"` notice conflicted with existing tests:
+   - Mock reviewers returning bare pass text (`"LGTM"`, `"Clean diff"`, `"Looks clean"`, `"ok"`) in `crates/polyclave-hub/src/pr_gate.rs` (`MockReviewer`, `PausingReviewer`, `RangeReviewer`, `PartlyAvailableReviewer`, `BlockingReviewer`), `bins/polyclaved/src/hub_api/tests.rs` (`MockReviewer`, `BarrierReviewer`), and `bins/polyclaved/src/hub_api.rs` (`reviewer_retries_missing_files_once_and_accepts_normalized_coverage`, `agy_one_shot_reviewer_uses_acp_bridge_deny_all_and_parses_outcome`).
+   - Existing `RunPrGateRequest`, `ReviewWorktreeRequest`, and `PrGateRunInputs` struct literals missing `work_list: None`.
+   - `done_gate_offer_is_idempotent_and_disabled_by_default` (`bins/polyclaved/src/hub_api/tests.rs`) asserting the exact `"Run {id} is done and verified; a PR gate can be opened..."` string.
+   - Task A2 review-only Runs (`submit_result` / `get_run`) whose fixture report (`"Callers verified at call sites; minor doc nit.\nVERDICT: APPROVE WITH NITS"`) lacks the three headings.
+2. **Resolution (merge reviewer, 2026-12-07): option A** plus two additions:
+   - Authorization: "Authorized test changes, and only these: add `work_list: None` to the struct literals that stop compiling; replace the bare pass texts of the mock reviewers ("LGTM", "ok") with reports that carry the three sections; update the one exact "done and verified" notice assertion to the new wording. Every status, safety and coverage assertion stays as it is."
+   - Addition 1: `offer_pr_gate_for_done_locked` (`bins/polyclaved/src/hub_api.rs`) is reworded so host verification is explicitly stated not to be a review, and the one exact assertion in `done_gate_offer_is_idempotent_and_disabled_by_default` is updated to match.
+   - Addition 2: review-only Runs (`submit_result`) continue to accept reports missing sections so no report is lost, while `get_run` (`crates/polyclave-hub/src/repo_tools.rs`) flags missing headings in `missing_sections` and sets `valid_review` to `false` whenever any section or the verdict is missing.

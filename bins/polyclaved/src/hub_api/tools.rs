@@ -168,6 +168,7 @@ impl Hub {
                             is_high_risk: req_input.is_high_risk,
                             reviewers,
                             review_mode: req_input.review_mode,
+                            work_list: req_input.work_list,
                         })
                         .map_err(|err| match err {
                             PrGatePrepError::ScmUnconfigured => Error::Credential,
@@ -751,6 +752,7 @@ struct RunPrGateTool {
     is_high_risk: Option<bool>,
     reviewers: Option<Vec<super::http::ReviewerInput>>,
     review_mode: Option<ReviewMode>,
+    work_list: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -921,6 +923,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                     "is_high_risk": {"type": "boolean"},
                     "review_mode": {"enum": ["daily_heterogeneous", "token_saver_blind", "milestone_cross_review"]},
                     "reviewers": {"type": "array", "items": {"type": "object", "properties": {"vendor": string, "model": string, "reasoning_effort":string}, "required": ["vendor", "model"], "additionalProperties": false}},
+                    "work_list": string,
                     "repo_cwd": string
                 }),
                 &["run_id"],

@@ -29,6 +29,8 @@ pub struct RunReportView {
     pub report: Option<String>,
     pub report_truncated: bool,
     pub verdict: Option<String>,
+    pub missing_sections: Vec<String>,
+    pub valid_review: bool,
     pub worker_claim: Option<String>,
 }
 
@@ -250,6 +252,17 @@ impl RepoScope {
                 .and_then(parse_review_report_verdict)
                 .map(str::to_owned)
         });
+        let missing_sections: Vec<String> = match details.report_text.as_deref() {
+            Some(text) => crate::pr_gate::missing_review_sections(text)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            None => crate::pr_gate::REVIEW_REQUIRED_HEADINGS
+                .iter()
+                .map(|heading| (*heading).to_owned())
+                .collect(),
+        };
+        let valid_review = missing_sections.is_empty() && verdict.is_some();
         let redact_opt =
             |text: Option<String>| text.map(|t| redact_run_text(&t, &details.turn_tokens));
         let redacted_report = redact_opt(details.report_text);
@@ -281,6 +294,8 @@ impl RepoScope {
             report,
             report_truncated,
             verdict,
+            missing_sections,
+            valid_review,
             worker_claim: redact_opt(evidence.worker_claim),
         })
     }
@@ -570,5 +585,82 @@ mod tests {
         let blocked = blk.blocked_reason.as_deref().unwrap();
         assert!(!blocked.contains("secret-blk"), "{blocked}");
         assert!(blocked.contains("Bearer [redacted]"), "{blocked}");
+
+        // A3 review completeness checks: missing sections & missing verdict are flagged.
+        assert_eq!(
+            view.missing_sections,
+            vec![
+                "## Callers".to_owned(),
+                "## Safety constraints".to_owned(),
+                "## Frequency claims".to_owned(),
+            ]
+        );
+        assert!(!view.valid_review);
+        assert!(!clean.valid_review);
+        assert_eq!(
+            blk.missing_sections,
+            vec![
+                "## Callers".to_owned(),
+                "## Safety constraints".to_owned(),
+                "## Frequency claims".to_owned(),
+            ]
+        );
+        assert!(!blk.valid_review);
+
+        // Missing one section (`## Callers`) sets missing_sections and valid_review=false.
+        let missing_one =
+            "## Safety constraints\nok\n\n## Frequency claims\nok\n\nVERDICT: APPROVE";
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE attempts SET report_text=?1, review_verdict='APPROVE' WHERE id=1",
+                    [missing_one],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let one_missing_view = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
+        assert_eq!(
+            one_missing_view.missing_sections,
+            vec!["## Callers".to_owned()]
+        );
+        assert!(!one_missing_view.valid_review);
+
+        // Complete sections without a valid VERDICT line -> missing_sections empty, valid_review=false.
+        let missing_verdict =
+            "## Callers\ncaller at a.rs:1\n\n## Safety constraints\nok\n\n## Frequency claims\nonce";
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE attempts SET report_text=?1, review_verdict=NULL WHERE id=1",
+                    [missing_verdict],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let no_verdict_view = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
+        assert!(no_verdict_view.missing_sections.is_empty());
+        assert_eq!(no_verdict_view.verdict, None);
+        assert!(!no_verdict_view.valid_review);
+
+        // Truncated complete report evaluates missing_sections on the full report before truncation.
+        let long_complete = format!(
+            "## Callers\n{}\n\n## Safety constraints\nok\n\n## Frequency claims\n2nd, 10th, 100th ok\n\nVERDICT: APPROVE WITH NITS",
+            "y".repeat(MAX_RUN_REPORT_BYTES + 200)
+        );
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE attempts SET report_text=?1, review_verdict=NULL WHERE id=1",
+                    [long_complete],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let complete_view = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
+        assert!(complete_view.report_truncated);
+        assert!(complete_view.missing_sections.is_empty());
+        assert_eq!(complete_view.verdict.as_deref(), Some("APPROVE WITH NITS"));
+        assert!(complete_view.valid_review);
     }
 }

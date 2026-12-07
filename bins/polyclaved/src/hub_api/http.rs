@@ -1369,6 +1369,7 @@ struct RunPrGateBody {
     reviewers: Option<Vec<ReviewerInput>>,
     hub_session_id: Option<String>,
     review_mode: Option<ReviewMode>,
+    work_list: Option<String>,
 }
 
 async fn pr_gate_defaults(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
@@ -1436,6 +1437,7 @@ async fn run_pr_gate(
                 is_high_risk: body.is_high_risk,
                 reviewers,
                 review_mode: body.review_mode,
+                work_list: body.work_list,
             })
             .map_err(|err| match err {
                 PrGatePrepError::Paused => {

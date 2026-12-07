@@ -246,6 +246,7 @@ pub(crate) fn lead_tool_list() -> Value {
                     "run_id": { "type": "string" },
                     "hub_session_id": { "type": "string" },
                     "repo_slug": { "type": "string" },
+                    "work_list": { "type": "string" },
                     "review_mode": {
                         "type": "string",
                         "enum": ["off", "daily_heterogeneous", "token_saver_blind", "milestone_cross_review"]
@@ -458,6 +459,9 @@ fn tool_open_pr_gate(
     }
     if let Some(slug) = optional_non_empty_str(args, "repo_slug")? {
         body.insert("repo_slug".to_owned(), json!(slug));
+    }
+    if let Some(work_list) = optional_non_empty_str(args, "work_list")? {
+        body.insert("work_list".to_owned(), json!(work_list));
     }
     if let Some(mode) = optional_enum(args, "review_mode", ALLOWED_REVIEW_MODES)? {
         body.insert("review_mode".to_owned(), json!(mode));

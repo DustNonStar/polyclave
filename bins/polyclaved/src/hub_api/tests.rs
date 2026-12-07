@@ -1588,6 +1588,7 @@ async fn repository_override_defaults_and_local_fallback() {
         is_high_risk: None,
         reviewers: None,
         review_mode: Some(ReviewMode::Off),
+        work_list: None,
     };
     // A designated merger works through the bot account, so the gate needs a
     // configured SCM client (Part 3a); before it, this path needed none.
@@ -1702,6 +1703,7 @@ async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fa
         is_high_risk: None,
         reviewers: None,
         review_mode: Some(ReviewMode::Off),
+        work_list: None,
     };
     let (req, _, run) = hub.prepare_pr_gate_run(inputs()).ok().unwrap();
     assert_eq!(req.scm_policy, polyclave_proto::ScmPolicy::LocalOnly);
@@ -1765,6 +1767,7 @@ async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
         is_high_risk: None,
         reviewers: None,
         review_mode: None,
+        work_list: None,
     };
     let (req, _, _) = hub
         .prepare_pr_gate_run(inputs(run_id.clone()))
@@ -1836,6 +1839,7 @@ async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_counci
         is_high_risk: None,
         reviewers,
         review_mode,
+        work_list: None,
     };
     let (req, _, _) = hub.prepare_pr_gate_run(inputs(None, None)).ok().unwrap();
     assert_eq!(req.reviewers[0].model, "preset");
@@ -2395,6 +2399,8 @@ impl ScmClient for MockScmClient {
     }
 }
 
+const COMPLETE_TEST_REVIEW_REPORT: &str = "## Callers\nNo unchanged callers affected.\n\n## Safety constraints\nMatches ticket mandate and prior safety rules.\n\n## Frequency claims\nExecuted once per gate round.\n\nVERDICT: APPROVE";
+
 struct MockReviewer;
 impl ReviewerExecutor for MockReviewer {
     fn check_available(&self, _spec: &ReviewerSpec) -> HubResult<()> {
@@ -2408,7 +2414,7 @@ impl ReviewerExecutor for MockReviewer {
             assert!(req.worktree_path.exists());
             Ok(ReviewOutcome {
                 verdict: polyclave_proto::ReviewVerdict::Approve,
-                comments: "Clean diff".into(),
+                comments: COMPLETE_TEST_REVIEW_REPORT.into(),
             })
         })
     }
@@ -2656,7 +2662,7 @@ async fn done_gate_offer_is_idempotent_and_disabled_by_default() {
     assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
     let id = run_id.clone();
     let text: String = hub.store.read(move |db| Ok(db.query_row("SELECT m.text FROM messages m JOIN hub_input_requests i ON i.message_id=m.id WHERE i.request_id=?1", [format!("pr_gate_offer:{id}")], |r| r.get(0))?)).unwrap();
-    assert_eq!(text, format!("Run {run_id} is done and verified; a PR gate can be opened with the default review (daily_heterogeneous, single_account)"));
+    assert_eq!(text, format!("Run {run_id} finished R1 host verification (not a review); open a PR gate for independent review (daily_heterogeneous, single_account)"));
     hub.close().await;
 }
 
@@ -6804,7 +6810,7 @@ async fn pr_gate_is_async_enforces_i1_recovers_stalled_and_merges_clean_pr() {
                 let _ = release.acquire().await;
                 Ok(ReviewOutcome {
                     verdict: ReviewVerdict::Approve,
-                    comments: "Looks clean".into(),
+                    comments: COMPLETE_TEST_REVIEW_REPORT.into(),
                 })
             })
         }
@@ -7417,6 +7423,7 @@ async fn local_gate_merge_closes_settled_ticket() {
             is_high_risk: None,
             reviewers: None,
             review_mode: Some(ReviewMode::Off),
+            work_list: None,
         })
         .ok()
         .unwrap();
@@ -7465,6 +7472,7 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
             is_high_risk: None,
             reviewers: None,
             review_mode: Some(ReviewMode::Off),
+            work_list: None,
         })
         .ok()
         .unwrap();
@@ -8070,6 +8078,7 @@ async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
             is_high_risk: None,
             reviewers: None,
             review_mode: None,
+            work_list: None,
         })
         .ok()
         .unwrap();
@@ -8499,6 +8508,18 @@ def call_tool(name, arguments):
 if 'PHASE:GET_RUN:' in prompt:
     run_id = prompt.split('PHASE:GET_RUN:', 1)[1].strip().splitlines()[0].strip()
     out = call_tool('get_run', {{'run_id': run_id}})
+elif 'PHASE:DISPATCH_JSON:' in prompt:
+    spec = json.loads(prompt.split('PHASE:DISPATCH_JSON:', 1)[1].strip().splitlines()[0])
+    out = call_tool('dispatch_task', {{
+        'ticket_id': {ticket_id},
+        'hub_session_id': 'hub',
+        'request_id': spec['request_id'],
+        'vendor': 'codex',
+        'repo_cwd': {repo_cwd},
+        'base_branch': 'main',
+        'review_only': True,
+        'instructions': f"Review only, do not change files\nFixture: review only report\nFixture report: {{spec['report']}}"
+    }})
 else:
     out = call_tool('dispatch_task', {{
         'ticket_id': {ticket_id},
@@ -8647,6 +8668,11 @@ print(json.dumps({{'type':'result','is_error':False}}), flush=True)
         "Callers verified at call sites; minor doc nit.\nVERDICT: APPROVE WITH NITS"
     );
     assert_eq!(run_view["verdict"], "APPROVE WITH NITS");
+    assert_eq!(
+        run_view["missing_sections"],
+        json!(["## Callers", "## Safety constraints", "## Frequency claims"])
+    );
+    assert_eq!(run_view["valid_review"], false);
 
     // Confirm no commit or result branch was created in the repo.
     let has_branch = std::process::Command::new("git")
@@ -8661,7 +8687,236 @@ print(json.dumps({{'type':'result','is_error':False}}), flush=True)
         "review-only run must not create a commit branch"
     );
 
+    // Task A3 real-path acceptance:
+    // - A review-only Run missing `## Callers` is accepted (`status == "done"`),
+    //   and `get_run` flags `missing_sections: ["## Callers"]` and `valid_review: false`.
+    // - A complete review-only Run with all three headings and `VERDICT:` returns
+    //   `missing_sections: []` and `valid_review: true`.
+    let dispatch_and_read = |req_id: &str, report_escaped: &str| {
+        let hub = hub.clone();
+        let req_id = req_id.to_owned();
+        let report_escaped = report_escaped.to_owned();
+        async move {
+            let dispatch_prompt = format!(
+                "PHASE:DISPATCH_JSON:{}",
+                json!({"request_id": req_id, "report": report_escaped})
+            );
+            hub.store
+                .hub_enqueue("hub", &format!("{req_id}-dispatch"), &dispatch_prompt)
+                .unwrap();
+            let claim_d = hub
+                .store
+                .hub_claim("hub", "fixture-host", &hub.boot)
+                .unwrap()
+                .unwrap();
+            let prov_d = make_provider();
+            let (tx_d, _) = broadcast::channel(16);
+            let reply_d =
+                tokio::task::spawn_blocking(move || prov_d.reply(claim_d, "system", &[], tx_d))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let dispatched: Value = serde_json::from_str(&reply_d.text).unwrap();
+            let rid = dispatched["id"].as_str().unwrap().to_owned();
+
+            let runner = hub.runner.clone();
+            assert!(tokio::task::spawn_blocking(move || {
+                runner.wait_idle(std::time::Duration::from_secs(60))
+            })
+            .await
+            .unwrap());
+            let claimed_here = hub.triage.worker_receipt(&rid).unwrap().is_some();
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let drained = hub.lifecycle.drained.notified();
+                    tokio::pin!(drained);
+                    drained.as_mut().enable();
+                    let active = hub.lifecycle.sessions.lock().unwrap().contains_key("hub");
+                    let track_pending =
+                        !claimed_here && !hub.store.hub_idle_sessions().unwrap().is_empty();
+                    if !active && !track_pending {
+                        break;
+                    }
+                    if active {
+                        drained.await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            hub.store
+                .hub_enqueue(
+                    "hub",
+                    &format!("{req_id}-get"),
+                    &format!("PHASE:GET_RUN:{rid}"),
+                )
+                .unwrap();
+            let claim_g = hub
+                .store
+                .hub_claim("hub", "fixture-host", &hub.boot)
+                .unwrap()
+                .unwrap();
+            let prov_g = make_provider();
+            let (tx_g, _) = broadcast::channel(16);
+            let reply_g =
+                tokio::task::spawn_blocking(move || prov_g.reply(claim_g, "system", &[], tx_g))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            serde_json::from_str::<Value>(&reply_g.text).unwrap()
+        }
+    };
+
+    let missing_callers_view = dispatch_and_read(
+        "rev-only-accept-2",
+        "## Safety constraints\\nMatches mandate.\\n\\n## Frequency claims\\n2nd, 10th, 100th ok.\\n\\nVERDICT: APPROVE",
+    )
+    .await;
+    assert_eq!(
+        missing_callers_view["status"], "done",
+        "{missing_callers_view}"
+    );
+    assert_eq!(missing_callers_view["verdict"], "APPROVE");
+    assert_eq!(
+        missing_callers_view["missing_sections"],
+        json!(["## Callers"])
+    );
+    assert_eq!(missing_callers_view["valid_review"], false);
+
+    let complete_view = dispatch_and_read(
+        "rev-only-accept-3",
+        "## Callers\\nmain -> run (src/lib.rs:10, once).\\n\\n## Safety constraints\\nMatches mandate.\\n\\n## Frequency claims\\n2nd, 10th, 100th ok.\\n\\nVERDICT: APPROVE WITH NITS",
+    )
+    .await;
+    assert_eq!(complete_view["status"], "done", "{complete_view}");
+    assert_eq!(complete_view["verdict"], "APPROVE WITH NITS");
+    assert_eq!(complete_view["missing_sections"], json!([]));
+    assert_eq!(complete_view["valid_review"], true);
+
     mcp_server.abort();
     worker_server.abort();
+    hub.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gate_with_host_reviewer_enforces_sections_and_passes_work_list() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            false,
+        )
+        .unwrap();
+
+    let captured_prompt = dir.path().join("gate-prompt.txt");
+    let mode_file = dir.path().join("gate-review-mode.txt");
+    std::fs::write(&mode_file, "incomplete").unwrap();
+    let fake_dsh = dir.path().join("fake-dsh-gate");
+    let script = format!(
+        r###"#!/usr/bin/env python3
+import json, pathlib, sys
+prompt = sys.stdin.read()
+pathlib.Path({captured:?}).write_text(prompt)
+mode = pathlib.Path({mode_file:?}).read_text().strip()
+if mode == "incomplete":
+    comments = "## Safety constraints\nok\n\n## Frequency claims\nok\n\nVERDICT: APPROVE"
+else:
+    comments = "## Callers\nfoo (src/lib.rs:1, once)\n\n## Safety constraints\nok\n\n## Frequency claims\n2nd, 10th, 100th ok\n\nVERDICT: APPROVE"
+reply = json.dumps({{"verdict": "approve", "comments": comments, "files": ["src/lib.rs"]}})
+print(json.dumps({{"type": "final", "sessionId": "dsh-gate", "reason": {{"kind": "completed"}}, "text": reply}}))
+"###,
+        captured = captured_prompt,
+        mode_file = mode_file,
+    );
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let executor = HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Dsh, fake_dsh)],
+    };
+    hub.set_reviewer(Arc::new(executor));
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Dsh,
+        model: "default".into(),
+    }]);
+
+    let work_list_text = "Task A3 work list: check callers and worker-sandbox constraints";
+    let app = daemon_router(&hub);
+    let res1 = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({
+                "work_list": work_list_text
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), StatusCode::OK);
+    let g1: Value =
+        serde_json::from_slice(&res1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate1_id = g1["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate1_id).await;
+    let settled1 = hub.store.pr_gate(&gate1_id).unwrap();
+    assert_eq!(
+        settled1.status,
+        polyclave_proto::PrGateStatus::ReviseRequested
+    );
+    assert_eq!(settled1.reviews.len(), 1);
+    assert_eq!(settled1.reviews[0].verdict, ReviewVerdict::Revise);
+    assert!(settled1.reviews[0].comments.contains("## Callers"));
+
+    let seen_prompt = std::fs::read_to_string(&captured_prompt).unwrap();
+    for needle in [
+        "## Callers",
+        "## Safety constraints",
+        "## Frequency claims",
+        work_list_text,
+        "\"allowed_paths\":[\"src/**\"]",
+        "src/lib.rs",
+    ] {
+        assert!(seen_prompt.contains(needle), "prompt missing {needle}");
+    }
+
+    // Complete review report passes after switching the fake reviewer output.
+    std::fs::write(&mode_file, "complete").unwrap();
+    let _ = hub
+        .store
+        .set_pr_gate_status(&gate1_id, polyclave_proto::PrGateStatus::Failed);
+    let res2 = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({
+                "work_list": work_list_text
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let g2: Value =
+        serde_json::from_slice(&res2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate2_id = g2["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate2_id).await;
+    let settled2 = hub.store.pr_gate(&gate2_id).unwrap();
+    assert_eq!(
+        settled2.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(settled2.reviews.len(), 1);
+    assert_eq!(settled2.reviews[0].verdict, ReviewVerdict::Approve);
+
     hub.close().await;
 }
