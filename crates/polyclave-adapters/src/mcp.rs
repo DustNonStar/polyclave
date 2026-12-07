@@ -626,12 +626,21 @@ impl Submit {
         fn norm_sha(s: Option<&str>) -> Option<&str> {
             s.map(str::trim).filter(|v| !v.is_empty())
         }
+        fn norm_report(s: Option<&str>) -> Option<&str> {
+            s.filter(|v| !v.trim().is_empty())
+        }
         let a_sha = norm_sha(self.sha.as_deref());
         let b_sha = norm_sha(other.sha.as_deref());
+        let a_report = norm_report(self.report.as_deref());
+        let b_report = norm_report(other.report.as_deref());
         self.run_id == other.run_id
             && self.branch == other.branch
             && a_sha == b_sha
-            && (a_sha.is_some() || self.report == other.report)
+            && if a_sha.is_some() {
+                b_report.is_none_or(|incoming| a_report == Some(incoming))
+            } else {
+                a_report == b_report
+            }
     }
 }
 /// The Worker's optional notes, validated. `None` means "not sent".
@@ -1042,5 +1051,122 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored_verdict.as_deref(), Some("REQUEST CHANGES"));
+    }
+
+    #[tokio::test]
+    async fn commit_resend_with_same_or_absent_report_is_accepted_and_different_report_refused() {
+        let (_dir, store, app) = fixture();
+        let sha = "a".repeat(40);
+        let stored_report = "Checked callers and frequency.\nVERDICT: APPROVE";
+
+        let (status, first) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha,"report":stored_report}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["result"]["isError"], false, "{first}");
+        assert_eq!(accepted(&store), 1);
+
+        // Resend with absent (omitted or blank) report or identical report returns "Already accepted."
+        // without dropping or replacing the stored report.
+        for resend_args in [
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha}),
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha,"report":"   "}),
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha,"report":stored_report}),
+        ] {
+            let (status, resend) = call(app.clone(), WORKER, "submit_result", resend_args).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(resend["result"]["isError"], false, "{resend}");
+            assert_eq!(resend["result"]["content"][0]["text"], "Already accepted.");
+        }
+
+        // Resend with the same SHA but a different non-empty report is refused.
+        let (status, conflict) = call(
+            app,
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha,"report":"Changed report"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(conflict["result"]["isError"], true, "{conflict}");
+        assert!(
+            conflict["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("a different result was already accepted"),
+            "{conflict}"
+        );
+        assert_eq!(accepted(&store), 1);
+
+        let kept_report: Option<String> = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT report_text FROM attempts WHERE id=1", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(kept_report.as_deref(), Some(stored_report));
+    }
+
+    #[tokio::test]
+    async fn commit_resend_adding_non_empty_report_when_none_stored_is_refused() {
+        let (_dir, store, app) = fixture();
+        let sha = "a".repeat(40);
+
+        let (status, first) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["result"]["isError"], false, "{first}");
+
+        // Same SHA and still absent report -> Already accepted.
+        let (_, resend_empty) = call(
+            app.clone(),
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha}),
+        )
+        .await;
+        assert_eq!(
+            resend_empty["result"]["content"][0]["text"],
+            "Already accepted."
+        );
+
+        // Same SHA with a newly added non-empty report must be refused, not silently dropped.
+        let (_, conflict) = call(
+            app,
+            WORKER,
+            "submit_result",
+            json!({"run_id":"run","branch":"agent/run/a1","sha":sha,"report":"Late report"}),
+        )
+        .await;
+        assert_eq!(conflict["result"]["isError"], true, "{conflict}");
+        assert!(
+            conflict["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("a different result was already accepted"),
+            "{conflict}"
+        );
+        let stored_report: Option<String> = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT report_text FROM attempts WHERE id=1", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(stored_report, None);
     }
 }

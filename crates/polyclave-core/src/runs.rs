@@ -1,5 +1,5 @@
 use crate::{
-    classify::{classify_run, BranchCheck, Verdict},
+    classify::{classify_review_run, classify_run, BranchCheck, ReviewReceipt, Verdict},
     mirror::{AttemptGit, MirrorManager, RunGit},
     worktree::Workspace,
 };
@@ -1390,59 +1390,14 @@ impl RunManager {
         let branch = self.git.reconcile(&work.id);
         let safety = writer == WriterCheck::Possible || branch == BranchCheck::Unreadable;
         let mut verdict = if work.review_only {
-            let mut v = Verdict {
-                status: RunStatus::NeedsReview,
-                observed_sha: None,
-                result_sha: None,
-                detail: None,
-            };
-            if branch == BranchCheck::Unreadable {
-                v.status = RunStatus::Interrupted;
-                v.detail = Some("mirror check failed".into());
-                v
-            } else {
-                if let BranchCheck::Present { tip, .. } = &branch {
-                    v.observed_sha = Some(tip.clone());
-                }
-                if writer == WriterCheck::Possible {
-                    v.detail = Some("a writer may still have access to the old Attempt".into());
-                } else {
-                    match (&current, &branch) {
-                        (Some((None, _, Some(report))), BranchCheck::Absent)
-                            if !report.trim().is_empty() =>
-                        {
-                            v.status = RunStatus::Done;
-                        }
-                        (None, BranchCheck::Absent) => {
-                            v.status = RunStatus::Interrupted;
-                            v.detail = Some(crate::classify::RETRYABLE_DETAIL.into());
-                        }
-                        (
-                            _,
-                            BranchCheck::Present {
-                                problem: Some(problem),
-                                ..
-                            },
-                        ) => {
-                            v.detail = Some(problem.clone());
-                        }
-                        (_, BranchCheck::Present { .. }) => {
-                            v.detail =
-                                Some("review-only run pushed unexpected branch commits".into());
-                        }
-                        (Some((Some(_), _, _)), BranchCheck::Absent) => {
-                            v.detail = Some(
-                                "review-only receipt unexpectedly included a commit SHA".into(),
-                            );
-                        }
-                        (Some((None, _, _)), BranchCheck::Absent) => {
-                            v.detail = Some("review-only submission lacked a report".into());
-                        }
-                        (_, BranchCheck::Unreadable) => unreachable!("handled before evaluation"),
-                    }
-                }
-                v
-            }
+            classify_review_run(
+                writer,
+                current.as_ref().map(|(sha, _, report)| ReviewReceipt {
+                    sha: sha.as_deref(),
+                    report: report.as_deref(),
+                }),
+                branch,
+            )
         } else {
             classify_run(
                 writer,

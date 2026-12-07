@@ -6,7 +6,10 @@ use rusqlite::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,11 +20,15 @@ const MAX_IDLE_READERS: usize = 4;
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
+type ReadGate = Box<dyn FnOnce() + Send>;
+
 struct Inner {
     path: PathBuf,
     sender: Option<mpsc::SyncSender<Job>>,
     thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
+    read_gate_armed: AtomicBool,
+    read_gate: Mutex<Option<ReadGate>>,
     mcp_activity: Mutex<HashMap<i64, Instant>>,
     turn_activity: Mutex<HashMap<i64, Instant>>,
 }
@@ -165,9 +172,18 @@ impl Store {
             sender: Some(tx),
             thread: Some(thread),
             readers: Mutex::new(Vec::new()),
+            read_gate_armed: AtomicBool::new(false),
+            read_gate: Mutex::new(None),
             mcp_activity: Mutex::new(HashMap::new()),
             turn_activity: Mutex::new(HashMap::new()),
         })))
+    }
+
+    #[doc(hidden)]
+    pub fn gate_next_read(&self, gate: impl FnOnce() + Send + 'static) {
+        let mut slot = self.0.read_gate.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Box::new(gate));
+        self.0.read_gate_armed.store(true, Ordering::Release);
     }
 
     /// Record the monotonic timestamp of the latest authenticated MCP request for `turn_id`.
@@ -269,6 +285,13 @@ impl Store {
     }
 
     pub fn read<T>(&self, job: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if self.0.read_gate_armed.load(Ordering::Acquire)
+            && self.0.read_gate_armed.swap(false, Ordering::AcqRel)
+        {
+            if let Some(gate) = self.0.read_gate.lock().map_err(|_| Error::Closed)?.take() {
+                gate();
+            }
+        }
         let db = self.0.readers.lock().map_err(|_| Error::Closed)?.pop();
         let db = if let Some(db) = db {
             db

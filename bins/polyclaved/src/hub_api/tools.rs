@@ -843,7 +843,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
         ),
         tool(
             "get_run",
-            "Read a Run's status, current Attempt status, end reason, report (`report_present` indicates whether a report exists), parsed `verdict`, `missing_sections` (empty when no report is present or on normal Runs), and `valid_review` (boolean for `review_only` Runs; `null` for normal Runs, which are not review claims)",
+            "Read a Run's status, current Attempt status, `end_reason` (`null` while the current Attempt is running or prepared), report (`report_present` indicates whether a report exists), parsed `verdict`, `missing_sections` (empty when no report is present or on normal Runs), and `valid_review` (boolean for `review_only` Runs; `null` for normal Runs, which are not review claims)",
             json!({"run_id":string}),
             &["run_id"],
         ),

@@ -183,20 +183,21 @@ impl Store {
                 ),
                 None => (None, None, None, None),
             };
-            let end_reason: Option<EndReason> = match attempt_id {
-                Some(aid) => db
+            let end_reason: Option<EndReason> = match (attempt_id, attempt_status) {
+                (_, Some(AttemptStatus::Running | AttemptStatus::Prepared)) | (None, _) => None,
+                (Some(aid), _) => db
                     .query_row(
                         "SELECT end_reason FROM turns
-                         WHERE attempt_id=?1 AND mode!='consult' AND end_reason IS NOT NULL
+                         WHERE attempt_id=?1 AND mode!='consult'
                          ORDER BY id DESC LIMIT 1",
                         [aid],
-                        |r| r.get::<_, String>(0),
+                        |r| r.get::<_, Option<String>>(0),
                     )
                     .optional()?
+                    .flatten()
                     .as_deref()
                     .map(decode_enum)
                     .transpose()?,
-                None => None,
             };
             let fallback_report: Option<String> = match (attempt_id, &attempt_report) {
                 (Some(aid), None) => db
@@ -432,5 +433,52 @@ mod tests {
             matches!(check_err, crate::Error::Sql(_)),
             "expected CHECK constraint Sql error, got {check_err:?}"
         );
+    }
+
+    #[test]
+    fn running_attempt_clears_stale_end_reason_from_earlier_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db.sqlite")).unwrap();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','Test','codex_cli','[]','now');
+                     INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub','/repo','p','default','now'),
+                           ('w1','W1','worker','/repo','p','default','now');
+                     INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                     VALUES('t1','hub','/repo','T','{}','explicit_user','active','now','now');
+                     INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,current_attempt,created_at,updated_at)
+                     VALUES('r-run','t1','hub','w1','req-run','/repo','codex','work','/m','main','base','running',1,'now','now');
+                     INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES(1,'r-run',1,'agent/r-run/a1','/wt','running','now');
+                     INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,end_reason,started_at,ended_at)
+                     VALUES(1,'w1','r-run',1,'start','completed','authorized','h','b','tok-1','exit','now','now'),
+                           (2,'w1','r-run',1,'worker_chat','running','authorized','h','b','tok-2',NULL,'now',NULL);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let running_details = store.run_report_details("r-run", 1).unwrap();
+        assert_eq!(running_details.attempt_status, Some(AttemptStatus::Running));
+        assert_eq!(running_details.end_reason, None);
+
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "UPDATE turns SET status='cancelled', end_reason='cancel', ended_at='now' WHERE id=2;
+                     UPDATE attempts SET status='cancelled', ended_at='now' WHERE id=1;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let finished_details = store.run_report_details("r-run", 1).unwrap();
+        assert_eq!(
+            finished_details.attempt_status,
+            Some(AttemptStatus::Cancelled)
+        );
+        assert_eq!(finished_details.end_reason, Some(EndReason::Cancel));
     }
 }
