@@ -9,6 +9,203 @@ use polyclave_hub::provider::{FunctionCall, HubReply, ToolCall};
 use std::sync::atomic::AtomicUsize;
 use tower::ServiceExt;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn non_dsh_hub_turn_reads_branch_commits_file_and_ci() {
+    use polyclave_hub::cli_provider::{CliHubProvider, SupervisedCli};
+    use std::future::IntoFuture;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "user.name", "Fixture"]);
+    git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    git_cmd(&repo, &["add", "hello.txt"]);
+    git_cmd(&repo, &["commit", "-m", "base"]);
+    git_cmd(&repo, &["checkout", "-b", "dot/test"]);
+    std::fs::write(repo.join("branch.txt"), "branch only\n").unwrap();
+    git_cmd(&repo, &["add", "branch.txt"]);
+    git_cmd(&repo, &["commit", "-m", "branch change"]);
+    let sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    git_cmd(&repo, &["checkout", "main"]);
+    assert!(!repo.join("branch.txt").exists());
+    assert_eq!(
+        git_cmd(&repo, &["show", "dot/test:branch.txt"]),
+        "branch only"
+    );
+    git_cmd(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+
+    async fn github(
+        axum::extract::State(sha): axum::extract::State<String>,
+        uri: axum::http::Uri,
+    ) -> (StatusCode, axum::Json<Value>) {
+        let value = match uri.path() {
+            "/repos/o/r/branches" => json!([{"name":"dot/test","commit":{"sha":sha}}]),
+            "/repos/o/r" => json!({"default_branch":"main"}),
+            "/repos/o/r/compare/main...dot/test" => {
+                json!({"commits":[{"sha":sha,"commit":{"message":"branch change","author":{"name":"Fixture"}}}],"files":[]})
+            }
+            "/repos/o/r/branches/dot/test" => {
+                json!({"commit":{"sha":sha,"commit":{"tree":{"sha":"def"}}}})
+            }
+            "/repos/o/r/git/trees/def" => {
+                json!({"truncated":false,"tree":[{"path":"branch.txt","mode":"100644","type":"blob","sha":"abc"}]})
+            }
+            "/repos/o/r/contents/branch.txt" if uri.query() == Some(&format!("ref={sha}")) => {
+                json!({"type":"file","encoding":"base64","size":12,"content":"YnJhbmNoIG9ubHkK"})
+            }
+            "/repos/o/r/actions/runs"
+                if uri.query() == Some(&format!("head_sha={sha}&per_page=10")) =>
+            {
+                json!({"total_count":1,"workflow_runs":[{"id":1,"head_sha":sha}]})
+            }
+            "/repos/o/r/actions/runs/1/jobs" => {
+                json!({"total_count":1,"jobs":[{"id":2,"name":"build","conclusion":"success"}]})
+            }
+            _ => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({"message":"missing"})),
+                )
+            }
+        };
+        (StatusCode::OK, axum::Json(value))
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let github_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .fallback(axum::routing::get(github))
+                .with_state(sha.clone()),
+        )
+        .into_future(),
+    );
+    hub.set_scm(Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("fixture-token"), None).with_base_urls(&base, &base),
+        )
+        .unwrap(),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let mcp_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/mcp", axum::routing::post(super::http::mcp))
+                .with_state(hub.clone()),
+        )
+        .into_future(),
+    );
+
+    // The fake Claude reads the actual generated MCP config and calls the real Hub endpoint.
+    let cli = dir.path().join("fake-claude");
+    std::fs::write(&cli, r##"#!/usr/bin/env python3
+import json, sys, urllib.request
+args = sys.argv[1:]
+config = json.load(open(args[args.index('--mcp-config') + 1]))['mcpServers']['host']
+allowed = args[args.index('--allowedTools') + 1].split(',')
+sys.stdin.read()
+answers = {}
+for i, (name, arguments) in enumerate([
+    ('list_branches', {'prefix':'dot/'}),
+    ('branch_commits', {'branch':'dot/test'}),
+    ('read_branch_file', {'branch':'dot/test','path':'branch.txt'}),
+    ('branch_ci_runs', {'branch':'dot/test'})
+]):
+    assert 'mcp__host__' + name in allowed
+    data = json.dumps({'jsonrpc':'2.0','id':i+1,'method':'tools/call','params':{'name':name,'arguments':arguments}}).encode()
+    request = urllib.request.Request(config['url'], data=data, headers={**config['headers'], 'Content-Type':'application/json'})
+    result = json.load(urllib.request.urlopen(request))['result']
+    assert result['isError'] is False, result
+    answers[name] = json.loads(result['content'][0]['text'])
+print(json.dumps({'type':'system','subtype':'init','session_id':'fixture'}), flush=True)
+print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':json.dumps(answers)}]}}), flush=True)
+print(json.dumps({'type':'result','is_error':False}), flush=True)
+"##).unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["scratch", "home", "tmp"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+    }
+    hub.store.write(|db| { db.execute("INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('claude-fixture','Claude','claude_cli','[]','now')", [])?; db.execute("UPDATE sessions SET profile_id='claude-fixture', provider_model='default' WHERE id='hub'", [])?; Ok(()) }).unwrap();
+    hub.store
+        .hub_enqueue("hub", "branch-read", "read the branch")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            "polyclaved",
+            "--bin",
+            "polyclaved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let supervisor = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|v| {
+            (v["reason"] == "compiler-artifact" && v["target"]["name"] == "polyclaved")
+                .then(|| v["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .unwrap();
+    let provider = CliHubProvider::new(
+        hub.store.clone(),
+        Arc::new(SupervisedCli {
+            store: hub.store.clone(),
+            vendor: Vendor::Claude,
+            supervisor,
+            executable: cli,
+            home: dir.path().join("home"),
+            scratch: dir.path().join("scratch"),
+            tmp: dir.path().join("tmp"),
+            mcp_url,
+            manager: false,
+            stop: Arc::new(AtomicBool::new(false)),
+        }),
+    );
+    let (tx, _) = broadcast::channel(16);
+    let reply = tokio::task::spawn_blocking(move || provider.reply(claim, "system", &[], tx))
+        .await
+        .unwrap()
+        .unwrap();
+    let answers: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(answers["list_branches"]["branches"][0]["name"], "dot/test");
+    assert_eq!(answers["list_branches"]["branches"][0]["sha"], sha);
+    assert_eq!(answers["branch_commits"]["commits"][0]["sha"], sha);
+    assert_eq!(answers["read_branch_file"]["content"], "branch only\n");
+    assert_eq!(answers["branch_ci_runs"]["head_sha"], sha);
+    assert_eq!(
+        answers["branch_ci_runs"]["runs"][0]["jobs"][0]["conclusion"],
+        "success"
+    );
+    mcp_server.abort();
+    github_server.abort();
+    hub.close().await;
+}
+
 #[tokio::test]
 async fn readonly_branch_tools_explain_unconfigured_github() {
     let (dir, hub, _rx) = test_hub().await;
