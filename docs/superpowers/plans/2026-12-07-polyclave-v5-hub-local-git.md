@@ -21,7 +21,11 @@
 - [ ] **Step 2: failing tests first**, in a scratch repository with no remote: `list_branches`, `branch_commits`, `read_branch_file` answer from local git, each labelled `source: local` with the commit time, with no network available at all.
 - [ ] **Step 3:** implement over the local git path, keeping the existing GitHub calls as the fallback and the same caps; a branch present only on a fake GitHub server is answered by it and labelled `source: github`.
 - [ ] **Step 4: `branch_ci_runs` when the project has no GitHub** returns a clear "no CI for this project; see the host verification of the Run"; when the branch names a `polyclave/<runId>`, include that Run's host check result. A missing CI is not an error.
-- [ ] **Step 5:** commit `feat(hub): read branches and files from local git, github as fallback`.
+- [ ] **Step 5 (authorized test changes, lesson 44).** Two tests on the merged `hub-readonly-tools` branch assume GitHub answers first and change with this Task:
+  - `bins/polyclaved/src/hub_api/tests.rs::non_dsh_hub_turn_reads_branch_commits_file_and_ci` — the scratch repo has a local `dot/test`, so `list_branches`, `branch_commits` and `read_branch_file` must now come from local git with `source: local`; `branch_ci_runs` still comes from the fake GitHub server (CI is a GitHub concept) and keeps its assertions. Add a case where the same tools answer with no GitHub server running at all.
+  - `bins/polyclaved/src/hub_api/tests.rs::readonly_branch_tools_use_project_origin_and_scm_client` — same split: local answers for branches, commits and files; GitHub for CI.
+  Both changes are authorized here. Keep every other assertion in them.
+- [ ] **Step 6:** commit `feat(hub): read branches and files from local git, github as fallback`.
 
 ## Verification
 
