@@ -17,13 +17,27 @@ pub(crate) fn sweep_worktree_caches(
 ) -> std::io::Result<u64> {
     use std::{fs, io, time::Duration};
     fn visit(path: &Path, cutoff: std::time::SystemTime) -> io::Result<bool> {
-        let metadata = fs::symlink_metadata(path)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e),
+        };
         if metadata.modified()? > cutoff {
             return Ok(false);
         }
         if metadata.file_type().is_dir() {
-            for entry in fs::read_dir(path)? {
-                if !visit(&entry?.path(), cutoff)? {
+            let entries = match fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if !visit(&entry.path(), cutoff)? {
                     return Ok(false);
                 }
             }
@@ -31,11 +45,25 @@ pub(crate) fn sweep_worktree_caches(
         Ok(true)
     }
     fn bytes(path: &Path) -> io::Result<u64> {
-        let metadata = fs::symlink_metadata(path)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
         if metadata.file_type().is_dir() {
             let mut total = 0u64;
-            for entry in fs::read_dir(path)? {
-                total = total.saturating_add(bytes(&entry?.path())?);
+            let entries = match fs::read_dir(path) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+                Err(e) => return Err(e),
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                total = total.saturating_add(bytes(&entry.path())?);
             }
             Ok(total)
         } else if metadata.file_type().is_file() {
@@ -63,12 +91,23 @@ pub(crate) fn sweep_worktree_caches(
             Err(e) => return Err(e),
         };
         let size = bytes(&path)?;
-        if metadata.file_type().is_dir() {
-            fs::remove_dir_all(&path)?;
+        let result = if metadata.file_type().is_dir() {
+            fs::remove_dir_all(&path)
         } else {
-            fs::remove_file(&path)?;
+            #[cfg(windows)]
+            if metadata.file_type().is_symlink_dir() {
+                fs::remove_dir(&path)
+            } else {
+                fs::remove_file(&path)
+            }
+            #[cfg(not(windows))]
+            fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => freed = freed.saturating_add(size),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         }
-        freed = freed.saturating_add(size);
     }
     Ok(freed)
 }

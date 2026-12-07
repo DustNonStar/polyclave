@@ -173,7 +173,11 @@ impl RunManager {
                 continue;
             }
             let path = parent.join(format!("{id}-a{number}"));
-            if path != Path::new(&stored) {
+            let stored = Path::new(&stored);
+            if stored.file_name() != path.file_name()
+                || stored.parent().and_then(|p| std::fs::canonicalize(p).ok())
+                    != Some(parent.clone())
+            {
                 continue;
             }
             match crate::worktree::sweep_worktree_caches(
@@ -1495,6 +1499,30 @@ mod tests {
         )
         .unwrap();
         assert!(!dir.path().join("worktrees/r00000003-a1/target").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_accepts_an_alias_for_the_worktree_parent() {
+        let (dir, store, runs) = test_manager();
+        seed_run(&store, "r00000002", "failed", None);
+        let path = dir.path().join("worktrees/r00000002-a1");
+        std::fs::create_dir_all(path.join("target")).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path().join("worktrees"), &alias).unwrap();
+        let stored = alias.join("r00000002-a1").to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE attempts SET worktree_path=?1 WHERE run_id='r00000002'",
+                    [stored],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        runs.sweep_build_caches_at(std::time::SystemTime::now(), &[])
+            .unwrap();
+        assert!(!path.join("target").exists());
     }
 
     #[test]
