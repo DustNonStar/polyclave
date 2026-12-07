@@ -83,7 +83,7 @@ impl Hub {
                             return Ok(value);
                         }
                     }
-                    let repo = caller.repo.clone();
+                    let repo = scope.root().to_string_lossy().into_owned();
                     let mirrors: Vec<String> = self
                         .store
                         .read(move |db| {
@@ -172,7 +172,7 @@ impl Hub {
                         }
                         if let Some(run_id) = branch.strip_prefix("polyclave/") {
                             let run_id = run_id.to_owned();
-                            let repo = caller.repo.clone();
+                            let repo = scope.root().to_string_lossy().into_owned();
                             let head = reference.and_then(|r| r["sha"].as_str().map(str::to_owned));
                             let check = self.store.read(move |db| {
                                 db.query_row("SELECT t.sha,t.status,t.summary,t.recorded_at FROM runs r JOIN test_results t ON t.run_id=r.id AND t.sha=?3 AND t.source='host_run' WHERE r.id=?1 AND r.repo_cwd=?2 ORDER BY t.recorded_at DESC LIMIT 1", params![run_id,repo,head], |r| Ok(json!({"sha":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,"summary":r.get::<_,String>(2)?,"recorded_at":r.get::<_,String>(3)?}))).optional().map_err(Into::into)
