@@ -3228,6 +3228,7 @@ async fn claim_error_preserves_a_concurrent_kick() {
 #[tokio::test]
 async fn scm_events_route_to_the_owning_hub_and_wake_it() {
     let (dir, hub, _rx) = test_hub().await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
     let mut owners = Vec::new();
     for (suffix, slug) in [("a", "org/repo-a"), ("b", "org/repo-b")] {
         let hub_id = format!("hub-{suffix}");
@@ -3294,8 +3295,7 @@ async fn scm_events_route_to_the_owning_hub_and_wake_it() {
             && m.metadata == Some(json!({"kind": polyclave_store::HOST_OBSERVATION_KIND}))
     };
     let is_expected_message = |m: &polyclave_store::HubMessage| {
-        is_observation(m)
-            || (m.source == "host" && m.metadata == Some(json!({"kind": "hub_error"})))
+        is_observation(m) || (m.source == "agent" && m.text == "ok")
     };
 
     for (owner, slug) in &owners {
