@@ -217,9 +217,12 @@ impl RunManager {
             }
             let path = parent.join(format!("{id}-a{number}"));
             let stored = Path::new(&stored);
+            // `canonical_real_path` strips Windows' verbatim prefix; `std::fs::canonicalize`
+            // adds it, so comparing one with the other never matched and every worktree was
+            // skipped on Windows. Both sides go through the same helper.
+            let parent_real = canonical_real_path(&parent).ok();
             if stored.file_name() != path.file_name()
-                || stored.parent().and_then(|p| std::fs::canonicalize(p).ok())
-                    != Some(parent.clone())
+                || stored.parent().and_then(|p| canonical_real_path(p).ok()) != parent_real
                 || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
             {
                 continue;
