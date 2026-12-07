@@ -5,8 +5,8 @@ Several agents build this project. The user relays messages between them by hand
 ## Roles
 
 - **User:** decides direction, relays messages between agents, and approves anything destructive.
-- **Dot (lead agent, GitHub only):** plans the work, decides detail-level questions, and since 2026-11-26 also **writes the code itself on a branch** (see "Dot's branch flow" below). It never touches the local machine. Its handover notes are in `REVIEWER.md`.
-- **Merge reviewer (Claude, on the user's machine):** when the user asks, reviews a Dot branch (code, CI, a browser check of the page at 1440 and 375 px), merges it into `main` if it passes, and deletes the branch. Only the merge reviewer merges into `main`.
+- **Lead (the Polyclave Hub session of this project):** plans the work, decides detail-level questions, writes the work lists, and gets the code written by dispatching Worker Runs on a job branch (see "The lead's branch flow" below). It works on this machine, in the project's local git; GitHub is optional (user, 2026-12-07: a project may never be pushed to GitHub). Its model is the user's choice. Its handover notes are in `REVIEWER.md`. The name "Dot" and the `dot/` branch prefix are retired (user, 2026-12-07).
+- **Merge reviewer (Claude, on the user's machine):** reviews a lead branch when the lead posts `ready for merge review: lead/<job> @ <sha>` (automatic since 2026-12-07; no separate request from the user needed): code, CI or host checks, and a browser check of the page at 1440 and 375 px for UI items. Merges it into `main` if it passes and deletes the merged branches. Only the merge reviewer merges into `main`.
 - **Local implementer (DeepSeek, Gemini or any other agent, optional):** works in the local checkout when the user gives it a job. It saves the reviewer's messages into the repository, writes the code and tests, runs the hand checks, and pushes `main`. Implementers take turns: only one works in the checkout at a time.
 
 ## Files
@@ -25,13 +25,14 @@ Several agents build this project. The user relays messages between them by hand
 | `scripts/privacy-scan.sh` | — | must pass before every push |
 | `scripts/lead/` | lead | the lead playbook (`README.md`) and the host gate and wait scripts |
 
-## Dot's branch flow (the default since 2026-11-26)
+## The lead's branch flow (the default since 2026-11-26; renamed 2026-12-07)
 
-1. Dot writes the job (work list and `NEXT.md` if useful) and does it on a new branch `dot/<job>` from the latest `main`, one commit per item, with the commit messages from the work list. Dot never pushes to `main`, never force-pushes, and never edits another agent's branch.
-2. For v5, native macOS and Windows Rust CI checks format, Clippy with warnings denied, workspace tests, and generated protocol check; a separate Ubuntu workflow runs the privacy scan on every push. The merge rule is: the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push. Fix red CI on the same branch before reporting success.
-3. Dot appends its own report to `HANDOFF.md` on the branch (the report format below; "Hand check" says what the merge reviewer must look at in the browser, item by item), then tells the user the branch name.
-4. The user asks the merge reviewer to review it. The merge reviewer reads the diff, checks CI, runs the page in a browser at 1440 and 375 px for every UI item, and either merges into `main` (fast-forward or rebase, keeping Dot's commits), appends a short verdict to `HANDOFF.md` and deletes the branch, or reports what must change, which Dot fixes on the same branch.
-5. The rules below for tests, dependencies, privacy and conflicts apply to Dot exactly as to any implementer. Dot cannot run the hand checks itself, so it never claims a visual result it has not seen.
+1. The lead writes the job (work list and `NEXT.md` if useful) and has it done on a new branch `lead/<job>` from the latest `main`, one commit per item, with the commit messages from the work list. The lead never pushes to `main`, never force-pushes, and never edits another agent's branch. To rebuild a branch on a newer `main`, port the diff (cherry-pick); never copy whole files.
+2. For v5, native macOS and Windows Rust CI checks format, Clippy with warnings denied, workspace tests, and generated protocol check; a separate Ubuntu workflow runs the privacy scan on every push. The merge rule is: the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push. For a project without GitHub, the host-run checks take the place of CI. Fix red checks on the same branch before reporting success.
+3. The lead appends its report to `HANDOFF.md` on the branch (the report format below; "Hand check" says what the merge reviewer must look at in the browser, item by item), switches the shared checkout back to `main`, and posts the ready line.
+4. The merge reviewer reads the diff, checks CI, runs the page in a browser at 1440 and 375 px for every UI item, and either merges into `main` (fast-forward or rebase, keeping the lead's commits) and appends a short verdict to `HANDOFF.md`, or reports what must change, which the lead fixes on the same branch.
+5. **Branches are deleted once the merge is confirmed** (user, 2026-12-07): the job branch on the remote and locally, superseded branches of the same job, and the Run result branches (`polyclave/<runId>`) whose work is in `main`.
+6. The rules below for tests, dependencies, privacy and conflicts apply to the lead exactly as to any implementer. The lead never claims a visual result it has not seen.
 
 ## The loop with a local implementer
 
