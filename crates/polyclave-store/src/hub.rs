@@ -75,8 +75,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HubMessage> {
         reasoning: r.get(4)?,
         metadata: r
             .get::<_, Option<String>>(5)?
-            .map(|s| crate::parse_json(s, 5))
-            .transpose()?,
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok()),
         queued: r.get(6)?,
         created_at: r.get(7)?,
     })
@@ -489,7 +488,13 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
     if matches!(reason, "never_started" | "dispatch_closed") {
         let mut q = db.prepare(
             "SELECT id FROM messages WHERE turn_id=?1 AND source IN ('user','host')
-             AND COALESCE(json_extract(metadata_json,'$.kind'),'')!='hub_error'",
+             AND NOT (
+                 CASE
+                     WHEN metadata_json IS NOT NULL AND json_valid(metadata_json)
+                         THEN COALESCE(json_extract(metadata_json,'$.kind'),'')='hub_error'
+                     ELSE 0
+                 END
+             )",
         )?;
         let ids = q
             .query_map([turn], |r| r.get::<_, i64>(0))?
@@ -1076,6 +1081,11 @@ mod provider_inventory_tests {
             .unwrap();
         assert_eq!(vendor.as_deref(), Some("agy"));
     }
+}
+
+#[cfg(test)]
+mod turn_end_tests {
+    use super::*;
 
     #[test]
     fn never_started_requeues_inputs_but_keeps_hub_error_attached_to_turn() {
@@ -1109,5 +1119,34 @@ mod provider_inventory_tests {
         let err_msg = msgs.iter().find(|m| m.id == err_id).unwrap();
         assert!(!err_msg.queued);
         assert_eq!(err_msg.turn_id, Some(turn.id));
+    }
+
+    #[test]
+    fn never_started_requeues_row_with_malformed_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("malformed_metadata.db")).unwrap();
+        store.builtin_profiles().unwrap();
+        let (hub, _) = store.project_hub("/repo", "Hub").unwrap();
+        let input = store.hub_enqueue(&hub, "req-1", "hello").unwrap();
+        let turn = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+        store
+            .write({
+                let id = input.id;
+                move |db| {
+                    db.execute(
+                        "UPDATE messages SET metadata_json='{not-json' WHERE id=?1",
+                        [id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        store
+            .hub_end_without_reply(turn.id, "never_started")
+            .unwrap();
+        let msgs = store.hub_messages(&hub).unwrap();
+        let requeued = msgs.iter().find(|m| m.id == input.id).unwrap();
+        assert!(requeued.queued);
+        assert_eq!(requeued.turn_id, None);
     }
 }
