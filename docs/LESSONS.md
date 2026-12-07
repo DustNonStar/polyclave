@@ -362,3 +362,11 @@
 - **根因：** 同一个配置值有多个来源（代码常量、数据库默认值、接口默认值、环境变量），撰写清单时只看了最显眼的一个。
 - **流程改进：** 清单里凡是"把默认值从 X 改成 Y"，都要附上实际生效路径：从调用点往回追，列出每个可能提供这个值的地方，并在验收里加一条"走真实入口时生效值确实是 Y"的测试。
 - **反哺 Polyclave 设计：** 每个可配置项只保留一个默认值定义，其他地方引用它；设置页和 `status` 输出显示每个值的来源（默认 / 已保存 / 环境变量）。
+
+## 46. Review the callers, not only the diff
+
+A correct function called at the wrong frequency or from the wrong place is a defect the diff does not show.
+
+**Incident (2026-12-06, `hub-home-migrate`).** The migration that copies a vendor's Hub session state into `hub-homes/<vendor>` was copy-only, never-overwrite and correct in isolation; its tests proved it. But `prepare_hub_home` runs on **every** Hub turn (`bins/polyclaved/src/hub_api.rs:2541`), so the copy filled anything the Hub home lacked on each turn — a Worker could plant a file in its own home and have it land in the Hub's home, undoing worker-sandbox's rule, and every turn walked hundreds of megabytes. Nothing in the diff said "per turn"; the caller did, and it was not part of the change. The merge reviewer found it by reading the caller, not the patch.
+
+**Rule.** Before a change is reported for review, answer for each changed function: who calls it, how often, with `file:line`, including callers outside the diff. For any claim of "once", "idempotent" or "copy", say what happens on the second, tenth and hundredth call in production — a marker, a guard, or nothing. Then check the change against the safety rules of the job that just merged into the same area; a new write path can reopen a door the previous job closed.
