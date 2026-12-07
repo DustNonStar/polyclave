@@ -560,3 +560,10 @@ Merged `dot/hub-migrate-hub-only4` @ `c1b8fa6` into `main` by fast-forward (one 
 - **Tests.** The predicate and the deletion rules in `crates/polyclave-core` (`sweep_respects_running_attempt_and_run_age`, `sweep_accepts_an_alias_for_the_worktree_parent`), and an acceptance test at `bins/polyclaved/tests/startup_sweep.rs` that boots the daemon on a scratch state directory holding a `failed` worktree, a freshly written `done` worktree and a `needs_review` one, and asserts that only the first loses its `target/`.
 - Gates: fmt, clippy `-D warnings` clean; `cargo test --locked --workspace` **618 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set; privacy scan clean.
 - **Known limits, not blocking:** a path replaced between the metadata check and the deletion is not re-checked (the sweep runs when nothing should be writing); an unreadable stored parent is skipped by canonicalisation, which hides a diagnostic rather than a deletion; Windows directory-symlink removal is written for Windows but was only exercised on macOS.
+
+### Run B — the dispatch guard
+
+- `0868b26` `feat(daemon): refuse a dispatch when the state volume is nearly full`: `schedule` / `schedule_revision` read free space on the **state volume** — the parent of `worktrees/`, taken from the configured state directory, not the process cwd (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows) — and refuse below one configurable threshold whose default is 20 GB. The refusal names both numbers: `state volume has {free} free bytes; dispatch requires {threshold} bytes`.
+- No sweep call sits in either scheduling path; the sweep stays in the background task.
+- Test through the real dispatch path with the probe stubbed below and above the threshold (`crates/polyclave-core/tests/worker.rs`), and `min_free_bytes` / `set_min_free_bytes` carry the single default.
+- Gates at `d122ffd` + B: fmt and clippy `-D warnings` clean; `cargo test --locked --workspace` **624 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set; privacy scan clean.
