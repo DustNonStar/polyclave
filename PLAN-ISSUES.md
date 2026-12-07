@@ -1364,7 +1364,7 @@ Two things to settle, both worth doing before the audit:
 2. The host diff guard refuses its own guard code, making a Run touching these secret checks unreadable to the lead and Reviewer. This occurred in `rd268238b`.
 3. A lead without shell access cannot move its own job branch to a Run's result branch, and a Ticket's allowed paths cannot be widened once created. The gate-pipeline's local merge should cover the branch move.
 
-## [detail, open] 2026-12-07 gate-review Task A1 — where the PR gate stops short of decision 43 and the job flow
+## [detail, resolved] 2026-12-07 gate-review Task A1 — where the PR gate stops short of decision 43 and the job flow
 
 1. **What the PR gate does today (step by step):**
    - **Keying and admission:** Every gate is keyed on a single `run_id` (`crates/polyclave-store/src/stage2.rs:197`, `pr_gates` table) and enforces at most one active/armed gate per Run (`stage2.rs:777-789`). `pr_gate_defaults` (`bins/polyclaved/src/hub_api.rs:2053-2120`) defaults `branch` to `polyclave/<runId>` (`hub_api.rs:2109`). `prepare_pr_gate_run` (`hub_api.rs:2123-2271`) binds `base_sha`/`base_branch` to the Run's admission baseline (`hub_api.rs:2216-2222`), `head_sha` to `verified_result_sha` (`hub_api.rs:2224-2238`), and `touched_paths` to the Ticket's `allowed_paths` (`hub_api.rs:2245`). Gates enter via `POST /api/pr-gates/{id}/run` (`bins/polyclaved/src/hub_api/http.rs:176,1409-1455`), the Hub tool `run_pr_gate` (`bins/polyclaved/src/hub_api/tools.rs:143-194`), the lead MCP tool `open_pr_gate` (`bins/polyclaved/src/lead_mcp_tools.rs:395,448-494`), or `offer_pr_gate_for_done_locked` (`bins/polyclaved/src/hub_api.rs:1910-1988`) when `auto_gate_on_done` is set. `admit_pr_gate` (`crates/polyclave-hub/src/pr_gate.rs:1256-1365`) validates pause state, reviewer heterogeneity, and `base_sha != head_sha`, then inserts a `pending` row; `start_pr_gate_locked` (`bins/polyclaved/src/hub_api.rs:1801-1848`) spawns `execute_admitted_pr_gate` (`crates/polyclave-hub/src/pr_gate.rs:1401`).
@@ -1394,6 +1394,8 @@ Two things to settle, both worth doing before the audit:
      - *Failure modes:* Larger diff ranges increase chunk count (`reviewable_diff` / 24-chunk cap) if a job grows too big, and mid-job `lead/<job>` fast-forwards must remain monotonic so the gate never reviews a stale base.
 
 4. **Recommendation:** **Option 2 (one gate for the job branch `lead/<job>`).** It matches spec decision 43 and the job flow directly, gives the Reviewer the full job diff and callers across Tasks rather than isolated single-Run slices, and cleanly supports both GitHub PRs and `LocalOnly` repositories once host-side checks and local merge (Job B) land.
+
+5. **Resolved (merge reviewer, 2026-12-07):** option 2, one gate per job branch `lead/<job>`: review and fix rounds before push, then host or CI checks, then one merge review. A job whose diff exceeds the 24-chunk limit is refused with a clear message, never reviewed in part. Job B rewrites B1/B2 as job-branch gate changes on top of `LocalOnly`.
 
 ## [detail, resolved] 2026-12-07 gate-review Task A3 — enforcing the three review sections conflicts with existing gate tests
 
