@@ -1357,3 +1357,9 @@ Nested `sandbox-exec` is refused inside a Worker's Seatbelt sandbox, so the macO
 Two things to settle, both worth doing before the audit:
 1. The Worker preamble (`crates/polyclave-core/src/runner.rs`, `worker_instructions`) should say how to verify when the full suite cannot run here: `cargo test --locked --offline --workspace --exclude polyclave-adapters` plus `cargo test --locked --offline -p polyclave-adapters -- --skip seatbelt --skip sandbox`, and that host CI runs the full suite.
 2. Say explicitly that an environment limit is not a reason to submit a partial slice; only a real design conflict is.
+
+## [detail, open, for the pre-Batch-9 audit] Hub visibility and branch handoff gaps
+
+1. The Hub's host tools cannot read Run status, Attempt status, turn end reason, or the event timeline. For a Run without a result, `get_run_diff` says only "no result or observed SHA" and cannot distinguish running, blocked, interrupted, or failed. Run `rdbc54949` stopped blocked after 11 seconds, and the lead could not see it.
+2. The host diff guard refuses its own guard code, making a Run touching these secret checks unreadable to the lead and Reviewer. This occurred in `rd268238b`.
+3. A lead without shell access cannot move its own job branch to a Run's result branch, and a Ticket's allowed paths cannot be widened once created. The gate-pipeline's local merge should cover the branch move.
