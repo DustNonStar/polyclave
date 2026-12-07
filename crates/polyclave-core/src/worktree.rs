@@ -43,9 +43,14 @@ fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
     if meta.file_type().is_dir() {
         std::fs::remove_dir_all(path)
     } else {
+        // `is_symlink_dir` is an extension on Windows only; the trait has to be in scope
+        // inside the branch that uses it.
         #[cfg(windows)]
-        if meta.file_type().is_symlink_dir() {
-            return std::fs::remove_dir(path);
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if meta.file_type().is_symlink_dir() {
+                return std::fs::remove_dir(path);
+            }
         }
         std::fs::remove_file(path)
     }
