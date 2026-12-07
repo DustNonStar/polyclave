@@ -334,6 +334,84 @@ async fn get_run_refuses_missing_run_id_and_other_project_runs() {
 }
 
 #[tokio::test]
+async fn get_run_no_report_semantics_tool_description_and_blocking_execution() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    let repo_str = repo.to_str().unwrap().to_owned();
+    hub.store
+        .write({
+            let repo_str = repo_str.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w-norm','W Norm','worker',?1,'api','m1','now'),
+                           ('w-rev-none','W Rev','worker',?1,'api','m1','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES('t1','hub',?1,'T','{}','explicit_user',2,2,'active','now','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,review_only,status,created_at,updated_at)
+                     VALUES('r-norm-none','t1','hub','w-norm','req-nn',?1,'codex','do work','/m','main','base',0,'done','now','now'),
+                           ('r-rev-none','t1','hub','w-rev-none','req-rn',?1,'codex','review only','/m','main','base',1,'interrupted','now','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    for is_hub in [true, false] {
+        let tools = tool_list(is_hub);
+        let get_run_tool = tools.iter().find(|t| t["name"] == "get_run").unwrap();
+        let desc = get_run_tool["description"].as_str().unwrap();
+        assert!(desc.contains("report_present"), "{desc}");
+        assert!(desc.contains("valid_review"), "{desc}");
+        assert!(desc.contains("null"), "{desc}");
+    }
+
+    let caller = ToolScope::new(1, "hub", "hub", &repo_str);
+    // Normal Run with no report: `report_present: false`, `missing_sections: []`, `valid_review: null`.
+    let norm = hub
+        .call_tool(&caller, "get_run", json!({"run_id": "r-norm-none"}))
+        .await
+        .unwrap();
+    assert_eq!(norm["report_present"], false);
+    assert_eq!(norm["missing_sections"], json!([]));
+    assert!(norm["valid_review"].is_null(), "{norm}");
+
+    // Review-only Run with no report: `report_present: false`, `missing_sections: []`, `valid_review: false`.
+    let rev = hub
+        .execute_tool(
+            caller.clone(),
+            "get_run".into(),
+            json!({"run_id": "r-rev-none"}),
+            Stop::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev["report_present"], false);
+    assert_eq!(rev["missing_sections"], json!([]));
+    assert_eq!(rev["valid_review"], false);
+
+    // Concurrent task on the current_thread runtime makes progress while `get_run` runs via `blocking`.
+    let (res, ticked) = tokio::join!(
+        hub.call_tool(&caller, "get_run", json!({"run_id": "r-norm-none"})),
+        async {
+            tokio::task::yield_now().await;
+            true
+        }
+    );
+    assert!(ticked);
+    assert_eq!(res.unwrap()["run_id"], "r-norm-none");
+
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn local_run_branch_and_mirror_include_exact_host_check() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, sha) = setup_git_run_fixture(dir.path(), &hub);
@@ -8806,8 +8884,53 @@ print(json.dumps({{'type':'result','is_error':False}}), flush=True)
 async fn gate_with_host_reviewer_enforces_sections_and_passes_work_list() {
     use std::os::unix::fs::PermissionsExt;
 
-    let (dir, hub, _rx) = test_hub().await;
-    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let (dir, hub, repo, server) = worker_hub().await;
+    let message = hub
+        .store
+        .hub_enqueue("hub", "req-gate-sections", "deliver change")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            message.id,
+            "Gate sections",
+            json!({
+                "goal": "deliver change",
+                "allowed_paths": ["result-*.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": []
+            }),
+            4,
+        )
+        .unwrap();
+    let (run, _) = hub
+        .runs
+        .accept_local_worker(polyclave_core::runs::RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: "req-gate-sections".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: std::path::PathBuf::from(&repo),
+            instructions: "Fixture: first delivery".into(),
+            base_branch: "main".into(),
+            ticket_id: Some(ticket.id.clone()),
+            review_only: false,
+        })
+        .unwrap();
+    let run_id = run.id.clone();
+    let first_delivery = run_turn(&hub, &run_id, TurnMode::Start, "Fixture: first delivery").await;
+    assert_eq!(
+        first_delivery.status,
+        polyclave_proto::RunStatus::Done,
+        "{first_delivery:?}"
+    );
+    let first_head_sha = first_delivery
+        .result_sha
+        .clone()
+        .expect("initial delivery is R1-verified");
+
     hub.store
         .set_review_policy_with_auto_gate(
             ReviewMode::DailyHeterogeneous,
@@ -8818,25 +8941,41 @@ async fn gate_with_host_reviewer_enforces_sections_and_passes_work_list() {
         )
         .unwrap();
 
-    let captured_prompt = dir.path().join("gate-prompt.txt");
+    let captured_prompt_1 = dir.path().join("gate-prompt-1.txt");
+    let captured_prompt_2 = dir.path().join("gate-prompt-2.txt");
     let mode_file = dir.path().join("gate-review-mode.txt");
     std::fs::write(&mode_file, "incomplete").unwrap();
+    let incomplete_comments =
+        "Mentioned ## Callers inline only.\n\n## Safety constraints\nok\n\n## Frequency claims\n2nd, 10th, 100th ok\n\nVERDICT: APPROVE";
+    let complete_comments =
+        "## Callers\nfoo (src/lib.rs:1, once)\n\n## Safety constraints\nok\n\n## Frequency claims\n2nd, 10th, 100th ok\n\nVERDICT: APPROVE";
     let fake_dsh = dir.path().join("fake-dsh-gate");
     let script = format!(
         r###"#!/usr/bin/env python3
 import json, pathlib, sys
 prompt = sys.stdin.read()
-pathlib.Path({captured:?}).write_text(prompt)
-mode = pathlib.Path({mode_file:?}).read_text().strip()
+files = []
+for line in prompt.splitlines():
+    if line.startswith("Files: "):
+        files = [f.strip() for f in line[len("Files: "):].split(",") if f.strip()]
+        break
+mode_path = pathlib.Path({mode_file:?})
+mode = mode_path.read_text().strip()
 if mode == "incomplete":
-    comments = "## Safety constraints\nok\n\n## Frequency claims\nok\n\nVERDICT: APPROVE"
+    pathlib.Path({captured_1:?}).write_text(prompt)
+    mode_path.write_text("complete")
+    comments = {incomplete:?}
 else:
-    comments = "## Callers\nfoo (src/lib.rs:1, once)\n\n## Safety constraints\nok\n\n## Frequency claims\n2nd, 10th, 100th ok\n\nVERDICT: APPROVE"
-reply = json.dumps({{"verdict": "approve", "comments": comments, "files": ["src/lib.rs"]}})
+    pathlib.Path({captured_2:?}).write_text(prompt)
+    comments = {complete:?}
+reply = json.dumps({{"verdict": "approve", "comments": comments, "files": files}})
 print(json.dumps({{"type": "final", "sessionId": "dsh-gate", "reason": {{"kind": "completed"}}, "text": reply}}))
 "###,
-        captured = captured_prompt,
+        captured_1 = captured_prompt_1,
+        captured_2 = captured_prompt_2,
         mode_file = mode_file,
+        incomplete = incomplete_comments,
+        complete = complete_comments,
     );
     std::fs::write(&fake_dsh, script).unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -8855,8 +8994,7 @@ print(json.dumps({{"type": "final", "sessionId": "dsh-gate", "reason": {{"kind":
 
     let work_list_text = "Task A3 work list: check callers and worker-sandbox constraints";
     let app = daemon_router(&hub);
-    let res1 = app
-        .clone()
+    let res = app
         .oneshot(authed_post(
             &format!("/api/pr-gates/{run_id}/run"),
             json!({
@@ -8865,58 +9003,55 @@ print(json.dumps({{"type": "final", "sessionId": "dsh-gate", "reason": {{"kind":
         ))
         .await
         .unwrap();
-    assert_eq!(res1.status(), StatusCode::OK);
-    let g1: Value =
-        serde_json::from_slice(&res1.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let gate1_id = g1["id"].as_str().unwrap().to_owned();
-    hub.wait_pr_gate(&gate1_id).await;
-    let settled1 = hub.store.pr_gate(&gate1_id).unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let g: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = g["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+    let settled = hub.store.pr_gate(&gate_id).unwrap();
     assert_eq!(
-        settled1.status,
-        polyclave_proto::PrGateStatus::ReviseRequested
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval,
+        "{settled:?}"
     );
-    assert_eq!(settled1.reviews.len(), 1);
-    assert_eq!(settled1.reviews[0].verdict, ReviewVerdict::Revise);
-    assert!(settled1.reviews[0].comments.contains("## Callers"));
+    assert_eq!(settled.revise_rounds, 1);
+    assert_ne!(settled.head_sha, first_head_sha);
+    assert_eq!(attempts_of(&hub, &run_id).len(), 2);
+    assert_eq!(settled.reviews.len(), 2);
+    assert_eq!(settled.reviews[0].verdict, ReviewVerdict::Revise);
+    assert_eq!(
+        settled.reviews[0].comments,
+        format!(
+            "Review approval rejected by host: missing required section(s): ## Callers.\n\n{incomplete_comments}"
+        )
+    );
+    assert_eq!(settled.reviews[1].verdict, ReviewVerdict::Approve);
+    assert_eq!(settled.reviews[1].comments, complete_comments);
 
-    let seen_prompt = std::fs::read_to_string(&captured_prompt).unwrap();
+    let seen_prompt_1 = std::fs::read_to_string(&captured_prompt_1).unwrap();
     for needle in [
         "## Callers",
         "## Safety constraints",
         "## Frequency claims",
         work_list_text,
-        "\"allowed_paths\":[\"src/**\"]",
-        "src/lib.rs",
+        "\"allowed_paths\":[\"result-*.txt\"]",
+        "result-1.txt",
     ] {
-        assert!(seen_prompt.contains(needle), "prompt missing {needle}");
+        assert!(
+            seen_prompt_1.contains(needle),
+            "round 1 prompt missing {needle}"
+        );
     }
-
-    // Complete review report passes after switching the fake reviewer output.
-    std::fs::write(&mode_file, "complete").unwrap();
-    let _ = hub
-        .store
-        .set_pr_gate_status(&gate1_id, polyclave_proto::PrGateStatus::Failed);
-    let res2 = app
-        .oneshot(authed_post(
-            &format!("/api/pr-gates/{run_id}/run"),
-            json!({
-                "work_list": work_list_text
-            }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(res2.status(), StatusCode::OK);
-    let g2: Value =
-        serde_json::from_slice(&res2.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    let gate2_id = g2["id"].as_str().unwrap().to_owned();
-    hub.wait_pr_gate(&gate2_id).await;
-    let settled2 = hub.store.pr_gate(&gate2_id).unwrap();
-    assert_eq!(
-        settled2.status,
-        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    let seen_prompt_2 = std::fs::read_to_string(&captured_prompt_2).unwrap();
+    assert!(
+        seen_prompt_2.contains(work_list_text),
+        "round 2 prompt missing work_list"
     );
-    assert_eq!(settled2.reviews.len(), 1);
-    assert_eq!(settled2.reviews[0].verdict, ReviewVerdict::Approve);
+    assert!(
+        seen_prompt_2.contains("result-2.txt"),
+        "round 2 prompt missing revised file result-2.txt"
+    );
 
+    server.abort();
     hub.close().await;
 }

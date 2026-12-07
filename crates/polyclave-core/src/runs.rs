@@ -473,9 +473,6 @@ impl RunManager {
         {
             return Err(Error::Invalid("missing or oversized admission fields"));
         }
-        if !request.review_only && instructions_begin_with_review_only(&request.instructions) {
-            return Err(Error::Refused(REVIEW_ONLY_FLAG_REQUIRED.into()));
-        }
         let review_only = request.review_only;
         let existing = self.store.read(|db| {
             Ok(db
@@ -512,6 +509,9 @@ impl RunManager {
                 return Err(Error::ConflictError);
             }
             return Ok((saved, false));
+        }
+        if !review_only && instructions_begin_with_review_only(&request.instructions) {
+            return Err(Error::Refused(REVIEW_ONLY_FLAG_REQUIRED.into()));
         }
         if require_staging_scope {
             self.check_local_worker_scope(
@@ -2561,5 +2561,70 @@ mod tests {
             .verdict(&norm_work, WriterCheck::Excluded, Some(11))
             .unwrap();
         assert_ne!(v_norm.status, RunStatus::Done);
+    }
+
+    #[test]
+    fn idempotent_request_id_lookup_runs_before_review_only_guard() {
+        let (dir, store, runs) = test_manager();
+        let repo = init_git_repo(&dir.path().join("repo"));
+        let canonical_repo = canonical_real_path(&repo).unwrap();
+        let repo_str = canonical_repo.to_string_lossy().into_owned();
+        seed_hub_and_ticket(&store, &repo_str, "t1", 10);
+
+        // Simulate an already-admitted legacy Run whose instructions begin with
+        // "Review only" while `review_only = 0` in the ledger.
+        let legacy_instructions = "Review only, inspect main";
+        store
+            .write({
+                let repo_str = repo_str.clone();
+                move |db| {
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('w-legacy','Worker legacy','worker','codex',?1,'p','default','now')",
+                        [&repo_str],
+                    )?;
+                    db.execute(
+                        "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,review_only,status,created_at,updated_at)
+                         VALUES('r-legacy','t1','hub','w-legacy','req-legacy',?1,'codex',?2,'/m','main','base',0,'done','now','now')",
+                        params![repo_str, legacy_instructions],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let (replayed, created) = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "req-legacy".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo.clone(),
+                instructions: legacy_instructions.into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(replayed.id, "r-legacy");
+
+        // A new request_id with the same directive and review_only=false is still refused.
+        let refused = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "req-new-blocked".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo,
+                instructions: legacy_instructions.into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap_err();
+        assert_eq!(refused.to_string(), REVIEW_ONLY_FLAG_REQUIRED);
     }
 }

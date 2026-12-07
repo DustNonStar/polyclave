@@ -848,12 +848,21 @@ impl ReviewerExecutor for HostReviewerExecutor {
         req: ReviewWorktreeRequest,
     ) -> BoxFuture<'a, HubResult<ReviewOutcome>> {
         Box::pin(async move {
-            let ticket_mandate = self
-                .store
-                .pr_gate(&req.gate_id)
-                .ok()
-                .and_then(|gate| self.store.hub_ticket_mandate(&gate.ticket_id).ok())
-                .map(|(_, mandate)| mandate.to_string());
+            let ticket_mandate = match self.store.pr_gate(&req.gate_id) {
+                Ok(gate) => match self.store.hub_ticket_mandate(&gate.ticket_id) {
+                    Ok((_, mandate)) => Some(mandate.to_string()),
+                    Err(err) => {
+                        let line = format!("Ticket mandate unavailable (host error: {err})");
+                        eprintln!("{line}");
+                        Some(line)
+                    }
+                },
+                Err(err) => {
+                    let line = format!("Ticket mandate unavailable (host error: {err})");
+                    eprintln!("{line}");
+                    Some(line)
+                }
+            };
             let provider = self.resolve_provider(req.vendor, &req.model, &req.worktree_path)?;
             execute_review_chunk_with_mandate(provider.as_ref(), req, ticket_mandate.as_deref())
                 .await
@@ -3149,7 +3158,7 @@ mod stage2_host_executors_tests {
             );
         }
 
-        let mut oversized = req;
+        let mut oversized = req.clone();
         let tail_marker = "OVERSIZED_TAIL_MUST_NOT_APPEAR";
         oversized.work_list = Some(format!(
             "{}{tail_marker}",
@@ -3159,6 +3168,15 @@ mod stage2_host_executors_tests {
         let truncated_seen = std::fs::read_to_string(&captured_prompt).unwrap();
         assert!(truncated_seen.contains("[Work list truncated by host]"));
         assert!(!truncated_seen.contains(tail_marker));
+
+        let mut missing_gate_req = req;
+        missing_gate_req.gate_id = "missing-gate".into();
+        host.run_review(missing_gate_req).await.unwrap();
+        let unavailable_seen = std::fs::read_to_string(&captured_prompt).unwrap();
+        assert!(
+            unavailable_seen.contains("Ticket mandate unavailable (host error: entity not found)"),
+            "missing unavailability line in:\n{unavailable_seen}"
+        );
     }
 
     #[tokio::test]

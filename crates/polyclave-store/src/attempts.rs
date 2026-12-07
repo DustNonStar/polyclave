@@ -98,11 +98,42 @@ fn parse_verdict_line(line: &str) -> Option<Option<&'static str>> {
     Some(parsed)
 }
 
+fn step_markdown_fence(active: &mut Option<(char, usize)>, line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some((ch, len)) = *active {
+        let run = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+        if run >= len && trimmed[run..].trim().is_empty() {
+            *active = None;
+        }
+        return false;
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let ch = trimmed.chars().next().expect("non-empty fence prefix");
+        let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+        let info = &trimmed[len..];
+        if len >= 3 && (ch == '~' || !info.contains('`')) {
+            *active = Some((ch, len));
+            return false;
+        }
+    }
+    true
+}
+
 /// Parses a review verdict (`APPROVE`, `APPROVE WITH NITS`, or
-/// `REQUEST CHANGES`) from the last line in the report starting with
+/// `REQUEST CHANGES`) from the last non-fenced line in the report starting with
 /// `VERDICT:` (after trimming).
 pub fn parse_review_report_verdict(report: &str) -> Option<&'static str> {
-    report.lines().rev().find_map(parse_verdict_line).flatten()
+    let mut active_fence = None;
+    let mut last_verdict = None;
+    for line in report.lines() {
+        if !step_markdown_fence(&mut active_fence, line) {
+            continue;
+        }
+        if let Some(parsed) = parse_verdict_line(line) {
+            last_verdict = Some(parsed);
+        }
+    }
+    last_verdict.flatten()
 }
 
 impl Store {
@@ -251,6 +282,50 @@ mod tests {
     }
 
     #[test]
+    fn ignores_verdict_lines_inside_fenced_code_blocks() {
+        let fenced_only = concat!(
+            "Template:\n",
+            "```markdown\n",
+            "## Callers\n",
+            "## Safety constraints\n",
+            "## Frequency claims\n",
+            "VERDICT: APPROVE\n",
+            "```\n",
+            "No real verdict outside.\n"
+        );
+        assert_eq!(parse_review_report_verdict(fenced_only), None);
+
+        let tilde_fenced_with_real_verdict = concat!(
+            "~~~markdown\n",
+            "VERDICT: APPROVE\n",
+            "~~~\n",
+            "Actual finding.\n",
+            "VERDICT: REQUEST CHANGES\n"
+        );
+        assert_eq!(
+            parse_review_report_verdict(tilde_fenced_with_real_verdict),
+            Some("REQUEST CHANGES")
+        );
+
+        let nested_fence = concat!(
+            "````\n",
+            "```\n",
+            "VERDICT: APPROVE\n",
+            "```\n",
+            "VERDICT: APPROVE WITH NITS\n",
+            "````\n",
+            "VERDICT: REQUEST CHANGES\n"
+        );
+        assert_eq!(
+            parse_review_report_verdict(nested_fence),
+            Some("REQUEST CHANGES")
+        );
+
+        let unclosed_fence = "VERDICT: APPROVE\n```\nVERDICT: REQUEST CHANGES\n";
+        assert_eq!(parse_review_report_verdict(unclosed_fence), Some("APPROVE"));
+    }
+
+    #[test]
     fn upgrade_adds_review_columns_idempotently() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db")).unwrap();
@@ -274,5 +349,88 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn upgrade_migrates_pre_change_schema_and_enforces_review_only_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("prechange.db");
+
+        let mut removed = 0usize;
+        let pre_schema: String = include_str!("schema.sql")
+            .lines()
+            .filter(|line| {
+                let drop = ["from_sha", "report_text", "review_verdict", "review_only"]
+                    .iter()
+                    .any(|col| line.contains(col));
+                if drop {
+                    removed += 1;
+                }
+                !drop
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            removed, 4,
+            "expected to strip the 4 new columns from schema.sql"
+        );
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn.execute_batch(&pre_schema).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('p','Test','codex_cli','[]','now');
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','Hub','hub','/repo','p','default','now'),
+                       ('w1','W1','worker','/repo','p','default','now');
+                 INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                 VALUES('t1','hub','/repo','T','{}','explicit_user','active','now','now');
+                 INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,current_attempt,created_at,updated_at)
+                 VALUES('r-pre','t1','hub','w1','req-pre','/repo','codex','work','/m','main','base','done',1,'now','now');
+                 INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                 VALUES(1,'r-pre',1,'agent/r-pre/a1','/wt','completed','now','now');",
+            )
+            .unwrap();
+            let has_review_only: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name='review_only')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!has_review_only);
+        }
+
+        let store = Store::open(&db_path).unwrap();
+        let details = store.run_report_details("r-pre", 1).unwrap();
+        assert!(!details.review_only);
+        assert_eq!(details.report_text, None);
+        assert_eq!(details.review_verdict, None);
+
+        let default_val: i64 = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT review_only FROM runs WHERE id='r-pre'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(default_val, 0);
+
+        let check_err = store
+            .write(|db| {
+                db.execute("UPDATE runs SET review_only = 2 WHERE id = 'r-pre'", [])?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(check_err, crate::Error::Sql(_)),
+            "expected CHECK constraint Sql error, got {check_err:?}"
+        );
     }
 }

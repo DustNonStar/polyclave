@@ -106,12 +106,86 @@ pub fn build_reviewer_prompt(req: &ReviewWorktreeRequest, ticket_mandate: Option
     prompt
 }
 
+fn step_markdown_fence(active: &mut Option<(char, usize)>, line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if let Some((ch, len)) = *active {
+        let run = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+        if run >= len && trimmed[run..].trim().is_empty() {
+            *active = None;
+        }
+        return false;
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        let ch = trimmed.chars().next().expect("non-empty fence prefix");
+        let len = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+        let info = &trimmed[len..];
+        if len >= 3 && (ch == '~' || !info.contains('`')) {
+            *active = Some((ch, len));
+            return false;
+        }
+    }
+    true
+}
+
+fn normalized_heading_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let inner = trimmed.trim_start_matches('#').trim();
+    Some(inner.strip_suffix(':').unwrap_or(inner).trim())
+}
+
+fn is_verdict_line(line: &str) -> bool {
+    let stripped = line
+        .trim()
+        .trim_start_matches(['#', '-', '>', ' '])
+        .trim()
+        .trim_matches(['*', '_', '`'])
+        .trim();
+    stripped.split_once(':').is_some_and(|(label, _)| {
+        label
+            .trim()
+            .trim_matches(['*', '_', '`'])
+            .trim()
+            .eq_ignore_ascii_case("verdict")
+    })
+}
+
 /// Returns the required markdown headings missing from a review report.
+///
+/// Headings are matched after stripping leading `#`s, surrounding whitespace,
+/// and an optional trailing `:` (case-insensitively), require at least one
+/// non-empty body line before the next heading, and ignore lines inside
+/// fenced code blocks (` ``` ` or `~~~`).
 pub fn missing_review_sections(report: &str) -> Vec<&'static str> {
+    let mut has_body = [false; REVIEW_REQUIRED_HEADINGS.len()];
+    let mut current: Option<usize> = None;
+    let mut active_fence = None;
+
+    for line in report.lines() {
+        if !step_markdown_fence(&mut active_fence, line) {
+            continue;
+        }
+        if let Some(name) = normalized_heading_name(line) {
+            current = REVIEW_REQUIRED_HEADINGS.iter().position(|heading| {
+                let target = heading.trim_start_matches('#').trim();
+                name.eq_ignore_ascii_case(target)
+            });
+            continue;
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !is_verdict_line(trimmed) {
+            if let Some(idx) = current {
+                has_body[idx] = true;
+            }
+        }
+    }
+
     REVIEW_REQUIRED_HEADINGS
         .iter()
-        .copied()
-        .filter(|heading| !report.lines().any(|line| line.trim() == *heading))
+        .zip(has_body)
+        .filter_map(|(&heading, ok)| (!ok).then_some(heading))
         .collect()
 }
 
@@ -8291,6 +8365,41 @@ mod tests {
             missing_review_sections("## Callers\nok\n## Safety constraints\nok\nVERDICT: APPROVE"),
             vec!["## Frequency claims"]
         );
+        // Normalized heading syntax (`### callers:`, case-insensitive, trailing `:`) counts.
+        assert!(missing_review_sections(
+            "### callers:\nmain -> run (src/lib.rs:1)\n# SAFETY CONSTRAINTS:\nok\n#### frequency claims\n2nd, 10th, 100th ok\nVERDICT: APPROVE"
+        )
+        .is_empty());
+        // Headings with empty bodies (before next heading, unrelated heading, or VERDICT) count as missing.
+        assert_eq!(
+            missing_review_sections(
+                "## Callers\n   \n## Safety constraints\nok\n## Frequency claims\n\nVERDICT: APPROVE"
+            ),
+            vec!["## Callers", "## Frequency claims"]
+        );
+        assert_eq!(
+            missing_review_sections(
+                "## Callers\n\n## Notes\nunrelated body\n## Safety constraints\nok\n## Frequency claims\nok\nVERDICT: APPROVE"
+            ),
+            vec!["## Callers"]
+        );
+        // Pasted template inside ``` or ~~~ fenced code blocks is ignored.
+        let fenced_template = concat!(
+            "```\n",
+            "## Callers\nok\n",
+            "## Safety constraints\nok\n",
+            "## Frequency claims\nok\n",
+            "VERDICT: APPROVE\n",
+            "```\n",
+            "~~~\n",
+            "## Safety constraints\nok\n",
+            "~~~\n",
+            "## Callers\nreal caller\n"
+        );
+        assert_eq!(
+            missing_review_sections(fenced_template),
+            vec!["## Safety constraints", "## Frequency claims"]
+        );
     }
 
     #[tokio::test]
@@ -8315,7 +8424,7 @@ mod tests {
 
         let missing_callers = ReviewOutcome {
             verdict: ReviewVerdict::Approve,
-            comments: "## Safety constraints\nok\n## Frequency claims\nok\nVERDICT: APPROVE".into(),
+            comments: "Mentioned ## Callers inline only.\n## Safety constraints\nok\n## Frequency claims\nok\nVERDICT: APPROVE".into(),
         };
         let complete = ReviewOutcome {
             verdict: ReviewVerdict::Approve,
@@ -8345,7 +8454,13 @@ mod tests {
         assert_eq!(gate1.status, PrGateStatus::ReviseRequested);
         assert_eq!(gate1.reviews.len(), 1);
         assert_eq!(gate1.reviews[0].verdict, ReviewVerdict::Revise);
-        assert!(gate1.reviews[0].comments.contains("## Callers"));
+        assert_eq!(
+            gate1.reviews[0].comments,
+            format!(
+                "Review approval rejected by host: missing required section(s): ## Callers.\n\n{}",
+                missing_callers.comments
+            )
+        );
         assert_eq!(
             *reviewer1.seen_work_lists.lock().unwrap(),
             vec![Some("Job work list: include callers".into())]
@@ -8377,6 +8492,13 @@ mod tests {
         assert_eq!(gate2.status, PrGateStatus::AwaitingHumanApproval);
         assert_eq!(gate2.reviews.len(), 2);
         assert_eq!(gate2.reviews[0].verdict, ReviewVerdict::Revise);
+        assert!(
+            gate2.reviews[0].comments.starts_with(
+                "Review approval rejected by host: missing required section(s): ## Callers.\n\n"
+            ),
+            "{}",
+            gate2.reviews[0].comments
+        );
         assert_eq!(gate2.reviews[1].verdict, ReviewVerdict::Approve);
 
         // 3. Repeated missing `## Callers` hits MAX_REVISE_ROUNDS (2) and escalates.

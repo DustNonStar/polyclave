@@ -27,10 +27,11 @@ pub struct RunReportView {
     pub result_sha: Option<String>,
     pub observed_sha: Option<String>,
     pub report: Option<String>,
+    pub report_present: bool,
     pub report_truncated: bool,
     pub verdict: Option<String>,
     pub missing_sections: Vec<String>,
-    pub valid_review: bool,
+    pub valid_review: Option<bool>,
     pub worker_claim: Option<String>,
 }
 
@@ -216,6 +217,9 @@ impl RepoScope {
         caller_role: &str,
         id: &str,
     ) -> Result<RunReportView> {
+        if !matches!(caller_role, "hub" | "manager") {
+            return Err(Error::Refused("caller role is not allowed".into()));
+        }
         let run = match runs.get(id) {
             Ok(run) => run,
             Err(polyclave_store::Error::NotFound) => {
@@ -230,7 +234,7 @@ impl RepoScope {
                 "run belongs to a different repository".into(),
             ));
         }
-        if caller_role == "hub" && run.hub_session_id != caller_session {
+        if run.hub_session_id != caller_session {
             return Err(Error::Refused(
                 "run belongs to a different hub session".into(),
             ));
@@ -252,17 +256,19 @@ impl RepoScope {
                 .and_then(parse_review_report_verdict)
                 .map(str::to_owned)
         });
+        let report_present = details.report_text.is_some();
         let missing_sections: Vec<String> = match details.report_text.as_deref() {
-            Some(text) => crate::pr_gate::missing_review_sections(text)
+            Some(text) if details.review_only => crate::pr_gate::missing_review_sections(text)
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            None => crate::pr_gate::REVIEW_REQUIRED_HEADINGS
-                .iter()
-                .map(|heading| (*heading).to_owned())
-                .collect(),
+            _ => Vec::new(),
         };
-        let valid_review = missing_sections.is_empty() && verdict.is_some();
+        let valid_review = if details.review_only {
+            Some(report_present && missing_sections.is_empty() && verdict.is_some())
+        } else {
+            None
+        };
         let redact_opt =
             |text: Option<String>| text.map(|t| redact_run_text(&t, &details.turn_tokens));
         let redacted_report = redact_opt(details.report_text);
@@ -292,6 +298,7 @@ impl RepoScope {
             result_sha: run.result_sha,
             observed_sha: run.observed_sha,
             report,
+            report_present,
             report_truncated,
             verdict,
             missing_sections,
@@ -481,7 +488,8 @@ mod tests {
                                ('hub-a2','Hub A2','hub',?3,'p','default','now'),
                                ('hub-b','Hub B','hub',?2,'p','default','now'),
                                ('w-1','W1','worker',?1,'p','default','now'),
-                               ('w-2','W2','worker',?1,'p','default','now')",
+                               ('w-2','W2','worker',?1,'p','default','now'),
+                               ('w-3','W3','worker',?1,'p','default','now')",
                         [&repo_a_str, &repo_b_str, &repo_c_str],
                     )?;
                     db.execute(
@@ -492,6 +500,7 @@ mod tests {
                     db.execute(
                         "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,review_only,status,current_attempt,accepted_attempt_id,result_source,created_at,updated_at)
                          VALUES('r-rev','t-a','hub-a','w-1','req-1',?1,'codex','review only','/m','main','base',1,'done',1,1,'agent','now','now'),
+                               ('r-rev-empty','t-a','hub-a','w-3','req-3',?1,'codex','review only','/m','main','base',1,'interrupted',0,NULL,NULL,'now','now'),
                                ('r-blk','t-a','hub-a','w-2','req-2',?1,'codex','do work','/m','main','base',0,'needs_review',1,NULL,NULL,'now','now')",
                         [&repo_a_str],
                     )?;
@@ -538,6 +547,28 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("different hub session"));
+        assert!(scope_a
+            .get_run(&runs, "mgr-other", "manager", "r-rev")
+            .unwrap_err()
+            .to_string()
+            .contains("different hub session"));
+        for bad_role in ["worker", "admin", ""] {
+            assert!(
+                scope_a
+                    .get_run(&runs, "hub-a", bad_role, "r-rev")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("caller role is not allowed"),
+                "{bad_role}"
+            );
+        }
+        assert_eq!(
+            scope_a
+                .get_run(&runs, "hub-a", "manager", "r-rev")
+                .unwrap()
+                .run_id,
+            "r-rev"
+        );
 
         // Owning Hub sees bounded, redacted report and full verdict.
         let view = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
@@ -586,7 +617,10 @@ mod tests {
         assert!(!blocked.contains("secret-blk"), "{blocked}");
         assert!(blocked.contains("Bearer [redacted]"), "{blocked}");
 
-        // A3 review completeness checks: missing sections & missing verdict are flagged.
+        // A3 review completeness checks: missing sections & missing verdict are flagged,
+        // while Runs with no report report `report_present: false`, `missing_sections: []`,
+        // and `valid_review: Some(false)` only for review-only Runs (`None` for normal Runs).
+        assert!(view.report_present);
         assert_eq!(
             view.missing_sections,
             vec![
@@ -595,17 +629,19 @@ mod tests {
                 "## Frequency claims".to_owned(),
             ]
         );
-        assert!(!view.valid_review);
-        assert!(!clean.valid_review);
-        assert_eq!(
-            blk.missing_sections,
-            vec![
-                "## Callers".to_owned(),
-                "## Safety constraints".to_owned(),
-                "## Frequency claims".to_owned(),
-            ]
-        );
-        assert!(!blk.valid_review);
+        assert_eq!(view.valid_review, Some(false));
+        assert_eq!(clean.valid_review, Some(false));
+        assert!(!blk.report_present);
+        assert!(blk.missing_sections.is_empty());
+        assert_eq!(blk.valid_review, None);
+
+        let empty_rev = scope_a
+            .get_run(&runs, "hub-a", "hub", "r-rev-empty")
+            .unwrap();
+        assert!(!empty_rev.report_present);
+        assert_eq!(empty_rev.report, None);
+        assert!(empty_rev.missing_sections.is_empty());
+        assert_eq!(empty_rev.valid_review, Some(false));
 
         // Missing one section (`## Callers`) sets missing_sections and valid_review=false.
         let missing_one =
@@ -624,7 +660,7 @@ mod tests {
             one_missing_view.missing_sections,
             vec!["## Callers".to_owned()]
         );
-        assert!(!one_missing_view.valid_review);
+        assert_eq!(one_missing_view.valid_review, Some(false));
 
         // Complete sections without a valid VERDICT line -> missing_sections empty, valid_review=false.
         let missing_verdict =
@@ -641,7 +677,7 @@ mod tests {
         let no_verdict_view = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
         assert!(no_verdict_view.missing_sections.is_empty());
         assert_eq!(no_verdict_view.verdict, None);
-        assert!(!no_verdict_view.valid_review);
+        assert_eq!(no_verdict_view.valid_review, Some(false));
 
         // Truncated complete report evaluates missing_sections on the full report before truncation.
         let long_complete = format!(
@@ -658,9 +694,10 @@ mod tests {
             })
             .unwrap();
         let complete_view = scope_a.get_run(&runs, "hub-a", "hub", "r-rev").unwrap();
+        assert!(complete_view.report_present);
         assert!(complete_view.report_truncated);
         assert!(complete_view.missing_sections.is_empty());
         assert_eq!(complete_view.verdict.as_deref(), Some("APPROVE WITH NITS"));
-        assert!(complete_view.valid_review);
+        assert_eq!(complete_view.valid_review, Some(true));
     }
 }
