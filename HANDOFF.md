@@ -626,35 +626,45 @@ Commits:
 - `c10b997` `fix(store): tolerate malformed message metadata when requeuing`
 - `1cfff28` `test(hub): wait for driver drain in claim_error_preserves_a_concurrent_kick`
 - `15a0c34` `test(hub): run the SCM-woken hubs on a working provider`
-- `(this commit)` `docs(handoff): rewrite ci-flake report`
+- `2b9e741` `docs(handoff): rewrite ci-flake report`
+- `f77fc4c` `fix(store): fail on malformed metadata and roll back the requeue`
+- `dfeb419` `test(hub): prove each SCM-woken hub actually replies`
+- `(this commit)` `docs(handoff): finish the ci-flake report`
 
 Mechanism and fixes:
 - **Original flake mechanism:** `scm_events_route_to_the_owning_hub_and_wake_it` ran both Hubs on `test_hub`'s unconfigured `api` profile. Each Hub claimed the observation (`turn_id` set) -> `ApiHubProvider::from_registered` returned `Error::Profile` -> `never_started` -> `end_without_reply` requeued the observation (`turn_id` back to `NULL`) -> `Hub::drain` paused (returned `false`) and nothing claimed it again. The test passed only if its polling caught the short window between claim and requeue; `hub-a` is checked first and usually caught it, `hub-b` later and often missed it — matching `"hub-b was not woken"` on slower macOS runners.
-- **Claim retry & `never_started` requeue:** `Hub::kick` and `Hub::drain` preserve concurrent kicks across `Store::hub_claim` errors and log the session and error kind; the SCM wake timeout diagnostics print messages, turns, and driver registration. After `claim_fault` triggered a retry, `Hub::process` hit the same `ApiHubProvider::from_registered` -> `Error::Profile` -> `never_started` -> `Hub::finish_error` -> `Store::hub_end_without_reply` path, where `end_without_reply` in `crates/polyclave-store/src/hub.rs` also requeued the `hub_error` row. `end_without_reply` now excludes `hub_error` rows on `never_started` / `dispatch_closed` and guards `json_extract(metadata_json, '$.kind')` with `metadata_json IS NOT NULL AND json_valid(metadata_json)` via `CASE` (with `hub::row` tolerating malformed `metadata_json`). `Hub` adds a `#[cfg(test)]` `set_test_provider` seam so `claim_error_preserves_a_concurrent_kick` and `scm_events_route_to_the_owning_hub_and_wake_it` run on `StaticHubProvider`. `claim_error_preserves_a_concurrent_kick` arms `hub.lifecycle.drained.notified()` before releasing the fault barrier, waits within 10 s, and asserts both `turn_id.is_some()` and driver unregistration from `hub.lifecycle.sessions`.
+- **Claim retry & `never_started` requeue:** `Hub::kick` and `Hub::drain` preserve concurrent kicks across `Store::hub_claim` errors and log the session and error kind; the SCM wake timeout diagnostics print messages, turns, and driver registration. After `claim_fault` triggered a retry, `Hub::process` hit the same `ApiHubProvider::from_registered` -> `Error::Profile` -> `never_started` -> `Hub::finish_error` -> `Store::hub_end_without_reply` path, where `end_without_reply` in `crates/polyclave-store/src/hub.rs` also requeued the `hub_error` row. `end_without_reply` now excludes `hub_error` rows on `never_started` / `dispatch_closed` and guards `json_extract(metadata_json, '$.kind')` with `metadata_json IS NOT NULL AND json_valid(metadata_json)` via `CASE`. `Hub` adds a `#[cfg(test)]` `set_test_provider` seam so `claim_error_preserves_a_concurrent_kick` and `scm_events_route_to_the_owning_hub_and_wake_it` run on `StaticHubProvider`. `claim_error_preserves_a_concurrent_kick` arms `hub.lifecycle.drained.notified()` before releasing the fault barrier, waits within 10 s, and asserts both `turn_id.is_some()` and driver unregistration from `hub.lifecycle.sessions`. `scm_events_route_to_the_owning_hub_and_wake_it` also waits within the same 10 s deadline (without sleeps) until each owning Hub has an `agent` `"ok"` reply and asserts it.
+- **Safety:** `hub::row()` is strict; a malformed `metadata_json` on a turn's input makes `hub_end_without_reply` fail and roll back the transaction, so no input is half-requeued or silently reclassified.
 - **Async tool path offloading (`bins/polyclaved/src/hub_api/tools.rs`, line numbers at `7546588`):**
   - `"list_branches" | "branch_commits" | "read_branch_file" | "branch_ci_runs"` moved into `blocking` via `Hub::read_local_branch_data`: `RepoScope::from_registered` (`:69`), `polyclave_hub::local_git::read` (`:72` and `:159`), `Store::read` (`:89` and `:177`), `polyclave_hub::local_git::read_mirror` (`:98`), and `origin_snapshot` (`:140`).
   - `"start_council"` moved into its `blocking` closure via `validate_caller_repo_scope`: `RepoScope::from_registered` (`:204`) and `scope.matches_requested` (`:210`).
   - `"run_pr_gate"` moved into its `blocking` closure via `validate_caller_repo_scope` and `Hub::prepare_pr_gate_run`: `RepoScope::from_registered` (`:266`) and `scope.matches_requested` (`:272`).
 
 Tests:
-- Host results (merge reviewer at `0f24969`): **644 passed, 0 failed** (host and macOS CI runs for `c10b997..HEAD` are pending).
-- Sandbox results (at `15a0c34`):
+- Host results at `2b9e741`: **645 passed, 0 failed**; both hub tests (`claim_error_preserves_a_concurrent_kick` and `scm_events_route_to_the_owning_hub_and_wake_it`) passed 8/8 on repeat. Final-head host results (`f77fc4c..HEAD`) are pending with the merge reviewer.
+- Sandbox results (at `dfeb419`, final code head):
   - `cargo fmt --all -- --check`: passed.
   - `cargo clippy --locked --offline --workspace --all-targets -- -D warnings`: passed.
-  - `cargo test --locked --offline -p polyclave-store`: 13 unit + 63 integration passed, 0 failed (includes `hub::turn_end_tests::never_started_requeues_inputs_but_keeps_hub_error_attached_to_turn` and `hub::turn_end_tests::never_started_requeues_row_with_malformed_metadata`).
+  - `cargo test --locked --offline -p polyclave-store`: 13 unit + 63 integration passed, 0 failed (includes `hub::turn_end_tests::never_started_requeues_inputs_but_keeps_hub_error_attached_to_turn` and `hub::turn_end_tests::never_started_with_malformed_metadata_fails_without_partial_requeue`).
   - Skipped in sandbox: `test_hub` runtime tests (`claim_error_preserves_a_concurrent_kick`, `scm_events_route_to_the_owning_hub_and_wake_it`, blocked by `"boot identity unavailable"`), nested `sandbox-exec` adapter tests, and loopback-bind tests.
-- Authorized existing-test change: `scm_events_route_to_the_owning_hub_and_wake_it` (`bins/polyclaved/src/hub_api/tests.rs`) installs `StaticHubProvider` via `hub.set_test_provider(...)` before `poll_once` and accepts the `agent` `"ok"` reply alongside the `host` observation.
+- Authorizations:
+  - Installing `StaticHubProvider` in `scm_events_route_to_the_owning_hub_and_wake_it` (`bins/polyclaved/src/hub_api/tests.rs`) before `poll_once` and accepting the `agent` `"ok"` reply alongside the `host` observation: authorized by the merge reviewer (`ci-flake`, 2026-12-07).
+  - Waiting for and asserting each owning Hub's `agent` `"ok"` reply in `scm_events_route_to_the_owning_hub_and_wake_it`: authorized by the merge reviewer (review `rcc9f19d2` finding 3).
+  - Keeping `hub::row()` strict so malformed `metadata_json` makes `hub_end_without_reply` fail and roll back: authorized by the merge reviewer (strict-metadata rollback decision, 2026-12-07).
 
 Hand check: none.
 
 Issues:
 - Commit `7546588` has no `Co-authored-by` trailer; history is not rewritten.
-- Commits `681c8b9`, `03b97e8`, `0f24969`, `c10b997`, `1cfff28`, `15a0c34`, and the final handoff commit note Gemini in the commit body rather than a trailer (decision 38).
+- Commits `681c8b9`, `03b97e8`, `0f24969`, `c10b997`, `1cfff28`, `15a0c34`, `2b9e741`, `f77fc4c`, `dfeb419`, and the final handoff commit note Gemini in the commit body rather than a trailer (decision 38).
 
 Cleanup: none (no host, fake CLI, or browser was started).
 
 Privacy scan: `privacy-scan: clean (2a4668e..HEAD)` (run against `2a4668e`, the pre-`ci-flake` base, because `origin/main` is not present in the isolated worktree).
 
 Not done:
+- Pre-existing bare `json_extract` on message metadata in `Hub::finish_error` (`bins/polyclaved/src/hub_api.rs`) and in `hub_local_usage` (`crates/polyclave-store/src/hub.rs`), from `4ee7a72`, not this job; listed for the audit.
+- Only the store unit test covers `c10b997`; no end-to-end `never_started` test.
+- A corrupt-metadata row blocks its turn's requeue until the row is repaired.
 - One `eprintln!` per claim error with no rate limit; acceptable because retries only happen when kicked.
-- Host workspace verification of `c10b997..HEAD` (`claim_error_preserves_a_concurrent_kick`, `scm_events_route_to_the_owning_hub_and_wake_it`) and macOS CI proof remain pending — the flake is **not proven fixed**.
+- Final-head host workspace verification (`f77fc4c..HEAD`) and macOS CI proof remain pending — the flake is **not proven fixed**.
