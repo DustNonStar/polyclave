@@ -242,13 +242,13 @@ pub(crate) fn lead_tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "required": ["run_id"],
+                "additionalProperties": false,
                 "properties": {
                     "run_id": { "type": "string" },
                     "hub_session_id": { "type": "string" },
                     "repo_slug": { "type": "string" },
                     "branch": { "type": "string" },
                     "job_branch": { "type": "string" },
-                    "base_branch": { "type": "string" },
                     "work_list": { "type": "string" },
                     "review_mode": {
                         "type": "string",
@@ -259,6 +259,7 @@ pub(crate) fn lead_tool_list() -> Value {
                         "items": {
                             "type": "object",
                             "required": ["vendor", "model"],
+                            "additionalProperties": false,
                             "properties": {
                                 "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh"] },
                                 "model": { "type": "string" },
@@ -455,6 +456,24 @@ fn tool_open_pr_gate(
     args: &Value,
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| "open_pr_gate arguments must be an object".to_owned())?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "run_id"
+                | "hub_session_id"
+                | "repo_slug"
+                | "branch"
+                | "job_branch"
+                | "work_list"
+                | "review_mode"
+                | "reviewers"
+        ) {
+            return Err(format!("unknown argument for open_pr_gate: {key}"));
+        }
+    }
     let run_id = required_id(args, "run_id")?;
     let mut body = serde_json::Map::new();
     if let Some(sid) = optional_id(args, "hub_session_id")? {
@@ -469,9 +488,6 @@ fn tool_open_pr_gate(
     if let Some(job_branch) = optional_non_empty_str(args, "job_branch")? {
         body.insert("job_branch".to_owned(), json!(job_branch));
     }
-    if let Some(base_branch) = optional_non_empty_str(args, "base_branch")? {
-        body.insert("base_branch".to_owned(), json!(base_branch));
-    }
     if let Some(work_list) = optional_non_empty_str(args, "work_list")? {
         body.insert("work_list".to_owned(), json!(work_list));
     }
@@ -484,8 +500,13 @@ fn tool_open_pr_gate(
             .ok_or_else(|| "reviewers must be an array of reviewer objects".to_owned())?;
         let mut normalized = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
-            if !item.is_object() {
+            let Some(rev_obj) = item.as_object() else {
                 return Err(format!("reviewers[{i}] must be an object"));
+            };
+            for key in rev_obj.keys() {
+                if !matches!(key.as_str(), "vendor" | "model" | "reasoning_effort") {
+                    return Err(format!("unknown argument for reviewers[{i}]: {key}"));
+                }
             }
             let vendor = required_enum(item, "vendor", ALLOWED_VENDORS)
                 .map_err(|e| format!("reviewers[{i}].{e}"))?;

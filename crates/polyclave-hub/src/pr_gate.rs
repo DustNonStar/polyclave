@@ -806,20 +806,115 @@ pub trait HostCheckRunner: Send + Sync {
     ) -> BoxFuture<'a, Result<HostCheckOutcome>>;
 }
 
+type CheckFreeSpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+
 pub struct RealHostCheckRunner {
     commands: Vec<HostCheckCommand>,
+    cargo_target_dir: Option<PathBuf>,
+    project_checkout: Option<PathBuf>,
+    free_space_guard: Option<(Store, Arc<CheckFreeSpaceProbe>)>,
 }
 
 impl RealHostCheckRunner {
     pub fn ci_aligned() -> Self {
         Self {
             commands: ci_aligned_host_checks(),
+            cargo_target_dir: None,
+            project_checkout: None,
+            free_space_guard: None,
         }
     }
 
     pub fn with_commands(commands: Vec<HostCheckCommand>) -> Self {
-        Self { commands }
+        Self {
+            commands,
+            cargo_target_dir: None,
+            project_checkout: None,
+            free_space_guard: None,
+        }
     }
+
+    pub fn with_cargo_target_dir(mut self, dir: PathBuf) -> Self {
+        self.cargo_target_dir = Some(dir);
+        self
+    }
+
+    pub fn with_project_checkout(mut self, dir: PathBuf) -> Self {
+        self.project_checkout = Some(dir);
+        self
+    }
+
+    pub fn with_free_space_guard(
+        mut self,
+        store: Store,
+        probe: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.free_space_guard = Some((store, Arc::new(probe)));
+        self
+    }
+}
+
+fn prepare_ui_node_modules(
+    wt: &Path,
+    checkout: Option<&Path>,
+) -> std::result::Result<(), &'static str> {
+    let Some(checkout) = checkout else {
+        return Err("node_modules missing or stale");
+    };
+    let checkout_ui = checkout.join("apps/polyclave-app/ui");
+    let checkout_nm = checkout_ui.join("node_modules");
+    let checkout_lock = checkout_ui.join("package-lock.json");
+    let wt_ui = wt.join("apps/polyclave-app/ui");
+    let wt_lock = wt_ui.join("package-lock.json");
+    let wt_nm = wt_ui.join("node_modules");
+
+    if !std::fs::metadata(&checkout_nm).is_ok_and(|m| m.is_dir()) {
+        return Err("node_modules missing or stale");
+    }
+    let Ok(checkout_lock_bytes) = std::fs::read(&checkout_lock) else {
+        return Err("node_modules missing or stale");
+    };
+    let Ok(wt_lock_bytes) = std::fs::read(&wt_lock) else {
+        return Err("node_modules missing or stale");
+    };
+    if checkout_lock_bytes != wt_lock_bytes {
+        return Err("node_modules missing or stale");
+    }
+    let Ok(canonical_nm) = polyclave_os::canonical_real_path(&checkout_nm) else {
+        return Err("node_modules missing or stale");
+    };
+    match std::fs::symlink_metadata(&wt_nm) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if polyclave_os::canonical_real_path(&wt_nm).ok().as_ref() == Some(&canonical_nm) {
+                return Ok(());
+            }
+            let _ = remove_symlink_entry(&wt_nm, &meta);
+        }
+        Ok(_) => return Err("node_modules missing or stale"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("node_modules missing or stale"),
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(&canonical_nm, &wt_nm).is_err() {
+        return Err("node_modules missing or stale");
+    }
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_dir(&canonical_nm, &wt_nm).is_err() {
+        return Err("node_modules missing or stale");
+    }
+    Ok(())
+}
+
+fn remove_symlink_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if meta.file_type().is_symlink_dir() {
+            return std::fs::remove_dir(path);
+        }
+    }
+    let _ = meta;
+    std::fs::remove_file(path)
 }
 
 fn check_command_allowed_env(cmd: &mut Command) {
@@ -868,6 +963,7 @@ fn check_command_allowed_env(cmd: &mut Command) {
     }
     cmd.env("CARGO_NET_OFFLINE", "true")
         .env("npm_config_offline", "true")
+        .env("npm_config_update_notifier", "false")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -903,6 +999,9 @@ impl HostCheckRunner for RealHostCheckRunner {
         let wt = worktree_path.to_path_buf();
         let base_sha = base_sha.to_owned();
         let cmd_spec = cmd.clone();
+        let cargo_target_dir = self.cargo_target_dir.clone();
+        let project_checkout = self.project_checkout.clone();
+        let free_space_guard = self.free_space_guard.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let display = cmd_spec.display_command();
@@ -910,6 +1009,48 @@ impl HostCheckRunner for RealHostCheckRunner {
                     Some(rel) => wt.join(rel),
                     None => wt.clone(),
                 };
+                if cmd_spec.program == "cargo" {
+                    if let (Some((store, probe)), Some(ref target_dir)) =
+                        (&free_space_guard, &cargo_target_dir)
+                    {
+                        let threshold = polyclave_core::runs::read_min_free_bytes(store)
+                            .unwrap_or(polyclave_core::runner::DEFAULT_MIN_FREE_BYTES);
+                        let check_path = polyclave_core::worktree::existing_ancestor(target_dir);
+                        match probe(check_path) {
+                            Ok(free) if free < threshold => {
+                                return Ok(HostCheckOutcome {
+                                    command: display,
+                                    exit_status: -1,
+                                    output: format!(
+                                        "cache volume has {free} free bytes; host checks require {threshold} bytes"
+                                    ),
+                                    passed: false,
+                                });
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                return Ok(HostCheckOutcome {
+                                    command: display,
+                                    exit_status: -1,
+                                    output: format!(
+                                        "cannot determine cache volume free space: {err}"
+                                    ),
+                                    passed: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                if cmd_spec.workdir_rel.as_deref() == Some("apps/polyclave-app/ui") {
+                    if let Err(reason) = prepare_ui_node_modules(&wt, project_checkout.as_deref()) {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: reason.to_owned(),
+                            passed: false,
+                        });
+                    }
+                }
                 let executable = if cmd_spec.program.contains('/') {
                     wt.join(&cmd_spec.program)
                 } else {
@@ -927,6 +1068,17 @@ impl HostCheckRunner for RealHostCheckRunner {
                 };
                 let mut child = Command::new(executable);
                 check_command_allowed_env(&mut child);
+                if let Some(ref target_dir) = cargo_target_dir {
+                    if let Err(err) = std::fs::create_dir_all(target_dir) {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: format!("failed to prepare shared Cargo target dir: {err}"),
+                            passed: false,
+                        });
+                    }
+                    child.env("CARGO_TARGET_DIR", target_dir);
+                }
                 child
                     .stdin(Stdio::null())
                     .current_dir(&workdir)
@@ -1347,6 +1499,7 @@ pub struct RunPrGateRequest {
     pub run_id: String,
     pub hub_session_id: Option<String>,
     pub repo_cwd: Option<PathBuf>,
+    pub cargo_target_dir: Option<PathBuf>,
     pub mirror_path: PathBuf,
     pub repo_slug: String,
     pub branch: String,
@@ -1721,18 +1874,7 @@ pub fn repository_high_risk_reason(
     Ok(host_high_risk_reason(paths))
 }
 
-/// Admits a PR gate synchronously: checks global pause, heterogeneous reviewer
-/// selection, non-empty diff range, and creates the `pending` PR gate row
-/// (enforcing I1: at most one active/armed gate per Run).
-pub fn admit_pr_gate(
-    store: &Store,
-    req: &RunPrGateRequest,
-) -> Result<(PrGateDto, Vec<ReviewerSpec>)> {
-    if req.scm_policy != ScmPolicy::LocalOnly && store.pause_state().map_err(map_store_err)?.paused
-    {
-        return Err(Error::Policy);
-    }
-
+fn select_reviewers_for_gate(store: &Store, req: &RunPrGateRequest) -> Result<Vec<ReviewerSpec>> {
     let (author_cli, author_model, _) = lookup_author_launch(store, &req.run_id)?;
     let author_vendor = model_vendor(author_cli, author_model.as_deref().unwrap_or("default"));
     let is_high_risk = req.is_high_risk
@@ -1747,64 +1889,85 @@ pub fn admit_pr_gate(
     if req.kind == PrGateKind::JobBranch && mode == ReviewMode::Off {
         return Err(Error::Policy);
     }
-    let selected_reviewers: Vec<ReviewerSpec> = if mode == ReviewMode::Off {
-        Vec::new()
-    } else {
-        let mut configured: Vec<ReviewerSpec> = req
-            .reviewers
-            .iter()
-            .cloned()
-            .map(|mut spec| {
-                spec.model = normalize_reviewer_model(&spec.model);
-                spec
-            })
-            .collect();
-        if configured.is_empty() {
-            if let Some(preset) = store
-                .get_role_presets()
-                .map_err(map_store_err)?
-                .into_iter()
-                .find(|p| p.role == AgentRole::Reviewer)
-            {
-                configured.push(ReviewerSpec {
-                    vendor: preset.vendor,
-                    model: normalize_reviewer_model(preset.model.as_deref().unwrap_or("default")),
-                    reasoning_effort: preset.reasoning_effort,
-                });
-            }
-        }
-        if configured.is_empty() {
-            return Err(Error::Policy);
-        }
-        let refused: Vec<String> = configured
-            .iter()
-            .filter(|r| !is_distinct_reviewer(r, author_vendor))
-            .map(|r| format!("{:?}", model_vendor(r.vendor, &r.model)))
-            .collect();
-        let selected: Vec<ReviewerSpec> = match mode {
-            ReviewMode::DailyHeterogeneous => {
-                let distinct: Vec<ReviewerSpec> = configured
-                    .iter()
-                    .filter(|r| is_distinct_reviewer(r, author_vendor))
-                    .cloned()
-                    .collect();
-                distinct
-                    .into_iter()
-                    .take(if is_high_risk { 2 } else { 1 })
-                    .collect()
-            }
-            _ => configured,
-        };
-        if selected
-            .iter()
-            .filter(|r| is_distinct_reviewer(r, author_vendor))
-            .count()
-            < if is_high_risk { 2 } else { 1 }
+    if mode == ReviewMode::Off {
+        return Ok(Vec::new());
+    }
+    let mut configured: Vec<ReviewerSpec> = req
+        .reviewers
+        .iter()
+        .cloned()
+        .map(|mut spec| {
+            spec.model = normalize_reviewer_model(&spec.model);
+            spec
+        })
+        .collect();
+    if configured.is_empty() {
+        if let Some(preset) = store
+            .get_role_presets()
+            .map_err(map_store_err)?
+            .into_iter()
+            .find(|p| p.role == AgentRole::Reviewer)
         {
-            return Err(Error::ReviewerVendor(format!("author model vendor: {author_vendor:?}; refused reviewer model vendors: {}; insufficient heterogeneous reviewer seats", if refused.is_empty() { "none".to_owned() } else { refused.join(", ") })));
+            configured.push(ReviewerSpec {
+                vendor: preset.vendor,
+                model: normalize_reviewer_model(preset.model.as_deref().unwrap_or("default")),
+                reasoning_effort: preset.reasoning_effort,
+            });
         }
-        selected
+    }
+    if configured.is_empty() {
+        return Err(Error::Policy);
+    }
+    let refused: Vec<String> = configured
+        .iter()
+        .filter(|r| !is_distinct_reviewer(r, author_vendor))
+        .map(|r| format!("{:?}", model_vendor(r.vendor, &r.model)))
+        .collect();
+    let selected: Vec<ReviewerSpec> = match mode {
+        ReviewMode::DailyHeterogeneous => {
+            let distinct: Vec<ReviewerSpec> = configured
+                .iter()
+                .filter(|r| is_distinct_reviewer(r, author_vendor))
+                .cloned()
+                .collect();
+            distinct
+                .into_iter()
+                .take(if is_high_risk { 2 } else { 1 })
+                .collect()
+        }
+        _ => configured,
     };
+    if selected
+        .iter()
+        .filter(|r| is_distinct_reviewer(r, author_vendor))
+        .count()
+        < if is_high_risk { 2 } else { 1 }
+    {
+        return Err(Error::ReviewerVendor(format!(
+            "author model vendor: {author_vendor:?}; refused reviewer model vendors: {}; insufficient heterogeneous reviewer seats",
+            if refused.is_empty() {
+                "none".to_owned()
+            } else {
+                refused.join(", ")
+            }
+        )));
+    }
+    Ok(selected)
+}
+
+/// Admits a PR gate synchronously: checks global pause, heterogeneous reviewer
+/// selection, non-empty diff range, and creates the `pending` PR gate row
+/// (enforcing I1: at most one active/armed gate per Run).
+pub fn admit_pr_gate(
+    store: &Store,
+    req: &RunPrGateRequest,
+) -> Result<(PrGateDto, Vec<ReviewerSpec>)> {
+    if req.scm_policy != ScmPolicy::LocalOnly && store.pause_state().map_err(map_store_err)?.paused
+    {
+        return Err(Error::Policy);
+    }
+    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    let selected_reviewers = select_reviewers_for_gate(store, req)?;
 
     // The reviewed range must exist: a Run whose verified head is its own base
     // has nothing for a reviewer to read, and a PR for it would still show
@@ -1871,17 +2034,17 @@ pub fn admit_pr_gate(
     Ok((gate, selected_reviewers))
 }
 
-/// Escalates any PR gate left in `pending`, `reviewing`, or `revise_requested`
-/// (and `awaiting_checks` for in-process job-branch gates) when the daemon
-/// restarts so it does not stay wedged.
+/// Escalates any per-Run PR gate left in `pending`, `reviewing`, or `revise_requested`
+/// when the daemon restarts so it does not stay wedged. Job-branch gates have
+/// pushed nothing and are resumed via [`recover_and_resume_job_branch_gate`].
 pub fn recover_stalled_pr_gates(store: &Store) -> Result<usize> {
     let mut recovered = 0usize;
     for gate in store.list_pr_gates().map_err(map_store_err)? {
-        let stalled = matches!(
-            gate.status,
-            PrGateStatus::Pending | PrGateStatus::Reviewing | PrGateStatus::ReviseRequested
-        ) || (gate.kind == PrGateKind::JobBranch
-            && gate.status == PrGateStatus::AwaitingChecks);
+        let stalled = gate.kind == PrGateKind::PerRun
+            && matches!(
+                gate.status,
+                PrGateStatus::Pending | PrGateStatus::Reviewing | PrGateStatus::ReviseRequested
+            );
         if stalled {
             let owner = gate_owner(store, &gate.run_id);
             let _ = store.set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
@@ -1899,6 +2062,28 @@ pub fn recover_stalled_pr_gates(store: &Store) -> Result<usize> {
         }
     }
     Ok(recovered)
+}
+
+/// Resumes a job-branch PR gate left in `pending`, `reviewing`, `revise_requested`,
+/// or `awaiting_checks` after a daemon restart.
+pub async fn recover_and_resume_job_branch_gate(
+    deps: &PrGateDeps,
+    gate: PrGateDto,
+    req: RunPrGateRequest,
+) -> Result<PrGateDto> {
+    if gate.kind != PrGateKind::JobBranch
+        || !matches!(
+            gate.status,
+            PrGateStatus::Pending
+                | PrGateStatus::Reviewing
+                | PrGateStatus::ReviseRequested
+                | PrGateStatus::AwaitingChecks
+        )
+    {
+        return Ok(gate);
+    }
+    let selected_reviewers = select_reviewers_for_gate(&deps.store, &req)?;
+    execute_job_branch_gate(deps, gate, req, selected_reviewers).await
 }
 
 /// Runs the full PR gate lifecycle for a completed run.
@@ -2917,112 +3102,138 @@ async fn execute_job_branch_gate(
         }
     }
 
-    let mut current_head = req.head_sha.clone();
-    let scope = check_touched_paths(
-        &req.mirror_path,
-        &req.base_sha,
-        &current_head,
-        &req.touched_paths,
-    )
-    .map_err(map_git_err)?;
-    if !scope.allowed {
-        gate = deps
-            .store
-            .record_scope_violations(&gate.id, scope.violations.clone())
-            .map_err(map_store_err)?;
+    let mut current_head = gate.head_sha.clone();
+    let resuming_awaiting_checks = gate.status == PrGateStatus::AwaitingChecks;
 
-        let bounced = if let Some(ref exec) = deps.worker_revise {
-            match exec.bounce_scope_violation(&gate, &scope.violations).await {
-                Ok(sha) => sha,
-                Err(_) => {
-                    return escalate(
-                        deps,
-                        &gate.id,
-                        notice_hub.as_deref(),
-                        "bounce_unverified",
-                        "the scope-bounce Worker turn produced no R1-verified result",
-                    );
-                }
-            }
-        } else {
-            return escalate_job_branch_with_detail(
+    if !resuming_awaiting_checks && mode != ReviewMode::Off {
+        let unavailable: Vec<String> = selected_reviewers
+            .iter()
+            .filter(|spec| deps.reviewer.check_available(spec).is_err())
+            .map(|spec| format!("{}/{}", vendor_slug(spec.vendor), spec.model))
+            .collect();
+        if !unavailable.is_empty() {
+            return escalate(
                 deps,
                 &gate.id,
                 notice_hub.as_deref(),
-                "scope_escalated",
+                "reviewer_unavailable",
                 &format!(
-                    "PR gate {} escalated due to touched_paths violation: {}",
-                    gate.id,
-                    scope.violations.join(", ")
-                ),
-            );
-        };
-
-        if verify_strict_fast_forward(&req.mirror_path, &current_head, &bounced).is_err() {
-            return escalate_job_branch_with_detail(
-                deps,
-                &gate.id,
-                notice_hub.as_deref(),
-                "bounce_not_fast_forward",
-                &format!(
-                    "the scope-bounce Worker submitted {bounced}, which is not a fast-forward from {current_head} on {}",
-                    gate.branch
+                    "no provider resolves for reviewer(s) {}; nothing was pushed",
+                    unavailable.join(", ")
                 ),
             );
         }
-        let scope2 = check_touched_paths(
+    }
+
+    if gate.status == PrGateStatus::Pending {
+        let scope = check_touched_paths(
             &req.mirror_path,
             &req.base_sha,
-            &bounced,
+            &current_head,
             &req.touched_paths,
         )
         .map_err(map_git_err)?;
-        if !scope2.allowed {
-            let _ = deps
+        if !scope.allowed {
+            gate = deps
                 .store
-                .record_scope_violations(&gate.id, scope2.violations.clone())
+                .record_scope_violations(&gate.id, scope.violations.clone())
                 .map_err(map_store_err)?;
-            return escalate_job_branch_with_detail(
-                deps,
-                &gate.id,
-                notice_hub.as_deref(),
-                "scope_escalated_2nd",
-                &format!(
-                    "PR gate {} escalated on 2nd touched_paths violation: {}",
-                    gate.id,
-                    scope2.violations.join(", ")
-                ),
-            );
-        }
-        if let Some(repo_cwd) = req.repo_cwd.as_deref() {
-            if let Err(err) = polyclave_core::mirror::MirrorManager::fast_forward_job_branch_in_repo(
-                repo_cwd,
-                &req.mirror_path,
-                &gate.branch,
-                &current_head,
-                &bounced,
-            ) {
+
+            let bounced = if let Some(ref exec) = deps.worker_revise {
+                match exec.bounce_scope_violation(&gate, &scope.violations).await {
+                    Ok(sha) => sha,
+                    Err(_) => {
+                        return escalate(
+                            deps,
+                            &gate.id,
+                            notice_hub.as_deref(),
+                            "bounce_unverified",
+                            "the scope-bounce Worker turn produced no R1-verified result",
+                        );
+                    }
+                }
+            } else {
                 return escalate_job_branch_with_detail(
                     deps,
                     &gate.id,
                     notice_hub.as_deref(),
-                    "bounce_fast_forward_refused",
-                    &format!("could not fast-forward {} to {bounced}: {err}", gate.branch),
+                    "scope_escalated",
+                    &format!(
+                        "PR gate {} escalated due to touched_paths violation: {}",
+                        gate.id,
+                        scope.violations.join(", ")
+                    ),
+                );
+            };
+
+            if verify_strict_fast_forward(&req.mirror_path, &current_head, &bounced).is_err() {
+                return escalate_job_branch_with_detail(
+                    deps,
+                    &gate.id,
+                    notice_hub.as_deref(),
+                    "bounce_not_fast_forward",
+                    &format!(
+                        "the scope-bounce Worker submitted {bounced}, which is not a fast-forward from {current_head} on {}",
+                        gate.branch
+                    ),
                 );
             }
+            let scope2 = check_touched_paths(
+                &req.mirror_path,
+                &req.base_sha,
+                &bounced,
+                &req.touched_paths,
+            )
+            .map_err(map_git_err)?;
+            if !scope2.allowed {
+                let _ = deps
+                    .store
+                    .record_scope_violations(&gate.id, scope2.violations.clone())
+                    .map_err(map_store_err)?;
+                return escalate_job_branch_with_detail(
+                    deps,
+                    &gate.id,
+                    notice_hub.as_deref(),
+                    "scope_escalated_2nd",
+                    &format!(
+                        "PR gate {} escalated on 2nd touched_paths violation: {}",
+                        gate.id,
+                        scope2.violations.join(", ")
+                    ),
+                );
+            }
+            if let Some(repo_cwd) = req.repo_cwd.as_deref() {
+                if let Err(err) =
+                    polyclave_core::mirror::MirrorManager::fast_forward_job_branch_in_repo(
+                        repo_cwd,
+                        &req.mirror_path,
+                        &gate.branch,
+                        &current_head,
+                        &bounced,
+                    )
+                {
+                    return escalate_job_branch_with_detail(
+                        deps,
+                        &gate.id,
+                        notice_hub.as_deref(),
+                        "bounce_fast_forward_refused",
+                        &format!("could not fast-forward {} to {bounced}: {err}", gate.branch),
+                    );
+                }
+            }
+            current_head = bounced;
+            gate = deps
+                .store
+                .set_pr_head(&gate.id, &current_head)
+                .map_err(map_store_err)?;
+            gate = deps
+                .store
+                .record_scope_violations(&gate.id, Vec::new())
+                .map_err(map_store_err)?;
         }
-        current_head = bounced;
-        gate = deps
-            .store
-            .set_pr_head(&gate.id, &current_head)
-            .map_err(map_store_err)?;
-        gate = deps
-            .store
-            .record_scope_violations(&gate.id, Vec::new())
-            .map_err(map_store_err)?;
     }
 
-    if mode != ReviewMode::Off {
+    if !resuming_awaiting_checks && mode != ReviewMode::Off {
         if let Some(escalated) = reviewable_diff_job_branch(
             deps,
             &gate,
@@ -3038,7 +3249,8 @@ async fn execute_job_branch_gate(
             .max_revise_rounds
             .unwrap_or(MAX_REVISE_ROUNDS)
             .clamp(1, 10);
-        let mut review_history = Vec::new();
+        let mut review_history: Vec<String> = Vec::new();
+        let mut resuming_revise = gate.status == PrGateStatus::ReviseRequested;
         loop {
             if req.scm_policy != ScmPolicy::LocalOnly
                 && deps.store.pause_state().map_err(map_store_err)?.paused
@@ -3049,88 +3261,142 @@ async fn execute_job_branch_gate(
                     .map_err(map_store_err);
             }
 
-            gate = deps
-                .store
-                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Reviewing)
-                .map_err(map_store_err)?;
-            if gate.status != PrGateStatus::Reviewing {
-                return Ok(gate);
+            let mut revise_comments = Vec::new();
+            let mut last_overview = String::new();
+            let mut already_in_revise_round = false;
+
+            if resuming_revise {
+                resuming_revise = false;
+                let existing_revise: Vec<String> = gate
+                    .reviews
+                    .iter()
+                    .filter(|r| {
+                        r.reviewed_sha == current_head && r.verdict == ReviewVerdict::Revise
+                    })
+                    .map(|r| r.comments.clone())
+                    .collect();
+                if !existing_revise.is_empty() {
+                    revise_comments = existing_revise;
+                    already_in_revise_round = true;
+                }
             }
 
-            let mut revise_comments = Vec::new();
-            let rounds = if mode == ReviewMode::MilestoneCrossReview {
-                2
-            } else {
-                1
-            };
-            let mut first_round: Vec<ReviewOutcome> = Vec::new();
-            let mut last_overview = String::new();
-            for round in 0..rounds {
-                let summary = if round == 1 {
-                    let mut summary = first_round
-                        .iter()
-                        .enumerate()
-                        .map(|(i, outcome)| {
-                            format!(
-                                "Reviewer {}: {:?}\n{}",
-                                (b'A' + i as u8) as char,
-                                outcome.verdict,
-                                outcome.comments
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n---\n");
-                    for spec in &selected_reviewers {
-                        for name in [vendor_slug(spec.vendor), spec.model.as_str()] {
-                            if !name.is_empty() {
-                                summary = redact_case_insensitive(&summary, name);
+            if !already_in_revise_round {
+                gate = deps
+                    .store
+                    .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Reviewing)
+                    .map_err(map_store_err)?;
+                if gate.status != PrGateStatus::Reviewing {
+                    return Ok(gate);
+                }
+
+                let mut existing_for_head: Vec<polyclave_proto::PrReviewDto> = gate
+                    .reviews
+                    .iter()
+                    .filter(|r| r.reviewed_sha == current_head)
+                    .cloned()
+                    .collect();
+                let all_seats_already_recorded = {
+                    let mut remaining = existing_for_head.clone();
+                    selected_reviewers.iter().all(|spec| {
+                        let norm_model = normalize_reviewer_model(&spec.model);
+                        if let Some(pos) = remaining.iter().position(|r| {
+                            r.reviewer_vendor == spec.vendor
+                                && normalize_reviewer_model(&r.reviewer_model) == norm_model
+                        }) {
+                            remaining.remove(pos);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                };
+
+                let rounds =
+                    if mode == ReviewMode::MilestoneCrossReview && !all_seats_already_recorded {
+                        2
+                    } else {
+                        1
+                    };
+                let mut first_round: Vec<ReviewOutcome> = Vec::new();
+                for round in 0..rounds {
+                    let summary = if round == 1 {
+                        let mut summary = first_round
+                            .iter()
+                            .enumerate()
+                            .map(|(i, outcome)| {
+                                format!(
+                                    "Reviewer {}: {:?}\n{}",
+                                    (b'A' + i as u8) as char,
+                                    outcome.verdict,
+                                    outcome.comments
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n---\n");
+                        for spec in &selected_reviewers {
+                            for name in [vendor_slug(spec.vendor), spec.model.as_str()] {
+                                if !name.is_empty() {
+                                    summary = redact_case_insensitive(&summary, name);
+                                }
                             }
                         }
-                    }
-                    Some(summary)
-                } else {
-                    None
-                };
-                let plan = review_plan(&req.mirror_path, &req.base_sha, &current_head)?;
-                let receipt = match coverage(&plan, &req.base_sha, &current_head) {
-                    Ok(receipt) => receipt,
-                    Err(_) => {
-                        return escalate_job_branch_with_detail(
-                            deps,
-                            &gate.id,
-                            notice_hub.as_deref(),
-                            "review_coverage",
-                            "Review plan does not cover every changed file",
-                        );
-                    }
-                };
-                let overview = format!(
-                    "Commits:\n{}\nStat:\n{}\nExcluded files:\n{}",
-                    plan.commits,
-                    plan.stat,
-                    plan.files
-                        .iter()
-                        .filter_map(|f| f.excluded.map(|r| format!("{}: {r}", f.path)))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-                last_overview = overview.clone();
-                for (seat, spec) in selected_reviewers.iter().enumerate() {
-                    let mirror = req.mirror_path.clone();
-                    let sha = current_head.clone();
-                    let gate_id = gate.id.clone();
-                    let repo_slug = req.repo_slug.clone();
-                    let base_sha = req.base_sha.clone();
-                    let reviewer = deps.reviewer.clone();
-                    let spec_clone = spec.clone();
-                    let chunks = plan.chunks.clone();
-                    let chunk_count = chunks.len();
-                    let overview = overview.clone();
-                    let work_list = req.work_list.clone();
-                    let summary = summary.clone();
+                        Some(summary)
+                    } else {
+                        None
+                    };
+                    let plan = review_plan(&req.mirror_path, &req.base_sha, &current_head)?;
+                    let receipt = match coverage(&plan, &req.base_sha, &current_head) {
+                        Ok(receipt) => receipt,
+                        Err(_) => {
+                            return escalate_job_branch_with_detail(
+                                deps,
+                                &gate.id,
+                                notice_hub.as_deref(),
+                                "review_coverage",
+                                "Review plan does not cover every changed file",
+                            );
+                        }
+                    };
+                    let overview = format!(
+                        "Commits:\n{}\nStat:\n{}\nExcluded files:\n{}",
+                        plan.commits,
+                        plan.stat,
+                        plan.files
+                            .iter()
+                            .filter_map(|f| f.excluded.map(|r| format!("{}: {r}", f.path)))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    last_overview = overview.clone();
+                    for (seat, spec) in selected_reviewers.iter().enumerate() {
+                        if round == rounds - 1 {
+                            let norm_model = normalize_reviewer_model(&spec.model);
+                            if let Some(pos) = existing_for_head.iter().position(|r| {
+                                r.reviewer_vendor == spec.vendor
+                                    && normalize_reviewer_model(&r.reviewer_model) == norm_model
+                            }) {
+                                let existing = existing_for_head.remove(pos);
+                                if existing.verdict == ReviewVerdict::Revise {
+                                    revise_comments.push(existing.comments);
+                                }
+                                continue;
+                            }
+                        }
+                        let mirror = req.mirror_path.clone();
+                        let sha = current_head.clone();
+                        let gate_id = gate.id.clone();
+                        let repo_slug = req.repo_slug.clone();
+                        let base_sha = req.base_sha.clone();
+                        let reviewer = deps.reviewer.clone();
+                        let spec_clone = spec.clone();
+                        let chunks = plan.chunks.clone();
+                        let chunk_count = chunks.len();
+                        let overview = overview.clone();
+                        let work_list = req.work_list.clone();
+                        let summary = summary.clone();
 
-                    let outcome =
-                        WorktreeManager::with_disposable_review_worktree_async(
+                        let outcome = WorktreeManager::with_disposable_review_worktree_async(
                             &mirror,
                             &sha.clone(),
                             move |wt_path| async move {
@@ -3169,57 +3435,59 @@ async fn execute_job_branch_gate(
                         )
                         .await
                         .map_err(map_git_err)?;
-                    let mut outcome = enforce_review_sections(match outcome {
-                        Ok(outcome) => outcome,
-                        Err((index, Error::ReviewCoverage)) => {
-                            return escalate_job_branch_with_detail(
-                                deps,
-                                &gate.id,
-                                notice_hub.as_deref(),
-                                "review_coverage",
-                                &format!("Coverage verification failed for chunk {index}"),
-                            );
-                        }
-                        Err((_, error)) => return Err(error),
-                    });
+                        let mut outcome = enforce_review_sections(match outcome {
+                            Ok(outcome) => outcome,
+                            Err((index, Error::ReviewCoverage)) => {
+                                return escalate_job_branch_with_detail(
+                                    deps,
+                                    &gate.id,
+                                    notice_hub.as_deref(),
+                                    "review_coverage",
+                                    &format!("Coverage verification failed for chunk {index}"),
+                                );
+                            }
+                            Err((_, error)) => return Err(error),
+                        });
 
-                    if round == 0 && rounds == 2 {
-                        first_round.push(outcome);
-                        continue;
-                    }
-                    if mode != ReviewMode::DailyHeterogeneous {
-                        for reviewer in &selected_reviewers {
-                            for name in [vendor_slug(reviewer.vendor), reviewer.model.as_str()] {
-                                if !name.is_empty() {
-                                    outcome.comments =
-                                        redact_case_insensitive(&outcome.comments, name);
+                        if round == 0 && rounds == 2 {
+                            first_round.push(outcome);
+                            continue;
+                        }
+                        if mode != ReviewMode::DailyHeterogeneous {
+                            for reviewer in &selected_reviewers {
+                                for name in [vendor_slug(reviewer.vendor), reviewer.model.as_str()]
+                                {
+                                    if !name.is_empty() {
+                                        outcome.comments =
+                                            redact_case_insensitive(&outcome.comments, name);
+                                    }
                                 }
                             }
+                            outcome.comments = format!(
+                                "Reviewer {}: {}",
+                                (b'A' + seat as u8) as char,
+                                outcome.comments
+                            );
                         }
-                        outcome.comments = format!(
-                            "Reviewer {}: {}",
-                            (b'A' + seat as u8) as char,
-                            outcome.comments
-                        );
-                    }
-                    gate = deps
-                        .store
-                        .record_pr_review(
-                            &gate.id,
-                            NewPrReview {
-                                coverage: Some(receipt.clone()),
-                                reviewer_vendor: spec.vendor,
-                                reviewer_model: spec.model.clone(),
-                                reviewed_sha: current_head.clone(),
-                                verdict: outcome.verdict,
-                                comments: outcome.comments.clone(),
-                                github_review_id: None,
-                            },
-                        )
-                        .map_err(map_store_err)?;
+                        gate = deps
+                            .store
+                            .record_pr_review(
+                                &gate.id,
+                                NewPrReview {
+                                    coverage: Some(receipt.clone()),
+                                    reviewer_vendor: spec.vendor,
+                                    reviewer_model: spec.model.clone(),
+                                    reviewed_sha: current_head.clone(),
+                                    verdict: outcome.verdict,
+                                    comments: outcome.comments.clone(),
+                                    github_review_id: None,
+                                },
+                            )
+                            .map_err(map_store_err)?;
 
-                    if outcome.verdict == ReviewVerdict::Revise {
-                        revise_comments.push(outcome.comments);
+                        if outcome.verdict == ReviewVerdict::Revise {
+                            revise_comments.push(outcome.comments);
+                        }
                     }
                 }
             }
@@ -3228,7 +3496,7 @@ async fn execute_job_branch_gate(
             }
 
             review_history.push(revise_comments.join("\n---\n"));
-            if gate.revise_rounds >= max_revise_rounds {
+            if !already_in_revise_round && gate.revise_rounds >= max_revise_rounds {
                 let spec = selected_reviewers.first().ok_or(Error::Policy)?.clone();
                 let author = model_vendor(spec.vendor, &spec.model);
                 let ticket_goal = deps
@@ -3343,12 +3611,14 @@ async fn execute_job_branch_gate(
                     .map_err(map_store_err);
             };
 
-            gate = deps
-                .store
-                .begin_revise_round(&gate.id)
-                .map_err(map_store_err)?;
-            if gate.status != PrGateStatus::ReviseRequested {
-                return Ok(gate);
+            if !already_in_revise_round {
+                gate = deps
+                    .store
+                    .begin_revise_round(&gate.id)
+                    .map_err(map_store_err)?;
+                if gate.status != PrGateStatus::ReviseRequested {
+                    return Ok(gate);
+                }
             }
             let combined = revise_comments.join("\n---\n");
             let new_head = match exec.revise_job_branch(&gate, &combined).await {
@@ -3455,14 +3725,35 @@ async fn execute_job_branch_gate(
         return Ok(gate);
     }
 
+    let finished_passed: std::collections::HashSet<String> = deps
+        .store
+        .finished_passed_pr_gate_checks(&gate.id, &current_head)
+        .map_err(map_store_err)?
+        .into_iter()
+        .collect();
     let changed_files =
         polyclave_core::scope::read_touched_paths(&req.mirror_path, &req.base_sha, &current_head)
             .map_err(map_git_err)?;
-    let default_runner = RealHostCheckRunner::ci_aligned();
-    let runner: Arc<dyn HostCheckRunner> = deps
-        .check_runner
-        .clone()
-        .unwrap_or_else(|| Arc::new(default_runner));
+    let cargo_target_dir = req.cargo_target_dir.clone().or_else(|| {
+        let repo = req.repo_cwd.as_deref()?;
+        let state = req.mirror_path.parent()?.parent()?;
+        let cache = polyclave_core::worktree::default_cache_dir_for_state(state);
+        Some(polyclave_core::worktree::shared_cargo_target_dir(
+            &cache, repo,
+        ))
+    });
+    let runner: Arc<dyn HostCheckRunner> = deps.check_runner.clone().unwrap_or_else(|| {
+        let mut runner = RealHostCheckRunner::ci_aligned();
+        if let Some(dir) = cargo_target_dir {
+            runner = runner
+                .with_cargo_target_dir(dir)
+                .with_free_space_guard(deps.store.clone(), polyclave_core::runner::free_space);
+        }
+        if let Some(ref checkout) = req.repo_cwd {
+            runner = runner.with_project_checkout(checkout.clone());
+        }
+        Arc::new(runner)
+    });
     let commands = runner.commands_for_range(&changed_files);
 
     let mirror = req.mirror_path.clone();
@@ -3475,10 +3766,20 @@ async fn execute_job_branch_gate(
         &head_sha.clone(),
         move |wt_path| async move {
             for cmd in commands {
+                let display = cmd.display_command();
+                if finished_passed.contains(&display) {
+                    continue;
+                }
+                if store
+                    .begin_pr_gate_check(&gate_id, &head_sha, &display)
+                    .is_err()
+                {
+                    return Err(GitError::Invalid("failed to record host check start"));
+                }
                 let outcome = match runner.run_check(&wt_path, &base_sha, &head_sha, &cmd).await {
                     Ok(out) => out,
                     Err(err) => HostCheckOutcome {
-                        command: cmd.display_command(),
+                        command: display,
                         exit_status: -1,
                         output: format!("host check runner error: {err}"),
                         passed: false,
@@ -5126,6 +5427,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
@@ -5162,6 +5464,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
@@ -5235,6 +5538,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: None,
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/y".into(),
@@ -5307,6 +5611,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/scope".into(),
@@ -6660,6 +6965,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: None,
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/sha".into(),
@@ -6762,6 +7068,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/revise".into(),
@@ -6905,6 +7212,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/scope".into(),
@@ -6988,6 +7296,7 @@ mod tests {
                 run_id: "run1".into(),
                 hub_session_id: None,
                 repo_cwd: None,
+                cargo_target_dir: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/bounce".into(),
@@ -7061,6 +7370,7 @@ mod tests {
             run_id: "run1".into(),
             hub_session_id: None,
             repo_cwd: None,
+            cargo_target_dir: None,
             mirror_path: fix.mirror.clone(),
             repo_slug: "org/repo".into(),
             branch: branch.into(),
@@ -9916,6 +10226,7 @@ mod tests {
             run_id: "r00000002".into(),
             hub_session_id: Some("hub".into()),
             repo_cwd: Some(fix.repo.clone()),
+            cargo_target_dir: None,
             mirror_path: fix.mirror.clone(),
             repo_slug: if scm_policy == ScmPolicy::LocalOnly {
                 "local/repo".into()
@@ -10406,5 +10717,342 @@ mod tests {
             fix.store.pr_gate(&gate.id).unwrap().status,
             PrGateStatus::AwaitingHumanApproval
         );
+    }
+
+    #[tokio::test]
+    async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_guard() {
+        let fix = setup_job_branch_scratch("lead/cargo-cache");
+        let cache_dir = fix._dir.path().join("polyclave-cache");
+        let shared_target =
+            polyclave_core::worktree::shared_cargo_target_dir(&cache_dir, &fix.repo);
+        assert!(shared_target.starts_with(&cache_dir));
+        assert_ne!(shared_target, fix.repo.join("target"));
+
+        // 1. Free-space guard below min_free_bytes refuses `cargo` checks before running them.
+        polyclave_core::runs::write_min_free_bytes(&fix.store, 100).unwrap();
+        let low_runner = RealHostCheckRunner::with_commands(vec![HostCheckCommand {
+            program: "cargo".into(),
+            args: vec!["--version".into()],
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+        }])
+        .with_cargo_target_dir(shared_target.clone())
+        .with_free_space_guard(fix.store.clone(), |_| Ok(90));
+        let low_deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: Arc::new(CapturingJobReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: Some(Arc::new(low_runner)),
+        };
+        let low_req =
+            job_branch_request(&fix, "lead/cargo-cache", &fix.c2_sha, ScmPolicy::LocalOnly);
+        let low_gate = run_pr_gate(&low_deps, low_req).await.unwrap();
+        assert_eq!(low_gate.status, PrGateStatus::Failed);
+        assert_eq!(low_gate.host_checks.len(), 1);
+        assert!(!low_gate.host_checks[0].passed);
+        assert!(
+            low_gate.host_checks[0].output.contains("90")
+                && low_gate.host_checks[0].output.contains("100"),
+            "{}",
+            low_gate.host_checks[0].output
+        );
+
+        // 2. Above threshold: `CARGO_TARGET_DIR` points to the host-owned per-project cache dir,
+        // NOT the checkout's `target/`.
+        let fix2 = setup_job_branch_scratch("lead/cargo-cache-ok");
+        let cache_dir2 = fix2._dir.path().join("polyclave-cache");
+        let shared_target2 =
+            polyclave_core::worktree::shared_cargo_target_dir(&cache_dir2, &fix2.repo);
+        let ok_runner = RealHostCheckRunner::with_commands(vec![HostCheckCommand {
+            program: "sh".into(),
+            args: vec!["-c".into(), "printf '%s' \"$CARGO_TARGET_DIR\"".into()],
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+        }])
+        .with_cargo_target_dir(shared_target2.clone())
+        .with_free_space_guard(fix2.store.clone(), |_| Ok(200));
+        let ok_deps = PrGateDeps {
+            store: fix2.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: Arc::new(CapturingJobReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: Some(Arc::new(ok_runner)),
+        };
+        let mut ok_req = job_branch_request(
+            &fix2,
+            "lead/cargo-cache-ok",
+            &fix2.c2_sha,
+            ScmPolicy::LocalOnly,
+        );
+        ok_req.cargo_target_dir = Some(shared_target2.clone());
+        let ok_gate = run_pr_gate(&ok_deps, ok_req).await.unwrap();
+        assert_eq!(ok_gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(ok_gate.host_checks.len(), 1);
+        assert!(ok_gate.host_checks[0].passed);
+        assert_eq!(
+            Path::new(ok_gate.host_checks[0].output.trim()),
+            shared_target2.as_path()
+        );
+        assert!(!fix2.repo.join("target").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let ui_rel = "apps/polyclave-app/ui";
+        std::fs::create_dir_all(checkout.join(ui_rel)).unwrap();
+        git(&checkout, &["init", "-b", "main", "--template="]);
+        git(&checkout, &["config", "user.name", "Test"]);
+        git(&checkout, &["config", "user.email", "test@example.invalid"]);
+        std::fs::write(
+            checkout.join(ui_rel).join("package-lock.json"),
+            "{\"lockfileVersion\":3,\"name\":\"ui\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            checkout.join(ui_rel).join("index.ts"),
+            "export const v = 1;\n",
+        )
+        .unwrap();
+        git(&checkout, &["add", "."]);
+        git(&checkout, &["commit", "-m", "base ui"]);
+        let base_sha = git(&checkout, &["rev-parse", "HEAD"]);
+
+        git(&checkout, &["checkout", "-b", "lead/ui-check"]);
+        std::fs::write(
+            checkout.join(ui_rel).join("index.ts"),
+            "export const v = 2;\n",
+        )
+        .unwrap();
+        git(&checkout, &["add", "."]);
+        git(&checkout, &["commit", "-m", "ui change"]);
+        let head_sha = git(&checkout, &["rev-parse", "HEAD"]);
+        git(&checkout, &["checkout", "main"]);
+
+        let mirror = dir.path().join("mirror.git");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--bare",
+                checkout.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        let ui_cmd = HostCheckCommand {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                "test -L node_modules && cat node_modules/marker.txt".into(),
+            ],
+            workdir_rel: Some(ui_rel.into()),
+            when_touches_prefix: Some(ui_rel.into()),
+            pass_base_sha: false,
+        };
+        let runner = RealHostCheckRunner::with_commands(vec![ui_cmd.clone()])
+            .with_project_checkout(checkout.clone());
+
+        // Branch 1: `node_modules` missing in checkout -> UI check FAILS with clear message.
+        let missing =
+            WorktreeManager::with_disposable_review_worktree_async(&mirror, &head_sha.clone(), {
+                let runner = &runner;
+                let base = base_sha.clone();
+                let head = head_sha.clone();
+                let cmd = ui_cmd.clone();
+                move |wt| async move {
+                    runner
+                        .run_check(&wt, &base, &head, &cmd)
+                        .await
+                        .map_err(|_| polyclave_core::GitError::Command("run check"))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(!missing.passed);
+        assert!(
+            missing.output.contains("node_modules missing or stale"),
+            "{}",
+            missing.output
+        );
+
+        // Create checkout's `node_modules` with identical `package-lock.json` -> reused via symlink, passes!
+        std::fs::create_dir_all(checkout.join(ui_rel).join("node_modules")).unwrap();
+        std::fs::write(
+            checkout.join(ui_rel).join("node_modules/marker.txt"),
+            "reused-ok",
+        )
+        .unwrap();
+        let matched =
+            WorktreeManager::with_disposable_review_worktree_async(&mirror, &head_sha.clone(), {
+                let runner = &runner;
+                let base = base_sha.clone();
+                let head = head_sha.clone();
+                let cmd = ui_cmd.clone();
+                move |wt| async move {
+                    runner
+                        .run_check(&wt, &base, &head, &cmd)
+                        .await
+                        .map_err(|_| polyclave_core::GitError::Command("run check"))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(matched.passed, "{}", matched.output);
+        assert_eq!(matched.output.trim(), "reused-ok");
+        // Disposable worktree cleanup must never delete the checkout's `node_modules`.
+        assert_eq!(
+            std::fs::read_to_string(checkout.join(ui_rel).join("node_modules/marker.txt")).unwrap(),
+            "reused-ok"
+        );
+
+        // Branch 2: checkout's `package-lock.json` differs from gate head -> FAILS with "node_modules missing or stale".
+        std::fs::write(
+            checkout.join(ui_rel).join("package-lock.json"),
+            "{\"lockfileVersion\":3,\"name\":\"ui-stale\"}\n",
+        )
+        .unwrap();
+        let stale =
+            WorktreeManager::with_disposable_review_worktree_async(&mirror, &head_sha.clone(), {
+                let runner = &runner;
+                let base = base_sha.clone();
+                let head = head_sha.clone();
+                let cmd = ui_cmd;
+                move |wt| async move {
+                    runner
+                        .run_check(&wt, &base, &head, &cmd)
+                        .await
+                        .map_err(|_| polyclave_core::GitError::Command("run check"))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(!stale.passed);
+        assert!(
+            stale.output.contains("node_modules missing or stale"),
+            "{}",
+            stale.output
+        );
+    }
+
+    #[tokio::test]
+    async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_without_duplicate_review(
+    ) {
+        let fix = setup_job_branch_scratch("lead/restart-checks");
+        let req = job_branch_request(
+            &fix,
+            "lead/restart-checks",
+            &fix.c2_sha,
+            ScmPolicy::LocalOnly,
+        );
+        let (admitted, _) = admit_pr_gate(&fix.store, &req).unwrap();
+
+        // Simulate completed review and transition to AwaitingChecks before the crash.
+        fix.store
+            .set_pr_gate_status(&admitted.id, PrGateStatus::Reviewing)
+            .unwrap();
+        let reviewed = fix
+            .store
+            .record_pr_review(
+                &admitted.id,
+                NewPrReview {
+                    coverage: None,
+                    reviewer_vendor: Vendor::Claude,
+                    reviewer_model: "claude-sonnet-4-6".into(),
+                    reviewed_sha: fix.c2_sha.clone(),
+                    verdict: ReviewVerdict::Approve,
+                    comments: COMPLETE_REVIEW_REPORT.into(),
+                    github_review_id: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(reviewed.reviews.len(), 1);
+        fix.store
+            .set_pr_gate_status(&admitted.id, PrGateStatus::AwaitingChecks)
+            .unwrap();
+
+        // Simulate a started-but-unfinished check row left behind by a crash during AwaitingChecks.
+        let counter_file = fix._dir.path().join("check-runs.txt");
+        let cmd = HostCheckCommand {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "echo run >> '{}' && echo recovered-ok",
+                    counter_file.display()
+                ),
+            ],
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+        };
+        let display_cmd = cmd.display_command();
+        fix.store
+            .begin_pr_gate_check(&admitted.id, &fix.c2_sha, &display_cmd)
+            .unwrap();
+
+        // A check row without a finished status must never be reported as a pass.
+        let pre_recovery = fix.store.pr_gate(&admitted.id).unwrap();
+        assert_eq!(pre_recovery.host_checks.len(), 1);
+        assert!(!pre_recovery.host_checks[0].passed);
+
+        // `recover_stalled_pr_gates` does NOT escalate job-branch gates (they pushed nothing).
+        assert_eq!(recover_stalled_pr_gates(&fix.store).unwrap(), 0);
+        let after_stalled_scan = fix.store.pr_gate(&admitted.id).unwrap();
+        assert_eq!(after_stalled_scan.status, PrGateStatus::AwaitingChecks);
+
+        // Resume the job-branch gate after daemon restart: reviewer must NOT be called again,
+        // the unfinished check must rerun from scratch, and the gate ends at awaiting_human_approval.
+        let reviewer = Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: reviewer.clone(),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: Some(Arc::new(RealHostCheckRunner::with_commands(vec![cmd]))),
+        };
+        let settled = recover_and_resume_job_branch_gate(&deps, after_stalled_scan, req)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            settled.status,
+            PrGateStatus::AwaitingHumanApproval,
+            "{settled:?}"
+        );
+        assert!(
+            reviewer.seen.lock().unwrap().is_empty(),
+            "existing review must not be re-run or duplicated"
+        );
+        assert_eq!(settled.reviews.len(), 1);
+        assert_eq!(settled.host_checks.len(), 1);
+        assert!(settled.host_checks[0].passed);
+        assert_eq!(settled.host_checks[0].exit_status, 0);
+        assert!(settled.host_checks[0].output.contains("recovered-ok"));
+        let runs_recorded = std::fs::read_to_string(&counter_file).unwrap();
+        assert_eq!(runs_recorded.lines().count(), 1);
     }
 }

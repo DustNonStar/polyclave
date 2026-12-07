@@ -1661,7 +1661,6 @@ async fn repository_override_defaults_and_local_fallback() {
         repo_slug: None,
         branch: None,
         job_branch: None,
-        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -1778,7 +1777,6 @@ async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fa
         repo_slug: None,
         branch: None,
         job_branch: None,
-        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -1844,7 +1842,6 @@ async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
         repo_slug: Some("org/repo".into()),
         branch: None,
         job_branch: None,
-        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -1918,7 +1915,6 @@ async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_counci
         repo_slug: Some("org/repo".into()),
         branch: None,
         job_branch: None,
-        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -7504,7 +7500,6 @@ async fn local_gate_merge_closes_settled_ticket() {
             repo_slug: None,
             branch: None,
             job_branch: None,
-            base_branch: None,
             head_sha: None,
             pr_title: None,
             pr_body: None,
@@ -7555,7 +7550,6 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
             repo_slug: None,
             branch: None,
             job_branch: None,
-            base_branch: None,
             head_sha: None,
             pr_title: None,
             pr_body: None,
@@ -8163,7 +8157,6 @@ async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
             repo_slug: None,
             branch: None,
             job_branch: None,
-            base_branch: None,
             head_sha: None,
             pr_title: None,
             pr_body: None,
@@ -9978,5 +9971,259 @@ async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
         polyclave_proto::PrGateStatus::AwaitingHumanApproval
     );
 
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn job_branch_gate_refuses_caller_base_branch_per_run_job_branch_and_foreign_job_branch() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, run1_id, run2_id, base_sha, _c1_sha, _c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/owned-job");
+
+    // Create another branch `lead/foreign` whose commit does NOT belong to ticket `t-b2`,
+    // and another per-Run ticket/run `r-per-run` on `main`.
+    let foreign_work = dir.path().join("foreign-work");
+    git_cmd(
+        dir.path(),
+        &[
+            "clone",
+            repo.to_str().unwrap(),
+            foreign_work.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&foreign_work, &["config", "user.name", "Other"]);
+    git_cmd(
+        &foreign_work,
+        &["config", "user.email", "other@example.invalid"],
+    );
+    git_cmd(
+        &foreign_work,
+        &["checkout", "-b", "lead/foreign", &base_sha],
+    );
+    std::fs::write(foreign_work.join("src/foreign.rs"), "pub fn foreign() {}\n").unwrap();
+    git_cmd(&foreign_work, &["add", "."]);
+    git_cmd(&foreign_work, &["commit", "-m", "foreign commit"]);
+    git_cmd(
+        &foreign_work,
+        &[
+            "push",
+            repo.to_str().unwrap(),
+            "HEAD:refs/heads/lead/foreign",
+        ],
+    );
+
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    let app = daemon_router(&hub);
+    hub.store
+        .hub_enqueue("hub", "req-jb-scope-tool", "check scope")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+
+    // 1. A job-branch request carrying caller `base_branch` is refused (HTTP + Hub tool).
+    let http_base_override = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/owned-job", "job_branch": "lead/owned-job", "base_branch": "release" }),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        http_base_override.status().is_client_error(),
+        "{}",
+        http_base_override.status()
+    );
+    assert!(matches!(
+        hub.call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({
+                "run_id": run2_id,
+                "job_branch": "lead/owned-job",
+                "base_branch": "release"
+            }),
+        )
+        .await,
+        Err(Error::Policy)
+    ));
+
+    // 2. A per-Run request carrying `job_branch` is refused (HTTP + Hub tool).
+    let http_per_run_jb = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run1_id}/run"),
+            json!({ "branch": "feat/per-run", "job_branch": "lead/owned-job" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(http_per_run_jb.status(), StatusCode::BAD_REQUEST);
+    assert!(matches!(
+        hub.call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({
+                "run_id": run1_id,
+                "branch": "feat/per-run",
+                "job_branch": "lead/owned-job"
+            }),
+        )
+        .await,
+        Err(Error::Refused(_))
+    ));
+
+    // 3. A `job_branch` not belonging to the Ticket (or with non-lead/<job> form) is refused.
+    for bad_body in [
+        json!({ "job_branch": "lead/foreign" }),
+        json!({ "branch": "lead/foreign" }),
+        json!({ "job_branch": "main" }),
+        json!({ "job_branch": "lead/" }),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(authed_post(
+                &format!("/api/pr-gates/{run1_id}/run"),
+                bad_body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad_body}");
+    }
+    assert!(matches!(
+        hub.call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({ "run_id": run1_id, "job_branch": "lead/foreign" }),
+        )
+        .await,
+        Err(Error::Refused(_))
+    ));
+
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn job_branch_gate_hub_recovers_awaiting_checks_on_restart() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (_repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/hub-restart");
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id,
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/hub-restart".into(),
+                base_branch: "main".into(),
+                base_sha,
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Reviewing)
+        .unwrap();
+    hub.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: c2_sha.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: "## Callers\nNone.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::AwaitingChecks)
+        .unwrap();
+
+    let counter_file = dir.path().join("hub-restart-count.txt");
+    let cmd = polyclave_hub::pr_gate::HostCheckCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "echo run >> '{}' && echo hub-recovered-ok",
+                counter_file.display()
+            ),
+        ],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+    };
+    hub.store
+        .begin_pr_gate_check(&gate.id, &c2_sha, &cmd.display_command())
+        .unwrap();
+
+    struct NeverCalledReviewer;
+    impl polyclave_hub::pr_gate::ReviewerExecutor for NeverCalledReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<(), polyclave_hub::Error> {
+            panic!("reviewer availability must not be required when resuming AwaitingChecks")
+        }
+        fn run_review<'a>(
+            &'a self,
+            _req: polyclave_hub::pr_gate::ReviewWorktreeRequest,
+        ) -> polyclave_hub::scm::BoxFuture<
+            'a,
+            Result<polyclave_hub::pr_gate::ReviewOutcome, polyclave_hub::Error>,
+        > {
+            panic!("reviewer must not run again on AwaitingChecks restart")
+        }
+    }
+    hub.set_reviewer(Arc::new(NeverCalledReviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![cmd]),
+    ));
+
+    hub.recover_job_branch_gates().await;
+    hub.wait_pr_gate(&gate.id).await;
+
+    let settled = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(settled.reviews.len(), 1);
+    assert_eq!(settled.host_checks.len(), 1);
+    assert!(settled.host_checks[0].passed);
+    assert_eq!(
+        std::fs::read_to_string(&counter_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     hub.close().await;
 }

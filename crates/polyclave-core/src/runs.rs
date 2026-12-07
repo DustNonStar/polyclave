@@ -113,6 +113,7 @@ type ReceiptRow = (
 pub struct RunManager {
     pub store: Store,
     pub git: Arc<MirrorManager>,
+    cache_dir: PathBuf,
     gate: Arc<Mutex<()>>,
 }
 
@@ -160,26 +161,45 @@ pub struct RunWork {
     pub review_only: bool,
 }
 
+pub fn read_min_free_bytes(store: &Store) -> Result<u64> {
+    store.read(|db| {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_run_disk_settings')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(crate::runner::DEFAULT_MIN_FREE_BYTES);
+        }
+        Ok(db
+            .query_row(
+                "SELECT min_free_bytes FROM local_run_disk_settings WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(crate::runner::DEFAULT_MIN_FREE_BYTES))
+    })
+}
+
+pub fn write_min_free_bytes(store: &Store, bytes: u64) -> Result<()> {
+    let bytes =
+        i64::try_from(bytes).map_err(|_| Error::Invalid("free-space threshold is too large"))?;
+    store.write(move |db| {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS local_run_disk_settings (id INTEGER PRIMARY KEY CHECK(id=1), min_free_bytes INTEGER NOT NULL CHECK(min_free_bytes>=0))")?;
+        db.execute("INSERT INTO local_run_disk_settings(id,min_free_bytes) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET min_free_bytes=excluded.min_free_bytes", [bytes])?;
+        Ok(())
+    })
+}
+
 impl RunManager {
     /// State-volume dispatch threshold, persisted alongside local Run settings.
     pub fn min_free_bytes(&self) -> Result<u64> {
-        self.store.read(|db| {
-            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_run_disk_settings')", [], |row| row.get(0))?;
-            if !exists {
-                return Ok(crate::runner::DEFAULT_MIN_FREE_BYTES);
-            }
-            Ok(db.query_row("SELECT min_free_bytes FROM local_run_disk_settings WHERE id=1", [], |row| row.get(0)).optional()?.unwrap_or(crate::runner::DEFAULT_MIN_FREE_BYTES))
-        })
+        read_min_free_bytes(&self.store)
     }
 
     pub fn set_min_free_bytes(&self, bytes: u64) -> Result<()> {
-        let bytes = i64::try_from(bytes)
-            .map_err(|_| Error::Invalid("free-space threshold is too large"))?;
-        self.store.write(move |db| {
-            db.execute_batch("CREATE TABLE IF NOT EXISTS local_run_disk_settings (id INTEGER PRIMARY KEY CHECK(id=1), min_free_bytes INTEGER NOT NULL CHECK(min_free_bytes>=0))")?;
-            db.execute("INSERT INTO local_run_disk_settings(id,min_free_bytes) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET min_free_bytes=excluded.min_free_bytes", [bytes])?;
-            Ok(())
-        })
+        write_min_free_bytes(&self.store, bytes)
     }
 
     pub(crate) fn sweep_build_caches_excluding(
@@ -276,15 +296,176 @@ impl RunManager {
                 }
             }
         }
+        if crate::worktree::shared_cargo_target_root(&self.cache_dir)
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_dir())
+        {
+            let cargo_root = crate::worktree::shared_cargo_target_root(&self.cache_dir);
+            let mut renamed_any = false;
+            if let Ok(entries) = std::fs::read_dir(&cargo_root) {
+                let mut names = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with(".polyclave-swept-") {
+                        names.push(name);
+                    }
+                }
+                if !names.is_empty() {
+                    let result = (|| -> Result<()> {
+                        let jobs = jobs
+                            .map(|jobs| jobs.lock().map_err(|_| Error::Closed))
+                            .transpose()?;
+                        let _guard = self.gate.lock().map_err(|_| Error::Closed)?;
+                        let mut active_set = active.clone();
+                        let job_keys: Vec<String> = jobs
+                            .as_ref()
+                            .map(|m| m.keys().cloned().collect())
+                            .unwrap_or_default();
+                        for id in &job_keys {
+                            active_set.insert(id);
+                        }
+                        let (protected_keys, known_keys) =
+                            self.cargo_target_key_sets(&active_set, timestamp as i64)?;
+                        for name in names {
+                            if protected_keys.contains(&name) {
+                                continue;
+                            }
+                            let entry_path = cargo_root.join(&name);
+                            if !known_keys.contains(&name) {
+                                let recent = std::fs::symlink_metadata(&entry_path)
+                                    .and_then(|m| m.modified())
+                                    .ok()
+                                    .and_then(|mtime| {
+                                        mtime.checked_add(std::time::Duration::from_secs(6 * 3600))
+                                    })
+                                    .is_some_and(|cutoff| cutoff > now);
+                                if recent {
+                                    continue;
+                                }
+                            }
+                            match crate::worktree::rename_dir_for_sweep(
+                                &cargo_root,
+                                &name,
+                                timestamp,
+                            ) {
+                                Ok(changed) => renamed_any |= changed,
+                                Err(err) => {
+                                    eprintln!("shared cargo cache sweep rename failed: {err}")
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = result {
+                        eprintln!("shared cargo cache sweep eligibility failed: {err}");
+                    }
+                }
+            }
+            after_rename();
+            match crate::worktree::remove_swept_caches(&cargo_root) {
+                Ok((freed, removed)) => {
+                    bytes = bytes.saturating_add(freed);
+                    count += usize::from(renamed_any || removed);
+                }
+                Err(err) => {
+                    count += usize::from(renamed_any);
+                    eprintln!("shared cargo cache sweep removal failed: {err}");
+                }
+            }
+        }
         Ok((count, bytes))
     }
 
+    fn cargo_target_key_sets(
+        &self,
+        active_run_ids: &std::collections::HashSet<&String>,
+        timestamp: i64,
+    ) -> Result<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> {
+        let active_ids: Vec<String> = active_run_ids.iter().map(|s| (*s).clone()).collect();
+        let (protected_repos, known_repos): (Vec<String>, Vec<String>) = self.store.read(|db| {
+            let mut protected = Vec::new();
+            let mut stmt = db.prepare(
+                "SELECT DISTINCT r.repo_cwd FROM runs r
+                 WHERE r.status IN ('pending', 'running')
+                    OR julianday(r.updated_at) >= julianday(?1, 'unixepoch', '-6 hours')
+                    OR EXISTS (SELECT 1 FROM attempts a WHERE a.run_id=r.id AND a.status='running')",
+            )?;
+            for row in stmt.query_map([timestamp], |r| r.get::<_, String>(0))? {
+                protected.push(row?);
+            }
+            let has_gates: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_gates')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_gates {
+                let mut g_stmt = db.prepare(
+                    "SELECT DISTINCT r.repo_cwd FROM pr_gates g
+                     JOIN runs r ON r.id = g.run_id
+                     WHERE (g.kind = 'job_branch'
+                            AND g.status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested', 'awaiting_checks'))
+                        OR julianday(g.updated_at) >= julianday(?1, 'unixepoch', '-6 hours')",
+                )?;
+                for row in g_stmt.query_map([timestamp], |r| r.get::<_, String>(0))? {
+                    protected.push(row?);
+                }
+            }
+            for id in active_ids {
+                if let Some(repo) = db
+                    .query_row("SELECT repo_cwd FROM runs WHERE id=?1", [&id], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                {
+                    protected.push(repo);
+                }
+            }
+            let mut all_stmt = db.prepare("SELECT DISTINCT repo_cwd FROM runs")?;
+            let known = all_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((protected, known))
+        })?;
+        let key_for = |repo: &str| {
+            crate::worktree::shared_cargo_target_dir(&self.cache_dir, Path::new(repo))
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        };
+        let protected_keys = protected_repos
+            .into_iter()
+            .filter_map(|r| key_for(&r))
+            .collect();
+        let known_keys = known_repos
+            .into_iter()
+            .filter_map(|r| key_for(&r))
+            .collect();
+        Ok((protected_keys, known_keys))
+    }
+
     pub fn new(store: Store, git: Arc<MirrorManager>) -> Self {
+        let cache_dir = crate::worktree::default_cache_dir_for_state(&git.root);
         Self {
             store,
             git,
+            cache_dir,
             gate: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn with_cache_dir(mut self, cache_dir: PathBuf) -> Self {
+        self.cache_dir = cache_dir;
+        self
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn shared_cargo_target_dir(&self, project_root: &Path) -> PathBuf {
+        crate::worktree::shared_cargo_target_dir(&self.cache_dir, project_root)
     }
     pub fn get(&self, id: &str) -> Result<RunDto> {
         self.store.read(|db| load_run(db, id))
@@ -1820,6 +2001,122 @@ mod tests {
         )
         .unwrap();
         assert!(!dir.path().join("worktrees/r00000003-a1/target").exists());
+    }
+
+    #[test]
+    fn shared_cargo_target_dir_lives_under_cache_dir_and_is_swept_and_counted() {
+        let (dir, store, mut runs) = test_manager();
+        let cache_dir = dir.path().join("polyclave-cache");
+        runs = runs.with_cache_dir(cache_dir.clone());
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+
+        let target_dir = runs.shared_cargo_target_dir(&checkout);
+        assert!(
+            target_dir.starts_with(&cache_dir),
+            "{target_dir:?} not under {cache_dir:?}"
+        );
+        assert_ne!(target_dir, checkout.join("target"));
+
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let payload = b"shared-cargo-artifacts";
+        std::fs::write(target_dir.join("lib.rlib"), payload).unwrap();
+
+        let repo_str = checkout.to_string_lossy().into_owned();
+        seed_run(&store, "r00000010", "done", None);
+        store
+            .write({
+                let repo_str = repo_str.clone();
+                move |db| {
+                    db.execute("UPDATE tickets SET repo_cwd=?1 WHERE id='t1'", [&repo_str])?;
+                    db.execute(
+                        "UPDATE runs SET repo_cwd=?1, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 hours') WHERE id='r00000010'",
+                        [&repo_str],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let gate = store
+            .create_job_branch_pr_gate(
+                polyclave_store::NewJobBranchPrGate {
+                    run_id: "r00000010".into(),
+                    ticket_id: "t1".into(),
+                    repo_slug: "local/checkout".into(),
+                    job_branch: "lead/cache-sweep".into(),
+                    base_branch: "main".into(),
+                    base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    touched_paths: vec!["src/**".into()],
+                },
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::AwaitingChecks)
+            .unwrap();
+
+        // While the gate is active in awaiting_checks, the shared Cargo target dir is kept.
+        let (kept_count, kept_bytes) = runs
+            .sweep_build_caches_at(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(7 * 3600),
+                &[],
+            )
+            .unwrap();
+        assert_eq!((kept_count, kept_bytes), (0, 0));
+        assert!(target_dir.exists());
+
+        // Once the gate settles and is > 6h old, sweep removes the shared Cargo target dir
+        // and counts its bytes in `(count, bytes)`.
+        store
+            .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Merged)
+            .unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(7 * 3600);
+        let (swept_count, swept_bytes) = runs.sweep_build_caches_at(future, &[]).unwrap();
+        assert_eq!(swept_count, 1);
+        assert_eq!(swept_bytes, payload.len() as u64);
+        assert!(!target_dir.exists());
+        assert_eq!(
+            std::fs::read_dir(crate::worktree::shared_cargo_target_root(&cache_dir))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn dispatch_space_guard_counts_separate_cache_volume() {
+        use crate::runner::TurnRunner;
+        let (dir, _store, mut runs) = test_manager();
+        let state = dir.path().to_path_buf();
+        let cache_dir = dir.path().join("separate-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        runs = runs.with_cache_dir(cache_dir.clone());
+        runs.set_min_free_bytes(100).unwrap();
+
+        let state_check = state.clone();
+        let cache_check = cache_dir.clone();
+        let runner = TurnRunner::for_sweep_test(runs.clone(), state.clone()).with_free_space_probe(
+            move |path| {
+                if path == state_check {
+                    Ok(200)
+                } else if path == cache_check {
+                    Ok(90)
+                } else {
+                    Ok(200)
+                }
+            },
+        );
+        let err = runner
+            .check_free_space()
+            .expect_err("low cache volume must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("90") && msg.contains("100"), "{msg}");
+
+        let ok_runner = TurnRunner::for_sweep_test(runs, state).with_free_space_probe(|_| Ok(150));
+        ok_runner.check_free_space().unwrap();
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub const DEFAULT_MIN_FREE_BYTES: u64 = 20_000_000_000;
 
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
-fn free_space(path: &Path) -> std::io::Result<u64> {
+pub fn free_space(path: &Path) -> std::io::Result<u64> {
     use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
     use std::os::unix::ffi::OsStrExt;
     unsafe extern "C" {
@@ -69,7 +69,7 @@ fn free_space(path: &Path) -> std::io::Result<u64> {
 }
 
 #[cfg(windows)]
-fn free_space(path: &Path) -> std::io::Result<u64> {
+pub fn free_space(path: &Path) -> std::io::Result<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -120,6 +120,7 @@ mod free_space_tests {
 pub struct TurnRunner {
     pub runs: RunManager,
     pub(crate) state: PathBuf,
+    pub(crate) cache_dir: PathBuf,
     pub(crate) host: String,
     pub(crate) boot: String,
     supervisor: PathBuf,
@@ -147,9 +148,11 @@ pub struct RunnerConfig {
 impl TurnRunner {
     #[cfg(test)]
     pub(crate) fn for_sweep_test(runs: RunManager, state: PathBuf) -> Self {
+        let cache_dir = runs.cache_dir().to_path_buf();
         Self {
             runs,
             state,
+            cache_dir,
             host: "test".into(),
             boot: "test".into(),
             supervisor: "unused".into(),
@@ -211,9 +214,11 @@ impl TurnRunner {
                 ))
             }
         }
+        let cache_dir = runs.cache_dir().to_path_buf();
         Ok(Self {
             runs,
             state,
+            cache_dir,
             host,
             boot: boot_epoch().map_err(|_| Error::Invalid("boot identity unavailable"))?,
             supervisor: config.supervisor,
@@ -248,6 +253,17 @@ impl TurnRunner {
             return Err(Error::Refused(format!(
                 "state volume has {free} free bytes; dispatch requires {threshold} bytes"
             )));
+        }
+        let cache_probe = crate::worktree::existing_ancestor(&self.cache_dir);
+        if cache_probe != self.state {
+            let cache_free = (self.free_space)(cache_probe).map_err(|e| {
+                Error::Refused(format!("cannot determine cache volume free space: {e}"))
+            })?;
+            if cache_free < threshold {
+                return Err(Error::Refused(format!(
+                    "cache volume has {cache_free} free bytes; dispatch requires {threshold} bytes"
+                )));
+            }
         }
         Ok(())
     }

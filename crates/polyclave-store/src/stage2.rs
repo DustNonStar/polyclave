@@ -102,7 +102,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     // columns above are added first, so the rebuild carries them. `user_version`
     // still stays 10.
     let accepts_state: bool = db.query_row(
-        "SELECT instr(COALESCE((SELECT sql FROM sqlite_master WHERE name='pr_gates'),''),
+        "SELECT instr(COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='pr_gates'),''),
                           'awaiting_checks') > 0",
         [],
         |r| r.get(0),
@@ -127,10 +127,21 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            exit_status INTEGER NOT NULL,
            output      TEXT NOT NULL,
            passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
+           status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
            recorded_at TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);",
     )?;
+    let has_check_status: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gate_checks') WHERE name='status')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_check_status {
+        db.execute_batch(
+            "ALTER TABLE pr_gate_checks ADD COLUMN status TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished'));",
+        )?;
+    }
     Ok(())
 }
 
@@ -297,6 +308,7 @@ CREATE TABLE IF NOT EXISTS pr_gate_checks (
   exit_status INTEGER NOT NULL,
   output      TEXT NOT NULL,
   passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
+  status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
   recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);
@@ -541,16 +553,17 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
         });
     }
     let mut check_stmt = db.prepare(
-        "SELECT command,exit_status,output,passed,checked_sha,recorded_at
+        "SELECT command,exit_status,output,passed,checked_sha,recorded_at,status
          FROM pr_gate_checks WHERE pr_gate_id=?1 ORDER BY rowid",
     )?;
     let mut check_rows = check_stmt.query([id])?;
     while let Some(r) = check_rows.next()? {
+        let finished = r.get::<_, String>(6)? == "finished";
         gate.host_checks.push(PrGateCheckDto {
             command: r.get(0)?,
             exit_status: r.get(1)?,
             output: r.get(2)?,
-            passed: r.get::<_, i64>(3)? != 0,
+            passed: finished && r.get::<_, i64>(3)? != 0,
             checked_sha: r.get(4)?,
             recorded_at: r.get(5)?,
         });
@@ -1035,6 +1048,63 @@ impl Store {
         })
     }
 
+    /// Marks a host check command as started (`status = 'running'`, `passed = 0`)
+    /// before executing it, so a daemon crash mid-check is never treated as passed.
+    pub fn begin_pr_gate_check(
+        &self,
+        gate_id: &str,
+        checked_sha: &str,
+        command: &str,
+    ) -> Result<()> {
+        ensure(
+            !command.trim().is_empty() && !checked_sha.trim().is_empty(),
+            "check command and sha are required",
+        )?;
+        let (gate_id, checked_sha, command) = (
+            gate_id.to_owned(),
+            checked_sha.to_owned(),
+            command.to_owned(),
+        );
+        self.write(move |db| {
+            let (_, armed, _) = gate_state(db, &gate_id)?;
+            if armed {
+                return Err(Error::ConflictError);
+            }
+            let id = new_id('k');
+            let at = now(db)?;
+            db.execute(
+                "DELETE FROM pr_gate_checks
+                 WHERE pr_gate_id=?1 AND checked_sha=?2 AND command=?3",
+                params![gate_id, checked_sha, command],
+            )?;
+            db.execute(
+                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,status,recorded_at)
+                 VALUES(?1,?2,?3,?4,-1,'',0,'running',?5)",
+                params![id, gate_id, checked_sha, command, at],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Returns commands that have already finished and passed for `(gate_id, checked_sha)`.
+    pub fn finished_passed_pr_gate_checks(
+        &self,
+        gate_id: &str,
+        checked_sha: &str,
+    ) -> Result<Vec<String>> {
+        let (gate_id, checked_sha) = (gate_id.to_owned(), checked_sha.to_owned());
+        self.read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT command FROM pr_gate_checks
+                 WHERE pr_gate_id=?1 AND checked_sha=?2 AND status='finished' AND passed=1",
+            )?;
+            let rows = stmt
+                .query_map(params![gate_id, checked_sha], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn record_pr_gate_check(&self, gate_id: &str, check: NewPrGateCheck) -> Result<PrGateDto> {
         ensure(
             !check.command.trim().is_empty() && !check.checked_sha.trim().is_empty(),
@@ -1061,8 +1131,8 @@ impl Store {
                 params![gate_id, check.checked_sha, check.command],
             )?;
             db.execute(
-                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,recorded_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,status,recorded_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'finished',?8)",
                 params![
                     id,
                     gate_id,
@@ -1804,5 +1874,175 @@ mod tests {
             .active_job_branch_gate("t1", "lead/gate-local")
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn pre_job_b_pr_gates_upgrade_preserves_rows_fks_indexes_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let store = Store::open(&path).unwrap();
+        seed_run(&store, "t1", "r1", "/tmp/repo-a");
+        seed_run(&store, "t1", "r2", "/tmp/repo-a");
+        drop(store);
+
+        // Replace `pr_gates`, `pr_reviews`, and drop Job-B objects to simulate a live
+        // pre-job-B ledger (including an older status CHECK that triggers `rebuild_pr_gates`).
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE IF EXISTS pr_gate_checks;
+             DROP TABLE IF EXISTS pr_reviews;
+             DROP TABLE IF EXISTS pr_gates;
+             CREATE TABLE pr_gates (
+               id                    TEXT PRIMARY KEY,
+               run_id                TEXT NOT NULL REFERENCES runs(id),
+               ticket_id             TEXT NOT NULL REFERENCES tickets(id),
+               repo_slug             TEXT NOT NULL,
+               branch                TEXT NOT NULL,
+               base_sha              TEXT NOT NULL,
+               head_sha              TEXT NOT NULL,
+               pr_number             INTEGER,
+               pr_url                TEXT,
+               status                TEXT NOT NULL CHECK (status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
+                                       'awaiting_human_approval', 'awaiting_merger', 'approved', 'auto_merge_armed', 'merged', 'escalated', 'paused', 'failed')),
+               touched_paths_json    TEXT NOT NULL DEFAULT '[]',
+               scope_violations_json TEXT NOT NULL DEFAULT '[]',
+               revise_rounds         INTEGER NOT NULL DEFAULT 0 CHECK (revise_rounds >= 0),
+               auto_merge_armed      INTEGER NOT NULL DEFAULT 0 CHECK (auto_merge_armed IN (0, 1)),
+               remote_intent         TEXT CHECK (remote_intent IN ('enable', 'disable')),
+               created_at            TEXT NOT NULL,
+               updated_at            TEXT NOT NULL,
+               review_mode           TEXT,
+               scm_policy            TEXT,
+               merger_login          TEXT,
+               merger_comment_sha    TEXT,
+               status_detail         TEXT,
+               escalation_report_json TEXT,
+               escalation_route_json TEXT
+             );
+             CREATE INDEX pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;
+             CREATE TABLE pr_reviews (
+               id                TEXT PRIMARY KEY,
+               pr_gate_id        TEXT NOT NULL REFERENCES pr_gates(id),
+               reviewer_vendor   TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh')),
+               reviewer_model    TEXT NOT NULL,
+               reviewed_sha      TEXT NOT NULL,
+               verdict           TEXT NOT NULL CHECK (verdict IN ('approve', 'revise')),
+               comments          TEXT NOT NULL,
+               github_review_id  INTEGER,
+               created_at        TEXT NOT NULL,
+               coverage_json     TEXT
+             );
+             INSERT INTO pr_gates(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
+                 touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,created_at,updated_at,
+                 review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json)
+             VALUES
+               ('g-old-1','r1','t1','org/repo','feat/one','base1','head1',42,'https://example.invalid/pr/42','merged',
+                '[\"src/**\"]','[]',1,0,NULL,'2026-01-01T00:00:00.000Z','2026-01-01T00:05:00.000Z',
+                'daily_heterogeneous','designated_merger','merger-bot','head1','merged ok',NULL,NULL),
+               ('g-old-2','r2','t1','org/repo','feat/two','base2','head2',43,'https://example.invalid/pr/43','failed',
+                '[\"src/a.rs\"]','[\"outside.rs\"]',2,0,'disable','2026-01-02T00:00:00.000Z','2026-01-02T00:05:00.000Z',
+                'token_saver_blind','strict',NULL,NULL,'check failed',
+                '{\"what_happened\":\"x\",\"why\":\"y\",\"options\":[],\"recommendation\":\"z\",\"author_model_vendor\":\"openai\",\"author_model\":\"gpt-5\",\"generated_by\":\"host\"}',
+                '{\"Hub\":{\"session_id\":\"hub\"}}');
+             INSERT INTO pr_reviews(id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,comments,github_review_id,created_at,coverage_json)
+             VALUES
+               ('v-old-1','g-old-1','claude','claude-sonnet-4-6','head1','approve','VERDICT: APPROVE',9001,'2026-01-01T00:02:00.000Z',
+                '{\"base_sha\":\"base1\",\"head_sha\":\"head1\",\"chunks\":[],\"excluded\":[],\"total_files\":1}');
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        drop(db);
+
+        // Run upgrade twice via Store::open (plus direct upgrade call) and verify everything survives.
+        let store1 = Store::open(&path).unwrap();
+        let g1_first = store1.pr_gate("g-old-1").unwrap();
+        let g2_first = store1.pr_gate("g-old-2").unwrap();
+        drop(store1);
+
+        let store2 = Store::open(&path).unwrap();
+        let g1_second = store2.pr_gate("g-old-1").unwrap();
+        let g2_second = store2.pr_gate("g-old-2").unwrap();
+        assert_eq!(g1_first, g1_second);
+        assert_eq!(g2_first, g2_second);
+
+        assert_eq!(g1_second.kind, PrGateKind::PerRun);
+        assert_eq!(g1_second.job_branch, None);
+        assert_eq!(g1_second.base_branch, None);
+        assert_eq!(g1_second.approved_at, None);
+        assert_eq!(g1_second.merged_sha, None);
+        assert_eq!(g1_second.pr_number, Some(42));
+        assert_eq!(
+            g1_second.pr_url.as_deref(),
+            Some("https://example.invalid/pr/42")
+        );
+        assert_eq!(g1_second.status, PrGateStatus::Merged);
+        assert_eq!(g1_second.merger_login.as_deref(), Some("merger-bot"));
+        assert_eq!(g1_second.status_detail.as_deref(), Some("merged ok"));
+        assert_eq!(g1_second.reviews.len(), 1);
+        assert_eq!(g1_second.reviews[0].id, "v-old-1");
+        assert_eq!(g1_second.reviews[0].github_review_id, Some(9001));
+
+        assert_eq!(g2_second.status, PrGateStatus::Failed);
+        assert_eq!(g2_second.revise_rounds, 2);
+        assert_eq!(g2_second.scope_violations, vec!["outside.rs".to_owned()]);
+        assert_eq!(g2_second.status_detail.as_deref(), Some("check failed"));
+
+        // Verify foreign keys, indexes, and idempotent second upgrade().
+        store2
+            .read(|db| {
+                let fk_issues: i64 =
+                    db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                        r.get(0)
+                    })?;
+                assert_eq!(fk_issues, 0);
+                for index in [
+                    "pr_gates_armed",
+                    "pr_gates_active_job_branch",
+                    "pr_gate_checks_by_gate",
+                ] {
+                    let exists: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                        [index],
+                        |r| r.get(0),
+                    )?;
+                    assert!(exists, "missing index {index} after rebuild");
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        upgrade(&db).unwrap();
+        drop(db);
+
+        // Unique partial index enforces at most one active job-branch gate.
+        store2
+            .create_job_branch_pr_gate(
+                NewJobBranchPrGate {
+                    run_id: "r1".into(),
+                    ticket_id: "t1".into(),
+                    repo_slug: "org/repo".into(),
+                    job_branch: "lead/mig".into(),
+                    base_branch: "main".into(),
+                    base_sha: "base1".into(),
+                    head_sha: "head1".into(),
+                    touched_paths: vec!["src/**".into()],
+                },
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let dup = store2.write(|db| {
+            db.execute(
+                "INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,status,created_at,updated_at)
+                 VALUES('g-dup-mig','r2','t1','job_branch','lead/mig','org/repo','lead/mig','b','h','pending','now','now')",
+                [],
+            )?;
+            Ok(())
+        });
+        assert!(matches!(dup, Err(Error::ConflictError)));
     }
 }

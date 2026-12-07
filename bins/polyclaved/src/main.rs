@@ -70,10 +70,12 @@ async fn serve(state: PathBuf) -> io::Result<()> {
         .unwrap_or(4310);
     let api = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let store = Store::open(state.join("polyclave.sqlite")).map_err(io::Error::other)?;
+    let cache = cache_dir(&state)?;
     let runs = RunManager::new(
         store.clone(),
         Arc::new(MirrorManager::new(&state).map_err(io::Error::other)?),
-    );
+    )
+    .with_cache_dir(cache);
     let host = Uuid::new_v4().simple().to_string();
     let (endpoint, mcp) = Mcp::new(store.clone(), host.clone(), Arc::new(runs.clone()))
         .listen()
@@ -232,17 +234,34 @@ pub(crate) fn state_dir() -> io::Result<PathBuf> {
             .ok_or_else(|| io::Error::other("no local data directory"))?
             .join("polyclave")
     };
+    ensure_private_dir_canonical(&p)
+}
+
+pub(crate) fn cache_dir(state: &Path) -> io::Result<PathBuf> {
+    let p = if let Some(p) = std::env::var_os("POLYCLAVE_CACHE_DIR").filter(|v| !v.is_empty()) {
+        PathBuf::from(p)
+    } else if std::env::var_os("POLYCLAVE_STATE_DIR").is_some() {
+        state.join("cache")
+    } else {
+        dirs::cache_dir()
+            .map(|d| d.join("polyclave"))
+            .unwrap_or_else(|| state.join("cache"))
+    };
+    ensure_private_dir_canonical(&p)
+}
+
+fn ensure_private_dir_canonical(p: &Path) -> io::Result<PathBuf> {
     if let Some(parent) = p.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    match create_private_dir(&p) {
+    match create_private_dir(p) {
         Ok(()) => (),
         Err(e)
             if e.kind() == io::ErrorKind::AlreadyExists
                 && p.symlink_metadata()?.file_type().is_dir() => {}
         Err(e) => return Err(e),
     }
-    polyclave_os::canonical_real_path(&p)
+    polyclave_os::canonical_real_path(p)
 }
 
 fn lock_host(state: &Path) -> io::Result<std::fs::File> {

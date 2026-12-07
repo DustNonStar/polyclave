@@ -552,6 +552,108 @@ impl MirrorManager {
         })
     }
 
+    /// Resolves the repository's main/default branch host-side without trusting
+    /// any caller-supplied branch name.
+    pub fn resolve_repo_main_branch(&self, repo: &Path) -> Result<String> {
+        self.with_repo(repo, |repo| {
+            let origin_head = self.git(
+                repo,
+                ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+            )?;
+            if origin_head.status.success() {
+                if let Some(name) = String::from_utf8_lossy(&origin_head.stdout)
+                    .trim()
+                    .strip_prefix("refs/remotes/origin/")
+                {
+                    if !name.is_empty()
+                        && !name.starts_with("lead/")
+                        && self.ref_tip(repo, &format!("refs/heads/{name}"))?.is_some()
+                    {
+                        return Ok(name.to_owned());
+                    }
+                }
+            }
+            for candidate in ["main", "master"] {
+                if self
+                    .ref_tip(repo, &format!("refs/heads/{candidate}"))?
+                    .is_some()
+                {
+                    return Ok(candidate.to_owned());
+                }
+            }
+            let head = self.git(repo, ["symbolic-ref", "--quiet", "HEAD"])?;
+            if head.status.success() {
+                if let Some(name) = String::from_utf8_lossy(&head.stdout)
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                {
+                    if !name.is_empty() && !name.starts_with("lead/") {
+                        return Ok(name.to_owned());
+                    }
+                }
+            }
+            Err(GitError::Invalid("could not determine project main branch"))
+        })
+    }
+
+    /// Returns `(commit_sha, run_id_trailers)` for every commit in `base_sha..head_sha`.
+    pub fn job_branch_range_commits(
+        &self,
+        repo: &Path,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        validate_oid(base_sha)?;
+        validate_oid(head_sha)?;
+        self.with_repo(repo, |repo| {
+            let range = format!("{base_sha}..{head_sha}");
+            let out = self.require(
+                repo,
+                [
+                    "log",
+                    "--format=%H%x09%(trailers:key=Run-Id,valueonly,separator=,)",
+                    &range,
+                ],
+                "list job branch commits",
+            )?;
+            let mut commits = Vec::new();
+            for line in out.lines() {
+                let line = line.trim_end();
+                if line.is_empty() {
+                    continue;
+                }
+                let (sha, trailers) = line.split_once('\t').unwrap_or((line, ""));
+                let run_ids = trailers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                commits.push((sha.trim().to_owned(), run_ids));
+            }
+            Ok(commits)
+        })
+    }
+
+    /// Validates that `job_branch` has `lead/<job>` form and is a valid git branch name.
+    pub fn validate_job_branch_name(&self, repo: &Path, job_branch: &str) -> Result<()> {
+        let Some(job) = job_branch.strip_prefix("lead/") else {
+            return Err(GitError::Invalid("job branch must start with lead/"));
+        };
+        if job.is_empty() || job.chars().any(char::is_whitespace) {
+            return Err(GitError::Invalid("job branch must have lead/<job> form"));
+        }
+        self.with_repo(repo, |repo| {
+            let full = format!("refs/heads/{job_branch}");
+            self.require(
+                repo,
+                ["check-ref-format", full.as_str()],
+                "invalid job branch",
+            )?;
+            Ok(())
+        })
+    }
+
     /// Resolves `base_branch` and `job_branch` in `repo`, validates `base_sha != head_sha`
     /// with `base_sha` an ancestor of `head_sha`, and ensures both commits are present
     /// in `mirror` under immutable SHA-keyed `refs/polyclave-job/<sha>` refs.
@@ -1538,5 +1640,55 @@ exec git "$@"
         ] {
             assert_eq!(strip_url_credentials(raw), clean, "{raw}");
         }
+    }
+
+    #[test]
+    fn resolves_main_branch_and_lists_job_branch_commits_with_trailers() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&["init", "-b", "trunk", "--template="]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        let mgr = super::MirrorManager::new(dir.path()).unwrap();
+        assert_eq!(mgr.resolve_repo_main_branch(&repo).unwrap(), "trunk");
+
+        git(&["checkout", "-b", "lead/my-job"]);
+        std::fs::write(repo.join("f.txt"), "c1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c1", "--trailer", "Run-Id: r1"]);
+        let c1 = git(&["rev-parse", "HEAD"]);
+        // On a lead/* branch, `resolve_repo_main_branch` falls back to `trunk` only if named main/master/origin;
+        // once a `main` branch exists it picks `main` over checked-out `lead/*`.
+        git(&["branch", "main", &base_sha]);
+        assert_eq!(mgr.resolve_repo_main_branch(&repo).unwrap(), "main");
+
+        let commits = mgr.job_branch_range_commits(&repo, &base_sha, &c1).unwrap();
+        assert_eq!(commits, vec![(c1, vec!["r1".to_owned()])]);
+        assert!(mgr.validate_job_branch_name(&repo, "lead/my-job").is_ok());
+        assert!(mgr.validate_job_branch_name(&repo, "lead/").is_err());
+        assert!(mgr.validate_job_branch_name(&repo, "main").is_err());
+        assert!(mgr
+            .validate_job_branch_name(&repo, "lead/bad..ref")
+            .is_err());
     }
 }

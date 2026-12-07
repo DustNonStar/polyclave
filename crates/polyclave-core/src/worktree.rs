@@ -3,38 +3,99 @@ use crate::{
     GitError,
 };
 use polyclave_os::{canonical_real_path, create_private_dir, resolve_cli_binary};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
-pub(crate) fn rename_build_caches(root: &Path, timestamp: u64) -> std::io::Result<bool> {
+/// Resolves the Polyclave cache directory for a given state root when no
+/// explicit platform cache override was provided.
+pub fn default_cache_dir_for_state(state: &Path) -> PathBuf {
+    if let Some(val) = std::env::var_os("POLYCLAVE_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(val);
+    }
+    state.join("cache")
+}
+
+/// Root directory holding host-owned per-project shared Cargo `CARGO_TARGET_DIR` caches.
+pub fn shared_cargo_target_root(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("cargo-target")
+}
+
+/// Returns the deterministic host-owned shared Cargo target directory for `project_root`
+/// under `cache_dir` (never inside the user's checkout `target/`).
+pub fn shared_cargo_target_dir(cache_dir: &Path, project_root: &Path) -> PathBuf {
+    let canonical =
+        canonical_real_path(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let slug: String = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let slug = if slug.is_empty() { "repo" } else { &slug };
+    shared_cargo_target_root(cache_dir).join(format!("{slug}-{hex}"))
+}
+
+/// Nearest existing ancestor of `path` so `statvfs`/`GetDiskFreeSpaceExW` works
+/// even before a cache directory has been created.
+pub fn existing_ancestor(path: &Path) -> &Path {
+    for ancestor in path.ancestors() {
+        if !ancestor.as_os_str().is_empty() && std::fs::symlink_metadata(ancestor).is_ok() {
+            return ancestor;
+        }
+    }
+    path
+}
+
+pub(crate) fn rename_dir_for_sweep(
+    parent: &Path,
+    name: &str,
+    timestamp: u64,
+) -> std::io::Result<bool> {
     use std::{fs, io};
-    if !fs::symlink_metadata(root)?.file_type().is_dir() {
-        return Err(io::Error::other("worktree is not a directory"));
+    let path = parent.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        remove_entry(&path, &meta)?;
+    } else {
+        let dest = parent.join(format!(".polyclave-swept-{name}-{timestamp}"));
+        if fs::symlink_metadata(&dest).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "sweep destination exists",
+            ));
+        }
+        fs::rename(&path, &dest)?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn rename_build_caches(root: &Path, timestamp: u64) -> std::io::Result<bool> {
+    if !std::fs::symlink_metadata(root)?.file_type().is_dir() {
+        return Err(std::io::Error::other("worktree is not a directory"));
     }
     let mut changed = false;
     for name in ["target", "node_modules", "dist"] {
-        let path = root.join(name);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if meta.file_type().is_symlink() {
-            remove_entry(&path, &meta)?;
-        } else {
-            let dest = root.join(format!(".polyclave-swept-{name}-{timestamp}"));
-            if fs::symlink_metadata(&dest).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "sweep destination exists",
-                ));
-            }
-            fs::rename(&path, &dest)?;
+        if rename_dir_for_sweep(root, name, timestamp)? {
+            changed = true;
         }
-        changed = true;
     }
     Ok(changed)
 }

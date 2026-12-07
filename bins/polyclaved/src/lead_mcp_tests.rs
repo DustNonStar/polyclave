@@ -1533,10 +1533,16 @@ fn open_pr_gate_schema_exposes_job_branch_and_base_branch() {
     let arr = tools.as_array().unwrap();
     let open = arr.iter().find(|t| t["name"] == "open_pr_gate").unwrap();
     let props = open["inputSchema"]["properties"].as_object().unwrap();
-    for key in ["branch", "job_branch", "base_branch", "work_list"] {
+    for key in ["branch", "job_branch", "work_list"] {
         assert!(
             props.contains_key(key),
             "missing {key} in open_pr_gate schema"
+        );
+    }
+    for forbidden in ["base_branch", "base_sha", "touched_paths"] {
+        assert!(
+            !props.contains_key(forbidden),
+            "{forbidden} must not be exposed in open_pr_gate schema"
         );
     }
 }
@@ -1577,7 +1583,6 @@ fn open_pr_gate_forwards_job_branch_fields_and_rejects_invalid_types() {
                         "run_id": "t1",
                         "branch": "lead/gate-local",
                         "job_branch": "lead/gate-local",
-                        "base_branch": "main",
                         "work_list": "Job B1"
                     }
                 }
@@ -1594,18 +1599,37 @@ fn open_pr_gate_forwards_job_branch_fields_and_rejects_invalid_types() {
                     }
                 }
             }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_pr_gate",
+                    "arguments": {
+                        "run_id": "t1",
+                        "branch": "lead/gate-local",
+                        "job_branch": "lead/gate-local",
+                        "base_branch": "release"
+                    }
+                }
+            }),
         ],
     );
-    assert_eq!(replies.len(), 2);
+    assert_eq!(replies.len(), 3);
     assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
     assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+    assert_eq!(replies[2]["result"]["isError"], true, "{}", replies[2]);
 
     let calls = seen_calls.lock().unwrap();
-    assert_eq!(calls.len(), 1, "invalid job_branch must not hit HTTP");
+    assert_eq!(
+        calls.len(),
+        1,
+        "invalid job_branch or caller base_branch must not hit HTTP"
+    );
     assert_eq!(calls[0].0, "POST /api/pr-gates/t1/run");
     assert_eq!(calls[0].1["branch"], "lead/gate-local");
     assert_eq!(calls[0].1["job_branch"], "lead/gate-local");
-    assert_eq!(calls[0].1["base_branch"], "main");
+    assert!(calls[0].1.get("base_branch").is_none());
     assert_eq!(calls[0].1["work_list"], "Job B1");
 
     let _ = http_json_call(
