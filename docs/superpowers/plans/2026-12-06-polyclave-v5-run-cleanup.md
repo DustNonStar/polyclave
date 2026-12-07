@@ -26,6 +26,16 @@
 - [ ] **Step 4:** on daemon startup, sweep worktrees whose Run is `failed` or `interrupted`, or whose gate is already `Merged` or `Failed` — never a `done` Run whose gate is still open and never one with no gate at all. Test: a `failed` Run and a merged-gate `done` Run are cleaned at boot; a `needs_review` one and a `done` one with an open gate are not.
 - [ ] **Step 5:** commit `feat(daemon): a finished run leaves no build output`.
 
+### Task 1b: a done Run whose result is final without a gate (merge review finding)
+
+The predicate above cleans nothing that has no gate — and that is the case that filled the disk: at the time of the merge review 225 of 248 `done` Runs had no gate and no resolution, because no PR gate has opened since 2026-12-02. Without this, the disk fills again before gate-pipeline lands.
+
+- [ ] **Step 1: a `done` Run is also swept when its result is final without a gate** — its `resolution` is set by the lead (`accept`, `reject`, or superseded), or its result commit is reachable from the mirror's main. Sweep from that path only: `resolve_run`, or the startup scan. Never from Run completion.
+- [ ] **Step 2: the startup scan** also sweeps `done` Runs with no open gate whose result is final by that rule.
+- [ ] **Step 3:** no age rule in this job. If one is wanted for unresolved `done` Runs later, it is a separate rule (for example older than 7 days) with its own log line saying what it swept and why — written into the work list before it is coded.
+- [ ] **Step 4: failing tests.** A `done` Run without a gate keeps `target/` at completion; resolving it `accept` removes `target/`; a gate opened **before** the resolution still builds from that output; a `done` Run whose commit is reachable from the mirror's main is swept at startup.
+- [ ] **Step 5:** commit `fix(daemon): sweep a done run when its result is final without a gate`.
+
 ## Task 2: a full disk refuses a dispatch
 
 - [ ] **Step 1: failing test.** With free space stubbed below the threshold, `POST /api/runs` is refused with a clear error naming the threshold and the free space, and a host notice is posted to the lead session. Above the threshold the dispatch proceeds.
