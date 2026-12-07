@@ -3300,8 +3300,32 @@ async fn scm_events_route_to_the_owning_hub_and_wake_it() {
 
     for (owner, slug) in &owners {
         let other = if owner == "hub-a" { "hub-b" } else { "hub-a" };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wake_diagnostics = |owner: &str| -> String {
+            let messages = hub.store.hub_messages(owner).map(|messages| {
+                messages
+                    .into_iter()
+                    .map(|m| (m.id, m.source, m.queued, m.turn_id, m.metadata))
+                    .collect::<Vec<_>>()
+            });
+            let turns = hub.store.read(|db| {
+                let mut query = db.prepare(
+                    "SELECT id, status, end_reason FROM turns WHERE session_id=?1 ORDER BY id",
+                )?;
+                let rows = query.query_map([owner], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            });
+            let registered = hub.lifecycle.sessions.lock().unwrap().contains_key(owner);
+            format!("{owner} was not woken; messages (id, source, queued, turn_id, metadata): {messages:?}; turns (id, status, end_reason): {turns:?}; driver registered: {registered}")
+        };
         // Being woken means the Hub driver claimed the queued observation.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout_at(deadline, async {
             loop {
                 let claimed = hub
                     .store
@@ -3317,21 +3341,33 @@ async fn scm_events_route_to_the_owning_hub_and_wake_it() {
             }
         })
         .await
-        .unwrap_or_else(|_| {
-            let messages = hub.store.hub_messages(owner).map(|messages| {
-                messages.into_iter().map(|m| (m.id, m.source, m.queued, m.turn_id, m.metadata)).collect::<Vec<_>>()
-            });
-            let turns = hub.store.read(|db| {
-                let mut query = db.prepare("SELECT id, status, end_reason FROM turns WHERE session_id=?1 ORDER BY id")?;
-                let rows = query.query_map([owner], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))?;
-                Ok(rows.collect::<Result<Vec<_>, _>>()?)
-            });
-            let registered = hub.lifecycle.sessions.lock().unwrap().contains_key(owner);
-            panic!("{owner} was not woken; messages (id, source, queued, turn_id, metadata): {messages:?}; turns (id, status, end_reason): {turns:?}; driver registered: {registered}");
-        });
+        .unwrap_or_else(|_| panic!("{}", wake_diagnostics(owner)));
+        // Prove the woken Hub actually ran its turn and replied "ok".
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                let replied = hub
+                    .store
+                    .hub_messages(owner)
+                    .unwrap()
+                    .into_iter()
+                    .any(|m| m.source == "agent" && m.text == "ok");
+                if replied {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{}", wake_diagnostics(owner)));
         let messages = hub.store.hub_messages(owner).unwrap();
         assert!(
             messages.iter().all(is_expected_message),
+            "{owner}: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.source == "agent" && m.text == "ok"),
             "{owner}: {messages:?}"
         );
         let observations: Vec<_> = messages.iter().filter(|m| is_observation(m)).collect();
