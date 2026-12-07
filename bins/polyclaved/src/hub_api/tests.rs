@@ -3204,24 +3204,13 @@ async fn claim_error_preserves_a_concurrent_kick() {
         .unwrap()
         .unwrap();
     hub.kick("hub".into());
+    let drained = hub.lifecycle.drained.notified();
+    tokio::pin!(drained);
+    drained.as_mut().enable();
     release_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let claimed = hub
-                .store
-                .hub_messages("hub")
-                .unwrap()
-                .iter()
-                .find(|m| m.id == message.id)
-                .is_some_and(|m| m.turn_id.is_some());
-            if claimed {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), drained)
+        .await
+        .unwrap();
     let messages = hub.store.hub_messages("hub").unwrap();
     assert!(messages
         .iter()
@@ -3229,6 +3218,7 @@ async fn claim_error_preserves_a_concurrent_kick() {
         .unwrap()
         .turn_id
         .is_some());
+    assert!(!hub.lifecycle.sessions.lock().unwrap().contains_key("hub"));
     hub.close().await;
 }
 
