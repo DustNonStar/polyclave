@@ -20,7 +20,9 @@ pub use dsh::{
     dsh_user_headless_patch_from, dsh_worker, dsh_worker_from, parse_dsh, render_dsh_patch_yaml,
 };
 
-use polyclave_os::{canonical_real_path, create_private_dir, prepare_isolated_link};
+use polyclave_os::{
+    canonical_real_path, create_private_dir, prepare_isolated_link, write_private_file,
+};
 use polyclave_proto::{ReasoningEffort, Vendor};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -353,23 +355,31 @@ fn prepare_home_under_with_migration(
     Ok(isolated)
 }
 
+const HUB_MIGRATION_MARKER: &str = ".migrated-from-isolated";
+
 fn migrate_hub_session_state(
     state_dir: &Path,
     vendor: Vendor,
     dst_home: &Path,
 ) -> Result<(), Error> {
-    let vendor_name = vendor_capabilities(vendor).cli_name;
-    let src_home = state_dir.join("isolated-homes").join(vendor_name);
-    if !src_home.is_dir() {
+    // The marker lives under `hub-homes/<vendor>/`, which is already out of a
+    // sandboxed Worker's reach, so writing it does not make the Hub home
+    // writable by a Worker.
+    let marker = dst_home.join(HUB_MIGRATION_MARKER);
+    if std::fs::symlink_metadata(&marker).is_ok() {
         return Ok(());
     }
+    let vendor_name = vendor_capabilities(vendor).cli_name;
+    let src_home = state_dir.join("isolated-homes").join(vendor_name);
     let mut copied_bytes = 0u64;
-    for dir_name in vendor_session_state_dirs(vendor) {
-        let src_dir = src_home.join(dir_name);
-        if !src_dir.is_dir() {
-            continue;
+    if src_home.is_dir() {
+        for dir_name in vendor_session_state_dirs(vendor) {
+            let src_dir = src_home.join(dir_name);
+            if !src_dir.is_dir() {
+                continue;
+            }
+            copied_bytes += copy_dir_missing(&src_dir, &dst_home.join(dir_name))?;
         }
-        copied_bytes += copy_dir_missing(&src_dir, &dst_home.join(dir_name))?;
     }
     if copied_bytes > 0 {
         use std::io::Write;
@@ -378,6 +388,7 @@ fn migrate_hub_session_state(
             "migrated {vendor_name} hub session state: {copied_bytes} bytes"
         );
     }
+    write_private_file(&marker, b"")?;
     Ok(())
 }
 

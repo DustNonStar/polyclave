@@ -3128,7 +3128,63 @@ fn prepare_hub_home_succeeds_when_vendor_has_no_isolated_state() {
         let hub_home = prepare_hub_home_from(&state, vendor, None).unwrap();
         assert!(hub_home.is_dir());
         assert!(hub_home.join("skills").is_dir());
+        assert!(
+            hub_home.join(".migrated-from-isolated").is_file(),
+            "vendor {vendor:?} without isolated state should still receive migration marker"
+        );
     }
+
+    // Creating isolated state after the initial migration must not be copied on
+    // subsequent prepare_hub_home_from calls.
+    let late_sessions = state.join("isolated-homes").join("dsh").join("sessions");
+    std::fs::create_dir_all(&late_sessions).unwrap();
+    std::fs::write(late_sessions.join("late.json"), br#"{"id":"late"}"#).unwrap();
+    let hub_home = prepare_hub_home_from(&state, Vendor::Dsh, None).unwrap();
+    assert!(!hub_home.join("sessions").join("late.json").exists());
+}
+
+#[test]
+fn hub_home_migration_runs_once_per_vendor() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let user_src = dir.path().join("user-dsh");
+    let iso_dsh = state.join("isolated-homes").join("dsh");
+    let iso_sessions = iso_dsh.join("sessions");
+    let iso_cache = iso_dsh.join("llm-deepseek");
+    std::fs::create_dir_all(&user_src).unwrap();
+    std::fs::create_dir_all(&iso_sessions).unwrap();
+    std::fs::create_dir_all(&iso_cache).unwrap();
+
+    std::fs::write(iso_sessions.join("initial.json"), br#"{"id":"initial"}"#).unwrap();
+    std::fs::write(iso_cache.join("initial.bin"), b"initial-cache").unwrap();
+
+    let hub_home = prepare_hub_home_from(&state, Vendor::Dsh, Some(&user_src)).unwrap();
+    let marker = hub_home.join(".migrated-from-isolated");
+    assert!(
+        marker.is_file(),
+        "migration marker should exist after first run"
+    );
+    assert!(hub_home.join("sessions").join("initial.json").is_file());
+    assert!(hub_home.join("llm-deepseek").join("initial.bin").is_file());
+
+    // Simulate a Worker writing new files into its isolated home after Hub migration.
+    std::fs::write(iso_sessions.join("worker-only.json"), br#"{"id":"worker"}"#).unwrap();
+    std::fs::write(iso_cache.join("worker-only.bin"), b"worker-cache").unwrap();
+
+    let hub_home_again = prepare_hub_home_from(&state, Vendor::Dsh, Some(&user_src)).unwrap();
+    assert_eq!(hub_home_again, hub_home);
+    assert!(marker.is_file());
+    assert!(
+        !hub_home.join("sessions").join("worker-only.json").exists(),
+        "new worker session file must not be copied after migration marker exists"
+    );
+    assert!(
+        !hub_home
+            .join("llm-deepseek")
+            .join("worker-only.bin")
+            .exists(),
+        "new worker cache file must not be copied after migration marker exists"
+    );
 }
 
 #[cfg(unix)]
