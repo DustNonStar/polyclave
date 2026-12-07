@@ -698,11 +698,33 @@ pub enum RouteTarget {
     Hub { session_id: String },
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PrGateKind {
+    #[default]
+    PerRun,
+    JobBranch,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct PrGateCheckDto {
+    pub command: String,
+    pub exit_status: i32,
+    pub output: String,
+    pub passed: bool,
+    pub checked_sha: String,
+    pub recorded_at: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
 pub struct PrGateDto {
     pub id: String,
     pub run_id: String,
     pub ticket_id: String,
+    #[serde(default)]
+    pub kind: PrGateKind,
+    #[serde(default)]
+    pub job_branch: Option<String>,
     pub repo_slug: String,
     pub branch: String,
     pub base_sha: String,
@@ -720,6 +742,8 @@ pub struct PrGateDto {
     pub escalation_report: Option<EscalationReport>,
     pub escalation_route: Option<RouteTarget>,
     pub reviews: Vec<PrReviewDto>,
+    #[serde(default)]
+    pub host_checks: Vec<PrGateCheckDto>,
     pub updated_at: String,
 }
 

@@ -16,9 +16,9 @@ use polyclave_hub::{
     curation::MemoryCurator,
     pr_gate::{
         admit_pr_gate, execute_admitted_pr_gate, pause_all as pr_gate_pause_all, review_file_path,
-        valid_escalation_report, EscalationReportRequest, GitMirrorPusher, MirrorPusher,
-        PrGateDeps, ReviewOutcome, ReviewWorktreeRequest, ReviewerExecutor, ReviewerSpec,
-        RunPrGateRequest, WorkerReviseExecutor,
+        valid_escalation_report, EscalationReportRequest, GitMirrorPusher, HostCheckRunner,
+        MirrorPusher, PrGateDeps, ReviewOutcome, ReviewWorktreeRequest, ReviewerExecutor,
+        ReviewerSpec, RunPrGateRequest, WorkerReviseExecutor,
     },
     provider::{
         assemble, restore_api_history, ChatMessage, HubModelProvider, HubReply, HubRequest,
@@ -943,12 +943,98 @@ struct HostWorkerReviseExecutor {
     runner: TurnRunner,
 }
 
+impl HostWorkerReviseExecutor {
+    fn run_job_branch_worker_fix<'a>(
+        &'a self,
+        gate: &'a PrGateDto,
+        request_id: String,
+        prompt: String,
+    ) -> BoxFuture<'a, HubResult<String>> {
+        Box::pin(async move {
+            let initiating = self
+                .runner
+                .runs
+                .get(&gate.run_id)
+                .map_err(|_| Error::Policy)?;
+            let job_branch = gate
+                .job_branch
+                .clone()
+                .unwrap_or_else(|| gate.branch.clone());
+            let (reasoning_effort,): (Option<String>,) = self
+                .runner
+                .runs
+                .store
+                .read({
+                    let run_id = initiating.id.clone();
+                    move |db| {
+                        Ok((db.query_row(
+                            "SELECT reasoning_effort FROM runs WHERE id=?1",
+                            [&run_id],
+                            |r| r.get(0),
+                        )?,))
+                    }
+                })
+                .map_err(|_| Error::Policy)?;
+            let effort = match reasoning_effort.as_deref() {
+                Some("low") => Some(polyclave_proto::ReasoningEffort::Low),
+                Some("medium") => Some(polyclave_proto::ReasoningEffort::Medium),
+                Some("high") => Some(polyclave_proto::ReasoningEffort::High),
+                Some("xhigh") => Some(polyclave_proto::ReasoningEffort::Xhigh),
+                Some("max") => Some(polyclave_proto::ReasoningEffort::Max),
+                _ => None,
+            };
+            let (fix_run, created) = self
+                .runner
+                .runs
+                .accept_local_worker(RunRequest {
+                    hub_session_id: initiating.hub_session_id.clone(),
+                    request_id,
+                    vendor: initiating.vendor,
+                    model: initiating.model.clone(),
+                    reasoning_effort: effort,
+                    repo_cwd: PathBuf::from(&initiating.repo_cwd),
+                    instructions: prompt.clone(),
+                    base_branch: job_branch,
+                    ticket_id: Some(gate.ticket_id.clone()),
+                    review_only: false,
+                })
+                .map_err(|_| Error::Policy)?;
+            let finished = if created {
+                let handle = self
+                    .runner
+                    .schedule(&fix_run.id, TurnMode::Start, prompt)
+                    .map_err(|_| Error::Policy)?;
+                spawn_blocking(move || handle.join())
+                    .await
+                    .map_err(|_| Error::NotStarted)?
+                    .map_err(|_| Error::NotStarted)?
+                    .map_err(|_| Error::Policy)?
+            } else {
+                fix_run
+            };
+            verified_result_sha(&self.runner.runs, &finished)
+        })
+    }
+}
+
 impl WorkerReviseExecutor for HostWorkerReviseExecutor {
     fn bounce_scope_violation<'a>(
         &'a self,
         gate: &'a PrGateDto,
         violations: &'a [String],
     ) -> BoxFuture<'a, HubResult<String>> {
+        if gate.kind == polyclave_proto::PrGateKind::JobBranch {
+            let prompt = format!(
+                "PR gate scope violation on branch {} for paths: {}. Revert out-of-scope changes and submit a clean commit.",
+                gate.branch,
+                violations.join(", ")
+            );
+            return self.run_job_branch_worker_fix(
+                gate,
+                format!("gate-bounce-{}", gate.id),
+                prompt,
+            );
+        }
         Box::pin(async move {
             let prompt = format!(
                 "PR gate scope violation on branch {} for paths: {}. Revert out-of-scope changes and submit a clean commit.",
@@ -991,6 +1077,22 @@ impl WorkerReviseExecutor for HostWorkerReviseExecutor {
                 .map_err(|_| Error::Policy)?;
             verified_result_sha(&self.runner.runs, &run)
         })
+    }
+
+    fn revise_job_branch<'a>(
+        &'a self,
+        gate: &'a PrGateDto,
+        review_comments: &'a str,
+    ) -> BoxFuture<'a, HubResult<String>> {
+        let prompt = format!(
+            "Address the following PR review comments on job branch {}:\n{}",
+            gate.branch, review_comments
+        );
+        self.run_job_branch_worker_fix(
+            gate,
+            format!("gate-revise-{}-{}", gate.id, gate.revise_rounds),
+            prompt,
+        )
     }
 }
 
@@ -1058,6 +1160,7 @@ struct Stage2Deps {
     reviewer: Mutex<Arc<dyn ReviewerExecutor>>,
     pusher: Mutex<Arc<dyn MirrorPusher>>,
     worker_revise: Mutex<Option<Arc<dyn WorkerReviseExecutor>>>,
+    check_runner: Mutex<Option<Arc<dyn HostCheckRunner>>>,
     council_participants: Mutex<Option<Vec<CouncilParticipant>>>,
     default_reviewers: Mutex<Option<Vec<ReviewerSpec>>>,
 }
@@ -1069,6 +1172,7 @@ impl Stage2Deps {
             reviewer: Mutex::new(Arc::new(HostReviewerExecutor::new(store, state))),
             pusher: Mutex::new(Arc::new(GitMirrorPusher::default())),
             worker_revise: Mutex::new(Some(Arc::new(HostWorkerReviseExecutor { runner }))),
+            check_runner: Mutex::new(None),
             council_participants: Mutex::new(None),
             default_reviewers: Mutex::new(None),
         }
@@ -1246,6 +1350,10 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn set_pusher(&self, pusher: Arc<dyn MirrorPusher>) {
         *self.stage2.pusher.lock().unwrap() = pusher;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_check_runner(&self, runner: Arc<dyn HostCheckRunner>) {
+        *self.stage2.check_runner.lock().unwrap() = Some(runner);
     }
     #[cfg(test)]
     pub(crate) fn set_council_participants(&self, participants: Vec<CouncilParticipant>) {
@@ -1502,12 +1610,14 @@ impl Hub {
         let reviewer = self.stage2.reviewer.lock().unwrap().clone();
         let pusher = self.stage2.pusher.lock().unwrap().clone();
         let worker_revise = self.stage2.worker_revise.lock().unwrap().clone();
+        let check_runner = self.stage2.check_runner.lock().unwrap().clone();
         Ok(PrGateDeps {
             store: self.store.clone(),
             scm,
             reviewer,
             worker_revise,
             pusher,
+            check_runner,
         })
     }
     pub(crate) fn resolve_council_participants(
@@ -1794,7 +1904,11 @@ impl Hub {
         deps: PrGateDeps,
         req: RunPrGateRequest,
     ) -> HubResult<PrGateDto> {
-        let id = req.run_id.clone();
+        let id = if req.kind == polyclave_proto::PrGateKind::JobBranch {
+            format!("job:{}", req.branch)
+        } else {
+            req.run_id.clone()
+        };
         let lock = self.lifecycle.gate_lock(&id);
         let guard = lock.lock().await;
         let result = self.start_pr_gate_locked(deps, req).await;
@@ -1937,6 +2051,16 @@ impl Hub {
         if has_gate {
             return;
         }
+        if run.base_branch.starts_with("lead/")
+            && self
+                .store
+                .active_job_branch_gate(&run.ticket_id, &run.base_branch)
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return;
+        }
         let Ok(policy) = self.store.get_review_policy() else {
             return;
         };
@@ -1976,18 +2100,22 @@ impl Hub {
         if !policy.auto_gate_on_done || defaults.repo_slug.is_none() || !has_allowed_paths {
             return;
         }
+        let is_job_branch = run.base_branch.starts_with("lead/");
         let inputs = PrGateRunInputs {
             target_id: id.to_owned(),
             hub_session_id: None,
             repo_slug: None,
-            branch: None,
+            branch: is_job_branch.then(|| run.base_branch.clone()),
+            job_branch: is_job_branch.then(|| run.base_branch.clone()),
+            base_branch: is_job_branch.then(|| "main".to_owned()),
             head_sha: None,
             pr_title: None,
             pr_body: None,
             is_high_risk: None,
             reviewers: None,
             review_mode: None,
-            work_list: None,
+            work_list: is_job_branch
+                .then(|| derive_job_work_list(&self.store, &run.ticket_id, &run.repo_cwd)),
         };
         let started = match self.prepare_pr_gate_run(inputs) {
             Ok((req, deps, _)) => self
@@ -2113,7 +2241,11 @@ impl Hub {
             scm_policy: effective,
             merger_login,
             repo_slug,
-            branch: format!("polyclave/{}", run.id),
+            branch: if run.base_branch.starts_with("lead/") {
+                run.base_branch.clone()
+            } else {
+                format!("polyclave/{}", run.id)
+            },
             pr_title: run
                 .instructions
                 .lines()
@@ -2136,15 +2268,50 @@ impl Hub {
             Err(polyclave_store::Error::NotFound) => None,
             Err(_) => return Err(PrGatePrepError::Internal),
         };
-        let run_id = existing_gate
-            .as_ref()
-            .map(|g| g.run_id.clone())
-            .unwrap_or_else(|| inputs.target_id.clone());
-        let run = match self.runs.get(&run_id) {
-            Ok(run) => run,
-            Err(polyclave_store::Error::NotFound) => return Err(PrGatePrepError::NotFound),
-            Err(_) => return Err(PrGatePrepError::Internal),
+        let run = if let Some(gate) = existing_gate.as_ref() {
+            match self.runs.get(&gate.run_id) {
+                Ok(run) => run,
+                Err(polyclave_store::Error::NotFound) => return Err(PrGatePrepError::NotFound),
+                Err(_) => return Err(PrGatePrepError::Internal),
+            }
+        } else {
+            match self.runs.get(&inputs.target_id) {
+                Ok(run) => run,
+                Err(polyclave_store::Error::NotFound) => {
+                    let ticket_id = inputs.target_id.clone();
+                    let ticket_run: Option<String> = self
+                        .store
+                        .read(move |db| {
+                            let exists: bool = db.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1)",
+                                [&ticket_id],
+                                |r| r.get(0),
+                            )?;
+                            if !exists {
+                                return Ok(None);
+                            }
+                            let mut stmt = db.prepare(
+                                "SELECT id FROM runs
+                                 WHERE ticket_id=?1 AND status='done' AND result_sha IS NOT NULL
+                                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                            )?;
+                            let mut rows = stmt.query([&ticket_id])?;
+                            let rid: Option<String> = rows.next()?.map(|r| r.get(0)).transpose()?;
+                            Ok(Some(rid))
+                        })
+                        .map_err(|_| PrGatePrepError::Internal)?
+                        .ok_or(PrGatePrepError::NotFound)?;
+                    let Some(rid) = ticket_run else {
+                        return Err(PrGatePrepError::Invalid(
+                            "ticket has no R1-verified done run to gate",
+                        ));
+                    };
+                    self.runs.get(&rid).map_err(|_| PrGatePrepError::Internal)?
+                }
+                Err(_) => return Err(PrGatePrepError::Internal),
+            }
         };
+        let run_id = run.id.clone();
         let (mirror_remote, mandate_json): (String, String) = self
             .store
             .read(|db| {
@@ -2212,37 +2379,143 @@ impl Hub {
                 .or(defaults.repo_slug.clone())
                 .ok_or(PrGatePrepError::Invalid("repo_slug is required"))?
         };
-        let branch = inputs
-            .branch
-            .or_else(|| existing_gate.as_ref().map(|g| g.branch.clone()))
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(defaults.branch);
-        // The reviewed base is the Run's own: its immutable admission baseline
-        // and the branch it was admitted on. A caller cannot substitute another
-        // base, which would let a review cover a range the PR never shows.
-        if run.base_sha.trim().is_empty() || run.base_branch.trim().is_empty() {
-            return Err(PrGatePrepError::Invalid(
-                "run has no recorded base to review",
-            ));
-        }
-        let base_branch = run.base_branch.clone();
-        let base_sha = run.base_sha.clone();
-        // Only the Run's R1-verified result is reviewed, pushed and armed.
-        let head_sha = verified_result_sha(&self.runs, &run).map_err(|_| {
-            PrGatePrepError::Invalid(
-                "run has no R1-verified result_sha to publish: R1 must have accepted a receipt \
-                 for this exact SHA (a hand accept is not a receipt)",
-            )
-        })?;
-        if inputs
-            .head_sha
+        let requested_job_branch = inputs
+            .job_branch
             .as_deref()
-            .is_some_and(|h| !h.trim().is_empty() && h != head_sha)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let requested_branch = inputs
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let kind = if existing_gate
+            .as_ref()
+            .is_some_and(|g| g.kind == polyclave_proto::PrGateKind::JobBranch)
+            || requested_job_branch.is_some()
+            || requested_branch
+                .as_deref()
+                .is_some_and(|b| b.starts_with("lead/"))
+            || (requested_branch.is_none()
+                && requested_job_branch.is_none()
+                && run.base_branch.starts_with("lead/"))
         {
-            return Err(PrGatePrepError::Invalid(
-                "head_sha must equal the run's R1-verified result_sha",
-            ));
-        }
+            polyclave_proto::PrGateKind::JobBranch
+        } else {
+            polyclave_proto::PrGateKind::PerRun
+        };
+        let (branch, base_branch, base_sha, head_sha, repo_cwd, work_list) = match kind {
+            polyclave_proto::PrGateKind::PerRun => {
+                let branch = requested_branch
+                    .or_else(|| existing_gate.as_ref().map(|g| g.branch.clone()))
+                    .unwrap_or(defaults.branch);
+                // The reviewed base is the Run's own: its immutable admission baseline
+                // and the branch it was admitted on. A caller cannot substitute another
+                // base, which would let a review cover a range the PR never shows.
+                if run.base_sha.trim().is_empty() || run.base_branch.trim().is_empty() {
+                    return Err(PrGatePrepError::Invalid(
+                        "run has no recorded base to review",
+                    ));
+                }
+                let base_branch = run.base_branch.clone();
+                let base_sha = run.base_sha.clone();
+                // Only the Run's R1-verified result is reviewed, pushed and armed.
+                let head_sha = verified_result_sha(&self.runs, &run).map_err(|_| {
+                    PrGatePrepError::Invalid(
+                        "run has no R1-verified result_sha to publish: R1 must have accepted a receipt \
+                         for this exact SHA (a hand accept is not a receipt)",
+                    )
+                })?;
+                if inputs
+                    .head_sha
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty() && h != head_sha)
+                {
+                    return Err(PrGatePrepError::Invalid(
+                        "head_sha must equal the run's R1-verified result_sha",
+                    ));
+                }
+                (
+                    branch,
+                    base_branch,
+                    base_sha,
+                    head_sha,
+                    None,
+                    inputs.work_list,
+                )
+            }
+            polyclave_proto::PrGateKind::JobBranch => {
+                verified_result_sha(&self.runs, &run).map_err(|_| {
+                    PrGatePrepError::Invalid(
+                        "run has no R1-verified result_sha to publish: R1 must have accepted a receipt \
+                         for this exact SHA (a hand accept is not a receipt)",
+                    )
+                })?;
+                let job_branch = requested_job_branch
+                    .or(requested_branch)
+                    .or_else(|| {
+                        existing_gate
+                            .as_ref()
+                            .and_then(|g| g.job_branch.clone().or_else(|| Some(g.branch.clone())))
+                    })
+                    .unwrap_or(defaults.branch);
+                if !job_branch.starts_with("lead/") {
+                    return Err(PrGatePrepError::Invalid("job branch must start with lead/"));
+                }
+                let base_branch = inputs
+                    .base_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("main")
+                    .to_owned();
+                let (base_sha, head_sha) = self
+                    .runs
+                    .git
+                    .resolve_job_branch_range(
+                        FsPath::new(&run.repo_cwd),
+                        FsPath::new(&mirror_remote),
+                        &base_branch,
+                        &job_branch,
+                    )
+                    .map_err(|err| match err {
+                        polyclave_core::GitError::Invalid(msg) => PrGatePrepError::Invalid(msg),
+                        _ => PrGatePrepError::Invalid("could not resolve job branch range"),
+                    })?;
+                if inputs
+                    .head_sha
+                    .as_deref()
+                    .is_some_and(|h| !h.trim().is_empty() && h != head_sha)
+                {
+                    return Err(PrGatePrepError::Invalid(
+                        "head_sha must match the job branch tip",
+                    ));
+                }
+                let work_list = match inputs
+                    .work_list
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(text) => Some(text.to_owned()),
+                    None => Some(derive_job_work_list(
+                        &self.store,
+                        &run.ticket_id,
+                        &run.repo_cwd,
+                    )),
+                };
+                (
+                    job_branch,
+                    base_branch,
+                    base_sha,
+                    head_sha,
+                    Some(PathBuf::from(&run.repo_cwd)),
+                    work_list,
+                )
+            }
+        };
         let pr_title = inputs
             .pr_title
             .filter(|s| !s.trim().is_empty())
@@ -2313,21 +2586,23 @@ impl Hub {
             .hub_session_id
             .or_else(|| Some(run.hub_session_id.clone()));
         let deps = self
-            .pr_gate_deps(matches!(
-                effective_policy,
-                polyclave_proto::ScmPolicy::LocalOnly
-            ))
+            .pr_gate_deps(
+                kind == polyclave_proto::PrGateKind::JobBranch
+                    || matches!(effective_policy, polyclave_proto::ScmPolicy::LocalOnly),
+            )
             .map_err(|err| match err {
                 Error::Credential => PrGatePrepError::ScmUnconfigured,
                 _ => PrGatePrepError::Internal,
             })?;
         let req = RunPrGateRequest {
+            kind,
             scm_policy: effective_policy,
             merger_login,
             review_mode: Some(mode),
             max_revise_rounds: Some(policy.max_revise_rounds),
             run_id: run.id.clone(),
             hub_session_id,
+            repo_cwd,
             mirror_path: PathBuf::from(mirror_remote),
             repo_slug,
             branch,
@@ -2339,7 +2614,7 @@ impl Hub {
             touched_paths,
             is_high_risk,
             reviewers,
-            work_list: inputs.work_list,
+            work_list,
         };
         Ok((req, deps, run))
     }
@@ -2872,6 +3147,8 @@ pub(crate) struct PrGateRunInputs {
     pub hub_session_id: Option<String>,
     pub repo_slug: Option<String>,
     pub branch: Option<String>,
+    pub job_branch: Option<String>,
+    pub base_branch: Option<String>,
     pub head_sha: Option<String>,
     pub pr_title: Option<String>,
     pub pr_body: Option<String>,
@@ -2879,6 +3156,111 @@ pub(crate) struct PrGateRunInputs {
     pub reviewers: Option<Vec<ReviewerSpec>>,
     pub review_mode: Option<ReviewMode>,
     pub work_list: Option<String>,
+}
+
+fn derive_job_work_list(store: &Store, ticket_id: &str, repo_cwd: &str) -> String {
+    struct LoadedJob {
+        title: String,
+        mandate_json: String,
+        runs: Vec<(String, String, String, String)>,
+    }
+    let ticket_id_owned = ticket_id.to_owned();
+    let loaded: Option<LoadedJob> = store
+        .read(move |db| {
+            let mut stmt = db.prepare("SELECT title, mandate_json FROM tickets WHERE id=?1")?;
+            let mut rows = stmt.query([&ticket_id_owned])?;
+            let ticket: Option<(String, String)> = rows
+                .next()?
+                .map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)))
+                .transpose()?;
+            let Some((title, mandate_json)) = ticket else {
+                return Ok(None);
+            };
+            let mut stmt = db.prepare(
+                "SELECT id, base_branch, status, instructions
+                 FROM runs WHERE ticket_id=?1 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let runs = stmt
+                .query_map([&ticket_id_owned], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(LoadedJob {
+                title,
+                mandate_json,
+                runs,
+            }))
+        })
+        .ok()
+        .flatten();
+
+    let Some(LoadedJob {
+        title,
+        mandate_json,
+        runs,
+    }) = loaded
+    else {
+        return format!("Job ticket {ticket_id}");
+    };
+    let mandate: Value = serde_json::from_str(&mandate_json).unwrap_or(Value::Null);
+    let mut parts = vec![format!("Ticket {ticket_id}: {title}")];
+    if let Some(goal) = mandate.get("goal").and_then(Value::as_str) {
+        if !goal.trim().is_empty() {
+            parts.push(format!("Goal: {goal}"));
+        }
+    }
+    for (label, key) in [
+        ("Allowed paths", "allowed_paths"),
+        ("Forbidden actions", "forbidden_actions"),
+        ("Acceptance criteria", "acceptance_criteria"),
+    ] {
+        if let Some(items) = mandate.get(key).and_then(Value::as_array) {
+            let text: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            if !text.is_empty() {
+                parts.push(format!("{label}: {}", text.join("; ")));
+            }
+        }
+    }
+    if !runs.is_empty() {
+        let mut run_lines = vec!["Runs:".to_owned()];
+        for (rid, base, status, instructions) in &runs {
+            run_lines.push(format!("- {rid} ({base}, {status}): {instructions}"));
+        }
+        parts.push(run_lines.join("\n"));
+    }
+    // If the ticket goal or run instructions reference a safe plan file under
+    // `docs/superpowers/plans/`, include its text so the Reviewer sees full job constraints.
+    let mut plan_candidate: Option<String> = None;
+    for text in
+        std::iter::once(mandate_json.as_str()).chain(runs.iter().map(|(_, _, _, ins)| ins.as_str()))
+    {
+        for token in text
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ')' | '('))
+        {
+            if token.starts_with("docs/superpowers/plans/")
+                && token.ends_with(".md")
+                && !token.contains("..")
+            {
+                plan_candidate = Some(token.to_owned());
+                break;
+            }
+        }
+        if plan_candidate.is_some() {
+            break;
+        }
+    }
+    if let Some(rel_plan) = plan_candidate {
+        if let Ok(repo_real) = polyclave_os::canonical_real_path(FsPath::new(repo_cwd)) {
+            if let Ok(plan_real) = polyclave_os::canonical_real_path(&repo_real.join(&rel_plan)) {
+                if plan_real.starts_with(&repo_real) {
+                    if let Ok(plan_text) = std::fs::read_to_string(&plan_real) {
+                        parts.push(format!("Plan ({rel_plan}):\n{plan_text}"));
+                    }
+                }
+            }
+        }
+    }
+    parts.join("\n\n")
 }
 
 fn suggested_pr_gate_reviewer(author: Vendor) -> polyclave_proto::PrGateReviewerDto {

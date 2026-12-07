@@ -79,6 +79,8 @@ mod tests {
             EscalationOption,
             EscalationReport,
             RouteTarget,
+            PrGateKind,
+            PrGateCheckDto,
             PrGateDto,
             PrGateDiffDto,
             PauseStateDto,
@@ -139,6 +141,8 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
                 id: "g".into(),
                 run_id: "r".into(),
                 ticket_id: "t".into(),
+                kind: PrGateKind::PerRun,
+                job_branch: None,
                 repo_slug: "a/b".into(),
                 branch: "b".into(),
                 base_sha: "a".into(),
@@ -152,6 +156,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | {{ [key
                 auto_merge_armed: false,
                 review_mode: mode,
                 reviews: vec![],
+                host_checks: vec![],
                 updated_at: "now".into(),
             };
             let json = serde_json::to_string(&gate).unwrap();

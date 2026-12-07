@@ -69,7 +69,11 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_status_detail {
         db.execute_batch("ALTER TABLE pr_gates ADD COLUMN status_detail TEXT;")?;
     }
-    for column in ["escalation_report_json", "escalation_route_json"] {
+    for column in [
+        "escalation_report_json",
+        "escalation_route_json",
+        "job_branch",
+    ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
             [column],
@@ -78,6 +82,16 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         if !present {
             db.execute_batch(&format!("ALTER TABLE pr_gates ADD COLUMN {column} TEXT;"))?;
         }
+    }
+    let has_kind: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='kind')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_kind {
+        db.execute_batch(
+            "ALTER TABLE pr_gates ADD COLUMN kind TEXT NOT NULL DEFAULT 'per_run' CHECK (kind IN ('per_run', 'job_branch'));",
+        )?;
     }
     // New states were added to the status CHECK, most recently `awaiting_checks`.
     // SQLite cannot add a value to a CHECK, so the table is
@@ -93,6 +107,27 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !accepts_state {
         rebuild_pr_gates(db)?;
     }
+    db.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS pr_gates_active_job_branch
+           ON pr_gates(ticket_id, job_branch)
+           WHERE kind = 'job_branch'
+             AND job_branch IS NOT NULL
+             AND (auto_merge_armed = 1
+                  OR status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
+                                'awaiting_human_approval', 'awaiting_checks', 'awaiting_merger',
+                                'approved', 'auto_merge_armed', 'paused'));
+         CREATE TABLE IF NOT EXISTS pr_gate_checks (
+           id          TEXT PRIMARY KEY,
+           pr_gate_id  TEXT NOT NULL REFERENCES pr_gates(id),
+           checked_sha TEXT NOT NULL,
+           command     TEXT NOT NULL,
+           exit_status INTEGER NOT NULL,
+           output      TEXT NOT NULL,
+           passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
+           recorded_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);",
+    )?;
     Ok(())
 }
 
@@ -104,11 +139,24 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
 // Any later rebuild must carry every column (review_mode, scm_policy, merger_login):
 // losing review_mode silently returns review-off gates to arming.
 fn rebuild_pr_gates(db: &Connection) -> Result<()> {
+    let has_checks: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_gate_checks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_checks {
+        db.execute_batch(
+            "CREATE TEMP TABLE pr_gate_checks_parked AS SELECT * FROM pr_gate_checks;
+             DELETE FROM pr_gate_checks;",
+        )?;
+    }
     db.execute_batch(
         "CREATE TABLE pr_gates_rebuilt (
            id                    TEXT PRIMARY KEY,
            run_id                TEXT NOT NULL REFERENCES runs(id),
            ticket_id             TEXT NOT NULL REFERENCES tickets(id),
+           kind                  TEXT NOT NULL DEFAULT 'per_run' CHECK (kind IN ('per_run', 'job_branch')),
+           job_branch            TEXT,
            repo_slug             TEXT NOT NULL,
            branch                TEXT NOT NULL,
            base_sha              TEXT NOT NULL,
@@ -131,10 +179,10 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            status_detail         TEXT,
            escalation_report_json TEXT,
            escalation_route_json TEXT);
-         INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
+         INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json)
-           SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
+           SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json
            FROM pr_gates;
@@ -146,12 +194,18 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
          DROP TABLE pr_reviews_parked;
          CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;",
     )?;
+    if has_checks {
+        db.execute_batch(
+            "INSERT INTO pr_gate_checks SELECT * FROM pr_gate_checks_parked;
+             DROP TABLE pr_gate_checks_parked;",
+        )?;
+    }
     Ok(())
 }
 use polyclave_proto::{
     ChangeTopic, CouncilDto, CouncilLevel, CouncilProposalDto, CouncilStatus, EscalationReport,
-    PauseStateDto, PlanningPreference, PrGateDto, PrGateStatus, PrReviewDto, ProposalPayload,
-    ReviewCoverageDto, ReviewVerdict, RouteTarget, Vendor,
+    PauseStateDto, PlanningPreference, PrGateCheckDto, PrGateDto, PrGateStatus, PrReviewDto,
+    ProposalPayload, ReviewCoverageDto, ReviewVerdict, RouteTarget, Vendor,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -196,6 +250,8 @@ CREATE TABLE IF NOT EXISTS pr_gates (
   id                    TEXT PRIMARY KEY,
   run_id                TEXT NOT NULL REFERENCES runs(id),
   ticket_id             TEXT NOT NULL REFERENCES tickets(id),
+  kind                  TEXT NOT NULL DEFAULT 'per_run' CHECK (kind IN ('per_run', 'job_branch')),
+  job_branch            TEXT,
   repo_slug             TEXT NOT NULL,
   branch                TEXT NOT NULL,
   base_sha              TEXT NOT NULL,
@@ -225,6 +281,17 @@ CREATE TABLE IF NOT EXISTS pr_reviews (
   github_review_id  INTEGER,
   created_at        TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pr_gate_checks (
+  id          TEXT PRIMARY KEY,
+  pr_gate_id  TEXT NOT NULL REFERENCES pr_gates(id),
+  checked_sha TEXT NOT NULL,
+  command     TEXT NOT NULL,
+  exit_status INTEGER NOT NULL,
+  output      TEXT NOT NULL,
+  passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
+  recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pr_gate_checks_by_gate ON pr_gate_checks(pr_gate_id, checked_sha);
 CREATE TABLE IF NOT EXISTS scm_observer_cursors (
   repo_slug        TEXT NOT NULL,
   pr_number        INTEGER NOT NULL,
@@ -269,6 +336,24 @@ pub struct NewPrGate {
     pub base_sha: String,
     pub head_sha: String,
     pub touched_paths: Vec<String>,
+}
+
+pub struct NewJobBranchPrGate {
+    pub run_id: String,
+    pub ticket_id: String,
+    pub repo_slug: String,
+    pub job_branch: String,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub touched_paths: Vec<String>,
+}
+
+pub struct NewPrGateCheck {
+    pub checked_sha: String,
+    pub command: String,
+    pub exit_status: i32,
+    pub output: String,
+    pub passed: bool,
 }
 
 pub struct NewPrReview {
@@ -381,7 +466,8 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
     let row = db
         .query_row(
             "SELECT id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
-                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy,merger_login,status_detail,escalation_report_json,escalation_route_json
+                    scope_violations_json,revise_rounds,auto_merge_armed,updated_at,review_mode,scm_policy,merger_login,status_detail,escalation_report_json,escalation_route_json,
+                    kind,job_branch
              FROM pr_gates WHERE id=?1",
             [id],
             |r| {
@@ -389,6 +475,8 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     id: r.get(0)?,
                     run_id: r.get(1)?,
                     ticket_id: r.get(2)?,
+                    kind: decode_enum(&r.get::<_, String>(20)?)?,
+                    job_branch: r.get(21)?,
                     repo_slug: r.get(3)?,
                     branch: r.get(4)?,
                     base_sha: r.get(5)?,
@@ -405,6 +493,7 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                     escalation_report: r.get::<_, Option<String>>(18)?.map(|v| parse_json(v, 18)).transpose()?,
                     escalation_route: r.get::<_, Option<String>>(19)?.map(|v| parse_json(v, 19)).transpose()?,
                     reviews: Vec::new(),
+                    host_checks: Vec::new(),
                     updated_at: r.get(13)?,
                     review_mode: r
                         .get::<_, Option<String>>(14)?
@@ -437,6 +526,21 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
                 .get::<_, Option<String>>(9)?
                 .map(|v| parse_json(v, 9))
                 .transpose()?,
+        });
+    }
+    let mut check_stmt = db.prepare(
+        "SELECT command,exit_status,output,passed,checked_sha,recorded_at
+         FROM pr_gate_checks WHERE pr_gate_id=?1 ORDER BY rowid",
+    )?;
+    let mut check_rows = check_stmt.query([id])?;
+    while let Some(r) = check_rows.next()? {
+        gate.host_checks.push(PrGateCheckDto {
+            command: r.get(0)?,
+            exit_status: r.get(1)?,
+            output: r.get(2)?,
+            passed: r.get::<_, i64>(3)? != 0,
+            checked_sha: r.get(4)?,
+            recorded_at: r.get(5)?,
         });
     }
     Ok(gate)
@@ -778,6 +882,7 @@ impl Store {
                 "SELECT EXISTS(
                     SELECT 1 FROM pr_gates
                     WHERE run_id = ?1
+                      AND kind = 'per_run'
                       AND (auto_merge_armed = 1
                            OR status IN ('pending', 'reviewing', 'revise_requested', 'awaiting_human_approval', 'awaiting_checks', 'awaiting_merger', 'approved', 'auto_merge_armed'))
                 )",
@@ -790,9 +895,9 @@ impl Store {
             let id = new_id('g');
             let at = now(db)?;
             db.execute(
-                "INSERT INTO pr_gates(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,status,
+                "INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,status,
                     touched_paths_json,created_at,updated_at,review_mode,scm_policy,merger_login)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9,?9,?10,?11,?12)",
+                 VALUES(?1,?2,?3,'per_run',NULL,?4,?5,?6,?7,'pending',?8,?9,?9,?10,?11,?12)",
                 params![
                     id,
                     input.run_id,
@@ -809,6 +914,153 @@ impl Store {
                 ],
             )?;
             publish_pr_gate(db, &id)
+        })
+    }
+
+    pub fn create_job_branch_pr_gate(
+        &self,
+        input: NewJobBranchPrGate,
+        review_mode: Option<String>,
+        scm_policy: Option<polyclave_proto::ScmPolicy>,
+        merger_login: Option<String>,
+    ) -> Result<PrGateDto> {
+        ensure(
+            !input.repo_slug.is_empty()
+                && !input.job_branch.is_empty()
+                && input.job_branch.starts_with("lead/")
+                && !input.base_sha.is_empty()
+                && !input.head_sha.is_empty(),
+            "job branch gate repository, lead/<job> branch and commits are required",
+        )?;
+        self.write(move |db| {
+            let run_row: Option<(String, String)> = db
+                .query_row(
+                    "SELECT ticket_id, repo_cwd FROM runs WHERE id=?1",
+                    [&input.run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (run_ticket, repo_cwd) = run_row.ok_or(Error::NotFound)?;
+            if run_ticket != input.ticket_id {
+                return Err(Error::ConflictError);
+            }
+            let closed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND status IN ('done','cancelled'))",
+                [&input.ticket_id],
+                |r| r.get(0),
+            )?;
+            if closed {
+                return Err(Error::Refused(
+                    "cannot open a PR gate for a closed ticket".into(),
+                ));
+            }
+            let branch_active: bool = db.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pr_gates g
+                    JOIN tickets t ON t.id = g.ticket_id
+                    WHERE g.kind = 'job_branch'
+                      AND g.job_branch = ?1
+                      AND t.repo_cwd = ?2
+                      AND (g.auto_merge_armed = 1
+                           OR g.status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
+                                           'awaiting_human_approval', 'awaiting_checks', 'awaiting_merger',
+                                           'approved', 'auto_merge_armed', 'paused'))
+                )",
+                params![input.job_branch, repo_cwd],
+                |r| r.get(0),
+            )?;
+            if branch_active {
+                return Err(Error::ConflictError);
+            }
+            let id = new_id('g');
+            let at = now(db)?;
+            db.execute(
+                "INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,status,
+                    touched_paths_json,created_at,updated_at,review_mode,scm_policy,merger_login)
+                 VALUES(?1,?2,?3,'job_branch',?4,?5,?4,?6,?7,'pending',?8,?9,?9,?10,?11,?12)",
+                params![
+                    id,
+                    input.run_id,
+                    input.ticket_id,
+                    input.job_branch,
+                    input.repo_slug,
+                    input.base_sha,
+                    input.head_sha,
+                    serde_json::to_string(&input.touched_paths)?,
+                    at,
+                    review_mode,
+                    scm_policy.map(enum_value).transpose()?,
+                    merger_login
+                ],
+            )?;
+            publish_pr_gate(db, &id)
+        })
+    }
+
+    pub fn active_job_branch_gate(
+        &self,
+        ticket_id: &str,
+        job_branch: &str,
+    ) -> Result<Option<PrGateDto>> {
+        let (ticket_id, job_branch) = (ticket_id.to_owned(), job_branch.to_owned());
+        self.read(move |db| {
+            let id: Option<String> = db
+                .query_row(
+                    "SELECT id FROM pr_gates
+                     WHERE ticket_id=?1 AND kind='job_branch' AND job_branch=?2
+                       AND (auto_merge_armed = 1
+                            OR status IN ('pending', 'scope_violation', 'reviewing', 'revise_requested',
+                                          'awaiting_human_approval', 'awaiting_checks', 'awaiting_merger',
+                                          'approved', 'auto_merge_armed', 'paused'))
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![ticket_id, job_branch],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            id.map(|id| load_pr_gate(db, &id)).transpose()
+        })
+    }
+
+    pub fn record_pr_gate_check(&self, gate_id: &str, check: NewPrGateCheck) -> Result<PrGateDto> {
+        ensure(
+            !check.command.trim().is_empty() && !check.checked_sha.trim().is_empty(),
+            "check command and sha are required",
+        )?;
+        const MAX_CHECK_OUTPUT_BYTES: usize = 8192;
+        let output = if check.output.len() <= MAX_CHECK_OUTPUT_BYTES {
+            check.output
+        } else {
+            let cut = check.output.floor_char_boundary(MAX_CHECK_OUTPUT_BYTES);
+            format!("{}\n[output truncated]", &check.output[..cut])
+        };
+        let gate_id = gate_id.to_owned();
+        self.write(move |db| {
+            let (_, armed, _) = gate_state(db, &gate_id)?;
+            if armed {
+                return Err(Error::ConflictError);
+            }
+            let id = new_id('k');
+            let at = now(db)?;
+            db.execute(
+                "DELETE FROM pr_gate_checks
+                 WHERE pr_gate_id=?1 AND checked_sha=?2 AND command=?3",
+                params![gate_id, check.checked_sha, check.command],
+            )?;
+            db.execute(
+                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,recorded_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    id,
+                    gate_id,
+                    check.checked_sha,
+                    check.command,
+                    check.exit_status,
+                    output,
+                    i64::from(check.passed),
+                    at
+                ],
+            )?;
+            publish_pr_gate(db, &gate_id)
         })
     }
 
@@ -845,6 +1097,25 @@ impl Store {
             }
             db.execute(
                 "UPDATE pr_gates SET status='failed', status_detail=?2 WHERE id=?1",
+                params![gate_id, detail],
+            )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    pub fn set_pr_gate_escalated_detail(&self, gate_id: &str, detail: &str) -> Result<PrGateDto> {
+        let gate_id = gate_id.to_owned();
+        let detail = detail.to_owned();
+        self.write(move |db| {
+            let (status, armed, _) = gate_state(db, &gate_id)?;
+            if armed {
+                return Err(Error::ConflictError);
+            }
+            if matches!(status, PrGateStatus::Merged | PrGateStatus::Failed) {
+                return load_pr_gate(db, &gate_id);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status='escalated', status_detail=?2 WHERE id=?1",
                 params![gate_id, detail],
             )?;
             publish_pr_gate(db, &gate_id)
@@ -1329,5 +1600,150 @@ impl Store {
             )?;
             Ok(state)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use polyclave_proto::{PrGateKind, PrGateStatus};
+
+    fn seed_run(store: &Store, ticket_id: &str, run_id: &str, repo_cwd: &str) {
+        let ticket_id = ticket_id.to_owned();
+        let run_id = run_id.to_owned();
+        let repo_cwd = repo_cwd.to_owned();
+        store
+            .write(move |db| {
+                let worker_id = format!("w-{run_id}");
+                db.execute(
+                    "INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','P','codex_cli','[]','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub',?1,'p','default','now')",
+                    [&repo_cwd],
+                )?;
+                db.execute(
+                    "INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES(?1,'Worker','worker',?2,'p','default','now')",
+                    params![worker_id, repo_cwd],
+                )?;
+                db.execute(
+                    "INSERT OR IGNORE INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES(?1,'hub',?2,'Job','{}','explicit_user',4,1,'active','now','now')",
+                    params![ticket_id, repo_cwd],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES(?1,?2,'hub',?3,?1,?4,'codex','do work','/mirror','main','base','done','now','now')",
+                    params![run_id, ticket_id, worker_id, repo_cwd],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn job_branch_gate_enforces_single_active_per_job_branch_and_records_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+        seed_run(&store, "t1", "r1", "/tmp/repo-a");
+        seed_run(&store, "t1", "r2", "/tmp/repo-a");
+
+        let gate = store
+            .create_job_branch_pr_gate(
+                NewJobBranchPrGate {
+                    run_id: "r1".into(),
+                    ticket_id: "t1".into(),
+                    repo_slug: "local/repo-a".into(),
+                    job_branch: "lead/gate-local".into(),
+                    base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    touched_paths: vec!["src/**".into()],
+                },
+                Some("daily_heterogeneous".into()),
+                Some(polyclave_proto::ScmPolicy::LocalOnly),
+                None,
+            )
+            .unwrap();
+        assert_eq!(gate.kind, PrGateKind::JobBranch);
+        assert_eq!(gate.job_branch.as_deref(), Some("lead/gate-local"));
+
+        // Second active job-branch gate on the same job branch is refused.
+        let second = store.create_job_branch_pr_gate(
+            NewJobBranchPrGate {
+                run_id: "r2".into(),
+                ticket_id: "t1".into(),
+                repo_slug: "local/repo-a".into(),
+                job_branch: "lead/gate-local".into(),
+                base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                head_sha: "cccccccccccccccccccccccccccccccccccccccc".into(),
+                touched_paths: vec!["src/**".into()],
+            },
+            None,
+            None,
+            None,
+        );
+        assert!(matches!(second, Err(Error::ConflictError)));
+
+        // The unique partial index also rejects direct SQL insertion of a second active gate.
+        let raw_dup = store.write(|db| {
+            db.execute(
+                "INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,status,created_at,updated_at)
+                 VALUES('g-dup','r2','t1','job_branch','lead/gate-local','local/repo-a','lead/gate-local','a','c','pending','now','now')",
+                [],
+            )?;
+            Ok(())
+        });
+        assert!(matches!(raw_dup, Err(Error::ConflictError)));
+
+        // Record bounded host check output.
+        let long_out = "x".repeat(10_000);
+        let checked = store
+            .record_pr_gate_check(
+                &gate.id,
+                NewPrGateCheck {
+                    checked_sha: gate.head_sha.clone(),
+                    command: "cargo test".into(),
+                    exit_status: 1,
+                    output: long_out,
+                    passed: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(checked.host_checks.len(), 1);
+        assert_eq!(checked.host_checks[0].command, "cargo test");
+        assert_eq!(checked.host_checks[0].exit_status, 1);
+        assert!(!checked.host_checks[0].passed);
+        assert!(checked.host_checks[0].output.contains("[output truncated]"));
+        assert!(checked.host_checks[0].output.len() < 8300);
+
+        // Once terminal (escalated), a new job-branch gate for the same job branch is allowed.
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
+            .unwrap();
+        let reopened = store
+            .create_job_branch_pr_gate(
+                NewJobBranchPrGate {
+                    run_id: "r2".into(),
+                    ticket_id: "t1".into(),
+                    repo_slug: "local/repo-a".into(),
+                    job_branch: "lead/gate-local".into(),
+                    base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    head_sha: "cccccccccccccccccccccccccccccccccccccccc".into(),
+                    touched_paths: vec!["src/**".into()],
+                },
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(reopened.kind, PrGateKind::JobBranch);
+        assert!(store
+            .active_job_branch_gate("t1", "lead/gate-local")
+            .unwrap()
+            .is_some());
     }
 }

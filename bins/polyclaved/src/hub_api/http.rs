@@ -1362,6 +1362,8 @@ pub(super) struct ReviewerInput {
 struct RunPrGateBody {
     repo_slug: Option<String>,
     branch: Option<String>,
+    job_branch: Option<String>,
+    base_branch: Option<String>,
     head_sha: Option<String>,
     pr_title: Option<String>,
     pr_body: Option<String>,
@@ -1431,6 +1433,8 @@ async fn run_pr_gate(
                 hub_session_id: body.hub_session_id,
                 repo_slug: body.repo_slug,
                 branch: body.branch,
+                job_branch: body.job_branch,
+                base_branch: body.base_branch,
                 head_sha: body.head_sha,
                 pr_title: body.pr_title,
                 pr_body: body.pr_body,

@@ -1526,3 +1526,96 @@ async fn resolve_run_confirm_failed_accepts_failed_run_and_refuses_needs_review(
     srv_stdio.await.unwrap();
     srv.abort();
 }
+
+#[test]
+fn open_pr_gate_schema_exposes_job_branch_and_base_branch() {
+    let tools = crate::lead_mcp_tools::lead_tool_list();
+    let arr = tools.as_array().unwrap();
+    let open = arr.iter().find(|t| t["name"] == "open_pr_gate").unwrap();
+    let props = open["inputSchema"]["properties"].as_object().unwrap();
+    for key in ["branch", "job_branch", "base_branch", "work_list"] {
+        assert!(
+            props.contains_key(key),
+            "missing {key} in open_pr_gate schema"
+        );
+    }
+}
+
+#[test]
+fn open_pr_gate_forwards_job_branch_fields_and_rejects_invalid_types() {
+    let seen_calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = seen_calls.clone();
+    let hold_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(hold_release, move |method, path, _auth, body| {
+        let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        calls_ref
+            .lock()
+            .unwrap()
+            .push((format!("{method} {path}"), parsed));
+        (
+            200,
+            json!({ "id": "g1", "kind": "job_branch", "status": "pending" }).to_string(),
+        )
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(crate::local_auth_path(tmp.path()), "lead-tok\n").unwrap();
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: tmp.path().to_path_buf(),
+    };
+
+    let replies = run_rpc(
+        &cfg,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_pr_gate",
+                    "arguments": {
+                        "run_id": "t1",
+                        "branch": "lead/gate-local",
+                        "job_branch": "lead/gate-local",
+                        "base_branch": "main",
+                        "work_list": "Job B1"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "open_pr_gate",
+                    "arguments": {
+                        "run_id": "t1",
+                        "job_branch": 123
+                    }
+                }
+            }),
+        ],
+    );
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["result"]["isError"], false, "{}", replies[0]);
+    assert_eq!(replies[1]["result"]["isError"], true, "{}", replies[1]);
+
+    let calls = seen_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1, "invalid job_branch must not hit HTTP");
+    assert_eq!(calls[0].0, "POST /api/pr-gates/t1/run");
+    assert_eq!(calls[0].1["branch"], "lead/gate-local");
+    assert_eq!(calls[0].1["job_branch"], "lead/gate-local");
+    assert_eq!(calls[0].1["base_branch"], "main");
+    assert_eq!(calls[0].1["work_list"], "Job B1");
+
+    let _ = http_json_call(
+        port,
+        "POST",
+        "/__shutdown",
+        "lead-tok",
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}

@@ -96,6 +96,11 @@ Branch: `lead/gate-local`
 - [ ] **Step 3: acceptance.** All new unit tests pass, and the existing real-path `review_only_run_dispatches_submits_report_and_hub_reads_via_get_run` test still passes.
 - [ ] **Step 4:** commit `fix(hub): review report follow-ups from gate-review`.
 
+#### Not done / later job
+
+- Per-Run `polyclave/<runId>` gates still push before review and keep today's `MergeMode` routing (guarded by `a_pause_between_approval_and_arming_never_reaches_github`, `unverified_revise_result_escalates_instead_of_reaching_review`, `a_branch_that_moved_under_a_revise_escalates_instead_of_being_forced`, `out_of_scope_revise_escalates_with_a_hub_notice_and_pushes_nothing`, and `repository_modes_route_reviewed_low_and_sensitive_paths`). Retire per-Run gates or move them to the job-branch order once job-branch gates are in use.
+- GitHub push and PR opening for job-branch gates is a later job (B1 stops at `awaiting_human_approval` with no push or PR; B2 adds `local_only` local merge).
+
 ---
 
 ## Job C: `gate-cleanup` (after Job B `gate-local` merges)

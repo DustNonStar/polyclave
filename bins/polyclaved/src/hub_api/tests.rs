@@ -1660,6 +1660,8 @@ async fn repository_override_defaults_and_local_fallback() {
         hub_session_id: None,
         repo_slug: None,
         branch: None,
+        job_branch: None,
+        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -1775,6 +1777,8 @@ async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fa
         hub_session_id: None,
         repo_slug: None,
         branch: None,
+        job_branch: None,
+        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -1839,6 +1843,8 @@ async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
         hub_session_id: None,
         repo_slug: Some("org/repo".into()),
         branch: None,
+        job_branch: None,
+        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -1911,6 +1917,8 @@ async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_counci
         hub_session_id: None,
         repo_slug: Some("org/repo".into()),
         branch: None,
+        job_branch: None,
+        base_branch: None,
         head_sha: None,
         pr_title: None,
         pr_body: None,
@@ -7495,6 +7503,8 @@ async fn local_gate_merge_closes_settled_ticket() {
             hub_session_id: Some("hub".into()),
             repo_slug: None,
             branch: None,
+            job_branch: None,
+            base_branch: None,
             head_sha: None,
             pr_title: None,
             pr_body: None,
@@ -7544,6 +7554,8 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
             hub_session_id: Some("hub".into()),
             repo_slug: None,
             branch: None,
+            job_branch: None,
+            base_branch: None,
             head_sha: None,
             pr_title: None,
             pr_body: None,
@@ -8150,6 +8162,8 @@ async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
             hub_session_id: Some("hub".into()),
             repo_slug: None,
             branch: None,
+            job_branch: None,
+            base_branch: None,
             head_sha: None,
             pr_title: None,
             pr_body: None,
@@ -9051,6 +9065,440 @@ print(json.dumps({{"type": "final", "sessionId": "dsh-gate", "reason": {{"kind":
         seen_prompt_2.contains("result-2.txt"),
         "round 2 prompt missing revised file result-2.txt"
     );
+
+    server.abort();
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "user.name", "Fixture"]);
+    git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+    git_cmd(&repo, &["add", "."]);
+    git_cmd(&repo, &["commit", "-m", "main base"]);
+    let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    let mirrors = MirrorManager::new(dir.path()).unwrap();
+    let run1_id = "ra0000001".to_owned();
+    let run_git_1 = mirrors.admit(&repo, &run1_id, "main").unwrap();
+    let work = dir.path().join("work-jb");
+    git_cmd(
+        dir.path(),
+        &["clone", repo.to_str().unwrap(), work.to_str().unwrap()],
+    );
+    git_cmd(&work, &["config", "user.name", "Worker"]);
+    git_cmd(&work, &["config", "user.email", "worker@example.invalid"]);
+    std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+    git_cmd(&work, &["add", "."]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 1",
+            "--trailer",
+            &format!("Run-Id: {run1_id}"),
+        ],
+    );
+    let c1_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run1_id}/a1"),
+        ],
+    );
+    git_cmd(&repo, &["branch", "lead/gate-local", &base_sha]);
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run1_id}/a1:refs/heads/lead/gate-local"),
+        ],
+    );
+
+    let run2_id = "ra0000002".to_owned();
+    let run_git_2 = mirrors.admit(&repo, &run2_id, "lead/gate-local").unwrap();
+    git_cmd(&work, &["checkout", "-B", "task2", &c1_sha]);
+    std::fs::write(work.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+    git_cmd(&work, &["add", "."]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 2",
+            "--trailer",
+            &format!("Run-Id: {run2_id}"),
+        ],
+    );
+    let c2_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run2_id}/a1"),
+        ],
+    );
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run2_id}/a1:refs/heads/lead/gate-local"),
+        ],
+    );
+
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror_str = run_git_2.mirror.to_str().unwrap().to_owned();
+    let r1 = run1_id.clone();
+    let r2 = run2_id.clone();
+    let b_sha = base_sha.clone();
+    let c1 = c1_sha.clone();
+    let c2 = c2_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-jb','Worker','worker','codex',?1,'api','gpt-5','now'),
+                       ('w-jb2','Worker2','worker','codex',?1,'api','gpt-5','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 VALUES('t-jb','hub',?1,'Job B1','{\"goal\":\"deliver job b1\",\"allowed_paths\":[\"src/**\"],\"acceptance_criteria\":[\"both tasks\"]}', 'explicit_user',6,2,'active','now','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                 VALUES(?1,'t-jb','hub','w-jb','req-jb1',?3,'codex','gpt-5','task 1',?4,'main',?5,?6,?6,'done',71,'agent','now','now'),
+                       (?2,'t-jb','hub','w-jb2','req-jb2',?3,'codex','gpt-5','task 2',?4,'lead/gate-local',?6,?7,?7,'done',72,'agent','now','now')",
+                params![r1, r2, repo_str, mirror_str, b_sha, c1, c2],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                 VALUES(71,?1,1,?3,?5,'completed','now','now'),
+                       (72,?2,1,?4,?5,'completed','now','now')",
+                params![r1, r2, format!("agent/{r1}/a1"), format!("agent/{r2}/a1"), repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at,ended_at)
+                 VALUES(71,'w-jb',?1,71,'start','completed','authorized','host','boot','tok-71','now','now'),
+                       (72,'w-jb2',?2,72,'start','completed','authorized','host','boot','tok-72','now','now')",
+                params![r1, r2],
+            )?;
+            db.execute(
+                "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                 VALUES(?1,71,71,1,?3,'now'),
+                       (?2,72,72,1,?4,'now')",
+                params![
+                    r1,
+                    r2,
+                    format!("{{\"sha\":\"{c1}\",\"tests\":null}}"),
+                    format!("{{\"sha\":\"{c2}\",\"tests\":null}}"),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    struct CaptureReviewer(Mutex<Vec<polyclave_hub::pr_gate::ReviewWorktreeRequest>>);
+    impl polyclave_hub::pr_gate::ReviewerExecutor for CaptureReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<(), polyclave_hub::Error> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            req: polyclave_hub::pr_gate::ReviewWorktreeRequest,
+        ) -> polyclave_hub::scm::BoxFuture<
+            'a,
+            Result<polyclave_hub::pr_gate::ReviewOutcome, polyclave_hub::Error>,
+        > {
+            self.0.lock().unwrap().push(req);
+            Box::pin(async {
+                Ok(polyclave_hub::pr_gate::ReviewOutcome {
+                    verdict: ReviewVerdict::Approve,
+                    comments: "## Callers\nNo callers.\n\n## Safety constraints\nSafe.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                })
+            })
+        }
+    }
+    let reviewer = Arc::new(CaptureReviewer(Mutex::new(Vec::new())));
+    hub.set_reviewer(reviewer.clone());
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    let defaults_res = app
+        .clone()
+        .oneshot(authed_get(&format!("/api/runs/{run2_id}/pr-gate-defaults")))
+        .await
+        .unwrap();
+    assert_eq!(defaults_res.status(), StatusCode::OK);
+    let defaults_body: Value =
+        serde_json::from_slice(&defaults_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(defaults_body["branch"], "lead/gate-local");
+
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    assert_eq!(gate_json["kind"], "job_branch");
+    assert_eq!(gate_json["job_branch"], "lead/gate-local");
+    hub.wait_pr_gate(&gate_id).await;
+
+    let settled = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(settled.base_sha, base_sha);
+    assert_eq!(settled.head_sha, c2_sha);
+    assert_eq!(settled.host_checks.len(), 1);
+    assert!(settled.host_checks[0].passed);
+    {
+        let seen = reviewer.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].chunk_text.contains("pub fn one()"));
+        assert!(seen[0].chunk_text.contains("pub fn two()"));
+        assert!(seen[0]
+            .work_list
+            .as_deref()
+            .is_some_and(|w| w.contains("deliver job b1")
+                && w.contains("task 1")
+                && w.contains("task 2")));
+    }
+
+    // Second active gate for the same job branch via HTTP (from run1) or Hub tool is rejected.
+    let dup_http = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run1_id}/run"),
+            json!({ "job_branch": "lead/gate-local" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dup_http.status(), StatusCode::CONFLICT);
+
+    hub.store
+        .hub_enqueue("hub", "req-dup-jb-tool", "gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    assert!(hub
+        .call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({"run_id": run1_id, "branch": "lead/gate-local"})
+        )
+        .await
+        .is_err());
+
+    hub.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn job_branch_auto_offer_populates_work_list_and_revises_via_worker_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, hub, repo, server) = worker_hub().await;
+    let repo_path = polyclave_os::canonical_real_path(FsPath::new(&repo)).unwrap();
+    let base_sha = git_cmd(&repo_path, &["rev-parse", "main"]);
+    git_cmd(&repo_path, &["checkout", "-b", "lead/auto-job", &base_sha]);
+    std::fs::write(repo_path.join("result-0.txt"), "prior\n").unwrap();
+    git_cmd(&repo_path, &["add", "."]);
+    git_cmd(&repo_path, &["commit", "-m", "prior job commit"]);
+    git_cmd(&repo_path, &["checkout", "main"]);
+
+    let message = hub
+        .store
+        .hub_enqueue("hub", "req-jb-auto", "deliver auto job")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            message.id,
+            "Auto job branch",
+            json!({
+                "goal": "deliver auto job branch",
+                "allowed_paths": ["result-*.txt"],
+                "forbidden_actions": ["no push"],
+                "acceptance_criteria": ["passes check"]
+            }),
+            6,
+        )
+        .unwrap();
+    let (run, _) = hub
+        .runs
+        .accept_local_worker(polyclave_core::runs::RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: "req-jb-auto".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: std::path::PathBuf::from(&repo),
+            instructions: "Fixture: job delivery".into(),
+            base_branch: "lead/auto-job".into(),
+            ticket_id: Some(ticket.id.clone()),
+            review_only: false,
+        })
+        .unwrap();
+    let delivered = run_turn(&hub, &run.id, TurnMode::Start, "Fixture: job delivery").await;
+    assert_eq!(delivered.status, polyclave_proto::RunStatus::Done);
+    let r1_sha = delivered.result_sha.clone().unwrap();
+    let mirror = hub
+        .store
+        .read({
+            let rid = run.id.clone();
+            move |db| {
+                db.query_row("SELECT mirror_remote FROM runs WHERE id=?1", [&rid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(Into::into)
+            }
+        })
+        .unwrap();
+    polyclave_core::mirror::MirrorManager::fast_forward_job_branch_in_repo(
+        &repo_path,
+        FsPath::new(&mirror),
+        "lead/auto-job",
+        &git_cmd(&repo_path, &["rev-parse", "refs/heads/lead/auto-job"]),
+        &r1_sha,
+    )
+    .unwrap();
+
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            true,
+        )
+        .unwrap();
+
+    let captured_prompt = dir.path().join("auto-job-prompt.txt");
+    let count_file = dir.path().join("auto-job-count.txt");
+    std::fs::write(&count_file, "0").unwrap();
+    let fake_dsh = dir.path().join("fake-dsh-auto-job");
+    let approve_comments =
+        "## Callers\nNone.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE";
+    let revise_comments =
+        "## Callers\nNone.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nOnce.\n\nVERDICT: REQUEST CHANGES";
+    let script = format!(
+        r###"#!/usr/bin/env python3
+import json, pathlib, sys
+prompt = sys.stdin.read()
+files = []
+for line in prompt.splitlines():
+    if line.startswith("Files: "):
+        files = [f.strip() for f in line[len("Files: "):].split(",") if f.strip()]
+pathlib.Path(r"{captured}").write_text(prompt)
+cnt_p = pathlib.Path(r"{cnt}")
+n = int(cnt_p.read_text().strip()) + 1
+cnt_p.write_text(str(n))
+verdict = "revise" if n == 1 else "approve"
+comments = {revise} if n == 1 else {approve}
+reply = json.dumps({{"verdict": verdict, "comments": comments, "files": files}})
+print(json.dumps({{"type": "final", "sessionId": "s-auto", "reason": {{"kind": "completed"}}, "text": reply}}))
+"###,
+        captured = captured_prompt.display(),
+        cnt = count_file.display(),
+        revise = serde_json::to_string(revise_comments).unwrap(),
+        approve = serde_json::to_string(approve_comments).unwrap(),
+    );
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    hub.set_reviewer(Arc::new(HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Dsh, fake_dsh)],
+    }));
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Dsh,
+        model: "default".into(),
+    }]);
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), "test -f result-0.txt && test -f result-1.txt && test -f result-2.txt && echo ok".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+        ]),
+    ));
+
+    hub.offer_pr_gate_for_done_locked(&run.id).await;
+    let gate = hub
+        .store
+        .active_job_branch_gate(&ticket.id, "lead/auto-job")
+        .unwrap()
+        .expect("auto-offered job branch gate");
+    hub.wait_pr_gate(&gate.id).await;
+
+    let settled = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval,
+        "{settled:?}"
+    );
+    assert_eq!(settled.revise_rounds, 1);
+    assert_eq!(settled.base_sha, base_sha);
+    assert_ne!(settled.head_sha, r1_sha);
+    assert_eq!(
+        git_cmd(&repo_path, &["rev-parse", "refs/heads/lead/auto-job"]),
+        settled.head_sha
+    );
+    assert_eq!(settled.host_checks.len(), 1);
+    assert!(settled.host_checks[0].passed);
+    let prompt_seen = std::fs::read_to_string(&captured_prompt).unwrap();
+    assert!(prompt_seen.contains("deliver auto job branch"));
+    assert!(prompt_seen.contains("Fixture: job delivery"));
 
     server.abort();
     hub.close().await;

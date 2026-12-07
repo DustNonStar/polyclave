@@ -552,6 +552,228 @@ impl MirrorManager {
         })
     }
 
+    /// Resolves `base_branch` and `job_branch` in `repo`, validates `base_sha != head_sha`
+    /// with `base_sha` an ancestor of `head_sha`, and ensures both commits are present
+    /// in `mirror` under immutable SHA-keyed `refs/polyclave-job/<sha>` refs.
+    pub fn resolve_job_branch_range(
+        &self,
+        repo: &Path,
+        mirror: &Path,
+        base_branch: &str,
+        job_branch: &str,
+    ) -> Result<(String, String)> {
+        if !job_branch.starts_with("lead/") {
+            return Err(GitError::Invalid("job branch must start with lead/"));
+        }
+        self.with_repo(repo, |repo| {
+            ensure_real(mirror)?;
+            let base_ref = format!("refs/heads/{base_branch}");
+            let job_ref = format!("refs/heads/{job_branch}");
+            self.require(
+                repo,
+                ["check-ref-format", base_ref.as_str()],
+                "invalid base branch",
+            )?;
+            self.require(
+                repo,
+                ["check-ref-format", job_ref.as_str()],
+                "invalid job branch",
+            )?;
+            let base_sha = self.oid(repo, &format!("{base_ref}^{{commit}}"))?;
+            let head_sha = self.oid(repo, &format!("{job_ref}^{{commit}}"))?;
+            if base_sha == head_sha {
+                return Err(GitError::Invalid(
+                    "job branch has no commits ahead of base branch",
+                ));
+            }
+            match self
+                .git(repo, ["merge-base", "--is-ancestor", &base_sha, &head_sha])?
+                .status
+                .code()
+            {
+                Some(0) => {}
+                Some(1) => {
+                    return Err(GitError::Invalid(
+                        "job branch does not descend from base branch",
+                    ))
+                }
+                _ => return Err(GitError::Command("verify job branch ancestry")),
+            }
+            for (src_ref, sha) in [(&base_ref, &base_sha), (&job_ref, &head_sha)] {
+                let mirror_ref = format!("refs/polyclave-job/{sha}");
+                if self.ref_tip(mirror, &mirror_ref)?.as_deref() != Some(sha.as_str()) {
+                    self.fetch(mirror, repo, &format!("{src_ref}:{mirror_ref}"))?;
+                    if self.ref_tip(mirror, &mirror_ref)?.as_deref() != Some(sha.as_str()) {
+                        return Err(GitError::Invalid("job branch moved during mirror sync"));
+                    }
+                }
+            }
+            Ok((base_sha, head_sha))
+        })
+    }
+
+    /// Fast-forwards `refs/heads/<job_branch>` in `repo` from `expected_tip` to
+    /// `new_head` (a commit already present in `mirror`). Refuses non-fast-forward
+    /// moves, branches that moved since `expected_tip`, and any checked-out branch
+    /// with uncommitted changes.
+    pub fn fast_forward_job_branch(
+        &self,
+        repo: &Path,
+        mirror: &Path,
+        job_branch: &str,
+        expected_tip: &str,
+        new_head: &str,
+    ) -> Result<()> {
+        self.with_repo(repo, |repo| {
+            self.fast_forward_job_branch_inner(repo, mirror, job_branch, expected_tip, new_head)
+        })
+    }
+
+    /// Standalone fast-forward helper for callers that hold the repository and
+    /// mirror paths without a [`MirrorManager`] handle.
+    pub fn fast_forward_job_branch_in_repo(
+        repo: &Path,
+        mirror: &Path,
+        job_branch: &str,
+        expected_tip: &str,
+        new_head: &str,
+    ) -> Result<()> {
+        let mgr = MirrorManager {
+            root: PathBuf::new(),
+            git: resolve_cli_binary(Path::new("git"))?,
+            hooks: PathBuf::new(),
+            locks: Arc::default(),
+            output: None,
+        };
+        let repo = canonical_real_path(repo)?;
+        mgr.fast_forward_job_branch_inner(&repo, mirror, job_branch, expected_tip, new_head)
+    }
+
+    fn fast_forward_job_branch_inner(
+        &self,
+        repo: &Path,
+        mirror: &Path,
+        job_branch: &str,
+        expected_tip: &str,
+        new_head: &str,
+    ) -> Result<()> {
+        if !job_branch.starts_with("lead/") {
+            return Err(GitError::Invalid("job branch must start with lead/"));
+        }
+        validate_oid(expected_tip)?;
+        validate_oid(new_head)?;
+        ensure_real(mirror)?;
+        let dest = format!("refs/heads/{job_branch}");
+        self.require(
+            repo,
+            ["check-ref-format", dest.as_str()],
+            "invalid job branch",
+        )?;
+        if self.oid(mirror, &format!("{new_head}^{{commit}}"))? != new_head {
+            return Err(GitError::Invalid(
+                "revised head is not a commit of the mirror",
+            ));
+        }
+        if expected_tip == new_head {
+            return Err(GitError::Invalid(
+                "revised head did not advance past the current job branch tip",
+            ));
+        }
+        match self
+            .git(
+                mirror,
+                ["merge-base", "--is-ancestor", expected_tip, new_head],
+            )?
+            .status
+            .code()
+        {
+            Some(0) => {}
+            Some(1) => {
+                return Err(GitError::Invalid(
+                    "revised head is not a fast-forward from current job branch head",
+                ))
+            }
+            _ => return Err(GitError::Command("verify job branch fast-forward")),
+        }
+        let current = self.ref_tip(repo, &dest)?;
+        if current.as_deref() != Some(expected_tip) {
+            return Err(GitError::Invalid(
+                "job branch tip moved before fast-forward",
+            ));
+        }
+        if let Some(wt_path) = self.checked_out_worktree_for_branch(repo, &dest)? {
+            let dirty = self.require(
+                &wt_path,
+                ["status", "--porcelain"],
+                "check worktree cleanliness",
+            )?;
+            if !dirty.trim().is_empty() {
+                return Err(GitError::Invalid(
+                    "job branch is checked out in a dirty worktree",
+                ));
+            }
+            let staged = format!("refs/polyclave-publish-job/{new_head}");
+            let local_tmp = format!("refs/polyclave-ff/{new_head}");
+            self.require(
+                mirror,
+                ["update-ref", "--no-deref", &staged, new_head],
+                "stage job branch head",
+            )?;
+            let fetched = self.fetch(&wt_path, mirror, &format!("{staged}:{local_tmp}"));
+            let _ = self.git(mirror, ["update-ref", "-d", &staged]);
+            fetched?;
+            let merged = self.git(&wt_path, ["merge", "--ff-only", &local_tmp]);
+            let _ = self.git(&wt_path, ["update-ref", "-d", &local_tmp]);
+            let merged = merged?;
+            if !merged.status.success() {
+                return Err(GitError::Invalid(
+                    "job branch fast-forward merge failed in checked-out worktree",
+                ));
+            }
+        } else {
+            let staged = format!("refs/polyclave-publish-job/{new_head}");
+            self.require(
+                mirror,
+                ["update-ref", "--no-deref", &staged, new_head],
+                "stage job branch head",
+            )?;
+            let fetched = self.fetch(repo, mirror, &format!("{staged}:{dest}"));
+            let _ = self.git(mirror, ["update-ref", "-d", &staged]);
+            fetched?;
+        }
+        if self.ref_tip(repo, &dest)?.as_deref() != Some(new_head) {
+            return Err(GitError::Invalid(
+                "job branch differs from revised head after fast-forward",
+            ));
+        }
+        Ok(())
+    }
+
+    fn checked_out_worktree_for_branch(
+        &self,
+        repo: &Path,
+        branch_ref: &str,
+    ) -> Result<Option<PathBuf>> {
+        let out = self.require(
+            repo,
+            ["worktree", "list", "--porcelain"],
+            "list repository worktrees",
+        )?;
+        let mut current_path: Option<PathBuf> = None;
+        for line in out.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                current_path = Some(PathBuf::from(path));
+            } else if let Some(branch) = line.strip_prefix("branch ") {
+                if branch == branch_ref {
+                    return Ok(current_path);
+                }
+            } else if line.is_empty() {
+                current_path = None;
+            }
+        }
+        Ok(None)
+    }
+
     pub fn staging_path(&self, a: &AttemptGit) -> PathBuf {
         self.root.join("staging").join(format!("{}.git", a.name()))
     }
@@ -829,6 +1051,132 @@ exec git "$@"
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn fast_forward_job_branch_advances_clean_and_refuses_non_ff_and_dirty_checkout() {
+        use super::{GitError, MirrorManager};
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let mirror_mgr = MirrorManager::new(temp.path()).unwrap();
+        let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+        let git = |args: &[&str]| {
+            mirror_mgr
+                .require(&repo, args.iter().copied(), "git fixture")
+                .unwrap()
+        };
+        git(&["init", "-b", "main", "--template="]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-b", "lead/job-ff"]);
+        fs::write(repo.join("a.txt"), "c1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c1"]);
+        let c1 = git(&["rev-parse", "HEAD"]);
+
+        let bare = temp.path().join("bare.git");
+        mirror_mgr
+            .require(
+                temp.path(),
+                [
+                    "clone",
+                    "--bare",
+                    repo.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+                "clone bare",
+            )
+            .unwrap();
+        let bare = polyclave_os::canonical_real_path(&bare).unwrap();
+
+        let (got_base, got_head) = mirror_mgr
+            .resolve_job_branch_range(&repo, &bare, "main", "lead/job-ff")
+            .unwrap();
+        assert_eq!(got_base, base);
+        assert_eq!(got_head, c1);
+
+        // Create c2 (fast-forward from c1) and side (diverged from base, not ff from c1) in a work clone pushed to bare.
+        let scratch = temp.path().join("scratch");
+        mirror_mgr
+            .require(
+                temp.path(),
+                ["clone", bare.to_str().unwrap(), scratch.to_str().unwrap()],
+                "clone scratch",
+            )
+            .unwrap();
+        mirror_mgr
+            .require(&scratch, ["config", "user.name", "Test"], "cfg")
+            .unwrap();
+        mirror_mgr
+            .require(
+                &scratch,
+                ["config", "user.email", "test@example.invalid"],
+                "cfg",
+            )
+            .unwrap();
+        mirror_mgr
+            .require(&scratch, ["checkout", "-B", "work", &c1], "checkout c1")
+            .unwrap();
+        fs::write(scratch.join("a.txt"), "c2\n").unwrap();
+        mirror_mgr.require(&scratch, ["add", "."], "add").unwrap();
+        mirror_mgr
+            .require(&scratch, ["commit", "-m", "c2"], "c2")
+            .unwrap();
+        let c2 = mirror_mgr.oid(&scratch, "HEAD").unwrap();
+        mirror_mgr
+            .require(
+                &scratch,
+                ["push", bare.to_str().unwrap(), "HEAD:refs/heads/ff-c2"],
+                "push c2",
+            )
+            .unwrap();
+
+        mirror_mgr
+            .require(&scratch, ["checkout", "-B", "side", &base], "checkout base")
+            .unwrap();
+        fs::write(scratch.join("side.txt"), "side\n").unwrap();
+        mirror_mgr.require(&scratch, ["add", "."], "add").unwrap();
+        mirror_mgr
+            .require(&scratch, ["commit", "-m", "side"], "side")
+            .unwrap();
+        let side = mirror_mgr.oid(&scratch, "HEAD").unwrap();
+        mirror_mgr
+            .require(
+                &scratch,
+                ["push", bare.to_str().unwrap(), "HEAD:refs/heads/side"],
+                "push side",
+            )
+            .unwrap();
+
+        // Dirty checked-out lead/job-ff must be refused.
+        fs::write(repo.join("untracked.txt"), "dirty\n").unwrap();
+        let dirty_err = mirror_mgr
+            .fast_forward_job_branch(&repo, &bare, "lead/job-ff", &c1, &c2)
+            .unwrap_err();
+        assert!(matches!(dirty_err, GitError::Invalid(m) if m.contains("dirty")));
+        fs::remove_file(repo.join("untracked.txt")).unwrap();
+
+        // Non-fast-forward must be refused.
+        git(&["checkout", "main"]);
+        let non_ff_err = mirror_mgr
+            .fast_forward_job_branch(&repo, &bare, "lead/job-ff", &c1, &side)
+            .unwrap_err();
+        assert!(matches!(non_ff_err, GitError::Invalid(m) if m.contains("fast-forward")));
+        assert_eq!(git(&["rev-parse", "refs/heads/lead/job-ff"]), c1);
+
+        // Clean fast-forward succeeds.
+        mirror_mgr
+            .fast_forward_job_branch(&repo, &bare, "lead/job-ff", &c1, &c2)
+            .unwrap();
+        assert_eq!(git(&["rev-parse", "refs/heads/lead/job-ff"]), c2);
     }
 
     #[test]

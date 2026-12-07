@@ -24,7 +24,10 @@ pub use attempts::{parse_review_report_verdict, RunReportDetails};
 pub use memory::{CandidateMemory, Curator, MemoryAction, MemoryFilter};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
-pub use stage2::{CouncilCheckpoint, NewCouncil, NewPrGate, NewPrReview, NewProposal, ScmCursor};
+pub use stage2::{
+    CouncilCheckpoint, NewCouncil, NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview,
+    NewProposal, ScmCursor,
+};
 pub use stage4::local_embedding;
 pub use test_results::{record_test_result, test_results_for_sha, NewTestResult, TestResultChange};
 pub use writer::{Changes, Store};

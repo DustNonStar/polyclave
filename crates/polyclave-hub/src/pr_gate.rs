@@ -12,10 +12,10 @@ use polyclave_core::{scope::check_touched_paths, worktree::WorktreeManager, GitE
 use polyclave_os::resolve_cli_binary;
 use polyclave_proto::{
     is_heterogeneous, model_vendor, AgentRole, EscalationOption, EscalationReport, ModelVendor,
-    PauseStateDto, PrGateDto, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
+    PauseStateDto, PrGateDto, PrGateKind, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
     ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
 };
-use polyclave_store::{NewPrGate, NewPrReview, Store};
+use polyclave_store::{NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, Store};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -687,6 +687,290 @@ pub trait WorkerReviseExecutor: Send + Sync {
         gate: &'a PrGateDto,
         review_comments: &'a str,
     ) -> BoxFuture<'a, Result<String>>;
+
+    fn revise_job_branch<'a>(
+        &'a self,
+        gate: &'a PrGateDto,
+        review_comments: &'a str,
+    ) -> BoxFuture<'a, Result<String>> {
+        self.revise_pr(gate, review_comments)
+    }
+}
+
+/// One CI-aligned host check command. Defined in one place ([`ci_aligned_host_checks`])
+/// so host execution and `.github/workflows` cannot drift.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostCheckCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub workdir_rel: Option<String>,
+    pub when_touches_prefix: Option<String>,
+    pub pass_base_sha: bool,
+}
+
+impl HostCheckCommand {
+    pub fn display_command(&self) -> String {
+        let mut parts = Vec::with_capacity(1 + self.args.len());
+        parts.push(self.program.as_str());
+        parts.extend(self.args.iter().map(String::as_str));
+        let joined = parts.join(" ");
+        match self.workdir_rel.as_deref() {
+            Some(dir) => format!("{dir}: {joined}"),
+            None => joined,
+        }
+    }
+}
+
+/// The single authoritative list of CI-aligned checks run on the host for
+/// job-branch gates, matching `.github/workflows/check.yml` and
+/// `.github/workflows/privacy-scan.yml`.
+pub fn ci_aligned_host_checks() -> Vec<HostCheckCommand> {
+    let cmd = |program: &str, args: &[&str]| HostCheckCommand {
+        program: program.to_owned(),
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+    };
+    let ui_cmd = |program: &str, args: &[&str]| HostCheckCommand {
+        program: program.to_owned(),
+        args: args.iter().map(|s| (*s).to_owned()).collect(),
+        workdir_rel: Some("apps/polyclave-app/ui".to_owned()),
+        when_touches_prefix: Some("apps/polyclave-app/ui".to_owned()),
+        pass_base_sha: false,
+    };
+    vec![
+        cmd("cargo", &["fmt", "--all", "--", "--check"]),
+        cmd(
+            "cargo",
+            &[
+                "clippy",
+                "--locked",
+                "--workspace",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        ),
+        cmd("cargo", &["test", "--locked", "--workspace"]),
+        cmd(
+            "cargo",
+            &[
+                "test",
+                "--locked",
+                "-p",
+                "polyclave-proto",
+                "generated_types_match_source_control",
+            ],
+        ),
+        cmd(
+            "git",
+            &[
+                "diff",
+                "--exit-code",
+                "--",
+                "apps/polyclave-app/ui/src/generated/proto.ts",
+            ],
+        ),
+        ui_cmd("npm", &["run", "typecheck"]),
+        ui_cmd("npm", &["run", "build"]),
+        ui_cmd("npm", &["run", "test:browser"]),
+        HostCheckCommand {
+            program: "scripts/privacy-scan.sh".to_owned(),
+            args: Vec::new(),
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: true,
+        },
+    ]
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostCheckOutcome {
+    pub command: String,
+    pub exit_status: i32,
+    pub output: String,
+    pub passed: bool,
+}
+
+pub trait HostCheckRunner: Send + Sync {
+    fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand>;
+
+    fn run_check<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        base_sha: &'a str,
+        head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+    ) -> BoxFuture<'a, Result<HostCheckOutcome>>;
+}
+
+pub struct RealHostCheckRunner {
+    commands: Vec<HostCheckCommand>,
+}
+
+impl RealHostCheckRunner {
+    pub fn ci_aligned() -> Self {
+        Self {
+            commands: ci_aligned_host_checks(),
+        }
+    }
+
+    pub fn with_commands(commands: Vec<HostCheckCommand>) -> Self {
+        Self { commands }
+    }
+}
+
+fn check_command_allowed_env(cmd: &mut Command) {
+    const ALLOWED_ENV_KEYS: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "RUSTC",
+        "CARGO",
+        "CC",
+        "CXX",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "NVM_DIR",
+        "NODE_PATH",
+        "POLYCLAVE_BROWSER_CHANNEL",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+    ];
+    let kept: Vec<(std::ffi::OsString, std::ffi::OsString)> = ALLOWED_ENV_KEYS
+        .iter()
+        .filter_map(|key| std::env::var_os(key).map(|val| (key.into(), val)))
+        .collect();
+    cmd.env_clear();
+    for (key, val) in kept {
+        cmd.env(key, val);
+    }
+    cmd.env("CARGO_NET_OFFLINE", "true")
+        .env("npm_config_offline", "true")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C");
+}
+
+impl HostCheckRunner for RealHostCheckRunner {
+    fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand> {
+        self.commands
+            .iter()
+            .filter(|cmd| match cmd.when_touches_prefix.as_deref() {
+                None => true,
+                Some(prefix) => {
+                    let prefix_slash = format!("{prefix}/");
+                    touched_files
+                        .iter()
+                        .any(|path| path == prefix || path.starts_with(&prefix_slash))
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn run_check<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        base_sha: &'a str,
+        _head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+    ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+        let wt = worktree_path.to_path_buf();
+        let base_sha = base_sha.to_owned();
+        let cmd_spec = cmd.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let display = cmd_spec.display_command();
+                let workdir = match cmd_spec.workdir_rel.as_deref() {
+                    Some(rel) => wt.join(rel),
+                    None => wt.clone(),
+                };
+                let executable = if cmd_spec.program.contains('/') {
+                    wt.join(&cmd_spec.program)
+                } else {
+                    match resolve_cli_binary(Path::new(&cmd_spec.program)) {
+                        Ok(bin) => bin,
+                        Err(err) => {
+                            return Ok(HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output: format!("failed to resolve check command: {err}"),
+                                passed: false,
+                            });
+                        }
+                    }
+                };
+                let mut child = Command::new(executable);
+                check_command_allowed_env(&mut child);
+                child
+                    .stdin(Stdio::null())
+                    .current_dir(&workdir)
+                    .args(&cmd_spec.args);
+                if cmd_spec.pass_base_sha {
+                    child.arg(&base_sha);
+                }
+                let output = match child.output() {
+                    Ok(out) => out,
+                    Err(err) => {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: format!("failed to execute check command: {err}"),
+                            passed: false,
+                        });
+                    }
+                };
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let combined = match (stdout.trim(), stderr.trim()) {
+                    ("", "") => String::new(),
+                    (_, "") => stdout.into_owned(),
+                    ("", _) => stderr.into_owned(),
+                    _ => format!("{stdout}\n{stderr}"),
+                };
+                const MAX_OUTPUT_BYTES: usize = 8192;
+                let bounded = if combined.len() <= MAX_OUTPUT_BYTES {
+                    combined
+                } else {
+                    let cut = combined.floor_char_boundary(MAX_OUTPUT_BYTES);
+                    format!("{}\n[output truncated]", &combined[..cut])
+                };
+                Ok(HostCheckOutcome {
+                    command: display,
+                    exit_status: output.status.code().unwrap_or(-1),
+                    output: bounded,
+                    passed: output.status.success(),
+                })
+            })
+            .await
+            .map_err(|_| Error::Transport)?
+        })
+    }
 }
 
 /// Publishes an R1-verified commit to the remote PR branch.
@@ -1055,12 +1339,14 @@ impl MirrorPusher for GitMirrorPusher {
 
 #[derive(Clone)]
 pub struct RunPrGateRequest {
+    pub kind: PrGateKind,
     pub scm_policy: ScmPolicy,
     pub merger_login: Option<String>,
     pub review_mode: Option<ReviewMode>,
     pub max_revise_rounds: Option<u32>,
     pub run_id: String,
     pub hub_session_id: Option<String>,
+    pub repo_cwd: Option<PathBuf>,
     pub mirror_path: PathBuf,
     pub repo_slug: String,
     pub branch: String,
@@ -1082,6 +1368,7 @@ pub struct PrGateDeps {
     pub reviewer: Arc<dyn ReviewerExecutor>,
     pub worker_revise: Option<Arc<dyn WorkerReviseExecutor>>,
     pub pusher: Arc<dyn MirrorPusher>,
+    pub check_runner: Option<Arc<dyn HostCheckRunner>>,
 }
 
 fn map_store_err(err: polyclave_store::Error) -> Error {
@@ -1523,40 +1810,75 @@ pub fn admit_pr_gate(
         return Err(Error::Policy);
     }
 
-    let gate = store
-        .create_pr_gate_with_policy(
-            NewPrGate {
-                run_id: req.run_id.clone(),
-                repo_slug: req.repo_slug.clone(),
-                branch: req.branch.clone(),
-                base_sha: req.base_sha.clone(),
-                head_sha: req.head_sha.clone(),
-                touched_paths: req.touched_paths.clone(),
-            },
-            Some(
-                serde_json::to_value(mode)
-                    .map_err(|_| Error::Protocol)?
-                    .as_str()
-                    .ok_or(Error::Protocol)?
-                    .to_owned(),
-            ),
-            Some(req.scm_policy),
-            req.merger_login.clone(),
-        )
-        .map_err(map_store_err)?;
+    let mode_str = serde_json::to_value(mode)
+        .map_err(|_| Error::Protocol)?
+        .as_str()
+        .ok_or(Error::Protocol)?
+        .to_owned();
+
+    let gate = match req.kind {
+        PrGateKind::PerRun => store
+            .create_pr_gate_with_policy(
+                NewPrGate {
+                    run_id: req.run_id.clone(),
+                    repo_slug: req.repo_slug.clone(),
+                    branch: req.branch.clone(),
+                    base_sha: req.base_sha.clone(),
+                    head_sha: req.head_sha.clone(),
+                    touched_paths: req.touched_paths.clone(),
+                },
+                Some(mode_str),
+                Some(req.scm_policy),
+                req.merger_login.clone(),
+            )
+            .map_err(map_store_err)?,
+        PrGateKind::JobBranch => {
+            if !req.branch.starts_with("lead/") {
+                return Err(Error::Policy);
+            }
+            let run_id = req.run_id.clone();
+            let ticket_id: Option<String> = store
+                .read(move |db| {
+                    let mut stmt = db.prepare("SELECT ticket_id FROM runs WHERE id=?1")?;
+                    let mut rows = stmt.query([&run_id])?;
+                    Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
+                })
+                .map_err(map_store_err)?;
+            let ticket_id = ticket_id.ok_or(Error::Policy)?;
+            store
+                .create_job_branch_pr_gate(
+                    NewJobBranchPrGate {
+                        run_id: req.run_id.clone(),
+                        ticket_id,
+                        repo_slug: req.repo_slug.clone(),
+                        job_branch: req.branch.clone(),
+                        base_sha: req.base_sha.clone(),
+                        head_sha: req.head_sha.clone(),
+                        touched_paths: req.touched_paths.clone(),
+                    },
+                    Some(mode_str),
+                    Some(req.scm_policy),
+                    req.merger_login.clone(),
+                )
+                .map_err(map_store_err)?
+        }
+    };
 
     Ok((gate, selected_reviewers))
 }
 
 /// Escalates any PR gate left in `pending`, `reviewing`, or `revise_requested`
-/// when the daemon restarts so it does not stay wedged.
+/// (and `awaiting_checks` for in-process job-branch gates) when the daemon
+/// restarts so it does not stay wedged.
 pub fn recover_stalled_pr_gates(store: &Store) -> Result<usize> {
     let mut recovered = 0usize;
     for gate in store.list_pr_gates().map_err(map_store_err)? {
-        if matches!(
+        let stalled = matches!(
             gate.status,
             PrGateStatus::Pending | PrGateStatus::Reviewing | PrGateStatus::ReviseRequested
-        ) {
+        ) || (gate.kind == PrGateKind::JobBranch
+            && gate.status == PrGateStatus::AwaitingChecks);
+        if stalled {
             let owner = gate_owner(store, &gate.run_id);
             let _ = store.set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
             enqueue_hub_notice(
@@ -1583,6 +1905,18 @@ pub async fn run_pr_gate(deps: &PrGateDeps, req: RunPrGateRequest) -> Result<PrG
 
 /// Executes the background lifecycle of an already-admitted PR gate.
 pub async fn execute_admitted_pr_gate(
+    deps: &PrGateDeps,
+    gate: PrGateDto,
+    req: RunPrGateRequest,
+    selected_reviewers: Vec<ReviewerSpec>,
+) -> Result<PrGateDto> {
+    match gate.kind {
+        PrGateKind::PerRun => execute_per_run_pr_gate(deps, gate, req, selected_reviewers).await,
+        PrGateKind::JobBranch => execute_job_branch_gate(deps, gate, req, selected_reviewers).await,
+    }
+}
+
+async fn execute_per_run_pr_gate(
     deps: &PrGateDeps,
     mut gate: PrGateDto,
     req: RunPrGateRequest,
@@ -2450,6 +2784,758 @@ pub async fn execute_admitted_pr_gate(
     .await
 }
 
+fn verify_strict_fast_forward(mirror: &Path, expected_tip: &str, new_head: &str) -> Result<()> {
+    if !is_full_oid(expected_tip) || !is_full_oid(new_head) || expected_tip == new_head {
+        return Err(Error::Publish);
+    }
+    let git = resolve_cli_binary(Path::new("git")).map_err(|_| Error::Policy)?;
+    let commit = clean_git(&git, mirror)
+        .args(["cat-file", "-e", &format!("{new_head}^{{commit}}")])
+        .output()
+        .map_err(|_| Error::Transport)?;
+    if !commit.status.success() {
+        return Err(Error::Publish);
+    }
+    let ancestor = clean_git(&git, mirror)
+        .args(["merge-base", "--is-ancestor", expected_tip, new_head])
+        .output()
+        .map_err(|_| Error::Transport)?;
+    match ancestor.status.code() {
+        Some(0) => Ok(()),
+        _ => Err(Error::Publish),
+    }
+}
+
+fn escalate_job_branch_with_detail(
+    deps: &PrGateDeps,
+    gate_id: &str,
+    hub_session_id: Option<&str>,
+    reason: &str,
+    detail: &str,
+) -> Result<PrGateDto> {
+    let escalated = deps
+        .store
+        .set_pr_gate_escalated_detail(gate_id, detail)
+        .map_err(map_store_err)?;
+    enqueue_hub_notice(
+        &deps.store,
+        hub_session_id,
+        &format!("pr_gate:{}:{reason}", escalated.id),
+        &format!("PR gate {} escalated: {detail}", escalated.id),
+    );
+    Ok(escalated)
+}
+
+fn reviewable_diff_job_branch(
+    deps: &PrGateDeps,
+    gate: &PrGateDto,
+    hub_session_id: Option<&str>,
+    mirror: &Path,
+    base_sha: &str,
+    head_sha: &str,
+) -> Result<Option<PrGateDto>> {
+    let plan = match review_plan(mirror, base_sha, head_sha) {
+        Ok(plan) => plan,
+        Err(Error::Policy) => {
+            return escalate_job_branch_with_detail(
+                deps,
+                &gate.id,
+                hub_session_id,
+                "review_coverage",
+                "The changed paths or patches could not be read for review",
+            )
+            .map(Some)
+        }
+        Err(error) => return Err(error),
+    };
+    if plan.chunks.is_empty() {
+        return escalate_job_branch_with_detail(
+            deps,
+            &gate.id,
+            hub_session_id,
+            "review_coverage",
+            "every changed file is excluded from review text (lockfile, generated or binary); a human must review it",
+        )
+        .map(Some);
+    }
+    if !plan.too_large {
+        return Ok(None);
+    }
+    escalate_job_branch_with_detail(
+        deps,
+        &gate.id,
+        hub_session_id,
+        "diff_too_large",
+        &format!(
+            "the job branch diff {base_sha}..{head_sha} has {} chunks, over the {MAX_REVIEW_CHUNKS}-chunk review limit; a human must review it, so nothing was reviewed or pushed",
+            plan.chunks.len()
+        ),
+    )
+    .map(Some)
+}
+
+/// Executes a job-branch gate (`lead/<job>` against `main`):
+/// AI review + up to 2 fast-forward fix rounds first, then CI-aligned host
+/// checks in a disposable worktree, stopping at `awaiting_human_approval`.
+/// Never pushes and never opens a PR in B1.
+async fn execute_job_branch_gate(
+    deps: &PrGateDeps,
+    mut gate: PrGateDto,
+    req: RunPrGateRequest,
+    selected_reviewers: Vec<ReviewerSpec>,
+) -> Result<PrGateDto> {
+    let notice_hub = req
+        .hub_session_id
+        .clone()
+        .or_else(|| gate_owner(&deps.store, &gate.run_id));
+    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+
+    if mode != ReviewMode::Off {
+        let unavailable: Vec<String> = selected_reviewers
+            .iter()
+            .filter(|spec| deps.reviewer.check_available(spec).is_err())
+            .map(|spec| format!("{}/{}", vendor_slug(spec.vendor), spec.model))
+            .collect();
+        if !unavailable.is_empty() {
+            return escalate(
+                deps,
+                &gate.id,
+                notice_hub.as_deref(),
+                "reviewer_unavailable",
+                &format!(
+                    "no provider resolves for reviewer(s) {}; nothing was pushed",
+                    unavailable.join(", ")
+                ),
+            );
+        }
+    }
+
+    let mut current_head = req.head_sha.clone();
+    let scope = check_touched_paths(
+        &req.mirror_path,
+        &req.base_sha,
+        &current_head,
+        &req.touched_paths,
+    )
+    .map_err(map_git_err)?;
+    if !scope.allowed {
+        gate = deps
+            .store
+            .record_scope_violations(&gate.id, scope.violations.clone())
+            .map_err(map_store_err)?;
+
+        let bounced = if let Some(ref exec) = deps.worker_revise {
+            match exec.bounce_scope_violation(&gate, &scope.violations).await {
+                Ok(sha) => sha,
+                Err(_) => {
+                    return escalate(
+                        deps,
+                        &gate.id,
+                        notice_hub.as_deref(),
+                        "bounce_unverified",
+                        "the scope-bounce Worker turn produced no R1-verified result",
+                    );
+                }
+            }
+        } else {
+            return escalate_job_branch_with_detail(
+                deps,
+                &gate.id,
+                notice_hub.as_deref(),
+                "scope_escalated",
+                &format!(
+                    "PR gate {} escalated due to touched_paths violation: {}",
+                    gate.id,
+                    scope.violations.join(", ")
+                ),
+            );
+        };
+
+        if verify_strict_fast_forward(&req.mirror_path, &current_head, &bounced).is_err() {
+            return escalate_job_branch_with_detail(
+                deps,
+                &gate.id,
+                notice_hub.as_deref(),
+                "bounce_not_fast_forward",
+                &format!(
+                    "the scope-bounce Worker submitted {bounced}, which is not a fast-forward from {current_head} on {}",
+                    gate.branch
+                ),
+            );
+        }
+        let scope2 = check_touched_paths(
+            &req.mirror_path,
+            &req.base_sha,
+            &bounced,
+            &req.touched_paths,
+        )
+        .map_err(map_git_err)?;
+        if !scope2.allowed {
+            let _ = deps
+                .store
+                .record_scope_violations(&gate.id, scope2.violations.clone())
+                .map_err(map_store_err)?;
+            return escalate_job_branch_with_detail(
+                deps,
+                &gate.id,
+                notice_hub.as_deref(),
+                "scope_escalated_2nd",
+                &format!(
+                    "PR gate {} escalated on 2nd touched_paths violation: {}",
+                    gate.id,
+                    scope2.violations.join(", ")
+                ),
+            );
+        }
+        if let Some(repo_cwd) = req.repo_cwd.as_deref() {
+            if let Err(err) = polyclave_core::mirror::MirrorManager::fast_forward_job_branch_in_repo(
+                repo_cwd,
+                &req.mirror_path,
+                &gate.branch,
+                &current_head,
+                &bounced,
+            ) {
+                return escalate_job_branch_with_detail(
+                    deps,
+                    &gate.id,
+                    notice_hub.as_deref(),
+                    "bounce_fast_forward_refused",
+                    &format!("could not fast-forward {} to {bounced}: {err}", gate.branch),
+                );
+            }
+        }
+        current_head = bounced;
+        gate = deps
+            .store
+            .set_pr_head(&gate.id, &current_head)
+            .map_err(map_store_err)?;
+        gate = deps
+            .store
+            .record_scope_violations(&gate.id, Vec::new())
+            .map_err(map_store_err)?;
+    }
+
+    if mode != ReviewMode::Off {
+        if let Some(escalated) = reviewable_diff_job_branch(
+            deps,
+            &gate,
+            notice_hub.as_deref(),
+            &req.mirror_path,
+            &req.base_sha,
+            &current_head,
+        )? {
+            return Ok(escalated);
+        }
+
+        let max_revise_rounds = req
+            .max_revise_rounds
+            .unwrap_or(MAX_REVISE_ROUNDS)
+            .clamp(1, 10);
+        let mut review_history = Vec::new();
+        loop {
+            if req.scm_policy != ScmPolicy::LocalOnly
+                && deps.store.pause_state().map_err(map_store_err)?.paused
+            {
+                return deps
+                    .store
+                    .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Paused)
+                    .map_err(map_store_err);
+            }
+
+            gate = deps
+                .store
+                .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Reviewing)
+                .map_err(map_store_err)?;
+            if gate.status != PrGateStatus::Reviewing {
+                return Ok(gate);
+            }
+
+            let mut revise_comments = Vec::new();
+            let rounds = if mode == ReviewMode::MilestoneCrossReview {
+                2
+            } else {
+                1
+            };
+            let mut first_round: Vec<ReviewOutcome> = Vec::new();
+            let mut last_overview = String::new();
+            for round in 0..rounds {
+                let summary = if round == 1 {
+                    let mut summary = first_round
+                        .iter()
+                        .enumerate()
+                        .map(|(i, outcome)| {
+                            format!(
+                                "Reviewer {}: {:?}\n{}",
+                                (b'A' + i as u8) as char,
+                                outcome.verdict,
+                                outcome.comments
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n---\n");
+                    for spec in &selected_reviewers {
+                        for name in [vendor_slug(spec.vendor), spec.model.as_str()] {
+                            if !name.is_empty() {
+                                summary = redact_case_insensitive(&summary, name);
+                            }
+                        }
+                    }
+                    Some(summary)
+                } else {
+                    None
+                };
+                let plan = review_plan(&req.mirror_path, &req.base_sha, &current_head)?;
+                let receipt = match coverage(&plan, &req.base_sha, &current_head) {
+                    Ok(receipt) => receipt,
+                    Err(_) => {
+                        return escalate_job_branch_with_detail(
+                            deps,
+                            &gate.id,
+                            notice_hub.as_deref(),
+                            "review_coverage",
+                            "Review plan does not cover every changed file",
+                        );
+                    }
+                };
+                let overview = format!(
+                    "Commits:\n{}\nStat:\n{}\nExcluded files:\n{}",
+                    plan.commits,
+                    plan.stat,
+                    plan.files
+                        .iter()
+                        .filter_map(|f| f.excluded.map(|r| format!("{}: {r}", f.path)))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                last_overview = overview.clone();
+                for (seat, spec) in selected_reviewers.iter().enumerate() {
+                    let mirror = req.mirror_path.clone();
+                    let sha = current_head.clone();
+                    let gate_id = gate.id.clone();
+                    let repo_slug = req.repo_slug.clone();
+                    let base_sha = req.base_sha.clone();
+                    let reviewer = deps.reviewer.clone();
+                    let spec_clone = spec.clone();
+                    let chunks = plan.chunks.clone();
+                    let chunk_count = chunks.len();
+                    let overview = overview.clone();
+                    let work_list = req.work_list.clone();
+                    let summary = summary.clone();
+
+                    let outcome =
+                        WorktreeManager::with_disposable_review_worktree_async(
+                            &mirror,
+                            &sha.clone(),
+                            move |wt_path| async move {
+                                let mut outcomes = Vec::new();
+                                for chunk in chunks {
+                                    let result = reviewer
+                                        .run_review(ReviewWorktreeRequest {
+                                            chunk_index: chunk.index,
+                                            chunk_count,
+                                            chunk_files: chunk.files.clone(),
+                                            chunk_text: chunk.text,
+                                            range_overview: overview.clone(),
+                                            reasoning_effort: spec_clone.reasoning_effort,
+                                            cross_review_summary: summary.clone(),
+                                            gate_id: gate_id.clone(),
+                                            repo_slug: repo_slug.clone(),
+                                            pr_number: 0,
+                                            base_sha: base_sha.clone(),
+                                            head_sha: sha.clone(),
+                                            worktree_path: wt_path.clone(),
+                                            vendor: spec_clone.vendor,
+                                            model: spec_clone.model.clone(),
+                                            work_list: work_list.clone(),
+                                        })
+                                        .await;
+                                    match result {
+                                        Ok(outcome) => {
+                                            outcomes.push((chunk.index, chunk.files, outcome))
+                                        }
+                                        Err(e) => return Ok(Err((chunk.index, e))),
+                                    }
+                                }
+                                Ok(aggregate_review_outcomes(outcomes, chunk_count)
+                                    .map_err(|e| (0, e)))
+                            },
+                        )
+                        .await
+                        .map_err(map_git_err)?;
+                    let mut outcome = enforce_review_sections(match outcome {
+                        Ok(outcome) => outcome,
+                        Err((index, Error::ReviewCoverage)) => {
+                            return escalate_job_branch_with_detail(
+                                deps,
+                                &gate.id,
+                                notice_hub.as_deref(),
+                                "review_coverage",
+                                &format!("Coverage verification failed for chunk {index}"),
+                            );
+                        }
+                        Err((_, error)) => return Err(error),
+                    });
+
+                    if round == 0 && rounds == 2 {
+                        first_round.push(outcome);
+                        continue;
+                    }
+                    if mode != ReviewMode::DailyHeterogeneous {
+                        for reviewer in &selected_reviewers {
+                            for name in [vendor_slug(reviewer.vendor), reviewer.model.as_str()] {
+                                if !name.is_empty() {
+                                    outcome.comments =
+                                        redact_case_insensitive(&outcome.comments, name);
+                                }
+                            }
+                        }
+                        outcome.comments = format!(
+                            "Reviewer {}: {}",
+                            (b'A' + seat as u8) as char,
+                            outcome.comments
+                        );
+                    }
+                    gate = deps
+                        .store
+                        .record_pr_review(
+                            &gate.id,
+                            NewPrReview {
+                                coverage: Some(receipt.clone()),
+                                reviewer_vendor: spec.vendor,
+                                reviewer_model: spec.model.clone(),
+                                reviewed_sha: current_head.clone(),
+                                verdict: outcome.verdict,
+                                comments: outcome.comments.clone(),
+                                github_review_id: None,
+                            },
+                        )
+                        .map_err(map_store_err)?;
+
+                    if outcome.verdict == ReviewVerdict::Revise {
+                        revise_comments.push(outcome.comments);
+                    }
+                }
+            }
+            if revise_comments.is_empty() {
+                break;
+            }
+
+            review_history.push(revise_comments.join("\n---\n"));
+            if gate.revise_rounds >= max_revise_rounds {
+                let spec = selected_reviewers.first().ok_or(Error::Policy)?.clone();
+                let author = model_vendor(spec.vendor, &spec.model);
+                let ticket_goal = deps
+                    .store
+                    .hub_ticket_mandate(&gate.ticket_id)
+                    .ok()
+                    .and_then(|(_, mandate)| {
+                        mandate
+                            .get("goal")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
+                let report_req = EscalationReportRequest {
+                    spec: spec.clone(),
+                    gate_id: gate.id.clone(),
+                    base_sha: req.base_sha.clone(),
+                    head_sha: current_head.clone(),
+                    range_overview: last_overview.clone(),
+                    review_history: review_history.clone(),
+                    ticket_goal,
+                };
+                let mut report = None;
+                for _ in 0..2 {
+                    if let Ok(mut candidate) = deps
+                        .reviewer
+                        .write_escalation_report(report_req.clone())
+                        .await
+                    {
+                        if valid_escalation_report(&candidate) {
+                            candidate.author_model_vendor = author;
+                            candidate.author_model = spec.model.clone();
+                            candidate.generated_by = "reviewer".into();
+                            report = Some(candidate);
+                            break;
+                        }
+                    }
+                }
+                let combined_findings = review_history.join("\n---\n");
+                let report = report.unwrap_or_else(|| EscalationReport {
+                    what_happened: format!(
+                        "Range {}..{}\n{}\n\nFindings:\n{}",
+                        req.base_sha, current_head, last_overview, combined_findings
+                    ),
+                    why: "The review did not converge within the revise limit; the cause requires investigation.".into(),
+                    recommendation: "Inspect the diff and review findings and decide how to proceed toward the ticket goal.".into(),
+                    options: vec![
+                        EscalationOption { label: "Revise".into(), meaning: "Address the review findings".into(), pros: "May resolve the findings".into(), cons: "Requires more work".into() },
+                        EscalationOption { label: "Reconsider".into(), meaning: "Review the goal and approach".into(), pros: "May reveal a better approach".into(), cons: "Requires a decision".into() },
+                    ],
+                    author_model_vendor: author,
+                    author_model: spec.model,
+                    generated_by: "host_fallback".into(),
+                });
+                let (author_cli, author_model, _) = lookup_author_launch(&deps.store, &req.run_id)?;
+                let route = if let Some(hub) = notice_hub.as_deref() {
+                    crate::routing::route_problem(
+                        &deps.store,
+                        &req.repo_slug,
+                        hub,
+                        &[],
+                        model_vendor(author_cli, author_model.as_deref().unwrap_or("default")),
+                    )?
+                } else {
+                    polyclave_proto::RouteTarget::Hub {
+                        session_id: String::new(),
+                    }
+                };
+                let escalated = deps
+                    .store
+                    .record_pr_gate_escalation(&gate.id, &report, &route)
+                    .map_err(map_store_err)?;
+                if let Some(hub) = notice_hub.as_deref() {
+                    if escalated.escalation_report.as_ref() == Some(&report) {
+                        let options = report
+                            .options
+                            .iter()
+                            .map(|o| {
+                                format!(
+                                    "### {}\n{}\nPros: {}\nCons: {}",
+                                    o.label, o.meaning, o.pros, o.cons
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        deps.store
+                            .hub_enqueue_external(
+                                hub,
+                                &format!("pr_gate:{}:max_revise", gate.id),
+                                &format!(
+                                    "PR gate {}\n\n## Diff\n{}..{}\n{}\n\n## What Happened\n{}\n\n## Why\n{}\n\n## Options\n{}\n\n## Recommendation\n{}",
+                                    gate.id,
+                                    req.base_sha,
+                                    current_head,
+                                    last_overview,
+                                    report.what_happened,
+                                    report.why,
+                                    options,
+                                    report.recommendation
+                                ),
+                            )
+                            .map_err(map_store_err)?;
+                    }
+                }
+                return Ok(escalated);
+            }
+
+            let Some(ref exec) = deps.worker_revise else {
+                return deps
+                    .store
+                    .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::ReviseRequested)
+                    .map_err(map_store_err);
+            };
+
+            gate = deps
+                .store
+                .begin_revise_round(&gate.id)
+                .map_err(map_store_err)?;
+            if gate.status != PrGateStatus::ReviseRequested {
+                return Ok(gate);
+            }
+            let combined = revise_comments.join("\n---\n");
+            let new_head = match exec.revise_job_branch(&gate, &combined).await {
+                Ok(sha) => sha,
+                Err(_) => {
+                    return escalate_job_branch_with_detail(
+                        deps,
+                        &gate.id,
+                        notice_hub.as_deref(),
+                        "revise_unverified",
+                        "the revise Worker turn produced no R1-verified result",
+                    );
+                }
+            };
+
+            if verify_strict_fast_forward(&req.mirror_path, &current_head, &new_head).is_err() {
+                return escalate_job_branch_with_detail(
+                    deps,
+                    &gate.id,
+                    notice_hub.as_deref(),
+                    "revise_not_fast_forward",
+                    &format!(
+                        "refusing to advance {} to {new_head}: it is not a fast-forward from {current_head}",
+                        gate.branch
+                    ),
+                );
+            }
+
+            let revise_scope = check_touched_paths(
+                &req.mirror_path,
+                &req.base_sha,
+                &new_head,
+                &req.touched_paths,
+            )
+            .map_err(map_git_err)?;
+            if !revise_scope.allowed {
+                let violations = revise_scope.violations;
+                let _ = deps
+                    .store
+                    .record_scope_violations(&gate.id, violations.clone())
+                    .map_err(map_store_err)?;
+                return escalate_job_branch_with_detail(
+                    deps,
+                    &gate.id,
+                    notice_hub.as_deref(),
+                    "revise_scope_violation",
+                    &format!(
+                        "the revise Worker submitted {new_head}, which touches paths outside the Run's mandate ({}); {} stays at {current_head}",
+                        violations.join(", "),
+                        gate.branch
+                    ),
+                );
+            }
+
+            if let Some(escalated) = reviewable_diff_job_branch(
+                deps,
+                &gate,
+                notice_hub.as_deref(),
+                &req.mirror_path,
+                &req.base_sha,
+                &new_head,
+            )? {
+                return Ok(escalated);
+            }
+
+            if let Some(repo_cwd) = req.repo_cwd.as_deref() {
+                if let Err(err) =
+                    polyclave_core::mirror::MirrorManager::fast_forward_job_branch_in_repo(
+                        repo_cwd,
+                        &req.mirror_path,
+                        &gate.branch,
+                        &current_head,
+                        &new_head,
+                    )
+                {
+                    return escalate_job_branch_with_detail(
+                        deps,
+                        &gate.id,
+                        notice_hub.as_deref(),
+                        "revise_fast_forward_refused",
+                        &format!(
+                            "could not fast-forward {} from {current_head} to {new_head}: {err}",
+                            gate.branch
+                        ),
+                    );
+                }
+            }
+
+            current_head = new_head;
+            gate = deps
+                .store
+                .set_pr_head(&gate.id, &current_head)
+                .map_err(map_store_err)?;
+        }
+    }
+
+    // Review passed: run CI-aligned host checks in a disposable worktree at
+    // `current_head` before waiting for human approval.
+    gate = deps
+        .store
+        .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::AwaitingChecks)
+        .map_err(map_store_err)?;
+    if gate.status != PrGateStatus::AwaitingChecks {
+        return Ok(gate);
+    }
+
+    let changed_files =
+        polyclave_core::scope::read_touched_paths(&req.mirror_path, &req.base_sha, &current_head)
+            .map_err(map_git_err)?;
+    let default_runner = RealHostCheckRunner::ci_aligned();
+    let runner: Arc<dyn HostCheckRunner> = deps
+        .check_runner
+        .clone()
+        .unwrap_or_else(|| Arc::new(default_runner));
+    let commands = runner.commands_for_range(&changed_files);
+
+    let mirror = req.mirror_path.clone();
+    let base_sha = req.base_sha.clone();
+    let head_sha = current_head.clone();
+    let gate_id = gate.id.clone();
+    let store = deps.store.clone();
+    let check_failure = WorktreeManager::with_disposable_review_worktree_async(
+        &mirror,
+        &head_sha.clone(),
+        move |wt_path| async move {
+            for cmd in commands {
+                let outcome = match runner.run_check(&wt_path, &base_sha, &head_sha, &cmd).await {
+                    Ok(out) => out,
+                    Err(err) => HostCheckOutcome {
+                        command: cmd.display_command(),
+                        exit_status: -1,
+                        output: format!("host check runner error: {err}"),
+                        passed: false,
+                    },
+                };
+                if store
+                    .record_pr_gate_check(
+                        &gate_id,
+                        NewPrGateCheck {
+                            checked_sha: head_sha.clone(),
+                            command: outcome.command.clone(),
+                            exit_status: outcome.exit_status,
+                            output: outcome.output.clone(),
+                            passed: outcome.passed,
+                        },
+                    )
+                    .is_err()
+                {
+                    return Err(GitError::Invalid("failed to record host check result"));
+                }
+                if !outcome.passed {
+                    return Ok(Some(outcome));
+                }
+            }
+            Ok(None)
+        },
+    )
+    .await
+    .map_err(map_git_err)?;
+
+    if let Some(failed) = check_failure {
+        let detail = format!("host check failed: {}", failed.command);
+        let failed_gate = deps
+            .store
+            .set_pr_gate_failed(&gate.id, &detail)
+            .map_err(map_store_err)?;
+        enqueue_hub_notice(
+            &deps.store,
+            notice_hub.as_deref(),
+            &format!("pr_gate:{}:host_check_failed", failed_gate.id),
+            &format!(
+                "PR gate {} host check failed ({}, exit {})",
+                failed_gate.id, failed.command, failed.exit_status
+            ),
+        );
+        return Ok(failed_gate);
+    }
+
+    let waiting = deps
+        .store
+        .await_human_approval(&gate.id, &current_head)
+        .map_err(map_store_err)?;
+    enqueue_hub_notice(
+        &deps.store,
+        notice_hub.as_deref(),
+        &format!("pr_gate:{}:awaiting_human", waiting.id),
+        &format!(
+            "PR gate {} passed review and host checks on {}; awaiting human approval",
+            waiting.id, waiting.branch
+        ),
+    );
+    Ok(waiting)
+}
+
 pub(crate) async fn auto_merge_checked_gate(
     store: &Store,
     scm: &dyn ScmClient,
@@ -3308,6 +4394,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         escalate(&deps, &gate.id, Some("hub"), "test", "needs attention").unwrap();
         let merged = fix
@@ -4007,18 +5094,21 @@ mod tests {
             reviewer: reviewer.clone(),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
 
         // 1. Same vendor+model reviewer must be refused
         let err = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
@@ -4047,12 +5137,14 @@ mod tests {
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
@@ -4118,12 +5210,14 @@ mod tests {
         let blocked = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/y".into(),
@@ -4182,17 +5276,20 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
 
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/scope".into(),
@@ -4558,6 +5655,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher,
+            check_runner: None,
         }
     }
 
@@ -4926,6 +6024,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/pause-race");
         request.hub_session_id = Some("hub".into());
@@ -5231,6 +6330,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         // The verified head is the reviewed base itself: there is no range.
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/empty");
@@ -5271,6 +6371,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/moved-base");
         request.hub_session_id = Some("hub".into());
@@ -5529,16 +6630,19 @@ mod tests {
             }),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/sha".into(),
@@ -5628,16 +6732,19 @@ mod tests {
             reviewer: reviewer.clone(),
             worker_revise: Some(revise.clone()),
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/revise".into(),
@@ -5715,6 +6822,7 @@ mod tests {
             pusher: Arc::new(FlakyPusher {
                 calls: AtomicUsize::new(0),
             }),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/moved");
         request.hub_session_id = Some("hub".into());
@@ -5767,16 +6875,19 @@ mod tests {
                 bounces: AtomicUsize::new(0),
             })),
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: Some("hub".into()),
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/scope".into(),
@@ -5847,16 +6958,19 @@ mod tests {
                 revisions: AtomicUsize::new(0),
             })),
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let gate = run_pr_gate(
             &deps,
             RunPrGateRequest {
+                kind: PrGateKind::PerRun,
                 scm_policy: ScmPolicy::Strict,
                 merger_login: None,
                 review_mode: None,
                 max_revise_rounds: None,
                 run_id: "run1".into(),
                 hub_session_id: None,
+                repo_cwd: None,
                 mirror_path: fix.mirror.clone(),
                 repo_slug: "org/repo".into(),
                 branch: "feat/bounce".into(),
@@ -5922,12 +7036,14 @@ mod tests {
 
     fn range_request(fix: &GitFixture, head: &str, branch: &str) -> RunPrGateRequest {
         RunPrGateRequest {
+            kind: PrGateKind::PerRun,
             scm_policy: ScmPolicy::Strict,
             merger_login: None,
             review_mode: None,
             max_revise_rounds: None,
             run_id: "run1".into(),
             hub_session_id: None,
+            repo_cwd: None,
             mirror_path: fix.mirror.clone(),
             repo_slug: "org/repo".into(),
             branch: branch.into(),
@@ -6023,6 +7139,7 @@ mod tests {
                 reviewer: reviewer.clone(),
                 worker_revise: None,
                 pusher: pusher.clone(),
+                check_runner: None,
             };
             let mut request = range_request(&fix, &head, "feat/lock");
             request.hub_session_id = Some("hub".into());
@@ -6086,6 +7203,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &head, "feat/dropped");
         request.hub_session_id = Some("hub".into());
@@ -6131,6 +7249,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let gate = run_pr_gate(&deps, range_request(&fix, &head, "feat/chunks"))
             .await
@@ -6180,6 +7299,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let gate = run_pr_gate(
             &deps,
@@ -6725,6 +7845,7 @@ mod tests {
                 bounces: AtomicUsize::new(0),
             })),
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let mut req = range_request(&fix, &fix.good_head_sha, "polyclave/local");
         req.scm_policy = ScmPolicy::LocalOnly;
@@ -6773,6 +7894,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let gate = run_pr_gate(&deps, range_request(&fix, &head, "feat/range"))
             .await
@@ -6826,6 +7948,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let gate = run_pr_gate(&deps, range_request(&fix, &head, "feat/big"))
             .await
@@ -6904,6 +8027,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let gate = run_pr_gate(&deps, range_request(&fix, &head, "feat/big"))
             .await
@@ -6952,6 +8076,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &head, "feat/off-big");
         request.review_mode = Some(ReviewMode::Off);
@@ -6992,6 +8117,7 @@ mod tests {
             reviewer: reviewer.clone(),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/preflight");
         request.hub_session_id = Some("hub".into());
@@ -7046,6 +8172,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: Arc::new(RefusingPusher),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/not-ours");
         request.hub_session_id = Some("hub".into());
@@ -7144,6 +8271,7 @@ mod tests {
                 reviewer: reviewer.clone(),
                 worker_revise: None,
                 pusher: pusher.clone(),
+                check_runner: None,
             };
             let mut request = range_request(&fix, &fix.good_head_sha, "feat/origin");
             request.hub_session_id = Some("hub".into());
@@ -7234,6 +8362,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: Arc::new(GitMirrorPusher::with_local_base(&github)),
+            check_runner: None,
         };
         let gate = run_pr_gate(
             &deps,
@@ -7409,6 +8538,7 @@ mod tests {
             }),
             worker_revise: None,
             pusher: pusher.clone(),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/token");
         request.hub_session_id = Some("hub".into());
@@ -7619,6 +8749,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
 
         let err = approve_pr_gate(&deps, &gate.id, &fix.good_head_sha, Some("hub"))
@@ -7664,6 +8795,7 @@ mod tests {
                 pusher: Arc::new(MockPusher {
                     pushed: Mutex::new(Vec::new()),
                 }),
+                check_runner: None,
             };
             let mut request = range_request(&fix, &fix.good_head_sha, "feat/modes");
             request.review_mode = Some(mode);
@@ -7915,6 +9047,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/token-saver");
         request.review_mode = Some(ReviewMode::TokenSaverBlind);
@@ -7992,6 +9125,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let request = range_request(fix, &fix.good_head_sha, "feat/escalation");
         run_pr_gate(&deps, request).await.unwrap()
@@ -8109,6 +9243,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/review-off");
         request.review_mode = Some(ReviewMode::Off);
@@ -8146,6 +9281,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/max-revise-1");
         request.review_mode = Some(ReviewMode::DailyHeterogeneous);
@@ -8447,6 +9583,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let mut req1 = range_request(&fix1, &fix1.good_head_sha, "feat/missing-callers-1");
         req1.work_list = Some("Job work list: include callers".into());
@@ -8485,6 +9622,7 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let req2 = range_request(&fix2, &fix2.good_head_sha, "feat/missing-callers-2");
         let gate2 = run_pr_gate(&deps2, req2).await.unwrap();
@@ -8524,11 +9662,670 @@ mod tests {
             pusher: Arc::new(MockPusher {
                 pushed: Mutex::new(Vec::new()),
             }),
+            check_runner: None,
         };
         let mut req3 = range_request(&fix3, &fix3.good_head_sha, "feat/missing-callers-3");
         req3.hub_session_id = Some("hub".into());
         let gate3 = run_pr_gate(&deps3, req3).await.unwrap();
         assert_eq!(gate3.revise_rounds, 2);
         assert_eq!(gate3.status, PrGateStatus::Escalated);
+    }
+
+    #[test]
+    fn ci_aligned_host_checks_match_github_workflows() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let check_yml = std::fs::read_to_string(root.join(".github/workflows/check.yml")).unwrap();
+        let privacy_yml =
+            std::fs::read_to_string(root.join(".github/workflows/privacy-scan.yml")).unwrap();
+        let ui_pkg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("apps/polyclave-app/ui/package.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            ui_pkg["scripts"]["typecheck"].as_str(),
+            Some("tsc --noEmit"),
+            "UI typecheck script must stay tsc --noEmit"
+        );
+
+        let checks = ci_aligned_host_checks();
+        let mut expected_from_workflows = Vec::new();
+        for line in check_yml.lines() {
+            let trimmed = line.trim();
+            if let Some(cmd) = trimmed
+                .strip_prefix("- run:")
+                .or_else(|| trimmed.strip_prefix("run:"))
+            {
+                let cmd = cmd.trim();
+                if cmd != "|" && !cmd.starts_with("npm ci") {
+                    expected_from_workflows.push(cmd.to_owned());
+                }
+            } else if trimmed
+                == "cargo test --locked -p polyclave-proto generated_types_match_source_control"
+                || trimmed == "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts"
+            {
+                expected_from_workflows.push(trimmed.to_owned());
+            }
+        }
+        assert!(privacy_yml.contains("scripts/privacy-scan.sh"));
+        expected_from_workflows.push("scripts/privacy-scan.sh".to_owned());
+
+        let code_cmds: Vec<String> = checks
+            .iter()
+            .map(|c| {
+                let mut parts = vec![c.program.as_str()];
+                parts.extend(c.args.iter().map(String::as_str));
+                parts.join(" ")
+            })
+            .collect();
+
+        for expected in &expected_from_workflows {
+            assert!(
+                code_cmds.contains(expected),
+                "workflow check command missing from ci_aligned_host_checks(): {expected:?} (have {code_cmds:?})"
+            );
+        }
+        for code in &code_cmds {
+            assert!(
+                expected_from_workflows.contains(code),
+                "ci_aligned_host_checks() command not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
+            );
+        }
+
+        let runner = RealHostCheckRunner::ci_aligned();
+        let rust_only = runner.commands_for_range(&["crates/polyclave-hub/src/pr_gate.rs".into()]);
+        assert!(!rust_only.iter().any(|c| c.workdir_rel.is_some()));
+        let with_ui =
+            runner.commands_for_range(&["apps/polyclave-app/ui/src/views/inspector.ts".into()]);
+        assert_eq!(with_ui.len(), checks.len());
+    }
+
+    struct JobScratchFixture {
+        _dir: tempfile::TempDir,
+        repo: PathBuf,
+        mirror: PathBuf,
+        base_sha: String,
+        c1_sha: String,
+        c2_sha: String,
+        store: Store,
+    }
+
+    fn setup_job_branch_scratch(job_branch: &str) -> JobScratchFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-b", "main", "--template="]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "main base"]);
+        let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        git(&repo, &["checkout", "-b", job_branch]);
+        std::fs::write(repo.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &[
+                "commit",
+                "-m",
+                "task 1 commit",
+                "--trailer",
+                "Run-Id: r00000001",
+            ],
+        );
+        let c1_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+        std::fs::write(repo.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &[
+                "commit",
+                "-m",
+                "task 2 commit",
+                "--trailer",
+                "Run-Id: r00000002",
+            ],
+        );
+        let c2_sha = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "main"]);
+
+        let mirror = dir.path().join("mirror.git");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--bare",
+                repo.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        let mirror = polyclave_os::canonical_real_path(&mirror).unwrap();
+        let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let mirror_str = mirror.to_string_lossy().into_owned();
+        let job_branch_owned = job_branch.to_owned();
+        let base_clone = base_sha.clone();
+        let c1_clone = c1_sha.clone();
+        let c2_clone = c2_sha.clone();
+        store
+            .write(move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','test','codex_cli','[]','now');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','hub','hub',?1,'p','test','now'),
+                           ('w1','w1','worker',?1,'p','gpt-5.3-codex','now'),
+                           ('w2','w2','worker',?1,'p','gpt-5.3-codex','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES('t-job','hub',?1,'Job B1','{\"goal\":\"deliver job\",\"allowed_paths\":[\"src/**\"]}','explicit_user',6,2,'active','now','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,result_sha,status,created_at,updated_at)
+                     VALUES('r00000001','t-job','hub','w1','req-1',?1,'codex','gpt-5.3-codex','task 1',?2,'main',?3,?4,'done','now','now'),
+                           ('r00000002','t-job','hub','w2','req-2',?1,'codex','gpt-5.3-codex','task 2',?2,?5,?4,?6,'done','now','now')",
+                    [&repo_str, &mirror_str, &base_clone, &c1_clone, &job_branch_owned, &c2_clone],
+                )?;
+                db.execute(
+                    "INSERT INTO run_publish_origins(run_id,urls_json,push_urls_json,captured_at)
+                     VALUES('r00000002','[\"https://github.com/org/repo.git\"]','[]','now')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        JobScratchFixture {
+            _dir: dir,
+            repo,
+            mirror,
+            base_sha,
+            c1_sha,
+            c2_sha,
+            store,
+        }
+    }
+
+    struct CapturingJobReviewer {
+        verdicts: Mutex<Vec<ReviewVerdict>>,
+        seen: Mutex<Vec<ReviewWorktreeRequest>>,
+    }
+
+    impl ReviewerExecutor for CapturingJobReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<()> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            req: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            let verdict = self.verdicts.lock().unwrap().remove(0);
+            self.seen.lock().unwrap().push(req);
+            Box::pin(async move {
+                Ok(ReviewOutcome {
+                    verdict,
+                    comments: match verdict {
+                        ReviewVerdict::Approve => COMPLETE_REVIEW_REPORT.to_owned(),
+                        ReviewVerdict::Revise => {
+                            "Please fix findings.\nVERDICT: REQUEST CHANGES".to_owned()
+                        }
+                    },
+                })
+            })
+        }
+    }
+
+    fn job_branch_request(
+        fix: &JobScratchFixture,
+        job_branch: &str,
+        head_sha: &str,
+        scm_policy: ScmPolicy,
+    ) -> RunPrGateRequest {
+        RunPrGateRequest {
+            kind: PrGateKind::JobBranch,
+            scm_policy,
+            merger_login: None,
+            review_mode: Some(ReviewMode::DailyHeterogeneous),
+            max_revise_rounds: None,
+            run_id: "r00000002".into(),
+            hub_session_id: Some("hub".into()),
+            repo_cwd: Some(fix.repo.clone()),
+            mirror_path: fix.mirror.clone(),
+            repo_slug: if scm_policy == ScmPolicy::LocalOnly {
+                "local/repo".into()
+            } else {
+                "org/repo".into()
+            },
+            branch: job_branch.into(),
+            base_branch: "main".into(),
+            base_sha: fix.base_sha.clone(),
+            head_sha: head_sha.to_owned(),
+            pr_title: "Job B1".into(),
+            pr_body: String::new(),
+            touched_paths: vec!["src/**".into()],
+            is_high_risk: false,
+            reviewers: vec![ReviewerSpec {
+                reasoning_effort: None,
+                vendor: Vendor::Claude,
+                model: "claude-sonnet-4-6".into(),
+            }],
+            work_list: Some("Job B1 work list: check callers and safety".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn job_branch_gate_real_path_reviews_two_commits_runs_checks_and_stops_at_approval() {
+        let fix = setup_job_branch_scratch("lead/gate-local");
+        let reviewer = Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let pusher = Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        });
+        let check_runner = Arc::new(RealHostCheckRunner::with_commands(vec![
+            HostCheckCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "test -f src/one.rs && test -f src/two.rs && test -z \"$GITHUB_TOKEN\" && test -z \"$GH_TOKEN\" && test -z \"$POLYCLAVE_PUBLISH_TOKEN\" && echo checks-ok".into(),
+                ],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+            HostCheckCommand {
+                program: "git".into(),
+                args: vec!["rev-parse".into(), "HEAD".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+        ]));
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: reviewer.clone(),
+            worker_revise: None,
+            pusher: pusher.clone(),
+            check_runner: Some(check_runner),
+        };
+        let req = job_branch_request(&fix, "lead/gate-local", &fix.c2_sha, ScmPolicy::LocalOnly);
+        let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+        assert_eq!(admitted.kind, PrGateKind::JobBranch);
+        assert_eq!(admitted.job_branch.as_deref(), Some("lead/gate-local"));
+
+        let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+            .await
+            .unwrap();
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(gate.head_sha, fix.c2_sha);
+        assert!(!gate.auto_merge_armed);
+        assert!(pusher.pushed.lock().unwrap().is_empty());
+
+        let seen = reviewer.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].base_sha, fix.base_sha);
+        assert_eq!(seen[0].head_sha, fix.c2_sha);
+        assert!(seen[0].range_overview.contains(&fix.c1_sha));
+        assert!(seen[0].range_overview.contains(&fix.c2_sha));
+        assert!(seen[0].chunk_text.contains("pub fn one()"));
+        assert!(seen[0].chunk_text.contains("pub fn two()"));
+        assert_eq!(
+            seen[0].work_list.as_deref(),
+            Some("Job B1 work list: check callers and safety")
+        );
+
+        assert_eq!(gate.host_checks.len(), 2);
+        assert!(gate
+            .host_checks
+            .iter()
+            .all(|c| c.passed && c.exit_status == 0));
+        assert!(gate.host_checks[0].output.contains("checks-ok"));
+        assert_eq!(gate.host_checks[1].output.trim(), fix.c2_sha);
+    }
+
+    #[tokio::test]
+    async fn job_branch_gate_on_single_account_never_pushes_or_opens_pr() {
+        let fix = setup_job_branch_scratch("lead/gh-no-push");
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        let pusher = Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        });
+        let check_runner = Arc::new(RealHostCheckRunner::with_commands(vec![HostCheckCommand {
+            program: "git".into(),
+            args: vec!["status".into(), "--short".into()],
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+        }]));
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: scm.clone(),
+            reviewer: Arc::new(CapturingJobReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: pusher.clone(),
+            check_runner: Some(check_runner),
+        };
+        let req = job_branch_request(
+            &fix,
+            "lead/gh-no-push",
+            &fix.c2_sha,
+            ScmPolicy::SingleAccount,
+        );
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(gate.pr_number, None);
+        assert!(pusher.pushed.lock().unwrap().is_empty(), "must never push");
+        assert!(
+            scm.ops().is_empty(),
+            "must never touch GitHub: {:?}",
+            scm.ops()
+        );
+    }
+
+    #[tokio::test]
+    async fn job_branch_gate_failing_check_keeps_gate_and_names_command() {
+        let fix = setup_job_branch_scratch("lead/failing-check");
+        let failing_cmd = "sh -c echo check-boom >&2; exit 7";
+        let check_runner = Arc::new(RealHostCheckRunner::with_commands(vec![
+            HostCheckCommand {
+                program: "git".into(),
+                args: vec!["rev-parse".into(), "HEAD".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+            HostCheckCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), "echo check-boom >&2; exit 7".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+            },
+        ]));
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: Arc::new(CapturingJobReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: Some(check_runner),
+        };
+        let req = job_branch_request(
+            &fix,
+            "lead/failing-check",
+            &fix.c2_sha,
+            ScmPolicy::LocalOnly,
+        );
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+
+        assert_ne!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(gate.status, PrGateStatus::Failed);
+        assert!(
+            gate.status_detail
+                .as_deref()
+                .is_some_and(|d| d.contains(failing_cmd)),
+            "expected failing command in detail: {:?}",
+            gate.status_detail
+        );
+        assert_eq!(gate.host_checks.len(), 2);
+        assert!(gate.host_checks[0].passed);
+        assert!(!gate.host_checks[1].passed);
+        assert_eq!(gate.host_checks[1].exit_status, 7);
+        assert!(gate.host_checks[1].output.contains("check-boom"));
+        assert!(
+            fix.store
+                .hub_messages("hub")
+                .unwrap()
+                .iter()
+                .any(|m| m.text.contains(failing_cmd)),
+            "Hub notice must name failing command"
+        );
+    }
+
+    #[tokio::test]
+    async fn job_branch_gate_over_24_chunks_refuses_before_any_review() {
+        let fix = setup_job_branch_scratch("lead/too-big");
+        let work = fix._dir.path().join("big-work");
+        git(
+            fix._dir.path(),
+            &[
+                "clone",
+                fix.mirror.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.invalid"]);
+        git(&work, &["checkout", "lead/too-big"]);
+        let big: String = (0..(MAX_REVIEW_CHUNKS + 2) * REVIEW_CHUNK_BYTES / 16)
+            .map(|i| format!("// line {i:08}\n"))
+            .collect();
+        std::fs::write(work.join("src/big.rs"), &big).unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "huge commit"]);
+        let big_sha = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                fix.mirror.to_str().unwrap(),
+                "HEAD:refs/heads/lead/too-big",
+            ],
+        );
+        let plan = review_plan(&fix.mirror, &fix.base_sha, &big_sha).unwrap();
+        assert!(plan.too_large);
+        let chunk_count = plan.chunks.len();
+
+        let reviewer = Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: reviewer.clone(),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: None,
+        };
+        let req = job_branch_request(&fix, "lead/too-big", &big_sha, ScmPolicy::LocalOnly);
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+
+        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert!(
+            reviewer.seen.lock().unwrap().is_empty(),
+            "must never review part of range"
+        );
+        let detail = gate.status_detail.unwrap();
+        assert!(detail.contains(&chunk_count.to_string()), "{detail}");
+        assert!(detail.contains("24"), "{detail}");
+    }
+
+    struct JobCommitRevise {
+        mirror: PathBuf,
+        work: PathBuf,
+        next_shas: Mutex<Vec<String>>,
+    }
+
+    impl WorkerReviseExecutor for JobCommitRevise {
+        fn bounce_scope_violation<'a>(
+            &'a self,
+            _gate: &'a PrGateDto,
+            _violations: &'a [String],
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async { Err(Error::Policy) })
+        }
+        fn revise_pr<'a>(
+            &'a self,
+            _gate: &'a PrGateDto,
+            _review_comments: &'a str,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async { Err(Error::Policy) })
+        }
+        fn revise_job_branch<'a>(
+            &'a self,
+            _gate: &'a PrGateDto,
+            _review_comments: &'a str,
+        ) -> BoxFuture<'a, Result<String>> {
+            let mut queue = self.next_shas.lock().unwrap();
+            let sha = queue.remove(0);
+            let _ = (&self.mirror, &self.work);
+            Box::pin(async move { Ok(sha) })
+        }
+    }
+
+    #[tokio::test]
+    async fn job_branch_gate_revise_advances_fast_forward_and_escalates_on_third_round_and_non_ff()
+    {
+        // A. 2 fast-forward revise rounds advance lead/gate-local; 3rd Revise escalates with diff and findings.
+        let fix = setup_job_branch_scratch("lead/revise-ff");
+        let work = fix._dir.path().join("revise-work");
+        git(
+            fix._dir.path(),
+            &[
+                "clone",
+                fix.mirror.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.invalid"]);
+        git(&work, &["checkout", "lead/revise-ff"]);
+
+        std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 10 }\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "fix round 1"]);
+        let c3 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &["push", fix.mirror.to_str().unwrap(), "HEAD:refs/heads/fix1"],
+        );
+
+        std::fs::write(work.join("src/two.rs"), "pub fn two() -> i32 { 20 }\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-m", "fix round 2"]);
+        let c4 = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &["push", fix.mirror.to_str().unwrap(), "HEAD:refs/heads/fix2"],
+        );
+
+        let reviewer = Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![
+                ReviewVerdict::Revise,
+                ReviewVerdict::Revise,
+                ReviewVerdict::Revise,
+            ]),
+            seen: Mutex::new(Vec::new()),
+        });
+        let revise = Arc::new(JobCommitRevise {
+            mirror: fix.mirror.clone(),
+            work: work.clone(),
+            next_shas: Mutex::new(vec![c3.clone(), c4.clone()]),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: reviewer.clone(),
+            worker_revise: Some(revise),
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: None,
+        };
+        let req = job_branch_request(&fix, "lead/revise-ff", &fix.c2_sha, ScmPolicy::LocalOnly);
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+
+        assert_eq!(gate.status, PrGateStatus::Escalated);
+        assert_eq!(gate.revise_rounds, 2);
+        assert_eq!(gate.head_sha, c4);
+        assert_eq!(
+            git(&fix.repo, &["rev-parse", "refs/heads/lead/revise-ff"]),
+            c4,
+            "lead/revise-ff must have advanced by fast-forward across fix rounds"
+        );
+        let report = gate.escalation_report.unwrap();
+        assert!(report.what_happened.contains(&fix.base_sha));
+        assert!(report.what_happened.contains(&c4));
+        assert!(report.what_happened.contains("Please fix findings."));
+
+        // B. Non-fast-forward revise result is refused and escalates without moving lead/non-ff.
+        let fix_b = setup_job_branch_scratch("lead/non-ff");
+        let work_b = fix_b._dir.path().join("non-ff-work");
+        git(
+            fix_b._dir.path(),
+            &[
+                "clone",
+                fix_b.mirror.to_str().unwrap(),
+                work_b.to_str().unwrap(),
+            ],
+        );
+        git(&work_b, &["config", "user.name", "Test"]);
+        git(&work_b, &["config", "user.email", "test@example.invalid"]);
+        git(&work_b, &["checkout", "-b", "diverged", &fix_b.base_sha]);
+        std::fs::write(work_b.join("src/side.rs"), "pub fn side() {}\n").unwrap();
+        git(&work_b, &["add", "."]);
+        git(&work_b, &["commit", "-m", "diverged"]);
+        let side = git(&work_b, &["rev-parse", "HEAD"]);
+        git(
+            &work_b,
+            &[
+                "push",
+                fix_b.mirror.to_str().unwrap(),
+                "HEAD:refs/heads/diverged",
+            ],
+        );
+
+        let deps_b = PrGateDeps {
+            store: fix_b.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: Arc::new(CapturingJobReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Revise]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: Some(Arc::new(JobCommitRevise {
+                mirror: fix_b.mirror.clone(),
+                work: work_b,
+                next_shas: Mutex::new(vec![side]),
+            })),
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: None,
+        };
+        let req_b = job_branch_request(&fix_b, "lead/non-ff", &fix_b.c2_sha, ScmPolicy::LocalOnly);
+        let gate_b = run_pr_gate(&deps_b, req_b).await.unwrap();
+        assert_eq!(gate_b.status, PrGateStatus::Escalated);
+        assert_eq!(gate_b.head_sha, fix_b.c2_sha);
+        assert_eq!(
+            git(&fix_b.repo, &["rev-parse", "refs/heads/lead/non-ff"]),
+            fix_b.c2_sha
+        );
+        assert!(gate_b
+            .status_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("not a fast-forward")));
     }
 }

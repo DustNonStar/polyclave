@@ -246,6 +246,9 @@ pub(crate) fn lead_tool_list() -> Value {
                     "run_id": { "type": "string" },
                     "hub_session_id": { "type": "string" },
                     "repo_slug": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "job_branch": { "type": "string" },
+                    "base_branch": { "type": "string" },
                     "work_list": { "type": "string" },
                     "review_mode": {
                         "type": "string",
@@ -459,6 +462,15 @@ fn tool_open_pr_gate(
     }
     if let Some(slug) = optional_non_empty_str(args, "repo_slug")? {
         body.insert("repo_slug".to_owned(), json!(slug));
+    }
+    if let Some(branch) = optional_non_empty_str(args, "branch")? {
+        body.insert("branch".to_owned(), json!(branch));
+    }
+    if let Some(job_branch) = optional_non_empty_str(args, "job_branch")? {
+        body.insert("job_branch".to_owned(), json!(job_branch));
+    }
+    if let Some(base_branch) = optional_non_empty_str(args, "base_branch")? {
+        body.insert("base_branch".to_owned(), json!(base_branch));
     }
     if let Some(work_list) = optional_non_empty_str(args, "work_list")? {
         body.insert("work_list".to_owned(), json!(work_list));
