@@ -186,8 +186,6 @@ impl TurnRunner {
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
         let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
-        self.runs
-            .sweep_build_caches_excluding(&jobs.keys().cloned().collect::<Vec<_>>())?;
         if jobs.contains_key(id) {
             return Err(Error::BusyError);
         }
@@ -209,8 +207,6 @@ impl TurnRunner {
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
         let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
-        self.runs
-            .sweep_build_caches_excluding(&jobs.keys().cloned().collect::<Vec<_>>())?;
         if jobs.contains_key(id) {
             return Err(Error::BusyError);
         }
