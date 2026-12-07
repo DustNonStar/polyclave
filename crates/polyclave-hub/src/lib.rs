@@ -4,6 +4,7 @@ pub mod cli_provider;
 pub mod council;
 pub mod curation;
 pub mod evolution;
+pub mod local_git;
 pub mod notify;
 pub mod pr_gate;
 pub mod provider;

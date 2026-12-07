@@ -12,6 +12,17 @@ use tower::ServiceExt;
 #[cfg(unix)]
 #[tokio::test]
 async fn non_dsh_hub_turn_reads_branch_commits_file_and_ci() {
+    non_dsh_branch_fixture(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_dsh_hub_turn_reads_local_branch_without_github() {
+    non_dsh_branch_fixture(false).await;
+}
+
+#[cfg(unix)]
+async fn non_dsh_branch_fixture(with_github: bool) {
     use polyclave_hub::cli_provider::{CliHubProvider, SupervisedCli};
     use std::future::IntoFuture;
     use std::os::unix::fs::PermissionsExt;
@@ -35,10 +46,12 @@ async fn non_dsh_hub_turn_reads_branch_commits_file_and_ci() {
         git_cmd(&repo, &["show", "dot/test:branch.txt"]),
         "branch only"
     );
-    git_cmd(
-        &repo,
-        &["remote", "add", "origin", "https://github.com/o/r.git"],
-    );
+    if with_github {
+        git_cmd(
+            &repo,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+    }
 
     async fn github(
         axum::extract::State(sha): axum::extract::State<String>,
@@ -76,23 +89,29 @@ async fn non_dsh_hub_turn_reads_branch_commits_file_and_ci() {
         };
         (StatusCode::OK, axum::Json(value))
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let github_server = tokio::spawn(
-        axum::serve(
-            listener,
-            Router::new()
-                .fallback(axum::routing::get(github))
-                .with_state(sha.clone()),
-        )
-        .into_future(),
-    );
-    hub.set_scm(Arc::new(
-        GitHubScmClient::new(
-            GitHubConfig::new(SecretToken::new("fixture-token"), None).with_base_urls(&base, &base),
-        )
-        .unwrap(),
-    ));
+    let github_server = if with_github {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::serve(
+                listener,
+                Router::new()
+                    .fallback(axum::routing::get(github))
+                    .with_state(sha.clone()),
+            )
+            .into_future(),
+        );
+        hub.set_scm(Arc::new(
+            GitHubScmClient::new(
+                GitHubConfig::new(SecretToken::new("fixture-token"), None)
+                    .with_base_urls(&base, &base),
+            )
+            .unwrap(),
+        ));
+        Some(server)
+    } else {
+        None
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
     let mcp_server = tokio::spawn(
@@ -196,13 +215,29 @@ print(json.dumps({'type':'result','is_error':False}), flush=True)
     assert_eq!(answers["list_branches"]["branches"][0]["sha"], sha);
     assert_eq!(answers["branch_commits"]["commits"][0]["sha"], sha);
     assert_eq!(answers["read_branch_file"]["content"], "branch only\n");
-    assert_eq!(answers["branch_ci_runs"]["head_sha"], sha);
-    assert_eq!(
-        answers["branch_ci_runs"]["runs"][0]["jobs"][0]["conclusion"],
-        "success"
-    );
+    for name in ["list_branches", "branch_commits", "read_branch_file"] {
+        assert_eq!(answers[name]["source"], "local");
+    }
+    assert!(answers["list_branches"]["branches"][0]["commit_time"].is_string());
+    assert!(answers["branch_commits"]["commit_time"].is_string());
+    assert!(answers["read_branch_file"]["commit_time"].is_string());
+    if with_github {
+        assert_eq!(answers["branch_ci_runs"]["head_sha"], sha);
+        assert_eq!(
+            answers["branch_ci_runs"]["runs"][0]["jobs"][0]["conclusion"],
+            "success"
+        );
+        assert_eq!(answers["branch_ci_runs"]["source"], "github");
+    } else {
+        assert_eq!(
+            answers["branch_ci_runs"]["message"],
+            "no CI for this project; see the host verification of the Run"
+        );
+    }
     mcp_server.abort();
-    github_server.abort();
+    if let Some(server) = github_server {
+        server.abort();
+    }
     hub.close().await;
 }
 
@@ -228,18 +263,80 @@ async fn readonly_branch_tools_explain_unconfigured_github() {
 }
 
 #[tokio::test]
+async fn local_run_branch_and_mirror_include_exact_host_check() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, sha) = setup_git_run_fixture(dir.path(), &hub);
+    let repo = dir.path().join("repo");
+    let caller = ToolScope::new(1, "hub", "hub", repo.to_str().unwrap());
+    let id = run_id.clone();
+    let checked_sha = sha.clone();
+    hub.store.write(move |db| {
+        db.execute("INSERT INTO test_results(run_id,sha,source,name,check_id,status,summary,recorded_at) VALUES(?1,?2,'host_run','','','passed','host passed','now')", params![id,checked_sha])?;
+        Ok(())
+    }).unwrap();
+    let ci = hub
+        .call_tool(
+            &caller,
+            "branch_ci_runs",
+            json!({"branch":format!("polyclave/{run_id}")}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ci["host_check"]["sha"], sha);
+    assert_eq!(ci["host_check"]["status"], "passed");
+    git_cmd(
+        &repo,
+        &["branch", "-f", &format!("polyclave/{run_id}"), "main"],
+    );
+    let changed = hub
+        .call_tool(
+            &caller,
+            "branch_ci_runs",
+            json!({"branch":format!("polyclave/{run_id}")}),
+        )
+        .await
+        .unwrap();
+    assert!(changed["host_check"].is_null());
+    let result = hub
+        .call_tool(
+            &caller,
+            "branch_commits",
+            json!({"branch":format!("agent/{run_id}/a1")}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["source"], "mirror");
+    assert_eq!(result["commits"][0]["sha"], sha);
+    let result = hub
+        .call_tool(
+            &caller,
+            "read_branch_file",
+            json!({"branch":format!("refs/bases/{run_id}"),"path":"src/lib.rs"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["source"], "mirror");
+    assert_eq!(result["content"], "pub fn v() -> i32 { 1 }\n");
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn readonly_branch_tools_use_project_origin_and_scm_client() {
     async fn fake(uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
         let path = uri.path();
         let value = if path == "/repos/o/r/branches" {
-            json!([{"name":"dot/test","commit":{"sha":"abc"}}])
+            json!([{"name":"dot/test","commit":{"sha":"abc"}}, {"name":"remote/only","commit":{"sha":"abc"}}])
         } else if path == "/repos/o/r" {
             json!({"default_branch":"main"})
-        } else if path == "/repos/o/r/compare/main...dot/test" {
+        } else if path == "/repos/o/r/compare/main...dot/test"
+            || path == "/repos/o/r/compare/main...remote/only"
+        {
             json!({"commits":[{"sha":"abc","commit":{"message":"change","author":{"name":"test"}}}],"files":[]})
         } else if path == "/repos/o/r/contents/file" {
             json!({"type":"file","encoding":"base64","size":2,"content":"aGk="})
-        } else if path == "/repos/o/r/branches/dot/test" {
+        } else if path == "/repos/o/r/branches/dot/test"
+            || path == "/repos/o/r/branches/remote/only"
+        {
             json!({"commit":{"sha":"abc","commit":{"tree":{"sha":"def"}}}})
         } else if path == "/repos/o/r/git/trees/def" {
             json!({"truncated":false,"tree":[{"path":"file","mode":"100644","type":"blob","sha":"abc"}]})
@@ -258,6 +355,14 @@ async fn readonly_branch_tools_use_project_origin_and_scm_client() {
     let (dir, hub, _rx) = test_hub().await;
     let repo = dir.path().join("repo");
     git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "user.name", "Fixture"]);
+    git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    git_cmd(&repo, &["add", "hello.txt"]);
+    git_cmd(&repo, &["commit", "-m", "base"]);
+    git_cmd(&repo, &["checkout", "-b", "dot/test"]);
+    std::fs::write(repo.join("file"), "hi").unwrap();
+    git_cmd(&repo, &["add", "file"]);
+    git_cmd(&repo, &["commit", "-m", "change"]);
     git_cmd(
         &repo,
         &["remote", "add", "origin", "https://github.com/o/r.git"],
@@ -285,12 +390,28 @@ async fn readonly_branch_tools_use_project_origin_and_scm_client() {
         ),
         ("branch_ci_runs", json!({"branch":"dot/test"}), "success"),
     ] {
-        let result = hub
-            .call_tool(&caller, name, args)
-            .await
-            .unwrap()
-            .to_string();
+        let value = hub.call_tool(&caller, name, args).await.unwrap();
+        assert_eq!(
+            value["source"],
+            if name == "branch_ci_runs" {
+                "github"
+            } else {
+                "local"
+            }
+        );
+        let result = value.to_string();
         assert!(result.contains(expected), "{name}: {result}");
+    }
+    for (name, args) in [
+        ("list_branches", json!({"prefix":"remote/"})),
+        ("branch_commits", json!({"branch":"remote/only"})),
+        (
+            "read_branch_file",
+            json!({"branch":"remote/only","path":"file"}),
+        ),
+    ] {
+        let value = hub.call_tool(&caller, name, args).await.unwrap();
+        assert_eq!(value["source"], "github");
     }
     server.abort();
     hub.close().await;
