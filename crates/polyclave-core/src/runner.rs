@@ -29,6 +29,93 @@ use uuid::Uuid;
 pub(crate) type Active = HashMap<String, Arc<AtomicBool>>;
 type EventSink = dyn Fn(&str, AgentEvent) + Send + Sync;
 type CompletionSink = dyn Fn(String) + Send + Sync;
+type FreeSpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 20_000_000_000;
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn free_space(path: &Path) -> std::io::Result<u64> {
+    use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn statvfs(path: *const c_char, output: *mut c_void) -> c_int;
+    }
+    #[cfg(target_os = "macos")]
+    type BlockCount = u32;
+    #[cfg(not(target_os = "macos"))]
+    type BlockCount = u64;
+    // The first five fields are specified by POSIX; the remaining space accommodates
+    // the platform-specific tail of struct statvfs.
+    #[repr(C)]
+    struct StatVfs {
+        block_size: c_ulong,
+        fragment_size: c_ulong,
+        blocks: BlockCount,
+        free_blocks: BlockCount,
+        available_blocks: BlockCount,
+        tail: [u64; 64],
+    }
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "state path contains NUL")
+    })?;
+    let mut stat = std::mem::MaybeUninit::<StatVfs>::zeroed();
+    // SAFETY: path is NUL-terminated and the aligned buffer exceeds both platform layouts.
+    if unsafe { statvfs(path.as_ptr(), stat.as_mut_ptr().cast()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the buffer was zero-initialized and statvfs succeeded.
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.available_blocks as u64).saturating_mul(stat.fragment_size as u64))
+}
+
+#[cfg(windows)]
+fn free_space(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path contains NUL",
+        ));
+    }
+    if !path.ends_with(&[b'\\' as u16]) && !path.ends_with(&[b'/' as u16]) {
+        path.push(b'\\' as u16);
+    }
+    path.push(0);
+    let mut available = 0;
+    // SAFETY: path is NUL-terminated and available points to writable storage.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(test)]
+mod free_space_tests {
+    #[test]
+    fn probes_real_volume_and_reports_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::free_space(dir.path()).unwrap() > 0);
+        assert!(super::free_space(&dir.path().join("missing")).is_err());
+    }
+}
 #[derive(Clone)]
 pub struct TurnRunner {
     pub runs: RunManager,
@@ -46,6 +133,7 @@ pub struct TurnRunner {
     idle: Arc<Condvar>,
     events: Arc<EventSink>,
     completion: Arc<Mutex<Option<Arc<CompletionSink>>>>,
+    free_space: Arc<FreeSpaceProbe>,
 }
 
 pub struct RunnerConfig {
@@ -75,6 +163,7 @@ impl TurnRunner {
             idle: Arc::new(Condvar::new()),
             events: Arc::new(|_, _| {}),
             completion: Arc::new(Mutex::new(None)),
+            free_space: Arc::new(free_space),
         }
     }
     pub fn sweep_build_caches(&self) {
@@ -138,7 +227,44 @@ impl TurnRunner {
             idle: Arc::new(Condvar::new()),
             events: Arc::new(events),
             completion: Arc::new(Mutex::new(None)),
+            free_space: Arc::new(free_space),
         })
+    }
+
+    pub fn with_free_space_probe(
+        mut self,
+        probe: impl Fn(&Path) -> std::io::Result<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.free_space = Arc::new(probe);
+        self
+    }
+
+    pub fn check_free_space(&self) -> Result<()> {
+        let threshold = self.runs.min_free_bytes()?;
+        let free = (self.free_space)(&self.state).map_err(|e| {
+            Error::Refused(format!("cannot determine state volume free space: {e}"))
+        })?;
+        if free < threshold {
+            return Err(Error::Refused(format!(
+                "state volume has {free} free bytes; dispatch requires {threshold} bytes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Preserve admission replay while rejecting a new dispatch before it creates a Run.
+    pub fn check_new_dispatch(&self, request: &crate::runs::RunRequest) -> Result<()> {
+        let exists = self.runs.store.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE hub_session_id=?1 AND request_id=?2)",
+                params![request.hub_session_id, request.request_id],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })?;
+        if !exists {
+            self.check_free_space()?;
+        }
+        Ok(())
     }
 
     pub fn set_completion_sink(&self, sink: Option<Arc<CompletionSink>>) {
@@ -217,6 +343,7 @@ impl TurnRunner {
         mode: TurnMode,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+        self.check_free_space()?;
         let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
         if jobs.contains_key(id) {
             return Err(Error::BusyError);
@@ -238,6 +365,7 @@ impl TurnRunner {
         id: &str,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+        self.check_free_space()?;
         let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
         if jobs.contains_key(id) {
             return Err(Error::BusyError);

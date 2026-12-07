@@ -1,4 +1,44 @@
 mod common;
+
+#[test]
+fn dispatch_rejects_low_state_volume_space_and_accepts_above_threshold() {
+    let (temp, manager, request) = common::repository();
+    let state = temp.path().join("state").canonicalize().unwrap();
+    let runner = TurnRunner::new(
+        manager.clone(),
+        &state,
+        "test".into(),
+        RunnerConfig {
+            supervisor: "unavailable".into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: "unavailable".into(),
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (admitted, _) = manager.accept(request).unwrap();
+    assert_eq!(
+        manager.min_free_bytes().unwrap(),
+        polyclave_core::runner::DEFAULT_MIN_FREE_BYTES
+    );
+    manager.set_min_free_bytes(100).unwrap();
+    let low = runner.clone().with_free_space_probe(move |path| {
+        assert_eq!(path, state);
+        Ok(99)
+    });
+    let err = match low.schedule(&admitted.id, TurnMode::Start, "test".into()) {
+        Err(err) => err.to_string(),
+        Ok(_) => panic!("low disk dispatch was accepted"),
+    };
+    assert!(err.contains("99") && err.contains("100"), "{err}");
+    let high = runner.with_free_space_probe(|_| Ok(101));
+    let job = high
+        .schedule(&admitted.id, TurnMode::Start, "test".into())
+        .unwrap();
+    let _ = job.join().unwrap();
+}
 use common::{git, repository};
 use polyclave_adapters::mcp::Mcp;
 use polyclave_core::{

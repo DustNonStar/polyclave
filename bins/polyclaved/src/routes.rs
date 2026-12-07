@@ -11,7 +11,7 @@ use axum::{
     Extension, Json, Router,
 };
 use polyclave_core::{
-    runner::TurnRunner,
+    runner::{TurnRunner, DEFAULT_MIN_FREE_BYTES},
     runs::{is_local_run_cap_error, Resolution, RunManager, RunRequest, DEFAULT_LOCAL_RUN_CAP},
 };
 use polyclave_proto::{ApiError, RunStatus, TurnMode};
@@ -202,16 +202,20 @@ async fn runs(State(app): State<App>) -> Reply {
 #[serde(deny_unknown_fields)]
 struct LocalRunSettingsBody {
     max_concurrent_runs: u32,
+    min_free_bytes: Option<u64>,
 }
 async fn local_run_settings(State(app): State<App>) -> Reply {
     Ok(Json(
         blocking(move || {
             let max_concurrent_runs = app.runs.local_run_cap()?;
             let active_runs = app.runs.active_local_runs()?;
+            let min_free_bytes = app.runs.min_free_bytes()?;
             Ok(json!({
                 "max_concurrent_runs": max_concurrent_runs,
                 "active_runs": active_runs,
                 "default": DEFAULT_LOCAL_RUN_CAP,
+                "min_free_bytes": min_free_bytes,
+                "default_min_free_bytes": DEFAULT_MIN_FREE_BYTES,
             }))
         })
         .await?,
@@ -223,12 +227,21 @@ async fn save_local_run_settings(
 ) -> Reply {
     Ok(Json(
         blocking(move || {
+            if body.min_free_bytes.is_some_and(|v| v > i64::MAX as u64) {
+                return Err(Error::Invalid("free-space threshold is too large"));
+            }
             let max_concurrent_runs = app.runs.set_local_run_cap(body.max_concurrent_runs)?;
+            if let Some(bytes) = body.min_free_bytes {
+                app.runs.set_min_free_bytes(bytes)?;
+            }
             let active_runs = app.runs.active_local_runs()?;
+            let min_free_bytes = app.runs.min_free_bytes()?;
             Ok(json!({
                 "max_concurrent_runs": max_concurrent_runs,
                 "active_runs": active_runs,
                 "default": DEFAULT_LOCAL_RUN_CAP,
+                "min_free_bytes": min_free_bytes,
+                "default_min_free_bytes": DEFAULT_MIN_FREE_BYTES,
             }))
         })
         .await?,
@@ -346,6 +359,7 @@ async fn accept(State(app): State<App>, Json(req): Json<RunRequest>) -> Reply {
     }
     Ok(Json(
         blocking(move || {
+            app.runner.check_new_dispatch(&req)?;
             let (run, new) = app.runs.accept_local_worker(req)?;
             if new {
                 let attempt =

@@ -456,12 +456,15 @@ impl Hub {
                 if request.hub_session_id != session {
                     return Err(Error::Policy);
                 }
+                self.runner
+                    .check_new_dispatch(&request)
+                    .map_err(|e| Error::Refused(e.to_string()))?;
                 let (run, new) = self.triage.dispatch(request)?;
                 if new {
                     let launch = self
                         .runner
                         .schedule(&run.id, TurnMode::Start, run.instructions.clone())
-                        .map_err(|_| Error::Store)?;
+                        .map_err(|e| Error::Refused(e.to_string()))?;
                     self.track(run.id.clone(), launch);
                 }
                 let mut out = serde_json::to_value(&run).expect("run json");

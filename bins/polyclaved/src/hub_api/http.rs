@@ -1999,6 +1999,9 @@ async fn mesh_worker_run(
             // of an admitted request_id still returns its Run, even at the limit.
             let guard: Arc<dyn polyclave_core::runs::AdmissionGuard> =
                 Arc::new(MeshNodeCapacity(node));
+            hub.runner
+                .check_new_dispatch(&request)
+                .map_err(|e| MeshAdmission::Refused(HttpError::from(e)))?;
             let (run, new) = match hub.runs.accept_guarded(request, Some(guard)) {
                 Ok(admitted) => admitted,
                 Err(polyclave_store::Error::ConcurrencyLimit(limit)) => {

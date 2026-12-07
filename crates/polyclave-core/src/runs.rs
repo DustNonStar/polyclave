@@ -150,6 +150,27 @@ pub struct RunWork {
 }
 
 impl RunManager {
+    /// State-volume dispatch threshold, persisted alongside local Run settings.
+    pub fn min_free_bytes(&self) -> Result<u64> {
+        self.store.read(|db| {
+            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_run_disk_settings')", [], |row| row.get(0))?;
+            if !exists {
+                return Ok(crate::runner::DEFAULT_MIN_FREE_BYTES);
+            }
+            Ok(db.query_row("SELECT min_free_bytes FROM local_run_disk_settings WHERE id=1", [], |row| row.get(0)).optional()?.unwrap_or(crate::runner::DEFAULT_MIN_FREE_BYTES))
+        })
+    }
+
+    pub fn set_min_free_bytes(&self, bytes: u64) -> Result<()> {
+        let bytes = i64::try_from(bytes)
+            .map_err(|_| Error::Invalid("free-space threshold is too large"))?;
+        self.store.write(move |db| {
+            db.execute_batch("CREATE TABLE IF NOT EXISTS local_run_disk_settings (id INTEGER PRIMARY KEY CHECK(id=1), min_free_bytes INTEGER NOT NULL CHECK(min_free_bytes>=0))")?;
+            db.execute("INSERT INTO local_run_disk_settings(id,min_free_bytes) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET min_free_bytes=excluded.min_free_bytes", [bytes])?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn sweep_build_caches_excluding(
         &self,
         active: &[String],
@@ -1512,6 +1533,55 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn dispatch_space_guard_checks_state_volume_before_begin() {
+        use crate::runner::{TurnRunner, DEFAULT_MIN_FREE_BYTES};
+        let (dir, store, runs) = test_manager();
+        assert_eq!(runs.min_free_bytes().unwrap(), DEFAULT_MIN_FREE_BYTES);
+        runs.set_min_free_bytes(100).unwrap();
+        let state = dir.path().to_path_buf();
+        let expected = state.clone();
+        let low = TurnRunner::for_sweep_test(runs.clone(), state.clone()).with_free_space_probe(
+            move |path| {
+                assert_eq!(path, expected);
+                Ok(99)
+            },
+        );
+        for revision in [false, true] {
+            let result = if revision {
+                low.schedule_revision("missing", String::new())
+            } else {
+                low.schedule("missing", TurnMode::Start, String::new())
+            };
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("99") && error.contains("100"), "{error}");
+        }
+        let high = TurnRunner::for_sweep_test(runs, state).with_free_space_probe(|_| Ok(101));
+        assert!(matches!(
+            high.schedule("missing", TurnMode::Start, String::new()),
+            Err(Error::NotFound)
+        ));
+        seed_run(&store, "r00000001", "failed", None);
+        let request = RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: "r00000001".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: "/repo".into(),
+            instructions: "do".into(),
+            base_branch: "main".into(),
+            ticket_id: None,
+        };
+        assert!(low.check_new_dispatch(&request).is_ok());
+        let mut new_request = request;
+        new_request.request_id = "new".into();
+        assert!(matches!(
+            low.check_new_dispatch(&new_request),
+            Err(Error::Refused(_))
+        ));
     }
 
     #[test]
