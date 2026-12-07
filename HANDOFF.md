@@ -493,3 +493,11 @@ Privacy scan: `privacy-scan: clean`.
 - **Test:** `hub_home_migration_runs_once_per_vendor` creates a new file in `isolated-homes/dsh/sessions/` and `llm-deepseek/` after the first call, calls `prepare_hub_home_from` again, and asserts neither file appears in `hub-homes/dsh` and the marker exists — red before the fix.
 - **One-time cost after merge:** `hub-homes/dsh` on this machine already holds the merge reviewer's hand copy and has no marker, so the first Hub turn after merge will still copy whatever is missing. It happens once, then the marker stops it.
 - Gates: fmt, clippy `-D warnings` clean; `cargo test --locked --workspace` **609 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set.
+
+### Merge review — hub-home-migrate (merge reviewer, 2026-12-07)
+
+Merged into `main` by rebase, keeping the lead's commits; `dot/hub-home-migrate` deleted.
+- First review (`dc352cd`) sent back: `prepare_hub_home` runs on every Hub turn (`bins/polyclaved/src/hub_api.rs:2541`), so the copy-missing migration copied Worker-written files into the Hub home on every turn. Fixed in `a5c6a75` with a once-per-vendor marker, plus `hub_home_migration_runs_once_per_vendor`, which fails without the fix.
+- CI green on the branch head; the migration tests pass locally.
+- Hand check on the live daemon, running the merged build: the first Hub turn wrote `hub-homes/dsh/.migrated-from-isolated` and copied nothing (the hand copy was already complete); lead turn 1032 resumed its existing session and completed.
+- Follow-up (not blocking): the one-time copy takes every file in the vendor's state directories, including Workers' history. On this machine that would be 23 MB for claude, 150 MB for codex and 1.0 GB for agy, on the first Hub turn of that vendor. It should copy only the Hub's own state: the `hub-read-only` cwd entries for dsh and claude, and the thread ids in `hub_provider_threads` for codex and agy.
