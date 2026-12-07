@@ -486,3 +486,10 @@ Issues:
 - `agy` still keeps `localhost:*` in its sandbox and so can still reach the 9230 inspector; the user is deciding, nothing was changed here.
 
 Privacy scan: `privacy-scan: clean`.
+
+### Merge review round 2 — the migration runs once per vendor
+
+- **`a5c6a75` `fix(adapters): migrate a hub home once per vendor`.** `prepare_hub_home` runs on every Hub turn, so the copy filled anything the Hub home lacked on every turn: a new Worker session, attachment or `projects/` transcript landed in the Hub's home on the next turn, which lets a Worker plant a file there indirectly — exactly what worker-sandbox closed — and walked hundreds of MB each time. A marker, `hub-homes/<vendor>/.migrated-from-isolated`, is written when the first run completes (including a run that finds nothing to copy), and every later run skips the migration entirely. Copy-only and never-overwrite are unchanged.
+- **Test:** `hub_home_migration_runs_once_per_vendor` creates a new file in `isolated-homes/dsh/sessions/` and `llm-deepseek/` after the first call, calls `prepare_hub_home_from` again, and asserts neither file appears in `hub-homes/dsh` and the marker exists — red before the fix.
+- **One-time cost after merge:** `hub-homes/dsh` on this machine already holds the merge reviewer's hand copy and has no marker, so the first Hub turn after merge will still copy whatever is missing. It happens once, then the marker stops it.
+- Gates: fmt, clippy `-D warnings` clean; `cargo test --locked --workspace` **609 passed, 0 failed** with `POLYCLAVE_TURN_SCOPE` set.
