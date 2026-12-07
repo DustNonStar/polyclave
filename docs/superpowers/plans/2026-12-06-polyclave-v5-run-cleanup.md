@@ -31,10 +31,10 @@
 
 The predicate above cleans nothing that has no gate — and that is the case that filled the disk: at the time of the merge review 225 of 248 `done` Runs had no gate and no resolution, because no PR gate has opened since 2026-12-02. Without this, the disk fills again before gate-pipeline lands.
 
-- [ ] **Step 1: a `done` Run is also swept when its result is final without a gate** — its `resolution` is set by the lead (`accept`, `reject`, or superseded), or its result commit is reachable from the mirror's main. Sweep from that path only: `resolve_run`, or the startup scan. Never from Run completion.
+- [ ] **Step 1: a `done` Run is also swept when its result is final without a gate** — its result commit is **reachable from the mirror's main**, or it already carries a `resolution` set earlier (a Run resolved while it was `needs_review` and then settled `done`). Note `resolve_run` refuses a `done` Run (`crates/polyclave-core/src/runs.rs:1335-1342`: Accept/Fail/AllowRetry only for `NeedsReview` or `Interrupted`), so this is decided by the startup scan and by the mirror, not by resolving a finished Run.
 - [ ] **Step 2: the startup scan** also sweeps `done` Runs with no open gate whose result is final by that rule.
 - [ ] **Step 3:** no age rule in this job. If one is wanted for unresolved `done` Runs later, it is a separate rule (for example older than 7 days) with its own log line saying what it swept and why — written into the work list before it is coded.
-- [ ] **Step 4: failing tests.** A `done` Run without a gate keeps `target/` at completion; resolving it `accept` removes `target/`; a gate opened **before** the resolution still builds from that output; a `done` Run whose commit is reachable from the mirror's main is swept at startup.
+- [ ] **Step 4: failing tests.** A `done` Run without a gate keeps `target/` at completion; a `done` Run whose commit is reachable from the mirror's main is swept at startup; a `done` Run that carries a `resolution` from an earlier `needs_review` is swept at startup; a `done` Run with an open gate is not swept, and a gate opened after completion still builds from its output.
 - [ ] **Step 5:** commit `fix(daemon): sweep a done run when its result is final without a gate`.
 
 ## Task 2: a full disk refuses a dispatch
