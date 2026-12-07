@@ -13,18 +13,17 @@
 
 ## Task 1: the four read-only tools, and why `get_run_diff` refused
 
-- [ ] **Step 1: find out why `get_run_diff` refused the agy lead.** Reproduce it against a Hub turn on a fake non-dsh CLI (`bins/polyclaved/src/hub_api/tools.rs:399` is the handler; `polyclave_core`'s scope call is where it decides). Write the cause in the commit body. If it is a capability gate on the vendor or profile rather than a bug, say so and fix the message; a refusal with no reason is the defect either way.
-- [ ] **Step 2: failing tests first**, one per tool:
-  - `list_branch_commits { branch }` — commits on that branch that are not on `main`, with sha, subject and author date, newest first, capped;
-  - `read_branch_file { branch | sha, path, start_line, end_line }` — text at that revision, refusing a path outside the repository and saying when the file is binary or truncated;
-  - `branch_ci_runs { branch }` — the branch's CI runs with per-job results (name, conclusion, duration) and, for a failed job, a bounded excerpt of its failing log lines;
-  - `get_run_diff` fixed — for a Run whose result is on a `dot/` branch as well as a merged one.
-- [ ] **Step 3:** implement them over what the host already has:
-  - **commits and file text** come from the local mirrors under the state directory — no network;
-  - **CI** comes from the PR gate's `GitHubScmClient` (`crates/polyclave-hub/src/scm.rs`, the check-run type is `CheckRunInfo` at `:201`, the PR call at `:1230`). That client has **no** branch-runs and **no** job-log endpoint today (there is no `gh run view` implementation anywhere: an early draft of this plan said there was — wrong). Extend that client with the two Actions endpoints it lacks — list runs for a branch (`/repos/{owner}/{repo}/actions/runs?branch=`) and a bounded job-log excerpt (`/repos/{owner}/{repo}/actions/jobs/{id}/logs`) — using the same transport, token and error type. **Do not add a second HTTP client and do not shell out to `gh`.**
-  Every tool must work when the caller is not dsh.
-- [ ] **Step 4:** advertise them in the tool list (`bins/polyclaved/src/hub_api/tools.rs:657` is where the list is built) with descriptions that say they are read-only.
-- [ ] **Step 5:** commit `feat(hub): the lead reads branches, files, CI and run diffs on any vendor`.
+**Data source (user decision 2026-12-07): GitHub REST through the existing SCM client** (`crates/polyclave-hub/src/scm.rs`, bot token from the keychain). No new git cache, no fetch, no refs to prune, nothing written. One source for branches, files and CI keeps the lead's view identical to what the merge reviewer sees; the lead dispatches over the network anyway, so offline does not matter. The host mirror holds only Run base shas and agent refs (`crates/polyclave-core/src/mirror.rs:183-232,37-42,336-348`), so it cannot answer for a `dot/` branch — do not try.
+
+Scope, GET only, bounded output, tokens redacted with the client's existing redaction:
+- [ ] **`list_branches { prefix }`** — branches whose name starts with the prefix (for example `dot/`), each with its head sha.
+- [ ] **`branch_commits { branch, base? }`** — `GET /repos/{o}/{r}/compare/{base}...{head}`: commits (sha, subject, author name) and the changed files with their +/- counts. `base` defaults to the repository's default branch.
+- [ ] **`read_branch_file { branch, path }`** — `GET /contents/{path}?ref=`: text only, size cap, refuse binary, refuse a path outside the repository.
+- [ ] **`branch_ci_runs { branch }`** — `/actions/runs?head_sha=` plus `/actions/runs/{id}/jobs`: per-job name, conclusion and duration; for a failed job a bounded excerpt of its log (last N lines matching `error`, `panicked`, `FAILED`).
+- [ ] **The repository** (owner/name) comes from the project's configured GitHub remote. If the SCM client is not configured, every tool returns a clear "GitHub not connected" error — never a fallback to a shell.
+- [ ] **`get_run_diff`** for the agy lead: find the cause, write it in the commit body and fix it. That tool reads the local mirror and is unaffected by this decision.
+- [ ] **Tests:** a fake GitHub HTTP server, following the pattern the SCM tests already use, for each tool including the 404 and not-configured paths.
+- [ ] **Commit** `feat(hub): the lead reads branches, files, ci and run diffs on any vendor`.
 
 ## Task 2: the Claude Hub is allowed to work
 
