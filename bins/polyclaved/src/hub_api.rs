@@ -2176,7 +2176,11 @@ impl Hub {
             .map_err(|_| PrGatePrepError::Internal)?;
         let scm_policy = gate.scm_policy.unwrap_or(policy.scm_policy);
         let mode = gate.review_mode.unwrap_or(policy.mode);
-        let reviewers = self.resolve_gate_reviewers(&run, mode, None, &policy)?;
+        let reviewers = if gate.status == polyclave_proto::PrGateStatus::AwaitingChecks {
+            Vec::new()
+        } else {
+            self.resolve_gate_reviewers(&run, mode, None, &policy)?
+        };
         let base_branch =
             self.resolve_job_branch_base(&gate.ticket_id, FsPath::new(&run.repo_cwd), Some(gate))?;
         let repo_cwd = Some(PathBuf::from(&run.repo_cwd));

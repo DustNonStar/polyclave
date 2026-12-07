@@ -5591,6 +5591,7 @@ async fn job_branch_gate_real_path_reviews_two_commits_runs_checks_and_stops_at_
             workdir_rel: None,
             when_touches_prefix: None,
             pass_base_sha: false,
+            env: Vec::new(),
         },
         HostCheckCommand {
             program: "git".into(),
@@ -5598,6 +5599,7 @@ async fn job_branch_gate_real_path_reviews_two_commits_runs_checks_and_stops_at_
             workdir_rel: None,
             when_touches_prefix: None,
             pass_base_sha: false,
+            env: Vec::new(),
         },
     ]));
     let deps = PrGateDeps {
@@ -5656,6 +5658,7 @@ async fn job_branch_gate_on_single_account_never_pushes_or_opens_pr() {
         workdir_rel: None,
         when_touches_prefix: None,
         pass_base_sha: false,
+        env: Vec::new(),
     }]));
     let deps = PrGateDeps {
         store: fix.store.clone(),
@@ -5697,6 +5700,7 @@ async fn job_branch_gate_failing_check_keeps_gate_and_names_command() {
             workdir_rel: None,
             when_touches_prefix: None,
             pass_base_sha: false,
+            env: Vec::new(),
         },
         HostCheckCommand {
             program: "sh".into(),
@@ -5704,6 +5708,7 @@ async fn job_branch_gate_failing_check_keeps_gate_and_names_command() {
             workdir_rel: None,
             when_touches_prefix: None,
             pass_base_sha: false,
+            env: Vec::new(),
         },
     ]));
     let deps = PrGateDeps {
@@ -5999,6 +6004,7 @@ async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
                 workdir_rel: None,
                 when_touches_prefix: None,
                 pass_base_sha: false,
+                env: Vec::new(),
             },
         ]))),
     };
@@ -6055,6 +6061,7 @@ async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_gu
         workdir_rel: None,
         when_touches_prefix: None,
         pass_base_sha: false,
+        env: Vec::new(),
     }])
     .with_cargo_target_dir(shared_target.clone())
     .with_free_space_guard(fix.store.clone(), |_| Ok(90));
@@ -6094,6 +6101,7 @@ async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_gu
         workdir_rel: None,
         when_touches_prefix: None,
         pass_base_sha: false,
+        env: Vec::new(),
     }])
     .with_cargo_target_dir(shared_target2.clone())
     .with_free_space_guard(fix2.store.clone(), |_| Ok(200));
@@ -6132,7 +6140,8 @@ async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_gu
 #[tokio::test]
 async fn ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_stale() {
     let dir = tempfile::tempdir().unwrap();
-    let checkout = dir.path().join("checkout");
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let checkout = root.join("checkout");
     let ui_rel = "apps/polyclave-app/ui";
     std::fs::create_dir_all(checkout.join(ui_rel)).unwrap();
     git(&checkout, &["init", "-b", "main", "--template="]);
@@ -6163,9 +6172,9 @@ async fn ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_sta
     let head_sha = git(&checkout, &["rev-parse", "HEAD"]);
     git(&checkout, &["checkout", "main"]);
 
-    let mirror = dir.path().join("mirror.git");
+    let mirror = root.join("mirror.git");
     git(
-        dir.path(),
+        &root,
         &[
             "clone",
             "--bare",
@@ -6183,6 +6192,7 @@ async fn ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_sta
         workdir_rel: Some(ui_rel.into()),
         when_touches_prefix: Some(ui_rel.into()),
         pass_base_sha: false,
+        env: Vec::new(),
     };
     let runner = RealHostCheckRunner::with_commands(vec![ui_cmd.clone()])
         .with_project_checkout(checkout.clone());
@@ -6319,6 +6329,7 @@ async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_
         workdir_rel: None,
         when_touches_prefix: None,
         pass_base_sha: false,
+        env: Vec::new(),
     };
     let display_cmd = cmd.display_command();
     fix.store
@@ -6371,4 +6382,270 @@ async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_
     assert!(settled.host_checks[0].output.contains("recovered-ok"));
     let runs_recorded = std::fs::read_to_string(&counter_file).unwrap();
     assert_eq!(runs_recorded.lines().count(), 1);
+}
+
+#[tokio::test]
+async fn job_branch_gate_awaiting_checks_resumes_without_reviewer_lookup() {
+    let fix = setup_job_branch_scratch("lead/resume-no-reviewer");
+    let mut req = job_branch_request(
+        &fix,
+        "lead/resume-no-reviewer",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted, _) = admit_pr_gate(&fix.store, &req).unwrap();
+    fix.store
+        .set_pr_gate_status(&admitted.id, PrGateStatus::Reviewing)
+        .unwrap();
+    fix.store
+        .record_pr_review(
+            &admitted.id,
+            NewPrReview {
+                coverage: None,
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: fix.c2_sha.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: COMPLETE_REVIEW_REPORT.into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    let awaiting = fix
+        .store
+        .set_pr_gate_status(&admitted.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+
+    // Clear configured reviewers from the request; no role presets exist in the store either.
+    req.reviewers.clear();
+
+    struct NeverCalledReviewer;
+    impl ReviewerExecutor for NeverCalledReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<()> {
+            panic!("reviewer availability must not be checked when resuming AwaitingChecks")
+        }
+        fn run_review<'a>(
+            &'a self,
+            _req: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            panic!("reviewer must not run when resuming AwaitingChecks")
+        }
+    }
+
+    let cmd = HostCheckCommand {
+        program: "git".into(),
+        args: vec!["rev-parse".into(), "HEAD".into()],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(NeverCalledReviewer),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(Arc::new(RealHostCheckRunner::with_commands(vec![cmd]))),
+    };
+
+    let settled = recover_and_resume_job_branch_gate(&deps, awaiting, req)
+        .await
+        .unwrap();
+    assert_eq!(settled.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(settled.reviews.len(), 1);
+    assert_eq!(settled.host_checks.len(), 1);
+    assert!(settled.host_checks[0].passed);
+}
+
+#[tokio::test]
+async fn ci_aligned_host_checks_include_browser_channel_and_report_missing_browser() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let check_yml = std::fs::read_to_string(root.join(".github/workflows/check.yml")).unwrap();
+    let checks = ci_aligned_host_checks();
+    let browser_cmd = checks
+        .iter()
+        .find(|c| c.program == "npm" && c.args == ["run", "test:browser"])
+        .expect("ci_aligned_host_checks must match check.yml Offline UI browser checks step");
+    assert!(check_yml.contains("POLYCLAVE_BROWSER_CHANNEL: chrome"));
+    assert_eq!(
+        browser_cmd.env,
+        vec![("POLYCLAVE_BROWSER_CHANNEL".to_owned(), "chrome".to_owned())]
+    );
+
+    let fix = setup_job_branch_scratch("lead/missing-browser");
+    let runner = RealHostCheckRunner::with_commands(Vec::new());
+
+    // 1. Missing Playwright Chromium reports "browser not installed".
+    let missing_chromium = HostCheckCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "echo 'browserType.launch: Executable doesn'\''t exist at /ms-playwright/chromium/chrome\nPlease run the following command to download new browsers:\n    npx playwright install' >&2; exit 1 # test:browser".into(),
+        ],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    let out1 =
+        WorktreeManager::with_disposable_review_worktree_async(&fix.mirror, &fix.c2_sha.clone(), {
+            let runner = &runner;
+            let base = fix.base_sha.clone();
+            let head = fix.c2_sha.clone();
+            let cmd = missing_chromium.clone();
+            move |wt| async move {
+                runner
+                    .run_check(&wt, &base, &head, &cmd)
+                    .await
+                    .map_err(|_| polyclave_core::GitError::Command("run check"))
+            }
+        })
+        .await
+        .unwrap();
+    assert!(!out1.passed);
+    assert!(
+        out1.output.starts_with("browser not installed"),
+        "{}",
+        out1.output
+    );
+
+    // 2. Missing Chrome channel reports "browser not installed".
+    let missing_chrome = HostCheckCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "echo \"browserType.launch: Chromium distribution 'chrome' is not found at /Applications/Google Chrome.app\" >&2; exit 1 # test:browser".into(),
+        ],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    let out2 =
+        WorktreeManager::with_disposable_review_worktree_async(&fix.mirror, &fix.c2_sha.clone(), {
+            let runner = &runner;
+            let base = fix.base_sha.clone();
+            let head = fix.c2_sha.clone();
+            let cmd = missing_chrome;
+            move |wt| async move {
+                runner
+                    .run_check(&wt, &base, &head, &cmd)
+                    .await
+                    .map_err(|_| polyclave_core::GitError::Command("run check"))
+            }
+        })
+        .await
+        .unwrap();
+    assert!(!out2.passed);
+    assert!(
+        out2.output.starts_with("browser not installed"),
+        "{}",
+        out2.output
+    );
+
+    // 3. Configured POLYCLAVE_CHROMIUM pointing to a missing binary fails immediately with "browser not installed".
+    let missing_path_cmd = HostCheckCommand {
+        program: "sh".into(),
+        args: vec!["-c".into(), "echo should-not-run # test:browser".into()],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: vec![(
+            "POLYCLAVE_CHROMIUM".into(),
+            fix._dir
+                .path()
+                .join("no-such-browser")
+                .to_string_lossy()
+                .into_owned(),
+        )],
+    };
+    let out3 =
+        WorktreeManager::with_disposable_review_worktree_async(&fix.mirror, &fix.c2_sha.clone(), {
+            let runner = &runner;
+            let base = fix.base_sha.clone();
+            let head = fix.c2_sha.clone();
+            let cmd = missing_path_cmd;
+            move |wt| async move {
+                runner
+                    .run_check(&wt, &base, &head, &cmd)
+                    .await
+                    .map_err(|_| polyclave_core::GitError::Command("run check"))
+            }
+        })
+        .await
+        .unwrap();
+    assert!(!out3.passed);
+    assert!(
+        out3.output.starts_with("browser not installed"),
+        "{}",
+        out3.output
+    );
+
+    // 4. Ordinary assertion failure in a browser check keeps its own error without mislabeling.
+    let assertion_failure = HostCheckCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            "echo 'AssertionError: expected 1 to equal 2' >&2; exit 1 # test:browser".into(),
+        ],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    let out4 =
+        WorktreeManager::with_disposable_review_worktree_async(&fix.mirror, &fix.c2_sha.clone(), {
+            let runner = &runner;
+            let base = fix.base_sha.clone();
+            let head = fix.c2_sha.clone();
+            let cmd = assertion_failure;
+            move |wt| async move {
+                runner
+                    .run_check(&wt, &base, &head, &cmd)
+                    .await
+                    .map_err(|_| polyclave_core::GitError::Command("run check"))
+            }
+        })
+        .await
+        .unwrap();
+    assert!(!out4.passed);
+    assert!(
+        !out4.output.contains("browser not installed"),
+        "{}",
+        out4.output
+    );
+
+    // 5. Gate failure detail names both the failing command and "browser not installed".
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(Arc::new(RealHostCheckRunner::with_commands(vec![
+            missing_chromium.clone(),
+        ]))),
+    };
+    let req = job_branch_request(
+        &fix,
+        "lead/missing-browser",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let failed_gate = run_pr_gate(&deps, req).await.unwrap();
+    assert_eq!(failed_gate.status, PrGateStatus::Failed);
+    let detail = failed_gate.status_detail.as_deref().unwrap_or("");
+    assert!(detail.contains("browser not installed"), "{detail}");
+    assert!(
+        detail.contains(&missing_chromium.display_command()),
+        "{detail}"
+    );
 }

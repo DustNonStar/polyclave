@@ -706,6 +706,7 @@ pub struct HostCheckCommand {
     pub workdir_rel: Option<String>,
     pub when_touches_prefix: Option<String>,
     pub pass_base_sha: bool,
+    pub env: Vec<(String, String)>,
 }
 
 impl HostCheckCommand {
@@ -731,13 +732,18 @@ pub fn ci_aligned_host_checks() -> Vec<HostCheckCommand> {
         workdir_rel: None,
         when_touches_prefix: None,
         pass_base_sha: false,
+        env: Vec::new(),
     };
-    let ui_cmd = |program: &str, args: &[&str]| HostCheckCommand {
+    let ui_cmd = |program: &str, args: &[&str], env: Vec<(&str, &str)>| HostCheckCommand {
         program: program.to_owned(),
         args: args.iter().map(|s| (*s).to_owned()).collect(),
         workdir_rel: Some("apps/polyclave-app/ui".to_owned()),
         when_touches_prefix: Some("apps/polyclave-app/ui".to_owned()),
         pass_base_sha: false,
+        env: env
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
     };
     vec![
         cmd("cargo", &["fmt", "--all", "--", "--check"]),
@@ -773,15 +779,20 @@ pub fn ci_aligned_host_checks() -> Vec<HostCheckCommand> {
                 "apps/polyclave-app/ui/src/generated/proto.ts",
             ],
         ),
-        ui_cmd("npm", &["run", "typecheck"]),
-        ui_cmd("npm", &["run", "build"]),
-        ui_cmd("npm", &["run", "test:browser"]),
+        ui_cmd("npm", &["run", "typecheck"], Vec::new()),
+        ui_cmd("npm", &["run", "build"], Vec::new()),
+        ui_cmd(
+            "npm",
+            &["run", "test:browser"],
+            vec![("POLYCLAVE_BROWSER_CHANNEL", "chrome")],
+        ),
         HostCheckCommand {
             program: "scripts/privacy-scan.sh".to_owned(),
             args: Vec::new(),
             workdir_rel: None,
             when_touches_prefix: None,
             pass_base_sha: true,
+            env: Vec::new(),
         },
     ]
 }
@@ -943,6 +954,7 @@ fn check_command_allowed_env(cmd: &mut Command) {
         "NVM_DIR",
         "NODE_PATH",
         "POLYCLAVE_BROWSER_CHANNEL",
+        "POLYCLAVE_CHROMIUM",
         "SystemRoot",
         "WINDIR",
         "COMSPEC",
@@ -970,6 +982,51 @@ fn check_command_allowed_env(cmd: &mut Command) {
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C");
+}
+
+/// Returns `true` when `cmd` runs a browser-based check.
+fn is_browser_check(cmd: &HostCheckCommand) -> bool {
+    let lower_prog = cmd.program.to_ascii_lowercase();
+    if lower_prog.contains("playwright")
+        || lower_prog.contains("chromium")
+        || lower_prog.contains("chrome")
+    {
+        return true;
+    }
+    cmd.args.iter().any(|arg| {
+        let lower = arg.to_ascii_lowercase();
+        lower.contains("test:browser")
+            || lower.contains("playwright")
+            || lower.contains("chromium")
+            || lower.contains("browser")
+    })
+}
+
+fn configured_chromium_path(cmd: &HostCheckCommand) -> Option<std::ffi::OsString> {
+    std::env::var_os("POLYCLAVE_CHROMIUM")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            cmd.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "POLYCLAVE_CHROMIUM")
+                .map(|(_, v)| std::ffi::OsString::from(v))
+                .filter(|v| !v.is_empty())
+        })
+}
+
+/// Detects Playwright/browser-launch diagnostics indicating a missing browser binary.
+fn is_missing_browser_error(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("browser not installed")
+        || lower.contains("executable doesn't exist")
+        || (lower.contains("chromium distribution") && lower.contains("is not found"))
+        || lower.contains("npx playwright install")
+        || lower.contains("download new browsers")
+        || (lower.contains("browsertype.launch")
+            && (lower.contains("enoent")
+                || lower.contains("not found")
+                || lower.contains("no such file")))
 }
 
 impl HostCheckRunner for RealHostCheckRunner {
@@ -1051,6 +1108,21 @@ impl HostCheckRunner for RealHostCheckRunner {
                         });
                     }
                 }
+                if is_browser_check(&cmd_spec) {
+                    if let Some(browser_path) = configured_chromium_path(&cmd_spec) {
+                        if !Path::new(&browser_path).exists() {
+                            return Ok(HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output: format!(
+                                    "browser not installed: configured browser executable does not exist at {}",
+                                    browser_path.to_string_lossy()
+                                ),
+                                passed: false,
+                            });
+                        }
+                    }
+                }
                 let executable = if cmd_spec.program.contains('/') {
                     wt.join(&cmd_spec.program)
                 } else {
@@ -1068,6 +1140,11 @@ impl HostCheckRunner for RealHostCheckRunner {
                 };
                 let mut child = Command::new(executable);
                 check_command_allowed_env(&mut child);
+                for (key, val) in &cmd_spec.env {
+                    if std::env::var_os(key).filter(|v| !v.is_empty()).is_none() {
+                        child.env(key, val);
+                    }
+                }
                 if let Some(ref target_dir) = cargo_target_dir {
                     if let Err(err) = std::fs::create_dir_all(target_dir) {
                         return Ok(HostCheckOutcome {
@@ -1107,15 +1184,33 @@ impl HostCheckRunner for RealHostCheckRunner {
                 };
                 const MAX_OUTPUT_BYTES: usize = 8192;
                 let bounded = if combined.len() <= MAX_OUTPUT_BYTES {
-                    combined
+                    combined.clone()
                 } else {
                     let cut = combined.floor_char_boundary(MAX_OUTPUT_BYTES);
                     format!("{}\n[output truncated]", &combined[..cut])
                 };
+                let final_output = if !output.status.success()
+                    && is_browser_check(&cmd_spec)
+                    && is_missing_browser_error(&combined)
+                {
+                    if bounded.is_empty() {
+                        "browser not installed".to_owned()
+                    } else {
+                        let prefixed = format!("browser not installed: {bounded}");
+                        if prefixed.len() <= MAX_OUTPUT_BYTES {
+                            prefixed
+                        } else {
+                            let cut = prefixed.floor_char_boundary(MAX_OUTPUT_BYTES);
+                            format!("{}\n[output truncated]", &prefixed[..cut])
+                        }
+                    }
+                } else {
+                    bounded
+                };
                 Ok(HostCheckOutcome {
                     command: display,
                     exit_status: output.status.code().unwrap_or(-1),
-                    output: bounded,
+                    output: final_output,
                     passed: output.status.success(),
                 })
             })
@@ -2082,7 +2177,11 @@ pub async fn recover_and_resume_job_branch_gate(
     {
         return Ok(gate);
     }
-    let selected_reviewers = select_reviewers_for_gate(&deps.store, &req)?;
+    let selected_reviewers = if gate.status == PrGateStatus::AwaitingChecks {
+        Vec::new()
+    } else {
+        select_reviewers_for_gate(&deps.store, &req)?
+    };
     execute_job_branch_gate(deps, gate, req, selected_reviewers).await
 }
 
@@ -3078,32 +3177,12 @@ async fn execute_job_branch_gate(
         .clone()
         .or_else(|| gate_owner(&deps.store, &gate.run_id));
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
-    if mode == ReviewMode::Off {
+    let resuming_awaiting_checks = gate.status == PrGateStatus::AwaitingChecks;
+    if !resuming_awaiting_checks && mode == ReviewMode::Off {
         return Err(Error::Policy);
     }
 
-    if mode != ReviewMode::Off {
-        let unavailable: Vec<String> = selected_reviewers
-            .iter()
-            .filter(|spec| deps.reviewer.check_available(spec).is_err())
-            .map(|spec| format!("{}/{}", vendor_slug(spec.vendor), spec.model))
-            .collect();
-        if !unavailable.is_empty() {
-            return escalate(
-                deps,
-                &gate.id,
-                notice_hub.as_deref(),
-                "reviewer_unavailable",
-                &format!(
-                    "no provider resolves for reviewer(s) {}; nothing was pushed",
-                    unavailable.join(", ")
-                ),
-            );
-        }
-    }
-
     let mut current_head = gate.head_sha.clone();
-    let resuming_awaiting_checks = gate.status == PrGateStatus::AwaitingChecks;
 
     if !resuming_awaiting_checks && mode != ReviewMode::Off {
         let unavailable: Vec<String> = selected_reviewers
@@ -3811,19 +3890,35 @@ async fn execute_job_branch_gate(
     .map_err(map_git_err)?;
 
     if let Some(failed) = check_failure {
-        let detail = format!("host check failed: {}", failed.command);
+        let missing_browser = failed.output.starts_with("browser not installed");
+        let detail = if missing_browser {
+            format!(
+                "host check failed: {} (browser not installed)",
+                failed.command
+            )
+        } else {
+            format!("host check failed: {}", failed.command)
+        };
         let failed_gate = deps
             .store
             .set_pr_gate_failed(&gate.id, &detail)
             .map_err(map_store_err)?;
+        let notice = if missing_browser {
+            format!(
+                "PR gate {} host check failed ({}, exit {}): browser not installed",
+                failed_gate.id, failed.command, failed.exit_status
+            )
+        } else {
+            format!(
+                "PR gate {} host check failed ({}, exit {})",
+                failed_gate.id, failed.command, failed.exit_status
+            )
+        };
         enqueue_hub_notice(
             &deps.store,
             notice_hub.as_deref(),
             &format!("pr_gate:{}:host_check_failed", failed_gate.id),
-            &format!(
-                "PR gate {} host check failed ({}, exit {})",
-                failed_gate.id, failed.command, failed.exit_status
-            ),
+            &notice,
         );
         return Ok(failed_gate);
     }

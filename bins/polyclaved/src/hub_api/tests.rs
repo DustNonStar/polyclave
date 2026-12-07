@@ -9243,6 +9243,7 @@ async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
                 workdir_rel: None,
                 when_touches_prefix: None,
                 pass_base_sha: false,
+                env: Vec::new(),
             },
         ]),
     ));
@@ -9462,6 +9463,7 @@ print(json.dumps({{"type": "final", "sessionId": "s-auto", "reason": {{"kind": "
                 workdir_rel: None,
                 when_touches_prefix: None,
                 pass_base_sha: false,
+                env: Vec::new(),
             },
         ]),
     ));
@@ -9693,6 +9695,7 @@ async fn local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_st
                 workdir_rel: None,
                 when_touches_prefix: None,
                 pass_base_sha: false,
+                env: Vec::new(),
             },
         ]),
     ));
@@ -9931,6 +9934,7 @@ async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
                 workdir_rel: None,
                 when_touches_prefix: None,
                 pass_base_sha: false,
+                env: Vec::new(),
             },
         ]),
     ));
@@ -10182,6 +10186,7 @@ async fn job_branch_gate_hub_recovers_awaiting_checks_on_restart() {
         workdir_rel: None,
         when_touches_prefix: None,
         pass_base_sha: false,
+        env: Vec::new(),
     };
     hub.store
         .begin_pr_gate_check(&gate.id, &c2_sha, &cmd.display_command())
@@ -10433,6 +10438,7 @@ async fn local_only_job_branch_approve_handles_main_in_linked_worktree_clean_and
                 workdir_rel: None,
                 when_touches_prefix: None,
                 pass_base_sha: false,
+                env: Vec::new(),
             },
         ]),
     ));
@@ -10545,6 +10551,7 @@ async fn local_only_job_branch_approve_refuses_when_main_moves_after_approval_re
                 workdir_rel: None,
                 when_touches_prefix: None,
                 pass_base_sha: false,
+                env: Vec::new(),
             },
         ]),
     ));
