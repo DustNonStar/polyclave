@@ -3,7 +3,9 @@ mod common;
 #[test]
 fn dispatch_rejects_low_state_volume_space_and_accepts_above_threshold() {
     let (temp, manager, request) = common::repository();
-    let state = temp.path().join("state").canonicalize().unwrap();
+    // The runner holds the dunce form (`C:\\...`); `std::fs::canonicalize` adds
+    // Windows' verbatim prefix, so the probe would never see the path it expects.
+    let state = polyclave_os::canonical_real_path(&temp.path().join("state")).unwrap();
     let runner = TurnRunner::new(
         manager.clone(),
         &state,
