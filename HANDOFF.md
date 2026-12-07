@@ -523,3 +523,14 @@ Tests: `cargo test --locked -p polyclave-adapters` **40 passed, 0 failed**; the 
 Issues: the scratch state under `/tmp/agy-smoke` needed a git identity in its mirror before `commit_and_stage` could work (a scratch-state artefact, not a product defect); the daemon on 4417 is stopped.
 
 Privacy scan: `privacy-scan: clean`.
+
+### Merge review — agy-loopback (merge reviewer, 2026-12-07)
+
+Merged into `main` by rebase, keeping the lead's commits; `dot/agy-loopback` deleted. The HANDOFF conflict with hub-home-migrate's verdict was resolved by keeping both sections.
+- The diff removes only the `Vendor::Agy` wildcard outbound rule. Bind and inbound on `localhost:*` stay. CI was green on `a5d55f7`, and `fab1ae5` changed docs only. After the rebase: fmt clean and the polyclave-adapters tests passed (41 in `worker.rs`).
+- Hand check on this machine. I took the agy profile rendered from the real state directory, removed the wildcard rule exactly as the code now does, and probed under `sandbox-exec`:
+  - refused (EPERM): the DeepSeek Harness inspector on 9230, postgres on 5432, Discord on 6463, and the process's own listener on a port outside the dev window (8799);
+  - allowed: the MCP and daemon port 4310, its own listener inside the dev window, and outbound 80 and 443;
+  - outbound 8080 refused.
+- Earlier the same evening, `agy acp` 1.5.25 under a profile denying all outbound loopback completed initialize, session/new and a real prompt. The lead's real Worker Run `r3495483a` covered file edit, shell and `commit_and_stage` under the narrowed profile.
+- Remember: re-run the agy smoke check after each major agy upgrade.
