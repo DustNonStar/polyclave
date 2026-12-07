@@ -25,7 +25,7 @@
 - [ ] **Step 3: failing test.** A `needs_review` Run keeps its `target/`; a `done` Run keeps it at completion even when no gate exists yet, and a gate opened afterwards can still revise (build) from it; the worktree is swept only when the gate reaches `Merged` or `Failed`.
 - [ ] **Step 4:** on daemon startup, sweep worktrees whose Run is `failed` or `interrupted`, or whose gate is already `Merged` or `Failed` — never a `done` Run whose gate is still open and never one with no gate at all. Test: a `failed` Run and a merged-gate `done` Run are cleaned at boot; a `needs_review` one and a `done` one with an open gate are not.
 - [ ] **Step 5:** commit `feat(daemon): a finished run leaves no build output`.
-- **Files for Tasks 1 and 1b:** the runner (`crates/polyclave-core`), the gate finalization path — `crates/polyclave-hub/src/scm_observer.rs:359-365` marks a gate `Merged` inside `ScmObserver::poll_once`, and `:390-402` finalizes an automatic merge — the daemon start-up and routes (`bins/polyclaved`), and their tests. Nothing else.
+- **Files for Tasks 1 and 1b:** the runner and run state (`crates/polyclave-core`), and the two places a gate closes — `crates/polyclave-hub/src/scm_observer.rs:359-365` marks a gate `Merged` inside `ScmObserver::poll_once` (`:390-402` finalizes an automatic merge), while a gate reaches `Failed` in `crates/polyclave-hub/src/pr_gate.rs` (`scm_observer.rs:252-253` skips an already-`Failed` gate and never sets it) — plus the daemon start-up and routes (`bins/polyclaved`) and their tests. Nothing else.
 
 ### Task 1b: a done Run whose result is final without a gate (merge review finding)
 
