@@ -1,0 +1,34 @@
+# Polyclave v5 — run-cleanup: a finished Run leaves no build output, and a full disk stops dispatch
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task.
+
+**Goal:** the state volume filled to 6.8 GB free of 926 GB because `worktrees/` held 567 GB — 336 Run worktrees, never cleaned, each with its own Cargo `target/` of 6–8 GB. This job makes a finished Run cost what its sources cost, and makes a nearly full disk refuse new Runs instead of failing them halfway.
+
+**Design decision (the merge reviewer, 2026-12-06):** clean up **after each Run**, not one shared `CARGO_TARGET_DIR`. Runs that execute at the same time would block on the shared target lock, so a shared directory trades disk for contention.
+
+## Global Constraints
+
+- One commit per Task, with the tests it names. No new dependency.
+- **Never follow a symlink**; delete only inside that Run's own worktree; never touch `.git`, sources, commits or handcheck files.
+- A Run that may still be revised (`needs_review`, or a gate waiting for a revise round) keeps its output until it is final.
+- Timing in tests from events, never sleeps.
+- **Acceptance through the real path:** a fake Run through `spawn_supervised` that builds a fake `target/` in its worktree.
+
+## Task 1: clean up a finished Run's build output
+
+- [ ] **Step 1: failing test.** A Run through `spawn_supervised` whose Worker creates `target/debug/x` (and `node_modules/`, and any `dist/` the work list names) inside its worktree: when the Run reaches `done`, `target/` and `node_modules/` are gone and every source file, `.git` and the commit are still there, and the bytes freed are logged once.
+- [ ] **Step 2:** implement the sweep for the final states `done`, `failed`, `cancelled`, `superseded`. Delete with `symlink_metadata` checks so a symlink inside the worktree is unlinked, never followed. Nothing outside `worktrees/<run>-<attempt>/`.
+- [ ] **Step 3: failing test.** A Run in `needs_review` keeps its `target/` after the sweep, and a subsequent revise round can still build.
+- [ ] **Step 4:** on daemon startup, run the same sweep over worktrees whose Run is already final, so a crash leaves nothing behind. Test: a state directory with a final Run whose `target/` survives a restart is cleaned at boot.
+- [ ] **Step 5:** commit `feat(daemon): a finished run leaves no build output`.
+
+## Task 2: a full disk refuses a dispatch
+
+- [ ] **Step 1: failing test.** With free space stubbed below the threshold, `POST /api/runs` is refused with a clear error naming the threshold and the free space, and a host notice is posted to the lead session. Above the threshold the dispatch proceeds.
+- [ ] **Step 2:** the threshold defaults to 20 GB, configurable through the settings the daemon already reads; one definition, traced like lesson 45 requires.
+- [ ] **Step 3:** commit `feat(daemon): refuse a dispatch when the disk is nearly full`.
+
+## Verification
+
+- `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`.
+- Report the freed bytes on this machine after the first real Run under the new code, and the free space before and after.
