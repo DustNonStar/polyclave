@@ -8527,3 +8527,132 @@ async fn detect_sandbox_denial_ignores_ordinary_permission_errors_and_labels_san
     assert!(!gate.host_checks[0].passed);
     assert!(!gate.host_checks[0].skipped);
 }
+
+#[tokio::test]
+async fn base_prerequisite_lookup_errors_fail_closed_while_missing_path_at_valid_base_skips() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main", "--template="]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("README.md"), "no cargo or ui\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "valid base without prereqs"]);
+    let valid_base = git(&repo, &["rev-parse", "HEAD"]);
+
+    let runner = RealHostCheckRunner::ci_aligned();
+    let by_cmd: std::collections::HashMap<String, HostCheckCommand> = runner
+        .commands_for_range(&[])
+        .into_iter()
+        .map(|c| (c.display_command(), c))
+        .collect();
+    let fmt_cmd = &by_cmd["cargo fmt --all -- --check"];
+
+    // 1. Missing path at a valid base commit skips as before.
+    assert_eq!(
+        runner.check_disposition(&repo, &valid_base, fmt_cmd),
+        HostCheckDisposition::Skip("skipped: no Cargo.toml at repository root".to_owned())
+    );
+
+    // 2. Missing base commit object fails closed with verification error.
+    let missing_base = "0000000000000000000000000000000000000000";
+    assert_eq!(
+        runner.check_disposition(&repo, missing_base, fmt_cmd),
+        HostCheckDisposition::Fail {
+            output: "could not verify prerequisite at base: Cargo.toml".to_owned(),
+        }
+    );
+
+    // 3. Empty base_sha and non-git worktree also fail closed.
+    assert_eq!(
+        runner.check_disposition(&repo, "", fmt_cmd),
+        HostCheckDisposition::Fail {
+            output: "could not verify prerequisite at base: Cargo.toml".to_owned(),
+        }
+    );
+    let non_git = dir.path().join("not-a-git-repo");
+    std::fs::create_dir_all(&non_git).unwrap();
+    assert_eq!(
+        runner.check_disposition(&non_git, &valid_base, fmt_cmd),
+        HostCheckDisposition::Fail {
+            output: "could not verify prerequisite at base: Cargo.toml".to_owned(),
+        }
+    );
+
+    // 4. Through execute_admitted_pr_gate: a base lookup error records a failed check and keeps
+    // the gate in AwaitingChecks.
+    struct UnverifiableBaseRunner {
+        inner: RealHostCheckRunner,
+        bad_base: String,
+    }
+    impl HostCheckRunner for UnverifiableBaseRunner {
+        fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand> {
+            self.inner.commands_for_range(touched_files)
+        }
+        fn check_disposition(
+            &self,
+            worktree_path: &Path,
+            _base_sha: &str,
+            cmd: &HostCheckCommand,
+        ) -> HostCheckDisposition {
+            self.inner.check_disposition(worktree_path, &self.bad_base, cmd)
+        }
+        fn sandbox_available(&self) -> bool {
+            true
+        }
+        fn run_check<'a>(
+            &'a self,
+            worktree_path: &'a Path,
+            base_sha: &'a str,
+            head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            self.inner.run_check(worktree_path, base_sha, head_sha, cmd)
+        }
+    }
+
+    let fix = setup_job_branch_scratch("lead/missing-base-check");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(Arc::new(UnverifiableBaseRunner {
+            inner: RealHostCheckRunner::ci_aligned(),
+            bad_base: missing_base.to_owned(),
+        })),
+    };
+    let req = job_branch_request(
+        &fix,
+        "lead/missing-base-check",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingChecks);
+    assert_eq!(
+        gate.status_detail.as_deref(),
+        Some("host check failed: cargo fmt --all -- --check")
+    );
+    assert_eq!(gate.host_checks.len(), 1);
+    assert!(!gate.host_checks[0].passed);
+    assert!(!gate.host_checks[0].skipped);
+    assert_eq!(
+        gate.host_checks[0].output,
+        "could not verify prerequisite at base: Cargo.toml"
+    );
+}

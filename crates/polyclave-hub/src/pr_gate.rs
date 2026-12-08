@@ -815,19 +815,42 @@ fn is_ci_only_host_check(cmd: &HostCheckCommand) -> bool {
             && cmd.args == ["run", "test:browser"])
 }
 
-fn git_object_exists_at_commit(worktree_path: &Path, base_sha: &str, rel_path: &str) -> bool {
-    if base_sha.trim().is_empty() {
-        return false;
+fn git_object_exists_at_commit(
+    worktree_path: &Path,
+    base_sha: &str,
+    rel_path: &str,
+) -> std::result::Result<bool, ()> {
+    let base = base_sha.trim();
+    if base.is_empty() || base.starts_with('-') {
+        return Err(());
     }
     let Ok(git) = resolve_cli_binary(Path::new("git")) else {
-        return false;
+        return Err(());
     };
-    clean_git(&git, worktree_path)
-        .args(["cat-file", "-e", &format!("{base_sha}:{rel_path}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let commit_check = clean_git(&git, worktree_path)
+        .args(["cat-file", "-e", "--", &format!("{base}^{{commit}}")])
+        .output()
+        .map_err(|_| ())?;
+    if !commit_check.status.success() {
+        return Err(());
+    }
+    let obj_check = clean_git(&git, worktree_path)
+        .args(["cat-file", "-e", "--", &format!("{base}:{rel_path}")])
+        .output()
+        .map_err(|_| ())?;
+    if obj_check.status.success() {
+        return Ok(true);
+    }
+    let stderr_lower = String::from_utf8_lossy(&obj_check.stderr).to_ascii_lowercase();
+    let is_missing_path = obj_check.status.code() == Some(1)
+        || (obj_check.status.code() == Some(128)
+            && (stderr_lower.contains("does not exist")
+                || stderr_lower.contains("not a valid object name")));
+    if is_missing_path {
+        Ok(false)
+    } else {
+        Err(())
+    }
 }
 
 fn ci_aligned_prerequisites(cmd: &HostCheckCommand) -> &'static [(&'static str, &'static str)] {
@@ -877,12 +900,20 @@ fn ci_aligned_check_disposition(
     let mut first_missing: Option<&'static str> = None;
     for &(rel_path, skip_reason) in ci_aligned_prerequisites(cmd) {
         if !worktree_path.join(rel_path).is_file() {
-            if base_sha
-                .is_some_and(|base| git_object_exists_at_commit(worktree_path, base, rel_path))
-            {
-                return HostCheckDisposition::Fail {
-                    output: format!("prerequisite removed by this branch: {rel_path}"),
-                };
+            if let Some(base) = base_sha {
+                match git_object_exists_at_commit(worktree_path, base, rel_path) {
+                    Ok(true) => {
+                        return HostCheckDisposition::Fail {
+                            output: format!("prerequisite removed by this branch: {rel_path}"),
+                        };
+                    }
+                    Ok(false) => {}
+                    Err(()) => {
+                        return HostCheckDisposition::Fail {
+                            output: format!("could not verify prerequisite at base: {rel_path}"),
+                        };
+                    }
+                }
             }
             if first_missing.is_none() {
                 first_missing = Some(skip_reason);
