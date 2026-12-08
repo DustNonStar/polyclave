@@ -201,16 +201,51 @@ fn has_mcp_prefix(name: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case("mcp_"))
 }
 
+fn split_title_token(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let end = s.find([' ', '\t', ':']).unwrap_or(s.len());
+    (end > 0).then(|| (&s[..end], &s[end..]))
+}
+
+/// The tool name in the `MCP Tool <name>` title form `agy` 1.5.26 uses for host
+/// MCP tool calls. `Some("")` when the title has that form but names nothing;
+/// the caller rejects an empty or malformed name like any other candidate.
+fn title_mcp_tool_name(title: &str) -> Option<&str> {
+    let (first, rest) = split_title_token(title)?;
+    if !first.eq_ignore_ascii_case("mcp") {
+        return None;
+    }
+    let (second, rest) = split_title_token(rest)?;
+    if !second.eq_ignore_ascii_case("tool") {
+        return None;
+    }
+    Some(rest.trim().trim_start_matches(':').trim())
+}
+
 /// Checks whether a `session/request_permission` payload unambiguously identifies
 /// a tool belonging to the `host` MCP server. Fails closed on missing,
-/// conflicting, or ambiguous payloads, or when `toolCall.kind != "other"`.
+/// conflicting, or ambiguous payloads.
+///
+/// The tool call is identified by the request's MCP server identity, whatever
+/// `toolCall.kind` is: `other` is the historical ACP shape, and `agy` 1.5.26
+/// reports host MCP tool calls as `execute`. Every server-name candidate that is
+/// present must say `host`, the tool-name candidates (including the
+/// `MCP Tool <name>` title form) must agree on one host tool, and the earlier
+/// title-token check still applies. For `kind: "execute"` the payload must also
+/// name the `host` server explicitly (a bare `mcp_host_` tool name is not
+/// enough) and must name that tool, so a built-in shell or edit tool with no
+/// MCP identity stays cancelled.
 pub fn is_host_mcp_tool_call(params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
         return false;
     };
-    if tool_call.get("kind").and_then(Value::as_str) != Some("other") {
+    let Some(kind) = tool_call.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(kind, "other" | "execute") {
         return false;
     }
+    let is_execute = kind == "execute";
     let Some(tc_meta) = optional_object(tool_call.get("_meta")) else {
         return false;
     };
@@ -260,9 +295,18 @@ pub fn is_host_mcp_tool_call(params: &Value) -> bool {
         }
     }
 
+    // `agy` 1.5.26 titles a host MCP tool call `MCP Tool <name>`; that title is
+    // as authoritative as a `toolName` field and must agree with it.
+    let title_mcp_name = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .and_then(title_mcp_tool_name)
+        .map(Value::from);
+
     let tool_name_candidates = [
         tool_call.get("toolName"),
         tool_call.get("name"),
+        title_mcp_name.as_ref(),
         tc_meta.and_then(|m| m.get("toolName")),
         tc_meta.and_then(|m| m.get("name")),
         tc_claude_code.and_then(|m| m.get("toolName")),
@@ -308,6 +352,12 @@ pub fn is_host_mcp_tool_call(params: &Value) -> bool {
     }
 
     if !(saw_host_server || saw_host_prefixed_tool) {
+        return false;
+    }
+
+    if is_execute && (!saw_host_server || canonical_tool.is_none()) {
+        // `execute` is also the kind of `agy`'s built-in shell tool, so for it a
+        // prefixed tool name alone is not evidence of the host MCP server.
         return false;
     }
 

@@ -728,6 +728,98 @@ fn permission_policies_enforce_host_tools_only_and_deny_all() {
     }
 }
 
+/// The `session/request_permission` payload `agy` 1.5.26 sends for a host MCP
+/// tool call: `kind: "execute"`, the `host` server named in the request's MCP
+/// metadata, and an `MCP Tool <name>` title.
+///
+/// Derived, confirm against a real agy 1.5.26 capture on the host.
+fn agy_1526_host_mcp_permission_payload() -> serde_json::Value {
+    json!({
+        "sessionId": "s-agy-1526",
+        "options": [
+            {"kind": "reject_once", "optionId": "reject-1"},
+            {"kind": "allow_once", "optionId": "allow-1"}
+        ],
+        "toolCall": {
+            "toolCallId": "tc-agy-1526",
+            "kind": "execute",
+            "title": "MCP Tool list_branches",
+            "status": "pending",
+            "_meta": {"mcp": {"server": "host"}}
+        }
+    })
+}
+
+#[test]
+fn agy_1526_execute_kind_host_mcp_call_is_allowed_and_impostors_are_cancelled() {
+    let fixture = agy_1526_host_mcp_permission_payload();
+    assert!(is_host_mcp_tool_call(&fixture), "{fixture}");
+    assert_eq!(
+        permission_answer_with_policy(&fixture, PermissionPolicy::HostToolsOnly),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
+    );
+    assert_eq!(
+        permission_answer_with_policy(&fixture, PermissionPolicy::DenyAll),
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+
+    let mut other_server = agy_1526_host_mcp_permission_payload();
+    other_server["toolCall"]["_meta"]["mcp"]["server"] = json!("other");
+
+    let mut missing_server_identity = agy_1526_host_mcp_permission_payload();
+    missing_server_identity["toolCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("_meta");
+
+    // agy's built-in shell tool also reports kind "execute".
+    let builtin_shell = json!({
+        "sessionId": "s-agy-1526",
+        "options": [
+            {"kind": "reject_once", "optionId": "reject-1"},
+            {"kind": "allow_once", "optionId": "allow-1"}
+        ],
+        "toolCall": {
+            "toolCallId": "tc-agy-1526-shell",
+            "kind": "execute",
+            "title": "run_command",
+            "status": "pending",
+            "rawInput": {"command": "true"}
+        }
+    });
+
+    let mut conflicting_servers = agy_1526_host_mcp_permission_payload();
+    conflicting_servers["toolCall"]["serverName"] = json!("other");
+
+    // A host server with a title that names no tool, or a title that disagrees
+    // with the tool name field, is ambiguous and stays cancelled.
+    let mut unnamed_title = agy_1526_host_mcp_permission_payload();
+    unnamed_title["toolCall"]["title"] = json!("MCP Tool");
+    let mut conflicting_tool_names = agy_1526_host_mcp_permission_payload();
+    conflicting_tool_names["toolCall"]["toolName"] = json!("delete_repo");
+
+    for payload in [
+        &other_server,
+        &missing_server_identity,
+        &builtin_shell,
+        &conflicting_servers,
+        &unnamed_title,
+        &conflicting_tool_names,
+    ] {
+        assert!(!is_host_mcp_tool_call(payload), "{payload}");
+        assert_eq!(
+            permission_answer_with_policy(payload, PermissionPolicy::HostToolsOnly),
+            json!({"outcome": {"outcome": "cancelled"}}),
+            "{payload}"
+        );
+        assert_eq!(
+            permission_answer_with_policy(payload, PermissionPolicy::Worker),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}}),
+            "{payload}"
+        );
+    }
+}
+
 #[test]
 fn step_update_done_text_fallback_parses_without_duplicating_deltas() {
     let done_only_text = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":3,"state":"DONE","step_type":"agent_response","text":"final answer"}}"#;
