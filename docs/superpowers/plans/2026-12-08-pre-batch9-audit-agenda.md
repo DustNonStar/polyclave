@@ -1,0 +1,45 @@
+# Pre-Batch-9 audit agenda
+
+- **Owner:** the user runs the full project audit (roadmap row 9 entry condition), and the merge reviewer prepares this list.
+- **Written:** 2026-12-08, from the gate-cleanup job.
+
+## Why this list exists
+
+The project's goal is for the lead and its AIs to run development without the user's constant attention. During gate-cleanup, the merge reviewer had to step in about 18 times in roughly 45 minutes. Only 3 of those touchpoints were real user decisions: the Worker model, the codex service tier and its cut-off date. Every other touchpoint shows a gap that a finished product must close; otherwise the user would have to relay messages just as the reviewer does today.
+
+## A. The lead lacks a tool or a right
+
+1. **Full tests.** Job-branch host checks run a reduced sandboxed set. `cargo test` and `npm run test:browser` are recorded as "left to the host gate and CI", but nothing runs them automatically. The host should run the full suite itself, outside the Worker sandbox or in a profile that allows loopback, and record the result in the gate.
+2. **GitHub for job branches.** Job-branch gates are local-only: there is no push, no CI trigger and no reading of CI results. Today the reviewer pushes and watches CI by hand.
+3. **Dispatch bases.** `dispatch_task` needs a local `base_branch`. A head that exists only on GitHub or in the mirror cannot be dispatched on. Commits staged by a `needs_review` Run are not reachable by the next Worker, so partial work is lost.
+4. **Ticket budgets.** The lead cannot extend a Ticket, so gate-cleanup needed three follow-up Tickets, each approved by hand. Options:
+   - a per-job total cap set by the user, inside which the lead extends;
+   - automatic renewal up to that cap.
+5. **Merge and cleanup.** Merging into main, the HANDOFF verdict and branch deletion all depend on the merge reviewer. The target is one user click at `awaiting_human_approval`, or a policy-based auto-merge, with the verdict written by the host.
+6. **Resolving Runs.** Resolving superseded or accepted Runs is manual. The host could resolve a Run as superseded when a later Run on the same Ticket and task lands.
+
+## B. Rules that stop Workers too often
+
+7. **Detail items.** Detail items go to the merge reviewer (AGENTS.md). Proposal: the lead decides detail items itself, the job's review Run checks each decision, and only `direction` items go to the user.
+8. **Existing tests.** "Never change an existing test" stopped codex five times in gate-cleanup, even though the tests were new in the same job and encoded the bug. Proposal: a Worker may change a test when the commit body names the test and gives the reason, and the review Run checks that no test was weakened.
+9. **When to stop.** Worker instructions should say: stop only when an existing assertion conflicts with the rule and no permission covers it; for any other ambiguity, take the safer reading, note it in the report and continue. One stop came from "no fetch/push" being read as applying to test fixtures.
+10. **"Complete" in reports.** Workers mark Runs incomplete when only host checks and the review remain. Define complete as: the code and the in-sandbox checks are done. The host checks belong to the host.
+
+## C. Relay and timing
+
+11. **Crossing messages.** Messages crossed three times between the lead and the reviewer, and one Run was spent on a superseded instruction. Removing the human relay (A and B) removes most of this. Until then, the lead could let a dispatch wait briefly for a reply to an open question.
+
+## D. Carried-over technical items
+
+12. Per-Run gates still push before review. Job-branch gates review first.
+13. Redesign of `detect_sandbox_denial`.
+14. Move the sandbox probe from `polyclave-store` to `polyclave-os`. This needs a store→os dependency and moving the tests.
+15. Ticket design:
+    - one Ticket per user message;
+    - the cap of 9 is tight.
+16. gate-cleanup review findings that were not fixed in the job:
+    - the mirror preflight runs up to three times;
+    - `git cherry` ignores merge commits;
+    - the one-time cleanup is never retried after errors.
+
+    Check which of them the fix round closed.
