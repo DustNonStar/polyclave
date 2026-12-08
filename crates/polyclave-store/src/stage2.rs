@@ -256,8 +256,10 @@ use serde_json::Value;
 pub fn host_check_sandbox_available() -> bool {
     #[cfg(target_os = "macos")]
     {
-        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *PROBE.get_or_init(|| probe_sandbox_exec(std::path::Path::new("/usr/bin/sandbox-exec")))
+        static PROBE: CachedSandboxProbe = CachedSandboxProbe::new();
+        PROBE.get_or_probe(|| {
+            probe_sandbox_exec_outcome(std::path::Path::new("/usr/bin/sandbox-exec"))
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -266,15 +268,60 @@ pub fn host_check_sandbox_available() -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn probe_sandbox_exec(sandbox_exec: &std::path::Path) -> bool {
+struct CachedSandboxProbe {
+    cached: std::sync::OnceLock<bool>,
+    init_lock: std::sync::Mutex<()>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl CachedSandboxProbe {
+    const fn new() -> Self {
+        Self {
+            cached: std::sync::OnceLock::new(),
+            init_lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn get_or_probe(&self, probe: impl FnOnce() -> Option<bool>) -> bool {
+        if let Some(&available) = self.cached.get() {
+            return available;
+        }
+        let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&available) = self.cached.get() {
+            return available;
+        }
+        match probe() {
+            Some(definitive) => {
+                let _ = self.cached.set(definitive);
+                definitive
+            }
+            None => false,
+        }
+    }
+}
+
+/// Returns `Some(true)` when `sandbox_exec` exits 0, `Some(false)` for a
+/// definitive failure (non-zero exit or `NotFound`), and `None` for a transient
+/// spawn error that should not be cached.
+#[cfg(any(target_os = "macos", test))]
+fn probe_sandbox_exec_outcome(sandbox_exec: &std::path::Path) -> Option<bool> {
     use std::process::{Command, Stdio};
-    Command::new(sandbox_exec)
+    match Command::new(sandbox_exec)
         .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+    {
+        Ok(status) => Some(status.success()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+fn probe_sandbox_exec(sandbox_exec: &std::path::Path) -> bool {
+    probe_sandbox_exec_outcome(sandbox_exec).unwrap_or(false)
 }
 
 /// Additive, idempotent Stage 2 schema.
@@ -2452,5 +2499,80 @@ mod tests {
                 .unwrap(),
             vec!["legacy-check".to_owned()]
         );
+    }
+
+    #[test]
+    fn transient_sandbox_probe_failure_is_not_cached_while_definitive_results_are() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("probe-seq.sqlite")).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_str().unwrap();
+
+        // Injectable sequence: transient error (None) then success (Some(true)).
+        let cache = CachedSandboxProbe::new();
+        let calls = AtomicUsize::new(0);
+        let outcomes = [None, Some(true)];
+        let next_probe = || {
+            let idx = calls.fetch_add(1, Ordering::SeqCst);
+            outcomes[idx]
+        };
+
+        assert!(!store
+            .job_branch_host_checks_enabled_with_probe(repo_str, || cache.get_or_probe(next_probe))
+            .unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second call re-probes because the transient error was not cached, then caches true.
+        assert!(store
+            .job_branch_host_checks_enabled_with_probe(repo_str, || cache.get_or_probe(next_probe))
+            .unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent call uses the cached definitive result without re-probing.
+        assert!(store
+            .job_branch_host_checks_enabled_with_probe(repo_str, || cache.get_or_probe(next_probe))
+            .unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A definitive false result (e.g. NotFound or non-zero exit) IS cached.
+        let fail_cache = CachedSandboxProbe::new();
+        let fail_calls = AtomicUsize::new(0);
+        let fail_outcomes = [Some(false), Some(true)];
+        assert!(!fail_cache.get_or_probe(|| {
+            let idx = fail_calls.fetch_add(1, Ordering::SeqCst);
+            fail_outcomes[idx]
+        }));
+        assert!(!fail_cache.get_or_probe(|| {
+            let idx = fail_calls.fetch_add(1, Ordering::SeqCst);
+            fail_outcomes[idx]
+        }));
+        assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+
+        // Outcome classification: NotFound and non-zero exit are definitive Some(false);
+        // non-NotFound spawn errors (e.g. PermissionDenied on a non-executable directory) are None.
+        assert_eq!(
+            probe_sandbox_exec_outcome(&dir.path().join("no-such-sandbox-exec")),
+            Some(false)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unexec_dir = dir.path().join("not-executable");
+            std::fs::create_dir_all(&unexec_dir).unwrap();
+            assert_eq!(probe_sandbox_exec_outcome(&unexec_dir), None);
+
+            let fail_bin = dir.path().join("fail-sandbox");
+            std::fs::write(&fail_bin, "#!/bin/sh\nexit 71\n").unwrap();
+            std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(probe_sandbox_exec_outcome(&fail_bin), Some(false));
+
+            let ok_bin = dir.path().join("ok-sandbox");
+            std::fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(probe_sandbox_exec_outcome(&ok_bin), Some(true));
+        }
     }
 }
