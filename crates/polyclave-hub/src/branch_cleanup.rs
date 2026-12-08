@@ -53,6 +53,8 @@ pub struct BranchCleanupReport {
     pub deleted: Vec<DeletedRefEntry>,
     pub kept: Vec<KeptRefEntry>,
     pub errors: Vec<CleanupErrorEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirror_bases_pruned: bool,
 }
@@ -123,6 +125,11 @@ fn status_slug(status: RunStatus) -> &'static str {
 }
 
 fn run_git(git: &Path, dir: &Path, args: &[&str]) -> std::result::Result<Output, String> {
+    #[cfg(test)]
+    {
+        let mut counts = git_spawn_counts().lock().unwrap();
+        *counts.entry(dir.to_path_buf()).or_default() += 1;
+    }
     let mut cmd = clean_git(git, dir);
     cmd.env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -130,6 +137,13 @@ fn run_git(git: &Path, dir: &Path, args: &[&str]) -> std::result::Result<Output,
         .args(args);
     cmd.output()
         .map_err(|err| format!("git {} failed to execute: {err}", args.join(" ")))
+}
+
+#[cfg(test)]
+fn git_spawn_counts() -> &'static std::sync::Mutex<HashMap<PathBuf, usize>> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, usize>>> =
+        std::sync::OnceLock::new();
+    COUNTS.get_or_init(Default::default)
 }
 
 fn checked_out_branches(git: &Path, repo: &Path) -> std::result::Result<HashSet<String>, String> {
@@ -230,6 +244,7 @@ fn safe_delete_ref(
     Ok(())
 }
 
+// git cherry ignores merge commits; Run branches are linear, so a merge-only tip counts as merged.
 fn cherry_status(
     git: &Path,
     repo: &Path,
@@ -563,6 +578,7 @@ fn cleanup_local_mirror_refs(
     if !mirror.is_dir() {
         return;
     }
+    // Repeating this preflight is intentional and safe.
     if let Err(reason) = local_mirror_preflight(git, repo, mirror, run) {
         if !reason.starts_with("unmerged (") {
             report.errors.push(CleanupErrorEntry {
@@ -753,6 +769,16 @@ pub(crate) async fn record_unconfirmed_github_merge(
     let store = store.clone();
     let gate = gate.clone();
     if let Err(err) = tokio::task::spawn_blocking(move || {
+        match store.merge_branch_cleanup_report(&gate.id) {
+            Ok(Some(report))
+                if report.get("unconfirmed_reason").and_then(|v| v.as_str())
+                    == Some(reason.as_str()) =>
+            {
+                return
+            }
+            Err(err) => eprintln!("branch cleanup report lookup failed for {}: {err}", gate.id),
+            _ => {}
+        }
         keep_after_unconfirmed_github_merge(&store, &gate, &reason);
     })
     .await
@@ -766,7 +792,10 @@ fn cleanup_after_merge_observation(
     gate: &PrGateDto,
     keep_reason: Option<&str>,
 ) -> BranchCleanupReport {
-    let mut report = BranchCleanupReport::default();
+    let mut report = BranchCleanupReport {
+        unconfirmed_reason: keep_reason.map(str::to_owned),
+        ..BranchCleanupReport::default()
+    };
     if keep_reason.is_none() && gate.status != PrGateStatus::Merged {
         return report;
     }
@@ -1459,12 +1488,6 @@ pub fn run_one_time_cleanup_for_project(
         // Prune only refs/bases/<runId> whose polyclave/<runId> and agent/<runId>/a<n>
         // are already absent and whose Run is failed/interrupted/done-and-deleted
         // per the recorded report.
-        let c1_deleted_run_ids: HashSet<String> = existing
-            .deleted
-            .iter()
-            .filter(|e| e.repo_kind == "project")
-            .filter_map(|e| e.run_id.as_deref().map(str::to_owned))
-            .collect();
         let mut backfill = BranchCleanupReport {
             mirror_bases_pruned: true,
             ..BranchCleanupReport::default()
@@ -1476,7 +1499,7 @@ pub fn run_one_time_cleanup_for_project(
             &checked_out,
             &polyclave_refs,
             &mut runs_map,
-            Some(&c1_deleted_run_ids),
+            true,
             &mut backfill,
         );
         existing.deleted.extend(backfill.deleted.iter().cloned());
@@ -1484,6 +1507,9 @@ pub fn run_one_time_cleanup_for_project(
         existing.errors.extend(backfill.errors.iter().cloned());
         existing.mirror_bases_pruned = true;
         log_report(&format!("one-time refs/bases {repo_str}"), &backfill);
+        if !backfill.errors.is_empty() && backfill.deleted.is_empty() {
+            return Some(backfill);
+        }
         return match serde_json::to_value(&existing) {
             Ok(value) => match store.record_project_mirror_bases_cleanup(&repo_str, &value) {
                 Ok(true) => Some(backfill),
@@ -1714,11 +1740,14 @@ pub fn run_one_time_cleanup_for_project(
         &checked_out,
         &polyclave_refs,
         &mut runs_map,
-        None,
+        false,
         &mut report,
     );
 
     log_report(&format!("one-time {repo_str}"), &report);
+    if !report.errors.is_empty() && report.deleted.is_empty() {
+        return Some(report);
+    }
     match serde_json::to_value(&report) {
         Ok(value) => match store.record_project_branch_cleanup(&repo_str, &value) {
             Ok(true) => Some(report),
@@ -1743,7 +1772,7 @@ fn prune_absent_run_mirror_bases(
     project_checked_out: &HashSet<String>,
     polyclave_refs: &BTreeMap<String, String>,
     runs_map: &mut HashMap<String, RunCleanupInfo>,
-    c1_deleted_run_ids: Option<&HashSet<String>>,
+    backfill: bool,
     report: &mut BranchCleanupReport,
 ) {
     let mut mirrors = Vec::new();
@@ -1810,7 +1839,7 @@ fn prune_absent_run_mirror_bases(
                 continue;
             };
             let poly_ref = format!("refs/heads/polyclave/{run_id}");
-            if c1_deleted_run_ids.is_none() && polyclave_refs.contains_key(&poly_ref) {
+            if !backfill && polyclave_refs.contains_key(&poly_ref) {
                 // Already handled by the polyclave_refs loop in a fresh one-time run.
                 continue;
             }
@@ -1910,31 +1939,28 @@ fn prune_absent_run_mirror_bases(
                 });
                 continue;
             }
-            let delete_reason = Some("run has no project branch or mirror attempt refs");
-            if let Some(reason) = delete_reason {
-                match safe_delete_ref(git, &mirror, &base_ref, &tip_sha, &mirror_checked_out) {
-                    Ok(()) => report.deleted.push(DeletedRefEntry {
+            match safe_delete_ref(git, &mirror, &base_ref, &tip_sha, &mirror_checked_out) {
+                Ok(()) => report.deleted.push(DeletedRefEntry {
+                    repo_kind: "mirror".to_owned(),
+                    run_id: Some(run_id.to_owned()),
+                    ref_name: base_ref,
+                    old_sha: tip_sha,
+                    reason: "run has no project branch or mirror attempt refs".to_owned(),
+                }),
+                Err(detail) => {
+                    report.errors.push(CleanupErrorEntry {
+                        repo_kind: "mirror".to_owned(),
+                        run_id: Some(run_id.to_owned()),
+                        ref_name: Some(base_ref.clone()),
+                        detail,
+                    });
+                    report.kept.push(KeptRefEntry {
                         repo_kind: "mirror".to_owned(),
                         run_id: Some(run_id.to_owned()),
                         ref_name: base_ref,
-                        old_sha: tip_sha,
-                        reason: reason.to_owned(),
-                    }),
-                    Err(detail) => {
-                        report.errors.push(CleanupErrorEntry {
-                            repo_kind: "mirror".to_owned(),
-                            run_id: Some(run_id.to_owned()),
-                            ref_name: Some(base_ref.clone()),
-                            detail,
-                        });
-                        report.kept.push(KeptRefEntry {
-                            repo_kind: "mirror".to_owned(),
-                            run_id: Some(run_id.to_owned()),
-                            ref_name: base_ref,
-                            tip_sha: Some(tip_sha),
-                            reason: "delete failed".to_owned(),
-                        });
-                    }
+                        tip_sha: Some(tip_sha),
+                        reason: "delete failed".to_owned(),
+                    });
                 }
             }
         }
@@ -1944,6 +1970,124 @@ fn prune_absent_run_mirror_bases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_only_cleanup_retries_and_clean_project_is_recorded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, _, base) = init_scratch_repo(&root, "retry-project");
+        let bad_mirror = root.join("not-a-repository");
+        std::fs::create_dir(&bad_mirror).unwrap();
+        std::fs::write(bad_mirror.join(".git"), "gitdir: missing\n").unwrap();
+        let store = Store::open(root.join("retry.sqlite")).unwrap();
+        seed_run(
+            &store,
+            "retry-ticket",
+            "retry-run",
+            &repo,
+            &bad_mirror,
+            &base,
+            None,
+            "failed",
+        );
+        for _ in 0..2 {
+            let report = run_one_time_cleanup_for_project(&store, &repo).unwrap();
+            assert!(!report.errors.is_empty());
+            assert!(report.deleted.is_empty());
+            assert!(store
+                .project_branch_cleanup_report(repo.to_str().unwrap())
+                .unwrap()
+                .is_none());
+        }
+        let (clean, _, _) = init_scratch_repo(&root, "clean-project");
+        assert!(run_one_time_cleanup_for_project(&store, &clean).is_some());
+        assert!(store
+            .project_branch_cleanup_report(clean.to_str().unwrap())
+            .unwrap()
+            .is_some());
+        assert!(run_one_time_cleanup_for_project(&store, &clean).is_none());
+    }
+
+    #[tokio::test]
+    async fn unchanged_unconfirmed_reason_preserves_report_and_changed_reason_updates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, mirror, base) = init_scratch_repo(&root, "observer-project");
+        let run = "observer-run";
+        git(&repo, &["branch", &format!("polyclave/{run}"), &base]);
+        let store = Store::open(root.join("observer.sqlite")).unwrap();
+        seed_run(
+            &store,
+            "observer-ticket",
+            run,
+            &repo,
+            &mirror,
+            &base,
+            None,
+            "done",
+        );
+        let gate = store
+            .create_pr_gate_with_policy(
+                polyclave_store::NewPrGate {
+                    run_id: run.into(),
+                    repo_slug: "org/repo".into(),
+                    branch: format!("polyclave/{run}"),
+                    base_sha: base.clone(),
+                    head_sha: base.clone(),
+                    touched_paths: vec![],
+                },
+                None,
+                Some(ScmPolicy::DesignatedMerger),
+                Some("merger".into()),
+            )
+            .unwrap();
+        store
+            .record_pr_opened(&gate.id, 7, "https://example.invalid/pr/7")
+            .unwrap();
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
+            .unwrap();
+        let observer = ScmObserver::new(
+            store.clone(),
+            Arc::new(FakeMergeScm {
+                head_sha: base.clone(),
+                merged: AtomicBool::new(false),
+                merge_calls: Mutex::new(Vec::new()),
+            }),
+        );
+        observer.poll_once().await.unwrap();
+        let mut row = store.list_merge_branch_cleanups().unwrap().pop().unwrap();
+        row.report["sentinel"] = serde_json::json!(true);
+        store
+            .record_merge_branch_cleanup(&gate.id, &row.repo_cwd, &row.report)
+            .unwrap();
+        let before = git_spawn_counts().lock().unwrap().clone();
+        observer.poll_once().await.unwrap();
+        let after = git_spawn_counts().lock().unwrap().clone();
+        for path in [&repo, &mirror] {
+            assert_eq!(after.get(path), before.get(path));
+        }
+        assert_eq!(
+            store.list_merge_branch_cleanups().unwrap()[0].report,
+            row.report
+        );
+        let changed_observer = ScmObserver::new(
+            store.clone(),
+            Arc::new(FakeMergeScm {
+                head_sha: "different-head".into(),
+                merged: AtomicBool::new(true),
+                merge_calls: Mutex::new(Vec::new()),
+            }),
+        );
+        changed_observer.poll_once().await.unwrap();
+        let changed = store.list_merge_branch_cleanups().unwrap().pop().unwrap();
+        assert_ne!(changed.report, row.report);
+        assert!(changed.report["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["reason"].as_str().unwrap().starts_with("kept: PR head ")));
+    }
     use crate::{
         pr_gate::{
             approve_pr_gate, run_pr_gate, MirrorPusher, PrGateDeps, ReviewOutcome,

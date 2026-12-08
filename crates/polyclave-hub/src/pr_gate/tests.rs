@@ -14,6 +14,47 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tokio::net::TcpListener;
 
+#[tokio::test]
+async fn immediate_merge_rejects_designated_merger_without_touching_refs() {
+    let fix = setup_git_and_store();
+    let gate = fix
+        .store
+        .create_pr_gate_with_policy(
+            NewPrGate {
+                run_id: "run1".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/notice".into(),
+                base_sha: fix.base_sha.clone(),
+                head_sha: fix.good_head_sha.clone(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(ScmPolicy::DesignatedMerger),
+            Some("merger".into()),
+        )
+        .unwrap();
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    let before = git(&fix.mirror, &["show-ref"]);
+    let deps = MergeDeps {
+        store: &fix.store,
+        scm: scm.as_ref(),
+    };
+    let guard = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+    let result = merge_immediately(
+        &deps,
+        guard,
+        gate,
+        fix.good_head_sha.clone(),
+        "pr".into(),
+        None,
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Policy)));
+    assert!(scm.state.ops.lock().unwrap().is_empty());
+    assert_eq!(git(&fix.mirror, &["show-ref"]), before);
+    assert!(fix.store.list_merge_branch_cleanups().unwrap().is_empty());
+}
+
 #[test]
 fn gate_escalation_and_ticket_close_are_host_observations() {
     let fix = setup_git_and_store();

@@ -2234,6 +2234,21 @@ impl Store {
         })
     }
 
+    pub fn merge_branch_cleanup_report(&self, gate_id: &str) -> Result<Option<Value>> {
+        let gate_id = gate_id.to_owned();
+        self.read(move |db| {
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT report_json FROM merge_branch_cleanups WHERE gate_id=?1",
+                    [gate_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            raw.map(|value| serde_json::from_str(&value).map_err(Into::into))
+                .transpose()
+        })
+    }
+
     pub fn list_merge_branch_cleanups(&self) -> Result<Vec<MergeBranchCleanupRecord>> {
         self.read(|db| {
             let mut stmt = db.prepare(

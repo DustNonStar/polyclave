@@ -122,11 +122,14 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     tokio::task::spawn_blocking(move || {
         polyclave_hub::branch_cleanup::run_one_time_cleanup_all_projects(&cleanup_store);
     });
-    if let Err(err) =
-        tokio::task::spawn_blocking(polyclave_hub::pr_gate::sweep_stale_check_scratch_dirs).await
-    {
-        eprintln!("stale check scratch dir sweep task failed: {err}");
-    }
+    tokio::spawn(async {
+        if let Err(err) =
+            tokio::task::spawn_blocking(polyclave_hub::pr_gate::sweep_stale_check_scratch_dirs)
+                .await
+        {
+            eprintln!("stale check scratch dir sweep task failed: {err}");
+        }
+    });
     store.builtin_profiles().map_err(io::Error::other)?;
     let hub = hub_api::Hub::new(
         store.clone(),

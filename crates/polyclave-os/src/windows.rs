@@ -1235,6 +1235,7 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     ok(unsafe { CreateDirectoryW(w(path.as_os_str()).as_ptr(), &security_attributes(&sd)) })
 }
 
+/// Always true on Windows because the temp directory is per-user; ownership is checked only on Unix.
 pub fn is_owned_by_current_user(_metadata: &std::fs::Metadata) -> bool {
     true
 }

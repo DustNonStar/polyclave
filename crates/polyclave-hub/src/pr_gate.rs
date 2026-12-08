@@ -5790,6 +5790,9 @@ async fn merge_immediately(
     pr_node_id: String,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
+    if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+        return Err(Error::Policy);
+    }
     match if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
         deps.scm
             .merge_single_account(&gate.repo_slug, &pr_node_id, &expected_head_sha)
