@@ -368,6 +368,7 @@ struct MirrorRefRule<'a> {
     matches_exact: fn(&str, &str) -> bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_matching_mirror_refs(
     git: &Path,
     mirror: &Path,
@@ -376,6 +377,7 @@ fn delete_matching_mirror_refs(
     rule: &MirrorRefRule<'_>,
     reason: &str,
     report: &mut BranchCleanupReport,
+    verified_tips: Option<&BTreeMap<String, String>>,
 ) {
     let refs = match list_refs_with_tips(git, mirror, &rule.prefix) {
         Ok(refs) => refs,
@@ -397,6 +399,16 @@ fn delete_matching_mirror_refs(
                 ref_name,
                 tip_sha: Some(tip_sha),
                 reason: rule.mismatch_reason.to_owned(),
+            });
+            continue;
+        }
+        if verified_tips.is_some_and(|tips| tips.get(&ref_name) != Some(&tip_sha)) {
+            report.kept.push(KeptRefEntry {
+                repo_kind: "mirror".into(),
+                run_id: Some(run_id.into()),
+                ref_name,
+                tip_sha: Some(tip_sha),
+                reason: "kept: agent ref changed after verification".into(),
             });
             continue;
         }
@@ -458,6 +470,8 @@ fn delete_mirror_refs(
     run_id: &str,
     reason: &str,
     report: &mut BranchCleanupReport,
+    verified_tips: &BTreeMap<String, String>,
+    project_deleted: bool,
 ) {
     if !is_valid_run_id(run_id) || mirror.as_os_str().is_empty() || !mirror.is_dir() {
         return;
@@ -475,7 +489,27 @@ fn delete_mirror_refs(
             return;
         }
     };
-    for rule in &mirror_ref_rules(run_id) {
+    for (index, rule) in mirror_ref_rules(run_id).iter().enumerate() {
+        if index == 1 && !project_deleted {
+            let prefix = format!("refs/heads/agent/{run_id}/");
+            match list_refs_with_tips(git, &mirror, &prefix) {
+                Ok(refs)
+                    if !refs
+                        .keys()
+                        .any(|name| exact_mirror_attempt_ref(name, run_id)) => {}
+                _ => {
+                    keep_matching_mirror_refs(
+                        git,
+                        &mirror,
+                        run_id,
+                        rule,
+                        "kept: agent refs remain",
+                        report,
+                    );
+                    continue;
+                }
+            }
+        }
         delete_matching_mirror_refs(
             git,
             &mirror,
@@ -484,6 +518,7 @@ fn delete_mirror_refs(
             rule,
             reason,
             report,
+            (index == 0).then_some(verified_tips),
         );
     }
 }
@@ -621,6 +656,7 @@ fn cleanup_local_mirror_refs(
                 &mirror_ref_rules(&run.id)[1],
                 &reason,
                 report,
+                None,
             );
         }
     }
@@ -692,8 +728,46 @@ fn log_report(context: &str, report: &BranchCleanupReport) {
 /// Failures are logged and recorded in the store and returned report; this
 /// function never fails the merge.
 pub fn cleanup_after_confirmed_merge(store: &Store, gate: &PrGateDto) -> BranchCleanupReport {
+    cleanup_after_merge_observation(store, gate, None)
+}
+
+pub(crate) fn keep_after_unconfirmed_github_merge(
+    store: &Store,
+    gate: &PrGateDto,
+    reason: &str,
+) -> BranchCleanupReport {
+    if gate.kind != PrGateKind::PerRun {
+        return BranchCleanupReport::default();
+    }
+    cleanup_after_merge_observation(store, gate, Some(reason))
+}
+
+pub(crate) async fn record_unconfirmed_github_merge(
+    store: &Store,
+    gate: &PrGateDto,
+    reason: String,
+) {
+    if gate.kind != PrGateKind::PerRun {
+        return;
+    }
+    let store = store.clone();
+    let gate = gate.clone();
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        keep_after_unconfirmed_github_merge(&store, &gate, &reason);
+    })
+    .await
+    {
+        eprintln!("branch cleanup task failed: {err}");
+    }
+}
+
+fn cleanup_after_merge_observation(
+    store: &Store,
+    gate: &PrGateDto,
+    keep_reason: Option<&str>,
+) -> BranchCleanupReport {
     let mut report = BranchCleanupReport::default();
-    if gate.status != PrGateStatus::Merged {
+    if keep_reason.is_none() && gate.status != PrGateStatus::Merged {
         return report;
     }
     let primary_run = match store.run_cleanup_info(&gate.run_id) {
@@ -774,7 +848,14 @@ pub fn cleanup_after_confirmed_merge(store: &Store, gate: &PrGateDto) -> BranchC
         }
     };
 
-    let reason = format!("merged in gate {}", gate.id);
+    let reason = if gate.kind == PrGateKind::PerRun {
+        format!(
+            "merged on GitHub (PR #{})",
+            gate.pr_number.unwrap_or_default()
+        )
+    } else {
+        format!("merged in gate {}", gate.id)
+    };
     let ctx = CleanupContext {
         git: &git,
         repo_cwd: &repo_cwd,
@@ -784,7 +865,13 @@ pub fn cleanup_after_confirmed_merge(store: &Store, gate: &PrGateDto) -> BranchC
     };
     match gate.kind {
         PrGateKind::PerRun => {
-            cleanup_single_merged_run(&ctx, &primary_run, &gate.head_sha, &mut report);
+            if let Some(reason) = keep_reason {
+                keep_single_run(&ctx, &primary_run, reason, &mut report);
+            } else if gate.pr_number.is_none() {
+                keep_single_run(&ctx, &primary_run, "kept: PR number missing", &mut report);
+            } else {
+                cleanup_single_merged_run(&ctx, &primary_run, &gate.head_sha, &mut report);
+            }
         }
         PrGateKind::JobBranch => {
             let Some(merged_sha) = resolve_main_ref(&git, &repo_cwd) else {
@@ -873,6 +960,34 @@ struct CleanupContext<'a> {
     project_polyclave_refs: &'a BTreeMap<String, String>,
 }
 
+fn keep_single_run(
+    ctx: &CleanupContext<'_>,
+    run: &RunCleanupInfo,
+    reason: &str,
+    report: &mut BranchCleanupReport,
+) {
+    if !is_valid_run_id(&run.id) {
+        return;
+    }
+    let poly_ref = format!("refs/heads/polyclave/{}", run.id);
+    if let Some(tip) = ctx.project_polyclave_refs.get(&poly_ref) {
+        report.kept.push(KeptRefEntry {
+            repo_kind: "project".to_owned(),
+            run_id: Some(run.id.clone()),
+            ref_name: poly_ref,
+            tip_sha: Some(tip.clone()),
+            reason: reason.to_owned(),
+        });
+    }
+    keep_mirror_refs(
+        ctx.git,
+        Path::new(&run.mirror_remote),
+        &run.id,
+        reason,
+        report,
+    );
+}
+
 fn cleanup_single_merged_run(
     ctx: &CleanupContext<'_>,
     run: &RunCleanupInfo,
@@ -886,6 +1001,15 @@ fn cleanup_single_merged_run(
             ref_name: None,
             detail: "invalid run id".to_owned(),
         });
+        return;
+    }
+    if run.result_sha.as_deref() != Some(gate_head_sha) {
+        let reason = format!(
+            "kept: PR head {} != run result {}",
+            gate_head_sha,
+            run.result_sha.as_deref().unwrap_or("missing")
+        );
+        keep_single_run(ctx, run, &reason, report);
         return;
     }
     if matches!(
@@ -912,8 +1036,42 @@ fn cleanup_single_merged_run(
         );
         return;
     }
-    let poly_ref = format!("refs/heads/polyclave/{}", run.id);
     let mirror = Path::new(&run.mirror_remote);
+    let mut verified_tips = BTreeMap::new();
+    if mirror.is_dir() {
+        let prefix = format!("refs/heads/agent/{}/", run.id);
+        match list_refs_with_tips(ctx.git, mirror, &prefix) {
+            Ok(refs) => {
+                if refs.iter().any(|(name, tip)| {
+                    exact_mirror_attempt_ref(name, &run.id)
+                        && tip != gate_head_sha
+                        && !is_ancestor(ctx.git, mirror, tip, gate_head_sha)
+                        && !is_ancestor(ctx.git, ctx.repo_cwd, tip, gate_head_sha)
+                }) {
+                    keep_single_run(
+                        ctx,
+                        run,
+                        "kept: agent ref is not contained in merged head",
+                        report,
+                    );
+                    return;
+                }
+                verified_tips = refs;
+            }
+            Err(detail) => {
+                report.errors.push(CleanupErrorEntry {
+                    repo_kind: "mirror".into(),
+                    run_id: Some(run.id.clone()),
+                    ref_name: Some(prefix),
+                    detail,
+                });
+                keep_single_run(ctx, run, "kept: agent refs could not be checked", report);
+                return;
+            }
+        }
+    }
+    let poly_ref = format!("refs/heads/polyclave/{}", run.id);
+    let mut project_deleted = false;
     let mut keep_mirror_reason: Option<&'static str> =
         if ctx.project_checked_out.contains(&poly_ref) {
             Some("checked out in a worktree")
@@ -942,13 +1100,16 @@ fn cleanup_single_merged_run(
                     tip_sha,
                     ctx.project_checked_out,
                 ) {
-                    Ok(()) => report.deleted.push(DeletedRefEntry {
-                        repo_kind: "project".to_owned(),
-                        run_id: Some(run.id.clone()),
-                        ref_name: poly_ref,
-                        old_sha: tip_sha.clone(),
-                        reason: ctx.reason.to_owned(),
-                    }),
+                    Ok(()) => {
+                        project_deleted = true;
+                        report.deleted.push(DeletedRefEntry {
+                            repo_kind: "project".to_owned(),
+                            run_id: Some(run.id.clone()),
+                            ref_name: poly_ref,
+                            old_sha: tip_sha.clone(),
+                            reason: ctx.reason.to_owned(),
+                        });
+                    }
                     Err(detail) => {
                         report.errors.push(CleanupErrorEntry {
                             repo_kind: "project".to_owned(),
@@ -981,7 +1142,15 @@ fn cleanup_single_merged_run(
     if let Some(keep_reason) = keep_mirror_reason {
         keep_mirror_refs(ctx.git, mirror, &run.id, keep_reason, report);
     } else {
-        delete_mirror_refs(ctx.git, mirror, &run.id, ctx.reason, report);
+        delete_mirror_refs(
+            ctx.git,
+            mirror,
+            &run.id,
+            ctx.reason,
+            report,
+            &verified_tips,
+            project_deleted,
+        );
     }
 }
 
@@ -2160,6 +2329,21 @@ mod tests {
             pr_node_id: &'a str,
             _expected_head_oid: &'a str,
         ) -> BoxFuture<'a, Result<(), ScmError>> {
+            if self
+                .merge_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|call| call == "reject")
+            {
+                return Box::pin(async {
+                    Err(ScmError::Http {
+                        op: "merge",
+                        status: 405,
+                        message: "rejected".into(),
+                    })
+                });
+            }
             self.merge_calls.lock().unwrap().push(pr_node_id.to_owned());
             self.merged.store(true, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
@@ -3941,5 +4125,314 @@ mod tests {
             .iter()
             .any(|entry| entry.run_id.as_deref() == Some(failed)
                 && entry.reason == "unmerged (failed)"));
+    }
+
+    #[tokio::test]
+    async fn approve_keeps_refs_for_head_mismatch_and_rejected_merge() {
+        for rejected in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = canonical_real_path(dir.path()).unwrap();
+            let (repo, mirror, base) = init_scratch_repo(&root, "approval");
+            let id = "ra1111111";
+            let head = make_commit_on(
+                &root, &repo, &mirror, &base, "src/a.rs", "a\n", "a", id, 1, true,
+            );
+            git(&mirror, &["update-ref", &format!("refs/bases/{id}"), &base]);
+            let store = Store::open(root.join("state.sqlite")).unwrap();
+            seed_run(
+                &store,
+                "t-a",
+                id,
+                &repo,
+                &mirror,
+                &base,
+                Some(if rejected { &head } else { &base }),
+                "done",
+            );
+            store
+                .write(move |db| {
+                    polyclave_store::insert_run_origin_snapshot(
+                        db,
+                        id,
+                        &polyclave_store::OriginSnapshot {
+                            urls: vec!["https://github.com/org/repo.git".into()],
+                            push_urls: Vec::new(),
+                        },
+                    )
+                })
+                .unwrap();
+            let scm = Arc::new(FakeMergeScm {
+                head_sha: head.clone(),
+                merged: AtomicBool::new(false),
+                merge_calls: Mutex::new(if rejected {
+                    vec!["reject".into()]
+                } else {
+                    Vec::new()
+                }),
+            });
+            let deps = PrGateDeps {
+                store: store.clone(),
+                scm,
+                reviewer: Arc::new(ApproveAllReviewer),
+                worker_revise: None,
+                pusher: Arc::new(NoopPusher),
+                check_runner: None,
+            };
+            let gate = run_pr_gate(
+                &deps,
+                RunPrGateRequest {
+                    kind: PrGateKind::PerRun,
+                    scm_policy: ScmPolicy::SingleAccount,
+                    merger_login: None,
+                    review_mode: Some(ReviewMode::DailyHeterogeneous),
+                    max_revise_rounds: None,
+                    run_id: id.into(),
+                    hub_session_id: Some("hub".into()),
+                    repo_cwd: Some(repo.clone()),
+                    cargo_target_dir: None,
+                    mirror_path: mirror.clone(),
+                    repo_slug: "org/repo".into(),
+                    branch: format!("polyclave/{id}"),
+                    base_branch: "main".into(),
+                    base_sha: base,
+                    head_sha: head.clone(),
+                    pr_title: "Run".into(),
+                    pr_body: String::new(),
+                    touched_paths: vec!["src/**".into()],
+                    is_high_risk: false,
+                    reviewers: vec![ReviewerSpec {
+                        vendor: Vendor::Claude,
+                        model: "claude-sonnet-4-6".into(),
+                        reasoning_effort: None,
+                    }],
+                    work_list: None,
+                },
+            )
+            .await
+            .unwrap();
+            let result = approve_pr_gate(&deps, &gate.id, &head, Some("hub")).await;
+            assert_eq!(result.is_err(), rejected);
+            let record = store
+                .list_merge_branch_cleanups()
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.gate_id == gate.id)
+                .unwrap();
+            let report: BranchCleanupReport = serde_json::from_value(record.report).unwrap();
+            let expected = if rejected { "PR not merged" } else { "PR head" };
+            for (repository, name) in [
+                (&repo, format!("refs/heads/polyclave/{id}")),
+                (&mirror, format!("refs/heads/agent/{id}/a1")),
+                (&mirror, format!("refs/bases/{id}")),
+            ] {
+                assert!(ref_exists(repository, &name), "{name}");
+                assert!(
+                    report
+                        .kept
+                        .iter()
+                        .any(|entry| entry.ref_name == name && entry.reason.contains(expected)),
+                    "{name}: {report:?}"
+                );
+            }
+            assert!(report.deleted.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn scm_observer_keeps_refs_for_unconfirmed_merge_conditions() {
+        for (merged, mismatch, wrong_merger, expected) in [
+            (true, true, false, "PR head"),
+            (false, false, false, "PR not merged"),
+            (true, false, true, "designated merger"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = canonical_real_path(dir.path()).unwrap();
+            let (repo, mirror, base) = init_scratch_repo(&root, "observe");
+            let id = "ra1111111";
+            let head = make_commit_on(
+                &root, &repo, &mirror, &base, "src/a.rs", "a\n", "a", id, 1, true,
+            );
+            git(&mirror, &["update-ref", &format!("refs/bases/{id}"), &base]);
+            let store = Store::open(root.join("state.sqlite")).unwrap();
+            seed_run(
+                &store,
+                "t-a",
+                id,
+                &repo,
+                &mirror,
+                &base,
+                Some(if mismatch { &base } else { &head }),
+                "done",
+            );
+            let gate = store
+                .create_pr_gate_with_policy(
+                    polyclave_store::NewPrGate {
+                        run_id: id.into(),
+                        repo_slug: "org/repo".into(),
+                        branch: format!("polyclave/{id}"),
+                        base_sha: base.clone(),
+                        head_sha: head.clone(),
+                        touched_paths: vec![],
+                    },
+                    Some("daily_heterogeneous".into()),
+                    Some(ScmPolicy::DesignatedMerger),
+                    Some(if wrong_merger { "other" } else { "merger" }.into()),
+                )
+                .unwrap();
+            store
+                .record_pr_opened(&gate.id, 7, "https://example.invalid/pr/7")
+                .unwrap();
+            store
+                .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
+                .unwrap();
+            let scm = FakeMergeScm {
+                head_sha: head,
+                merged: AtomicBool::new(merged),
+                merge_calls: Mutex::new(Vec::new()),
+            };
+            ScmObserver::new(store.clone(), Arc::new(scm))
+                .poll_once()
+                .await
+                .unwrap();
+            let record = store
+                .list_merge_branch_cleanups()
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.gate_id == gate.id)
+                .unwrap();
+            let report: BranchCleanupReport = serde_json::from_value(record.report).unwrap();
+            for (repository, name) in [
+                (&repo, format!("refs/heads/polyclave/{id}")),
+                (&mirror, format!("refs/heads/agent/{id}/a1")),
+                (&mirror, format!("refs/bases/{id}")),
+            ] {
+                assert!(ref_exists(repository, &name), "{name}");
+                assert!(
+                    report
+                        .kept
+                        .iter()
+                        .any(|entry| entry.ref_name == name && entry.reason.contains(expected)),
+                    "{name}: {report:?}"
+                );
+            }
+            assert!(report.deleted.is_empty());
+        }
+    }
+
+    #[test]
+    fn per_run_cleanup_keeps_divergent_agent_ref_and_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, mirror, base) = init_scratch_repo(&root, "divergent");
+        let id = "ra1111111";
+        let head = make_commit_on(
+            &root, &repo, &mirror, &base, "src/a.rs", "a\n", "a", id, 1, true,
+        );
+        make_commit_on(
+            &root, &repo, &mirror, &base, "src/b.rs", "b\n", "b", id, 2, false,
+        );
+        git(&mirror, &["update-ref", &format!("refs/bases/{id}"), &base]);
+        let store = Store::open(root.join("state.sqlite")).unwrap();
+        seed_run(
+            &store,
+            "t-a",
+            id,
+            &repo,
+            &mirror,
+            &base,
+            Some(&head),
+            "done",
+        );
+        let gate = store
+            .create_pr_gate_with_policy(
+                polyclave_store::NewPrGate {
+                    run_id: id.into(),
+                    repo_slug: "org/repo".into(),
+                    branch: format!("polyclave/{id}"),
+                    base_sha: base,
+                    head_sha: head,
+                    touched_paths: vec![],
+                },
+                Some("daily_heterogeneous".into()),
+                Some(ScmPolicy::SingleAccount),
+                None,
+            )
+            .unwrap();
+        store
+            .record_pr_opened(&gate.id, 7, "https://example.invalid/pr/7")
+            .unwrap();
+        let merged = store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+            .unwrap();
+        let report = cleanup_after_confirmed_merge(&store, &merged);
+        for (repository, name) in [
+            (&repo, format!("refs/heads/polyclave/{id}")),
+            (&mirror, format!("refs/heads/agent/{id}/a1")),
+            (&mirror, format!("refs/heads/agent/{id}/a2")),
+            (&mirror, format!("refs/bases/{id}")),
+        ] {
+            assert!(ref_exists(repository, &name), "{name}");
+            assert!(report
+                .kept
+                .iter()
+                .any(|entry| entry.ref_name == name && entry.reason.contains("agent ref")));
+        }
+        assert!(report.deleted.is_empty());
+    }
+
+    #[test]
+    fn per_run_cleanup_keeps_refs_when_result_differs_from_merged_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, mirror, base) = init_scratch_repo(&root, "mismatch");
+        let id = "ra1111111";
+        let head = make_commit_on(
+            &root, &repo, &mirror, &base, "src/a.rs", "a\n", "a", id, 1, true,
+        );
+        git(&mirror, &["update-ref", &format!("refs/bases/{id}"), &base]);
+        let store = Store::open(root.join("state.sqlite")).unwrap();
+        seed_run(
+            &store,
+            "t-a",
+            id,
+            &repo,
+            &mirror,
+            &base,
+            Some(&base),
+            "done",
+        );
+        let gate = store
+            .create_pr_gate_with_policy(
+                polyclave_store::NewPrGate {
+                    run_id: id.into(),
+                    repo_slug: "org/repo".into(),
+                    branch: format!("polyclave/{id}"),
+                    base_sha: base.clone(),
+                    head_sha: head,
+                    touched_paths: vec![],
+                },
+                Some("daily_heterogeneous".into()),
+                Some(ScmPolicy::SingleAccount),
+                None,
+            )
+            .unwrap();
+        store
+            .record_pr_opened(&gate.id, 7, "https://example.invalid/pr/7")
+            .unwrap();
+        let merged = store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+            .unwrap();
+        let report = cleanup_after_confirmed_merge(&store, &merged);
+        for (repository, name) in [
+            (&repo, format!("refs/heads/polyclave/{id}")),
+            (&mirror, format!("refs/heads/agent/{id}/a1")),
+            (&mirror, format!("refs/bases/{id}")),
+        ] {
+            assert!(ref_exists(repository, &name), "{name}");
+            assert!(report.kept.iter().any(|entry| entry.ref_name == name
+                && entry.reason.contains("PR head")
+                && entry.reason.contains("run result")));
+        }
+        assert!(report.deleted.is_empty());
     }
 }

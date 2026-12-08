@@ -5811,6 +5811,12 @@ async fn merge_immediately(
             Ok(merged)
         }
         Err(err) if remote_answer_is_definite(&err) => {
+            crate::branch_cleanup::record_unconfirmed_github_merge(
+                deps.store,
+                &gate,
+                "kept: PR not merged".into(),
+            )
+            .await;
             let _ = deps
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
@@ -5818,6 +5824,12 @@ async fn merge_immediately(
             Err(map_scm_err(err))
         }
         Err(err) => {
+            crate::branch_cleanup::record_unconfirmed_github_merge(
+                deps.store,
+                &gate,
+                "kept: PR merge not confirmed".into(),
+            )
+            .await;
             let _ = deps
                 .store
                 .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);

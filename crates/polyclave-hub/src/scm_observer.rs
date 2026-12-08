@@ -299,6 +299,21 @@ impl ScmObserver {
 
             if pr_state.merged {
                 if pr_state.head_sha != gate.head_sha {
+                    let result_sha = self
+                        .store
+                        .run_cleanup_info(&gate.run_id)
+                        .map_err(map_store_err)?
+                        .and_then(|run| run.result_sha)
+                        .unwrap_or_else(|| "missing".into());
+                    crate::branch_cleanup::record_unconfirmed_github_merge(
+                        &self.store,
+                        &gate,
+                        format!(
+                            "kept: PR head {} != approved head {}; run result {}",
+                            pr_state.head_sha, gate.head_sha, result_sha
+                        ),
+                    )
+                    .await;
                     let _ = if gate.auto_merge_armed {
                         self.store
                             .disarm_auto_merge(&gate.id, PrGateStatus::Escalated)
@@ -331,6 +346,12 @@ impl ScmObserver {
                             | PrGateStatus::ReviseRequested
                     )
                 {
+                    crate::branch_cleanup::record_unconfirmed_github_merge(
+                        &self.store,
+                        &gate,
+                        "kept: designated merger lacks host approval".into(),
+                    )
+                    .await;
                     let _ = self
                         .store
                         .set_pr_gate_status(&gate.id, PrGateStatus::Escalated);
@@ -354,6 +375,12 @@ impl ScmObserver {
                 if gate.scm_policy == Some(ScmPolicy::DesignatedMerger)
                     && gate.status != PrGateStatus::AwaitingMerger
                 {
+                    crate::branch_cleanup::record_unconfirmed_github_merge(
+                        &self.store,
+                        &gate,
+                        "kept: designated merger lacks host approval".into(),
+                    )
+                    .await;
                     self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
                     continue;
                 }
@@ -362,17 +389,33 @@ impl ScmObserver {
                     .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
                     .map_err(map_store_err)?;
                 crate::pr_gate::close_settled_ticket(&self.store, &merged)?;
-                let cleanup_store = self.store.clone();
-                let cleanup_gate = merged.clone();
-                if let Err(err) = tokio::task::spawn_blocking(move || {
-                    crate::branch_cleanup::cleanup_after_confirmed_merge(
-                        &cleanup_store,
-                        &cleanup_gate,
-                    );
-                })
-                .await
-                {
-                    eprintln!("branch cleanup task failed for gate {}: {err}", merged.id);
+                let designated_merger_matches = gate.scm_policy
+                    != Some(ScmPolicy::DesignatedMerger)
+                    || gate
+                        .merger_login
+                        .as_deref()
+                        .zip(pr_state.merged_by.as_deref())
+                        .is_some_and(|(expected, actual)| expected.eq_ignore_ascii_case(actual));
+                if designated_merger_matches {
+                    let cleanup_store = self.store.clone();
+                    let cleanup_gate = merged.clone();
+                    if let Err(err) = tokio::task::spawn_blocking(move || {
+                        crate::branch_cleanup::cleanup_after_confirmed_merge(
+                            &cleanup_store,
+                            &cleanup_gate,
+                        );
+                    })
+                    .await
+                    {
+                        eprintln!("branch cleanup task failed for gate {}: {err}", merged.id);
+                    }
+                } else {
+                    crate::branch_cleanup::record_unconfirmed_github_merge(
+                        &self.store,
+                        &gate,
+                        "kept: designated merger does not match".into(),
+                    )
+                    .await;
                 }
                 let ev = ObservedEvent {
                     gate_id: gate.id.clone(),
@@ -400,6 +443,12 @@ impl ScmObserver {
                 continue;
             }
 
+            crate::branch_cleanup::record_unconfirmed_github_merge(
+                &self.store,
+                &gate,
+                "kept: PR not merged".into(),
+            )
+            .await;
             if gate.status == PrGateStatus::AwaitingChecks {
                 if crate::pr_gate::auto_merge_checked_gate(
                     &self.store,

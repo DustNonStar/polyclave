@@ -1498,3 +1498,4 @@ Startup and local merge cleanup could delete failed or interrupted Runs without 
 
 Resolved (merge reviewer, 2026-12-08): option A for the three named one-time-cleanup tests; bare "unmerged" reason assertions become "unmerged (<status>)"; fixtures may put merged patches on main with assertions unchanged.
 Resolved (merge reviewer, 2026-12-08): GitHub-confirmed per-Run paths use option (B) (PR merged, head SHA == result SHA, designated merger), implemented in the next commit.
+2026-12-08: option (B) implemented for merge_immediately and ScmObserver::poll_once; a Run had earlier stopped on the lead's no-fetch wording, clarified as production-only.
