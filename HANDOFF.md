@@ -748,3 +748,13 @@ Verdict: merged. main fast-forwarded a5725d3 → b90b6ca; the lead's commits are
 - Correction to the gate-review verdict above: item 11 was done. `Hub::call_tool` already runs `get_run` inside `blocking(..)`. My earlier note was wrong.
 - Carried to gate-sandbox: start_pr_gate_locked's resume path must check that the Ticket and project match, and refuse a mismatched resume_gate_id instead of falling through to admit_pr_gate.
 - Reviewer from gate-sandbox on: claude claude-sonnet-5-5, effort medium (user decision, 2026-12-08; codex out of quota).
+
+## reviewer-claude (docs-only)
+
+Commit: 0f63fd0 docs: reviewer is claude sonnet from gate-sandbox on (Run r75353250). Docs-only job, so no review Run.
+
+### Merge review: reviewer-claude (merge reviewer, 2026-12-08)
+
+Verdict: merged, fast-forward be2cc20 → 0f63fd0. NEXT.md and scripts/lead/README.md now name claude claude-sonnet-5-5, effort medium, as the Reviewer, with the history line. Two nits, to be fixed with the next docs edit; neither blocks:
+- The new lines are dated "user, 2026-12-07", but the Sonnet decision was made on 2026-12-08 (UTC).
+- The docs list four required sections, `## Findings` included, and say the host flags missing ones. The host's check (`pr_gate.rs`) requires only `## Callers`, `## Safety constraints` and `## Frequency claims`. Asking Reviewers for Findings is fine, but the host won't flag it if it is missing.
