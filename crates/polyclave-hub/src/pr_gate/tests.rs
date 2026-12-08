@@ -5459,6 +5459,8 @@ fn setup_job_branch_scratch(job_branch: &str) -> JobScratchFixture {
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(repo.join("src")).unwrap();
     git(&repo, &["init", "-b", "main", "--template="]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "core.eol", "lf"]);
     git(&repo, &["config", "user.name", "Test"]);
     git(&repo, &["config", "user.email", "test@example.invalid"]);
     std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();

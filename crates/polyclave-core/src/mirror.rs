@@ -104,24 +104,25 @@ impl MirrorManager {
         job(&repo)
     }
 
-    pub(crate) fn git<I, S>(&self, dir: &Path, args: I) -> Result<Output>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
+    fn base_git_command(&self, dir: &Path, isolate_config: bool) -> Command {
         let mut cmd = Command::new(&self.git);
         for (key, _) in std::env::vars_os() {
-            if key
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("GIT_")
+            let upper = key.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("GIT_")
+                && (isolate_config
+                    || !matches!(
+                        upper.as_str(),
+                        "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_NOSYSTEM"
+                    ))
             {
                 cmd.env_remove(key);
             }
         }
-        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        if isolate_config {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "");
+        }
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -130,12 +131,63 @@ impl MirrorManager {
             .arg("-C")
             .arg(dir)
             .arg("-c")
-            .arg(format!("core.hooksPath={}", self.hooks.display()))
-            .args(args);
+            .arg(format!("core.hooksPath={}", self.hooks.display()));
+        cmd
+    }
+
+    pub(crate) fn git<I, S>(&self, dir: &Path, args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut cmd = self.base_git_command(dir, true);
+        cmd.args(args);
         match &self.output {
             Some(output) => output(cmd),
             None => Ok(cmd.output()?),
         }
+    }
+
+    fn worktree_line_ending_args(&self, wt_path: &Path) -> Vec<String> {
+        let read = |key: &str| -> Option<String> {
+            let mut cmd = self.base_git_command(wt_path, false);
+            cmd.args(["config", "--get", key]);
+            let out = match &self.output {
+                Some(output) => output(cmd).ok()?,
+                None => cmd.output().ok()?,
+            };
+            out.status.success().then(|| {
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+        };
+        let mut args = Vec::new();
+        if let Some(raw) = read("core.autocrlf") {
+            let normalized = match raw.as_str() {
+                "true" | "yes" | "on" | "1" => Some("true"),
+                "false" | "no" | "off" | "0" => Some("false"),
+                "input" => Some("input"),
+                _ => None,
+            };
+            if let Some(val) = normalized {
+                args.push("-c".to_owned());
+                args.push(format!("core.autocrlf={val}"));
+            }
+        }
+        if let Some(raw) = read("core.eol") {
+            let normalized = match raw.as_str() {
+                "lf" => Some("lf"),
+                "crlf" => Some("crlf"),
+                "native" => Some("native"),
+                _ => None,
+            };
+            if let Some(val) = normalized {
+                args.push("-c".to_owned());
+                args.push(format!("core.eol={val}"));
+            }
+        }
+        args
     }
 
     pub(crate) fn require<I, S>(&self, dir: &Path, args: I, op: &'static str) -> Result<String>
@@ -830,6 +882,21 @@ impl MirrorManager {
         }
     }
 
+    fn check_worktree_clean(
+        &self,
+        wt_path: &Path,
+        line_ending_args: &[String],
+        dirty_msg: &'static str,
+    ) -> Result<()> {
+        let mut args = line_ending_args.to_vec();
+        args.extend(["status".to_owned(), "--porcelain".to_owned()]);
+        let dirty = self.require(wt_path, args, "check worktree cleanliness")?;
+        if !dirty.trim().is_empty() {
+            return Err(GitError::Invalid(dirty_msg));
+        }
+        Ok(())
+    }
+
     fn checked_out_clean_worktree(
         &self,
         repo: &Path,
@@ -839,14 +906,8 @@ impl MirrorManager {
         let Some(wt_path) = self.checked_out_worktree_for_branch(repo, branch_ref)? else {
             return Ok(None);
         };
-        let dirty = self.require(
-            &wt_path,
-            ["status", "--porcelain"],
-            "check worktree cleanliness",
-        )?;
-        if !dirty.trim().is_empty() {
-            return Err(GitError::Invalid(dirty_msg));
-        }
+        let line_ending_args = self.worktree_line_ending_args(&wt_path);
+        self.check_worktree_clean(&wt_path, &line_ending_args, dirty_msg)?;
         Ok(Some(wt_path))
     }
 
@@ -870,20 +931,20 @@ impl MirrorManager {
 
     fn apply_fast_forward_ref(&self, target: FastForwardTarget<'_>) -> Result<()> {
         if let Some(wt_path) = target.checked_out_wt {
-            let dirty = self.require(
-                wt_path,
-                ["status", "--porcelain"],
-                "check worktree cleanliness",
-            )?;
-            if !dirty.trim().is_empty() {
-                return Err(GitError::Invalid(target.msgs.dirty));
-            }
+            let line_ending_args = self.worktree_line_ending_args(wt_path);
+            self.check_worktree_clean(wt_path, &line_ending_args, target.msgs.dirty)?;
             if self.ref_tip(target.repo, target.dest_ref)?.as_deref()
                 != Some(target.expected_old_sha)
             {
                 return Err(GitError::Invalid(target.msgs.moved));
             }
-            let merged = self.git(wt_path, ["merge", "--ff-only", target.local_tmp])?;
+            let mut merge_args = line_ending_args;
+            merge_args.extend([
+                "merge".to_owned(),
+                "--ff-only".to_owned(),
+                target.local_tmp.to_owned(),
+            ]);
+            let merged = self.git(wt_path, merge_args)?;
             if !merged.status.success() {
                 return Err(GitError::Invalid(target.msgs.merge_failed));
             }
@@ -1133,7 +1194,7 @@ impl MirrorManager {
                 current_path = Some(PathBuf::from(path));
             } else if let Some(branch) = line.strip_prefix("branch ") {
                 if branch == branch_ref {
-                    return Ok(current_path);
+                    return Ok(current_path.map(|p| canonical_real_path(&p).unwrap_or(p)));
                 }
             } else if line.is_empty() {
                 current_path = None;
@@ -1750,5 +1811,113 @@ exec git "$@"
         assert!(mgr
             .validate_job_branch_name(&repo, "lead/bad..ref")
             .is_err());
+    }
+
+    #[test]
+    fn merge_local_job_branch_respects_global_autocrlf_in_linked_worktree() {
+        use super::{GitError, MirrorManager};
+        use std::{fs, path::Path};
+
+        if std::env::var_os("POLYCLAVE_AUTOCRLF_TEST").is_none() {
+            let cfg_dir = tempfile::tempdir().unwrap();
+            let cfg = cfg_dir.path().join("gitconfig");
+            fs::write(&cfg, "[core]\n\tautocrlf = true\n").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mirror::tests::merge_local_job_branch_respects_global_autocrlf_in_linked_worktree",
+                ])
+                .env("POLYCLAVE_AUTOCRLF_TEST", "1")
+                .env("GIT_CONFIG_GLOBAL", cfg)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let mirror_mgr = MirrorManager::new(temp.path()).unwrap();
+        let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+        let user_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        user_git(&repo, &["init", "-b", "main", "--template="]);
+        user_git(&repo, &["config", "user.name", "Test"]);
+        user_git(&repo, &["config", "user.email", "test@example.invalid"]);
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+        user_git(&repo, &["add", "."]);
+        user_git(&repo, &["commit", "-m", "base"]);
+        let base = user_git(&repo, &["rev-parse", "HEAD"]);
+
+        user_git(&repo, &["checkout", "-b", "lead/job-autocrlf"]);
+        fs::write(repo.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+        user_git(&repo, &["add", "."]);
+        user_git(&repo, &["commit", "-m", "c1"]);
+        let c2 = user_git(&repo, &["rev-parse", "HEAD"]);
+
+        let bare = temp.path().join("bare.git");
+        mirror_mgr
+            .require(
+                temp.path(),
+                [
+                    "clone",
+                    "--bare",
+                    repo.to_str().unwrap(),
+                    bare.to_str().unwrap(),
+                ],
+                "clone bare",
+            )
+            .unwrap();
+        let bare = polyclave_os::canonical_real_path(&bare).unwrap();
+
+        let wt_main = temp.path().join("wt-main");
+        user_git(
+            &repo,
+            &["worktree", "add", wt_main.to_str().unwrap(), "main"],
+        );
+        let wt_main = polyclave_os::canonical_real_path(&wt_main).unwrap();
+
+        // Dirty linked worktree is refused and cleans up all temporary refs.
+        fs::write(wt_main.join("src/base.rs"), "pub fn dirty() {}\n").unwrap();
+        let dirty_err = mirror_mgr
+            .merge_local_job_branch(&repo, &bare, "main", "lead/job-autocrlf", &base, &c2)
+            .unwrap_err();
+        assert!(matches!(dirty_err, GitError::Invalid(m) if m.contains("dirty")));
+        assert!(user_git(&repo, &["for-each-ref", "refs/polyclave-ff"]).is_empty());
+        assert!(user_git(&bare, &["for-each-ref", "refs/polyclave-publish-job"]).is_empty());
+
+        // Restoring with user's git (`core.autocrlf=true` from global config) writes CRLF
+        // and leaves the file racily clean in the worktree index; merge_local_job_branch must succeed.
+        user_git(&wt_main, &["checkout", "--", "src/base.rs"]);
+        assert_eq!(
+            fs::read(wt_main.join("src/base.rs")).unwrap(),
+            b"pub fn base() {}\r\n"
+        );
+        mirror_mgr
+            .merge_local_job_branch(&repo, &bare, "main", "lead/job-autocrlf", &base, &c2)
+            .unwrap();
+        assert_eq!(user_git(&repo, &["rev-parse", "refs/heads/main"]), c2);
+        assert_eq!(user_git(&wt_main, &["rev-parse", "HEAD"]), c2);
+        assert_eq!(
+            fs::read(wt_main.join("src/one.rs")).unwrap(),
+            b"pub fn one() -> i32 { 1 }\r\n"
+        );
+        assert!(user_git(&repo, &["for-each-ref", "refs/polyclave-ff"]).is_empty());
+        assert!(user_git(&bare, &["for-each-ref", "refs/polyclave-publish-job"]).is_empty());
     }
 }

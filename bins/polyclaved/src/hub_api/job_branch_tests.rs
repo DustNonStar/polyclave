@@ -38,10 +38,16 @@ async fn job_branch_ownership_validates_every_commit_at_admission_resume_and_app
         dir.path(),
         &[
             "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
             repo.to_str().unwrap(),
             work_other.to_str().unwrap(),
         ],
     );
+    git_cmd(&work_other, &["config", "core.autocrlf", "false"]);
+    git_cmd(&work_other, &["config", "core.eol", "lf"]);
     git_cmd(&work_other, &["config", "user.name", "Other"]);
     git_cmd(
         &work_other,

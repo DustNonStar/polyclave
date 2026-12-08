@@ -9068,6 +9068,8 @@ async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
     let (dir, hub, _rx) = test_hub().await;
     let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
     git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "core.autocrlf", "false"]);
+    git_cmd(&repo, &["config", "core.eol", "lf"]);
     git_cmd(&repo, &["config", "user.name", "Fixture"]);
     git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -9082,8 +9084,18 @@ async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
     let work = dir.path().join("work-jb");
     git_cmd(
         dir.path(),
-        &["clone", repo.to_str().unwrap(), work.to_str().unwrap()],
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
     );
+    git_cmd(&work, &["config", "core.autocrlf", "false"]);
+    git_cmd(&work, &["config", "core.eol", "lf"]);
     git_cmd(&work, &["config", "user.name", "Worker"]);
     git_cmd(&work, &["config", "user.email", "worker@example.invalid"]);
     std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
@@ -9511,6 +9523,8 @@ fn setup_two_run_job_branch_fixture(
 ) -> (PathBuf, String, String, String, String, String) {
     let repo = polyclave_os::canonical_real_path(&dir.join("repo")).unwrap();
     git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "core.autocrlf", "false"]);
+    git_cmd(&repo, &["config", "core.eol", "lf"]);
     git_cmd(&repo, &["config", "user.name", "Fixture"]);
     git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
     std::fs::create_dir_all(repo.join("src")).unwrap();
@@ -9525,8 +9539,18 @@ fn setup_two_run_job_branch_fixture(
     let work = dir.join("work-b2");
     git_cmd(
         dir,
-        &["clone", repo.to_str().unwrap(), work.to_str().unwrap()],
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
     );
+    git_cmd(&work, &["config", "core.autocrlf", "false"]);
+    git_cmd(&work, &["config", "core.eol", "lf"]);
     git_cmd(&work, &["config", "user.name", "Worker"]);
     git_cmd(&work, &["config", "user.email", "worker@example.invalid"]);
     std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
@@ -10502,9 +10526,11 @@ async fn local_only_job_branch_approve_handles_main_in_linked_worktree_clean_and
         ))
         .await
         .unwrap();
-    assert_eq!(dirty_res.status(), StatusCode::CONFLICT);
-    let dirty_body: Value =
-        serde_json::from_slice(&dirty_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let dirty_status = dirty_res.status();
+    let dirty_bytes = dirty_res.into_body().collect().await.unwrap().to_bytes();
+    let dirty_text = String::from_utf8_lossy(&dirty_bytes);
+    assert_eq!(dirty_status, StatusCode::CONFLICT, "{dirty_text}");
+    let dirty_body: Value = serde_json::from_slice(&dirty_bytes).unwrap();
     assert!(
         dirty_body["message"]
             .as_str()
@@ -10539,10 +10565,11 @@ async fn local_only_job_branch_approve_handles_main_in_linked_worktree_clean_and
         ))
         .await
         .unwrap();
-    assert_eq!(approve_res.status(), StatusCode::OK);
-    let merged_body: Value =
-        serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+    let approve_status = approve_res.status();
+    let approve_bytes = approve_res.into_body().collect().await.unwrap().to_bytes();
+    let approve_text = String::from_utf8_lossy(&approve_bytes);
+    assert_eq!(approve_status, StatusCode::OK, "{approve_text}");
+    let merged_body: Value = serde_json::from_slice(&approve_bytes).unwrap();
     assert_eq!(merged_body["status"], "merged");
     assert_eq!(merged_body["merged_sha"], c2_sha);
     assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c2_sha);
