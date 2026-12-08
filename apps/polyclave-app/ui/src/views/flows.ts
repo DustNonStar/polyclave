@@ -2,7 +2,7 @@
 import { t } from '../i18n.js';
 import type { Api } from '../api/client.js';
 import type { CouncilLevel, MemoryKind, PlanningPreference, PrGateDefaultsDto, PrGateDto, ReviewMode, RunDto, Vendor } from '../generated/proto.js';
-import { S, activeRunDto, selectedSession } from '../state/store.js';
+import { S, activeRunDto, selectedSession, vendorLabel } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, h } from './elements.js';
 import { areaField, closeDialog, openDialog, segmented, selectField, textField } from './dialog.js';
@@ -74,7 +74,7 @@ export function dispatchWorker(api: Api, act: Actions, ticketId: string | null):
   const s = selectedSession();
   if (!s) { act.tell(t('flows.chooseAProjectHubFirst')); return; }
   let vendor: Vendor = 'codex';
-  const vendorSeg = segmented(t('flows.workerVendor'), ['codex', 'claude', 'agy', 'dsh'] as const, vendor, v => { vendor = v; }, { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', dsh: 'DSH' });
+  const vendorSeg = segmented(t('flows.workerVendor'), ['codex', 'claude', 'agy', 'dsh'] as const, vendor, v => { vendor = v; }, { codex: vendorLabel('codex'), claude: vendorLabel('claude'), agy: vendorLabel('agy'), dsh: vendorLabel('dsh') });
   const [modelL, model] = textField(t('flows.model'), { placeholder: t('flows.vendorDefault'), hint: t('flows.leaveEmptyToUseTheVendorDefault'), mono: true });
   const [branchL, branch] = textField(t('flows.baseBranch'), { value: 'main', mono: true });
   const [instL, inst] = areaField(t('flows.instructions'), { rows: 6, placeholder: t('flows.describeTheChangeTheFilesInvolvedAnd') });
@@ -223,7 +223,7 @@ function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto
       reviewerVendor = v;
       if (!modelEdited) model.value = v === 'claude' ? 'claude-sonnet-4-6' : 'default';
     },
-    { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', dsh: 'DSH' },
+    { codex: vendorLabel('codex'), claude: vendorLabel('claude'), agy: vendorLabel('agy'), dsh: vendorLabel('dsh') },
   );
   const effortSeg = segmented(
     t('flows.reviewerReasoningEffort'),

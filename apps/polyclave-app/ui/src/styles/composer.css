@@ -78,11 +78,17 @@
 .queued-sub { color: var(--faint); font-size: var(--fs-xs); margin-right: auto; }
 .queued-list { border-top: 1px solid var(--line); display: grid; }
 .queued-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 7px 12px; font-size: var(--fs-sm); color: var(--ink-2);
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: 8px 12px; font-size: var(--fs-sm); color: var(--ink-2); min-width: 0;
 }
 .queued-item + .queued-item { border-top: 1px solid color-mix(in srgb, var(--line) 55%, transparent); }
-.queued-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queued-body { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.queued-meta { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.queued-sender { font-weight: 600; font-size: var(--fs-xs); color: var(--ink); }
+.queued-text {
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+  line-height: 1.45; max-height: calc(1.45em * 6); overflow-y: auto; min-width: 0;
+}
 .queued-pill { font: 500 var(--fs-xs) var(--mono); color: var(--blue); flex: none; }
 
 .composer-prism { position: absolute; top: -13px; right: 18px; width: 30px; height: 26px; pointer-events: none; display: grid; place-items: center; }

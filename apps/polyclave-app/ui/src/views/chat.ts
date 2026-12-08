@@ -2,7 +2,7 @@
 import type { Api, HubMessage, SessionWithTurn } from '../api/client.js';
 import { t } from '../i18n.js';
 import type { JsonValue, RunDto } from '../generated/proto.js';
-import { S, visibleHubSessions, runLabel, runTone, selectedSession, sessionRuns, vendorOf } from '../state/store.js';
+import { S, visibleHubSessions, runLabel, runTone, selectedSession, sessionRuns, vendorLabel, vendorOf } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { withFocusPreserved } from '../state/focus.js';
 import { basename, button, byId, compact, growPrompt, h, richText, short } from './elements.js';
@@ -21,8 +21,9 @@ let liveAct: Actions | null = null;
 window.setInterval(() => {
   if (!S.selected || S.global) return;
   const box = document.getElementById('live');
-  if (!box || box.hidden) return;
-  updateLiveTimingDisplay(S.selected);
+  if (box && !box.hidden) updateLiveTimingDisplay(S.selected);
+  const tray = document.getElementById('queued-tray');
+  if (tray && !tray.hidden) updateQueuedTurnAge(S.selected);
 }, 1000);
 
 function formatElapsed(ms: number): string {
@@ -34,11 +35,12 @@ function formatElapsed(ms: number): string {
 
 // The server's numbers are a snapshot: keep the moment it arrived, once per turn, so
 // every later render and tick can advance from it instead of re-reading the snapshot.
-let liveAnchor: { turnId: number; at: number; workMs: number; quietMs: number } | null = null;
+let liveAnchor: { sessionId: string; turnId: number; at: number; workMs: number; quietMs: number } | null = null;
 
-function anchorLiveTurn(turn: { id: number; work_secs: number; quiet_secs: number }): void {
-  if (liveAnchor?.turnId === turn.id) return;
+function anchorLiveTurn(sessionId: string, turn: { id: number; work_secs: number; quiet_secs: number }): void {
+  if (liveAnchor?.sessionId === sessionId && liveAnchor?.turnId === turn.id) return;
   liveAnchor = {
+    sessionId,
     turnId: turn.id,
     at: Date.now(),
     workMs: Math.max(0, turn.work_secs) * 1000,
@@ -46,12 +48,32 @@ function anchorLiveTurn(turn: { id: number; work_secs: number; quiet_secs: numbe
   };
 }
 
+function runningTurnAgeMs(sessionId: string): number | null {
+  const s = selectedSession() as SessionWithTurn | undefined;
+  if (s?.id === sessionId && s.live_turn) anchorLiveTurn(sessionId, s.live_turn);
+  if (liveAnchor && liveAnchor.sessionId === sessionId) {
+    return liveAnchor.workMs + (Date.now() - liveAnchor.at);
+  }
+  const timing = liveTiming.get(sessionId);
+  return timing ? Date.now() - timing.startedAtMs : null;
+}
+
+function updateQueuedTurnAge(sessionId: string): void {
+  const el = document.querySelector<HTMLElement>('#queued-tray .queued-sub');
+  if (!el) return;
+  const ageMs = runningTurnAgeMs(sessionId);
+  el.textContent = ageMs === null
+    ? t('conversation.sendsAfterTurn')
+    : t('conversation.sendsAfterTurnWithAge', { age: formatElapsed(ageMs) });
+}
+
 function updateLiveTimingDisplay(sessionId: string): void {
   const el = document.getElementById('live-timing');
   if (!el) return;
+  if (liveAnchor && liveAnchor.sessionId !== sessionId) liveAnchor = null;
   const s = selectedSession() as SessionWithTurn | undefined;
-  if (s?.live_turn) anchorLiveTurn(s.live_turn);
-  if (!liveAnchor) { el.textContent = ''; return; }
+  if (s?.id === sessionId && s.live_turn) anchorLiveTurn(sessionId, s.live_turn);
+  if (!liveAnchor || liveAnchor.sessionId !== sessionId) { el.textContent = ''; return; }
   const now = Date.now();
   const elapsed = now - liveAnchor.at;
   el.textContent = t('conversation.liveTurnTiming', {
@@ -142,7 +164,7 @@ export function runCard(act: Actions, r: RunDto, opts: { compact?: boolean } = {
   const card = h('article', { class: 'card run-card' + (opts.compact ? ' compact' : ''), 'data-tone': tone },
     h('div', { class: 'run-top' },
       h('span', { class: 'run-id', text: r.id }),
-      h('span', { class: 'vendor-tag', 'data-vendor': r.vendor, text: r.vendor === 'codex' ? 'Codex' : 'Claude' }),
+      h('span', { class: 'vendor-tag', 'data-vendor': r.vendor, text: vendorLabel(r.vendor) }),
       r.model ? h('span', { class: 'vendor-tag', text: r.model }) : null,
       h('span', { class: 'grow' }),
       h('span', { class: 'pill-tag', 'data-tone': tone, text: runLabel(r.status) + (r.status === 'needs_review' && sha ? ' · ' + short(sha) : '') })),
@@ -227,10 +249,15 @@ export function renderChat(api: Api, act: Actions): void {
   tray.hidden = queued.length === 0;
   if (queued.length && s) {
     byId('queued-count').textContent = String(queued.length);
-    byId('queued-list').replaceChildren(...queued.map((m, idx) =>
-      h('li', { class: 'queued-item' },
-        h('span', { class: 'queued-text', text: m.text }),
-        h('span', { class: 'queued-pill', text: '#' + (idx + 1) }),
+    updateQueuedTurnAge(s.id);
+    byId('queued-list').replaceChildren(...queued.map((m, idx) => {
+      const sender = m.client_kind ? `${t('conversation.you')} · ${m.client_kind}` : t('conversation.you');
+      return h('li', { class: 'queued-item' },
+        h('div', { class: 'queued-body' },
+          h('div', { class: 'queued-meta' },
+            h('span', { class: 'queued-sender', text: sender }),
+            h('span', { class: 'queued-pill', text: '#' + (idx + 1) })),
+          h('div', { class: 'queued-text', text: m.text })),
         button(t('conversation.withdraw'), () => {
           void api.withdrawMessage(s.id, m.id).then(async ({ text }) => {
             // The server has already withdrawn it, so put the words back in the
@@ -243,9 +270,12 @@ export function renderChat(api: Api, act: Actions): void {
             act.tell(t('conversation.withdrawn'), 'info');
             await act.refresh();
           }).catch(act.problem);
-        }, 'btn-ghost queued-withdraw', { 'data-focus-key': 'withdraw-' + m.id }))));
+        }, 'btn-ghost queued-withdraw', { 'data-focus-key': 'withdraw-' + m.id }));
+    }));
   } else {
     byId('queued-list').replaceChildren();
+    const sub = tray.querySelector<HTMLElement>('.queued-sub');
+    if (sub) sub.textContent = t('conversation.sendsAfterTurn');
   }
   const history = byId('history');
   withFocusPreserved(history, () => {
@@ -323,10 +353,22 @@ export function renderLive(): void {
   const box = byId('live');
   box.hidden = !active;
   byId('cancel').hidden = !active;
-  if (!active || !sid) return;
+  const think = byId<HTMLDetailsElement>('live-think');
+  if (!active || !sid) {
+    if (!sid || (liveAnchor && liveAnchor.sessionId !== sid)) liveAnchor = null;
+    think.hidden = true;
+    byId('live-reasoning').textContent = '';
+    byId('live-state').textContent = '';
+    const timing = document.getElementById('live-timing');
+    if (timing) timing.textContent = '';
+    const stream = byId('stream');
+    if (stream.textContent !== '') stream.textContent = '';
+    return;
+  }
   ensureLiveControls();
   updateLiveTimingDisplay(sid);
-  const think = byId<HTMLDetailsElement>('live-think');
+  const tray = document.getElementById('queued-tray');
+  if (tray && !tray.hidden) updateQueuedTurnAge(sid);
   const reasoning = streamLive?.reasoning ?? '';
   const text = streamLive?.text ?? '';
   think.hidden = !reasoning;

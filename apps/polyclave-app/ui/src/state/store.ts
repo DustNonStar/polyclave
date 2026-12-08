@@ -110,7 +110,7 @@ export function vendorLabel(v: Vendor | string): string {
     case 'codex': return 'Codex';
     case 'claude': return 'Claude';
     case 'agy': return 'Antigravity';
-    case 'dsh': return 'DSH';
+    case 'dsh': return 'DeepSeek';
     default: return v;
   }
 }

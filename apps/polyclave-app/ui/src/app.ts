@@ -245,7 +245,7 @@ async function frame(f: Frame): Promise<void> {
   }
   if (kind === 'finished') {
     S.live.delete(id);
-    if (id === S.selected) renderLive();
+    if (id === S.selected && !S.global) renderLive();
     if (!S.live.size) document.dispatchEvent(new Event(reviewing ? 'pc-review' : 'pc-idle'));
     renderSidebar(act); renderStatus();
     if (e.message.success === false && id === S.selected) act.tell(t('app.turnIncomplete'));
