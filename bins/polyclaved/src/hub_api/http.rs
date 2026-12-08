@@ -176,6 +176,10 @@ pub fn router(hub: Hub) -> Router {
         .route("/pr-gates/{id}/run", post(run_pr_gate))
         .route("/pr-gates/{id}/diff", axum::routing::get(pr_gate_diff))
         .route("/pr-gates/{id}/approve", post(approve_pr_gate))
+        .route(
+            "/maintenance/branch-cleanup",
+            axum::routing::get(branch_cleanup_reports),
+        )
         .route("/attention", axum::routing::get(attention_items))
         .route("/pause", axum::routing::get(pause_state).post(pause))
         .route("/resume", post(resume))
@@ -1347,6 +1351,25 @@ async fn approve_pr_gate(
 async fn pr_gate(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
     let gate = run_blocking(move || hub.store.pr_gate(&id).map_err(HttpError::from)).await?;
     Ok(Json(json!(gate)))
+}
+
+async fn branch_cleanup_reports(State(hub): State<Hub>) -> Reply {
+    let (one_time, merges) = run_blocking(move || {
+        let one_time = hub
+            .store
+            .list_project_branch_cleanups()
+            .map_err(HttpError::from)?;
+        let merges = hub
+            .store
+            .list_merge_branch_cleanups()
+            .map_err(HttpError::from)?;
+        Ok::<_, HttpError>((one_time, merges))
+    })
+    .await?;
+    Ok(Json(json!({
+        "one_time": one_time,
+        "merges": merges,
+    })))
 }
 
 #[derive(Deserialize)]

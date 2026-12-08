@@ -117,6 +117,10 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     });
     store.hub_recover_inputs().map_err(io::Error::other)?;
     let _ = polyclave_hub::pr_gate::recover_stalled_pr_gates(&store);
+    let cleanup_store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        polyclave_hub::branch_cleanup::run_one_time_cleanup_all_projects(&cleanup_store);
+    });
     store.builtin_profiles().map_err(io::Error::other)?;
     let hub = hub_api::Hub::new(
         store.clone(),

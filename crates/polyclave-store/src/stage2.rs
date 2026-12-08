@@ -144,6 +144,17 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            repo_cwd                       TEXT PRIMARY KEY,
            job_branch_host_checks_enabled INTEGER NOT NULL DEFAULT 0 CHECK (job_branch_host_checks_enabled IN (0, 1)),
            updated_at                     TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS project_branch_cleanups (
+           repo_cwd    TEXT PRIMARY KEY,
+           ran_at      TEXT NOT NULL,
+           report_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS merge_branch_cleanups (
+           gate_id     TEXT PRIMARY KEY,
+           repo_cwd    TEXT NOT NULL,
+           ran_at      TEXT NOT NULL,
+           report_json TEXT NOT NULL
          );",
     )?;
     let has_check_status: bool = db.query_row(
@@ -425,6 +436,17 @@ CREATE TABLE IF NOT EXISTS host_pause_state (
 );
 INSERT OR IGNORE INTO host_pause_state(singleton,paused,reason,updated_at)
   VALUES(1,0,NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+CREATE TABLE IF NOT EXISTS project_branch_cleanups (
+  repo_cwd    TEXT PRIMARY KEY,
+  ran_at      TEXT NOT NULL,
+  report_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS merge_branch_cleanups (
+  gate_id     TEXT PRIMARY KEY,
+  repo_cwd    TEXT NOT NULL,
+  ran_at      TEXT NOT NULL,
+  report_json TEXT NOT NULL
+);
 ";
 
 pub struct NewCouncil {
@@ -2007,6 +2029,256 @@ impl Store {
             Ok(state)
         })
     }
+
+    pub fn run_cleanup_info(&self, run_id: &str) -> Result<Option<RunCleanupInfo>> {
+        let run_id = run_id.to_owned();
+        self.read(move |db| {
+            db.query_row(
+                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status
+                 FROM runs WHERE id=?1",
+                [&run_id],
+                row_to_run_cleanup_info,
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
+    pub fn runs_for_ticket_cleanup(&self, ticket_id: &str) -> Result<Vec<RunCleanupInfo>> {
+        let ticket_id = ticket_id.to_owned();
+        self.read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status
+                 FROM runs WHERE ticket_id=?1 ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([&ticket_id], row_to_run_cleanup_info)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn runs_for_repo_cleanup(&self, repo_cwd: &str) -> Result<Vec<RunCleanupInfo>> {
+        let variants = repo_cwd_variants(repo_cwd);
+        self.read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status
+                 FROM runs WHERE repo_cwd IN (?1, ?2, ?3) ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map(
+                    params![variants[0], variants[1], variants[2]],
+                    row_to_run_cleanup_info,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn distinct_project_repos_for_cleanup(&self) -> Result<Vec<String>> {
+        self.read(|db| {
+            let mut stmt =
+                db.prepare("SELECT DISTINCT repo_cwd FROM runs ORDER BY repo_cwd ASC")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn has_project_branch_cleanup(&self, repo_cwd: &str) -> Result<bool> {
+        let variants = repo_cwd_variants(repo_cwd);
+        self.read(move |db| {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_branch_cleanups WHERE repo_cwd IN (?1, ?2, ?3))",
+                params![variants[0], variants[1], variants[2]],
+                |r| r.get(0),
+            )?;
+            Ok(exists)
+        })
+    }
+
+    pub fn record_project_branch_cleanup(&self, repo_cwd: &str, report: &Value) -> Result<bool> {
+        ensure(!repo_cwd.trim().is_empty(), "repository path is required")?;
+        let variants = repo_cwd_variants(repo_cwd);
+        let key = variants[0].clone();
+        let report_json = serde_json::to_string(report)?;
+        self.write(move |db| {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_branch_cleanups WHERE repo_cwd IN (?1, ?2, ?3))",
+                params![variants[0], variants[1], variants[2]],
+                |r| r.get(0),
+            )?;
+            if exists {
+                return Ok(false);
+            }
+            let at = now(db)?;
+            db.execute(
+                "INSERT INTO project_branch_cleanups(repo_cwd, ran_at, report_json)
+                 VALUES(?1, ?2, ?3)",
+                params![key, at, report_json],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn project_branch_cleanup_report(
+        &self,
+        repo_cwd: &str,
+    ) -> Result<Option<ProjectBranchCleanupRecord>> {
+        let variants = repo_cwd_variants(repo_cwd);
+        self.read(move |db| {
+            let row: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT repo_cwd, ran_at, report_json FROM project_branch_cleanups
+                     WHERE repo_cwd IN (?1, ?2, ?3)
+                     ORDER BY CASE WHEN repo_cwd=?1 THEN 0 ELSE 1 END LIMIT 1",
+                    params![variants[0], variants[1], variants[2]],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            match row {
+                Some((repo_cwd, ran_at, raw)) => Ok(Some(ProjectBranchCleanupRecord {
+                    repo_cwd,
+                    ran_at,
+                    report: serde_json::from_str(&raw)?,
+                })),
+                None => Ok(None),
+            }
+        })
+    }
+
+    pub fn list_project_branch_cleanups(&self) -> Result<Vec<ProjectBranchCleanupRecord>> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT repo_cwd, ran_at, report_json FROM project_branch_cleanups ORDER BY ran_at DESC, repo_cwd ASC",
+            )?;
+            let mut out = Vec::new();
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (repo_cwd, ran_at, raw) = row?;
+                out.push(ProjectBranchCleanupRecord {
+                    repo_cwd,
+                    ran_at,
+                    report: serde_json::from_str(&raw)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn record_merge_branch_cleanup(
+        &self,
+        gate_id: &str,
+        repo_cwd: &str,
+        report: &Value,
+    ) -> Result<()> {
+        let gate_id = gate_id.to_owned();
+        let repo_cwd = repo_cwd.to_owned();
+        let report_json = serde_json::to_string(report)?;
+        self.write(move |db| {
+            let at = now(db)?;
+            db.execute(
+                "INSERT INTO merge_branch_cleanups(gate_id, repo_cwd, ran_at, report_json)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(gate_id) DO UPDATE SET
+                   repo_cwd=excluded.repo_cwd,
+                   ran_at=excluded.ran_at,
+                   report_json=excluded.report_json",
+                params![gate_id, repo_cwd, at, report_json],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_merge_branch_cleanups(&self) -> Result<Vec<MergeBranchCleanupRecord>> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT gate_id, repo_cwd, ran_at, report_json FROM merge_branch_cleanups ORDER BY ran_at DESC, gate_id ASC LIMIT 100",
+            )?;
+            let mut out = Vec::new();
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                let (gate_id, repo_cwd, ran_at, raw) = row?;
+                out.push(MergeBranchCleanupRecord {
+                    gate_id,
+                    repo_cwd,
+                    ran_at,
+                    report: serde_json::from_str(&raw)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunCleanupInfo {
+    pub id: String,
+    pub ticket_id: String,
+    pub repo_cwd: String,
+    pub mirror_remote: String,
+    pub base_branch: String,
+    pub base_sha: String,
+    pub result_sha: Option<String>,
+    pub status: polyclave_proto::RunStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProjectBranchCleanupRecord {
+    pub repo_cwd: String,
+    pub ran_at: String,
+    pub report: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MergeBranchCleanupRecord {
+    pub gate_id: String,
+    pub repo_cwd: String,
+    pub ran_at: String,
+    pub report: Value,
+}
+
+fn row_to_run_cleanup_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunCleanupInfo> {
+    let raw_status: String = row.get(7)?;
+    let status: polyclave_proto::RunStatus = serde_json::from_value(Value::String(raw_status))
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err))
+        })?;
+    Ok(RunCleanupInfo {
+        id: row.get(0)?,
+        ticket_id: row.get(1)?,
+        repo_cwd: row.get(2)?,
+        mirror_remote: row.get(3)?,
+        base_branch: row.get(4)?,
+        base_sha: row.get(5)?,
+        result_sha: row.get(6)?,
+        status,
+    })
+}
+
+fn repo_cwd_variants(repo_cwd: &str) -> [String; 3] {
+    let raw = repo_cwd.to_owned();
+    let canonical_raw = std::fs::canonicalize(repo_cwd)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| raw.clone());
+    let canonical_clean = canonical_raw
+        .strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or_else(|| canonical_raw.clone());
+    [canonical_clean, canonical_raw, raw]
 }
 
 #[cfg(test)]
@@ -2575,5 +2847,49 @@ mod tests {
             std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(probe_sandbox_exec_outcome(&ok_bin), Some(true));
         }
+    }
+
+    #[test]
+    fn branch_cleanup_records_run_once_per_project_and_load_run_cleanup_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("project");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_str().unwrap().to_owned();
+
+        let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+        seed_run(&store, "t1", "r1", &repo_str);
+        seed_run(&store, "t1", "r2", &repo_str);
+
+        assert!(!store.has_project_branch_cleanup(&repo_str).unwrap());
+        let first_report = serde_json::json!({ "deleted": ["r1"], "kept": ["r2"] });
+        assert!(store
+            .record_project_branch_cleanup(&repo_str, &first_report)
+            .unwrap());
+        assert!(store.has_project_branch_cleanup(&repo_str).unwrap());
+
+        // Second recording for the same project is refused (one-time) and preserves the first report.
+        let second_report = serde_json::json!({ "deleted": ["other"], "kept": [] });
+        assert!(!store
+            .record_project_branch_cleanup(&repo_str, &second_report)
+            .unwrap());
+        let loaded = store
+            .project_branch_cleanup_report(&repo_str)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.report, first_report);
+
+        // Merge cleanup reports and run lookups round-trip.
+        store
+            .record_merge_branch_cleanup(
+                "g1",
+                &repo_str,
+                &serde_json::json!({ "deleted": ["polyclave/r1"], "kept": [] }),
+            )
+            .unwrap();
+        assert_eq!(store.list_merge_branch_cleanups().unwrap().len(), 1);
+        assert_eq!(store.runs_for_ticket_cleanup("t1").unwrap().len(), 2);
+        assert_eq!(store.runs_for_repo_cleanup(&repo_str).unwrap().len(), 2);
+        assert_eq!(store.run_cleanup_info("r1").unwrap().unwrap().id, "r1");
+        assert_eq!(store.distinct_project_repos_for_cleanup().unwrap().len(), 1);
     }
 }

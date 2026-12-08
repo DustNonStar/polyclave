@@ -25,8 +25,9 @@ pub use memory::{CandidateMemory, Curator, MemoryAction, MemoryFilter};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 pub use stage2::{
-    host_check_sandbox_available, CouncilCheckpoint, NewCouncil, NewJobBranchPrGate, NewPrGate,
-    NewPrGateCheck, NewPrReview, NewProposal, ScmCursor,
+    host_check_sandbox_available, CouncilCheckpoint, MergeBranchCleanupRecord, NewCouncil,
+    NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, NewProposal,
+    ProjectBranchCleanupRecord, RunCleanupInfo, ScmCursor,
 };
 pub use stage4::local_embedding;
 pub use test_results::{record_test_result, test_results_for_sha, NewTestResult, TestResultChange};

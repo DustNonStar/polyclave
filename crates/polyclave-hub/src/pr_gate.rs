@@ -2167,7 +2167,7 @@ fn is_full_oid(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn clean_git(git: &Path, mirror: &Path) -> Command {
+pub(crate) fn clean_git(git: &Path, mirror: &Path) -> Command {
     let mut cmd = Command::new(git);
     for (key, _) in std::env::vars_os() {
         if key
@@ -5669,6 +5669,15 @@ async fn merge_immediately(
                 .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
                 .map_err(map_store_err)?;
             close_settled_ticket(deps.store, &merged)?;
+            let cleanup_store = deps.store.clone();
+            let cleanup_gate = merged.clone();
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                crate::branch_cleanup::cleanup_after_confirmed_merge(&cleanup_store, &cleanup_gate);
+            })
+            .await
+            {
+                eprintln!("branch cleanup task failed for gate {}: {err}", merged.id);
+            }
             drop(guard);
             Ok(merged)
         }

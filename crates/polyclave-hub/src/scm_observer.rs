@@ -362,6 +362,18 @@ impl ScmObserver {
                     .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
                     .map_err(map_store_err)?;
                 crate::pr_gate::close_settled_ticket(&self.store, &merged)?;
+                let cleanup_store = self.store.clone();
+                let cleanup_gate = merged.clone();
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    crate::branch_cleanup::cleanup_after_confirmed_merge(
+                        &cleanup_store,
+                        &cleanup_gate,
+                    );
+                })
+                .await
+                {
+                    eprintln!("branch cleanup task failed for gate {}: {err}", merged.id);
+                }
                 let ev = ObservedEvent {
                     gate_id: gate.id.clone(),
                     run_id: gate.run_id.clone(),

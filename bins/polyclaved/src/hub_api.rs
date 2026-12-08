@@ -2072,6 +2072,19 @@ impl Hub {
                         _ => Error::Store,
                     })?;
                 polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
+                let cleanup_store = self.store.clone();
+                let cleanup_gate = merged.clone();
+                if let Err(err) = blocking(move || {
+                    polyclave_hub::branch_cleanup::cleanup_after_confirmed_merge(
+                        &cleanup_store,
+                        &cleanup_gate,
+                    );
+                    Ok(())
+                })
+                .await
+                {
+                    eprintln!("branch cleanup failed for local gate {gate_id}: {err:?}");
+                }
                 if let Some(hub) = hub_session_id.as_deref() {
                     let _ = self.store.hub_enqueue_external(
                         hub,
