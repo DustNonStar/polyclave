@@ -43,6 +43,7 @@ The project's goal is for the lead and its AIs to run development without the us
 
 12. Per-Run gates still push before review. Job-branch gates review first.
 13. Redesign of `detect_sandbox_denial`.
+13a. **UI checks inside Worker sandboxes.** Workers of every vendor have no `node_modules` in the sandbox, so they cannot run `tsc`, `npm run build` or `test:browser`. In 8.2 every UI job lost a CI or fix round to a type error or browser failure that only the host or CI found (job A: `client_kind`; job B B1: `noUncheckedIndexedAccess` in `chat.ts`). Options: a read-only `node_modules` mount or offline package cache in the sandbox, or a host-side `tsc` step before a Run reports done.
 14. Move the sandbox probe from `polyclave-store` to `polyclave-os`. This needs a store→os dependency and moving the tests.
 15. Ticket design:
     - one Ticket per user message;
