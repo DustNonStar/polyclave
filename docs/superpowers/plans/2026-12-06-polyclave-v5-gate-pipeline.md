@@ -143,20 +143,20 @@ Branch: `lead/gate-cleanup`
 
 ### Task C1 (was Task 1d, user decision 2026-12-07): branches are deleted once the merge is confirmed
 
-- [ ] **Step 1:** on every confirmed merge the host deletes `polyclave/<runId>` in the project and `agent/<runId>/a<n>` in the mirror.
-- [ ] **Step 2:** one-time cleanup of existing `polyclave/*` (about 140): delete when the Run is failed or interrupted, or when `git cherry main <branch>` prints only `-` lines; keep and report anything else; never delete a branch checked out in a worktree.
-- [ ] **Step 3: acceptance (real-path).** Test both through the real path on a scratch repository: a merged Run's branch and mirror ref disappear; an unmerged branch survives and is reported; a checked-out branch survives.
-- [ ] **Step 4:** commit `feat(hub): delete merged run branches and mirror refs`.
+- [x] **Step 1:** on every confirmed merge the host deletes `polyclave/<runId>` in the project and `agent/<runId>/a<n>` in the mirror.
+- [x] **Step 2:** one-time cleanup of existing `polyclave/*` (about 140): delete when the Run is failed or interrupted, or when `git cherry main <branch>` prints only `-` lines; keep and report anything else; never delete a branch checked out in a worktree.
+- [x] **Step 3: acceptance (real-path).** Test both through the real path on a scratch repository: a merged Run's branch and mirror ref disappear; an unmerged branch survives and is reported; a checked-out branch survives.
+- [x] **Step 4:** commit `feat(hub): delete merged run branches and mirror refs`.
 
 ### Task C2: also prune the mirror's `refs/bases/<runId>` for deleted Runs
 
-- [ ] **Step 1:** apply the same confirmed-merge and one-time cleanup rules to the mirror's `refs/bases/<runId>` for deleted Runs (never prune a ref for an unmerged or checked-out Run).
-- [ ] **Step 2: acceptance (real-path).** Through the real path on a scratch repository, `refs/bases/<runId>` is pruned for deleted Runs while unmerged and checked-out Runs' refs survive.
-- [ ] **Step 3:** commit `feat(hub): prune mirror refs/bases for deleted runs`.
+- [x] **Step 1:** apply the same confirmed-merge and one-time cleanup rules to the mirror's `refs/bases/<runId>` for deleted Runs (never prune a ref for an unmerged or checked-out Run).
+- [x] **Step 2: acceptance (real-path).** Through the real path on a scratch repository, `refs/bases/<runId>` is pruned for deleted Runs while unmerged and checked-out Runs' refs survive.
+- [x] **Step 3:** commit `feat(hub): prune mirror refs/bases for deleted runs`.
 
 ### Task C3: sweep stale `polyclave-check-*` scratch dirs at daemon start
 
-- [ ] **Step 1:** at daemon start, sweep stale `polyclave-check-*` scratch directories from the temp directory (they leak if the daemon is killed with `SIGKILL` while a sandboxed host check is running).
+- [x] **Step 1:** at daemon start, sweep stale `polyclave-check-*` scratch directories from the temp directory (they leak if the daemon is killed with `SIGKILL` while a sandboxed host check is running).
 
 #### Deferred from `gate-sandbox` (small follow-ups)
 

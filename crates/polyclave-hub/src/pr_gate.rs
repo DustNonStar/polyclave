@@ -1353,6 +1353,136 @@ fn is_missing_browser_error(output: &str) -> bool {
                 || lower.contains("no such file")))
 }
 
+const CHECK_SCRATCH_DIR_PREFIX: &str = "polyclave-check-";
+
+/// Maximum age before an orphaned `polyclave-check-*` scratch directory in the
+/// system temp dir is considered stale and swept at daemon startup.
+pub const STALE_CHECK_SCRATCH_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(6 * 3600);
+
+fn canonical_check_scratch_root() -> PathBuf {
+    polyclave_os::canonical_real_path(&std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+/// Sweeps stale `polyclave-check-*` scratch directories leaked when a daemon
+/// dies (e.g. `SIGKILL`) mid-check.
+///
+/// Active check scratch directories are never touched: this runs at daemon
+/// start (`spawn_blocking`) before any gate executes on this daemon, and
+/// [`STALE_CHECK_SCRATCH_MAX_AGE`] (6 hours) protects any scratch directory in
+/// use by a concurrently running daemon or check process.
+///
+/// Errors are logged and never fail daemon startup.
+pub fn sweep_stale_check_scratch_dirs() -> usize {
+    let root = canonical_check_scratch_root();
+    let removed = sweep_stale_check_scratch_dirs_in(
+        &root,
+        std::time::SystemTime::now(),
+        STALE_CHECK_SCRATCH_MAX_AGE,
+    );
+    eprintln!("check scratch sweep: removed {removed} stale dir(s)");
+    removed
+}
+
+pub(crate) fn sweep_stale_check_scratch_dirs_in(
+    root: &Path,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> usize {
+    let root_meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) => {
+            eprintln!("check scratch sweep skipped {}: {err}", root.display());
+            return 0;
+        }
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        eprintln!(
+            "check scratch sweep skipped non-directory {}",
+            root.display()
+        );
+        return 0;
+    }
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!(
+                "check scratch sweep failed to read {}: {err}",
+                root.display()
+            );
+            return 0;
+        }
+    };
+    let mut removed = 0usize;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("check scratch sweep failed to read entry: {err}");
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        if !file_name
+            .to_string_lossy()
+            .starts_with(CHECK_SCRATCH_DIR_PREFIX)
+        {
+            continue;
+        }
+        let path = entry.path();
+        // Use `symlink_metadata` and never follow a symlink: on `symlink_metadata`,
+        // both `is_symlink()` is true and `is_dir()` is false for symlinks.
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                eprintln!(
+                    "check scratch sweep symlink_metadata failed for {}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        if !polyclave_os::is_owned_by_current_user(&meta) {
+            continue;
+        }
+        let mtime = match meta.modified() {
+            Ok(mtime) => mtime,
+            Err(err) => {
+                eprintln!(
+                    "check scratch sweep mtime lookup failed for {}: {err}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        let Ok(age) = now.duration_since(mtime) else {
+            // Mtime is in the future relative to `now` (e.g. clock skew); keep.
+            continue;
+        };
+        if age < max_age {
+            continue;
+        }
+        // `path` has been verified via `symlink_metadata` to be a real directory
+        // (not a symlink). Rust's `std::fs::remove_dir_all` opens the directory
+        // with `O_NOFOLLOW` on Unix (macOS/Linux) and unlinks nested symlinks
+        // (`unlinkat`) without traversing them, and on Windows removes
+        // reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`) without descending
+        // into their targets.
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(err) => eprintln!(
+                "check scratch sweep failed to remove {}: {err}",
+                path.display()
+            ),
+        }
+    }
+    removed
+}
+
 #[cfg(target_os = "macos")]
 struct CheckScratchDir(PathBuf);
 
@@ -1362,8 +1492,7 @@ impl CheckScratchDir {
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let base = polyclave_os::canonical_real_path(&std::env::temp_dir())
-            .unwrap_or_else(|_| std::env::temp_dir());
+        let base = canonical_check_scratch_root();
         let pid = std::process::id();
         for _ in 0..32 {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1371,7 +1500,7 @@ impl CheckScratchDir {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let candidate = base.join(format!("polyclave-check-{pid}-{nanos}-{n}"));
+            let candidate = base.join(format!("{CHECK_SCRATCH_DIR_PREFIX}{pid}-{nanos}-{n}"));
             match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
                 Ok(()) => {
                     let canon = polyclave_os::canonical_real_path(&candidate).unwrap_or(candidate);

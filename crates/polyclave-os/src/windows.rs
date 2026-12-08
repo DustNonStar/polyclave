@@ -1235,6 +1235,10 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     ok(unsafe { CreateDirectoryW(w(path.as_os_str()).as_ptr(), &security_attributes(&sd)) })
 }
 
+pub fn is_owned_by_current_user(_metadata: &std::fs::Metadata) -> bool {
+    true
+}
+
 pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     let sd = only_current_user()?;
     let file = owned(unsafe {

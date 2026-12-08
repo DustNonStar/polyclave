@@ -28,8 +28,8 @@ pub use path::{
     augmented_path_env, canonical_real_path, prepare_isolated_link, resolve_cli_binary,
 };
 pub use platform::{
-    boot_epoch, create_private_dir, desktop_idle_secs, process_identity, scope_children,
-    scope_subtree, write_private_file,
+    boot_epoch, create_private_dir, desktop_idle_secs, is_owned_by_current_user, process_identity,
+    scope_children, scope_subtree, write_private_file,
 };
 
 /// Sample of a live process belonging to a turn scope.

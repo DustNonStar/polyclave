@@ -8663,3 +8663,85 @@ async fn base_prerequisite_lookup_errors_fail_closed_while_missing_path_at_valid
         "could not verify prerequisite at base: Cargo.toml"
     );
 }
+
+#[test]
+fn sweep_stale_check_scratch_dirs_removes_only_old_matching_dirs_and_never_follows_symlinks() {
+    #[cfg(unix)]
+    fn set_entry_mtime(path: &Path, _is_dir: bool, mtime: std::time::SystemTime) {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+    #[cfg(windows)]
+    fn set_entry_mtime(path: &Path, is_dir: bool, mtime: std::time::SystemTime) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.access_mode(0x0100);
+        if is_dir {
+            opts.custom_flags(0x0200_0000);
+        }
+        opts.open(path).unwrap().set_modified(mtime).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let temp_root = root.join("temp");
+    let outside = root.join("outside");
+    let nested_outside = root.join("nested-outside");
+    std::fs::create_dir_all(&temp_root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&nested_outside).unwrap();
+    std::fs::write(outside.join("sentinel.txt"), "keep-outside").unwrap();
+    std::fs::write(nested_outside.join("sentinel.txt"), "keep-nested-outside").unwrap();
+
+    let now = std::time::SystemTime::now();
+    let old_mtime = now - STALE_CHECK_SCRATCH_MAX_AGE - std::time::Duration::from_secs(60);
+
+    // 1. Old matching directory (with a nested symlink to `nested_outside`) -> removed, target untouched.
+    let old_dir = temp_root.join("polyclave-check-x");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::write(old_dir.join("marker.txt"), "stale").unwrap();
+    polyclave_os::prepare_isolated_link(&nested_outside, &old_dir.join("inner-link")).unwrap();
+    set_entry_mtime(&old_dir, true, old_mtime);
+
+    // 2. Fresh matching directory -> kept.
+    let fresh_dir = temp_root.join("polyclave-check-fresh");
+    std::fs::create_dir_all(&fresh_dir).unwrap();
+    std::fs::write(fresh_dir.join("marker.txt"), "fresh").unwrap();
+
+    // 3. Symlink named `polyclave-check-y` pointing to `outside` -> kept and target untouched.
+    let symlink_entry = temp_root.join("polyclave-check-y");
+    polyclave_os::prepare_isolated_link(&outside, &symlink_entry).unwrap();
+
+    // 4. Old regular file named `polyclave-check-z` -> kept.
+    let file_entry = temp_root.join("polyclave-check-z");
+    std::fs::write(&file_entry, "not-a-dir").unwrap();
+    set_entry_mtime(&file_entry, false, old_mtime);
+
+    // 5. Old non-matching directory `other-dir` -> kept.
+    let other_dir = temp_root.join("other-dir");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::write(other_dir.join("keep.txt"), "other").unwrap();
+    set_entry_mtime(&other_dir, true, old_mtime);
+
+    let removed = sweep_stale_check_scratch_dirs_in(&temp_root, now, STALE_CHECK_SCRATCH_MAX_AGE);
+    assert_eq!(removed, 1);
+
+    assert!(!old_dir.exists());
+    assert!(fresh_dir.is_dir());
+    assert!(std::fs::symlink_metadata(&symlink_entry)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("sentinel.txt")).unwrap(),
+        "keep-outside"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested_outside.join("sentinel.txt")).unwrap(),
+        "keep-nested-outside"
+    );
+    assert!(file_entry.is_file());
+    assert!(other_dir.is_dir());
+}
