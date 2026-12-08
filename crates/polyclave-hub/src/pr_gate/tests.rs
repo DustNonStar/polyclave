@@ -5507,6 +5507,7 @@ struct JobScratchFixture {
     repo: PathBuf,
     mirror: PathBuf,
     base_sha: String,
+    #[cfg(target_os = "macos")]
     c1_sha: String,
     c2_sha: String,
     store: Store,
@@ -5574,7 +5575,10 @@ fn setup_job_branch_scratch(job_branch: &str) -> JobScratchFixture {
     let mirror_str = mirror.to_string_lossy().into_owned();
     let job_branch_owned = job_branch.to_owned();
     let base_clone = base_sha.clone();
+    #[cfg(target_os = "macos")]
     let c1_clone = c1_sha.clone();
+    #[cfg(not(target_os = "macos"))]
+    let c1_clone = c1_sha;
     let c2_clone = c2_sha.clone();
     store
         .write(move |db| {
@@ -5614,6 +5618,7 @@ fn setup_job_branch_scratch(job_branch: &str) -> JobScratchFixture {
         repo,
         mirror,
         base_sha,
+        #[cfg(target_os = "macos")]
         c1_sha,
         c2_sha,
         store,
@@ -8050,6 +8055,7 @@ async fn job_branch_deleting_base_cargo_toml_fails_check_and_stays_awaiting_chec
         repo,
         mirror,
         base_sha,
+        #[cfg(target_os = "macos")]
         c1_sha: head_sha.clone(),
         c2_sha: head_sha.clone(),
         store,

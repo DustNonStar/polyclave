@@ -1153,6 +1153,7 @@ fn remove_symlink_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Resul
     std::fs::remove_file(path)
 }
 
+#[cfg(target_os = "macos")]
 fn check_command_allowed_env(cmd: &mut Command) {
     const ALLOWED_ENV_KEYS: &[&str] = &[
         "PATH",
@@ -1338,6 +1339,7 @@ fn configured_chromium_path(cmd: &HostCheckCommand) -> Option<std::ffi::OsString
 }
 
 /// Detects Playwright/browser-launch diagnostics indicating a missing browser binary.
+#[cfg(target_os = "macos")]
 fn is_missing_browser_error(output: &str) -> bool {
     let lower = output.to_ascii_lowercase();
     lower.contains("browser not installed")
@@ -1765,12 +1767,12 @@ impl RealHostCheckRunner {
                         &home_override,
                         sandbox_probe,
                     );
-                    return Ok(HostCheckOutcome {
+                    Ok(HostCheckOutcome {
                         command: display,
                         exit_status: -1,
                         output: NO_SANDBOX_REASON.to_owned(),
                         passed: false,
-                    });
+                    })
                 }
                 #[cfg(target_os = "macos")]
                 {
