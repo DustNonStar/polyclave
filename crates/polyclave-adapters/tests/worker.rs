@@ -774,15 +774,15 @@ fn agy_login_token_links_into_worker_and_hub_homes_refreshes_and_clears_when_abs
     std::fs::write(src_a.join(login), "fixture-login-a").unwrap();
     std::fs::write(src_b.join(login), "fixture-login-b").unwrap();
 
-    let prepares: [(
-        &str,
-        fn(&Path, Vendor, Option<&Path>) -> Result<PathBuf, Error>,
-    ); 2] = [
-        ("isolated-homes", prepare_isolated_home_from),
-        ("hub-homes", prepare_hub_home_from),
-    ];
-    for (bucket, prepare) in prepares {
-        let home = prepare(&state, Vendor::Agy, Some(&src_a)).unwrap();
+    for (bucket, to_hub) in [("isolated-homes", false), ("hub-homes", true)] {
+        let prepare = |state: &Path, src: &Path| {
+            if to_hub {
+                prepare_hub_home_from(state, Vendor::Agy, Some(src))
+            } else {
+                prepare_isolated_home_from(state, Vendor::Agy, Some(src))
+            }
+        };
+        let home = prepare(&state, &src_a).unwrap();
         assert!(home.ends_with(format!("{bucket}/agy")), "{home:?}");
         let dst = home.join(login);
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "fixture-login-a");
@@ -803,12 +803,12 @@ fn agy_login_token_links_into_worker_and_hub_homes_refreshes_and_clears_when_abs
         }
 
         // A login written to a new source location refreshes the link in place.
-        let home_again = prepare(&state, Vendor::Agy, Some(&src_b)).unwrap();
+        let home_again = prepare(&state, &src_b).unwrap();
         assert_eq!(home_again, home);
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "fixture-login-b");
 
         // A source without the login file leaves no stale link behind.
-        prepare(&state, Vendor::Agy, Some(&src_without_login)).unwrap();
+        prepare(&state, &src_without_login).unwrap();
         assert!(
             !dst.exists(),
             "{dst:?} must not resolve after the source went away"
