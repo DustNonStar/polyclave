@@ -46,13 +46,129 @@ export function button(text: string | Child[], action: () => void, cls?: string,
   return b;
 }
 
-/** Render text, turning `inline code` spans into neutral code chips. */
+/** A deliberately small Markdown subset. All input remains text, never HTML. */
+function inline(parent: Node, text: string, depth = 0): void {
+  if (depth >= 4) { parent.appendChild(document.createTextNode(text)); return; }
+  // Record the next delimiter in one backwards pass, keeping malformed input linear.
+  const next: Record<string, Int32Array> = {};
+  for (const marker of ['`', '*', '**', '_', '__', '](', ')']) {
+    const positions = new Int32Array(text.length + 1);
+    let found = -1;
+    for (let i = text.length - 1; i >= 0; i--) {
+      if (text.startsWith(marker, i)) found = i;
+      positions[i] = found;
+    }
+    positions[text.length] = -1;
+    next[marker] = positions;
+  }
+  const lookup = (marker: string, from: number): number => next[marker]?.[from] ?? -1;
+  let start = 0;
+  let i = 0;
+  const flush = (end: number): void => {
+    if (end > start) parent.appendChild(document.createTextNode(text.slice(start, end)));
+  };
+  while (i < text.length) {
+    const ch = text[i];
+    let marker = '';
+    if (ch === '`') marker = '`';
+    else if (ch === '*' || ch === '_') marker = text[i + 1] === ch ? ch + ch : ch;
+    if (marker) {
+      const end = lookup(marker, i + marker.length);
+      if (end > i + marker.length) {
+        flush(i);
+        const node = document.createElement(marker === '`' ? 'code' : marker.length === 2 ? 'strong' : 'em');
+        if (marker === '`') { node.className = 'inline'; node.textContent = text.slice(i + 1, end); }
+        else inline(node, text.slice(i + marker.length, end), depth + 1);
+        parent.appendChild(node);
+        i = end + marker.length; start = i; continue;
+      }
+    } else if (ch === '[' && (i === 0 || text[i - 1] !== '!')) {
+      const mid = lookup('](', i + 1);
+      const end = mid < 0 ? -1 : lookup(')', mid + 2);
+      if (mid > i + 1 && end > mid + 2) {
+        const url = text.slice(mid + 2, end);
+        if (/^https?:\/\//i.test(url)) {
+          try {
+            const parsed = new URL(url);
+            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+              flush(i);
+              const link = document.createElement('a');
+              link.href = url; link.rel = 'noopener noreferrer'; link.target = '_blank';
+              link.textContent = text.slice(i + 1, mid);
+              parent.appendChild(link);
+              i = end + 1; start = i; continue;
+            }
+          } catch { /* Invalid destinations remain literal text. */ }
+        }
+        i = end + 1; continue;
+      }
+    }
+    i++;
+  }
+  flush(text.length);
+}
+
 export function richText(text: string): DocumentFragment {
   const out = document.createDocumentFragment();
-  const parts = text.split(/(`[^`\n]{1,200}`)/g);
-  for (const part of parts) {
-    if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) out.append(h('code', { class: 'inline', text: part.slice(1, -1) }));
-    else if (part) out.append(document.createTextNode(part));
+  const lines = text.split('\n');
+  const cells = (line: string): string[] => line.replace(/^\s*\||\|\s*$/g, '').split('|').map(cell => cell.trim());
+  const separator = (line: string): boolean => {
+    const parts = cells(line);
+    return line.includes('|') && parts.length > 0 && parts.every(cell => /^:?-{3,}:?$/.test(cell));
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    if (line.startsWith('```')) {
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !(lines[i] ?? '').startsWith('```')) codeLines.push(lines[i++] ?? '');
+      if (i < lines.length) i++;
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      code.textContent = codeLines.join('\n');
+      pre.appendChild(code); out.appendChild(pre); continue;
+    }
+    if (i + 1 < lines.length && line.includes('|') && separator(lines[i + 1] ?? '')) {
+      const wrap = document.createElement('div'); wrap.className = 'markdown-table';
+      const table = document.createElement('table');
+      const head = document.createElement('thead');
+      const body = document.createElement('tbody');
+      const row = (value: string, tag: 'th' | 'td'): HTMLTableRowElement => {
+        const tr = document.createElement('tr');
+        for (const cell of cells(value)) { const td = document.createElement(tag); inline(td, cell); tr.appendChild(td); }
+        return tr;
+      };
+      head.appendChild(row(line, 'th')); i += 2;
+      while (i < lines.length && (lines[i] ?? '').includes('|') && (lines[i] ?? '').trim()) body.appendChild(row(lines[i++] ?? '', 'td'));
+      table.append(head, body); wrap.appendChild(table); out.appendChild(wrap); continue;
+    }
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (heading) {
+      const node = document.createElement(('h' + (heading[1]?.length ?? 1)) as 'h1');
+      inline(node, heading[2] ?? ''); out.appendChild(node); i++; continue;
+    }
+    const list = /^\s*(?:([-+*])|([0-9]+)\.)\s+(.+)$/.exec(line);
+    if (list) {
+      const ordered = Boolean(list[2]); const node = document.createElement(ordered ? 'ol' : 'ul');
+      while (i < lines.length) {
+        const item = /^\s*(?:([-+*])|([0-9]+)\.)\s+(.+)$/.exec(lines[i] ?? '');
+        if (!item || Boolean(item[2]) !== ordered) break;
+        const li = document.createElement('li'); inline(li, item[3] ?? ''); node.appendChild(li); i++;
+      }
+      out.appendChild(node); continue;
+    }
+    if (/^\s*>/.test(line)) {
+      const quote = document.createElement('blockquote');
+      while (i < lines.length && /^\s*>/.test(lines[i] ?? '')) {
+        if (quote.childNodes.length) quote.appendChild(document.createTextNode('\n'));
+        inline(quote, (lines[i++] ?? '').replace(/^\s*> ?/, ''));
+      }
+      out.appendChild(quote); continue;
+    }
+    inline(out, line);
+    i++;
+    if (i < lines.length) out.appendChild(document.createTextNode('\n'));
   }
   return out;
 }

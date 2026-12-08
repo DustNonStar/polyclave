@@ -157,3 +157,13 @@
 .host-group summary { cursor: pointer; }
 .msg--host .msg-body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .session-runs { display: grid; gap: 8px; min-width: 0; }
+
+/* Markdown content is constrained to the message column. */
+.msg-body { min-width: 0; }
+.msg-body pre, .msg-body .markdown-table { max-width: 100%; overflow-x: auto; white-space: pre; background: var(--well); border: 1px solid var(--line-soft); border-radius: var(--r-sm); padding: 8px; }
+.msg-body pre code { white-space: pre; }
+.msg-body table { border-collapse: collapse; }
+.msg-body th, .msg-body td { border: 1px solid var(--line-soft); padding: 4px 8px; }
+.msg-body blockquote { border-left: 3px solid var(--line); margin: 0; padding-left: 10px; color: var(--mute); }
+.msg-body ul, .msg-body ol { padding-left: 24px; }
+.msg-body a { color: var(--blue); }

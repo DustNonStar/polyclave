@@ -135,7 +135,7 @@ function toolCalls(m: HubMessage): ToolCall[] {
 
 function thinkCard(text: string, open = false, live = false): HTMLDetailsElement {
   const d = h('details', { class: 'think-card' },
-    h('summary', null, h('span', { class: 'dot dot--think' + (live ? ' pulse' : '') }), live ? t('conversation.thinking') : t('conversation.thoughtProcess'), icon('chevronDown', 'ic--sm')),
+    h('summary', null, h('span', { class: 'dot dot--think' + (live ? ' pulse' : '') }), live ? t('conversation.thinking') : t('conversation.thoughtProcess')),
     h('div', { class: 'think-body', text }));
   d.open = open;
   return d;
@@ -144,8 +144,14 @@ function thinkCard(text: string, open = false, live = false): HTMLDetailsElement
 function messageText(text: string, act: Actions): DocumentFragment {
   const fragment = richText(text);
   const runs = new Map(sessionRuns().map(run => [run.id, run]));
-  for (const node of Array.from(fragment.childNodes)) {
-    if (node.nodeType !== Node.TEXT_NODE) continue;
+  const walker = document.createTreeWalker(fragment, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      return node.parentElement?.closest('code, pre, a') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  const nodes: ChildNode[] = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode as ChildNode);
+  for (const node of nodes) {
     const textValue = node.textContent ?? '';
     const replacement = document.createDocumentFragment();
     let offset = 0;
@@ -175,8 +181,8 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   const cls = 'msg msg--' + m.source + (enter ? ' enter' : '');
   if (m.source === 'user') {
     const tools = h('div', { class: 'msg-tools' },
-      button([icon('memory', 'ic--sm'), t('conversation.rememberRule')], () => rememberRule(api, act, m.text, { message_id: m.id }), undefined, { 'data-focus-key': 'remember-' + m.id }),
-      button([icon('ticket', 'ic--sm'), t('conversation.createTicket')], () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
+      button(t('conversation.rememberRule'), () => rememberRule(api, act, m.text, { message_id: m.id }), undefined, { 'data-focus-key': 'remember-' + m.id }),
+      button(t('conversation.createTicket'), () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
     return h('article', { class: cls, 'data-kind': 'user' },
       h('header', { class: 'msg-head' }, m.queued ? h('span', { class: 'queued', text: t('conversation.queued') }) : null, h('span', { class: 'msg-who', text: t('conversation.you') })),
       h('div', { class: 'msg-bubble msg-body' }, messageText(m.text, act)), tools);
@@ -189,7 +195,7 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   const calls = toolCalls(m);
   if (calls.length) {
     card.append(h('div', { class: 'tool-list', 'aria-label': t('conversation.toolCalls') }, ...calls.map(c =>
-      h('div', { class: 'tool-row' }, icon('tool', 'ic--sm'), h('span', { class: 'name', text: c.name }), h('span', { class: 'args', text: c.args }), h('span', { class: 'pill-tag', 'data-tone': 'done', text: t('status.done') })))));
+      h('div', { class: 'tool-row' }, h('span', { class: 'name', text: c.name }), h('span', { class: 'args', text: c.args }), h('span', { class: 'pill-tag', 'data-tone': 'done', text: t('status.done') })))));
   }
   if (m.text) card.append(h('div', { class: 'msg-body' }, messageText(m.text, act)));
   return h('article', { class: cls, 'data-kind': 'agent' },
