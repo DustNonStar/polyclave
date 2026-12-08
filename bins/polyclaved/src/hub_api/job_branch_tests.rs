@@ -1748,3 +1748,252 @@ async fn local_job_branch_approval_deletes_merged_run_branches_and_keeps_unmerge
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn local_job_branch_approval_prunes_mirror_refs_bases_and_keeps_unmerged_and_checked_out() {
+    let (dir, hub, _rx) = test_hub().await;
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let (repo, run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(&root, &hub, "lead/cleanup-bases-e2e");
+
+    let mirror_str: String = hub
+        .store
+        .read({
+            let r1 = run1_id.clone();
+            move |db| {
+                Ok(
+                    db.query_row("SELECT mirror_remote FROM runs WHERE id=?1", [&r1], |r| {
+                        r.get(0)
+                    })?,
+                )
+            }
+        })
+        .unwrap();
+    let mirror = PathBuf::from(&mirror_str);
+
+    // Create polyclave/<run1_id> and polyclave/<run2_id> in the project repo, and refs/bases/<runId> in mirror.
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            &mirror_str,
+            &format!("refs/heads/agent/{run1_id}/a1:refs/heads/polyclave/{run1_id}"),
+        ],
+    );
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            &mirror_str,
+            &format!("refs/heads/agent/{run2_id}/a1:refs/heads/polyclave/{run2_id}"),
+        ],
+    );
+    git_cmd(
+        &mirror,
+        &["update-ref", &format!("refs/bases/{run1_id}"), &base_sha],
+    );
+    git_cmd(
+        &mirror,
+        &["update-ref", &format!("refs/bases/{run2_id}"), &base_sha],
+    );
+
+    // Check out polyclave/<run2_id> in a second worktree; its refs/bases must survive.
+    let wt_run2 = root.join("wt-bases-run2");
+    git_cmd(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            wt_run2.to_str().unwrap(),
+            &format!("polyclave/{run2_id}"),
+        ],
+    );
+
+    // Create a third unmerged done Run on the same ticket `t-b2` with refs/bases/<run3_id>.
+    let run3_id = "rbases003".to_owned();
+    let work3 = root.join("work-bases-r3");
+    git_cmd(
+        &root,
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work3.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&work3, &["config", "core.autocrlf", "false"]);
+    git_cmd(&work3, &["config", "core.eol", "lf"]);
+    git_cmd(&work3, &["config", "user.name", "Worker"]);
+    git_cmd(&work3, &["config", "user.email", "worker@example.invalid"]);
+    git_cmd(&work3, &["checkout", &base_sha]);
+    std::fs::write(work3.join("src/three.rs"), "pub fn three() -> i32 { 3 }\n").unwrap();
+    git_cmd(&work3, &["add", "."]);
+    git_cmd(
+        &work3,
+        &[
+            "commit",
+            "-m",
+            "task 3 unmerged",
+            "--trailer",
+            &format!("Run-Id: {run3_id}"),
+        ],
+    );
+    let c3_sha = git_cmd(&work3, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work3,
+        &[
+            "push",
+            &mirror_str,
+            &format!("HEAD:refs/heads/agent/{run3_id}/a1"),
+        ],
+    );
+    git_cmd(
+        &work3,
+        &[
+            "push",
+            repo.to_str().unwrap(),
+            &format!("HEAD:refs/heads/polyclave/{run3_id}"),
+        ],
+    );
+    git_cmd(
+        &mirror,
+        &["update-ref", &format!("refs/bases/{run3_id}"), &base_sha],
+    );
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror_db = mirror_str.clone();
+    let r3_db = run3_id.clone();
+    let b_db = base_sha.clone();
+    let c3_db = c3_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-b2-3b','Worker3','worker','codex',?1,'api','gpt-5','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                 VALUES(?1,'t-b2','hub','w-b2-3b','req-b2-3b',?2,'codex','gpt-5','task 3',?3,'main',?4,?5,?5,'done',84,'agent','now','now')",
+                params![r3_db, repo_str, mirror_db, b_db, c3_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/cleanup-bases-e2e".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: polyclave_proto::Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: c2_sha.clone(),
+                verdict: polyclave_proto::ReviewVerdict::Approve,
+                comments: "## Callers\nOk.\n\n## Safety constraints\nOk.\n\n## Frequency claims\nOk.\n\nVERDICT: APPROVE".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    hub.store.await_human_approval(&gate.id, &c2_sha).unwrap();
+
+    let app = daemon_router(&hub);
+    let approve_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{}/approve", gate.id),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::OK);
+
+    let git_bin = polyclave_os::resolve_cli_binary(FsPath::new("git")).unwrap();
+    let has_ref = |dir: &FsPath, full_ref: &str| {
+        std::process::Command::new(&git_bin)
+            .args([
+                "-C",
+                dir.to_str().unwrap(),
+                "show-ref",
+                "--verify",
+                "--quiet",
+                full_ref,
+            ])
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    // Merged Run 1 branch, agent ref, and refs/bases disappear.
+    assert!(!has_ref(&repo, &format!("refs/heads/polyclave/{run1_id}")));
+    assert!(!has_ref(&mirror, &format!("refs/heads/agent/{run1_id}/a1")));
+    assert!(!has_ref(&mirror, &format!("refs/bases/{run1_id}")));
+
+    // Checked-out Run 2 refs/bases survives.
+    assert!(has_ref(&repo, &format!("refs/heads/polyclave/{run2_id}")));
+    assert!(has_ref(&mirror, &format!("refs/bases/{run2_id}")));
+
+    // Unmerged Run 3 refs/bases survives.
+    assert!(has_ref(&repo, &format!("refs/heads/polyclave/{run3_id}")));
+    assert!(has_ref(&mirror, &format!("refs/bases/{run3_id}")));
+
+    let maint_res = app
+        .oneshot(authed_get("/api/maintenance/branch-cleanup"))
+        .await
+        .unwrap();
+    assert_eq!(maint_res.status(), StatusCode::OK);
+    let maint_body: Value =
+        serde_json::from_slice(&maint_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let merge_entry = maint_body["merges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["gate_id"] == gate.id)
+        .unwrap();
+    let deleted = merge_entry["report"]["deleted"].as_array().unwrap();
+    assert!(deleted.iter().any(|d| {
+        d["run_id"] == run1_id
+            && d["repo_kind"] == "mirror"
+            && d["ref_name"] == format!("refs/bases/{run1_id}")
+    }));
+    let kept = merge_entry["report"]["kept"].as_array().unwrap();
+    assert!(kept.iter().any(|k| {
+        k["run_id"] == run2_id
+            && k["ref_name"] == format!("refs/bases/{run2_id}")
+            && k["reason"].as_str().is_some_and(|r| r.contains("worktree"))
+    }));
+    assert!(kept.iter().any(|k| {
+        k["run_id"] == run3_id
+            && k["ref_name"] == format!("refs/bases/{run3_id}")
+            && k["reason"] == "unmerged"
+    }));
+
+    git_cmd(
+        &repo,
+        &["worktree", "remove", "--force", wt_run2.to_str().unwrap()],
+    );
+    hub.close().await;
+}

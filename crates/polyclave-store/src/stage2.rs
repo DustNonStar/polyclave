@@ -2122,6 +2122,44 @@ impl Store {
         })
     }
 
+    pub fn record_project_mirror_bases_cleanup(
+        &self,
+        repo_cwd: &str,
+        report: &Value,
+    ) -> Result<bool> {
+        ensure(!repo_cwd.trim().is_empty(), "repository path is required")?;
+        let variants = repo_cwd_variants(repo_cwd);
+        let report_json = serde_json::to_string(report)?;
+        self.write(move |db| {
+            let row: Option<(String, String)> = db
+                .query_row(
+                    "SELECT repo_cwd, report_json FROM project_branch_cleanups
+                     WHERE repo_cwd IN (?1, ?2, ?3)
+                     ORDER BY CASE WHEN repo_cwd=?1 THEN 0 ELSE 1 END LIMIT 1",
+                    params![variants[0], variants[1], variants[2]],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((matched_repo_cwd, existing_raw)) = row else {
+                return Ok(false);
+            };
+            if let Ok(existing_val) = serde_json::from_str::<Value>(&existing_raw) {
+                if existing_val
+                    .get("mirror_bases_pruned")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    return Ok(false);
+                }
+            }
+            db.execute(
+                "UPDATE project_branch_cleanups SET report_json=?1 WHERE repo_cwd=?2",
+                params![report_json, matched_repo_cwd],
+            )?;
+            Ok(true)
+        })
+    }
+
     pub fn project_branch_cleanup_report(
         &self,
         repo_cwd: &str,
@@ -2891,5 +2929,38 @@ mod tests {
         assert_eq!(store.runs_for_repo_cleanup(&repo_str).unwrap().len(), 2);
         assert_eq!(store.run_cleanup_info("r1").unwrap().unwrap().id, "r1");
         assert_eq!(store.distinct_project_repos_for_cleanup().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mirror_bases_cleanup_records_once_on_existing_project_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("project");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_str().unwrap().to_owned();
+
+        let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+        let c1_report = serde_json::json!({ "deleted": [], "kept": [], "errors": [] });
+        assert!(store
+            .record_project_branch_cleanup(&repo_str, &c1_report)
+            .unwrap());
+
+        let c2_report = serde_json::json!({
+            "deleted": [{ "repo_kind": "mirror", "run_id": "r1", "ref_name": "refs/bases/r1", "old_sha": "a".repeat(40), "reason": "run failed" }],
+            "kept": [],
+            "errors": [],
+            "mirror_bases_pruned": true
+        });
+        assert!(store
+            .record_project_mirror_bases_cleanup(&repo_str, &c2_report)
+            .unwrap());
+        assert!(!store
+            .record_project_mirror_bases_cleanup(&repo_str, &c2_report)
+            .unwrap());
+
+        let loaded = store
+            .project_branch_cleanup_report(&repo_str)
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.report, c2_report);
     }
 }
