@@ -229,11 +229,11 @@ fn title_mcp_tool_name(title: &str) -> Option<&str> {
 /// The tool call is identified by the request's MCP server identity, whatever
 /// `toolCall.kind` is: `other` is the historical ACP shape, and `agy` 1.5.26
 /// reports host MCP tool calls as `execute`. Every server-name candidate that is
-/// present must say `host`, the tool-name candidates (including the
-/// `MCP Tool <name>` title form) must agree on one host tool, and the earlier
-/// title-token check still applies. For `kind: "execute"` the payload must also
-/// name the `host` server explicitly (a bare `mcp_host_` tool name is not
-/// enough) and must name that tool, so a built-in shell or edit tool with no
+/// present must say `host`, the tool-name candidates must agree on one host
+/// tool (for `execute`, the `MCP Tool <name>` title form counts as one), and the
+/// earlier title-token check still applies. For `kind: "execute"` the payload
+/// must also name the `host` server explicitly (a bare `mcp_host_` tool name is
+/// not enough) and must name that tool, so a built-in shell or edit tool with no
 /// MCP identity stays cancelled.
 pub fn is_host_mcp_tool_call(params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
@@ -295,11 +295,15 @@ pub fn is_host_mcp_tool_call(params: &Value) -> bool {
         }
     }
 
-    // `agy` 1.5.26 titles a host MCP tool call `MCP Tool <name>`; that title is
-    // as authoritative as a `toolName` field and must agree with it.
+    // `agy` 1.5.26 titles a host MCP tool call `MCP Tool <name>`; for `execute`
+    // that title is as authoritative as a `toolName` field and must agree with
+    // it. It is read only for `execute`: under `other` a title-derived
+    // `mcp_host_` prefix would become new evidence of the host server that this
+    // payload shape never carried, which would loosen the existing rule.
     let title_mcp_name = tool_call
         .get("title")
         .and_then(Value::as_str)
+        .filter(|_| is_execute)
         .and_then(title_mcp_tool_name)
         .map(Value::from);
 

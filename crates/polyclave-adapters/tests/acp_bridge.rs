@@ -798,6 +798,21 @@ fn agy_1526_execute_kind_host_mcp_call_is_allowed_and_impostors_are_cancelled() 
     let mut conflicting_tool_names = agy_1526_host_mcp_permission_payload();
     conflicting_tool_names["toolCall"]["toolName"] = json!("delete_repo");
 
+    // The `MCP Tool` title is evidence only for `execute`: under the historical
+    // `other` shape a title-derived host prefix must not become new evidence of
+    // the host server.
+    let other_kind_title_prefix = json!({
+        "options": [
+            {"kind": "reject_once", "optionId": "reject-1"},
+            {"kind": "allow_once", "optionId": "allow-1"}
+        ],
+        "toolCall": {
+            "toolCallId": "tc-agy-1526-other",
+            "kind": "other",
+            "title": "MCP Tool mcp_host_evil"
+        }
+    });
+
     for payload in [
         &other_server,
         &missing_server_identity,
@@ -805,6 +820,7 @@ fn agy_1526_execute_kind_host_mcp_call_is_allowed_and_impostors_are_cancelled() 
         &conflicting_servers,
         &unnamed_title,
         &conflicting_tool_names,
+        &other_kind_title_prefix,
     ] {
         assert!(!is_host_mcp_tool_call(payload), "{payload}");
         assert_eq!(
