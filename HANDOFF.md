@@ -1118,3 +1118,67 @@ The code tree is identical to `80ed862`. Below the job, main only adds docs.
 - `80ed862`: first run red on Windows only, in `tests/hub-hygiene.mjs:121`, a UI click intercepted by an open dialog. The job changes no UI file, and the same test passed on `859f8f3`. The rerun of the failed job was green, so I treat it as flaky; it is noted for the audit.
 
 **Tier source:** the user's own codex config sets `service_tier = "priority"`. It is free until 2027-01-01 (user, 2026-12-08). I set it after the daemon restarts on this main, and it must be turned off before that date.
+
+## 8.2 job A — hub-chat-fixes
+
+Commits:
+- 7ca55b7 fix(ui): hidden projects are never selected, loaded or listed (A1, agy gemini-4-hydrogen-medium)
+- f18b7b9 fix(ui): live turn per session, vendor labels and a clear queue tray (A2, agy gemini-4-hydrogen-medium)
+- 2bc6e34 fix(ui): hub-chat-fixes review round 1 (agy gemini-4-hydrogen-high)
+- 531aa99 fix(ui): hub-chat-fixes CI round (agy gemini-4-hydrogen-high)
+- 41021e5 test(ui): chat-session-filter selects the real conversation column (agy gemini-4-hydrogen-medium)
+
+Tests:
+- Branch head 41021e5. Native macOS and Windows CI green, including "Offline UI browser checks" (all test:browser files, including the new tests/hidden-projects.mjs and tests/chat-session-filter.mjs). Privacy scan green.
+- Host: tsc --noEmit and npm run build pass on 2bc6e34 and 531aa99. No Rust changes.
+- Workers could not run tsc, build or browsers (node_modules absent in the sandbox), and the host has no Playwright browsers, so CI was the only browser gate.
+- Tests in main changed: none. hub-hygiene.mjs failed on 2bc6e34 because of an app regression in this job. The fix (531aa99) is in app code; the test is unchanged.
+- Tests in this job: hidden-projects.mjs and chat-session-filter.mjs, both registered in test:browser. Timing is driven by an open event stream and route-handler promises with hard timeouts; there are no fixed sleeps. Whether each case fails on fef5993 was established by reasoning (file:line in the Run reports), not by running it.
+
+Review: rb321c6e5 (claude claude-sonnet-5-5, medium; Worker vendor agy, so the reviewer is a different vendor), REQUEST CHANGES on f18b7b9. Fixed in 2bc6e34:
+1. Test timing (hidden-projects).
+2. Busy-wait loops.
+3. and 4. chat-session-filter delivery and refresh races.
+5. Bug 3 cases that fail on base: stale live text cleared, shared turn id.
+6. Refresh starvation: appliedSeq/appliedMsgSeq.
+7. Hidden project's Run gives a notice.
+8. Empty first refresh does not force the Global Hub.
+Plus nits. 2bc6e34..41021e5 was not re-reviewed.
+
+CI rounds:
+- 2bc6e34 had a client_kind type error, already fixed in 2bc6e34 itself.
+- 531aa99 fixed two failures:
+  - Chromium's HTTP cache blocked a second concurrent GET of the same URL, fixed with cache: 'no-store' on request() and on the event stream fetch in src/api/sse.ts. This is a small production change outside the work list's wording.
+  - An early renderSidebar/renderStatus call in sync() reopened the review modal after Escape. That call was removed, and inspector.ts now opens the "Remember this rule" modal before refresh.
+- 41021e5: the test used main.chat; the page has main.conversation.
+
+Hand check (merge reviewer, 1440 and 375 px):
+1. Hide the project of the open Hub session in the sidebar. The window moves to the last visible session (else the first visible Hub, else the Global Hub), and the hidden project leaves the sidebar and the Global Hub overview.
+2. Settings → Projects → Show. The project returns to the sidebar and stays after the next refreshes.
+3. Reload with a hidden project first in the list. The window opens a visible session, or the last one chosen.
+4. With a hidden project's Run waiting, Needs you does not count it. Opening it from anywhere shows "This project is hidden. Show it in Settings to open it." (zh-CN: "此项目已隐藏。请在设置中重新显示后再打开。").
+5. While another Hub session has a live turn, its thinking and reply text never appear in the open session or the Global Hub. Switching to it shows its live turn with its own timing.
+6. Run cards for agy and dsh read Antigravity and DeepSeek.
+7. Queue tray with a long queued message: the full text wraps, scrolls past about 6 lines, shows "You" and "running <age>", and at 375 px nothing overflows horizontally.
+8. Mark a Run failed with a note. The "Remember this rule" dialog opens, closes with Escape, and the queue tray's Withdraw is clickable afterwards.
+
+Issues: no PLAN-ISSUES.md items opened or resolved.
+Cleanup: the Workers started no hosts or browsers. Both new tests close their browser, event-stream clients and HTTP server in finally.
+Privacy scan: clean (CI privacy-scan job at 41021e5; Worker scan over 7ca55b7^..HEAD).
+Not done:
+- No re-review of the fix commits.
+- DESIGN.md does not yet mention the hidden-project notice (item 4); job B can add it.
+- Workers in this job could not compile the UI. Lesson proposal for docs/lessons/worker.md: until Worker sandboxes have node_modules, every UI Run cites where each API property it uses is declared, and the host runs tsc before CI.
+
+### Merge review (Claude, 2026-12-08)
+
+Verdict: merged. Branch head 41021e5, rebased onto main without conflicts (no Rust changes, UI and DESIGN.md only).
+- CI: native macOS and Windows checks green at 41021e5, including "Offline UI browser checks"; privacy-scan green.
+- Fix commits not re-reviewed by a Run: I read 2bc6e34, 531aa99 and 41021e5 myself. The sync sequence change (drop only results older than the last applied one) fixes the starvation case; the hidden-project notice and live-turn anchor cleanup look correct. `cache: 'no-store'` on local API fetches is a small production change outside the work list; accepted, it only affects the local daemon requests.
+- Hand check on an isolated test daemon (state under /tmp/polyclave-hc/hub-chat-fixes, UI built from 41021e5) with two scratch projects:
+  - item 1: hiding the open project's session moves the window to the other visible Hub; the project leaves the sidebar and the Global Hub (1440).
+  - item 2: Settings -> Projects -> Show brings it back and it stays after refreshes (1440).
+  - item 3: reload with a hidden project opens a visible session (1440 and 375).
+  - 375 x 812: no element with scrollWidth > clientWidth and visible overflow; document width 375.
+  - Items 4-8 need Runs, live turns and queued messages; they are covered by the CI browser tests (hidden-projects.mjs, chat-session-filter.mjs, hub-hygiene.mjs) and were not checked by hand.
+- Cleanup: test daemon stopped.
