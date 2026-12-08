@@ -17,6 +17,9 @@ async fn job_branch_ownership_validates_every_commit_at_admission_resume_and_app
     // 1. A range containing only this Ticket's verified Runs passes admission.
     let clean_inputs = || PrGateRunInputs {
         target_id: run2_id.clone(),
+        resume_gate_id: None,
+        ticket_id: None,
+        repo_cwd: None,
         hub_session_id: None,
         repo_slug: None,
         branch: Some("lead/owned-check".into()),
@@ -534,6 +537,748 @@ async fn job_branch_host_checks_default_off_allows_local_approval_and_setting_hi
         Some("host checks not run: sandboxing not yet available")
     );
     assert!(awaiting.host_checks.is_empty());
+
+    let approve_res = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::OK);
+    let merged: Value =
+        serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(merged["status"], "merged");
+    assert!(
+        merged["status_detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("host checks not run")),
+        "{merged:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c2_sha);
+
+    hub.close().await;
+}
+
+struct SeedJobBranchRun<'a> {
+    dir: &'a FsPath,
+    hub: &'a Hub,
+    repo: &'a FsPath,
+    hub_session_id: &'a str,
+    ticket_id: &'a str,
+    worker_id: &'a str,
+    run_id: &'a str,
+    attempt_id: i64,
+    job_branch: &'a str,
+    base_sha: &'a str,
+    file_rel: &'a str,
+}
+
+fn seed_ticket_job_branch_run(seed: SeedJobBranchRun<'_>) -> String {
+    let SeedJobBranchRun {
+        dir,
+        hub,
+        repo,
+        hub_session_id,
+        ticket_id,
+        worker_id,
+        run_id,
+        attempt_id,
+        job_branch,
+        base_sha,
+        file_rel,
+    } = seed;
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirrors = MirrorManager::new(dir).unwrap();
+    let run_git = mirrors.admit(repo, run_id, "main").unwrap();
+    let work = dir.join(format!("work-{run_id}"));
+    git_cmd(
+        dir,
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            &repo_str,
+            work.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&work, &["config", "core.autocrlf", "false"]);
+    git_cmd(&work, &["config", "core.eol", "lf"]);
+    git_cmd(&work, &["config", "user.name", "Worker"]);
+    git_cmd(&work, &["config", "user.email", "worker@example.invalid"]);
+    let target_file = work.join(file_rel);
+    if let Some(parent) = target_file.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&target_file, format!("pub fn {run_id}() {{}}\n")).unwrap();
+    git_cmd(&work, &["add", "."]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            &format!("work for {run_id}"),
+            "--trailer",
+            &format!("Run-Id: {run_id}"),
+        ],
+    );
+    let head_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run_id}/a1"),
+        ],
+    );
+    git_cmd(repo, &["branch", job_branch, base_sha]);
+    git_cmd(
+        repo,
+        &[
+            "fetch",
+            run_git.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run_id}/a1:refs/heads/{job_branch}"),
+        ],
+    );
+
+    let hub_sid = hub_session_id.to_owned();
+    let tid = ticket_id.to_owned();
+    let wid = worker_id.to_owned();
+    let rid = run_id.to_owned();
+    let jb = job_branch.to_owned();
+    let bsha = base_sha.to_owned();
+    let hsha = head_sha.clone();
+    let mirror_str = run_git.mirror.to_str().unwrap().to_owned();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES(?1,'Hub','hub',?2,'api','m1','now')",
+                params![hub_sid, repo_str],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES(?1,'Worker','worker','codex',?2,'api','gpt-5','now')",
+                params![wid, repo_str],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 VALUES(?1,?2,?3,'Job Ticket','{\"goal\":\"job\",\"allowed_paths\":[\"src/**\"]}','explicit_user',4,1,'active','now','now')",
+                params![tid, hub_sid, repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,'codex','gpt-5',?7,?8,?9,?10,?11,?11,'done',?12,'agent','now','now')",
+                params![
+                    rid,
+                    tid,
+                    hub_sid,
+                    wid,
+                    format!("req-{rid}"),
+                    repo_str,
+                    format!("task {rid}"),
+                    mirror_str,
+                    jb,
+                    bsha,
+                    hsha,
+                    attempt_id
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                 VALUES(?1,?2,1,?3,?4,'completed','now','now')",
+                params![attempt_id, rid, format!("agent/{rid}/a1"), repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at,ended_at)
+                 VALUES(?1,?2,?3,?1,'start','completed','authorized','host','boot',?4,'now','now')",
+                params![attempt_id, wid, rid, format!("tok-{attempt_id}")],
+            )?;
+            db.execute(
+                "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                 VALUES(?1,?2,?2,1,?3,'now')",
+                params![rid, attempt_id, format!("{{\"sha\":\"{hsha}\",\"tests\":null}}")],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    head_sha
+}
+
+#[tokio::test]
+async fn resume_hardening_refuses_mismatches_and_non_resumable_gates_via_http_and_tool() {
+    let (dir, hub, _rx) = test_hub().await;
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let (repo_a, run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(&root, &hub, "lead/resume-a");
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    let review_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct CountingApproveReviewer(Arc<std::sync::atomic::AtomicUsize>);
+    impl polyclave_hub::pr_gate::ReviewerExecutor for CountingApproveReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<(), polyclave_hub::Error> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            _req: polyclave_hub::pr_gate::ReviewWorktreeRequest,
+        ) -> polyclave_hub::scm::BoxFuture<
+            'a,
+            Result<polyclave_hub::pr_gate::ReviewOutcome, polyclave_hub::Error>,
+        > {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                Ok(polyclave_hub::pr_gate::ReviewOutcome {
+                    verdict: ReviewVerdict::Approve,
+                    comments: "## Callers\nNone.\n\n## Safety constraints\nSafe.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                })
+            })
+        }
+    }
+    hub.set_reviewer(Arc::new(CountingApproveReviewer(review_calls.clone())));
+
+    // Second ticket on Project A (with NO active gate, so fall-through to admit_pr_gate would have succeeded).
+    let run_a2_sha = seed_ticket_job_branch_run(SeedJobBranchRun {
+        dir: &root,
+        hub: &hub,
+        repo: &repo_a,
+        hub_session_id: "hub",
+        ticket_id: "t-a2",
+        worker_id: "w-a2",
+        run_id: "ra0000a02",
+        attempt_id: 201,
+        job_branch: "lead/resume-a2",
+        base_sha: &base_sha,
+        file_rel: "src/a2.rs",
+    });
+
+    // Project B (separate repo, separate hub session, separate ticket).
+    let repo_b_dir = root.join("repo-b");
+    std::fs::create_dir_all(&repo_b_dir).unwrap();
+    let repo_b = polyclave_os::canonical_real_path(&repo_b_dir).unwrap();
+    git_cmd(&repo_b, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo_b, &["config", "core.autocrlf", "false"]);
+    git_cmd(&repo_b, &["config", "core.eol", "lf"]);
+    git_cmd(&repo_b, &["config", "user.name", "FixtureB"]);
+    git_cmd(
+        &repo_b,
+        &["config", "user.email", "fixture-b@example.invalid"],
+    );
+    std::fs::create_dir_all(repo_b.join("src")).unwrap();
+    std::fs::write(repo_b.join("src/base.rs"), "pub fn base_b() {}\n").unwrap();
+    git_cmd(&repo_b, &["add", "."]);
+    git_cmd(&repo_b, &["commit", "-m", "main b base"]);
+    let base_b_sha = git_cmd(&repo_b, &["rev-parse", "HEAD"]);
+    let _run_b_sha = seed_ticket_job_branch_run(SeedJobBranchRun {
+        dir: &root,
+        hub: &hub,
+        repo: &repo_b,
+        hub_session_id: "hub-b",
+        ticket_id: "t-b",
+        worker_id: "w-b",
+        run_id: "rb0000b02",
+        attempt_id: 202,
+        job_branch: "lead/resume-b",
+        base_sha: &base_b_sha,
+        file_rel: "src/b.rs",
+    });
+
+    // Create gates:
+    // 1. `gate_a`: job_branch in AwaitingChecks on `t-b2` / `repo_a` / `lead/resume-a`.
+    let gate_a = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/resume-a".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate_a.id, polyclave_proto::PrGateStatus::AwaitingChecks)
+        .unwrap();
+
+    // 2. `per_run_gate`: per_run gate on `run1_id` (`t-b2`).
+    let per_run_gate = hub
+        .store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id: run1_id.clone(),
+                repo_slug: "local/repo".into(),
+                branch: format!("polyclave/{run1_id}"),
+                base_sha: base_sha.clone(),
+                head_sha: _c1_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("off".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+
+    // 3. Terminal gates (`merged_gate` and `failed_gate`) on `t-b2` / `repo_a`.
+    let merged_gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/resume-merged".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&merged_gate.id, polyclave_proto::PrGateStatus::Merged)
+        .unwrap();
+
+    let failed_gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/resume-failed".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_failed(&failed_gate.id, "fixture failure")
+        .unwrap();
+
+    let baseline_gates = hub.store.list_pr_gates().unwrap().len();
+    let app = daemon_router(&hub);
+
+    hub.store
+        .hub_enqueue("hub", "req-resume-a", "resume gate")
+        .unwrap();
+    let claim_a = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim_a.id, None).unwrap();
+    let scope_a = ToolScope::new(claim_a.id, "hub", "hub", &claim_a.repo);
+
+    hub.store
+        .hub_enqueue("hub-b", "req-resume-b", "resume gate b")
+        .unwrap();
+    let claim_b = hub
+        .store
+        .hub_claim("hub-b", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim_b.id, None).unwrap();
+    let scope_b = ToolScope::new(claim_b.id, "hub-b", "hub", &claim_b.repo);
+
+    let post_msg = |path: String, body: Value| {
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(authed_post(&path, body)).await.unwrap();
+            let status = res.status();
+            let json: Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            (status, json["message"].as_str().unwrap_or("").to_owned())
+        }
+    };
+
+    // 1. Unknown resume_gate_id -> refused (HTTP + tool), no new gate row.
+    let (s, m) = post_msg("/api/pr-gates/g-unknown/run".into(), json!({})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{m}");
+    let (s, m) = post_msg(
+        "/api/pr-gates/ra0000a02/run".into(),
+        json!({ "resume_gate_id": "g-unknown" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{m}");
+    assert!(m.contains("unknown resume_gate_id"), "{m}");
+    assert!(matches!(
+        hub.call_tool(&scope_a, "run_pr_gate", json!({ "run_id": "g-unknown" }))
+            .await,
+        Err(Error::Refused(_))
+    ));
+    let err = hub
+        .call_tool(
+            &scope_a,
+            "run_pr_gate",
+            json!({ "run_id": "ra0000a02", "resume_gate_id": "g-unknown" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown resume_gate_id"), "{err}");
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
+
+    // 2. Wrong project (repo_cwd) -> refused naming repo_cwd (HTTP + tool), no new gate row.
+    let (s, m) = post_msg(
+        "/api/pr-gates/rb0000b02/run".into(),
+        json!({ "resume_gate_id": gate_a.id }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{m}");
+    assert!(m.contains("repo_cwd"), "{m}");
+    let (s, m) = post_msg(
+        format!("/api/pr-gates/{}/run", gate_a.id),
+        json!({ "repo_cwd": repo_b.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{m}");
+    assert!(m.contains("repo_cwd"), "{m}");
+    let err = hub
+        .call_tool(
+            &scope_b,
+            "run_pr_gate",
+            json!({ "run_id": "rb0000b02", "resume_gate_id": gate_a.id }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("repo_cwd"), "{err}");
+    let err = hub
+        .call_tool(&scope_b, "run_pr_gate", json!({ "run_id": gate_a.id }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("repo_cwd"), "{err}");
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
+
+    // 3. Wrong Ticket -> refused naming ticket (HTTP + tool), no new gate row.
+    let (s, m) = post_msg(
+        "/api/pr-gates/ra0000a02/run".into(),
+        json!({ "resume_gate_id": gate_a.id }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{m}");
+    assert!(m.contains("ticket"), "{m}");
+    let (s, m) = post_msg(
+        format!("/api/pr-gates/{}/run", gate_a.id),
+        json!({ "ticket_id": "t-a2" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{m}");
+    assert!(m.contains("ticket"), "{m}");
+    let err = hub
+        .call_tool(
+            &scope_a,
+            "run_pr_gate",
+            json!({ "run_id": "ra0000a02", "resume_gate_id": gate_a.id }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ticket"), "{err}");
+    let err = hub
+        .call_tool(
+            &scope_a,
+            "run_pr_gate",
+            json!({ "run_id": gate_a.id, "ticket_id": "t-a2" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ticket"), "{err}");
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
+
+    // 4. Per-Run gate id -> refused naming per_run (HTTP + tool), no new gate row.
+    let (s, m) = post_msg(format!("/api/pr-gates/{}/run", per_run_gate.id), json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{m}");
+    assert!(m.contains("per_run"), "{m}");
+    let (s, m) = post_msg(
+        "/api/pr-gates/ra0000a02/run".into(),
+        json!({ "resume_gate_id": per_run_gate.id }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{m}");
+    assert!(m.contains("per_run"), "{m}");
+    let err = hub
+        .call_tool(
+            &scope_a,
+            "run_pr_gate",
+            json!({ "run_id": per_run_gate.id }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("per_run"), "{err}");
+    let err = hub
+        .call_tool(
+            &scope_a,
+            "run_pr_gate",
+            json!({ "run_id": "ra0000a02", "resume_gate_id": per_run_gate.id }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("per_run"), "{err}");
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
+
+    // 5. Terminal (merged / failed) gates -> refused naming status (HTTP + tool), no new gate row.
+    for (term_id, label) in [(&merged_gate.id, "merged"), (&failed_gate.id, "failed")] {
+        let (s, m) = post_msg(format!("/api/pr-gates/{term_id}/run"), json!({})).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{m}");
+        assert!(m.contains(label), "{m}");
+        let (s, m) = post_msg(
+            format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "resume_gate_id": term_id, "branch": "lead/resume-a" }),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{m}");
+        assert!(m.contains(label), "{m}");
+        let err = hub
+            .call_tool(&scope_a, "run_pr_gate", json!({ "run_id": term_id }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(label), "{err}");
+        let err = hub
+            .call_tool(
+                &scope_a,
+                "run_pr_gate",
+                json!({ "run_id": run2_id, "resume_gate_id": term_id, "branch": "lead/resume-a" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(label), "{err}");
+    }
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
+
+    // 5b. Direct start_or_resume_pr_gate_async checks (exercises start_pr_gate_locked directly).
+    let (req_a2, deps_a2, _) = hub
+        .prepare_pr_gate_run(PrGateRunInputs {
+            target_id: "ra0000a02".into(),
+            resume_gate_id: None,
+            ticket_id: None,
+            repo_cwd: None,
+            hub_session_id: Some("hub".into()),
+            repo_slug: None,
+            branch: Some("lead/resume-a2".into()),
+            job_branch: Some("lead/resume-a2".into()),
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: None,
+            work_list: None,
+        })
+        .ok()
+        .unwrap();
+    let direct_wrong_ticket = hub
+        .start_or_resume_pr_gate_async(&gate_a.id, deps_a2.clone(), req_a2.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        direct_wrong_ticket.to_string().contains("ticket"),
+        "{direct_wrong_ticket}"
+    );
+    let mut req_wrong_proj = req_a2.clone();
+    req_wrong_proj.repo_cwd = Some(repo_b.clone());
+    let direct_wrong_proj = hub
+        .start_or_resume_pr_gate_async(&gate_a.id, deps_a2.clone(), req_wrong_proj)
+        .await
+        .unwrap_err();
+    assert!(
+        direct_wrong_proj.to_string().contains("repo_cwd"),
+        "{direct_wrong_proj}"
+    );
+    let direct_unknown = hub
+        .start_or_resume_pr_gate_async("g-unknown", deps_a2, req_a2)
+        .await
+        .unwrap_err();
+    assert!(
+        direct_unknown
+            .to_string()
+            .contains("unknown resume_gate_id"),
+        "{direct_unknown}"
+    );
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
+
+    // 6. Matching id in AwaitingChecks -> resumes the same gate (HTTP + tool), no new gate row.
+    let resume_http = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{}/run", gate_a.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resume_http.status(), StatusCode::OK);
+    let resume_http_json: Value =
+        serde_json::from_slice(&resume_http.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(resume_http_json["id"], gate_a.id);
+    hub.wait_pr_gate(&gate_a.id).await;
+    assert_eq!(
+        hub.store.pr_gate(&gate_a.id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
+
+    // Create an AwaitingChecks gate for t-a2 and resume it through the Hub tool `run_pr_gate`.
+    let gate_a2 = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: "ra0000a02".into(),
+                ticket_id: "t-a2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/resume-a2".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: run_a2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate_a2.id, polyclave_proto::PrGateStatus::AwaitingChecks)
+        .unwrap();
+    let total_with_a2 = hub.store.list_pr_gates().unwrap().len();
+    let resume_tool = hub
+        .call_tool(&scope_a, "run_pr_gate", json!({ "run_id": gate_a2.id }))
+        .await
+        .unwrap();
+    assert_eq!(resume_tool["id"], gate_a2.id);
+    hub.wait_pr_gate(&gate_a2.id).await;
+    assert_eq!(
+        hub.store.pr_gate(&gate_a2.id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), total_with_a2);
+    assert_eq!(
+        review_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "resuming AwaitingChecks must not re-run review"
+    );
+
+    hub.close().await;
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn local_only_job_branch_with_host_checks_enabled_skips_without_sandbox_and_approves() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingCheckRunner(Arc<AtomicUsize>);
+    impl polyclave_hub::pr_gate::HostCheckRunner for CountingCheckRunner {
+        fn commands_for_range(
+            &self,
+            _touched_files: &[String],
+        ) -> Vec<polyclave_hub::pr_gate::HostCheckCommand> {
+            vec![polyclave_hub::pr_gate::HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            }]
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a FsPath,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a polyclave_hub::pr_gate::HostCheckCommand,
+        ) -> polyclave_hub::scm::BoxFuture<
+            'a,
+            Result<polyclave_hub::pr_gate::HostCheckOutcome, polyclave_hub::Error>,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let command = cmd.display_command();
+            Box::pin(async move {
+                Ok(polyclave_hub::pr_gate::HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "ok".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    let (dir, hub, _rx) = test_hub().await;
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let (repo, _run1_id, run2_id, _base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(&root, &hub, "lead/no-sandbox-http");
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    let check_calls = Arc::new(AtomicUsize::new(0));
+    hub.set_check_runner(Arc::new(CountingCheckRunner(check_calls.clone())));
+
+    let app = daemon_router(&hub);
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/no-sandbox-http" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    assert_eq!(check_calls.load(Ordering::SeqCst), 0);
+    let get_res = app
+        .clone()
+        .oneshot(authed_get(&format!("/api/pr-gates/{gate_id}")))
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let awaiting_json: Value =
+        serde_json::from_slice(&get_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(awaiting_json["status"], "awaiting_human_approval");
+    assert_eq!(
+        awaiting_json["status_detail"],
+        "host checks not run: no sandbox on this platform"
+    );
+    assert!(awaiting_json["host_checks"]
+        .as_array()
+        .is_some_and(Vec::is_empty));
 
     let approve_res = app
         .oneshot(authed_post(

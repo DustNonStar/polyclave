@@ -143,11 +143,10 @@ impl Hub {
             "run_pr_gate" => {
                 let hub = self.clone();
                 let caller_clone = caller.clone();
-                let (target_id, req, deps) = blocking(move || {
+                let (resume_gate_id, req, deps) = blocking(move || {
                     validate_caller_repo_scope(&caller_clone.repo, &mut args)?;
                     let req_input: RunPrGateTool =
                         serde_json::from_value(args).map_err(|_| Error::Policy)?;
-                    let target_id = req_input.run_id.clone();
                     let reviewers = req_input.reviewers.map(|list| {
                         list.into_iter()
                             .map(|r| ReviewerSpec {
@@ -157,9 +156,12 @@ impl Hub {
                             })
                             .collect()
                     });
-                    let (req, deps, run) = hub
-                        .prepare_pr_gate_run(PrGateRunInputs {
+                    let (resume_gate_id, req, deps, run) = hub
+                        .prepare_pr_gate_run_with_resume(PrGateRunInputs {
                             target_id: req_input.run_id,
+                            resume_gate_id: req_input.resume_gate_id,
+                            ticket_id: req_input.ticket_id,
+                            repo_cwd: Some(caller_clone.repo.clone()),
                             hub_session_id: Some(caller_clone.session.clone()),
                             repo_slug: req_input.repo_slug,
                             branch: req_input.branch,
@@ -190,11 +192,11 @@ impl Hub {
                     if run.hub_session_id != caller_clone.session || !same_repo {
                         return Err(Error::Policy);
                     }
-                    Ok((target_id, req, deps))
+                    Ok((resume_gate_id, req, deps))
                 })
                 .await?;
                 let gate = self
-                    .start_or_resume_pr_gate_async(&target_id, deps, req)
+                    .start_pr_gate_with_resume_async(resume_gate_id.as_deref(), deps, req)
                     .await?;
                 serde_json::to_value(gate).map_err(|_| Error::Store)
             }
@@ -751,6 +753,8 @@ struct StartCouncilTool {
 #[serde(deny_unknown_fields)]
 struct RunPrGateTool {
     run_id: String,
+    resume_gate_id: Option<String>,
+    ticket_id: Option<String>,
     repo_slug: Option<String>,
     branch: Option<String>,
     job_branch: Option<String>,
@@ -923,6 +927,8 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
                 "Run preflight, 3-layer touched_paths check, PR creation, and heterogeneous disposable worktree review for a completed run. The host fills the repository, branch, title and reviewer when omitted. The reviewed base and the authorized path scope come from the persisted Run and its Ticket mandate; a caller cannot override them.",
                 json!({
                     "run_id": string,
+                    "resume_gate_id": string,
+                    "ticket_id": string,
                     "repo_slug": string,
                     "branch": string,
                     "job_branch": string,

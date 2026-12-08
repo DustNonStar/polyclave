@@ -1657,6 +1657,9 @@ async fn repository_override_defaults_and_local_fallback() {
     assert_eq!(body["merger_login"], "reviewer");
     let inputs = PrGateRunInputs {
         target_id: run_id.clone(),
+        resume_gate_id: None,
+        ticket_id: None,
+        repo_cwd: None,
         hub_session_id: None,
         repo_slug: None,
         branch: None,
@@ -1773,6 +1776,9 @@ async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fa
     }).unwrap();
     let inputs = || PrGateRunInputs {
         target_id: run_id.clone(),
+        resume_gate_id: None,
+        ticket_id: None,
+        repo_cwd: None,
         hub_session_id: None,
         repo_slug: None,
         branch: None,
@@ -1838,6 +1844,9 @@ async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
         .unwrap();
     let inputs = |target_id: String| PrGateRunInputs {
         target_id,
+        resume_gate_id: None,
+        ticket_id: None,
+        repo_cwd: None,
         hub_session_id: None,
         repo_slug: Some("org/repo".into()),
         branch: None,
@@ -1911,6 +1920,9 @@ async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_counci
     hub.store.upsert_role_preset(preset.clone()).unwrap();
     let inputs = |reviewers, review_mode| PrGateRunInputs {
         target_id: run_id.clone(),
+        resume_gate_id: None,
+        ticket_id: None,
+        repo_cwd: None,
         hub_session_id: None,
         repo_slug: Some("org/repo".into()),
         branch: None,
@@ -7496,6 +7508,9 @@ async fn local_gate_merge_closes_settled_ticket() {
     let (req, deps, _) = hub
         .prepare_pr_gate_run(PrGateRunInputs {
             target_id: run_id,
+            resume_gate_id: None,
+            ticket_id: None,
+            repo_cwd: None,
             hub_session_id: Some("hub".into()),
             repo_slug: None,
             branch: None,
@@ -7546,6 +7561,9 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
     let (req, deps, _) = hub
         .prepare_pr_gate_run(PrGateRunInputs {
             target_id: run_id.clone(),
+            resume_gate_id: None,
+            ticket_id: None,
+            repo_cwd: None,
             hub_session_id: Some("hub".into()),
             repo_slug: None,
             branch: None,
@@ -8153,6 +8171,9 @@ async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
     let (prepared, _, _) = hub
         .prepare_pr_gate_run(PrGateRunInputs {
             target_id: run_id.clone(),
+            resume_gate_id: None,
+            ticket_id: None,
+            repo_cwd: None,
             hub_session_id: Some("hub".into()),
             repo_slug: None,
             branch: None,

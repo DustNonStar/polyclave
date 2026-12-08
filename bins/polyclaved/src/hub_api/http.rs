@@ -1360,6 +1360,9 @@ pub(super) struct ReviewerInput {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RunPrGateBody {
+    resume_gate_id: Option<String>,
+    ticket_id: Option<String>,
+    repo_cwd: Option<String>,
     repo_slug: Option<String>,
     branch: Option<String>,
     job_branch: Option<String>,
@@ -1425,11 +1428,13 @@ async fn run_pr_gate(
             .collect()
     });
     let hub_for_prep = hub.clone();
-    let target_id = id.clone();
-    let (req, deps, _) = run_blocking(move || {
+    let (resume_gate_id, req, deps, _) = run_blocking(move || {
         hub_for_prep
-            .prepare_pr_gate_run(PrGateRunInputs {
+            .prepare_pr_gate_run_with_resume(PrGateRunInputs {
                 target_id: id,
+                resume_gate_id: body.resume_gate_id,
+                ticket_id: body.ticket_id,
+                repo_cwd: body.repo_cwd,
                 hub_session_id: body.hub_session_id,
                 repo_slug: body.repo_slug,
                 branch: body.branch,
@@ -1469,7 +1474,7 @@ async fn run_pr_gate(
     })
     .await?;
     let gate = hub
-        .start_or_resume_pr_gate_async(&target_id, deps, req)
+        .start_pr_gate_with_resume_async(resume_gate_id.as_deref(), deps, req)
         .await
         .map_err(map_hub_err)?;
     Ok(Json(json!(gate)))
