@@ -223,7 +223,9 @@ try {
   );
   await page.waitForFunction(() => Boolean(document.querySelector('[data-focus-key="sess:sB"] .dot--think')), null, { timeout: 10000 });
 
-  const middleTextInA = await page.locator('main.chat').textContent();
+  const middleColumnInA = page.locator('main.conversation');
+  assert.equal(await middleColumnInA.count(), 1, 'conversation column must exist');
+  const middleTextInA = await middleColumnInA.textContent();
   assert.ok(!middleTextInA?.includes('BETA_THINKING_DELTA'), 'B thinking must not appear in A');
   assert.ok(!middleTextInA?.includes('BETA_REPLY_DELTA'), 'B reply must not appear in A');
   assert.equal(await page.locator('#live-reasoning').textContent(), '');
@@ -248,7 +250,9 @@ try {
   assert.equal(await page.locator('#live').isHidden(), true);
   assert.equal(await page.locator('#live-reasoning').textContent(), '');
   assert.equal(await page.locator('#stream').textContent(), '');
-  const middleTextInGlobal = await page.locator('main.chat').textContent();
+  const middleColumnInGlobal = page.locator('main.conversation');
+  assert.equal(await middleColumnInGlobal.count(), 1, 'conversation column must exist in Global Hub');
+  const middleTextInGlobal = await middleColumnInGlobal.textContent();
   assert.ok(!middleTextInGlobal?.includes('BETA_THINKING_DELTA'));
   assert.ok(!middleTextInGlobal?.includes('BETA_REPLY_DELTA'));
 
