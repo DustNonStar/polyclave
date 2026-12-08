@@ -1338,7 +1338,7 @@ impl Store {
         })
     }
 
-    pub fn job_branch_host_checks_enabled(&self, repo_cwd: &str) -> Result<bool> {
+    pub fn job_branch_host_checks_setting(&self, repo_cwd: &str) -> Result<Option<bool>> {
         let raw = repo_cwd.to_owned();
         let canonical = std::fs::canonicalize(repo_cwd)
             .ok()
@@ -1354,8 +1354,14 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?;
-            Ok(enabled.unwrap_or(0) != 0)
+            Ok(enabled.map(|v| v != 0))
         })
+    }
+
+    pub fn job_branch_host_checks_enabled(&self, repo_cwd: &str) -> Result<bool> {
+        Ok(self
+            .job_branch_host_checks_setting(repo_cwd)?
+            .unwrap_or(cfg!(target_os = "macos")))
     }
 
     pub fn set_job_branch_host_checks_enabled(

@@ -493,11 +493,14 @@ async fn job_branch_host_checks_default_off_allows_local_approval_and_setting_hi
         }
     }
 
-    // 2. Default-off project: gate stops at awaiting_human_approval with clear detail,
+    // 2. Explicit opt-out project: gate stops at awaiting_human_approval with clear detail,
     // records no check as passed, and still permits local approval/merge.
     let (dir, hub, _rx) = test_hub().await;
     let (repo, _run1_id, run2_id, _base_sha, _c1_sha, c2_sha) =
         setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/default-off-approve");
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), false)
+        .unwrap();
     assert!(!hub
         .store
         .job_branch_host_checks_enabled(repo.to_str().unwrap())
@@ -534,7 +537,7 @@ async fn job_branch_host_checks_default_off_allows_local_approval_and_setting_hi
     );
     assert_eq!(
         awaiting.status_detail.as_deref(),
-        Some("host checks not run: sandboxing not yet available")
+        Some(polyclave_hub::pr_gate::DISABLED_HOST_CHECKS_REASON)
     );
     assert!(awaiting.host_checks.is_empty());
 

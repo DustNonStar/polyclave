@@ -5322,7 +5322,8 @@ async fn gate_rejects_approving_review_missing_callers_section_and_counts_revise
 fn compare_workflow_and_host_checks(
     check_yml: &str,
     privacy_yml: &str,
-    checks: &[HostCheckCommand],
+    sandboxed: &[HostCheckCommand],
+    skipped: &[(HostCheckCommand, &str)],
 ) -> std::result::Result<(), String> {
     let mut expected_from_workflows = Vec::new();
     let lines: Vec<&str> = check_yml.lines().collect();
@@ -5377,26 +5378,47 @@ fn compare_workflow_and_host_checks(
     }
     expected_from_workflows.push("scripts/privacy-scan.sh".to_owned());
 
-    let code_cmds: Vec<String> = checks
-        .iter()
-        .map(|c| {
-            let mut parts = vec![c.program.as_str()];
-            parts.extend(c.args.iter().map(String::as_str));
-            parts.join(" ")
-        })
-        .collect();
+    let cmd_str = |c: &HostCheckCommand| {
+        let mut parts = vec![c.program.as_str()];
+        parts.extend(c.args.iter().map(String::as_str));
+        parts.join(" ")
+    };
+    let sandboxed_cmds: Vec<String> = sandboxed.iter().map(cmd_str).collect();
+    let skipped_cmds: Vec<(String, &str)> = skipped.iter().map(|(c, r)| (cmd_str(c), *r)).collect();
 
     for expected in &expected_from_workflows {
-        if !code_cmds.contains(expected) {
+        let in_sandboxed = sandboxed_cmds.contains(expected);
+        let skip_entry = skipped_cmds.iter().find(|(c, _)| c == expected);
+        match (in_sandboxed, skip_entry) {
+            (true, Some(_)) => {
+                return Err(format!(
+                    "workflow check command appears in both sandboxed and skipped lists: {expected:?}"
+                ));
+            }
+            (false, None) => {
+                return Err(format!(
+                    "workflow check command missing from sandboxed subset and skip list: {expected:?}"
+                ));
+            }
+            (false, Some((_, reason))) if reason.trim().is_empty() => {
+                return Err(format!(
+                    "skipped workflow check command {expected:?} has empty skip reason"
+                ));
+            }
+            _ => {}
+        }
+    }
+    for code in &sandboxed_cmds {
+        if !expected_from_workflows.contains(code) {
             return Err(format!(
-                "workflow check command missing from ci_aligned_host_checks(): {expected:?} (have {code_cmds:?})"
+                "sandboxed host check not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
             ));
         }
     }
-    for code in &code_cmds {
+    for (code, _) in &skipped_cmds {
         if !expected_from_workflows.contains(code) {
             return Err(format!(
-                "ci_aligned_host_checks() command not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
+                "skipped host check not in .github/workflows: {code:?} (workflows have {expected_from_workflows:?})"
             ));
         }
     }
@@ -5419,25 +5441,62 @@ fn ci_aligned_host_checks_match_github_workflows() {
         "UI typecheck script must stay tsc --noEmit"
     );
 
-    let checks = ci_aligned_host_checks();
-    compare_workflow_and_host_checks(&check_yml, &privacy_yml, &checks).unwrap();
+    let full_checks = ci_aligned_host_checks();
+    let sandboxed = ci_aligned_sandboxed_host_checks();
+    let skipped = ci_aligned_skipped_host_checks();
+    compare_workflow_and_host_checks(&check_yml, &privacy_yml, &sandboxed, &skipped).unwrap();
 
-    // UI checks run unconditionally, matching check.yml.
+    // RealHostCheckRunner::ci_aligned() with all prerequisites present runs exactly the
+    // sandboxed subset and records every other CI check as skipped ("left to the host gate and CI").
+    let full_wt = tempfile::tempdir().unwrap();
+    std::fs::write(full_wt.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::create_dir_all(full_wt.path().join("apps/polyclave-app/ui")).unwrap();
+    std::fs::write(
+        full_wt.path().join("apps/polyclave-app/ui/package.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(full_wt.path().join("scripts")).unwrap();
+    std::fs::write(
+        full_wt.path().join("scripts/privacy-scan.sh"),
+        "#!/bin/sh\n",
+    )
+    .unwrap();
+
     let runner = RealHostCheckRunner::ci_aligned();
     let rust_only = runner.commands_for_range(&["crates/polyclave-hub/src/pr_gate.rs".into()]);
-    assert_eq!(rust_only, checks);
+    assert_eq!(rust_only, full_checks);
     let with_ui =
         runner.commands_for_range(&["apps/polyclave-app/ui/src/views/inspector.ts".into()]);
-    assert_eq!(with_ui, checks);
+    assert_eq!(with_ui, full_checks);
 
-    // Mutation test: adding an extra command inside a multi-line `run: |` block fails comparison.
+    let mut runner_sandboxed = Vec::new();
+    let mut runner_skipped = Vec::new();
+    for cmd in runner.commands_for_range(&[]) {
+        match runner.skip_reason_for_check(full_wt.path(), &cmd) {
+            None => runner_sandboxed.push(cmd),
+            Some(reason) => runner_skipped.push((cmd, reason)),
+        }
+    }
+    assert_eq!(runner_sandboxed, sandboxed);
+    assert_eq!(runner_skipped.len(), skipped.len());
+    for ((got_cmd, got_reason), (exp_cmd, exp_reason)) in runner_skipped.iter().zip(skipped.iter())
+    {
+        assert_eq!(got_cmd, exp_cmd);
+        assert_eq!(got_reason, exp_reason);
+        assert!(got_reason.contains("left to the host gate and CI"));
+    }
+
+    // Mutation test: adding an extra command inside a multi-line `run: |` block fails comparison
+    // unless that step is in the sandboxed subset or the skip list.
     let mutated = check_yml.replacen(
         "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts",
         "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts\n          cargo test --locked -p polyclave-core --smoke-extra",
         1,
     );
     assert_ne!(mutated, check_yml);
-    let drift = compare_workflow_and_host_checks(&mutated, &privacy_yml, &checks).unwrap_err();
+    let drift =
+        compare_workflow_and_host_checks(&mutated, &privacy_yml, &sandboxed, &skipped).unwrap_err();
     assert!(
         drift.contains("cargo test --locked -p polyclave-core --smoke-extra"),
         "{drift}"
@@ -6842,8 +6901,13 @@ async fn job_branch_gate_host_checks_off_by_default_and_enabled_when_opted_in() 
         }
     }
 
-    // 1. Default-off path through execute_admitted_pr_gate.
+    // 1. Explicit opt-out path through execute_admitted_pr_gate.
+    // The default is now platform-dependent (ON on macOS, OFF elsewhere).
     let fix_off = setup_job_branch_scratch("lead/checks-default-off");
+    fix_off
+        .store
+        .set_job_branch_host_checks_enabled(fix_off.repo.to_str().unwrap(), false)
+        .unwrap();
     assert!(!fix_off
         .store
         .job_branch_host_checks_enabled(fix_off.repo.to_str().unwrap())
@@ -6875,7 +6939,7 @@ async fn job_branch_gate_host_checks_off_by_default_and_enabled_when_opted_in() 
     assert_eq!(gate_off.status, PrGateStatus::AwaitingHumanApproval);
     assert_eq!(
         gate_off.status_detail.as_deref(),
-        Some("host checks not run: sandboxing not yet available")
+        Some(DISABLED_HOST_CHECKS_REASON)
     );
     assert!(gate_off.host_checks.is_empty());
     assert_eq!(off_runner.0.load(Ordering::SeqCst), 0);
@@ -7386,4 +7450,369 @@ async fn job_branch_host_checks_skip_without_sandbox_on_non_macos_and_stop_at_ap
         .unwrap();
     assert!(!direct.passed);
     assert_eq!(direct.output, NO_SANDBOX_REASON);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_host_checks_default_on_on_macos() {
+    struct RecordingRunner(Mutex<Vec<String>>);
+    impl HostCheckRunner for RecordingRunner {
+        fn commands_for_range(&self, _touched_files: &[String]) -> Vec<HostCheckCommand> {
+            vec![HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            }]
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            let command = cmd.display_command();
+            self.0.lock().unwrap().push(command.clone());
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "ok".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    let fix = setup_job_branch_scratch("lead/checks-default-on");
+    let repo_str = fix.repo.to_str().unwrap();
+    assert_eq!(
+        fix.store.job_branch_host_checks_setting(repo_str).unwrap(),
+        None
+    );
+    assert!(fix.store.job_branch_host_checks_enabled(repo_str).unwrap());
+
+    let runner = Arc::new(RecordingRunner(Mutex::new(Vec::new())));
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(runner.clone()),
+    };
+    let req = job_branch_request(
+        &fix,
+        "lead/checks-default-on",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate.status_detail, None);
+    assert_eq!(gate.host_checks.len(), 1);
+    assert!(gate.host_checks[0].passed);
+    assert_eq!(
+        *runner.0.lock().unwrap(),
+        vec!["git status --short".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn ci_aligned_prerequisite_rule_skips_missing_prerequisites_and_ci_only_checks() {
+    // Direct RealHostCheckRunner::ci_aligned() prerequisite matrix on a Cargo-only worktree.
+    let cargo_only = tempfile::tempdir().unwrap();
+    std::fs::write(cargo_only.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+    let ci_runner = RealHostCheckRunner::ci_aligned();
+
+    let mut will_run = Vec::new();
+    let mut skipped_by_cmd = std::collections::HashMap::new();
+    for cmd in ci_runner.commands_for_range(&[]) {
+        let display = cmd.display_command();
+        match ci_runner.skip_reason_for_check(cargo_only.path(), &cmd) {
+            None => will_run.push(display),
+            Some(reason) => {
+                skipped_by_cmd.insert(display, reason);
+            }
+        }
+    }
+    assert_eq!(
+        will_run,
+        vec![
+            "cargo fmt --all -- --check".to_owned(),
+            "cargo clippy --locked --workspace --all-targets -- -D warnings".to_owned(),
+        ]
+    );
+    assert_eq!(
+        skipped_by_cmd
+            .get("cargo test --locked --workspace")
+            .map(String::as_str),
+        Some(LEFT_TO_HOST_GATE_AND_CI_REASON)
+    );
+    assert_eq!(
+        skipped_by_cmd
+            .get("apps/polyclave-app/ui: npm run test:browser")
+            .map(String::as_str),
+        Some(LEFT_TO_HOST_GATE_AND_CI_REASON)
+    );
+    for proto_or_ui in [
+        "cargo test --locked -p polyclave-proto generated_types_match_source_control",
+        "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts",
+        "apps/polyclave-app/ui: npm run typecheck",
+        "apps/polyclave-app/ui: npm run build",
+    ] {
+        let reason = skipped_by_cmd.get(proto_or_ui).unwrap();
+        assert!(reason.starts_with("skipped:"), "{proto_or_ui}: {reason}");
+        assert!(
+            reason.contains("apps/polyclave-app/ui/package.json"),
+            "{proto_or_ui}: {reason}"
+        );
+    }
+    let privacy_reason = skipped_by_cmd.get("scripts/privacy-scan.sh").unwrap();
+    assert!(privacy_reason.starts_with("skipped:"), "{privacy_reason}");
+    assert!(
+        privacy_reason.contains("scripts/privacy-scan.sh"),
+        "{privacy_reason}"
+    );
+
+    // Through execute_admitted_pr_gate on macOS with a recording runner delegating
+    // commands_for_range and skip_reason_for_check to RealHostCheckRunner::ci_aligned().
+    #[cfg(target_os = "macos")]
+    {
+        struct RecordingCiAlignedRunner {
+            inner: RealHostCheckRunner,
+            executed: Mutex<Vec<String>>,
+        }
+        impl HostCheckRunner for RecordingCiAlignedRunner {
+            fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand> {
+                self.inner.commands_for_range(touched_files)
+            }
+            fn skip_reason_for_check(
+                &self,
+                worktree_path: &Path,
+                cmd: &HostCheckCommand,
+            ) -> Option<String> {
+                self.inner.skip_reason_for_check(worktree_path, cmd)
+            }
+            fn run_check<'a>(
+                &'a self,
+                _worktree_path: &'a Path,
+                _base_sha: &'a str,
+                _head_sha: &'a str,
+                cmd: &'a HostCheckCommand,
+            ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+                let command = cmd.display_command();
+                self.executed.lock().unwrap().push(command.clone());
+                Box::pin(async move {
+                    Ok(HostCheckOutcome {
+                        command,
+                        exit_status: 0,
+                        output: "ok".into(),
+                        passed: true,
+                    })
+                })
+            }
+        }
+
+        let fix = setup_job_branch_scratch("lead/cargo-only-prereq");
+        let work = fix._dir.path().join("cargo-only-work");
+        git(
+            fix._dir.path(),
+            &[
+                "clone",
+                fix.mirror.to_str().unwrap(),
+                work.to_str().unwrap(),
+            ],
+        );
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.invalid"]);
+        git(&work, &["checkout", "lead/cargo-only-prereq"]);
+        std::fs::write(work.join("Cargo.toml"), "[workspace]\n").unwrap();
+        git(&work, &["add", "Cargo.toml"]);
+        git(
+            &work,
+            &[
+                "commit",
+                "-m",
+                "add Cargo.toml",
+                "--trailer",
+                "Run-Id: r00000002",
+            ],
+        );
+        let head_sha = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            &work,
+            &[
+                "push",
+                fix.mirror.to_str().unwrap(),
+                "HEAD:refs/heads/lead/cargo-only-prereq",
+            ],
+        );
+
+        let recording = Arc::new(RecordingCiAlignedRunner {
+            inner: RealHostCheckRunner::ci_aligned(),
+            executed: Mutex::new(Vec::new()),
+        });
+        let deps = PrGateDeps {
+            store: fix.store.clone(),
+            scm: RacingScm::new(EnableAnswer::Armed),
+            reviewer: Arc::new(CapturingJobReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve, ReviewVerdict::Approve]),
+                seen: Mutex::new(Vec::new()),
+            }),
+            worker_revise: None,
+            pusher: Arc::new(MockPusher {
+                pushed: Mutex::new(Vec::new()),
+            }),
+            check_runner: Some(recording.clone()),
+        };
+        let mut req = job_branch_request(
+            &fix,
+            "lead/cargo-only-prereq",
+            &head_sha,
+            ScmPolicy::LocalOnly,
+        );
+        req.reviewers.push(ReviewerSpec {
+            reasoning_effort: None,
+            vendor: Vendor::Agy,
+            model: "gemini-2.5-pro".into(),
+        });
+        req.touched_paths = vec!["src/**".into(), "Cargo.toml".into()];
+        let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+        let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+            .await
+            .unwrap();
+
+        assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(gate.status_detail, None);
+        assert_eq!(
+            *recording.executed.lock().unwrap(),
+            vec![
+                "cargo fmt --all -- --check".to_owned(),
+                "cargo clippy --locked --workspace --all-targets -- -D warnings".to_owned(),
+            ]
+        );
+        assert_eq!(gate.host_checks.len(), ci_aligned_host_checks().len());
+        assert!(gate.host_checks.iter().all(|c| c.passed));
+
+        let by_cmd: std::collections::HashMap<_, _> = gate
+            .host_checks
+            .iter()
+            .map(|c| (c.command.as_str(), c))
+            .collect();
+        assert_eq!(by_cmd["cargo fmt --all -- --check"].output, "ok");
+        assert_eq!(
+            by_cmd["cargo clippy --locked --workspace --all-targets -- -D warnings"].output,
+            "ok"
+        );
+        assert_eq!(
+            by_cmd["cargo test --locked --workspace"].output,
+            LEFT_TO_HOST_GATE_AND_CI_REASON
+        );
+        assert_eq!(
+            by_cmd["apps/polyclave-app/ui: npm run test:browser"].output,
+            LEFT_TO_HOST_GATE_AND_CI_REASON
+        );
+        for skipped_cmd in [
+            "cargo test --locked -p polyclave-proto generated_types_match_source_control",
+            "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts",
+            "apps/polyclave-app/ui: npm run typecheck",
+            "apps/polyclave-app/ui: npm run build",
+            "scripts/privacy-scan.sh",
+        ] {
+            let out = &by_cmd[skipped_cmd].output;
+            assert!(out.starts_with("skipped:"), "{skipped_cmd}: {out}");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_default_on_with_no_matching_prerequisites_reaches_approval() {
+    let fix = setup_job_branch_scratch("lead/no-matching-prereqs");
+    assert!(fix
+        .store
+        .job_branch_host_checks_enabled(fix.repo.to_str().unwrap())
+        .unwrap());
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: None,
+    };
+    let req = job_branch_request(
+        &fix,
+        "lead/no-matching-prereqs",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(
+        gate.status_detail.as_deref(),
+        Some(NO_MATCHING_CHECKS_REASON)
+    );
+    assert_eq!(gate.host_checks.len(), ci_aligned_host_checks().len());
+    assert!(gate
+        .host_checks
+        .iter()
+        .all(|c| c.passed && c.output.starts_with("skipped:")));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn job_branch_host_checks_default_off_without_sandbox_on_non_macos() {
+    let fix = setup_job_branch_scratch("lead/default-no-sandbox");
+    assert!(!fix
+        .store
+        .job_branch_host_checks_enabled(fix.repo.to_str().unwrap())
+        .unwrap());
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: None,
+    };
+    let req = job_branch_request(
+        &fix,
+        "lead/default-no-sandbox",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate.status_detail.as_deref(), Some(NO_SANDBOX_REASON));
+    assert!(gate.host_checks.is_empty());
 }

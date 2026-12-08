@@ -798,6 +798,79 @@ pub fn ci_aligned_host_checks() -> Vec<HostCheckCommand> {
 }
 
 pub const NO_SANDBOX_REASON: &str = "host checks not run: no sandbox on this platform";
+pub const DISABLED_HOST_CHECKS_REASON: &str = "host checks not run: disabled for this project";
+pub const NO_MATCHING_CHECKS_REASON: &str =
+    "host checks not run: no matching checks for this project";
+pub const LEFT_TO_HOST_GATE_AND_CI_REASON: &str = "skipped: left to the host gate and CI";
+
+fn is_ci_only_host_check(cmd: &HostCheckCommand) -> bool {
+    (cmd.program == "cargo"
+        && cmd.workdir_rel.is_none()
+        && cmd.args == ["test", "--locked", "--workspace"])
+        || (cmd.program == "npm"
+            && cmd.workdir_rel.as_deref() == Some("apps/polyclave-app/ui")
+            && cmd.args == ["run", "test:browser"])
+}
+
+/// The subset of [`ci_aligned_host_checks`] that runs inside the macOS host-check
+/// sandbox (no network/loopback needed).
+pub fn ci_aligned_sandboxed_host_checks() -> Vec<HostCheckCommand> {
+    ci_aligned_host_checks()
+        .into_iter()
+        .filter(|cmd| !is_ci_only_host_check(cmd))
+        .collect()
+}
+
+/// CI-aligned checks intentionally skipped inside the sandboxed host-check
+/// runner along with their recorded skip reason.
+pub fn ci_aligned_skipped_host_checks() -> Vec<(HostCheckCommand, &'static str)> {
+    ci_aligned_host_checks()
+        .into_iter()
+        .filter(is_ci_only_host_check)
+        .map(|cmd| (cmd, LEFT_TO_HOST_GATE_AND_CI_REASON))
+        .collect()
+}
+
+fn ci_aligned_skip_reason(worktree_path: &Path, cmd: &HostCheckCommand) -> Option<String> {
+    if is_ci_only_host_check(cmd) {
+        return Some(LEFT_TO_HOST_GATE_AND_CI_REASON.to_owned());
+    }
+    if cmd.program == "cargo" && cmd.workdir_rel.is_none() {
+        if cmd
+            .args
+            .iter()
+            .any(|a| a == "generated_types_match_source_control")
+        {
+            if !worktree_path
+                .join("apps/polyclave-app/ui/package.json")
+                .is_file()
+            {
+                return Some("skipped: no apps/polyclave-app/ui/package.json".to_owned());
+            }
+            if !worktree_path.join("Cargo.toml").is_file() {
+                return Some("skipped: no Cargo.toml at repository root".to_owned());
+            }
+        } else if matches!(cmd.args.first().map(String::as_str), Some("fmt" | "clippy"))
+            && !worktree_path.join("Cargo.toml").is_file()
+        {
+            return Some("skipped: no Cargo.toml at repository root".to_owned());
+        }
+    } else if (cmd.workdir_rel.as_deref() == Some("apps/polyclave-app/ui")
+        || (cmd.program == "git"
+            && cmd.args.last().map(String::as_str)
+                == Some("apps/polyclave-app/ui/src/generated/proto.ts")))
+        && !worktree_path
+            .join("apps/polyclave-app/ui/package.json")
+            .is_file()
+    {
+        return Some("skipped: no apps/polyclave-app/ui/package.json".to_owned());
+    } else if cmd.program == "scripts/privacy-scan.sh"
+        && !worktree_path.join("scripts/privacy-scan.sh").is_file()
+    {
+        return Some("skipped: no scripts/privacy-scan.sh".to_owned());
+    }
+    None
+}
 
 pub fn host_check_sandbox_available() -> bool {
     #[cfg(target_os = "macos")]
@@ -829,6 +902,16 @@ pub struct HostCheckOutcome {
 pub trait HostCheckRunner: Send + Sync {
     fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand>;
 
+    /// Returns `Some(reason)` when `cmd` should be skipped in `worktree_path`
+    /// rather than executed (for example CI-only steps or absent prerequisites).
+    fn skip_reason_for_check(
+        &self,
+        _worktree_path: &Path,
+        _cmd: &HostCheckCommand,
+    ) -> Option<String> {
+        None
+    }
+
     fn run_check<'a>(
         &'a self,
         worktree_path: &'a Path,
@@ -854,6 +937,7 @@ type CheckFreeSpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
 
 pub struct RealHostCheckRunner {
     commands: Vec<HostCheckCommand>,
+    apply_ci_aligned_rules: bool,
     cargo_target_dir: Option<PathBuf>,
     project_checkout: Option<PathBuf>,
     state_dir: Option<PathBuf>,
@@ -866,6 +950,7 @@ impl RealHostCheckRunner {
     pub fn ci_aligned() -> Self {
         Self {
             commands: ci_aligned_host_checks(),
+            apply_ci_aligned_rules: true,
             cargo_target_dir: None,
             project_checkout: None,
             state_dir: None,
@@ -878,6 +963,7 @@ impl RealHostCheckRunner {
     pub fn with_commands(commands: Vec<HostCheckCommand>) -> Self {
         Self {
             commands,
+            apply_ci_aligned_rules: false,
             cargo_target_dir: None,
             project_checkout: None,
             state_dir: None,
@@ -1449,6 +1535,7 @@ impl RealHostCheckRunner {
         let wt = worktree_path.to_path_buf();
         let base_sha = base_sha.to_owned();
         let cmd_spec = cmd.clone();
+        let apply_ci_aligned_rules = self.apply_ci_aligned_rules;
         let cargo_target_dir = self
             .cargo_target_dir
             .clone()
@@ -1467,6 +1554,16 @@ impl RealHostCheckRunner {
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let display = cmd_spec.display_command();
+                if apply_ci_aligned_rules {
+                    if let Some(reason) = ci_aligned_skip_reason(&wt, &cmd_spec) {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: 0,
+                            output: reason,
+                            passed: true,
+                        });
+                    }
+                }
                 let workdir = match cmd_spec.workdir_rel.as_deref() {
                     Some(rel) => wt.join(rel),
                     None => wt.clone(),
@@ -1728,6 +1825,18 @@ impl HostCheckRunner for RealHostCheckRunner {
             })
             .cloned()
             .collect()
+    }
+
+    fn skip_reason_for_check(
+        &self,
+        worktree_path: &Path,
+        cmd: &HostCheckCommand,
+    ) -> Option<String> {
+        if self.apply_ci_aligned_rules {
+            ci_aligned_skip_reason(worktree_path, cmd)
+        } else {
+            None
+        }
     }
 
     fn run_check<'a>(
@@ -4509,8 +4618,8 @@ async fn execute_job_branch_gate(
         }
     }
 
-    // Review passed. Host checks are off by default until gate-sandbox lands
-    // unless explicitly enabled in the project's ledger settings.
+    // Review passed. Host checks default ON on macOS (sandboxed) and OFF on
+    // platforms without a sandbox, unless explicitly disabled for the project.
     let project_repo_cwd: Option<String> = match req.repo_cwd.as_deref().and_then(|p| p.to_str()) {
         Some(s) => Some(s.to_owned()),
         None => {
@@ -4524,14 +4633,14 @@ async fn execute_job_branch_gate(
                 .map_err(map_store_err)?
         }
     };
-    let host_checks_enabled = match project_repo_cwd.as_deref() {
+    let host_checks_setting = match project_repo_cwd.as_deref() {
         Some(repo) => deps
             .store
-            .job_branch_host_checks_enabled(repo)
+            .job_branch_host_checks_setting(repo)
             .map_err(map_store_err)?,
-        None => false,
+        None => None,
     };
-    if !host_checks_enabled {
+    if host_checks_setting == Some(false) {
         gate = deps
             .store
             .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
@@ -4544,7 +4653,7 @@ async fn execute_job_branch_gate(
             .await_human_approval_with_detail(
                 &gate.id,
                 &current_head,
-                Some("host checks not run: sandboxing not yet available"),
+                Some(DISABLED_HOST_CHECKS_REASON),
             )
             .map_err(map_store_err)?;
         enqueue_hub_notice(
@@ -4552,7 +4661,7 @@ async fn execute_job_branch_gate(
             notice_hub.as_deref(),
             &format!("pr_gate:{}:awaiting_human", waiting.id),
             &format!(
-                "PR gate {} passed review on {}; host checks not run: sandboxing not yet available; awaiting human approval",
+                "PR gate {} passed review on {}; {DISABLED_HOST_CHECKS_REASON}; awaiting human approval",
                 waiting.id, waiting.branch
             ),
         );
@@ -4636,57 +4745,81 @@ async fn execute_job_branch_gate(
     let head_sha = current_head.clone();
     let gate_id = gate.id.clone();
     let store = deps.store.clone();
-    let check_failure = WorktreeManager::with_disposable_review_worktree_async(
-        &mirror,
-        &head_sha.clone(),
-        move |wt_path| async move {
-            for cmd in commands {
-                let display = cmd.display_command();
-                if finished_passed.contains(&display) {
-                    continue;
-                }
-                if store
-                    .begin_pr_gate_check(&gate_id, &head_sha, &display)
-                    .is_err()
-                {
-                    return Err(GitError::Invalid("failed to record host check start"));
-                }
-                let outcome = match runner
-                    .run_check_in_context(&wt_path, &base_sha, &head_sha, &cmd, &check_ctx)
-                    .await
-                {
-                    Ok(out) => out,
-                    Err(err) => HostCheckOutcome {
-                        command: display,
-                        exit_status: -1,
-                        output: format!("host check runner error: {err}"),
-                        passed: false,
-                    },
-                };
-                if store
-                    .record_pr_gate_check(
-                        &gate_id,
-                        NewPrGateCheck {
-                            checked_sha: head_sha.clone(),
-                            command: outcome.command.clone(),
-                            exit_status: outcome.exit_status,
-                            output: outcome.output.clone(),
-                            passed: outcome.passed,
+    let (applicable_checks, check_failure) =
+        WorktreeManager::with_disposable_review_worktree_async(
+            &mirror,
+            &head_sha.clone(),
+            move |wt_path| async move {
+                let mut applicable = 0usize;
+                for cmd in commands {
+                    let display = cmd.display_command();
+                    if let Some(reason) = runner.skip_reason_for_check(&wt_path, &cmd) {
+                        if finished_passed.contains(&display) {
+                            continue;
+                        }
+                        if store
+                            .record_pr_gate_check(
+                                &gate_id,
+                                NewPrGateCheck {
+                                    checked_sha: head_sha.clone(),
+                                    command: display,
+                                    exit_status: 0,
+                                    output: reason,
+                                    passed: true,
+                                },
+                            )
+                            .is_err()
+                        {
+                            return Err(GitError::Invalid("failed to record host check skip"));
+                        }
+                        continue;
+                    }
+                    applicable += 1;
+                    if finished_passed.contains(&display) {
+                        continue;
+                    }
+                    if store
+                        .begin_pr_gate_check(&gate_id, &head_sha, &display)
+                        .is_err()
+                    {
+                        return Err(GitError::Invalid("failed to record host check start"));
+                    }
+                    let outcome = match runner
+                        .run_check_in_context(&wt_path, &base_sha, &head_sha, &cmd, &check_ctx)
+                        .await
+                    {
+                        Ok(out) => out,
+                        Err(err) => HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: format!("host check runner error: {err}"),
+                            passed: false,
                         },
-                    )
-                    .is_err()
-                {
-                    return Err(GitError::Invalid("failed to record host check result"));
+                    };
+                    if store
+                        .record_pr_gate_check(
+                            &gate_id,
+                            NewPrGateCheck {
+                                checked_sha: head_sha.clone(),
+                                command: outcome.command.clone(),
+                                exit_status: outcome.exit_status,
+                                output: outcome.output.clone(),
+                                passed: outcome.passed,
+                            },
+                        )
+                        .is_err()
+                    {
+                        return Err(GitError::Invalid("failed to record host check result"));
+                    }
+                    if !outcome.passed {
+                        return Ok((applicable, Some(outcome)));
+                    }
                 }
-                if !outcome.passed {
-                    return Ok(Some(outcome));
-                }
-            }
-            Ok(None)
-        },
-    )
-    .await
-    .map_err(map_git_err)?;
+                Ok((applicable, None))
+            },
+        )
+        .await
+        .map_err(map_git_err)?;
 
     if let Some(failed) = check_failure {
         let missing_browser = failed.output.starts_with("browser not installed");
@@ -4731,6 +4864,27 @@ async fn execute_job_branch_gate(
             &notice,
         );
         return Ok(awaiting_gate);
+    }
+
+    if applicable_checks == 0 {
+        let waiting = deps
+            .store
+            .await_human_approval_with_detail(
+                &gate.id,
+                &current_head,
+                Some(NO_MATCHING_CHECKS_REASON),
+            )
+            .map_err(map_store_err)?;
+        enqueue_hub_notice(
+            &deps.store,
+            notice_hub.as_deref(),
+            &format!("pr_gate:{}:awaiting_human", waiting.id),
+            &format!(
+                "PR gate {} passed review on {}; {NO_MATCHING_CHECKS_REASON}; awaiting human approval",
+                waiting.id, waiting.branch
+            ),
+        );
+        return Ok(waiting);
     }
 
     let waiting = deps

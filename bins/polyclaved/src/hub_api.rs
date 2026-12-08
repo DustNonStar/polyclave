@@ -2052,7 +2052,7 @@ impl Hub {
                 let had_host_checks = gate
                     .host_checks
                     .iter()
-                    .any(|c| c.checked_sha == gate.head_sha);
+                    .any(|c| c.checked_sha == gate.head_sha && !c.output.starts_with("skipped:"));
                 let detail = if had_host_checks {
                     format!(
                         "merged {job_branch} into {base_branch} at {}",
