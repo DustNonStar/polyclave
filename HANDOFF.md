@@ -888,3 +888,7 @@ Verdict: merged. main fast-forwarded be215c5 → 00f5d3e; the lead's 16 commits 
   The last two fix Runs (rf381bfcc, r8368b0a0) were checked by the merge reviewer only, by decision.
 - Test edits: these were authorized by the merge reviewer's detail decisions in PLAN-ISSUES. 14 tests are gated to macOS (cfg only). The three counter-file tests moved their files into the check cache. Four tests were adjusted for default-on, and the drift test was rewritten for the sandboxed subset. All of these were checked against the diff.
 - PLAN-ISSUES resolved here: gate-local review finding 2, and gate-sandbox item C.
+
+## Verdict: codex-tier docs (r709b1502, 67d7b08) — merge reviewer, 2026-12-08
+
+Docs-only (NEXT.md, scripts/lead/README.md, new plan `2026-12-08-codex-service-tier.md`), so no review Run. Diff read: Workers move to `codex` `gpt-6.1-terra` (medium, high for hard items) with the agy history kept; the Reviewer text now says "codex Workers"; step 5 gets the missing review-checklist sentence. The codex-tier work list matches the agreed design (host setting, default unset, hidden from tools, allowed values cited, no `config.toml` copy). Privacy scan clean. Fast-forwarded to main. Note for T1: the user said the priority tier is free until 2026-01-01.
