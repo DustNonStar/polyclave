@@ -7204,6 +7204,107 @@ async fn job_branch_host_checks_sandbox_denies_network_and_credentials_and_allow
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn prepare_macos_sandboxed_command_keeps_configured_cargo_target_dir_and_canonicalizes_seatbelt_rule(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let canon_root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+    let wt = canon_root.join("wt");
+    let state_dir = canon_root.join("state");
+    let real_cache = canon_root.join("real-cache");
+    let link_cache = canon_root.join("link-cache");
+    std::fs::create_dir_all(&wt).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&real_cache).unwrap();
+    std::os::unix::fs::symlink(&real_cache, &link_cache).unwrap();
+
+    let configured_target = link_cache.join("cargo-target");
+    let canon_target = real_cache.join("cargo-target");
+    let fake_home = canon_root.join("fake-home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    let cmd_spec = HostCheckCommand {
+        program: "cargo".into(),
+        args: vec!["--version".into()],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    let (child, _scratch) = prepare_macos_sandboxed_command(
+        &wt,
+        &wt,
+        Path::new("/usr/bin/true"),
+        &cmd_spec,
+        "0000000000000000000000000000000000000000",
+        Some(&configured_target),
+        None,
+        Some(&state_dir),
+        None,
+        Some(&fake_home),
+    )
+    .unwrap();
+
+    let envs: std::collections::HashMap<_, _> = child
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_os_string(), v?.to_os_string())))
+        .collect();
+    assert_eq!(
+        envs.get(std::ffi::OsStr::new("CARGO_TARGET_DIR"))
+            .map(std::ffi::OsString::as_os_str),
+        Some(configured_target.as_os_str())
+    );
+    if let Some(expected_cargo_home) = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cargo"))
+                .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        })
+    {
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("CARGO_HOME"))
+                .map(std::ffi::OsString::as_os_str),
+            Some(expected_cargo_home.as_os_str())
+        );
+    }
+    if let Some(expected_rustup_home) = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".rustup"))
+                .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        })
+    {
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("RUSTUP_HOME"))
+                .map(std::ffi::OsString::as_os_str),
+            Some(expected_rustup_home.as_os_str())
+        );
+    }
+
+    let args: Vec<_> = child.get_args().collect();
+    let profile_idx = args
+        .iter()
+        .position(|a| *a == std::ffi::OsStr::new("-p"))
+        .expect("sandbox-exec -p flag")
+        + 1;
+    let profile = args[profile_idx].to_string_lossy();
+    assert!(
+        profile.contains(&canon_target.to_string_lossy().into_owned()),
+        "Seatbelt profile must canonicalize cargo_target_dir: {profile}"
+    );
+    assert!(
+        !profile.contains(&configured_target.to_string_lossy().into_owned()),
+        "Seatbelt profile must not emit uncanonicalized symlink path: {profile}"
+    );
+}
+
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn job_branch_host_checks_skip_without_sandbox_on_non_macos_and_stop_at_approval() {

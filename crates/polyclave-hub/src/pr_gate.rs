@@ -1241,9 +1241,10 @@ fn prepare_macos_sandboxed_command(
         None => None,
     };
 
-    let host_real_home = std::env::var_os("HOME")
+    let raw_real_home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
-        .and_then(|v| canonical_if_exists(Path::new(&v)));
+        .map(PathBuf::from);
+    let host_real_home = raw_real_home.as_deref().and_then(canonical_if_exists);
     let profile_home = match home_override {
         Some(dir) => canonical_if_exists(dir).or_else(|| Some(dir.to_path_buf())),
         None => host_real_home.clone(),
@@ -1279,9 +1280,18 @@ fn prepare_macos_sandboxed_command(
     }
 
     let toolchain_home = host_real_home.as_ref().or(profile_home.as_ref());
-    let resolved_cargo_home = std::env::var_os("CARGO_HOME")
+    let raw_toolchain_home = raw_real_home.as_deref().or(home_override);
+    let configured_cargo_home = std::env::var_os("CARGO_HOME")
         .filter(|v| !v.is_empty())
-        .and_then(|v| canonical_if_exists(Path::new(&v)))
+        .map(PathBuf::from);
+    let env_cargo_home = configured_cargo_home.clone().or_else(|| {
+        raw_toolchain_home
+            .map(|h| h.join(".cargo"))
+            .filter(|p| std::fs::symlink_metadata(p).is_ok())
+    });
+    let resolved_cargo_home = configured_cargo_home
+        .as_deref()
+        .and_then(canonical_if_exists)
         .or_else(|| toolchain_home.and_then(|h| canonical_if_exists(&h.join(".cargo"))));
     if let Some(ref cargo_home) = resolved_cargo_home {
         let under_override_home = home_override.is_some()
@@ -1295,9 +1305,17 @@ fn prepare_macos_sandboxed_command(
         push_unique_path(&mut denied_read_paths, cargo_home.join("credentials.toml"));
     }
 
-    let resolved_rustup_home = std::env::var_os("RUSTUP_HOME")
+    let configured_rustup_home = std::env::var_os("RUSTUP_HOME")
         .filter(|v| !v.is_empty())
-        .and_then(|v| canonical_if_exists(Path::new(&v)))
+        .map(PathBuf::from);
+    let env_rustup_home = configured_rustup_home.clone().or_else(|| {
+        raw_toolchain_home
+            .map(|h| h.join(".rustup"))
+            .filter(|p| std::fs::symlink_metadata(p).is_ok())
+    });
+    let resolved_rustup_home = configured_rustup_home
+        .as_deref()
+        .and_then(canonical_if_exists)
         .or_else(|| toolchain_home.and_then(|h| canonical_if_exists(&h.join(".rustup"))));
     if let Some(ref rustup_home) = resolved_rustup_home {
         let under_override_home = home_override.is_some()
@@ -1402,13 +1420,13 @@ fn prepare_macos_sandboxed_command(
         .env("XDG_CACHE_HOME", scratch_home.join(".cache"))
         .env("XDG_CONFIG_HOME", scratch_home.join(".config"))
         .env("XDG_DATA_HOME", scratch_home.join(".local/share"));
-    if let Some(ref cargo_home) = resolved_cargo_home {
+    if let Some(ref cargo_home) = env_cargo_home {
         child.env("CARGO_HOME", cargo_home);
     }
-    if let Some(ref rustup_home) = resolved_rustup_home {
+    if let Some(ref rustup_home) = env_rustup_home {
         child.env("RUSTUP_HOME", rustup_home);
     }
-    if let Some(ref target_dir) = canon_target_dir {
+    if let Some(target_dir) = cargo_target_dir {
         child.env("CARGO_TARGET_DIR", target_dir);
     }
     child
