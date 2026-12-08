@@ -7929,7 +7929,6 @@ fn ci_aligned_prerequisite_removed_by_branch_fails_instead_of_skipping() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_deleting_base_cargo_toml_fails_check_and_stays_awaiting_checks() {
     struct RecordingCiRunner {
@@ -7947,6 +7946,9 @@ async fn job_branch_deleting_base_cargo_toml_fails_check_and_stays_awaiting_chec
             cmd: &HostCheckCommand,
         ) -> HostCheckDisposition {
             self.inner.check_disposition(worktree_path, base_sha, cmd)
+        }
+        fn sandbox_available(&self) -> bool {
+            true
         }
         fn run_check<'a>(
             &'a self,
@@ -8098,4 +8100,171 @@ async fn job_branch_deleting_base_cargo_toml_fails_check_and_stays_awaiting_chec
         gate.host_checks[0].output,
         "prerequisite removed by this branch: Cargo.toml"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_host_checks_probe_false_on_macos_records_no_sandbox_and_awaits_approval() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingProbeFalseRunner(AtomicUsize);
+    impl HostCheckRunner for CountingProbeFalseRunner {
+        fn commands_for_range(&self, _touched_files: &[String]) -> Vec<HostCheckCommand> {
+            vec![HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            }]
+        }
+        fn sandbox_available(&self) -> bool {
+            false
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let command = cmd.display_command();
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "ok".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    let fix = setup_job_branch_scratch("lead/probe-false");
+    let runner = Arc::new(CountingProbeFalseRunner(AtomicUsize::new(0)));
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(runner.clone()),
+    };
+    let req = job_branch_request(&fix, "lead/probe-false", &fix.c2_sha, ScmPolicy::LocalOnly);
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate.status_detail.as_deref(), Some(NO_SANDBOX_REASON));
+    assert!(gate.host_checks.is_empty());
+    assert_eq!(runner.0.load(Ordering::SeqCst), 0);
+
+    // RealHostCheckRunner with an injected false probe also reports NO_SANDBOX_REASON.
+    let direct_cmd = HostCheckCommand {
+        program: "git".into(),
+        args: vec!["--version".into()],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    let direct_runner =
+        RealHostCheckRunner::with_commands(vec![direct_cmd.clone()]).with_sandbox_probe(|| false);
+    assert!(!direct_runner.sandbox_available());
+    let direct = direct_runner
+        .run_check(&fix.repo, &fix.base_sha, &fix.c2_sha, &direct_cmd)
+        .await
+        .unwrap();
+    assert!(!direct.passed);
+    assert_eq!(direct.output, NO_SANDBOX_REASON);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_host_checks_probe_true_on_macos_runs_checks_with_recording_runner() {
+    struct RecordingProbeTrueRunner(Mutex<Vec<String>>);
+    impl HostCheckRunner for RecordingProbeTrueRunner {
+        fn commands_for_range(&self, _touched_files: &[String]) -> Vec<HostCheckCommand> {
+            vec![HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            }]
+        }
+        fn sandbox_available(&self) -> bool {
+            true
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            let command = cmd.display_command();
+            self.0.lock().unwrap().push(command.clone());
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "ok".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    let fix = setup_job_branch_scratch("lead/probe-true");
+    assert!(fix
+        .store
+        .job_branch_host_checks_enabled_with_probe(fix.repo.to_str().unwrap(), || true)
+        .unwrap());
+    let runner = Arc::new(RecordingProbeTrueRunner(Mutex::new(Vec::new())));
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(runner.clone()),
+    };
+    let req = job_branch_request(&fix, "lead/probe-true", &fix.c2_sha, ScmPolicy::LocalOnly);
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate.status_detail, None);
+    assert_eq!(gate.host_checks.len(), 1);
+    assert!(gate.host_checks[0].passed);
+    assert_eq!(
+        *runner.0.lock().unwrap(),
+        vec!["git status --short".to_owned()]
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn non_macos_host_check_sandbox_stays_unavailable_without_probing() {
+    assert!(!host_check_sandbox_available());
+    let runner = RealHostCheckRunner::with_commands(Vec::new()).with_sandbox_probe(|| true);
+    assert!(!runner.sandbox_available());
 }

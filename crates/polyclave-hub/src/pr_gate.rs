@@ -15,7 +15,10 @@ use polyclave_proto::{
     PauseStateDto, PrGateDto, PrGateKind, PrGateStatus, ReasoningEffort, ReviewCoverageChunkDto,
     ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
 };
-use polyclave_store::{NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, Store};
+use polyclave_store::{
+    host_check_sandbox_available as store_host_check_sandbox_available, NewJobBranchPrGate,
+    NewPrGate, NewPrGateCheck, NewPrReview, Store,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -919,14 +922,7 @@ fn ci_aligned_skip_reason(worktree_path: &Path, cmd: &HostCheckCommand) -> Optio
 }
 
 pub fn host_check_sandbox_available() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        Path::new("/usr/bin/sandbox-exec").is_file()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    store_host_check_sandbox_available()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -979,6 +975,11 @@ pub trait HostCheckRunner: Send + Sync {
         }
     }
 
+    /// Reports whether the host-check OS sandbox is available for this runner.
+    fn sandbox_available(&self) -> bool {
+        host_check_sandbox_available()
+    }
+
     fn run_check<'a>(
         &'a self,
         worktree_path: &'a Path,
@@ -1011,6 +1012,7 @@ pub struct RealHostCheckRunner {
     #[cfg(test)]
     home_dir: Option<PathBuf>,
     free_space_guard: Option<(Store, Arc<CheckFreeSpaceProbe>)>,
+    sandbox_probe: fn() -> bool,
 }
 
 impl RealHostCheckRunner {
@@ -1024,6 +1026,7 @@ impl RealHostCheckRunner {
             #[cfg(test)]
             home_dir: None,
             free_space_guard: None,
+            sandbox_probe: host_check_sandbox_available,
         }
     }
 
@@ -1037,7 +1040,13 @@ impl RealHostCheckRunner {
             #[cfg(test)]
             home_dir: None,
             free_space_guard: None,
+            sandbox_probe: host_check_sandbox_available,
         }
+    }
+
+    pub fn with_sandbox_probe(mut self, probe: fn() -> bool) -> Self {
+        self.sandbox_probe = probe;
+        self
     }
 
     pub fn with_cargo_target_dir(mut self, dir: PathBuf) -> Self {
@@ -1618,6 +1627,7 @@ impl RealHostCheckRunner {
         #[cfg(not(test))]
         let home_override: Option<PathBuf> = None;
         let free_space_guard = self.free_space_guard.clone();
+        let sandbox_probe = self.sandbox_probe;
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let display = cmd_spec.display_command();
@@ -1705,7 +1715,14 @@ impl RealHostCheckRunner {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = (&workdir, &base_sha, &state_dir, &mirror_path, &home_override);
+                    let _ = (
+                        &workdir,
+                        &base_sha,
+                        &state_dir,
+                        &mirror_path,
+                        &home_override,
+                        sandbox_probe,
+                    );
                     return Ok(HostCheckOutcome {
                         command: display,
                         exit_status: -1,
@@ -1715,6 +1732,14 @@ impl RealHostCheckRunner {
                 }
                 #[cfg(target_os = "macos")]
                 {
+                    if !sandbox_probe() {
+                        return Ok(HostCheckOutcome {
+                            command: display,
+                            exit_status: -1,
+                            output: NO_SANDBOX_REASON.to_owned(),
+                            passed: false,
+                        });
+                    }
                     let executable = if cmd_spec.program.contains('/') {
                         wt.join(&cmd_spec.program)
                     } else {
@@ -1927,6 +1952,17 @@ impl HostCheckRunner for RealHostCheckRunner {
             ci_aligned_check_disposition(worktree_path, Some(base_sha), cmd)
         } else {
             HostCheckDisposition::Run
+        }
+    }
+
+    fn sandbox_available(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            (self.sandbox_probe)()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
         }
     }
 
@@ -4759,7 +4795,11 @@ async fn execute_job_branch_gate(
         return Ok(waiting);
     }
 
-    if !host_check_sandbox_available() {
+    let sandbox_available = deps.check_runner.as_deref().map_or_else(
+        host_check_sandbox_available,
+        HostCheckRunner::sandbox_available,
+    );
+    if !sandbox_available {
         gate = deps
             .store
             .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)

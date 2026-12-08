@@ -242,6 +242,30 @@ use polyclave_proto::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
+pub fn host_check_sandbox_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBE.get_or_init(|| probe_sandbox_exec(std::path::Path::new("/usr/bin/sandbox-exec")))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn probe_sandbox_exec(sandbox_exec: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    Command::new(sandbox_exec)
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Additive, idempotent Stage 2 schema.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS councils (
@@ -1359,9 +1383,17 @@ impl Store {
     }
 
     pub fn job_branch_host_checks_enabled(&self, repo_cwd: &str) -> Result<bool> {
+        self.job_branch_host_checks_enabled_with_probe(repo_cwd, host_check_sandbox_available)
+    }
+
+    pub fn job_branch_host_checks_enabled_with_probe(
+        &self,
+        repo_cwd: &str,
+        sandbox_probe: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         Ok(self
             .job_branch_host_checks_setting(repo_cwd)?
-            .unwrap_or(cfg!(target_os = "macos")))
+            .unwrap_or_else(sandbox_probe))
     }
 
     pub fn set_job_branch_host_checks_enabled(
@@ -2229,5 +2261,55 @@ mod tests {
             Ok(())
         });
         assert!(matches!(dup, Err(Error::ConflictError)));
+    }
+
+    #[test]
+    fn sandbox_probe_and_default_host_checks_setting_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("probe.sqlite")).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_str().unwrap();
+
+        // Missing binary returns false.
+        assert!(!probe_sandbox_exec(
+            &dir.path().join("no-such-sandbox-exec")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fail_bin = dir.path().join("fail-sandbox");
+            std::fs::write(&fail_bin, "#!/bin/sh\nexit 71\n").unwrap();
+            std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!probe_sandbox_exec(&fail_bin));
+
+            let ok_bin = dir.path().join("ok-sandbox");
+            std::fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(probe_sandbox_exec(&ok_bin));
+        }
+
+        // Unconfigured repository follows the probe result; explicit setting overrides it.
+        assert!(!store
+            .job_branch_host_checks_enabled_with_probe(repo_str, || false)
+            .unwrap());
+        assert!(store
+            .job_branch_host_checks_enabled_with_probe(repo_str, || true)
+            .unwrap());
+
+        store
+            .set_job_branch_host_checks_enabled(repo_str, false)
+            .unwrap();
+        assert!(!store
+            .job_branch_host_checks_enabled_with_probe(repo_str, || true)
+            .unwrap());
+
+        store
+            .set_job_branch_host_checks_enabled(repo_str, true)
+            .unwrap();
+        assert!(store
+            .job_branch_host_checks_enabled_with_probe(repo_str, || false)
+            .unwrap());
     }
 }
