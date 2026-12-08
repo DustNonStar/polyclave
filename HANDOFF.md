@@ -1058,3 +1058,63 @@ Merged into main by rebase, keeping the lead's 8 commits (`9803d11` → `c5f9afb
 - dropping the probe move to `polyclave-os` (now on the audit agenda).
 
 **Missed bug, recorded as an eval:** the C1 work-list rule "delete failed or interrupted Runs" was unsafe, and it was caught only at the merge review. It is now an eval case in `docs/superpowers/evals/2026-12-08-c1-cleanup-bug.md`.
+
+## codex-tier — lead report (80ed862)
+
+The codex-tier fix round finished (Run r224b0a59, commit 80ed862 on top of 859f8f3). I checked the diff myself; you'll need to review it and decide on the gate.
+
+The Ticket has no Runs left, so this fix gets no claude review. For the same reason I haven't opened a PR gate, even though the host suggested one.
+
+**Changes, by review finding**
+1. **A missing or bad tier no longer blocks a Worker (done).**
+   - `usable_codex_service_tier` (`crates/polyclave-core/src/runner.rs:~1158`) passes "priority" through. A failed read or an unknown stored value gives no tier and logs a warning.
+   - The warning text doesn't include the bad value, and the call site at `runner.rs:848` uses it.
+   - New test `unavailable_codex_tier_is_ignored` covers the failed read through that function. The Worker says it passed.
+   - New test `invalid_stored_tier_does_not_block_worker_spawn` (`crates/polyclave-core/tests/worker.rs:60`) writes "unknown" straight into SQLite and checks the codex arguments have no `service_tier=`. It didn't run in the sandbox (no loopback).
+2. **One shared list (done).** `CODEX_SERVICE_TIERS` now lives in `crates/polyclave-proto/src/lib.rs:14`.
+   - The store, adapter, runner and HTTP handler all use it, and both error messages are built from it.
+   - The adapters crate no longer re-exports the list.
+   - No dependency changes: the store's `Cargo.toml` already depends on polyclave-proto.
+3. **Route test (done).** `codex_tier_host_route_validates_and_clears` is in `job_branch_tests.rs`.
+   - It checks three PUT/GET pairs: "unknown" is refused and stays unset, "priority" is saved, and null clears it.
+   - It didn't run in the sandbox (needs the test Hub). `tests.rs` wasn't touched.
+4. **Source note (done).** It reads "Source: user codex config, 2026-12-08" in `codex.rs:10` and in the work list.
+5. **Moving the migration into its own module (skipped).** It was optional.
+
+The Hub Turn, Worker homes, tool schemas and existing assertions are unchanged.
+
+**What you should check**
+- **No test counts again.** The report gives only the names of failing tests, and the Worker blames all of them on sandbox limits (nested sandbox-exec, boot identity, loopback, the test Hub).
+  - That list includes both new tests: the route test and the invalid-stored-tier runner test.
+  - So neither new test has actually run yet. Only your host run can show they pass.
+- **`polyclave_store::Error::InvalidDetail`**: both error messages use it. It isn't in the 859f8f3 or 80ed862 diffs, and I couldn't confirm it already exists. If it doesn't, the build fails, so clippy will settle it.
+- **Privacy scan**: it printed clean, but origin/main was missing, so you need to rescan.
+- **Nits (no fix needed now):**
+  - The warnings use `eprintln!`. I couldn't check whether the runner normally logs with `tracing`.
+  - The source comment at `codex.rs:10` now sits above `codex_args`, since the list moved out of that file.
+- **`lead/codex-tier` isn't on GitHub.** It was missing from GitHub when I checked earlier. Your CI is on 859f8f3; to merge the fix, 80ed862 needs to be on the job branch and the host gate and CI need to run again.
+
+No ready line yet: the acceptance list still needs a green host gate and CI on 80ed862. Once you've checked those and the diff, tell me whether to post the ready line. If you want claude to review the fix, I'll need your approval for a follow-up Ticket.
+
+## Verdict: codex-tier — merge reviewer, 2026-12-08
+
+Merged into main by rebase, keeping both commits:
+- `859f8f3` `feat(adapters): optional codex service tier for Worker runs`
+- `80ed862` `fix(core): ignore unavailable codex service tier`
+
+The code tree is identical to `80ed862`. Below the job, main only adds docs.
+
+**What it adds:** an optional host setting for the codex service tier, default unset, allowlist `priority`. The allowlist is defined once in `polyclave-proto`. The setting is reachable through the host's HTTP API only, not through MCP. When it is set, codex Worker runs get `-c service_tier="priority"`. A missing or invalid value, or a read error, starts the Worker without the tier and logs a warning; the Worker is never blocked. The Hub Turn is unchanged.
+
+**Review:** claude `claude-sonnet-5-5`, Run `r15f00ba3`, REQUEST CHANGES. The major finding was that a failed read blocked every codex Worker. The fix `80ed862` resolves it and the minor findings, and adds runner and route tests. Ticket `t51677bdf` had no Run left for a re-review, so I checked the fix diff myself.
+
+**Host gate:**
+- `80ed862`: fmt OK, clippy clean, workspace 759 passed / 0 failed;
+- `859f8f3`: 756 / 0;
+- privacy scan clean.
+
+**CI:**
+- `859f8f3`: green.
+- `80ed862`: first run red on Windows only, in `tests/hub-hygiene.mjs:121`, a UI click intercepted by an open dialog. The job changes no UI file, and the same test passed on `859f8f3`. The rerun of the failed job was green, so I treat it as flaky; it is noted for the audit.
+
+**Tier source:** the user's own codex config sets `service_tier = "priority"`. It is free until 2027-01-01 (user, 2026-12-08). I set it after the daemon restarts on this main, and it must be turned off before that date.
