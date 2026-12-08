@@ -3,7 +3,7 @@ import './motion/index.js';
 import { bootstrap, follow, reconnect, Unauthorized } from './api/sse.js';
 import type { Frame } from './api/sse.js';
 import { api as makeApi } from './api/client.js';
-import { S, attentionPrGates, awaitingCouncils, isSessionVisible, needsReview, selectedSession, visibleHubSessions } from './state/store.js';
+import { S, attentionPrGates, awaitingCouncils, hiddenProject, hubSessions, isSessionVisible, needsReview, selectedSession, visibleHubSessions } from './state/store.js';
 import type { Actions, Panel, Pane } from './state/store.js';
 import type { SessionDto } from './generated/proto.js';
 import { byId, growPrompt } from './views/elements.js';
@@ -23,6 +23,8 @@ let reviewing = false;
 let noticeTimer = 0;
 let hiddenSeq = 0;
 let syncSeq = 0;
+let appliedSeq = 0;
+let appliedMsgSeq = 0;
 
 const LAST_SELECTED_KEY = 'pc-selected';
 const recentVisible: string[] = [];
@@ -32,6 +34,7 @@ try {
 } catch { /* storage unavailable */ }
 
 function rememberVisibleSelection(id: string): void {
+  if (recentVisible[0] === id) return;
   const idx = recentVisible.indexOf(id);
   if (idx !== -1) recentVisible.splice(idx, 1);
   recentVisible.unshift(id);
@@ -68,7 +71,7 @@ function ensureVisibleSelection(): boolean {
     return next.id !== prev;
   }
   S.selected = null;
-  S.global = true;
+  if (hubSessions().length > 0) S.global = true;
   return false;
 }
 
@@ -88,7 +91,12 @@ setTheme(storedTheme === 'light');
 /* ---------- actions shared with views ---------- */
 const act: Actions = {
   selectSession(id) {
-    if (!isSessionVisible(id)) return;
+    if (!isSessionVisible(id)) {
+      if (S.sessions.some(s => s.id === id && hiddenProject(s.repo_cwd))) {
+        act.tell(t('app.projectHiddenInSettings'), 'info');
+      }
+      return;
+    }
     S.global = false; S.selected = id; S.activeRun = null; S.fileText = null; S.fileError = ''; S.memFilter = 'all';
     rememberVisibleSelection(id);
     act.setPane('chat');
@@ -100,7 +108,12 @@ const act: Actions = {
   },
   openRun(id, focusPanel = false) {
     const run = S.runs.find(r => r.id === id);
-    if (run && run.hub_session_id !== S.selected && isSessionVisible(run.hub_session_id)) {
+    const runSession = run ? S.sessions.find(s => s.id === run.hub_session_id) : undefined;
+    if (run && (hiddenProject(run.repo_cwd) || (runSession && hiddenProject(runSession.repo_cwd)))) {
+      act.tell(t('app.projectHiddenInSettings'), 'info');
+      return;
+    }
+    if (run && (run.hub_session_id !== S.selected || S.global) && isSessionVisible(run.hub_session_id)) {
       S.selected = run.hub_session_id;
       S.global = false;
       rememberVisibleSelection(run.hub_session_id);
@@ -180,7 +193,8 @@ async function sync(): Promise<void> {
     api.evolutionSuggestions().catch(() => S.evolutionSuggestions), api.localSkills().catch(() => S.localSkills),
     api.rolePresets().catch(() => S.rolePresets), api.reviewPolicy().catch(() => S.reviewPolicy), api.hiddenProjects().catch(() => S.hiddenProjects),
   ]);
-  if (mySyncSeq !== syncSeq) return;
+  if (mySyncSeq <= appliedSeq) return;
+  appliedSeq = mySyncSeq;
   if (myHiddenSeq === hiddenSeq) S.hiddenProjects = hiddenProjects;
   S.sessions = sessions; S.runs = runs; S.profiles = profiles; S.tickets = tickets; S.usage = usage;
   S.councils = councils; S.prGates = prGates; S.pause = pause;
@@ -190,13 +204,16 @@ async function sync(): Promise<void> {
   if (reviewPolicy && Array.isArray(reviewPolicy.blind_seats)) S.reviewPolicy = reviewPolicy;
   ensureVisibleSelection();
   if (!S.global && S.selected && isSessionVisible(S.selected)) {
+    renderSidebar(act); renderStatus();
     const id = S.selected;
     const [messages, memory] = await Promise.all([api.messages(id), api.memory(id).catch(() => S.memory)]);
-    if (mySyncSeq !== syncSeq) return;
+    if (mySyncSeq <= appliedMsgSeq) return;
+    appliedMsgSeq = mySyncSeq;
     if (S.selected === id && !S.global && isSessionVisible(id)) {
       S.messages = messages; S.memory = memory;
     }
   } else {
+    appliedMsgSeq = Math.max(appliedMsgSeq, mySyncSeq);
     S.messages = []; S.memory = [];
   }
   act.rerender();
@@ -245,7 +262,7 @@ async function frame(f: Frame): Promise<void> {
   }
   if (kind === 'finished') {
     S.live.delete(id);
-    if (id === S.selected && !S.global) renderLive();
+    if (id === S.selected) renderLive();
     if (!S.live.size) document.dispatchEvent(new Event(reviewing ? 'pc-review' : 'pc-idle'));
     renderSidebar(act); renderStatus();
     if (e.message.success === false && id === S.selected) act.tell(t('app.turnIncomplete'));

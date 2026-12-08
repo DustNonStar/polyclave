@@ -85,7 +85,7 @@ export const hiddenProject = (repo: string): boolean => S.hiddenProjects.include
 export const visibleHubSessions = (): SessionDto[] => hubSessions().filter(s => !hiddenProject(s.repo_cwd));
 export const isSessionVisible = (id: string | null): boolean => Boolean(id && visibleHubSessions().some(s => s.id === id));
 export const sessionRuns = (id: string | null = S.selected): RunDto[] => S.runs.filter(r => (id ? r.hub_session_id === id : true));
-export const visibleRuns = (): RunDto[] => (S.global ? S.runs : sessionRuns());
+export const visibleRuns = (): RunDto[] => (S.global ? S.runs.filter(r => !hiddenProject(r.repo_cwd)) : sessionRuns());
 export const needsReview = (): RunDto[] => S.runs.filter(r =>
   !hiddenProject(r.repo_cwd) && (r.status === 'needs_review' || (r.status === 'failed' && !r.resolution)),
 );
@@ -103,7 +103,7 @@ export const attentionPrGates = (): PrGateDto[] => S.prGates.filter(
 );
 export const totalNeedsCount = (): number => needsReview().length + awaitingCouncils().length + attentionPrGates().length;
 export const activeRunDto = (): RunDto | undefined =>
-  S.runs.find(r => r.id === S.activeRun) ?? visibleRuns().find(r => r.status === 'needs_review') ?? visibleRuns().slice(-1)[0];
+  S.runs.find(r => r.id === S.activeRun && !hiddenProject(r.repo_cwd)) ?? visibleRuns().find(r => r.status === 'needs_review') ?? visibleRuns().slice(-1)[0];
 
 export function vendorLabel(v: Vendor | string): string {
   switch (v) {

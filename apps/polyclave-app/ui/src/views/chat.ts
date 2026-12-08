@@ -49,13 +49,29 @@ function anchorLiveTurn(sessionId: string, turn: { id: number; work_secs: number
 }
 
 function runningTurnAgeMs(sessionId: string): number | null {
-  const s = selectedSession() as SessionWithTurn | undefined;
-  if (s?.id === sessionId && s.live_turn) anchorLiveTurn(sessionId, s.live_turn);
   if (liveAnchor && liveAnchor.sessionId === sessionId) {
     return liveAnchor.workMs + (Date.now() - liveAnchor.at);
   }
+  const s = selectedSession() as SessionWithTurn | undefined;
+  if (s?.id === sessionId && s.live_turn) {
+    return Math.max(0, s.live_turn.work_secs) * 1000;
+  }
   const timing = liveTiming.get(sessionId);
   return timing ? Date.now() - timing.startedAtMs : null;
+}
+
+function clearLiveTiming(): void {
+  const timing = document.getElementById('live-timing');
+  if (timing) timing.textContent = '';
+}
+
+function clearLiveDom(think = byId<HTMLDetailsElement>('live-think')): void {
+  think.hidden = true;
+  byId('live-reasoning').textContent = '';
+  byId('live-state').textContent = '';
+  clearLiveTiming();
+  const stream = byId('stream');
+  if (stream.textContent !== '') stream.textContent = '';
 }
 
 function updateQueuedTurnAge(sessionId: string): void {
@@ -68,12 +84,9 @@ function updateQueuedTurnAge(sessionId: string): void {
 }
 
 function updateLiveTimingDisplay(sessionId: string): void {
+  if (!liveAnchor || liveAnchor.sessionId !== sessionId) { clearLiveTiming(); return; }
   const el = document.getElementById('live-timing');
   if (!el) return;
-  if (liveAnchor && liveAnchor.sessionId !== sessionId) liveAnchor = null;
-  const s = selectedSession() as SessionWithTurn | undefined;
-  if (s?.id === sessionId && s.live_turn) anchorLiveTurn(sessionId, s.live_turn);
-  if (!liveAnchor || liveAnchor.sessionId !== sessionId) { el.textContent = ''; return; }
   const now = Date.now();
   const elapsed = now - liveAnchor.at;
   el.textContent = t('conversation.liveTurnTiming', {
@@ -216,6 +229,7 @@ export function renderChat(api: Api, act: Actions): void {
   const s = selectedSession() as SessionWithTurn | undefined;
   if (s && !S.global) {
     if (s.live_turn) {
+      anchorLiveTurn(s.id, s.live_turn);
       const now = Date.now();
       const prev = liveTiming.get(s.id);
       liveTiming.set(s.id, {
@@ -227,6 +241,7 @@ export function renderChat(api: Api, act: Actions): void {
       });
     } else if (s.live_turn === null) {
       liveTiming.delete(s.id);
+      if (liveAnchor?.sessionId === s.id) liveAnchor = null;
     }
   }
   byId('crumb-project').textContent = S.global ? t('chat.allProjects') : s ? basename(s.repo_cwd) : 'Polyclave';
@@ -251,7 +266,7 @@ export function renderChat(api: Api, act: Actions): void {
     byId('queued-count').textContent = String(queued.length);
     updateQueuedTurnAge(s.id);
     byId('queued-list').replaceChildren(...queued.map((m, idx) => {
-      const sender = m.client_kind ? `${t('conversation.you')} · ${m.client_kind}` : t('conversation.you');
+      const sender = t('conversation.you');
       return h('li', { class: 'queued-item' },
         h('div', { class: 'queued-body' },
           h('div', { class: 'queued-meta' },
@@ -355,16 +370,12 @@ export function renderLive(): void {
   byId('cancel').hidden = !active;
   const think = byId<HTMLDetailsElement>('live-think');
   if (!active || !sid) {
-    if (!sid || (liveAnchor && liveAnchor.sessionId !== sid)) liveAnchor = null;
-    think.hidden = true;
-    byId('live-reasoning').textContent = '';
-    byId('live-state').textContent = '';
-    const timing = document.getElementById('live-timing');
-    if (timing) timing.textContent = '';
-    const stream = byId('stream');
-    if (stream.textContent !== '') stream.textContent = '';
+    liveAnchor = null;
+    clearLiveDom(think);
     return;
   }
+  if (serverTurn) anchorLiveTurn(sid, serverTurn);
+  else if (liveAnchor && liveAnchor.sessionId !== sid) liveAnchor = null;
   ensureLiveControls();
   updateLiveTimingDisplay(sid);
   const tray = document.getElementById('queued-tray');
