@@ -8596,7 +8596,8 @@ async fn base_prerequisite_lookup_errors_fail_closed_while_missing_path_at_valid
             _base_sha: &str,
             cmd: &HostCheckCommand,
         ) -> HostCheckDisposition {
-            self.inner.check_disposition(worktree_path, &self.bad_base, cmd)
+            self.inner
+                .check_disposition(worktree_path, &self.bad_base, cmd)
         }
         fn sandbox_available(&self) -> bool {
             true
