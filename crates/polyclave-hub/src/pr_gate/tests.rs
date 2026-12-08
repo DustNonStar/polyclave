@@ -7816,3 +7816,286 @@ async fn job_branch_host_checks_default_off_without_sandbox_on_non_macos() {
     assert_eq!(gate.status_detail.as_deref(), Some(NO_SANDBOX_REASON));
     assert!(gate.host_checks.is_empty());
 }
+
+#[test]
+fn ci_aligned_prerequisite_removed_by_branch_fails_instead_of_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("apps/polyclave-app/ui")).unwrap();
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    git(&repo, &["init", "-b", "main", "--template="]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(repo.join("apps/polyclave-app/ui/package.json"), "{}\n").unwrap();
+    std::fs::write(repo.join("scripts/privacy-scan.sh"), "#!/bin/sh\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "base with all prerequisites"]);
+    let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+    let runner = RealHostCheckRunner::ci_aligned();
+    let checks = runner.commands_for_range(&[]);
+    let by_cmd: std::collections::HashMap<String, HostCheckCommand> = checks
+        .iter()
+        .cloned()
+        .map(|c| (c.display_command(), c))
+        .collect();
+
+    // Remove each prerequisite one at a time in the working tree (simulating branch head)
+    // while `base_sha` still has it, and verify the affected checks fail with
+    // "prerequisite removed by this branch: <path>".
+    // 1. Root Cargo.toml removed.
+    std::fs::remove_file(repo.join("Cargo.toml")).unwrap();
+    for cmd_name in [
+        "cargo fmt --all -- --check",
+        "cargo clippy --locked --workspace --all-targets -- -D warnings",
+        "cargo test --locked -p polyclave-proto generated_types_match_source_control",
+    ] {
+        assert_eq!(
+            runner.check_disposition(&repo, &base_sha, &by_cmd[cmd_name]),
+            HostCheckDisposition::Fail {
+                output: "prerequisite removed by this branch: Cargo.toml".to_owned(),
+            },
+            "{cmd_name}"
+        );
+    }
+    // Dangling symlink at head also counts as absent (fails as removed).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(repo.join("does-not-exist"), repo.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            runner.check_disposition(&repo, &base_sha, &by_cmd["cargo fmt --all -- --check"]),
+            HostCheckDisposition::Fail {
+                output: "prerequisite removed by this branch: Cargo.toml".to_owned(),
+            },
+        );
+        std::fs::remove_file(repo.join("Cargo.toml")).unwrap();
+    }
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+    // 2. apps/polyclave-app/ui/package.json removed.
+    std::fs::remove_file(repo.join("apps/polyclave-app/ui/package.json")).unwrap();
+    for cmd_name in [
+        "cargo test --locked -p polyclave-proto generated_types_match_source_control",
+        "git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts",
+        "apps/polyclave-app/ui: npm run typecheck",
+        "apps/polyclave-app/ui: npm run build",
+    ] {
+        assert_eq!(
+            runner.check_disposition(&repo, &base_sha, &by_cmd[cmd_name]),
+            HostCheckDisposition::Fail {
+                output: "prerequisite removed by this branch: apps/polyclave-app/ui/package.json"
+                    .to_owned(),
+            },
+            "{cmd_name}"
+        );
+    }
+    std::fs::write(repo.join("apps/polyclave-app/ui/package.json"), "{}\n").unwrap();
+
+    // 3. scripts/privacy-scan.sh removed.
+    std::fs::remove_file(repo.join("scripts/privacy-scan.sh")).unwrap();
+    assert_eq!(
+        runner.check_disposition(&repo, &base_sha, &by_cmd["scripts/privacy-scan.sh"]),
+        HostCheckDisposition::Fail {
+            output: "prerequisite removed by this branch: scripts/privacy-scan.sh".to_owned(),
+        }
+    );
+
+    // 4. Prerequisite absent at BOTH base and head still skips as today.
+    let no_ui_dir = tempfile::tempdir().unwrap();
+    let no_ui_repo = no_ui_dir.path().join("repo");
+    std::fs::create_dir_all(&no_ui_repo).unwrap();
+    git(&no_ui_repo, &["init", "-b", "main", "--template="]);
+    git(&no_ui_repo, &["config", "user.name", "Test"]);
+    git(
+        &no_ui_repo,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    std::fs::write(no_ui_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    git(&no_ui_repo, &["add", "."]);
+    git(&no_ui_repo, &["commit", "-m", "cargo only base"]);
+    let no_ui_base = git(&no_ui_repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        runner.check_disposition(
+            &no_ui_repo,
+            &no_ui_base,
+            &by_cmd["apps/polyclave-app/ui: npm run typecheck"]
+        ),
+        HostCheckDisposition::Skip("skipped: no apps/polyclave-app/ui/package.json".to_owned())
+    );
+    assert_eq!(
+        runner.check_disposition(&no_ui_repo, &no_ui_base, &by_cmd["scripts/privacy-scan.sh"]),
+        HostCheckDisposition::Skip("skipped: no scripts/privacy-scan.sh".to_owned())
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_deleting_base_cargo_toml_fails_check_and_stays_awaiting_checks() {
+    struct RecordingCiRunner {
+        inner: RealHostCheckRunner,
+        executed: Mutex<Vec<String>>,
+    }
+    impl HostCheckRunner for RecordingCiRunner {
+        fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand> {
+            self.inner.commands_for_range(touched_files)
+        }
+        fn check_disposition(
+            &self,
+            worktree_path: &Path,
+            base_sha: &str,
+            cmd: &HostCheckCommand,
+        ) -> HostCheckDisposition {
+            self.inner.check_disposition(worktree_path, base_sha, cmd)
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            let command = cmd.display_command();
+            self.executed.lock().unwrap().push(command.clone());
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "ok".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-b", "main", "--template="]);
+    git(&repo, &["config", "core.autocrlf", "false"]);
+    git(&repo, &["config", "core.eol", "lf"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "main base with Cargo.toml"]);
+    let base_sha = git(&repo, &["rev-parse", "HEAD"]);
+
+    git(&repo, &["checkout", "-b", "lead/delete-cargo"]);
+    git(&repo, &["rm", "Cargo.toml"]);
+    std::fs::write(repo.join("src/change.rs"), "pub fn changed() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "commit",
+            "-m",
+            "delete Cargo.toml",
+            "--trailer",
+            "Run-Id: r00000002",
+        ],
+    );
+    let head_sha = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["checkout", "main"]);
+
+    let mirror = dir.path().join("mirror.git");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--bare",
+            repo.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    let mirror = polyclave_os::canonical_real_path(&mirror).unwrap();
+    let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+    let store = Store::open(dir.path().join("ledger")).unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+    let mirror_str = mirror.to_string_lossy().into_owned();
+    let base_clone = base_sha.clone();
+    let head_clone = head_sha.clone();
+    store
+        .write(move |db| {
+            db.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('p','test','codex_cli','[]','now');",
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','hub','hub',?1,'p','test','now'),
+                       ('w2','w2','worker',?1,'p','gpt-5.3-codex','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 VALUES('t-job','hub',?1,'Job B2','{\"goal\":\"delete cargo\",\"allowed_paths\":[\"Cargo.toml\",\"src/**\"]}','explicit_user',6,1,'active','now','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,result_sha,status,created_at,updated_at)
+                 VALUES('r00000002','t-job','hub','w2','req-2',?1,'codex','gpt-5.3-codex','delete Cargo.toml',?2,'main',?3,?4,'done','now','now')",
+                [&repo_str, &mirror_str, &base_clone, &head_clone],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let fix = JobScratchFixture {
+        _dir: dir,
+        repo,
+        mirror,
+        base_sha,
+        c1_sha: head_sha.clone(),
+        c2_sha: head_sha.clone(),
+        store,
+    };
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
+
+    let runner = Arc::new(RecordingCiRunner {
+        inner: RealHostCheckRunner::ci_aligned(),
+        executed: Mutex::new(Vec::new()),
+    });
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve, ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(runner.clone()),
+    };
+    let mut req = job_branch_request(&fix, "lead/delete-cargo", &head_sha, ScmPolicy::LocalOnly);
+    req.reviewers.push(ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Agy,
+        model: "gemini-2.5-pro".into(),
+    });
+    req.touched_paths = vec!["Cargo.toml".into(), "src/**".into()];
+
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingChecks);
+    assert_eq!(
+        gate.status_detail.as_deref(),
+        Some("host check failed: cargo fmt --all -- --check")
+    );
+    assert!(runner.executed.lock().unwrap().is_empty());
+    assert_eq!(gate.host_checks.len(), 1);
+    assert_eq!(gate.host_checks[0].command, "cargo fmt --all -- --check");
+    assert!(!gate.host_checks[0].passed);
+    assert_eq!(
+        gate.host_checks[0].output,
+        "prerequisite removed by this branch: Cargo.toml"
+    );
+}

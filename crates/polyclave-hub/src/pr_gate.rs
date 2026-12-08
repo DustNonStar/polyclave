@@ -831,45 +831,91 @@ pub fn ci_aligned_skipped_host_checks() -> Vec<(HostCheckCommand, &'static str)>
         .collect()
 }
 
-fn ci_aligned_skip_reason(worktree_path: &Path, cmd: &HostCheckCommand) -> Option<String> {
-    if is_ci_only_host_check(cmd) {
-        return Some(LEFT_TO_HOST_GATE_AND_CI_REASON.to_owned());
+fn git_object_exists_at_commit(worktree_path: &Path, base_sha: &str, rel_path: &str) -> bool {
+    if base_sha.trim().is_empty() {
+        return false;
     }
+    let Ok(git) = resolve_cli_binary(Path::new("git")) else {
+        return false;
+    };
+    clean_git(&git, worktree_path)
+        .args(["cat-file", "-e", &format!("{base_sha}:{rel_path}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn ci_aligned_prerequisites(cmd: &HostCheckCommand) -> &'static [(&'static str, &'static str)] {
     if cmd.program == "cargo" && cmd.workdir_rel.is_none() {
         if cmd
             .args
             .iter()
             .any(|a| a == "generated_types_match_source_control")
         {
-            if !worktree_path
-                .join("apps/polyclave-app/ui/package.json")
-                .is_file()
-            {
-                return Some("skipped: no apps/polyclave-app/ui/package.json".to_owned());
-            }
-            if !worktree_path.join("Cargo.toml").is_file() {
-                return Some("skipped: no Cargo.toml at repository root".to_owned());
-            }
-        } else if matches!(cmd.args.first().map(String::as_str), Some("fmt" | "clippy"))
-            && !worktree_path.join("Cargo.toml").is_file()
-        {
-            return Some("skipped: no Cargo.toml at repository root".to_owned());
+            return &[
+                (
+                    "apps/polyclave-app/ui/package.json",
+                    "skipped: no apps/polyclave-app/ui/package.json",
+                ),
+                ("Cargo.toml", "skipped: no Cargo.toml at repository root"),
+            ];
         }
-    } else if (cmd.workdir_rel.as_deref() == Some("apps/polyclave-app/ui")
+        if matches!(cmd.args.first().map(String::as_str), Some("fmt" | "clippy")) {
+            return &[("Cargo.toml", "skipped: no Cargo.toml at repository root")];
+        }
+    } else if cmd.workdir_rel.as_deref() == Some("apps/polyclave-app/ui")
         || (cmd.program == "git"
             && cmd.args.last().map(String::as_str)
-                == Some("apps/polyclave-app/ui/src/generated/proto.ts")))
-        && !worktree_path
-            .join("apps/polyclave-app/ui/package.json")
-            .is_file()
+                == Some("apps/polyclave-app/ui/src/generated/proto.ts"))
     {
-        return Some("skipped: no apps/polyclave-app/ui/package.json".to_owned());
-    } else if cmd.program == "scripts/privacy-scan.sh"
-        && !worktree_path.join("scripts/privacy-scan.sh").is_file()
-    {
-        return Some("skipped: no scripts/privacy-scan.sh".to_owned());
+        return &[(
+            "apps/polyclave-app/ui/package.json",
+            "skipped: no apps/polyclave-app/ui/package.json",
+        )];
+    } else if cmd.program == "scripts/privacy-scan.sh" {
+        return &[(
+            "scripts/privacy-scan.sh",
+            "skipped: no scripts/privacy-scan.sh",
+        )];
     }
-    None
+    &[]
+}
+
+fn ci_aligned_check_disposition(
+    worktree_path: &Path,
+    base_sha: Option<&str>,
+    cmd: &HostCheckCommand,
+) -> HostCheckDisposition {
+    if is_ci_only_host_check(cmd) {
+        return HostCheckDisposition::Skip(LEFT_TO_HOST_GATE_AND_CI_REASON.to_owned());
+    }
+    let mut first_missing: Option<&'static str> = None;
+    for &(rel_path, skip_reason) in ci_aligned_prerequisites(cmd) {
+        if !worktree_path.join(rel_path).is_file() {
+            if base_sha
+                .is_some_and(|base| git_object_exists_at_commit(worktree_path, base, rel_path))
+            {
+                return HostCheckDisposition::Fail {
+                    output: format!("prerequisite removed by this branch: {rel_path}"),
+                };
+            }
+            if first_missing.is_none() {
+                first_missing = Some(skip_reason);
+            }
+        }
+    }
+    if let Some(reason) = first_missing {
+        return HostCheckDisposition::Skip(reason.to_owned());
+    }
+    HostCheckDisposition::Run
+}
+
+fn ci_aligned_skip_reason(worktree_path: &Path, cmd: &HostCheckCommand) -> Option<String> {
+    match ci_aligned_check_disposition(worktree_path, None, cmd) {
+        HostCheckDisposition::Skip(reason) => Some(reason),
+        HostCheckDisposition::Fail { .. } | HostCheckDisposition::Run => None,
+    }
 }
 
 pub fn host_check_sandbox_available() -> bool {
@@ -899,6 +945,13 @@ pub struct HostCheckOutcome {
     pub passed: bool,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostCheckDisposition {
+    Run,
+    Skip(String),
+    Fail { output: String },
+}
+
 pub trait HostCheckRunner: Send + Sync {
     fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand>;
 
@@ -910,6 +963,20 @@ pub trait HostCheckRunner: Send + Sync {
         _cmd: &HostCheckCommand,
     ) -> Option<String> {
         None
+    }
+
+    /// Evaluates whether `cmd` should run, be skipped, or fail immediately
+    /// (for example because the branch removed a prerequisite that existed at `base_sha`).
+    fn check_disposition(
+        &self,
+        worktree_path: &Path,
+        _base_sha: &str,
+        cmd: &HostCheckCommand,
+    ) -> HostCheckDisposition {
+        match self.skip_reason_for_check(worktree_path, cmd) {
+            Some(reason) => HostCheckDisposition::Skip(reason),
+            None => HostCheckDisposition::Run,
+        }
     }
 
     fn run_check<'a>(
@@ -1555,13 +1622,24 @@ impl RealHostCheckRunner {
             tokio::task::spawn_blocking(move || {
                 let display = cmd_spec.display_command();
                 if apply_ci_aligned_rules {
-                    if let Some(reason) = ci_aligned_skip_reason(&wt, &cmd_spec) {
-                        return Ok(HostCheckOutcome {
-                            command: display,
-                            exit_status: 0,
-                            output: reason,
-                            passed: true,
-                        });
+                    match ci_aligned_check_disposition(&wt, Some(&base_sha), &cmd_spec) {
+                        HostCheckDisposition::Skip(reason) => {
+                            return Ok(HostCheckOutcome {
+                                command: display,
+                                exit_status: 0,
+                                output: reason,
+                                passed: true,
+                            });
+                        }
+                        HostCheckDisposition::Fail { output } => {
+                            return Ok(HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output,
+                                passed: false,
+                            });
+                        }
+                        HostCheckDisposition::Run => {}
                     }
                 }
                 let workdir = match cmd_spec.workdir_rel.as_deref() {
@@ -1836,6 +1914,19 @@ impl HostCheckRunner for RealHostCheckRunner {
             ci_aligned_skip_reason(worktree_path, cmd)
         } else {
             None
+        }
+    }
+
+    fn check_disposition(
+        &self,
+        worktree_path: &Path,
+        base_sha: &str,
+        cmd: &HostCheckCommand,
+    ) -> HostCheckDisposition {
+        if self.apply_ci_aligned_rules {
+            ci_aligned_check_disposition(worktree_path, Some(base_sha), cmd)
+        } else {
+            HostCheckDisposition::Run
         }
     }
 
@@ -4753,26 +4844,56 @@ async fn execute_job_branch_gate(
                 let mut applicable = 0usize;
                 for cmd in commands {
                     let display = cmd.display_command();
-                    if let Some(reason) = runner.skip_reason_for_check(&wt_path, &cmd) {
-                        if finished_passed.contains(&display) {
+                    match runner.check_disposition(&wt_path, &base_sha, &cmd) {
+                        HostCheckDisposition::Skip(reason) => {
+                            if finished_passed.contains(&display) {
+                                continue;
+                            }
+                            if store
+                                .record_pr_gate_check(
+                                    &gate_id,
+                                    NewPrGateCheck {
+                                        checked_sha: head_sha.clone(),
+                                        command: display,
+                                        exit_status: 0,
+                                        output: reason,
+                                        passed: true,
+                                    },
+                                )
+                                .is_err()
+                            {
+                                return Err(GitError::Invalid("failed to record host check skip"));
+                            }
                             continue;
                         }
-                        if store
-                            .record_pr_gate_check(
-                                &gate_id,
-                                NewPrGateCheck {
-                                    checked_sha: head_sha.clone(),
-                                    command: display,
-                                    exit_status: 0,
-                                    output: reason,
-                                    passed: true,
-                                },
-                            )
-                            .is_err()
-                        {
-                            return Err(GitError::Invalid("failed to record host check skip"));
+                        HostCheckDisposition::Fail { output } => {
+                            applicable += 1;
+                            let outcome = HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output,
+                                passed: false,
+                            };
+                            if store
+                                .record_pr_gate_check(
+                                    &gate_id,
+                                    NewPrGateCheck {
+                                        checked_sha: head_sha.clone(),
+                                        command: outcome.command.clone(),
+                                        exit_status: outcome.exit_status,
+                                        output: outcome.output.clone(),
+                                        passed: false,
+                                    },
+                                )
+                                .is_err()
+                            {
+                                return Err(GitError::Invalid(
+                                    "failed to record host check result",
+                                ));
+                            }
+                            return Ok((applicable, Some(outcome)));
                         }
-                        continue;
+                        HostCheckDisposition::Run => {}
                     }
                     applicable += 1;
                     if finished_passed.contains(&display) {
