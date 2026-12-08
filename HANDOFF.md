@@ -892,3 +892,169 @@ Verdict: merged. main fast-forwarded be215c5 → 00f5d3e; the lead's 16 commits 
 ## Verdict: codex-tier docs (r709b1502, 67d7b08) — merge reviewer, 2026-12-08
 
 Docs-only (NEXT.md, scripts/lead/README.md, new plan `2026-12-08-codex-service-tier.md`), so no review Run. Diff read: Workers move to `codex` `gpt-6.1-terra` (medium, high for hard items) with the agy history kept; the Reviewer text now says "codex Workers"; step 5 gets the missing review-checklist sentence. The codex-tier work list matches the agreed design (host setting, default unset, hidden from tools, allowed values cited, no `config.toml` copy). Privacy scan clean. Fast-forwarded to main. Note for T1: the user said the priority tier is free until 2026-01-01.
+
+## gate-cleanup — lead ready line (e74d143)
+
+ready for merge review: lead/gate-cleanup @ e74d143 (Ticket `t3ec0e66b`; please open the job-branch gate on that head). Review: claude `claude-sonnet-5-5` medium, Run `raf705413` on `main..e74d143` (all 7 commits), **VERDICT: APPROVE WITH NITS**, `valid_review` true.
+
+## Job report: gate-cleanup (job C)
+
+**Goal:** after a confirmed merge, delete only the Run refs whose work is already in main. Prune `refs/bases`. Sweep leftover host-check scratch directories. Two small gate-sandbox follow-ups.
+
+**Commits (`main..e74d143`):**
+
+| sha | message | Run |
+|---|---|---|
+| 6785af7 | feat(hub): delete merged run branches and mirror refs (C1) | r3e157afa, agy |
+| de0b655 | feat(hub): prune mirror refs/bases for deleted runs (C2) | r73008b3e, agy |
+| 0ff7f85 | feat(hub): sweep stale host-check scratch dirs at daemon start (C3) | r73008b3e, agy |
+| 7d5bbb7 | fix(hub): keep unmerged failed and interrupted run branches (1a) | r85615a5f, codex |
+| a97b70f | fix(hub): delete per-run branches only on a confirmed GitHub merge of the run head (1b) | r0672b29e, codex |
+| 316f321 | feat(hub): warm the sandbox probe at daemon start (C4) | r4965fb4f, codex |
+| e74d143 | feat(hub): list every removed prerequisite in one check output (C4) | r4965fb4f, codex |
+
+**What changed:**
+- **Local paths** (one-time startup cleanup, local job-branch merge, mirror `agent/<runId>/a<n>`, `refs/bases` including the backfill):
+  - Done, Failed and Interrupted all go through `git cherry` against local `refs/heads/main`.
+  - Fully merged → deleted, reason "merged in main (git cherry), <status>".
+  - Anything unmerged → kept, reason "unmerged (<status>)". Any error → kept.
+  - Pending, running and needs_review Runs are never touched.
+- **GitHub per-Run paths:** delete only when the PR is merged, its head equals the Run's `result_sha`, and the merger check passes. The merge is sent with `expectedHeadOid` set to the approved head.
+- **Every deletion:**
+  - exact ref names only;
+  - never a ref checked out in any worktree (if the worktree check fails, nothing is deleted);
+  - compare-and-swap `update-ref -d`, so "deleted" is recorded only when the delete succeeded;
+  - `clean_git`, with no fetch, push or network.
+- **Mirror comparison:** confirmed by the review, `GIT_ALTERNATE_OBJECT_DIRECTORIES` is set only on the child process. Nothing writes `objects/info/alternates`.
+- **One-time cleanup:**
+  - runs once per project at daemon start, via `spawn_blocking`, not awaited;
+  - a missing or moved `repo_cwd` touches nothing and records nothing;
+  - the report is at `GET /api/maintenance/branch-cleanup` (read-only).
+- **C3 sweep:** only `polyclave-check-*` directories directly in the temp dir. It never follows a symlink, checks the owner on unix, and only removes directories older than 6 hours.
+- **C4:**
+  - the probe stays in `polyclave-store` and is warmed at start (not awaited);
+  - the gate's probe call runs in `spawn_blocking` and fails closed;
+  - every removed prerequisite is listed in one output per command, and the output is byte-identical when only one prerequisite is removed;
+  - moving the probe and redesigning `detect_sandbox_denial` stay deferred for the audit.
+
+**Existing tests changed (all authorized):**
+- the three one-time-cleanup tests, option A, with renames;
+- the bare `"unmerged"` assertions became `"unmerged (done)"` (two in `job_branch_tests.rs`);
+- one job-branch fixture now puts merged patches on main, with its assertions unchanged.
+
+`per_run_confirmed_merge_and_scm_observer_delete_run_branch_and_mirror_refs` is byte-identical to its version at `0ff7f85`, as the review confirmed. No tests were removed, and `hub_api/tests.rs` is still 387,801 bytes.
+
+**Review answers:**
+- `merge_immediately` can't be reached by a designated-merger gate, because the routing at ~5490–5548 returns before it. That's true only implicitly, so see finding 1.
+- Nothing can still delete unmerged work.
+- The CAS and the reports are accurate.
+
+**Review findings (none blocking):**
+1. **minor**: `merge_immediately` (`pr_gate.rs` ~5785) relies on that implicit routing. Proposed fix: an explicit guard returning `Error::Policy` for `DesignatedMerger`.
+2. **minor**: `scm_observer.rs` ~446 records "kept: PR not merged" on every poll for every open per-Run gate, which means git processes plus a DB write each cycle. Proposed fix: record only when the state changes, or skip if the same reason is already recorded.
+3. **minor**: `local_mirror_preflight` runs up to three times per job-branch Run. The result is safe, just redundant.
+4. **nits**:
+   - (4) `git cherry` ignores merge commits; this is theoretical for linear Run branches, so a comment would do;
+   - (5) a project is marked done even if every ref was kept because of an error or a non-`main` default branch, and it's never retried;
+   - (6) the C3 sweep is awaited at startup;
+   - (7) one parameter is only used as a flag;
+   - (8) the Windows `is_owned_by_current_user` always returns true and needs a doc comment.
+
+**Host results:**
+- `7d5bbb7`: 741 passed, 0 failed.
+- `a97b70f`: 745 passed, 0 failed.
+- `0ff7f85`: Windows CI green.
+- `e74d143`: gate and CI still running on your side.
+
+**Host must run on `e74d143`:**
+- the full workspace;
+- the `job_branch_tests` route tests;
+- `scm_observer` and the per-Run `pr_gate` tests (fake GitHub, loopback);
+- the probe warm-up test and the multi-prerequisite test;
+- the privacy scan and Windows CI.
+
+**Hand check (scratch daemon, not the real repo, until you've seen the report):**
+1. Start a daemon on a scratch project with these Runs: a merged Done, an unmerged Done, a merged Failed, an unmerged Failed, an unmerged Interrupted, a needs_review, and one Run whose branch is checked out in a second worktree.
+2. Check `GET /api/maintenance/branch-cleanup`:
+   - deleted, with "merged in main (git cherry), done/failed": the merged Done and the merged Failed;
+   - kept, with "unmerged (done/failed/interrupted)": the three unmerged Runs;
+   - also kept: the needs_review Run and the checked-out branch, each with its reason.
+3. Restart the daemon and check that the report doesn't change and that no git calls ran.
+4. Check that the daemon log has the same deleted and kept list.
+
+On the real repo, the first restart after the merge will delete only the `polyclave/*` branches already in main by `git cherry`. Everything else stays and is listed in that report.
+
+**Your decision:**
+- **(a) Merge at `e74d143`:** findings 1–8 move to the audit list.
+- **(b) One small fix Run first, then the ready line again with the new head:** this is the last Run on `t3ec0e66b` (2 of 3 used so far). It would fix findings 1 and 2 (the explicit guard, and recording only on state change), plus the cheap nits 6, 7 and 8. Findings 3, 4 and 5 go to the audit. You'd verify on the host, with no third review, as you did for gate-sandbox.
+
+I recommend (b), because finding 1 is a cheap guard against a future regression. Please also resolve `r269e990c` as superseded and `r4965fb4f` as accepted. After the merge come codex-tier T1, hub-chat-layout, project-delete, cli-edition, and then the STOP for the audit.
+
+## gate-cleanup — lead ready line (9803d11)
+
+ready for merge review: lead/gate-cleanup @ 9803d11 (`polyclave/r497193ba`: one commit on `e74d143`, Ticket `t3ec0e66b`; please open the job-branch gate on this head). Review: claude `claude-sonnet-5-5` medium, Run `raf705413` on `main..e74d143`, **VERDICT: APPROVE WITH NITS** (`valid_review` true). As agreed, there's no third review; you verify `9803d11` on the host. As before, I didn't open the per-Run PR gate the host suggested.
+
+**Fix commit `9803d11` `fix(hub): gate-cleanup review round`:**
+1. **Finding 1:** `merge_immediately` refuses a `DesignatedMerger` gate (`pr_gate.rs:5793`). Regression test in `pr_gate/tests.rs` (~:18): no merge and no ref deleted.
+2. **Finding 2:** the observer reads the stored row first and writes only when the reason changes (`branch_cleanup.rs:761`, store `stage2.rs:2237`). Test: on the second poll with the same reason, no cleanup git process runs and nothing is written; a change of reason writes again.
+3. **Finding 5:** a one-time cleanup that hit errors and deleted nothing isn't recorded, so the next daemon start retries it (`branch_cleanup.rs:1507`, `:1748`). Any deletion still gets recorded, even with errors. Test: a failed mirror listing is retried twice; a clean project is recorded once.
+4. **Finding 6:** the C3 sweep runs in `spawn_blocking` without being awaited (`main.rs:125`).
+5. **Finding 7:** the backfill flag is now a `bool`, and the reason is set directly (`branch_cleanup.rs:1768`, `:1942`).
+6. **Finding 8:** doc comment on the Windows `is_owned_by_current_user` (`polyclave-os/src/windows.rs:1238`).
+7. **Findings 3 and 4:** comments only (`branch_cleanup.rs:247` on cherry ignoring merge commits, `:581` on the repeated preflight).
+
+No existing test changed, no `Cargo.toml` or `Cargo.lock` changed, and no production fetch, push or network was added.
+
+**Weak spots for your host check:**
+- **No test counts again.** The report lists none, even though the instructions said a report without counts is incomplete. Your host gate has to supply them.
+- **Privacy scan not run on this commit.** The Worker only scanned its local HEAD `e74d143`, because the host-created commit wasn't in its checkout. Please scan `9803d11` on the host.
+- **Concurrent duplicate observer reports aren't serialized**, the Worker says. With a single observer loop that should be harmless, but please confirm.
+- **Unexpected item in the Worker's host list:** it includes an "OS boot_epoch test". I don't know of one in this job, so please check whether it's new or failing.
+
+**Host must run on `9803d11`:** fmt, clippy, the full workspace including the loopback, `sandbox-exec` and `test_hub` tests, the privacy scan, and native macOS and Windows CI.
+
+**Job report:** as in my previous ready line for `e74d143`, plus this commit. On the audit-agenda item 16:
+- closed: the one-time cleanup not retrying after errors (finding 5);
+- still open: findings 3 and 4, which got comments only.
+
+**Hand check:** unchanged from that ready line (the startup report on a scratch daemon), plus one new step: a project that errors is retried on the next start, and a clean one isn't.
+
+**Budget:** `t3ec0e66b` has used all 3 Runs. Please close it after the merge, and resolve `r497193ba` as accepted if the host doesn't do it automatically.
+
+**After the merge:** codex-tier T1 on `t97b4a0da` (codex, medium), then 8.2–8.4, then the STOP for the audit.
+
+## Verdict: gate-cleanup — merge reviewer, 2026-12-08
+
+Merged into main by rebase, keeping the lead's 8 commits (`9803d11` → `c5f9afb`). Below the job, main only adds docs commits, and the code tree is identical to `9803d11`.
+
+**Host gate:**
+- `9803d11`: fmt OK, clippy `-D warnings` clean, `cargo test --workspace` 751 passed / 0 failed. This includes the loopback, `sandbox-exec` and `test_hub` tests.
+- Privacy scan clean on `9803d11`.
+- Earlier heads: `0ff7f85` 739/0, `7d5bbb7` 741/0, `a97b70f` 745/0, `e74d143` 748/0.
+
+**CI:**
+- native macOS and Windows: green on `0ff7f85`, `7d5bbb7`, `e74d143` and `9803d11`;
+- privacy-scan workflow: green.
+
+**Review:** claude `claude-sonnet-5-5`, Run `raf705413`, APPROVE WITH NITS. Findings 1, 2 and 5–8 are fixed in `9803d11`. Findings 3 and 4 got comments only and are on the audit agenda.
+
+**Real-path rehearsal instead of the scratch-daemon hand check:**
+- **Setup:** the real repository `.git`, its mirror and the state DB were copied to `/tmp/polyclave-hc/gate-cleanup`. Paths for this project were rewritten, and other projects were pointed at absent paths. Then `run_one_time_cleanup_all_projects` was run from `9803d11` through a temporary test, which was deleted afterwards.
+- **Result:**
+  - deleted 538 refs: 96 project `polyclave/*` branches, plus 442 mirror refs (agent refs and `refs/bases`);
+  - kept 428 refs: 52 unmerged project branches as `unmerged (done)`, mirror refs of unmerged Runs, 89 bases whose attempt refs still exist, and 5 unknown Run ids;
+  - errors 0, and `mirror_bases_pruned` true.
+- **Independent check:** each of the 96 deleted project branches and 180 deleted mirror agent refs was re-checked with `git cherry` against the real main, and none had a `+` line.
+- **So:** the first daemon start on this main deletes only work already in main.
+
+**The lead's open questions:**
+- Concurrent observer reports: there is a single observer loop, so this is not an issue.
+- The "OS boot_epoch test" Worker item: it passed within the full workspace run.
+
+**Decided during the job (all recorded in PLAN-ISSUES):**
+- the cherry rule for every status and every path;
+- option (B) for the GitHub-confirmed per-Run paths;
+- the authorized test changes;
+- dropping the probe move to `polyclave-os` (now on the audit agenda).
+
+**Missed bug, recorded as an eval:** the C1 work-list rule "delete failed or interrupted Runs" was unsafe, and it was caught only at the merge review. It is now an eval case in `docs/superpowers/evals/2026-12-08-c1-cleanup-bug.md`.
