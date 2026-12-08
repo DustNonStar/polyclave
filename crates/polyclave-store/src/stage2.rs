@@ -127,6 +127,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            exit_status INTEGER NOT NULL,
            output      TEXT NOT NULL,
            passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
+           skipped     INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
            status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
            recorded_at TEXT NOT NULL
          );
@@ -153,6 +154,16 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     if !has_check_status {
         db.execute_batch(
             "ALTER TABLE pr_gate_checks ADD COLUMN status TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished'));",
+        )?;
+    }
+    let has_check_skipped: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gate_checks') WHERE name='skipped')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_check_skipped {
+        db.execute_batch(
+            "ALTER TABLE pr_gate_checks ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1));",
         )?;
     }
     Ok(())
@@ -345,6 +356,7 @@ CREATE TABLE IF NOT EXISTS pr_gate_checks (
   exit_status INTEGER NOT NULL,
   output      TEXT NOT NULL,
   passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
+  skipped     INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
   status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
   recorded_at TEXT NOT NULL
 );
@@ -412,6 +424,7 @@ pub struct NewPrGateCheck {
     pub exit_status: i32,
     pub output: String,
     pub passed: bool,
+    pub skipped: bool,
 }
 
 pub struct NewPrReview {
@@ -590,19 +603,20 @@ fn load_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
         });
     }
     let mut check_stmt = db.prepare(
-        "SELECT command,exit_status,output,passed,checked_sha,recorded_at,status
+        "SELECT command,exit_status,output,passed,skipped,checked_sha,recorded_at,status
          FROM pr_gate_checks WHERE pr_gate_id=?1 ORDER BY rowid",
     )?;
     let mut check_rows = check_stmt.query([id])?;
     while let Some(r) = check_rows.next()? {
-        let finished = r.get::<_, String>(6)? == "finished";
+        let finished = r.get::<_, String>(7)? == "finished";
         gate.host_checks.push(PrGateCheckDto {
             command: r.get(0)?,
             exit_status: r.get(1)?,
             output: r.get(2)?,
             passed: finished && r.get::<_, i64>(3)? != 0,
-            checked_sha: r.get(4)?,
-            recorded_at: r.get(5)?,
+            skipped: finished && r.get::<_, i64>(4)? != 0,
+            checked_sha: r.get(5)?,
+            recorded_at: r.get(6)?,
         });
     }
     Ok(gate)
@@ -1115,15 +1129,15 @@ impl Store {
                 params![gate_id, checked_sha, command],
             )?;
             db.execute(
-                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,status,recorded_at)
-                 VALUES(?1,?2,?3,?4,-1,'',0,'running',?5)",
+                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,skipped,status,recorded_at)
+                 VALUES(?1,?2,?3,?4,-1,'',0,0,'running',?5)",
                 params![id, gate_id, checked_sha, command, at],
             )?;
             Ok(())
         })
     }
 
-    /// Returns commands that have already finished and passed for `(gate_id, checked_sha)`.
+    /// Returns commands that have already finished and passed (without being skipped) for `(gate_id, checked_sha)`.
     pub fn finished_passed_pr_gate_checks(
         &self,
         gate_id: &str,
@@ -1133,7 +1147,7 @@ impl Store {
         self.read(move |db| {
             let mut stmt = db.prepare(
                 "SELECT command FROM pr_gate_checks
-                 WHERE pr_gate_id=?1 AND checked_sha=?2 AND status='finished' AND passed=1",
+                 WHERE pr_gate_id=?1 AND checked_sha=?2 AND status='finished' AND passed=1 AND skipped=0",
             )?;
             let rows = stmt
                 .query_map(params![gate_id, checked_sha], |r| r.get(0))?
@@ -1168,8 +1182,8 @@ impl Store {
                 params![gate_id, check.checked_sha, check.command],
             )?;
             db.execute(
-                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,status,recorded_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,'finished',?8)",
+                "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,skipped,status,recorded_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'finished',?9)",
                 params![
                     id,
                     gate_id,
@@ -1178,6 +1192,7 @@ impl Store {
                     check.exit_status,
                     output,
                     i64::from(check.passed),
+                    i64::from(check.skipped),
                     at
                 ],
             )?;
@@ -2055,6 +2070,7 @@ mod tests {
                     exit_status: 1,
                     output: long_out,
                     passed: false,
+                    skipped: false,
                 },
             )
             .unwrap();
@@ -2062,6 +2078,7 @@ mod tests {
         assert_eq!(checked.host_checks[0].command, "cargo test");
         assert_eq!(checked.host_checks[0].exit_status, 1);
         assert!(!checked.host_checks[0].passed);
+        assert!(!checked.host_checks[0].skipped);
         assert!(checked.host_checks[0].output.contains("[output truncated]"));
         assert!(checked.host_checks[0].output.len() < 8300);
 
@@ -2311,5 +2328,129 @@ mod tests {
         assert!(store
             .job_branch_host_checks_enabled_with_probe(repo_str, || false)
             .unwrap());
+    }
+
+    #[test]
+    fn pr_gate_check_skipped_flag_round_trips_migrates_and_stays_distinct_from_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checks-skipped.sqlite");
+        let store = Store::open(&path).unwrap();
+        seed_run(&store, "t1", "r1", "/tmp/repo-skip");
+        let gate = store
+            .create_job_branch_pr_gate(
+                NewJobBranchPrGate {
+                    run_id: "r1".into(),
+                    ticket_id: "t1".into(),
+                    repo_slug: "local/repo-skip".into(),
+                    job_branch: "lead/skip-flag".into(),
+                    base_branch: "main".into(),
+                    base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    touched_paths: vec!["src/**".into()],
+                },
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        store
+            .record_pr_gate_check(
+                &gate.id,
+                NewPrGateCheck {
+                    checked_sha: gate.head_sha.clone(),
+                    command: "cargo fmt --all -- --check".into(),
+                    exit_status: 0,
+                    output: "skipped: custom linter note".into(),
+                    passed: true,
+                    skipped: false,
+                },
+            )
+            .unwrap();
+        let updated = store
+            .record_pr_gate_check(
+                &gate.id,
+                NewPrGateCheck {
+                    checked_sha: gate.head_sha.clone(),
+                    command: "cargo test --locked --workspace".into(),
+                    exit_status: 0,
+                    output: "skipped: left to the host gate and CI".into(),
+                    passed: true,
+                    skipped: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.host_checks.len(), 2);
+        assert!(!updated.host_checks[0].skipped);
+        assert!(updated.host_checks[0].passed);
+        assert!(updated.host_checks[1].skipped);
+        assert!(updated.host_checks[1].passed);
+
+        // `finished_passed_pr_gate_checks` only treats non-skipped passes as finished passes.
+        assert_eq!(
+            store
+                .finished_passed_pr_gate_checks(&gate.id, &gate.head_sha)
+                .unwrap(),
+            vec!["cargo fmt --all -- --check".to_owned()]
+        );
+        drop(store);
+
+        // Simulate an older `pr_gate_checks` table without the `skipped` column, containing an old row.
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE pr_gate_checks;
+             CREATE TABLE pr_gate_checks (
+               id          TEXT PRIMARY KEY,
+               pr_gate_id  TEXT NOT NULL REFERENCES pr_gates(id),
+               checked_sha TEXT NOT NULL,
+               command     TEXT NOT NULL,
+               exit_status INTEGER NOT NULL,
+               output      TEXT NOT NULL,
+               passed      INTEGER NOT NULL CHECK (passed IN (0, 1)),
+               status      TEXT NOT NULL DEFAULT 'finished' CHECK (status IN ('running', 'finished')),
+               recorded_at TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO pr_gate_checks(id,pr_gate_id,checked_sha,command,exit_status,output,passed,status,recorded_at)
+             VALUES('k-legacy', ?1, ?2, 'legacy-check', 0, 'skipped: legacy output', 1, 'finished', 'now')",
+            params![gate.id, gate.head_sha],
+        )
+        .unwrap();
+        drop(db);
+
+        let reopened = Store::open(&path).unwrap();
+        let migrated = reopened.pr_gate(&gate.id).unwrap();
+        assert_eq!(migrated.host_checks.len(), 1);
+        assert_eq!(migrated.host_checks[0].command, "legacy-check");
+        assert!(migrated.host_checks[0].passed);
+        assert!(
+            !migrated.host_checks[0].skipped,
+            "existing migrated rows must default skipped=false"
+        );
+        let after_skip = reopened
+            .record_pr_gate_check(
+                &gate.id,
+                NewPrGateCheck {
+                    checked_sha: gate.head_sha.clone(),
+                    command: "skipped-after-upgrade".into(),
+                    exit_status: 0,
+                    output: "skipped: left to the host gate and CI".into(),
+                    passed: true,
+                    skipped: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(after_skip.host_checks.len(), 2);
+        assert!(!after_skip.host_checks[0].skipped);
+        assert!(after_skip.host_checks[1].skipped);
+        assert_eq!(
+            reopened
+                .finished_passed_pr_gate_checks(&gate.id, &gate.head_sha)
+                .unwrap(),
+            vec!["legacy-check".to_owned()]
+        );
     }
 }

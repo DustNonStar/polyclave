@@ -8268,3 +8268,133 @@ fn non_macos_host_check_sandbox_stays_unavailable_without_probing() {
     let runner = RealHostCheckRunner::with_commands(Vec::new()).with_sandbox_probe(|| true);
     assert!(!runner.sandbox_available());
 }
+
+#[tokio::test]
+async fn skipped_checks_carry_skipped_flag_and_stay_distinct_on_resume() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleSkipRunner {
+        skip_second: AtomicBool,
+        executed: Mutex<Vec<String>>,
+    }
+    impl HostCheckRunner for ToggleSkipRunner {
+        fn commands_for_range(&self, _touched_files: &[String]) -> Vec<HostCheckCommand> {
+            vec![
+                HostCheckCommand {
+                    program: "cargo".into(),
+                    args: vec!["fmt".into(), "--all".into(), "--".into(), "--check".into()],
+                    workdir_rel: None,
+                    when_touches_prefix: None,
+                    pass_base_sha: false,
+                    env: Vec::new(),
+                },
+                HostCheckCommand {
+                    program: "scripts/optional.sh".into(),
+                    args: Vec::new(),
+                    workdir_rel: None,
+                    when_touches_prefix: None,
+                    pass_base_sha: false,
+                    env: Vec::new(),
+                },
+            ]
+        }
+        fn sandbox_available(&self) -> bool {
+            true
+        }
+        fn check_disposition(
+            &self,
+            _worktree_path: &Path,
+            _base_sha: &str,
+            cmd: &HostCheckCommand,
+        ) -> HostCheckDisposition {
+            if cmd.program == "scripts/optional.sh" && self.skip_second.load(Ordering::SeqCst) {
+                HostCheckDisposition::Skip("skipped: optional".to_owned())
+            } else {
+                HostCheckDisposition::Run
+            }
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            let command = cmd.display_command();
+            self.executed.lock().unwrap().push(command.clone());
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "skipped: 0 warnings in real run".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    let fix = setup_job_branch_scratch("lead/skipped-flag");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
+    let runner = Arc::new(ToggleSkipRunner {
+        skip_second: AtomicBool::new(true),
+        executed: Mutex::new(Vec::new()),
+    });
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(runner.clone()),
+    };
+    let req = job_branch_request(&fix, "lead/skipped-flag", &fix.c2_sha, ScmPolicy::LocalOnly);
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req.clone(), selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate.host_checks.len(), 2);
+    // Real check whose output starts with "skipped:" has skipped=false.
+    assert_eq!(gate.host_checks[0].command, "cargo fmt --all -- --check");
+    assert!(gate.host_checks[0].passed);
+    assert!(!gate.host_checks[0].skipped);
+    // Skipped check has skipped=true (even though passed=true).
+    assert_eq!(gate.host_checks[1].command, "scripts/optional.sh");
+    assert!(gate.host_checks[1].passed);
+    assert!(gate.host_checks[1].skipped);
+    // Restart recovery only treats the non-skipped check as finished_passed.
+    assert_eq!(
+        fix.store
+            .finished_passed_pr_gate_checks(&gate.id, &gate.head_sha)
+            .unwrap(),
+        vec!["cargo fmt --all -- --check".to_owned()]
+    );
+
+    // If the gate resumes in AwaitingChecks when `scripts/optional.sh` is no longer skipped,
+    // `cargo fmt` is NOT re-run (it passed with skipped=false), while `scripts/optional.sh` IS run
+    // (its earlier skip record does not count as an executed pass).
+    runner.skip_second.store(false, Ordering::SeqCst);
+    runner.executed.lock().unwrap().clear();
+    let awaiting = fix
+        .store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+    let resumed = recover_and_resume_job_branch_gate(&deps, awaiting, req)
+        .await
+        .unwrap();
+    assert_eq!(resumed.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(
+        *runner.executed.lock().unwrap(),
+        vec!["scripts/optional.sh".to_owned()]
+    );
+    assert_eq!(resumed.host_checks.len(), 2);
+    assert!(resumed.host_checks.iter().all(|c| c.passed && !c.skipped));
+}

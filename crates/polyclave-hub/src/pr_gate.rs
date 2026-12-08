@@ -4898,6 +4898,7 @@ async fn execute_job_branch_gate(
                                         exit_status: 0,
                                         output: reason,
                                         passed: true,
+                                        skipped: true,
                                     },
                                 )
                                 .is_err()
@@ -4923,6 +4924,7 @@ async fn execute_job_branch_gate(
                                         exit_status: outcome.exit_status,
                                         output: outcome.output.clone(),
                                         passed: false,
+                                        skipped: false,
                                     },
                                 )
                                 .is_err()
@@ -4966,6 +4968,7 @@ async fn execute_job_branch_gate(
                                 exit_status: outcome.exit_status,
                                 output: outcome.output.clone(),
                                 passed: outcome.passed,
+                                skipped: false,
                             },
                         )
                         .is_err()

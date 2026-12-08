@@ -712,6 +712,8 @@ pub struct PrGateCheckDto {
     pub exit_status: i32,
     pub output: String,
     pub passed: bool,
+    #[serde(default)]
+    pub skipped: bool,
     pub checked_sha: String,
     pub recorded_at: String,
 }

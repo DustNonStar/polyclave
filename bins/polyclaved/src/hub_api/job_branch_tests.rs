@@ -1305,3 +1305,170 @@ async fn local_only_job_branch_with_host_checks_enabled_skips_without_sandbox_an
 
     hub.close().await;
 }
+
+#[tokio::test]
+async fn approve_local_job_branch_uses_skipped_flag_not_output_prefix() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/skipped-flag-approve");
+
+    // Seed an awaiting_human_approval gate whose ONLY host check ran (skipped=false)
+    // and produced output starting with "skipped:".
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/skipped-flag-approve".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: polyclave_proto::Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: c2_sha.clone(),
+                verdict: polyclave_proto::ReviewVerdict::Approve,
+                comments: "## Callers\nNone.\n\n## Safety constraints\nSafe.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    hub.store
+        .record_pr_gate_check(
+            &gate.id,
+            polyclave_store::NewPrGateCheck {
+                checked_sha: c2_sha.clone(),
+                command: "cargo clippy --locked --workspace --all-targets -- -D warnings".into(),
+                exit_status: 0,
+                output: "skipped: 0 warnings in external macro expansion".into(),
+                passed: true,
+                skipped: false,
+            },
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    hub.store.await_human_approval(&gate.id, &c2_sha).unwrap();
+
+    let app = daemon_router(&hub);
+    let approve_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{}/approve", gate.id),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::OK);
+    let merged: Value =
+        serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(merged["status"], "merged");
+    let detail = merged["status_detail"].as_str().unwrap_or("");
+    assert!(
+        !detail.contains("host checks not run"),
+        "a real check whose output starts with 'skipped:' must still count as run: {detail}"
+    );
+    assert_eq!(
+        detail,
+        format!("merged lead/skipped-flag-approve into main at {c2_sha}")
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c2_sha);
+
+    hub.close().await;
+
+    // Conversely, a gate with only `skipped: true` checks reports "(host checks not run)" on approval.
+    let (dir2, hub2, _rx2) = test_hub().await;
+    let (_repo2, _run1_id2, run2_id2, base_sha2, _c1_sha2, c2_sha2) =
+        setup_two_run_job_branch_fixture(dir2.path(), &hub2, "lead/only-skips-approve");
+    let gate_only_skips = hub2
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id2.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/only-skips-approve".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha2,
+                head_sha: c2_sha2.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub2.store
+        .record_pr_review(
+            &gate_only_skips.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: polyclave_proto::Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: c2_sha2.clone(),
+                verdict: polyclave_proto::ReviewVerdict::Approve,
+                comments: "## Callers\nNone.\n\n## Safety constraints\nSafe.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    hub2.store
+        .record_pr_gate_check(
+            &gate_only_skips.id,
+            polyclave_store::NewPrGateCheck {
+                checked_sha: c2_sha2.clone(),
+                command: "cargo test --locked --workspace".into(),
+                exit_status: 0,
+                output: "all ok".into(),
+                passed: true,
+                skipped: true,
+            },
+        )
+        .unwrap();
+    hub2.store
+        .set_pr_gate_status(&gate_only_skips.id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    hub2.store
+        .await_human_approval(&gate_only_skips.id, &c2_sha2)
+        .unwrap();
+    let app2 = daemon_router(&hub2);
+    let approve_skips_res = app2
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{}/approve", gate_only_skips.id),
+            json!({ "expected_sha": c2_sha2, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_skips_res.status(), StatusCode::OK);
+    let merged_skips: Value = serde_json::from_slice(
+        &approve_skips_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(merged_skips["status"], "merged");
+    assert_eq!(
+        merged_skips["status_detail"],
+        format!("merged lead/only-skips-approve into main at {c2_sha2} (host checks not run)")
+    );
+
+    hub2.close().await;
+}

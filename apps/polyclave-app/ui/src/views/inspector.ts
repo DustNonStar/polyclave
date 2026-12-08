@@ -39,6 +39,7 @@ function displayStatus(value: string): string {
     case 'all': return t('inspector.status.all');
     case 'pending': return t('inspector.status.pending');
     case 'passed': return t('inspector.status.passed');
+    case 'skipped': return t('inspector.status.skipped');
     case 'blocked_on_user': return t('inspector.status.blocked_on_user');
     case 'done': return t('inspector.status.done');
     case 'cancelled': return t('inspector.status.cancelled');
@@ -530,6 +531,24 @@ function prGatesSection(api: Api, act: Actions): Node[] {
           }, 'btn-primary', { 'data-focus-key': 'run-pr-gate', disabled: S.pause.paused })
         : null));
   nodes.push(gateCard);
+
+  const hostChecks = active.host_checks ?? [];
+  if (hostChecks.length) {
+    const checkBox = h('section', { class: 'diff-well', 'data-host-checks': active.head_sha },
+      h('div', { class: 'diff-title', text: t('inspector.hostChecks', { count: hostChecks.length }) }));
+    for (const check of hostChecks) {
+      const tone = check.skipped ? 'archive' : check.passed ? 'done' : 'fail';
+      const statusText = check.skipped
+        ? t('inspector.status.skipped')
+        : check.passed
+          ? t('inspector.status.passed')
+          : t('inspector.status.failed');
+      checkBox.append(h('div', { class: 'diff-row', 'data-check-skipped': String(check.skipped) },
+        h('span', { class: 'pill-tag', 'data-tone': tone, text: statusText }),
+        h('span', { class: 'path', text: check.command + (check.output ? ' — ' + check.output : '') })));
+    }
+    nodes.push(checkBox);
+  }
 
   if (active.reviews.length) {
     const revBox = h('section', { class: 'diff-well' }, h('div', { class: 'diff-title', text: t('inspector.heterogeneousReviews', { count: active.reviews.length }) }));
