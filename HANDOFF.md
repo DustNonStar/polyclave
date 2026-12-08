@@ -1182,3 +1182,88 @@ Verdict: merged. Branch head 41021e5, rebased onto main without conflicts (no Ru
   - 375 x 812: no element with scrollWidth > clientWidth and visible overflow; document width 375.
   - Items 4-8 need Runs, live turns and queued messages; they are covered by the CI browser tests (hidden-projects.mjs, chat-session-filter.mjs, hub-hygiene.mjs) and were not checked by hand.
 - Cleanup: test daemon stopped.
+
+## 8.2 job B — hub-chat-layout (spec decision 48, option A)
+
+Commits (all codex gpt-6.1-terra):
+- 1326868 feat(ui): conversation-only hub column with inline run tags (B1)
+- 3987968 feat(ui): safe local markdown for messages (B2)
+- ded7996 fix(ui): type-safe message grouping and scoped markdown safety test
+- 9c957f3 feat(ui,hub,store): merge reviewer sender label (B3)
+- e539be0 test(ui): hub-chat-layout review round 1
+- 4fcaf98 fix(ui): reviewer toggle fits at 375 and sender label test
+
+Tests:
+- Branch head 4fcaf98. Native macOS and Windows CI green; privacy scan green.
+  - On Windows, the first run failed only in polyclave-core tests/worker.rs (commit_and_stage_uses_only_the_authorized_attempt_and_preserves_r1 and revision_commit_and_stage_..., OS error 10060 at worker.rs:880). Job B does not touch polyclave-core; the rerun passed.
+- Host gate on 9c957f3: cargo fmt, clippy -D warnings, cargo test --locked --workspace 762 passed / 0 failed (including test_hub and boot identity), tsc --noEmit, npm run build, proto.ts unchanged.
+- tsc and build pass on ded7996 and 4fcaf98.
+- Tests in main changed, authorized by the merge reviewer, both for decision 48 (conversation-only middle column, plan Task B1):
+  - tests/chat-ordering.mjs (old 130-151): the interleaved messages and Run cards are replaced by:
+    - exact message order in #history, with no .run-card;
+    - r1 and r2 in the right panel, in API order;
+    - every scenario, including the message without created_at, at both sizes.
+  - tests/i18n-zh-cn.mjs (old 83-86): the same translated Run status, checked in the right panel; at 375 the panel is opened through the real mobile navigation.
+- New tests:
+  - tests/chat-layout.mjs, tests/markdown-safety.mjs and tests/reviewer-sender.mjs, all in test:browser.
+  - Store test reviewer_metadata, Hub unit test reviewer_sender_is_labelled_in_prompt, daemon module hub_api/reviewer_sender_tests.rs (not tests.rs).
+- Whether each test fails on base was established by reasoning with file:line; the Hub prompt test was seen failing on base.
+  - The XSS cases in markdown-safety.mjs would also pass on base. After the review they also cover mixed-case, entity, whitespace, protocol-relative and image links, plus two adversarial 200 KB inputs.
+
+Review: r4337a2c7 (agy gemini-4-hydrogen-medium, Workers codex, so the reviewer is a different vendor), REQUEST CHANGES on 9c957f3:
+1. blocker: browser launch options in markdown-safety.mjs and reviewer-sender.mjs.
+2. minor: stronger XSS and performance cases.
+Both were fixed in e539be0. The review found no problems in:
+- the parser: DOM only, http/https allowlist via new URL, no images, nesting cap 4, linear scan;
+- Run tags: never inside code or links;
+- B3 authorization: a device request gets 403 reviewer_local_only before anything is stored; any other sender value gets 400; the prefix comes only from metadata;
+- the store: atomic enqueue, and the first write wins on replay;
+- the two changed main tests.
+4fcaf98 fixed the two CI failures on e539be0 and was not re-reviewed:
+- the reviewer toggle overflowed at 375 with macOS fonts; its label now wraps;
+- innerText applied CSS uppercase; the tests now use textContent.
+
+Run stops (all valid under rule 7):
+- B1 twice: chat-ordering.mjs and then i18n-zh-cn.mjs conflicted with an assertion in main, each authorized by the merge reviewer.
+- B3 once: crates/polyclave-store/src was outside the Ticket, so a new Ticket added it.
+- B2 (r1c899001) and B3 (r8c6c3309) ended as needs_review because the codex Worker called the work "incomplete" when it could not run tsc or browsers. The merge reviewer accepted both.
+
+Hand check (merge reviewer, 1440 and 375 px):
+1. Hub session with Runs: the middle column shows only messages.
+   - A Run id of this session in a message is an inline tag, and a click opens its detail in the right panel (status, attempt n/max, progress, Open); at 375 the panel opens.
+   - A Run id of another session stays plain text. The right panel lists all of the session's Runs.
+2. Several host notices in a row are one line "N host notices" that expands; a Hub reply after them is never inside the fold.
+3. Markdown in a message:
+   - headings, bold, italic, inline code, a fenced code block, ul/ol with visible markers, a block quote, a table, an https link (new tab);
+   - `<script>`, `<img onerror>` and `[x](javascript:...)` show as text;
+   - at 375, wide tables and long code lines scroll inside their own box.
+4. Composer, "Send as merge reviewer":
+   - The message shows "Merge reviewer" in blue, and the toggle resets after sending.
+   - At 375, the label wraps inside the toggle. overflow-wrap: anywhere may break a word mid-way, so please judge en and zh-CN.
+   - From a paired phone, the same send is refused.
+5. The Hub's next turn reads the reviewer message as the reviewer: the prefix "[Message from the merge reviewer, relayed by the user]" is in its prompt.
+6. Opening a hidden project's Run or session shows "This project is hidden. Show it in Settings to open it." (now in DESIGN.md).
+
+Issues: no PLAN-ISSUES.md items opened or resolved. r5ef10e78 claimed one, but it made no commit.
+Cleanup: the Workers started no hosts or browsers. The new tests close their browser, event-stream clients and HTTP server in finally.
+Privacy scan: clean (CI privacy-scan at 4fcaf98).
+Not done:
+- No re-review of 4fcaf98.
+- The reviewer toggle could get a short label below a breakpoint if the wrapped label looks poor at 375.
+- Proposed for the audit agenda:
+  - Workers of every vendor cannot run tsc, build or browser tests (no node_modules in the sandbox), which cost a fix or CI round in every UI job.
+  - codex Workers report "incomplete" for host-only checks despite rule 10, so the host sets needs_review.
+  - Windows-flaky tests: polyclave-core worker.rs:880 (OS error 10060), and hub-hygiene.mjs:121 earlier.
+
+### Merge review (Claude, 2026-12-08)
+
+Verdict: merged. Branch head 4fcaf98, rebased onto main (only docs commits in between, no conflicts).
+- Host gate on 9c957f3 (all Rust changes): cargo fmt, clippy -D warnings, cargo test --locked --workspace 762 passed / 0 failed (test_hub and boot identity included), tsc, build, proto.ts unchanged. e539be0 and 4fcaf98 change only UI tests, composer.css and DESIGN.md; tsc and build OK on 4fcaf98.
+- CI at 4fcaf98: macOS green; Windows green after a rerun of the failed job (polyclave-core worker.rs:880, OS error 10060 connection timeout; not touched by this job).
+- Main tests changed under my authorization: chat-ordering.mjs (messages only in #history, Runs in the right panel, both timestamp cases, both sizes) and i18n-zh-cn.mjs (translated status checked in the right panel, opened through the mobile navigation at 375). Both checked against the conditions.
+- 4fcaf98 was not re-reviewed by a Run; I read it: the toggle label wraps (max-width 220px), the 375 overflow check in chat-layout.mjs is unchanged, and innerText -> textContent only in tests from this job.
+- Hand check on an isolated test daemon built from 4fcaf98 (state under /tmp/polyclave-hc/hub-chat-layout), with a session holding a Markdown/XSS message, three host notices, two Runs and a message naming both Runs plus another session's id and one in inline code:
+  - 1440: no .run-card in #history; the two session Run ids are tag buttons, the other session's id and the inline-code id stay text; clicking a tag highlights that Run in the right panel (status, attempt 1/3, Review/Open); the panel lists both Runs; "3 host notices" collapses and expands to 3; list bullets show; Markdown constructs render and every XSS input stays text; the reviewer toggle is present.
+  - 375 x 812: a tag click switches to the Inspect pane with both Runs; no overflow in main.conversation, document width 375; the reviewer toggle fits (scrollWidth 143 = clientWidth 143) and wraps.
+  - Not checked by hand: sending as merge reviewer end to end (it would start a real Hub turn); covered by the daemon test (prompt prefix, device token refused with 403) and reviewer-sender.mjs in CI.
+- Cleanup: test daemon stopped.

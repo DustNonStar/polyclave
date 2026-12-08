@@ -370,3 +370,12 @@ A correct function called at the wrong frequency or from the wrong place is a de
 **Incident (2026-12-06, `hub-home-migrate`).** The migration that copies a vendor's Hub session state into `hub-homes/<vendor>` was copy-only, never-overwrite and correct in isolation; its tests proved it. But `prepare_hub_home` runs on **every** Hub turn (`bins/polyclaved/src/hub_api.rs:2541`), so the copy filled anything the Hub home lacked on each turn — a Worker could plant a file in its own home and have it land in the Hub's home, undoing worker-sandbox's rule, and every turn walked hundreds of megabytes. Nothing in the diff said "per turn"; the caller did, and it was not part of the change. The merge reviewer found it by reading the caller, not the patch.
 
 **Rule.** Before a change is reported for review, answer for each changed function: who calls it, how often, with `file:line`, including callers outside the diff. For any claim of "once", "idempotent" or "copy", say what happens on the second, tenth and hundredth call in production — a marker, a guard, or nothing. Then check the change against the safety rules of the job that just merged into the same area; a new write path can reopen a door the previous job closed.
+
+## 47. A check the Worker cannot run is a check the host must run before CI
+
+A Worker that cannot run a check reports the work as done anyway; the first place the check runs is then CI, and each failure there costs a push, a CI cycle and a fix Run.
+
+**Incident (2026-12-08, 8.2 jobs A and B).** Worker sandboxes had no `node_modules`, so no Worker of any vendor could run `tsc`, the build or the browser tests. Every UI job lost at least one round to errors the host or CI found at once: a property missing on a type (`client_kind`), indexed reads under `noUncheckedIndexedAccess`, a new browser test that ignored the CI browser channel, and `innerText` returning CSS-uppercased text.
+
+**Rule.** Until the sandbox can run them, a UI Run cites where each API or proto property it uses is declared (`file:line`), copies the launch options and helpers of an existing browser test instead of writing new ones, and reads text with `textContent`. The host runs `tsc` and the build on every Run result before pushing it for CI.
+
