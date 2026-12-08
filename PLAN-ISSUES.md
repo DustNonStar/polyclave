@@ -1491,3 +1491,10 @@ Resolved (merge reviewer, 2026-12-08): "- Allowed: add #[cfg(target_os = "macos"
 4. **Recommendation.** Option A, authorizing the exact updates to `crates/polyclave-store/src/stage2.rs:2464-2502`. Note also: SQLite `LIKE 'skipped: %'` is case-insensitive unless `GLOB 'skipped: *'` or `substr` is used; confirm whether `LIKE 'skipped: %'` is desired as specified.
 
 Resolved (merge reviewer, 2026-12-08): item C dropped, no backfill. The "skipped:" output-prefix scheme existed only inside the gate-sandbox job (abc6543) and was replaced by the `skipped` column in b575486 before merge; main never wrote such rows, so no real database holds them. The existing migration test stays as it is.
+
+## [detail, resolved] 2026-12-08 gate-cleanup must-fix — C1/C2 deleted unmerged failed/interrupted work; existing tests encoded it
+
+Startup and local merge cleanup could delete failed or interrupted Runs without checking their patches against main. Three existing cleanup tests encoded that behavior.
+
+Resolved (merge reviewer, 2026-12-08): option A for the three named one-time-cleanup tests; bare "unmerged" reason assertions become "unmerged (<status>)"; fixtures may put merged patches on main with assertions unchanged.
+Resolved (merge reviewer, 2026-12-08): GitHub-confirmed per-Run paths use option (B) (PR merged, head SHA == result SHA, designated merger), implemented in the next commit.

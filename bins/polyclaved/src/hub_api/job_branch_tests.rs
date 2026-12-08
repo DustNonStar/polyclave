@@ -1740,7 +1740,7 @@ async fn local_job_branch_approval_deletes_merged_run_branches_and_keeps_unmerge
             && k["reason"].as_str().is_some_and(|r| r.contains("worktree"))));
     assert!(kept
         .iter()
-        .any(|k| k["run_id"] == run3_id && k["reason"] == "unmerged"));
+        .any(|k| k["run_id"] == run3_id && k["reason"] == "unmerged (done)"));
 
     git_cmd(
         &repo,
@@ -1988,7 +1988,7 @@ async fn local_job_branch_approval_prunes_mirror_refs_bases_and_keeps_unmerged_a
     assert!(kept.iter().any(|k| {
         k["run_id"] == run3_id
             && k["ref_name"] == format!("refs/bases/{run3_id}")
-            && k["reason"] == "unmerged"
+            && k["reason"] == "unmerged (done)"
     }));
 
     git_cmd(
