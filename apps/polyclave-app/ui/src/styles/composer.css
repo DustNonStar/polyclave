@@ -1,5 +1,5 @@
 /* Prism composer, pet dock, context vial and send/stop controls. */
-.reviewer-toggle { margin: 0 10px; max-width: calc(100% - 20px); }
+.pill.reviewer-toggle { margin: 0 10px; max-width: min(220px, calc(100% - 20px)); height: auto; white-space: normal; overflow-wrap: anywhere; }
 .reviewer-toggle[aria-pressed="true"] { color: var(--blue); border-color: var(--blue); }
 .compose-area { width: min(100%, 812px); margin: 0 auto; padding: 0 24px 16px; position: relative; }
 .notice {

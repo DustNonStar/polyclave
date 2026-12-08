@@ -57,9 +57,13 @@ try {
     const page = await context.newPage();
     await page.goto(origin);
     await page.getByText('normal message').waitFor();
-    assert.equal(await page.locator('#history .msg--user .msg-who').first().innerText(), 'You');
+    assert.equal(await page.locator('#history .msg--user .msg-who').first().textContent(), 'You');
     assert.equal(await page.locator('#queued-list .queued-item--reviewer .queued-sender').textContent(), 'Merge reviewer');
     const toggle = page.getByRole('button', { name: 'Send as merge reviewer' });
+    if (width === 375) {
+      assert.equal(await toggle.textContent(), 'Send as merge reviewer');
+      assert.equal(await toggle.evaluate(el => el.scrollWidth <= el.clientWidth), true);
+    }
     await toggle.click();
     assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
     await page.locator('#prompt').fill('review text');
@@ -68,7 +72,7 @@ try {
     await page.waitForFunction(() => [...document.querySelectorAll('#history .msg--reviewer')].some(el => el.textContent.includes('review text')), null, { timeout: 5000 });
     assert.equal(received.length, 1);
     assert.deepEqual(received[0].metadata, { sender: 'reviewer' });
-    assert.equal(await page.locator('#history .msg--reviewer .msg-who').innerText(), 'Merge reviewer');
+    assert.equal(await page.locator('#history .msg--reviewer .msg-who').textContent(), 'Merge reviewer');
     if (width === 375) {
       const overflow = await page.locator('main.conversation').evaluate(root => [root, ...root.querySelectorAll('*')].filter(el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth).map(el => el.tagName + '.' + el.className));
       assert.deepEqual(overflow, []);

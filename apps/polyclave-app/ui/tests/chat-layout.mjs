@@ -174,7 +174,7 @@ try {
     assert.equal(await page.locator('#history code').textContent(), 'code');
     const group = page.locator('#history .host-group');
     assert.equal(await group.count(), 1);
-    assert.equal(await group.locator('summary').innerText(), '5 host notices');
+    assert.equal(await group.locator('summary').textContent(), '5 host notices');
     assert.equal(await group.locator('[data-kind="host"]:visible').count(), 0);
     await group.locator('summary').click();
     assert.equal(await group.locator('[data-kind="host"]:visible').count(), 5);
@@ -188,8 +188,8 @@ try {
     await page.locator('#inspect .run-card').filter({ hasText: 'r00000001' }).waitFor({ state: 'visible' });
     assert.equal(await page.locator('#inspect .run-card').count(), 4);
     const selected = page.locator('#inspect .run-card').filter({ hasText: 'r00000001' });
-    assert.match(await selected.locator('.pill-tag').innerText(), /Verified/);
-    assert.match(await selected.locator('.run-meta').last().innerText(), /1\/3/);
+    assert.match(await selected.locator('.pill-tag').textContent(), /Verified/);
+    assert.match(await selected.locator('.run-meta').last().textContent(), /1\/3/);
     assert.equal(await selected.locator('.progress').count(), 1);
     assert.equal(await selected.getByRole('button', { name: 'Open' }).count(), 1);
     await context.close();
