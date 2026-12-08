@@ -135,7 +135,7 @@ function toolCalls(m: HubMessage): ToolCall[] {
 
 function thinkCard(text: string, open = false, live = false): HTMLDetailsElement {
   const d = h('details', { class: 'think-card' },
-    h('summary', null, h('span', { class: 'dot dot--think' + (live ? ' pulse' : '') }), live ? t('conversation.thinking') : t('conversation.thoughtProcess')),
+    h('summary', null, h('span', { class: 'dot dot--think' + (live ? ' pulse' : '') }), live ? t('conversation.thinking') : t('conversation.thoughtProcess'), icon('chevronDown', 'ic--sm')),
     h('div', { class: 'think-body', text }));
   d.open = open;
   return d;
@@ -181,8 +181,8 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   const cls = 'msg msg--' + m.source + (enter ? ' enter' : '');
   if (m.source === 'user') {
     const tools = h('div', { class: 'msg-tools' },
-      button(t('conversation.rememberRule'), () => rememberRule(api, act, m.text, { message_id: m.id }), undefined, { 'data-focus-key': 'remember-' + m.id }),
-      button(t('conversation.createTicket'), () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
+      button([icon('memory', 'ic--sm'), t('conversation.rememberRule')], () => rememberRule(api, act, m.text, { message_id: m.id }), undefined, { 'data-focus-key': 'remember-' + m.id }),
+      button([icon('ticket', 'ic--sm'), t('conversation.createTicket')], () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
     return h('article', { class: cls, 'data-kind': 'user' },
       h('header', { class: 'msg-head' }, m.queued ? h('span', { class: 'queued', text: t('conversation.queued') }) : null, h('span', { class: 'msg-who', text: t('conversation.you') })),
       h('div', { class: 'msg-bubble msg-body' }, messageText(m.text, act)), tools);
@@ -195,7 +195,7 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   const calls = toolCalls(m);
   if (calls.length) {
     card.append(h('div', { class: 'tool-list', 'aria-label': t('conversation.toolCalls') }, ...calls.map(c =>
-      h('div', { class: 'tool-row' }, h('span', { class: 'name', text: c.name }), h('span', { class: 'args', text: c.args }), h('span', { class: 'pill-tag', 'data-tone': 'done', text: t('status.done') })))));
+      h('div', { class: 'tool-row' }, icon('tool', 'ic--sm'), h('span', { class: 'name', text: c.name }), h('span', { class: 'args', text: c.args }), h('span', { class: 'pill-tag', 'data-tone': 'done', text: t('status.done') })))));
   }
   if (m.text) card.append(h('div', { class: 'msg-body' }, messageText(m.text, act)));
   return h('article', { class: cls, 'data-kind': 'agent' },
@@ -333,10 +333,18 @@ export function renderChat(api: Api, act: Actions): void {
     if (!visibleMessages.length && !sessionRuns().length) { history.append(welcome()); return; }
     const messages = visibleMessages.slice().sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
     for (let i = 0; i < messages.length;) {
-      if (messages[i].source !== 'host') { history.append(messageNode(api, act, messages[i++])); continue; }
+      const message = messages[i];
+      if (!message) break;
+      if (message.source !== 'host') { history.append(messageNode(api, act, message)); i++; continue; }
       const group: HubMessage[] = [];
-      while (i < messages.length && messages[i].source === 'host') group.push(messages[i++]);
-      if (group.length === 1) history.append(messageNode(api, act, group[0]));
+      while (i < messages.length) {
+        const next = messages[i];
+        if (!next || next.source !== 'host') break;
+        group.push(next); i++;
+      }
+      const first = group[0];
+      if (!first) break;
+      if (group.length === 1) history.append(messageNode(api, act, first));
       else {
         const details = h('details', { class: 'host-group' },
           h('summary', { text: t('conversation.hostNotices', { count: group.length }) }),

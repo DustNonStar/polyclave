@@ -187,8 +187,10 @@ try {
   assert.equal(await body.locator('code .run-tag').count(), 0);
   assert.equal(await link.locator('.run-tag').count(), 0);
   assert.equal(await history.locator('[data-kind=agent] .msg-body strong').textContent(), 'agent markdown');
-  assert.equal(await history.locator('script,img,iframe,object,embed,svg').count(), 0);
-  assert.deepEqual(await history.evaluate(el => [...el.querySelectorAll('*')].flatMap(node => [...node.attributes].filter(attr => attr.name.startsWith('on')).map(attr => attr.name))), []);
+  const bodies = history.locator('.msg-body');
+  assert.ok(await bodies.count() > 0);
+  assert.equal(await bodies.locator('script,img,iframe,object,embed,svg').count(), 0);
+  assert.deepEqual(await bodies.evaluateAll(els => els.flatMap(el => [el, ...el.querySelectorAll('*')].flatMap(node => [...node.attributes].filter(attr => attr.name.startsWith('on')).map(attr => attr.name)))), []);
   for (const literal of ['<script>alert(1)</script>', '<img src=x onerror=alert(1)>', '<a href=javascript:alert(1)>', '<iframe>', '<object>', '<embed>', '<svg>', '[x](javascript:alert(1))', '[x](data:text/html,evil)', '[x](vbscript:bad)', '[x](file:///tmp/bad)', '[x](/relative)', '[x](//example.com)', '<b>']) assert.ok((await body.textContent()).includes(literal), literal);
   assert.equal(dialogs, 0);
   assert.equal(external, 0);
