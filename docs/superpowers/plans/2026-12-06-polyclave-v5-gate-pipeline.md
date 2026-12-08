@@ -100,11 +100,44 @@ Branch: `lead/gate-local`
 
 - Per-Run `polyclave/<runId>` gates still push before review and keep today's `MergeMode` routing (guarded by `a_pause_between_approval_and_arming_never_reaches_github`, `unverified_revise_result_escalates_instead_of_reaching_review`, `a_branch_that_moved_under_a_revise_escalates_instead_of_being_forced`, `out_of_scope_revise_escalates_with_a_hub_notice_and_pushes_nothing`, and `repository_modes_route_reviewed_low_and_sensitive_paths`). Retire per-Run gates or move them to the job-branch order once job-branch gates are in use.
 - GitHub push and PR opening for job-branch gates is a later job (B1 stops at `awaiting_human_approval` with no push or PR; B2 adds `local_only` local merge).
-- `gate-sandbox` (next job, 2–3 Tasks): run job-branch host checks inside the `worker-sandbox` OS profile (network denied, `$HOME` and credential stores unreadable, only the disposable worktree and check cache writable); job-branch host checks are off by default until then.
+- `gate-sandbox` (planned: Job B2, 3 Tasks): run job-branch host checks inside the `worker-sandbox` OS profile (network denied, `$HOME` and credential stores unreadable, only the disposable worktree and check cache writable); job-branch host checks are off by default until then.
 
 ---
 
-## Job C: `gate-cleanup` (after Job B `gate-local` merges)
+## Job B2: `gate-sandbox` (after Job B `gate-local` merges)
+
+Decision (merge reviewer, 2026-12-07/08): closes gate-local review finding 2; job-branch host checks stay off until this lands.
+
+Branch: `lead/gate-sandbox`
+
+### Task S1: host checks run under the worker-sandbox profile
+
+- [ ] **Step 1: failing tests.** Write failing tests for:
+  - running host checks under the `worker-sandbox` OS profile (`MacosSeatbeltIsolation` in `crates/polyclave-adapters/src/claude.rs`, reused via its builder without weakening it for Worker Runs): network denied (no outbound or inbound sockets, loopback included unless a check provably needs it — say which), the real home directory, keychains and credential stores (e.g. `~/.ssh`, `~/.config/gh`, `~/.git-credentials`, `~/.netrc`, `~/Library/Keychains`) unreadable, writable only the disposable check worktree, the shared per-project check cache (`CARGO_TARGET_DIR` under the Polyclave cache) and a per-check temp dir, and `HOME` pointing at a scratch dir;
+  - platforms where no sandbox is available (Windows, Linux without one): host checks do not run and the gate records `"host checks not run: no sandbox on this platform"`.
+- [ ] **Step 2: reuse the `worker-sandbox` profile builder.** Find the `MacosSeatbeltIsolation` profile builder in `crates/polyclave-os` / `crates/polyclave-adapters` and reuse it for host checks — do not weaken it for Worker Runs. Enforce the host-check confinement (network denied, real home and credential stores unreadable, writable only the disposable check worktree, shared per-project `CARGO_TARGET_DIR` check cache and per-check temp dir, `HOME` at a scratch dir), and on platforms without a sandbox skip host checks with `"host checks not run: no sandbox on this platform"`.
+- [ ] **Step 3: acceptance (real-path, run on the host).** Through `execute_admitted_pr_gate` on a scratch repo with host checks enabled: a check command that tries to open a TCP socket and a check that tries to read a planted fake credential file in the real-home position both fail with a recorded reason, and an ordinary cheap check passes and can write to the shared cache.
+- [ ] **Step 4:** commit `feat(hub): run host checks in the worker sandbox`.
+
+### Task S2: resume hardening
+
+- [ ] **Step 1: failing tests.** Write failing tests for `start_pr_gate_locked` covering: wrong Ticket, wrong project (`repo_cwd`), unknown `resume_gate_id`, and a per-Run gate id → all refused with a clear message (never falling through to `admit_pr_gate`); matching id → resumes.
+- [ ] **Step 2: harden resume matching.** Update `start_pr_gate_locked`'s resume path (which currently checks only id, kind, status and `head_sha`) so it also checks that the gate's Ticket and project (`repo_cwd`) match the request, and refuses a `resume_gate_id` that does not match with a clear message instead of falling through to `admit_pr_gate`.
+- [ ] **Step 3: acceptance (real-path).** All resume tests (wrong Ticket, wrong project, unknown id, per-Run gate id refused; matching id resumes) pass through `start_pr_gate_locked`.
+- [ ] **Step 4:** commit `fix(hub): a gate resume must match its ticket and project`.
+
+### Task S3: the host-checks default
+
+- [ ] **Step 1: failing tests.** Write failing tests through `execute_admitted_pr_gate` for the default host-checks setting on a sandbox-capable host and on the no-sandbox path.
+- [ ] **Step 2: decide and apply the default.** Once S1's real-path test passes on the host, default the per-project setting ON where the sandbox is available (macOS), and keep it OFF with the recorded reason elsewhere; or, if a reason against turning it on remains, write it down here and keep it off. Keep the setting unavailable to Workers, Hub tools and lead tools.
+- [ ] **Step 3: acceptance (real-path).** A test through `execute_admitted_pr_gate` for the default on a sandbox-capable host and for the no-sandbox path passes.
+- [ ] **Step 4:** commit `feat(hub): host checks on by default where the sandbox is proven`.
+
+- **Review:** one `review_only` Run (`claude` `claude-sonnet-5-5`, medium) on the whole job range before the ready line.
+
+---
+
+## Job C: `gate-cleanup` (after `gate-sandbox` merges)
 
 Branch: `lead/gate-cleanup`
 
