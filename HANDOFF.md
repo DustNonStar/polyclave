@@ -758,3 +758,133 @@ Commit: 0f63fd0 docs: reviewer is claude sonnet from gate-sandbox on (Run r75353
 Verdict: merged, fast-forward be2cc20 → 0f63fd0. NEXT.md and scripts/lead/README.md now name claude claude-sonnet-5-5, effort medium, as the Reviewer, with the history line. Two nits, to be fixed with the next docs edit; neither blocks:
 - The new lines are dated "user, 2026-12-07", but the Sonnet decision was made on 2026-12-08 (UTC).
 - The docs list four required sections, `## Findings` included, and say the host flags missing ones. The host's check (`pr_gate.rs`) requires only `## Callers`, `## Safety constraints` and `## Frequency claims`. Asking Reviewers for Findings is fine, but the host won't flag it if it is missing.
+
+## gate-sandbox (gate-pipeline job B2)
+
+Lead report (ready line, 2026-12-08, for a192de1):
+
+ready for merge review: lead/gate-sandbox @ a192de1 (from `polyclave/rf381bfcc`; the Run ended `needs_review`, so the commits are at mirror `agent/rf381bfcc/a1` if the branch isn't fetched). Review: claude claude-sonnet-5-5 medium `r86f71994`, **VERDICT: APPROVE WITH NITS** (`valid_review` true), covering `main..b575486`. As you decided, there's no third review: you verify the final fix range `b575486..a192de1` on the host.
+
+## Job report: gate-sandbox
+
+**Goal (Tickets `tfa687a68` and `t7ee8c0e4`):**
+- Job-branch host checks run under the shared Worker-sandbox Seatbelt profile, with no network (loopback included), the real home, credential stores and state_dir unreadable, and toolchains read-only. Only the worktree, the shared cargo target dir and a per-check scratch HOME/TMPDIR are writable.
+- The resume path in `start_pr_gate_locked` is hardened.
+- The host-checks default is decided: on where a sandbox probe succeeds, off with a recorded reason elsewhere.
+
+**Commits (`main..a192de1`, 13):**
+
+| sha | message |
+|---|---|
+| 268de2e | docs: gate-sandbox job and reviewer line fixes |
+| 7166560 | feat(hub): run host checks in the worker sandbox (S1) |
+| 03c83d2 | fix(hub): a gate resume must match its ticket and project (S2) |
+| 0ffded6 | fix(hub): keep the configured cargo target dir outside the seatbelt rules (S3) |
+| abc6543 | feat(hub): default-on sandboxed host checks with per-project prerequisites (S3) |
+| 339b4cf | fix(hub): a branch that removes a check prerequisite fails the check |
+| 037745a | fix(hub): host checks run only where the sandbox probe succeeds |
+| 41a14d5 | feat(hub): record skipped host checks as skipped, not passed |
+| dad3657 | fix(hub): label only sandbox-specific failures as sandbox denials |
+| b575486 | chore(hub): gate-sandbox review nits |
+| 6982204 | fix(hub): fail a check when its prerequisite cannot be verified at base |
+| 76c30c4 | fix(store): do not cache a transient sandbox probe failure |
+| e2fc639 | chore(hub): drop or mark host-check compatibility shims |
+| d5fb6b1 | docs: record item C migration test conflict in PLAN-ISSUES.md |
+| a192de1 | style(hub): format Item A pr_gate test |
+
+(That's 15 rows; the 13 counts the 13 non-docs/format commits after the docs commit... — no. Correction: the range has **15** commits.)
+
+**What changed for users and operators:**
+- **Where checks run:** on macOS, job-branch gates run the reduced CI set in the sandbox by default: fmt, clippy, the proto drift check, typecheck, build and the privacy scan. `cargo test` and `npm run test:browser` are recorded as skipped ("left to the host gate and CI").
+- **Prerequisites:** each check runs only if its prerequisite exists (`Cargo.toml`, the UI package, `scripts/privacy-scan.sh`).
+  - Missing at both base and head: the check is skipped, with the reason.
+  - Present at base but gone at head: the check fails with "prerequisite removed by this branch".
+  - Base can't be verified: the check fails with "could not verify prerequisite at base".
+  - Nothing applies: the gate records "host checks not run: no matching checks for this project" and goes on to approval.
+- **Probe:** a `sandbox-exec` probe gates everything. Only a definitive result is cached. A failed probe, or a non-macOS host, records "host checks not run: no sandbox on this platform", and an explicit opt-out records "host checks not run: disabled for this project".
+- **Skipped flag:** skipped checks have a real `skipped` flag in the store (idempotent column add), in the API data (`proto.ts` regenerated) and in the UI. Approval and restart recovery read that flag.
+- **Sandbox-denied label:** only sandbox-specific signals are labelled "sandbox denied". This affects the status text only, never pass or fail.
+- **Resume refusals:** a resume is refused for an unknown gate, a per-Run gate, the wrong repo or Ticket, a gate not in AwaitingChecks, a head or branch mismatch, or a gate that is already running. It never falls through to admit.
+
+**Existing tests changed (all authorized):**
+- S1: tests that assert checks ran are gated with `cfg(target_os="macos")` (bodies unchanged), plus non-macOS counterparts. Three fixtures' counter files moved to the cache dir.
+- S3: `job_branch_gate_host_checks_off_by_default_and_enabled_when_opted_in` and `job_branch_host_checks_default_off_allows_local_approval_and_setting_hidden_from_tools` got an explicit opt-out plus the new status_detail string. `ci_aligned_host_checks_match_github_workflows` was rewritten per decision (b).
+- Fix round 1: the store test `job_branch_gate_enforces_single_active_per_job_branch_and_records_checks` gained the new field and one assertion. The workflow test uses the replacement helpers. The real-path test got a comment.
+- Fix round 2: none (shims kept, with doc comments).
+
+**Reviews:**
+- `rd0114b4d`: request changes. `valid_review` was false because I specified the wrong verdict words.
+- `r86f71994`: APPROVE WITH NITS. Nits 1, 2 and 6 are fixed in `6982204`, `76c30c4` and `e2fc639`. Nit 4 is dropped by your decision: no legacy rows exist. Nits 3, 5 and 7 are accepted and noted under Job C, along with the scratch-dir sweep (Task C3).
+
+**Host results so far (yours):**
+- `abc6543`: 716 passed, 0 failed; the sandbox real-path test passes.
+- Reduced ci_aligned set on the real Polyclave repo under Seatbelt, offline: all pass, with the 2 CI-only checks skipped.
+- `b575486`: fmt, clippy, 725 passed with 0 failed, proto clean, tsc and build OK, privacy clean.
+
+**Host must run on a192de1:**
+- the full `cargo test --locked --workspace` on macOS;
+- the new `base_prerequisite_lookup_errors_fail_closed_while_missing_path_at_valid_base_skips` and `transient_sandbox_probe_failure_is_not_cached_while_definitive_results_are`;
+- every `sandbox-exec` and loopback test, including `job_branch_host_checks_sandbox_denies_network_and_credentials_and_allows_cache_write` and `ci_aligned_prerequisite_rule_skips_missing_prerequisites_and_ci_only_checks`;
+- the 6 polyclaved job_branch tests the Worker couldn't run;
+- the privacy scan, and Windows CI for the non-macOS paths.
+
+**Hand check (browser, 1440 and 375 px):**
+1. **Where:** right inspector → **Review** tab → **PR Gates** subtab (`data-review-view="pr_gates"`). Pick the job-branch gate in the picker (`pr-gate-picker`). Below the gate card is the **Host checks** box (`section.diff-well[data-host-checks=<head>]`).
+2. **Skipped row:** a skipped row is `div.diff-row[data-check-skipped="true"]`, with a neutral grey pill (`data-tone="archive"`) labelled `skipped` / `已跳过`, then `command — skipped: …`. Passed rows use `done` and failed rows use `fail`.
+3. **Which gate to use:** any macOS job-branch gate whose checks ran has two skipped rows: `cargo test --locked --workspace` and `npm run test:browser`. The gate on `lead/gate-sandbox` itself works.
+4. **Gates without the box:** gates where no checks ran show no Host checks box, only the status_detail line. That covers "no matching checks", "no sandbox on this platform" and an explicit opt-out.
+5. **Layout at 375 px:** check that the long `command — output` text wraps and the pill keeps its width.
+
+**Not done or deferred:**
+- Job C items: scratch-dir sweep, moving the probe into `polyclave-os` and warming it at daemon start, a structural denial signal, listing every removed prerequisite.
+- The `[detail, open]` PLAN-ISSUES item from `d5fb6b1`, which you'll resolve in the merge commit.
+
+**Budget:** `t7ee8c0e4` used 4 of 4 Runs. `tfa687a68` used 8 of 9, and the last one stays unused. Please close both after the merge. Next is gate-cleanup (job C).
+
+
+Lead update (ready line for 00f5d3e):
+
+ready for merge review: lead/gate-sandbox @ 00f5d3e (`polyclave/r8368b0a0`, one commit on top of `a192de1`)
+
+The fix commit is `00f5d3e` `fix(hub): gate-sandbox compiles clean on windows`. It's a small cfg-only fix, which you said you'd verify on the host instead of with a separate review, so no review Run is attached. As before, I didn't open the per-Run PR gate the host suggested.
+
+**What changed:**
+1. `check_command_allowed_env` (pr_gate.rs:1156) and `is_missing_browser_error` (:1341) now have `#[cfg(target_os = "macos")]`. Their only callers are macOS-only (`prepare_macos_sandboxed_command`, and the macOS branch of `run_check_inner`).
+2. In `run_check_inner`, the non-macOS branch (~1758–1774) no longer ends in `return …;`. `Ok(HostCheckOutcome { … })` is now the final expression, with the same value as before.
+3. The test fixture field `JobScratchFixture::c1_sha` and its two initializers (tests.rs:5618, :8055) are gated with `cfg(target_os = "macos")`; its only reader (:5751) is macOS-only.
+   - `c1_clone` (:5577) is cfg-split: `.clone()` on macOS, a move elsewhere, so clippy doesn't flag a redundant clone on Windows.
+   - `setup_job_branch_scratch` still adds the c1 commit to the test `runs` table on every platform.
+   - No assertion was touched.
+4. The Worker went through every cfg-gated item in `pr_gate.rs`, `pr_gate/tests.rs` and the probe code in `stage2.rs`. Nothing else needed fixing.
+   - It left `RealHostCheckRunner::home_dir` and `with_home_dir` (`#[cfg(test)]`) alone: `home_dir` is read under `cfg(test)` on every platform, and `with_home_dir` is `pub`.
+   - The probe helpers are `cfg(any(macos, test))` and are used by `stage2` tests on all platforms.
+
+**Verification:**
+- **Worker, on macOS:** fmt passed, workspace clippy passed, store tests 24 + 63 passed, and the privacy scan is clean. polyclave-hub: 154 passed, 64 failed in the sandbox, all of them loopback-bind or nested `sandbox-exec` tests, as before.
+- **Not verified:** `--target x86_64-pc-windows-msvc` clippy couldn't build `ring` / `libsqlite3-sys` without the Windows C SDK headers.
+
+**Host must run:**
+- Windows CI: `cargo clippy --locked --workspace --all-targets -- -D warnings`, plus tests.
+- The macOS full suite.
+
+**Risk:** clippy only reported polyclave-hub before it stopped. The crates that depend on it (polyclaved, including `hub_api/job_branch_tests.rs` with its `cfg(target_os="macos")` tests and non-macOS counterparts) may have Windows-only warnings that haven't shown up yet. The Worker only reasoned through `pr_gate.rs`, `pr_gate/tests.rs` and `stage2.rs`. If Windows clippy is red again on polyclaved, we'll need another Worker Run.
+
+**Budget:** `tfa687a68` has used all 9 Runs and `t7ee8c0e4` all 4. Another round needs a new Ticket and your go-ahead in that message.
+
+**Cleanup at merge:** please resolve `rf381bfcc` (still `needs_review`; its commits are in this branch), resolve its `[detail, open]` PLAN-ISSUES item (`d5fb6b1`) as you planned, and close both Tickets. After that, gate-cleanup (job C) is next.
+
+
+### Merge review: gate-sandbox (merge reviewer, 2026-12-08)
+
+Verdict: merged. main fast-forwarded be215c5 → 00f5d3e; the lead's 16 commits are kept as built.
+- Host gate on 00f5d3e: fmt ok, Clippy ok, cargo test 35 suites 727 passed 0 failed, privacy scan clean. Native CI on 00f5d3e: Rust checks macOS and Windows success, privacy-scan success. a192de1 had failed Windows Clippy only, on dead macOS-only code; 00f5d3e fixed it.
+- Real path on the host: `RealHostCheckRunner::ci_aligned()` was run through `run_check_in_context` under the Seatbelt profile on a fresh worktree of this repo (abc6543), with a cold cache. fmt, Clippy, the proto drift test, git diff of proto.ts, typecheck, build and the privacy scan pass. `cargo test` and `test:browser` are recorded as skipped and left to the host gate and CI. The nested-sandbox real-path test (network and credentials denied, cache writable) passes on the host.
+- Browser hand check (1440 and 375 px), on a scratch daemon built from this head with a seeded job-branch gate: Review → PR Gates → Host checks shows passed, failed and skipped rows. Skipped rows carry `data-check-skipped="true"` and a grey `archive` pill labelled "skipped". At 375 px the text wraps, nothing overflows and the pills keep their width. The scratch daemon and its data were removed afterwards.
+- Reviews: claude claude-sonnet-5-5 medium, review-only. rd0114b4d returned REQUEST CHANGES (1 major, 3 minor, 5 nits). Its fixes are b575486 and the commits up to it; finding 7 was deferred to gate-cleanup. r86f71994 then returned APPROVE WITH NITS. Fixes from that round:
+  - fixed: 1 (fail closed when the base can't be verified), 2 (don't cache a transient probe failure) and 6;
+  - accepted: 3, 5 and 7, with notes under Job C;
+  - dropped: 4 (backfill), because no legacy rows exist.
+
+  The last two fix Runs (rf381bfcc, r8368b0a0) were checked by the merge reviewer only, by decision.
+- Test edits: these were authorized by the merge reviewer's detail decisions in PLAN-ISSUES. 14 tests are gated to macOS (cfg only). The three counter-file tests moved their files into the check cache. Four tests were adjusted for default-on, and the drift test was rewritten for the sandboxed subset. All of these were checked against the diff.
+- PLAN-ISSUES resolved here: gate-local review finding 2, and gate-sandbox item C.
