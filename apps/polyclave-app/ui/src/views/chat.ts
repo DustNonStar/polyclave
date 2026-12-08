@@ -1,4 +1,4 @@
-// Center pane: breadcrumb, message stream with thinking cards, tool calls and Worker run cards, live turn.
+// Center pane: breadcrumb, messages and live turn.
 import type { Api, HubMessage, SessionWithTurn } from '../api/client.js';
 import { t } from '../i18n.js';
 import type { JsonValue, RunDto } from '../generated/proto.js';
@@ -11,6 +11,7 @@ import { createTicket, rememberRule } from './flows.js';
 import { currentModelLabel } from './model-select.js';
 
 const rendered = new Set<string>();
+const expandedHostGroups = new Set<string>();
 const liveTiming = new Map<string, { turnId: number; startedAtMs: number; lastActivityMs: number; seenDelta: boolean; lastLen: number }>();
 let liveApi: Api | null = null;
 let liveAct: Actions | null = null;
@@ -140,6 +141,33 @@ function thinkCard(text: string, open = false, live = false): HTMLDetailsElement
   return d;
 }
 
+function messageText(text: string, act: Actions): DocumentFragment {
+  const fragment = richText(text);
+  const runs = new Map(sessionRuns().map(run => [run.id, run]));
+  for (const node of Array.from(fragment.childNodes)) {
+    if (node.nodeType !== Node.TEXT_NODE) continue;
+    const textValue = node.textContent ?? '';
+    const replacement = document.createDocumentFragment();
+    let offset = 0;
+    for (const match of textValue.matchAll(/\br[0-9a-f]{8}\b/g)) {
+      const run = runs.get(match[0]);
+      if (!run || match.index === undefined) continue;
+      replacement.append(document.createTextNode(textValue.slice(offset, match.index)));
+      const tag = button(run.id, () => {
+        S.activeRun = run.id;
+        act.setPanel('Topology');
+        act.setPane('inspect');
+        requestAnimationFrame(() => document.getElementById('session-run-' + run.id)?.scrollIntoView({ block: 'nearest' }));
+      }, 'run-tag pill-tag', { 'data-tone': runTone(run.status) });
+      replacement.append(tag);
+      offset = match.index + match[0].length;
+    }
+    replacement.append(document.createTextNode(textValue.slice(offset)));
+    node.replaceWith(replacement);
+  }
+  return fragment;
+}
+
 function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   const key = 'm' + m.id;
   const enter = !rendered.has(key);
@@ -151,7 +179,7 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
       button([icon('ticket', 'ic--sm'), t('conversation.createTicket')], () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
     return h('article', { class: cls, 'data-kind': 'user' },
       h('header', { class: 'msg-head' }, m.queued ? h('span', { class: 'queued', text: t('conversation.queued') }) : null, h('span', { class: 'msg-who', text: t('conversation.you') })),
-      h('div', { class: 'msg-bubble msg-body' }, richText(m.text)), tools);
+      h('div', { class: 'msg-bubble msg-body' }, messageText(m.text, act)), tools);
   }
   if (m.source === 'host') {
     return h('article', { class: cls, 'data-kind': 'host' }, h('p', { class: 'msg-body', text: m.text }));
@@ -163,7 +191,7 @@ function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
     card.append(h('div', { class: 'tool-list', 'aria-label': t('conversation.toolCalls') }, ...calls.map(c =>
       h('div', { class: 'tool-row' }, icon('tool', 'ic--sm'), h('span', { class: 'name', text: c.name }), h('span', { class: 'args', text: c.args }), h('span', { class: 'pill-tag', 'data-tone': 'done', text: t('status.done') })))));
   }
-  if (m.text) card.append(h('div', { class: 'msg-body' }, richText(m.text)));
+  if (m.text) card.append(h('div', { class: 'msg-body' }, messageText(m.text, act)));
   return h('article', { class: cls, 'data-kind': 'agent' },
     h('header', { class: 'msg-head' }, h('span', { class: 'msg-who', text: 'Hub' }), m.provider_label ? h('span', { text: m.provider_label }) : null),
     card);
@@ -297,12 +325,25 @@ export function renderChat(api: Api, act: Actions): void {
     history.replaceChildren();
     if (S.global) { history.append(overview(act)); return; }
     if (!visibleMessages.length && !sessionRuns().length) { history.append(welcome()); return; }
-    // Interleave messages with the Worker runs this Hub dispatched, by creation time where known.
-    type Item = { at: string; node: () => HTMLElement };
-    const items: Item[] = visibleMessages.map(m => ({ at: m.created_at, node: () => messageNode(api, act, m) }));
-    const runItems: Item[] = sessionRuns().map(r => ({ at: r.created_at, node: () => runCard(act, r) }));
-    const merged = [...items, ...runItems].sort((a, b) => (a.at ?? '').localeCompare(b.at ?? ''));
-    for (const item of merged) history.append(item.node());
+    const messages = visibleMessages.slice().sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''));
+    for (let i = 0; i < messages.length;) {
+      if (messages[i].source !== 'host') { history.append(messageNode(api, act, messages[i++])); continue; }
+      const group: HubMessage[] = [];
+      while (i < messages.length && messages[i].source === 'host') group.push(messages[i++]);
+      if (group.length === 1) history.append(messageNode(api, act, group[0]));
+      else {
+        const details = h('details', { class: 'host-group' },
+          h('summary', { text: t('conversation.hostNotices', { count: group.length }) }),
+          ...group.map(m => messageNode(api, act, m)));
+        const groupKey = (S.selected ?? '') + ':' + group.map(m => m.id).join(',');
+        details.open = expandedHostGroups.has(groupKey);
+        details.addEventListener('toggle', () => {
+          if (details.open) expandedHostGroups.add(groupKey);
+          else expandedHostGroups.delete(groupKey);
+        });
+        history.append(details);
+      }
+    }
   });
 
   renderLive();

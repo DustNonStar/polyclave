@@ -1,6 +1,4 @@
-// Offline browser check of Hub stream ordering: messages and Run cards
-// interleave by created_at, and a message without created_at never piles
-// all Run cards at the end.
+// Offline browser check of conversation ordering and inspector Run ordering.
 import assert from 'node:assert/strict';
 import { resolve, sep } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -127,28 +125,17 @@ try {
         { timeout: 5000 },
       );
       // The page selects the only Hub session on load; no click needed.
-      await page.waitForFunction(
-        () => document.querySelectorAll('#history > article').length === 5,
-        null,
-        { timeout: 5000 },
-      );
-      const order = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('#history > article')).map(el => {
-          if (el.classList.contains('run-card')) {
-            return 'run:' + el.querySelector('.run-id')?.textContent?.trim();
-          }
-          return 'msg:' + el.querySelector('.msg-body')?.textContent?.trim();
-        }),
-      );
-      assert.deepEqual(
-        order,
-        ['msg:first prompt', 'run:r1', 'msg:middle reply', 'run:r2', 'msg:newest reply'],
-        label,
-      );
-      const lastIsRunCard = await page.evaluate(() =>
-        document.querySelector('#history > article:last-child')?.classList.contains('run-card'),
-      );
-      assert.equal(lastIsRunCard, false, `${label}: newest message must be last, not a run card`);
+      await page.locator('#history').waitFor();
+      await page.waitForFunction(() => document.querySelectorAll('#history > article').length === 3, null, { timeout: 5000 });
+      assert.equal(await page.locator('#history').count(), 1);
+      const order = await page.locator('#history > article .msg-body').allTextContents();
+      assert.deepEqual(order.map(text => 'msg:' + text.trim()), ['msg:first prompt', 'msg:middle reply', 'msg:newest reply'], label);
+      assert.equal(await page.locator('#history .run-card').count(), 0, label);
+      if (width === 375) await page.locator('.mobile-nav [data-pane="inspect"]').click();
+      assert.equal(await page.locator('#inspect').count(), 1);
+      await page.waitForFunction(() => document.querySelectorAll('#inspect .session-runs .run-card').length === 2, null, { timeout: 5000 });
+      assert.deepEqual(await page.locator('#inspect .session-runs .run-id').allTextContents(), ['r1', 'r2'], label);
+
     }
 
     assert.deepEqual(errors, []);

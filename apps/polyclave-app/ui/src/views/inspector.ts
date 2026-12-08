@@ -14,6 +14,7 @@ import { dispatchWorker, openPrGateDialog, rememberRule, startCouncilDialog } fr
 import { areaField } from './dialog.js';
 import { approvalEvidence, evidenceCard } from './evidence.js';
 import { t } from '../i18n.js';
+import { runCard } from './chat.js';
 
 function displayStatus(value: string): string {
   switch (value) {
@@ -139,6 +140,14 @@ function topology(api: Api, act: Actions): Node[] {
   if (!runs.length) topo.append(h('p', { class: 'topo-empty', text: t('inspector.noWorkerRuns') }));
 
   const nodes: Node[] = [head, topo];
+  if (!S.global && s) {
+    const cards = visibleRuns().map(r => {
+      const card = runCard(act, r, { compact: true });
+      card.id = 'session-run-' + r.id;
+      return card;
+    });
+    nodes.push(h('section', { class: 'session-runs' }, ...cards));
+  }
   if (!S.global && s) {
     const tickets = S.tickets.filter(t => t.hub === s.id);
     const list = h('div', { class: 'ticket-list' });

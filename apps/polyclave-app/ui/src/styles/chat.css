@@ -151,3 +151,9 @@
   .think-card > summary { min-height: 44px; }
   .model-option { min-height: 44px; }
 }
+
+.run-tag { display: inline; cursor: pointer; vertical-align: baseline; }
+.host-group { min-width: 0; text-align: center; color: var(--mute); font-size: var(--fs-sm); }
+.host-group summary { cursor: pointer; }
+.msg--host .msg-body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.session-runs { display: grid; gap: 8px; min-width: 0; }

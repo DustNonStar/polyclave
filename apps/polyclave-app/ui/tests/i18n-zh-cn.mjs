@@ -82,8 +82,9 @@ try {
     console.log('language switch and persistence ' + viewport + ' ok');
     if (width === 375) await page.locator('.mobile-nav [data-pane="work"]').click();
     await page.locator('[data-focus-key="sess:sfixture"]').click();
-    await page.locator('.run-card .pill-tag').waitFor({ state: 'visible' });
-    assert.match((await page.locator('.run-card .pill-tag').innerText()).trim(), /^待评审/);
+    if (width === 375) await page.locator('.mobile-nav [data-pane="inspect"]').click();
+    await page.locator('#inspect .run-card .pill-tag').waitFor({ state: 'visible' });
+    assert.match((await page.locator('#inspect .run-card .pill-tag').innerText()).trim(), /^待评审/);
     if (width === 375) await page.locator('.mobile-nav [data-pane="work"]').click();
     await page.locator('#needs-you').click();
     await page.locator('.evidence').waitFor({ state: 'visible' });
