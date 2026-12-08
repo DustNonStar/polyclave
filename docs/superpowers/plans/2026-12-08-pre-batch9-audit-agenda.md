@@ -11,7 +11,7 @@ The project's goal is for the lead and its AIs to run development without the us
 
 1. **Full tests.** Job-branch host checks run a reduced sandboxed set. `cargo test` and `npm run test:browser` are recorded as "left to the host gate and CI", but nothing runs them automatically. The host should run the full suite itself, outside the Worker sandbox or in a profile that allows loopback, and record the result in the gate.
 2. **GitHub for job branches.** Job-branch gates are local-only: there is no push, no CI trigger and no reading of CI results. Today the reviewer pushes and watches CI by hand.
-3. **Dispatch bases.** `dispatch_task` needs a local `base_branch`. A head that exists only on GitHub or in the mirror cannot be dispatched on. Commits staged by a `needs_review` Run are not reachable by the next Worker, so partial work is lost.
+3. **Dispatch bases.** `dispatch_task` needs a local `base_branch`. A head that exists only on GitHub or in the mirror cannot be dispatched on. Commits staged by a `needs_review` Run are not reachable by the next Worker, so partial work is lost. When the base branch was missing, the host refused with only "Tool request refused" instead of a clear reason such as "base_branch not found locally".
 4. **Ticket budgets.** The lead cannot extend a Ticket, so gate-cleanup needed three follow-up Tickets, each approved by hand. Options:
    - a per-job total cap set by the user, inside which the lead extends;
    - automatic renewal up to that cap.
@@ -24,6 +24,14 @@ The project's goal is for the lead and its AIs to run development without the us
 8. **Existing tests.** "Never change an existing test" stopped codex five times in gate-cleanup, even though the tests were new in the same job and encoded the bug. Proposal: a Worker may change a test when the commit body names the test and gives the reason, and the review Run checks that no test was weakened.
 9. **When to stop.** Worker instructions should say: stop only when an existing assertion conflicts with the rule and no permission covers it; for any other ambiguity, take the safer reading, note it in the report and continue. One stop came from "no fetch/push" being read as applying to test fixtures.
 10. **"Complete" in reports.** Workers mark Runs incomplete when only host checks and the review remain. Define complete as: the code and the in-sandbox checks are done. The host checks belong to the host.
+
+10a. **One fixed instruction block (lead, 2026-12-08).** The lead's own wording cost Runs in gate-cleanup:
+   - wrong `VERDICT:` words in `rd0114b4d`, so `valid_review` came back false;
+   - a Ticket mandate worded more loosely than the cherry rule;
+   - "no fetch/push" read as applying to test fixtures;
+   - two test-change permissions that were too narrow.
+
+   Proposal: a fixed block in `scripts/lead/README.md` that carries the stop rule (9), the definition of complete (10), the `VERDICT` format and the test-change rule (8). The lead copies it unchanged into every Worker and review Run.
 
 ## C. Relay and timing
 
@@ -42,4 +50,4 @@ The project's goal is for the lead and its AIs to run development without the us
     - `git cherry` ignores merge commits;
     - the one-time cleanup is never retried after errors.
 
-    Check which of them the fix round closed.
+    Fix Run `r497193ba` is expected to close the retry finding and only add comments for the other two.
