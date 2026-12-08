@@ -56,6 +56,60 @@ use std::{
 };
 
 #[cfg(unix)]
+#[tokio::test]
+async fn codex_tier_is_read_for_each_real_worker_spawn() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture().await;
+    let fake = f._temp.path().join("capture-codex");
+    let output = f._temp.path().join("argv");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            output.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runner = TurnRunner::new(
+        f.manager.clone(),
+        &f._temp.path().join("state"),
+        "tier-test".into(),
+        RunnerConfig {
+            supervisor: std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: fake,
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    for (index, tier) in [Some("priority"), None].into_iter().enumerate() {
+        f.manager.store.set_codex_service_tier(tier).unwrap();
+        let mut request = f.request.clone();
+        request.request_id = format!("tier-{index}");
+        let (admitted, _) = f.manager.accept(request).unwrap();
+        let job = runner
+            .schedule(&admitted.id, TurnMode::Start, "test".into())
+            .unwrap();
+        let _ = finished(job).await;
+        let argv = std::fs::read_to_string(&output).unwrap();
+        let lines: Vec<_> = argv.lines().collect();
+        assert_eq!(
+            lines
+                .windows(2)
+                .filter(|pair| *pair == ["-c", "service_tier=\"priority\""])
+                .count(),
+            usize::from(tier.is_some())
+        );
+        if tier.is_none() {
+            assert!(!argv.contains("service_tier="));
+        }
+    }
+}
+
+#[cfg(unix)]
 struct PassThroughIsolation;
 #[cfg(unix)]
 impl polyclave_adapters::WorkerIsolation for PassThroughIsolation {
@@ -600,6 +654,7 @@ async fn commit_and_stage_uses_only_the_authorized_attempt_and_preserves_r1() {
         token: key,
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
 

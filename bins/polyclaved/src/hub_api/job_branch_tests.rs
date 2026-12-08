@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn codex_tier_is_hidden_from_all_tool_schemas() {
+    for schema in [
+        polyclave_adapters::mcp::worker_tool_definitions(false, true, false),
+        polyclave_adapters::mcp::worker_tool_definitions(false, false, true),
+        polyclave_adapters::mcp::worker_tool_definitions(true, false, false),
+        tools::tool_list(true),
+        tools::tool_list(false),
+        crate::lead_mcp_tools::lead_tool_list()
+            .as_array()
+            .unwrap()
+            .clone(),
+    ] {
+        assert!(!serde_json::to_string(&schema)
+            .unwrap()
+            .contains("codex_service_tier"));
+    }
+}
+
 #[tokio::test]
 async fn job_branch_ownership_validates_every_commit_at_admission_resume_and_approval() {
     let (dir, hub, _rx) = test_hub().await;

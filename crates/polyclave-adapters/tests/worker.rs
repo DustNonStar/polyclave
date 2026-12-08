@@ -11,6 +11,25 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[test]
+fn codex_home_copies_only_the_existing_auth_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(source.join("auth.json"), "{}").unwrap();
+    std::fs::write(source.join("config.toml"), "ignored").unwrap();
+    std::fs::write(source.join("other"), "ignored").unwrap();
+    let home = prepare_isolated_home_from(&state, Vendor::Codex, Some(&source)).unwrap();
+    let mut entries: Vec<_> = std::fs::read_dir(home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, ["auth.json", "skills"]);
+}
+
+#[test]
 fn worker_reasoning_effort_preserves_existing_arguments() {
     polyclave_adapters::set_claude_keychain_disabled(true);
     use polyclave_proto::ReasoningEffort;
@@ -46,11 +65,13 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: Some(ReasoningEffort::Max),
+        codex_service_tier: None,
         thread: None,
     };
     let dsh_custom = dsh_worker(
         &WorkerContext {
             model: Some("custom"),
+            codex_service_tier: None,
             ..ctx
         },
         Some(&MockWorkerIsolation),
@@ -101,6 +122,7 @@ fn worker_reasoning_effort_preserves_existing_arguments() {
         }
         let expected = build(&WorkerContext {
             reasoning_effort: None,
+            codex_service_tier: None,
             ..ctx
         })
         .unwrap()
@@ -153,6 +175,7 @@ fn codex_worker_uses_private_attempt_temp_dir() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let work = polyclave_os::canonical_real_path(&work).unwrap();
@@ -232,6 +255,7 @@ fn unverified_claude_launch_fails_before_any_config_write_or_cli_resolution() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     assert!(matches!(
@@ -322,6 +346,7 @@ fn worker_write_roots_cannot_overlap_host_paths() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     assert!(matches!(codex_worker(&ctx), Err(Error::Invalid)));
@@ -434,6 +459,7 @@ fn claude_worker_uses_private_temp_for_claude_code() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let worker = claude_worker(&ctx, Uuid::nil(), Some(&MockWorkerIsolation)).unwrap();
@@ -483,6 +509,7 @@ fn claude_worker_sets_secure_storage_dir_when_isolated() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let cmd = claude_worker(&ctx, Uuid::nil(), Some(&MockWorkerIsolation)).unwrap();
@@ -572,6 +599,7 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     assert!(matches!(
@@ -599,6 +627,7 @@ fn agy_and_dsh_worker_reject_overlapping_write_roots_and_prepare_env() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let agy_cmd = agy_acp_worker(
@@ -914,6 +943,7 @@ fn dsh_worker_with_a_model_set_does_not_pass_model_and_is_refused() {
         token: "fixture-turn-key",
         model,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: Some("dsh-session-9"),
     };
 
@@ -1038,6 +1068,7 @@ fn claude_worker_seatbelt_isolates_host_state_and_cannot_reach_the_daemon() {
         token: "fixture-turn",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let iso = MacosSeatbeltIsolation::detect(&state).unwrap();
@@ -1324,6 +1355,7 @@ fn claude_worker_seatbelt_allows_claude_uid_tmp_and_blocks_sibling_tmp() {
         token: "fixture-turn-19",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let iso = MacosSeatbeltIsolation::detect(&state).unwrap();
@@ -1481,6 +1513,7 @@ fn dsh_worker_normalizes_blank_and_default_models_to_no_model_entry() {
         token: "fixture-turn-key",
         model,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
 
@@ -1673,6 +1706,7 @@ fn agy_and_dsh_workers_refuse_without_isolation_and_seatbelt_profile_covers_root
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
 
@@ -1836,6 +1870,7 @@ fn macos_seatbelt_turn_scratch_blocks_other_turns_files() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let iso = MacosSeatbeltIsolation::detect(&state).unwrap();
@@ -1952,6 +1987,7 @@ fn dsh_worker_links_credentials_yaml_layers_user_headless_patch_and_hides_secret
         token: "fixture-turn-key",
         model: Some("nvidia/z-ai/glm-5.3-flash"),
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
 
@@ -2071,6 +2107,7 @@ fn macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopbac
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let iso = MacosSeatbeltIsolation::detect(&state)
@@ -2536,6 +2573,7 @@ fn dev_port_range_is_deterministic_per_run_and_claude_worker_exports_env() {
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let isolation = MockWorkerIsolation;
@@ -2554,7 +2592,11 @@ fn dev_port_range_is_deterministic_per_run_and_claude_worker_exports_env() {
     #[cfg(target_os = "macos")]
     {
         let iso = polyclave_adapters::MacosSeatbeltIsolation::detect(&state).unwrap();
-        let iso_ctx = WorkerContext { turn_id: 78, ..ctx };
+        let iso_ctx = WorkerContext {
+            turn_id: 78,
+            codex_service_tier: None,
+            ..ctx
+        };
         let claude_cmd = claude_worker(&iso_ctx, Uuid::new_v4(), Some(&iso)).unwrap();
         let profile = claude_cmd.args[1].to_str().unwrap();
         assert!(!profile.contains("(remote tcp \"localhost:*\")"));
@@ -2605,6 +2647,7 @@ fn agy_and_dsh_narrow_staging_write_scope_to_polyclave_tmp_while_claude_keeps_ru
         token: "fixture-turn-key",
         model: None,
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: None,
     };
     let isolation = MockWorkerIsolation;
@@ -2631,14 +2674,30 @@ fn agy_and_dsh_narrow_staging_write_scope_to_polyclave_tmp_while_claude_keeps_ru
     {
         let iso = polyclave_adapters::MacosSeatbeltIsolation::detect(&state).unwrap();
         let agy_iso = agy_acp_worker(
-            &WorkerContext { turn_id: 92, ..ctx },
+            &WorkerContext {
+                turn_id: 92,
+                codex_service_tier: None,
+                ..ctx
+            },
             Path::new("polyclaved"),
             Some(&iso),
         )
         .unwrap();
-        let dsh_iso = dsh_worker(&WorkerContext { turn_id: 93, ..ctx }, Some(&iso)).unwrap();
+        let dsh_iso = dsh_worker(
+            &WorkerContext {
+                turn_id: 93,
+                codex_service_tier: None,
+                ..ctx
+            },
+            Some(&iso),
+        )
+        .unwrap();
         let claude_iso = claude_worker(
-            &WorkerContext { turn_id: 94, ..ctx },
+            &WorkerContext {
+                turn_id: 94,
+                codex_service_tier: None,
+                ..ctx
+            },
             Uuid::new_v4(),
             Some(&iso),
         )
@@ -2803,6 +2862,7 @@ fn worker_and_hub_homes_are_separate_and_sandbox_refuses_hub_home_writes() {
             token: "fixture-turn-key",
             model: None,
             reasoning_effort: None,
+            codex_service_tier: None,
             thread: None,
         };
         let iso = polyclave_adapters::MacosSeatbeltIsolation::detect(&state).unwrap();
@@ -2829,7 +2889,11 @@ for mode in ('w', 'r'):
                 Vendor::Agy,
                 "oauth_creds.json",
                 agy_acp_worker(
-                    &WorkerContext { turn_id: 95, ..ctx },
+                    &WorkerContext {
+                        turn_id: 95,
+                        codex_service_tier: None,
+                        ..ctx
+                    },
                     Path::new("polyclaved"),
                     Some(&iso),
                 )
@@ -2838,7 +2902,15 @@ for mode in ('w', 'r'):
             (
                 Vendor::Dsh,
                 ".credentials.yaml",
-                dsh_worker(&WorkerContext { turn_id: 96, ..ctx }, Some(&iso)).unwrap(),
+                dsh_worker(
+                    &WorkerContext {
+                        turn_id: 96,
+                        codex_service_tier: None,
+                        ..ctx
+                    },
+                    Some(&iso),
+                )
+                .unwrap(),
             ),
         ] {
             let profile = cmd.args[1].to_str().unwrap();

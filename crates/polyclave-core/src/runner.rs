@@ -844,6 +844,14 @@ impl TurnRunner {
             token,
             model: work.run.model.as_deref(),
             reasoning_effort: worker_effort(work.run.vendor, work.reasoning_effort),
+            codex_service_tier: if work.run.vendor == Vendor::Codex {
+                self.runs
+                    .store
+                    .codex_service_tier()
+                    .map_err(|_| polyclave_adapters::Error::Invalid)?
+            } else {
+                None
+            },
             thread: work.attempt.agent_thread_id.as_deref(),
         };
         let isolation = self.confinement.as_deref();

@@ -13,7 +13,7 @@ pub use claude::{
 };
 #[cfg(target_os = "macos")]
 pub use claude::{HostCheckSandboxPaths, MacosSeatbeltIsolation};
-pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
+pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex, CODEX_SERVICE_TIERS};
 pub use dsh::{
     dsh_args, dsh_args_with_patch, dsh_args_with_patches, dsh_final_completed,
     dsh_final_failure_text, dsh_model_override, dsh_split_provider_model, dsh_user_headless_patch,
@@ -161,6 +161,7 @@ pub struct WorkerContext<'a> {
     pub token: &'a str,
     pub model: Option<&'a str>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub codex_service_tier: Option<String>,
     pub thread: Option<&'a str>,
 }
 

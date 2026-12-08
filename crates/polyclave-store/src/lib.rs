@@ -84,6 +84,34 @@ impl From<rusqlite::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+impl Store {
+    pub fn codex_service_tier(&self) -> Result<Option<String>> {
+        self.read(|db| {
+            Ok(db.query_row(
+                "SELECT service_tier FROM host_codex_settings WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub fn set_codex_service_tier(&self, tier: Option<&str>) -> Result<()> {
+        if tier.is_some_and(|value| value != "priority") {
+            return Err(Error::Invalid(
+                "unsupported codex service tier; allowed: priority",
+            ));
+        }
+        let tier = tier.map(str::to_owned);
+        self.write(move |db| {
+            db.execute(
+                "UPDATE host_codex_settings SET service_tier=?1 WHERE singleton=1",
+                [tier],
+            )?;
+            Ok(())
+        })
+    }
+}
+
 pub fn now(db: &Connection) -> Result<String> {
     Ok(
         db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| {

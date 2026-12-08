@@ -340,6 +340,7 @@ fn the_acp_worker_command_runs_the_bridge_without_a_token_on_disk_or_argv() {
         token: "fixture-turn-key",
         model: Some("gemini-4-hydrogen-medium"),
         reasoning_effort: None,
+        codex_service_tier: None,
         thread: Some("thread-1"),
     };
     let bridge = dir.path().join("polyclaved");

@@ -122,6 +122,10 @@ pub(super) async fn mcp(
 pub fn router(hub: Hub) -> Router {
     Router::new()
         .route(
+            "/settings/codex-service-tier",
+            axum::routing::get(codex_service_tier).put(save_codex_service_tier),
+        )
+        .route(
             "/settings/role-presets",
             axum::routing::get(role_presets).put(save_role_preset),
         )
@@ -224,6 +228,40 @@ pub fn router(hub: Hub) -> Router {
         .route("/community/opt-in", post(community_opt_in))
         .route("/community/submit", post(community_submit))
         .with_state(hub)
+}
+
+#[derive(Deserialize)]
+struct CodexServiceTierBody {
+    codex_service_tier: Option<String>,
+}
+
+async fn codex_service_tier(State(hub): State<Hub>) -> Reply {
+    let tier =
+        run_blocking(move || hub.store.codex_service_tier().map_err(HttpError::from)).await?;
+    Ok(Json(json!({"codex_service_tier": tier})))
+}
+
+async fn save_codex_service_tier(
+    State(hub): State<Hub>,
+    Json(body): Json<CodexServiceTierBody>,
+) -> Reply {
+    if body
+        .codex_service_tier
+        .as_deref()
+        .is_some_and(|tier| !polyclave_adapters::CODEX_SERVICE_TIERS.contains(&tier))
+    {
+        return Err(HttpError::from(polyclave_store::Error::Invalid(
+            "unsupported codex service tier; allowed: priority",
+        )));
+    }
+    let tier = body.codex_service_tier;
+    run_blocking(move || {
+        hub.store
+            .set_codex_service_tier(tier.as_deref())
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn role_presets(State(hub): State<Hub>) -> Reply {

@@ -7,13 +7,16 @@ use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::Value;
 use std::{ffi::OsString, path::PathBuf};
 
+// No complete CLI tier list could be verified offline; keep the permitted set narrow.
+pub const CODEX_SERVICE_TIERS: &[&str] = &["priority"];
+
 pub fn codex_args(
     roots: &[PathBuf],
     url: &str,
     model: Option<&str>,
     thread: Option<&str>,
 ) -> Result<Vec<OsString>, Error> {
-    codex_args_with_effort(roots, url, model, thread, None)
+    codex_args_with_effort(roots, url, model, thread, None, None)
 }
 
 pub fn codex_effort_args(effort: ReasoningEffort) -> [OsString; 2] {
@@ -33,6 +36,7 @@ fn codex_args_with_effort(
     model: Option<&str>,
     thread: Option<&str>,
     effort: Option<ReasoningEffort>,
+    service_tier: Option<&str>,
 ) -> Result<Vec<OsString>, Error> {
     let mut args = vec!["exec".into()];
     if thread.is_some() {
@@ -71,6 +75,12 @@ fn codex_args_with_effort(
         push_option(&mut args, "--model", model);
     }
     args.extend(effort.into_iter().flat_map(codex_effort_args));
+    if let Some(tier) = service_tier {
+        if !CODEX_SERVICE_TIERS.contains(&tier) {
+            return Err(Error::Invalid);
+        }
+        push_option(&mut args, "-c", format!("service_tier=\"{tier}\""));
+    }
     args.push("--".into());
     if let Some(thread) = thread {
         args.push(thread.into());
@@ -107,6 +117,7 @@ pub fn codex_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
             ctx.model,
             ctx.thread,
             ctx.reasoning_effort,
+            ctx.codex_service_tier.as_deref(),
         )?,
         env,
         cwd: paths[0].clone(),
@@ -131,5 +142,28 @@ pub fn parse_codex(line: &str) -> Option<AgentEvent> {
         "turn.completed" => Some(AgentEvent::Finished { success: true }),
         "turn.failed" => Some(AgentEvent::Finished { success: false }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    #[test]
+    fn optional_tier_is_an_exact_config_pair() {
+        for tier in [None, Some("priority")] {
+            let args = codex_args_with_effort(&[], "http://127.0.0.1/mcp", None, None, None, tier)
+                .unwrap();
+            let matches: Vec<_> = args
+                .windows(2)
+                .filter(|pair| pair[1].to_string_lossy().starts_with("service_tier="))
+                .collect();
+            if tier.is_some() {
+                assert_eq!(matches.len(), 1);
+                assert_eq!(matches[0], ["-c", "service_tier=\"priority\""]);
+            } else {
+                assert!(matches.is_empty());
+            }
+        }
     }
 }
