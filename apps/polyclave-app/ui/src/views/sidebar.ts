@@ -1,6 +1,6 @@
 import { t } from '../i18n.js';
 // Left navigation: Global Hub, Needs you and the collapsible project tree.
-import { S, hubSessions, visibleHubSessions, uniqueProjectLabels, runLabel, runTone, totalNeedsCount } from '../state/store.js';
+import { S, visibleHubSessions, uniqueProjectLabels, runLabel, runTone, totalNeedsCount } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { withFocusPreserved } from '../state/focus.js';
 import { byId, h } from './elements.js';
@@ -21,7 +21,7 @@ export function renderSidebar(act: Actions): void {
   byId('needs-you').setAttribute('aria-label', waitingTotal ? t('sidebar.needs', { count: waitingTotal }) : t('nav.needsYou'));
   byId('global-hub').setAttribute('aria-pressed', String(S.global));
   const running = S.runs.filter(r => r.status === 'running').length;
-  byId('global-meta').textContent = running ? t('sidebar.running', { count: running }) : hubSessions().length ? t('sidebar.allProjects') : '';
+  byId('global-meta').textContent = running ? t('sidebar.running', { count: running }) : visibleHubSessions().length ? t('sidebar.allProjects') : '';
 
   const tree = byId('projects');
   const projects = new Map<string, typeof S.sessions>();

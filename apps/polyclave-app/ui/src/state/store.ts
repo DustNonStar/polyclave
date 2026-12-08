@@ -83,6 +83,7 @@ export function uniqueProjectLabels(paths: string[]): Map<string, string> {
 }
 export const hiddenProject = (repo: string): boolean => S.hiddenProjects.includes(repo);
 export const visibleHubSessions = (): SessionDto[] => hubSessions().filter(s => !hiddenProject(s.repo_cwd));
+export const isSessionVisible = (id: string | null): boolean => Boolean(id && visibleHubSessions().some(s => s.id === id));
 export const sessionRuns = (id: string | null = S.selected): RunDto[] => S.runs.filter(r => (id ? r.hub_session_id === id : true));
 export const visibleRuns = (): RunDto[] => (S.global ? S.runs : sessionRuns());
 export const needsReview = (): RunDto[] => S.runs.filter(r =>

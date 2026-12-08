@@ -2,7 +2,7 @@
 import type { Api, HubMessage, SessionWithTurn } from '../api/client.js';
 import { t } from '../i18n.js';
 import type { JsonValue, RunDto } from '../generated/proto.js';
-import { S, hubSessions, runLabel, runTone, selectedSession, sessionRuns, vendorOf } from '../state/store.js';
+import { S, visibleHubSessions, runLabel, runTone, selectedSession, sessionRuns, vendorOf } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { withFocusPreserved } from '../state/focus.js';
 import { basename, button, byId, compact, growPrompt, h, richText, short } from './elements.js';
@@ -163,7 +163,7 @@ function overview(act: Actions): HTMLElement {
     h('h2', { text: t('chat.globalHub') }),
     h('p', { text: t('chat.overview') }));
   const grid = h('div', { class: 'overview' });
-  for (const s of hubSessions()) {
+  for (const s of visibleHubSessions()) {
     const runs = sessionRuns(s.id);
     grid.append(h('button', { type: 'button', class: 'card', onclick: () => act.selectSession(s.id), 'data-focus-key': 'ov-' + s.id },
       h('span', { class: 'card-title', text: s.name }),

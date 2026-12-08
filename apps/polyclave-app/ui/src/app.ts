@@ -3,8 +3,9 @@ import './motion/index.js';
 import { bootstrap, follow, reconnect, Unauthorized } from './api/sse.js';
 import type { Frame } from './api/sse.js';
 import { api as makeApi } from './api/client.js';
-import { S, attentionPrGates, awaitingCouncils, needsReview, selectedSession } from './state/store.js';
+import { S, attentionPrGates, awaitingCouncils, isSessionVisible, needsReview, selectedSession, visibleHubSessions } from './state/store.js';
 import type { Actions, Panel, Pane } from './state/store.js';
+import type { SessionDto } from './generated/proto.js';
 import { byId, growPrompt } from './views/elements.js';
 import { icon, setIcon } from './views/icons.js';
 import { loadCollapsed, renderSidebar } from './views/sidebar.js';
@@ -20,6 +21,56 @@ const stop = new AbortController();
 const root = byId('app');
 let reviewing = false;
 let noticeTimer = 0;
+let hiddenSeq = 0;
+let syncSeq = 0;
+
+const LAST_SELECTED_KEY = 'pc-selected';
+const recentVisible: string[] = [];
+try {
+  const saved = localStorage.getItem(LAST_SELECTED_KEY);
+  if (saved) recentVisible.push(saved);
+} catch { /* storage unavailable */ }
+
+function rememberVisibleSelection(id: string): void {
+  const idx = recentVisible.indexOf(id);
+  if (idx !== -1) recentVisible.splice(idx, 1);
+  recentVisible.unshift(id);
+  if (recentVisible.length > 16) recentVisible.length = 16;
+  try { localStorage.setItem(LAST_SELECTED_KEY, id); } catch { /* storage unavailable */ }
+}
+
+function pickVisibleSession(visible: SessionDto[]): SessionDto | undefined {
+  for (const id of recentVisible) {
+    const match = visible.find(s => s.id === id);
+    if (match) return match;
+  }
+  return visible.find(s => s.role === 'hub') ?? visible[0];
+}
+
+/** Ensure S.selected points to a visible Hub session, or fall back to Global Hub. */
+function ensureVisibleSelection(): boolean {
+  if (S.global) return false;
+  const visible = visibleHubSessions();
+  if (S.selected && visible.some(s => s.id === S.selected)) {
+    rememberVisibleSelection(S.selected);
+    return false;
+  }
+  const prev = S.selected;
+  const next = pickVisibleSession(visible);
+  S.messages = [];
+  S.memory = [];
+  S.activeRun = null;
+  S.fileText = null;
+  S.fileError = '';
+  if (next) {
+    S.selected = next.id;
+    rememberVisibleSelection(next.id);
+    return next.id !== prev;
+  }
+  S.selected = null;
+  S.global = true;
+  return false;
+}
 
 /* ---------- theme ---------- */
 function setTheme(light: boolean): void {
@@ -37,7 +88,9 @@ setTheme(storedTheme === 'light');
 /* ---------- actions shared with views ---------- */
 const act: Actions = {
   selectSession(id) {
+    if (!isSessionVisible(id)) return;
     S.global = false; S.selected = id; S.activeRun = null; S.fileText = null; S.fileError = ''; S.memFilter = 'all';
+    rememberVisibleSelection(id);
     act.setPane('chat');
     void loadSession().catch(act.problem);
   },
@@ -47,7 +100,12 @@ const act: Actions = {
   },
   openRun(id, focusPanel = false) {
     const run = S.runs.find(r => r.id === id);
-    if (run && run.hub_session_id !== S.selected) { S.selected = run.hub_session_id; S.global = false; void loadSession().catch(act.problem); }
+    if (run && run.hub_session_id !== S.selected && isSessionVisible(run.hub_session_id)) {
+      S.selected = run.hub_session_id;
+      S.global = false;
+      rememberVisibleSelection(run.hub_session_id);
+      void loadSession().catch(act.problem);
+    }
     S.activeRun = id; S.panel = 'Review';
     if (focusPanel) act.setPane('inspect');
     act.rerender();
@@ -76,9 +134,18 @@ const act: Actions = {
   },
   problem(e) { act.tell(e instanceof Error ? e.message : t('app.operationIncomplete')); },
   async hideProject(repo_cwd, hidden) {
+    const seq = ++hiddenSeq;
     try {
-      S.hiddenProjects = await api.setProjectHidden(repo_cwd, hidden);
-      act.rerender();
+      const next = await api.setProjectHidden(repo_cwd, hidden);
+      if (seq === hiddenSeq) {
+        hiddenSeq++;
+        S.hiddenProjects = next;
+        if (ensureVisibleSelection()) {
+          await loadSession();
+        } else {
+          act.rerender();
+        }
+      }
       act.tell(t(hidden ? 'settings.projectHidden' : 'settings.projectShown'), 'info');
     } catch (e) { act.problem(e); throw e; }
   },
@@ -87,16 +154,25 @@ const act: Actions = {
 
 /* ---------- data ---------- */
 async function loadSession(): Promise<void> {
-  if (!S.connection || !S.selected) { act.rerender(); return; }
+  if (!S.connection || S.global || !S.selected || !isSessionVisible(S.selected)) {
+    if (S.selected && !isSessionVisible(S.selected)) {
+      S.messages = [];
+      S.memory = [];
+    }
+    act.rerender();
+    return;
+  }
   const id = S.selected;
   const [messages, memory] = await Promise.all([api.messages(id), api.memory(id).catch(() => [])]);
-  if (S.selected !== id) return;
+  if (S.selected !== id || S.global || !isSessionVisible(id)) return;
   S.messages = messages; S.memory = memory;
   act.rerender();
 }
 
 async function sync(): Promise<void> {
   if (!S.connection) return;
+  const mySyncSeq = ++syncSeq;
+  const myHiddenSeq = hiddenSeq;
   const [sessions, runs, profiles, tickets, usage, councils, prGates, pause, devices, meshNodes, meshLimits, notificationChannels, evolutionSuggestions, localSkills, rolePresets, reviewPolicy, hiddenProjects] = await Promise.all([
     api.sessions(), api.runs(), api.profiles(), api.tickets().catch(() => S.tickets), api.usage().catch(() => S.usage),
     api.councils().catch(() => S.councils), api.prGates().catch(() => S.prGates), api.pauseState().catch(() => S.pause),
@@ -104,19 +180,25 @@ async function sync(): Promise<void> {
     api.evolutionSuggestions().catch(() => S.evolutionSuggestions), api.localSkills().catch(() => S.localSkills),
     api.rolePresets().catch(() => S.rolePresets), api.reviewPolicy().catch(() => S.reviewPolicy), api.hiddenProjects().catch(() => S.hiddenProjects),
   ]);
-  S.hiddenProjects = hiddenProjects;
+  if (mySyncSeq !== syncSeq) return;
+  if (myHiddenSeq === hiddenSeq) S.hiddenProjects = hiddenProjects;
   S.sessions = sessions; S.runs = runs; S.profiles = profiles; S.tickets = tickets; S.usage = usage;
   S.councils = councils; S.prGates = prGates; S.pause = pause;
   S.devices = devices; S.meshNodes = meshNodes; S.meshLimits = meshLimits; S.notificationChannels = notificationChannels;
   S.evolutionSuggestions = evolutionSuggestions; S.localSkills = localSkills;
   if (Array.isArray(rolePresets)) S.rolePresets = rolePresets;
   if (reviewPolicy && Array.isArray(reviewPolicy.blind_seats)) S.reviewPolicy = reviewPolicy;
-  if (!S.global && (!S.selected || !sessions.some(s => s.id === S.selected))) S.selected = sessions.find(s => s.role === 'hub')?.id ?? null;
-  if (S.selected) {
+  ensureVisibleSelection();
+  if (!S.global && S.selected && isSessionVisible(S.selected)) {
     const id = S.selected;
     const [messages, memory] = await Promise.all([api.messages(id), api.memory(id).catch(() => S.memory)]);
-    if (S.selected === id) { S.messages = messages; S.memory = memory; }
-  } else { S.messages = []; S.memory = []; }
+    if (mySyncSeq !== syncSeq) return;
+    if (S.selected === id && !S.global && isSessionVisible(id)) {
+      S.messages = messages; S.memory = memory;
+    }
+  } else {
+    S.messages = []; S.memory = [];
+  }
   act.rerender();
   const waiting = needsReview().some(r => S.global || r.hub_session_id === S.selected);
   if (waiting && !reviewing) document.dispatchEvent(new Event('pc-review'));
