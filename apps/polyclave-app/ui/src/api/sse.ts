@@ -68,6 +68,7 @@ export async function reconnect():Promise<Connection|null>{
 export async function request<T>(c:Connection,path:string,body?:unknown,method?: 'PUT'):Promise<T>{
   if(!path.startsWith('/api/') || !trustedOrigin(c.origin))throw Error('Untrusted local endpoint');
   const res=await fetch(c.origin+path,{
+    cache:'no-store',
     redirect:'error',
     headers:{Authorization:'Bearer '+c.bearer,...(body===undefined?{}:{'Content-Type':'application/json'})},
     method:method ?? (body===undefined?'GET':'POST'),body:body===undefined?undefined:JSON.stringify(body),
@@ -91,7 +92,7 @@ export async function follow(c:Connection,onFrame:(event:Frame)=>Promise<void>,s
     try{
       const headers:Record<string,string>={Authorization:'Bearer '+c.bearer,Accept:'text/event-stream'};
       if(cursor!==null)headers['Last-Event-ID']=cursor;
-      const res=await fetch(c.origin+'/api/events',{headers,signal,redirect:'error'});
+      const res=await fetch(c.origin+'/api/events',{cache:'no-store',headers,signal,redirect:'error'});
       if(res.status===401)throw new Unauthorized();
       if(!res.ok||!res.body||!res.headers.get('content-type')?.startsWith('text/event-stream'))throw Error('Event stream unavailable');
       if(reconnectAttempt){

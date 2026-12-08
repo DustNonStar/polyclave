@@ -630,8 +630,8 @@ async function review(api: Api, act: Actions): Promise<Node[]> {
       void api.resolve(r.id, d, text, d === 'accept' ? sha : null).then(async () => {
         confirmAccept = null;
         act.tell(d === 'accept' ? t('inspector.acceptedSha', { sha: short(sha) }) : d === 'fail' ? t('inspector.runMarkedFailed') : d === 'confirm_failed' ? t('inspector.runConfirmedFailed') : t('inspector.retryAllowed'), 'info');
-        await act.refresh();
         if (d !== 'accept' && text) rememberRule(api, act, text, { run_id: r.id });
+        await act.refresh();
       }).catch(act.problem);
     };
     const acts = h('div', { class: 'actions' });

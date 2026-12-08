@@ -94,13 +94,15 @@ function pushChange() {
   const frame = 'event: change\nid: ' + seq + '\ndata: ' + JSON.stringify({
     seq, topic: 'session', entity_id: 's1', payload: {}, created_at: time,
   }) + '\n\n';
-  for (const c of clients) c.write(frame);
+  for (const c of clients) {
+    if (!c.destroyed && !c.writableEnded) c.write(frame);
+  }
 }
 
 const server = createServer(async (req, res) => {
   const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
   const json = (body, status = 200) => {
-    res.writeHead(status, { 'content-type': 'application/json' });
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify(body));
   };
   if (path.startsWith('/api/')) {
@@ -111,7 +113,7 @@ const server = createServer(async (req, res) => {
       clients.add(res);
       sseConnectCount++;
       notifyWaiters();
-      req.on('close', () => clients.delete(res));
+      res.on('close', () => clients.delete(res));
       return;
     }
     let bodyText = '';
@@ -266,12 +268,14 @@ try {
   // Sync starvation regression: an older sync completing while a newer sync is still in flight must apply.
   holdNextRunsGets = 2;
   sessions[2].name = 'Hub Gamma One';
-  const held1 = waitFor(() => heldRunsResolves.length >= 1, 5000, 'held sync 1');
+  const syncBeforeHeld1 = syncCount;
+  const held1 = waitFor(() => heldRunsResolves.length >= 1 && syncCount >= syncBeforeHeld1 + 1, 5000, 'held sync 1');
   pushChange();
   await held1;
 
   sessions[2].name = 'Hub Gamma Two';
-  const held2 = waitFor(() => heldRunsResolves.length >= 2, 5000, 'held sync 2');
+  const syncBeforeHeld2 = syncCount;
+  const held2 = waitFor(() => heldRunsResolves.length >= 2 && syncCount >= syncBeforeHeld2 + 1, 5000, 'held sync 2');
   pushChange();
   await held2;
 
@@ -309,7 +313,8 @@ try {
   // (d) "Show" puts /work/alpha back even if an older in-flight sync returns stale hidden list,
   //     and it remains in the sidebar across the next two syncs.
   holdNextHiddenGet = true;
-  const enteredHeldHidden = waitFor(() => Boolean(heldHiddenResolve), 5000, 'held hidden-projects GET');
+  const syncBeforeHeldHidden = syncCount;
+  const enteredHeldHidden = waitFor(() => Boolean(heldHiddenResolve) && syncCount >= syncBeforeHeldHidden + 1, 5000, 'held hidden-projects GET');
   pushChange();
   await enteredHeldHidden;
 

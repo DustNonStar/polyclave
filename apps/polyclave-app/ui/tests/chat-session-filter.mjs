@@ -104,13 +104,15 @@ function waitFor(pred, ms, label) {
 }
 
 function pushSse(chunk) {
-  for (const c of clients) c.write(chunk);
+  for (const c of clients) {
+    if (!c.destroyed && !c.writableEnded) c.write(chunk);
+  }
 }
 
 const server = createServer(async (req, res) => {
   const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
   const json = (body, status = 200) => {
-    res.writeHead(status, { 'content-type': 'application/json' });
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify(body));
   };
   if (path.startsWith('/api/')) {
@@ -121,7 +123,7 @@ const server = createServer(async (req, res) => {
       clients.add(res);
       sseConnectCount++;
       notifyWaiters();
-      req.on('close', () => clients.delete(res));
+      res.on('close', () => clients.delete(res));
       return;
     }
     for await (const _ of req) { /* drain */ }

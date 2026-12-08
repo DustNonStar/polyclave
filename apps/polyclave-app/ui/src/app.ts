@@ -204,7 +204,6 @@ async function sync(): Promise<void> {
   if (reviewPolicy && Array.isArray(reviewPolicy.blind_seats)) S.reviewPolicy = reviewPolicy;
   ensureVisibleSelection();
   if (!S.global && S.selected && isSessionVisible(S.selected)) {
-    renderSidebar(act); renderStatus();
     const id = S.selected;
     const [messages, memory] = await Promise.all([api.messages(id), api.memory(id).catch(() => S.memory)]);
     if (mySyncSeq <= appliedMsgSeq) return;
