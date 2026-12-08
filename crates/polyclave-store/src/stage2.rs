@@ -2813,6 +2813,22 @@ mod tests {
     }
 
     #[test]
+    fn startup_warmup_caches_definitive_results_and_retries_transient_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (first, expected_calls) in [(Some(true), 1), (None, 2)] {
+            let cache = CachedSandboxProbe::new();
+            let calls = AtomicUsize::new(0);
+            let probe = || match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => first,
+                _ => Some(true),
+            };
+            assert_eq!(cache.get_or_probe(probe), first.unwrap_or(false));
+            assert!(cache.get_or_probe(probe));
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        }
+    }
+
+    #[test]
     fn transient_sandbox_probe_failure_is_not_cached_while_definitive_results_are() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 

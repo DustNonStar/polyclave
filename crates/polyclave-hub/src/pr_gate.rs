@@ -4968,10 +4968,15 @@ async fn execute_job_branch_gate(
         return Ok(waiting);
     }
 
-    let sandbox_available = deps.check_runner.as_deref().map_or_else(
-        host_check_sandbox_available,
-        HostCheckRunner::sandbox_available,
-    );
+    let check_runner = deps.check_runner.clone();
+    let sandbox_available = tokio::task::spawn_blocking(move || {
+        check_runner.as_deref().map_or_else(
+            host_check_sandbox_available,
+            HostCheckRunner::sandbox_available,
+        )
+    })
+    .await
+    .unwrap_or(false);
     if !sandbox_available {
         gate = deps
             .store
