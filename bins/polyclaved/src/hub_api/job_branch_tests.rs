@@ -1,5 +1,28 @@
 use super::*;
 
+#[tokio::test]
+async fn codex_tier_host_route_validates_and_clears() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let path = "/api/settings/codex-service-tier";
+    for (tier, status, expected) in [
+        (json!("unknown"), StatusCode::BAD_REQUEST, json!(null)),
+        (json!("priority"), StatusCode::OK, json!("priority")),
+        (json!(null), StatusCode::OK, json!(null)),
+    ] {
+        let mut request = authed_post(path, json!({"codex_service_tier": tier}));
+        *request.method_mut() = axum::http::Method::PUT;
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        let response = app.clone().oneshot(authed_get(path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["codex_service_tier"], expected);
+    }
+}
+
 #[test]
 fn codex_tier_is_hidden_from_all_tool_schemas() {
     for schema in [

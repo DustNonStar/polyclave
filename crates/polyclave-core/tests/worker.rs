@@ -57,6 +57,56 @@ use std::{
 
 #[cfg(unix)]
 #[tokio::test]
+async fn invalid_stored_tier_does_not_block_worker_spawn() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture().await;
+    let fake = f._temp.path().join("capture-codex");
+    let output = f._temp.path().join("argv");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+            output.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.manager
+        .store
+        .write(|db| {
+            db.execute(
+                "UPDATE host_codex_settings SET service_tier = ?1 WHERE singleton = 1",
+                ["unknown"],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let runner = TurnRunner::new(
+        f.manager.clone(),
+        &f._temp.path().join("state"),
+        "tier-test".into(),
+        RunnerConfig {
+            supervisor: std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: fake,
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (admitted, _) = f.manager.accept(f.request.clone()).unwrap();
+    let job = runner
+        .schedule(&admitted.id, TurnMode::Start, "test".into())
+        .unwrap();
+    let _ = finished(job).await;
+    assert!(!std::fs::read_to_string(output)
+        .unwrap()
+        .contains("service_tier="));
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn codex_tier_is_read_for_each_real_worker_spawn() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture().await;

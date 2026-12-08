@@ -3,12 +3,11 @@ use crate::{
     WorkerContext,
 };
 use polyclave_os::{create_private_dir, resolve_cli_binary};
-use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
+use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor, CODEX_SERVICE_TIERS};
 use serde_json::Value;
 use std::{ffi::OsString, path::PathBuf};
 
-// No complete CLI tier list could be verified offline; keep the permitted set narrow.
-pub const CODEX_SERVICE_TIERS: &[&str] = &["priority"];
+// Source: user codex config, 2026-12-08.
 
 pub fn codex_args(
     roots: &[PathBuf],

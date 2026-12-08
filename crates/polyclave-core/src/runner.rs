@@ -845,10 +845,7 @@ impl TurnRunner {
             model: work.run.model.as_deref(),
             reasoning_effort: worker_effort(work.run.vendor, work.reasoning_effort),
             codex_service_tier: if work.run.vendor == Vendor::Codex {
-                self.runs
-                    .store
-                    .codex_service_tier()
-                    .map_err(|_| polyclave_adapters::Error::Invalid)?
+                usable_codex_service_tier(self.runs.store.codex_service_tier())
             } else {
                 None
             },
@@ -1158,9 +1155,34 @@ fn worker_instructions(work: &RunWork, prompt: &str) -> String {
     )
 }
 
+fn usable_codex_service_tier(result: polyclave_store::Result<Option<String>>) -> Option<String> {
+    match result {
+        Ok(Some(tier)) if polyclave_proto::CODEX_SERVICE_TIERS.contains(&tier.as_str()) => {
+            Some(tier)
+        }
+        Ok(Some(_)) => {
+            eprintln!("warning: invalid stored codex service tier ignored");
+            None
+        }
+        Err(_) => {
+            eprintln!("warning: codex service tier could not be read; ignored");
+            None
+        }
+        Ok(None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{redact_stderr_tail, reported_worker_error};
+
+    #[test]
+    fn unavailable_codex_tier_is_ignored() {
+        assert_eq!(
+            super::usable_codex_service_tier(Err(polyclave_store::Error::Closed)),
+            None
+        );
+    }
 
     #[test]
     fn worker_reasoning_effort_defaults_to_medium_for_supported_vendors() {

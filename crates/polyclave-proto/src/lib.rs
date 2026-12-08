@@ -10,6 +10,9 @@ pub use error::ApiError;
 pub use events::*;
 pub use model_vendor::{is_heterogeneous, model_vendor, ModelVendor};
 
+/// Supported host-configured Codex service tiers.
+pub const CODEX_SERVICE_TIERS: &[&str] = &["priority"];
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -96,10 +96,11 @@ impl Store {
     }
 
     pub fn set_codex_service_tier(&self, tier: Option<&str>) -> Result<()> {
-        if tier.is_some_and(|value| value != "priority") {
-            return Err(Error::Invalid(
-                "unsupported codex service tier; allowed: priority",
-            ));
+        if tier.is_some_and(|value| !polyclave_proto::CODEX_SERVICE_TIERS.contains(&value)) {
+            return Err(Error::InvalidDetail(format!(
+                "unsupported codex service tier; allowed: {}",
+                polyclave_proto::CODEX_SERVICE_TIERS.join(", ")
+            )));
         }
         let tier = tier.map(str::to_owned);
         self.write(move |db| {

@@ -248,10 +248,13 @@ async fn save_codex_service_tier(
     if body
         .codex_service_tier
         .as_deref()
-        .is_some_and(|tier| !polyclave_adapters::CODEX_SERVICE_TIERS.contains(&tier))
+        .is_some_and(|tier| !polyclave_proto::CODEX_SERVICE_TIERS.contains(&tier))
     {
-        return Err(HttpError::from(polyclave_store::Error::Invalid(
-            "unsupported codex service tier; allowed: priority",
+        return Err(HttpError::from(polyclave_store::Error::InvalidDetail(
+            format!(
+                "unsupported codex service tier; allowed: {}",
+                polyclave_proto::CODEX_SERVICE_TIERS.join(", ")
+            ),
         )));
     }
     let tier = body.codex_service_tier;
