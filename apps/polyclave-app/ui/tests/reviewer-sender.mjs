@@ -48,7 +48,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const origin = 'http://127.0.0.1:' + server.address().port;
-const browser = await chromium.launch(process.env.POLYCLAVE_CHROMIUM ? { executablePath: process.env.POLYCLAVE_CHROMIUM } : {});
+const browser = await chromium.launch(process.env.POLYCLAVE_CHROMIUM ? { executablePath: process.env.POLYCLAVE_CHROMIUM } : process.env.POLYCLAVE_BROWSER_CHANNEL === 'chrome' ? { channel: 'chrome' } : {});
 try {
   for (const [width, height] of [[1440, 900], [375, 812]]) {
     messages.splice(2); received.length = 0;

@@ -158,7 +158,7 @@ const server = createServer(async (req, res) => {
 
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const origin = 'http://127.0.0.1:' + server.address().port;
-const browser = await chromium.launch(process.env.POLYCLAVE_CHROMIUM ? { executablePath: process.env.POLYCLAVE_CHROMIUM } : {});
+const browser = await chromium.launch(process.env.POLYCLAVE_CHROMIUM ? { executablePath: process.env.POLYCLAVE_CHROMIUM } : process.env.POLYCLAVE_BROWSER_CHANNEL === 'chrome' ? { channel: 'chrome' } : {});
 try {
   const context = await browser.newContext({ viewport: { width: 375, height: 812 } });
   await context.addInitScript(() => { sessionStorage.setItem('pc-session', 'f'.repeat(32)); localStorage.setItem('pc-lang', 'en'); });
@@ -195,6 +195,21 @@ try {
   assert.equal(await bodies.locator('script,img,iframe,object,embed,svg').count(), 0);
   assert.deepEqual(await bodies.evaluateAll(els => els.flatMap(el => [el, ...el.querySelectorAll('*')].flatMap(node => [...node.attributes].filter(attr => attr.name.startsWith('on')).map(attr => attr.name)))), []);
   for (const literal of ['<script>alert(1)</script>', '<img src=x onerror=alert(1)>', '<a href=javascript:alert(1)>', '<iframe>', '<object>', '<embed>', '<svg>', '[x](javascript:alert(1))', '[x](data:text/html,evil)', '[x](vbscript:bad)', '[x](file:///tmp/bad)', '[x](/relative)', '[x](//example.com)', '<b>']) assert.ok((await body.textContent()).includes(literal), literal);
+  const unsafeMarkdown = ['[x](JavaScript:alert(1))', '[x](&#106;avascript:alert(1))', '[x]( javascript:alert(1))', '[x](//evil.example/x)', '![alt](https://example.com/a.png)'];
+  for (const literal of unsafeMarkdown) {
+    const result = await page.evaluate(async input => {
+      const { richText } = await import('/assets/views/elements.js');
+      const container = document.createElement('div');
+      container.append(richText(input));
+      document.body.append(container);
+      const output = { text: container.textContent, images: container.querySelectorAll('img').length, unsafeLinks: [...container.querySelectorAll('a')].filter(link => !['http:', 'https:'].includes(new URL(link.href).protocol)).length };
+      container.remove();
+      return output;
+    }, literal);
+    assert.equal(result.text, literal);
+    assert.equal(result.images, 0);
+    assert.equal(result.unsafeLinks, 0);
+  }
   assert.equal(dialogs, 0);
   assert.equal(external, 0);
   assert.deepEqual(unexpectedPaths, []);
@@ -205,6 +220,20 @@ try {
     return performance.now() - start;
   });
   assert.ok(duration < 1000, `render took ${duration}ms`);
+  const adversarialDurations = await page.evaluate(async () => {
+    const { richText } = await import('/assets/views/elements.js');
+    const mixedLine = '# heading\n- list *emphasis*\n| head | value |\n| --- | --- |\n| cell | [link](https://example.com) |\n`code` **bold**\n';
+    const inputs = [
+      '*'.repeat(100 * 1024) + '['.repeat(100 * 1024),
+      mixedLine.repeat(Math.ceil(200 * 1024 / mixedLine.length)).slice(0, 200 * 1024),
+    ];
+    return inputs.map(input => {
+      const start = performance.now();
+      richText(input);
+      return performance.now() - start;
+    });
+  });
+  for (const [index, elapsed] of adversarialDurations.entries()) assert.ok(elapsed < 1000, `adversarial render ${index} took ${elapsed}ms`);
   const overflow = await page.locator('main.conversation').evaluate(root => [root, ...root.querySelectorAll('*')].filter(el => el.clientWidth > 0 && el.scrollWidth > el.clientWidth && getComputedStyle(el).overflowX === 'visible').map(el => el.tagName + '.' + el.className));
   assert.deepEqual(overflow, []);
   await body.locator('strong .run-tag').click();
