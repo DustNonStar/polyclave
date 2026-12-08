@@ -635,10 +635,12 @@ struct Input {
     text: String,
     #[serde(default)]
     basis_only: bool,
+    metadata: Option<Value>,
 }
 async fn enqueue(
     State(hub): State<Hub>,
     Path(id): Path<String>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
     Json(input): Json<Input>,
 ) -> Reply {
     if hub.is_closed() {
@@ -647,6 +649,25 @@ async fn enqueue(
             "unavailable",
             "Hub is shutting down",
         ));
+    }
+    if let Some(metadata) = &input.metadata {
+        if metadata.as_object().is_none_or(|m| {
+            m.len() != 1 || m.get("sender").and_then(Value::as_str) != Some("reviewer")
+        }) || input.basis_only
+        {
+            return Err(HttpError(
+                StatusCode::BAD_REQUEST,
+                "invalid_sender",
+                "Only reviewer sender metadata is accepted for queued messages",
+            ));
+        }
+        if device.is_some() {
+            return Err(HttpError(
+                StatusCode::FORBIDDEN,
+                "reviewer_local_only",
+                "Merge reviewer messages require the local token",
+            ));
+        }
     }
     let store = hub.store.clone();
     let session = id.clone();
@@ -658,7 +679,7 @@ async fn enqueue(
                 .map_err(HttpError::from)
         } else {
             store
-                .hub_enqueue(&session, &input.request_id, &input.text)
+                .hub_enqueue_with_metadata(&session, &input.request_id, &input.text, input.metadata)
                 .map_err(HttpError::from)
         }
     })

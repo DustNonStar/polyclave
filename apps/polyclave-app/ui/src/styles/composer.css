@@ -1,4 +1,6 @@
 /* Prism composer, pet dock, context vial and send/stop controls. */
+.reviewer-toggle { margin: 0 10px; max-width: calc(100% - 20px); }
+.reviewer-toggle[aria-pressed="true"] { color: var(--blue); border-color: var(--blue); }
 .compose-area { width: min(100%, 812px); margin: 0 auto; padding: 0 24px 16px; position: relative; }
 .notice {
   position: fixed; bottom: calc(var(--statusbar) + 12px); left: 50%; transform: translateX(-50%); z-index: 40;

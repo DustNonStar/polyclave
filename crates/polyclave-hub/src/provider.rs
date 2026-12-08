@@ -164,7 +164,19 @@ pub fn is_host_observation(message: &polyclave_store::HubMessage) -> bool {
 /// The text this message contributes to the prompt. A host observation is
 /// prefixed; the person's own words are left exactly as written.
 pub fn prompt_text(message: &polyclave_store::HubMessage) -> String {
-    if is_host_observation(message) {
+    if message.source == "user"
+        && message
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("sender"))
+            .and_then(|v| v.as_str())
+            == Some("reviewer")
+    {
+        format!(
+            "[Message from the merge reviewer, relayed by the user]\n{}",
+            message.text
+        )
+    } else if is_host_observation(message) {
         format!("{HOST_OBSERVATION_PREFIX}{}", message.text)
     } else {
         message.text.clone()
@@ -211,6 +223,20 @@ mod tests {
     use super::*;
     use polyclave_store::HubMessage;
     use serde_json::json;
+
+    #[test]
+    fn reviewer_sender_is_labelled_in_prompt() {
+        let reviewer = message("user", "review text", Some(json!({"sender":"reviewer"})));
+        assert_eq!(
+            prompt_text(&reviewer),
+            "[Message from the merge reviewer, relayed by the user]\nreview text"
+        );
+        assert_eq!(prompt_text(&message("user", "normal", None)), "normal");
+        assert_eq!(
+            prompt_text(&message("user", "other", Some(json!({"sender":"other"})))),
+            "other"
+        );
+    }
 
     fn message(source: &str, text: &str, metadata: Option<serde_json::Value>) -> HubMessage {
         HubMessage {

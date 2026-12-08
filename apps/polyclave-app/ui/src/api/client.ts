@@ -63,7 +63,7 @@ export function api(connection: () => Connection | null) {
     profiles: () => call<Profile[]>('/api/profiles'),
     switchProfile: (id: string, profile_id: string, model: string) => call<{ updated: boolean }>(s(id) + '/profile', { profile_id, model }),
     messages: (id: string) => call<HubMessage[]>(s(id) + '/messages'),
-    send: (id: string, text: string) => call<HubMessage>(s(id) + '/messages', { request_id: crypto.randomUUID(), text }),
+    send: (id: string, text: string, reviewer = false) => call<HubMessage>(s(id) + '/messages', { request_id: crypto.randomUUID(), text, ...(reviewer ? { metadata: { sender: 'reviewer' } } : {}) }),
     withdrawMessage: (id: string, messageId: number) =>
       call<{ text: string }>(s(id) + '/messages/' + enc(String(messageId)) + '/withdraw', {}),
     cancelTurn: (id: string) => call<{ accepted: boolean }>(s(id) + '/cancel', {}),

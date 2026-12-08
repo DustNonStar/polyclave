@@ -174,17 +174,23 @@ function messageText(text: string, act: Actions): DocumentFragment {
   return fragment;
 }
 
+function isReviewer(m: HubMessage): boolean {
+  const metadata = m.metadata;
+  return m.source === 'user' && !!metadata && typeof metadata === 'object' && !Array.isArray(metadata) && metadata.sender === 'reviewer';
+}
+
 function messageNode(api: Api, act: Actions, m: HubMessage): HTMLElement {
   const key = 'm' + m.id;
   const enter = !rendered.has(key);
   rendered.add(key);
-  const cls = 'msg msg--' + m.source + (enter ? ' enter' : '');
+  const reviewer = isReviewer(m);
+  const cls = 'msg msg--' + m.source + (reviewer ? ' msg--reviewer' : '') + (enter ? ' enter' : '');
   if (m.source === 'user') {
     const tools = h('div', { class: 'msg-tools' },
       button([icon('memory', 'ic--sm'), t('conversation.rememberRule')], () => rememberRule(api, act, m.text, { message_id: m.id }), undefined, { 'data-focus-key': 'remember-' + m.id }),
       button([icon('ticket', 'ic--sm'), t('conversation.createTicket')], () => createTicket(api, act, m.id, m.text), undefined, { 'data-focus-key': 'ticket-' + m.id }));
     return h('article', { class: cls, 'data-kind': 'user' },
-      h('header', { class: 'msg-head' }, m.queued ? h('span', { class: 'queued', text: t('conversation.queued') }) : null, h('span', { class: 'msg-who', text: t('conversation.you') })),
+      h('header', { class: 'msg-head' }, m.queued ? h('span', { class: 'queued', text: t('conversation.queued') }) : null, h('span', { class: 'msg-who', text: t(reviewer ? 'conversation.mergeReviewer' : 'conversation.you') })),
       h('div', { class: 'msg-bubble msg-body' }, messageText(m.text, act)), tools);
   }
   if (m.source === 'host') {
@@ -300,8 +306,9 @@ export function renderChat(api: Api, act: Actions): void {
     byId('queued-count').textContent = String(queued.length);
     updateQueuedTurnAge(s.id);
     byId('queued-list').replaceChildren(...queued.map((m, idx) => {
-      const sender = t('conversation.you');
-      return h('li', { class: 'queued-item' },
+      const reviewer = isReviewer(m);
+      const sender = t(reviewer ? 'conversation.mergeReviewer' : 'conversation.you');
+      return h('li', { class: 'queued-item' + (reviewer ? ' queued-item--reviewer' : '') },
         h('div', { class: 'queued-body' },
           h('div', { class: 'queued-meta' },
             h('span', { class: 'queued-sender', text: sender }),

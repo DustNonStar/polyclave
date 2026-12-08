@@ -175,6 +175,9 @@ try {
   const body = history.locator('[data-kind="user"] .msg-body');
   await body.waitFor();
   for (const selector of ['h1', 'strong', 'em', 'code', 'pre code', 'ul li', 'ol li', 'blockquote', 'table th', 'table td', 'a']) assert.ok(await body.locator(selector).count(), selector);
+  for (const selector of ['ul li', 'ol li']) {
+    assert.notEqual(await body.locator(selector).first().evaluate(el => getComputedStyle(el).listStyleType), 'none', selector + ' marker');
+  }
   const link = body.locator('a');
   assert.equal(await link.count(), 1);
   assert.equal(await link.getAttribute('href'), 'https://example.com');

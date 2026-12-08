@@ -166,4 +166,9 @@
 .msg-body th, .msg-body td { border: 1px solid var(--line-soft); padding: 4px 8px; }
 .msg-body blockquote { border-left: 3px solid var(--line); margin: 0; padding-left: 10px; color: var(--mute); }
 .msg-body ul, .msg-body ol { padding-left: 24px; }
+.msg-body ul { list-style-type: disc; }
+.msg-body ol { list-style-type: decimal; }
+.msg--reviewer .msg-bubble { border-color: var(--blue); }
+.msg--reviewer .msg-who { color: var(--blue); }
+.queued-item--reviewer .queued-sender { color: var(--blue); }
 .msg-body a { color: var(--blue); }

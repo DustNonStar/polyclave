@@ -131,6 +131,16 @@ impl Store {
         self.enqueue_hub_message("user", None, session, intent, text, true)
     }
 
+    pub fn hub_enqueue_with_metadata(
+        &self,
+        session: &str,
+        intent: &str,
+        text: &str,
+        metadata: Option<Value>,
+    ) -> Result<HubMessage> {
+        self.enqueue_hub_message("user", metadata, session, intent, text, true)
+    }
+
     /// Records a user-authored basis message for a Ticket without queuing it
     /// for Hub execution, so creating a Ticket never interrupts or starts a Hub turn.
     pub fn hub_record_basis(&self, session: &str, intent: &str, text: &str) -> Result<HubMessage> {

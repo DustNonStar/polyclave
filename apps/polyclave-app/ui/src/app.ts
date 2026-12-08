@@ -319,6 +319,15 @@ byId('auto').addEventListener('click', () => {
 });
 
 const prompt = byId<HTMLTextAreaElement>('prompt');
+const reviewerToggle = document.createElement('button');
+reviewerToggle.type = 'button';
+reviewerToggle.id = 'reviewer-toggle';
+reviewerToggle.className = 'pill reviewer-toggle';
+reviewerToggle.dataset.i18n = 'composer.sendAsReviewer';
+reviewerToggle.textContent = t('composer.sendAsReviewer');
+reviewerToggle.setAttribute('aria-pressed', 'false');
+reviewerToggle.addEventListener('click', () => reviewerToggle.setAttribute('aria-pressed', String(reviewerToggle.getAttribute('aria-pressed') !== 'true')));
+prompt.after(reviewerToggle);
 const grow = growPrompt;
 prompt.addEventListener('input', grow);
 prompt.addEventListener('keydown', e => {
@@ -330,7 +339,9 @@ byId('compose').addEventListener('submit', e => {
   const s = selectedSession();
   if (!text || !s || S.global) return;
   if (!S.connection) { act.tell(t('connection.connectFirst')); return; }
-  void api.send(s.id, text).then(() => {
+  const reviewer = reviewerToggle.getAttribute('aria-pressed') === 'true';
+  reviewerToggle.setAttribute('aria-pressed', 'false');
+  void api.send(s.id, text, reviewer).then(() => {
     if (prompt.value.trim() === text) { prompt.value = ''; grow(); }
     if (!S.live.has(s.id)) { S.live.set(s.id, { text: '', reasoning: '' }); renderLive(); }
     document.dispatchEvent(new Event('pc-start'));
