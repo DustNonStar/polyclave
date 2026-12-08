@@ -8398,3 +8398,131 @@ async fn skipped_checks_carry_skipped_flag_and_stay_distinct_on_resume() {
     assert_eq!(resumed.host_checks.len(), 2);
     assert!(resumed.host_checks.iter().all(|c| c.passed && !c.skipped));
 }
+
+#[tokio::test]
+async fn detect_sandbox_denial_ignores_ordinary_permission_errors_and_labels_sandbox_signals() {
+    // Unit checks on detect_sandbox_denial.
+    assert_eq!(
+        detect_sandbox_denial(
+            1,
+            "FAIL src/auth.test.ts: permission denied while calling usePermission"
+        ),
+        None
+    );
+    assert_eq!(
+        detect_sandbox_denial(1, "Error: EACCES: permission denied, open 'dist/bundle.js'"),
+        None
+    );
+    assert_eq!(
+        detect_sandbox_denial(
+            1,
+            "thread 'main' panicked at EPERM: Operation not permitted"
+        ),
+        None
+    );
+    assert_eq!(
+        detect_sandbox_denial(71, "ordinary test failure exiting 71"),
+        None
+    );
+
+    assert_eq!(
+        detect_sandbox_denial(71, "sandbox-exec: sandbox_apply: Operation not permitted"),
+        Some("sandbox-exec denied")
+    );
+    assert_eq!(
+        detect_sandbox_denial(71, "sandboxed check exited with status 71"),
+        Some("sandbox-exec denied")
+    );
+    assert_eq!(
+        detect_sandbox_denial(
+            1,
+            "Traceback (most recent call last):\n  File \"<string>\", line 1\n    sock.connect(sa)\nPermissionError: [Errno 1] Operation not permitted"
+        ),
+        Some("Operation not permitted")
+    );
+    assert_eq!(
+        detect_sandbox_denial(
+            1,
+            "cat: /tmp/fake-home/.ssh/id_fixture: Operation not permitted"
+        ),
+        Some("Operation not permitted")
+    );
+
+    // Real-path check through execute_admitted_pr_gate: ordinary check failure containing
+    // "permission denied" and "usePermission" is reported as an ordinary failure naming the command.
+    struct FailingPermissionOutputRunner;
+    impl HostCheckRunner for FailingPermissionOutputRunner {
+        fn commands_for_range(&self, _touched_files: &[String]) -> Vec<HostCheckCommand> {
+            vec![HostCheckCommand {
+                program: "npm".into(),
+                args: vec!["run".into(), "typecheck".into()],
+                workdir_rel: Some("apps/polyclave-app/ui".into()),
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            }]
+        }
+        fn sandbox_available(&self) -> bool {
+            true
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            let command = cmd.display_command();
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 1,
+                    output: "test failed: permission denied in usePermission hook".into(),
+                    passed: false,
+                })
+            })
+        }
+    }
+
+    let fix = setup_job_branch_scratch("lead/perm-ordinary");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(Arc::new(FailingPermissionOutputRunner)),
+    };
+    let req = job_branch_request(
+        &fix,
+        "lead/perm-ordinary",
+        &fix.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+
+    assert_eq!(gate.status, PrGateStatus::AwaitingChecks);
+    assert_eq!(
+        gate.status_detail.as_deref(),
+        Some("host check failed: apps/polyclave-app/ui: npm run typecheck")
+    );
+    assert!(!gate
+        .status_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("sandbox denied"));
+    assert_eq!(gate.host_checks.len(), 1);
+    assert!(!gate.host_checks[0].passed);
+    assert!(!gate.host_checks[0].skipped);
+}

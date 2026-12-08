@@ -1250,16 +1250,43 @@ fn app_bundle_root(path: &Path) -> &Path {
     path
 }
 
-fn detect_sandbox_denial(output: &str) -> Option<&'static str> {
+fn detect_sandbox_denial(exit_status: i32, output: &str) -> Option<&'static str> {
     let lower = output.to_ascii_lowercase();
-    if lower.contains("sandbox-exec:") || lower.contains("sandbox_apply") {
+    if lower.contains("sandbox-exec:")
+        || lower.contains("sandbox_apply")
+        || (lower.contains("sandbox:") && lower.contains("deny("))
+    {
         return Some("sandbox-exec denied");
     }
-    if lower.contains("operation not permitted") || lower.contains("eperm") {
+    if matches!(exit_status, 65 | 71)
+        && (output.trim().is_empty() || lower.starts_with("sandboxed check exited with status "))
+    {
+        return Some("sandbox-exec denied");
+    }
+    if lower.contains("operation not permitted")
+        && (lower.contains("sock.connect")
+            || lower.contains("socket.create_connection")
+            || (lower.contains("[errno 1] operation not permitted") && lower.contains("socket")))
+    {
         return Some("Operation not permitted");
     }
-    if lower.contains("permission denied") || lower.contains("eacces") {
-        return Some("Permission denied");
+    const DENIED_CREDENTIAL_PATHS: &[&str] = &[
+        "/.ssh/",
+        "/.config/gh/",
+        "/.netrc",
+        "/.git-credentials",
+        "/library/keychains/",
+        "/.aws/",
+        "/.gnupg/",
+    ];
+    if output.lines().any(|line| {
+        let line_lower = line.to_ascii_lowercase();
+        line_lower.contains(": operation not permitted")
+            && DENIED_CREDENTIAL_PATHS
+                .iter()
+                .any(|seg| line_lower.contains(seg))
+    }) {
+        return Some("Operation not permitted");
     }
     None
 }
@@ -4987,7 +5014,7 @@ async fn execute_job_branch_gate(
 
     if let Some(failed) = check_failure {
         let missing_browser = failed.output.starts_with("browser not installed");
-        let sandbox_denial = detect_sandbox_denial(&failed.output);
+        let sandbox_denial = detect_sandbox_denial(failed.exit_status, &failed.output);
         let detail = if missing_browser {
             format!(
                 "host check failed: {} (browser not installed)",
