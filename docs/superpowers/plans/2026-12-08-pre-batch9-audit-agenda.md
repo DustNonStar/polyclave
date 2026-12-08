@@ -20,6 +20,8 @@ The project's goal is for the lead and its AIs to run development without the us
 
 ## B. Rules that stop Workers too often
 
+**Status:** items 8, 9, 10 and 10a are adopted (user, 2026-12-08). See AGENTS.md rules 4, 7 and 10, and the fixed instruction block in `scripts/lead/README.md`. The audit only checks how they worked.
+
 7. **Detail items.** Detail items go to the merge reviewer (AGENTS.md). Proposal: the lead decides detail items itself, the job's review Run checks each decision, and only `direction` items go to the user.
 8. **Existing tests.** "Never change an existing test" stopped codex five times in gate-cleanup, even though the tests were new in the same job and encoded the bug. Proposal: a Worker may change a test when the commit body names the test and gives the reason, and the review Run checks that no test was weakened.
 9. **When to stop.** Worker instructions should say: stop only when an existing assertion conflicts with the rule and no permission covers it; for any other ambiguity, take the safer reading, note it in the report and continue. One stop came from "no fetch/push" being read as applying to test fixtures.

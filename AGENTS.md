@@ -76,9 +76,10 @@ Several agents build this project. The user relays messages between them by hand
    - Make one commit per item, with the message the work list gives.
    - Stage explicit paths with `git add <paths>`. Never use `git commit -a` or `git add -A`.
 3. **For v5, run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked --workspace` after each task.** When protocol types or UI files change, also check `git diff --exit-code -- apps/polyclave-app/ui/src/generated/proto.ts` and run `tsc --noEmit`, `npm run build`, and `npm run test:browser` under `apps/polyclave-app/ui`.
-4. **Tests are the contract.**
-   - Do not rename, weaken, skip or delete a test.
-   - Do not change an existing test unless the work list names that exact change.
+4. **Tests are the contract** (loosened by the user, 2026-12-08).
+   - Never delete or skip a test, and never loosen an assertion so that the code passes.
+   - A test written in the same job (not yet in `main`) may change freely.
+   - A test already in `main` may change only when the commit body names the test and gives the reason. The job's review Run checks every such change for weakening.
    - Timing in tests comes from barriers or process exit events, never from fixed sleeps.
 5. **Limits.**
    - Add dependencies only when the active plan authorizes them; keep Rust dependencies in `Cargo.toml` and `Cargo.lock`.
@@ -92,7 +93,12 @@ Several agents build this project. The user relays messages between them by hand
    - Before pushing, run `scripts/privacy-scan.sh`. It must print `clean`. If it finds something, fix it with a new commit, never by rewriting history, and run it again.
    - Never push with `--force`. Never push other branches or tags. Never open or merge pull requests.
    - Never run the real `codex` CLI unless the work list says so.
-7. **Conflicts.** If the work list conflicts with a test, a rule or the code, stop.
+7. **When to stop** (user, 2026-12-08). Stop only when:
+   - a change would weaken an assertion already in `main`;
+   - the work needs paths outside the Ticket's allowed paths, or a dependency the plan does not authorize;
+   - a `direction` question comes up.
+
+   For any other ambiguity, take the safer reading, write it in the report, and continue. When you do stop:
    - Write it in `PLAN-ISSUES.md` using the four-part structure:
      1) what happened and exact evidence (`command`, `output`, `file:line`);
      2) why it happened and whether it exposes an overlooked design assumption;
@@ -102,8 +108,9 @@ Several agents build this project. The user relays messages between them by hand
    - Commit it, push (or leave on branch per `NEXT.md`), and stop. Do not work around it.
 8. **Unfinished work.** Finished work that you cannot commit to `main` yet goes on a local branch `wip/<item>`. Commit it there and never push it. Say in `PLAN-ISSUES.md` that it exists.
 9. **Progress lines.** After each commit, append one progress line to `HANDOFF.md` under the job's heading: `- <sha> <message> — workspace tests: N passed`. If you run out of quota, the next agent continues from that line.
-10. **Self-review & honest verification.** Run a self-review pass on your diff before handing back, and explicitly separate in `HANDOFF.md` what was verified only with offline fakes/mocks from what remains unverified in real environments.
-11. **Cleanup.** Stop every host, fake codex and browser you start, and say so in the report.
+10. **"Complete" means** (user, 2026-12-08) the code is committed and every check that can run in the sandbox has passed. List the tests that only the host can run (loopback, nested `sandbox-exec`, `test_hub`, boot identity, CI). They do not make a Run incomplete.
+11. **Self-review & honest verification.** Run a self-review pass on your diff before handing back, and explicitly separate in `HANDOFF.md` what was verified only with offline fakes/mocks from what remains unverified in real environments.
+12. **Cleanup.** Stop every host, fake codex and browser you start, and say so in the report.
 
 ## Network actions in the Gemini App (one push approval per job)
 
