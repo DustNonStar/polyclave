@@ -2,7 +2,7 @@
 
 **Goal:** close the six hidden-project, session and label bugs and the queue tray (job A, no direction change), then make the Hub session's middle column the conversation only, with inline Run tags, collapsed host notices, a safe Markdown subset and a merge-reviewer sender label (job B, spec decision 48).
 
-**Spec:** roadmap section "Batch 8.2"; decision 48 (job B only; job B does not start before the user approves it).
+**Spec:** roadmap section "Batch 8.2"; decision 48 (job B only; approved by the user 2026-12-08, option A).
 
 - **Base:** latest `main`. Job A on `lead/hub-chat-fixes`; job B on `lead/hub-chat-layout` after job A merges (they share `chat.ts` and `app.ts`).
 - **Dispatch:** each Task is one Worker Run (`codex` / `gpt-6.1-terra` / `medium`); one `review_only` Run per job (`agy` / `gemini-4-hydrogen-medium`). Paste the fixed block from `scripts/lead/README.md` ("A Run") into every Run.
@@ -74,7 +74,7 @@ Commit `feat(ui): safe local markdown for messages`.
 - Used for user, Hub and reviewer messages; host lines stay plain text.
 - Tests (new `tests/markdown-safety.mjs`): each construct renders. XSS cases render as inert text, with no `script`, `img`, `iframe` or `on*` attribute in the DOM and no dialog fired: `<img src=x onerror=…>`, `<script>`, `[x](javascript:…)`, `[x](data:…)`, `` `<b>` ``, and HTML inside a code block. A 200 KB message renders in under 1 s.
 
-### Task B3: the merge reviewer as a sender (option per decision 48; A shown)
+### Task B3: the merge reviewer as a sender (decision 48, option A)
 
 Commit `feat(ui,hub): merge reviewer sender label`.
 

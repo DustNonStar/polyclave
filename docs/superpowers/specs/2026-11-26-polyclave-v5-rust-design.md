@@ -261,6 +261,13 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - **接线**：Worker 的指令（或宿主 preamble）指向 `docs/lessons/worker.md`，manager 指向 `manager.md`，`scripts/lead/README.md` 指向 `lead.md`；主控 playbook 增加一步——作业合并时，把新的可复用教训写进对应角色文档，与合并记录同一个 docs 提交。
     - **拆分**（按 #1223 速度规则）：Task 1 做分析与三到四份文档（纯 docs）；Task 2 接线（Worker preamble 与各 playbook，并有一条测试断言派发的 Worker 指令引用了 `worker.md`）。Task 1 完成后先给用户 “early check ready”，由合并审查先看内容，再做接线。
 
+48. **合并审查者作为消息发送者**（2026-12-08 用户决定，选项 A）：
+    - 今天合并审查者发给主控的消息与用户消息同为 `source = "user"`，主控和用户都分不清是谁说的。
+    - 输入框加一个“以合并审查者身份发送”开关；消息带 `metadata.sender = "reviewer"` 发送。发送 API 只接受本机令牌带这个值，配对设备带这个值一律拒绝。`source` 不变，不新增消息来源。
+    - 界面把这类消息显示为发送者“合并审查者”，样式与用户消息区分。
+    - 主控 prompt 构建时给这类消息加一行前缀，点明来自合并审查者，让主控按审查者而非用户来读；审查者消息仍按用户消息的权限对待。
+    - 测试：守护进程测试断言前缀出现在主控 prompt 中、设备令牌带该值被拒；浏览器测试覆盖开关与标签。落在 Batch 8.2 job B（Task B3）。
+
 ---
 
 ## 3. Cargo Workspace 模块架构与边界
