@@ -157,3 +157,10 @@ Branch: `lead/gate-cleanup`
 ### Task C3: sweep stale `polyclave-check-*` scratch dirs at daemon start
 
 - [ ] **Step 1:** at daemon start, sweep stale `polyclave-check-*` scratch directories from the temp directory (they leak if the daemon is killed with `SIGKILL` while a sandboxed host check is running).
+
+#### Deferred from `gate-sandbox` (small follow-ups)
+
+- Move the sandbox probe (`host_check_sandbox_available`) from `polyclave-store` into `polyclave-os`.
+- Warm up the sandbox probe via `spawn_blocking` at daemon startup instead of probing on the first check/setting call.
+- Redesign `detect_sandbox_denial` around structured sandbox signals rather than stderr substring matching.
+- List all removed prerequisites in one check output instead of stopping at the first missing prerequisite.

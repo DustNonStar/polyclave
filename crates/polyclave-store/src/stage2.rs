@@ -1444,6 +1444,7 @@ impl Store {
         })
     }
 
+    /// Test-only / convenience helper; the gate reads `job_branch_host_checks_setting` plus `sandbox_available`.
     pub fn job_branch_host_checks_enabled(&self, repo_cwd: &str) -> Result<bool> {
         self.job_branch_host_checks_enabled_with_probe(repo_cwd, host_check_sandbox_available)
     }

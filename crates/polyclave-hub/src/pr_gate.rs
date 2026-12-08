@@ -926,6 +926,7 @@ fn ci_aligned_check_disposition(
     HostCheckDisposition::Run
 }
 
+/// Compatibility shim; the gate uses `check_disposition`.
 fn ci_aligned_skip_reason(worktree_path: &Path, cmd: &HostCheckCommand) -> Option<String> {
     match ci_aligned_check_disposition(worktree_path, None, cmd) {
         HostCheckDisposition::Skip(reason) => Some(reason),
@@ -963,6 +964,8 @@ pub enum HostCheckDisposition {
 pub trait HostCheckRunner: Send + Sync {
     fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand>;
 
+    /// Compatibility shim; the gate uses `check_disposition`.
+    ///
     /// Returns `Some(reason)` when `cmd` should be skipped in `worktree_path`
     /// rather than executed (for example CI-only steps or absent prerequisites).
     fn skip_reason_for_check(
