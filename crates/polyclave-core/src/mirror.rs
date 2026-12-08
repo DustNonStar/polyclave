@@ -1533,6 +1533,8 @@ exec git "$@"
                 .unwrap()
         };
         git(&["init", "-b", "main", "--template="]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "core.eol", "lf"]);
         git(&["config", "user.name", "Test"]);
         git(&["config", "user.email", "test@example.invalid"]);
         fs::write(repo.join("a.txt"), "base\n").unwrap();
@@ -1572,9 +1574,23 @@ exec git "$@"
         mirror_mgr
             .require(
                 temp.path(),
-                ["clone", bare.to_str().unwrap(), scratch.to_str().unwrap()],
+                [
+                    "clone",
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "core.eol=lf",
+                    bare.to_str().unwrap(),
+                    scratch.to_str().unwrap(),
+                ],
                 "clone scratch",
             )
+            .unwrap();
+        mirror_mgr
+            .require(&scratch, ["config", "core.autocrlf", "false"], "cfg")
+            .unwrap();
+        mirror_mgr
+            .require(&scratch, ["config", "core.eol", "lf"], "cfg")
             .unwrap();
         mirror_mgr
             .require(&scratch, ["config", "user.name", "Test"], "cfg")
@@ -1659,6 +1675,8 @@ exec git "$@"
                 .unwrap()
         };
         git(&["init", "-b", "main", "--template="]);
+        git(&["config", "core.autocrlf", "false"]);
+        git(&["config", "core.eol", "lf"]);
         git(&["config", "user.name", "Test"]);
         git(&["config", "user.email", "test@example.invalid"]);
         fs::write(repo.join("a.txt"), "base\n").unwrap();
