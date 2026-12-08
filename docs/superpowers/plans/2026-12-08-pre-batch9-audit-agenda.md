@@ -51,3 +51,11 @@ The project's goal is for the lead and its AIs to run development without the us
     - the one-time cleanup is never retried after errors.
 
     Fix Run `r497193ba` is expected to close the retry finding and only add comments for the other two.
+
+## E. Retiring the merge reviewer (user question, 2026-12-08)
+
+Spec decision 43 keeps a merge reviewer (Claude) as the final check: diff, CI, and a browser check at 1440 and 375. Decision 18 defines merge modes per repository (`human`, `direct`, `by_risk`) and safety floors. Decision 43 also says: never auto-merge until the pipeline is stable, and only after the user explicitly switches. Three things are recorded but not designed:
+
+17. **Undesigned A items.** A design is still missing for items 1 (full suite on the host), 3 (dispatch bases) and 4 (budget rules).
+18. **The UI browser check without the merge reviewer.** Options: a Reviewer Run takes screenshots at 1440 and 375 and attaches them to the gate, or the user looks at them when approving.
+19. **A "stable pipeline" criterion.** Define when a repository may switch from `human` to `by_risk` or `direct`, for example N consecutive merged jobs with no post-merge fix and no reviewer-missed defect. Also define what switches it back.
