@@ -757,6 +757,66 @@ fn prepare_isolated_home_links_only_credentials_and_skills_for_agy_and_dsh() {
     assert!(!dsh_iso.join("config.toml").exists());
 }
 
+#[test]
+fn agy_login_token_links_into_worker_and_hub_homes_refreshes_and_clears_when_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let login = "antigravity-cli/antigravity-oauth-token";
+    let src_a = dir.path().join("user-agy-a");
+    let src_b = dir.path().join("user-agy-b");
+    let src_without_login = dir.path().join("user-agy-without-login");
+    for src in [&src_a, &src_b] {
+        std::fs::create_dir_all(src.join("antigravity-cli")).unwrap();
+    }
+    std::fs::create_dir_all(&src_without_login).unwrap();
+    // Dummy login content only: no real credential value is read or written.
+    std::fs::write(src_a.join(login), "fixture-login-a").unwrap();
+    std::fs::write(src_b.join(login), "fixture-login-b").unwrap();
+
+    let prepares: [(
+        &str,
+        fn(&Path, Vendor, Option<&Path>) -> Result<PathBuf, Error>,
+    ); 2] = [
+        ("isolated-homes", prepare_isolated_home_from),
+        ("hub-homes", prepare_hub_home_from),
+    ];
+    for (bucket, prepare) in prepares {
+        let home = prepare(&state, Vendor::Agy, Some(&src_a)).unwrap();
+        assert!(home.ends_with(format!("{bucket}/agy")), "{home:?}");
+        let dst = home.join(login);
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "fixture-login-a");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = dst.parent().unwrap();
+            let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{bucket} must create a private parent dir");
+            assert!(std::fs::symlink_metadata(&dst)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                std::fs::read_link(&dst).unwrap(),
+                polyclave_os::canonical_real_path(&src_a.join(login)).unwrap()
+            );
+        }
+
+        // A login written to a new source location refreshes the link in place.
+        let home_again = prepare(&state, Vendor::Agy, Some(&src_b)).unwrap();
+        assert_eq!(home_again, home);
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "fixture-login-b");
+
+        // A source without the login file leaves no stale link behind.
+        prepare(&state, Vendor::Agy, Some(&src_without_login)).unwrap();
+        assert!(
+            !dst.exists(),
+            "{dst:?} must not resolve after the source went away"
+        );
+        assert!(std::fs::symlink_metadata(&dst).is_err(), "{dst:?}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_seatbelt_isolation_allows_worktree_writes_and_blocks_outside_writes() {

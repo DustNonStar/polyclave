@@ -357,7 +357,11 @@ fn prepare_home_under_with_migration(
     let entries: &[&str] = match vendor {
         Vendor::Codex => &["auth.json"],
         Vendor::Claude => &[".credentials.json"],
-        Vendor::Agy => &["credentials.json", "oauth_creds.json"],
+        Vendor::Agy => &[
+            "credentials.json",
+            "oauth_creds.json",
+            "antigravity-cli/antigravity-oauth-token",
+        ],
         Vendor::Dsh => &[".credentials.yaml", "auth.json", "credentials.json"],
     };
     let parent = state_dir.join(bucket);
@@ -378,7 +382,16 @@ fn prepare_home_under_with_migration(
             return Ok(isolated);
         }
         for name in entries {
-            sync_isolated_entry(&src_root.join(name), &isolated.join(name))?;
+            let src_entry = src_root.join(name);
+            let dst_entry = isolated.join(name);
+            // A nested credential (`agy`'s `antigravity-cli/antigravity-oauth-token`)
+            // needs its private parent inside the isolated home before it is linked.
+            if src_entry.exists() {
+                if let Some(parent) = dst_entry.parent().filter(|p| *p != isolated.as_path()) {
+                    private_dir(parent)?;
+                }
+            }
+            sync_isolated_entry(&src_entry, &dst_entry)?;
         }
         sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
     }
