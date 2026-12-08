@@ -160,7 +160,7 @@ Branch: `lead/gate-cleanup`
 
 #### Deferred from `gate-sandbox` (small follow-ups)
 
-- Move the sandbox probe (`host_check_sandbox_available`) from `polyclave-store` into `polyclave-os`.
-- Warm up the sandbox probe via `spawn_blocking` at daemon startup instead of probing on the first check/setting call.
-- Redesign `detect_sandbox_denial` around structured sandbox signals rather than stderr substring matching.
-- List all removed prerequisites in one check output instead of stopping at the first missing prerequisite.
+- Move the sandbox probe (`host_check_sandbox_available`) from `polyclave-store` into `polyclave-os`: moving the probe to polyclave-os needs a store→os dependency and test moves; left for the audit.
+- [x] Warm up the sandbox probe via `spawn_blocking` at daemon startup instead of probing on the first check/setting call.
+- Redesign `detect_sandbox_denial` around structured sandbox signals rather than stderr substring matching (deferred to the audit).
+- [x] List all removed prerequisites in one check output instead of stopping at the first missing prerequisite.

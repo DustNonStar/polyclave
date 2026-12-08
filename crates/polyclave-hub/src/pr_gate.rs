@@ -898,20 +898,17 @@ fn ci_aligned_check_disposition(
         return HostCheckDisposition::Skip(LEFT_TO_HOST_GATE_AND_CI_REASON.to_owned());
     }
     let mut first_missing: Option<&'static str> = None;
+    let mut failures = Vec::new();
     for &(rel_path, skip_reason) in ci_aligned_prerequisites(cmd) {
         if !worktree_path.join(rel_path).is_file() {
             if let Some(base) = base_sha {
                 match git_object_exists_at_commit(worktree_path, base, rel_path) {
                     Ok(true) => {
-                        return HostCheckDisposition::Fail {
-                            output: format!("prerequisite removed by this branch: {rel_path}"),
-                        };
+                        failures.push(format!("prerequisite removed by this branch: {rel_path}"));
                     }
                     Ok(false) => {}
                     Err(()) => {
-                        return HostCheckDisposition::Fail {
-                            output: format!("could not verify prerequisite at base: {rel_path}"),
-                        };
+                        failures.push(format!("could not verify prerequisite at base: {rel_path}"));
                     }
                 }
             }
@@ -919,6 +916,11 @@ fn ci_aligned_check_disposition(
                 first_missing = Some(skip_reason);
             }
         }
+    }
+    if !failures.is_empty() {
+        return HostCheckDisposition::Fail {
+            output: failures.join("\n"),
+        };
     }
     if let Some(reason) = first_missing {
         return HostCheckDisposition::Skip(reason.to_owned());
