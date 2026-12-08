@@ -59,3 +59,8 @@ Spec decision 43 keeps a merge reviewer (Claude) as the final check: diff, CI, a
 17. **Undesigned A items.** A design is still missing for items 1 (full suite on the host), 3 (dispatch bases) and 4 (budget rules).
 18. **The UI browser check without the merge reviewer.** Options: a Reviewer Run takes screenshots at 1440 and 375 and attaches them to the gate, or the user looks at them when approving.
 19. **A "stable pipeline" criterion.** Define when a repository may switch from `human` to `by_risk` or `direct`, for example N consecutive merged jobs with no post-merge fix and no reviewer-missed defect. Also define what switches it back.
+
+## F. Model roster (user decision, 2026-12-08)
+
+20. **Add MiniMax M4 after the current work.** Once this part of the work is done, add MiniMax M4 through its API. It is the intended manager in place of DeepSeek V4.1 Flash, because of its higher Artificial Analysis intelligence index (47 against 32, both at max effort). Before giving it a role, run the eval in `docs/superpowers/evals/2026-12-08-c1-cleanup-bug.md`. Spec decisions 27 and 39 (manager roster and floors) change when the MiniMax job is planned.
+21. **Keep DeepSeek.** It stays as a heterogeneous analysis model. Its API is cheap, and cheaper still outside Chinese working hours, which is daytime for the user, so quota is not a concern.
