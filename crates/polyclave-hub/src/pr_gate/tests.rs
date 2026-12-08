@@ -5442,9 +5442,6 @@ fn ci_aligned_host_checks_match_github_workflows() {
     );
 
     let full_checks = ci_aligned_host_checks();
-    let sandboxed = ci_aligned_sandboxed_host_checks();
-    let skipped = ci_aligned_skipped_host_checks();
-    compare_workflow_and_host_checks(&check_yml, &privacy_yml, &sandboxed, &skipped).unwrap();
 
     // RealHostCheckRunner::ci_aligned() with all prerequisites present runs exactly the
     // sandboxed subset and records every other CI check as skipped ("left to the host gate and CI").
@@ -5478,13 +5475,14 @@ fn ci_aligned_host_checks_match_github_workflows() {
             Some(reason) => runner_skipped.push((cmd, reason)),
         }
     }
-    assert_eq!(runner_sandboxed, sandboxed);
-    assert_eq!(runner_skipped.len(), skipped.len());
-    for ((got_cmd, got_reason), (exp_cmd, exp_reason)) in runner_skipped.iter().zip(skipped.iter())
-    {
-        assert_eq!(got_cmd, exp_cmd);
-        assert_eq!(got_reason, exp_reason);
-        assert!(got_reason.contains("left to the host gate and CI"));
+    let skipped_refs: Vec<(HostCheckCommand, &str)> = runner_skipped
+        .iter()
+        .map(|(cmd, reason)| (cmd.clone(), reason.as_str()))
+        .collect();
+    compare_workflow_and_host_checks(&check_yml, &privacy_yml, &runner_sandboxed, &skipped_refs)
+        .unwrap();
+    for (_, got_reason) in &runner_skipped {
+        assert_eq!(got_reason, LEFT_TO_HOST_GATE_AND_CI_REASON);
     }
 
     // Mutation test: adding an extra command inside a multi-line `run: |` block fails comparison
@@ -5496,7 +5494,8 @@ fn ci_aligned_host_checks_match_github_workflows() {
     );
     assert_ne!(mutated, check_yml);
     let drift =
-        compare_workflow_and_host_checks(&mutated, &privacy_yml, &sandboxed, &skipped).unwrap_err();
+        compare_workflow_and_host_checks(&mutated, &privacy_yml, &runner_sandboxed, &skipped_refs)
+            .unwrap_err();
     assert!(
         drift.contains("cargo test --locked -p polyclave-core --smoke-extra"),
         "{drift}"
@@ -6984,6 +6983,8 @@ async fn job_branch_gate_host_checks_off_by_default_and_enabled_when_opted_in() 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_host_checks_sandbox_denies_network_and_credentials_and_allows_cache_write() {
+    // Cases (a1), (a2), and (b) only prove sandbox denial together with positive control (c),
+    // which exercises the same sandbox setup and succeeds for allowed worktree/cache writes.
     let run_sandboxed_case = |branch: &str,
                               cmd: HostCheckCommand,
                               fake_home: Option<PathBuf>,

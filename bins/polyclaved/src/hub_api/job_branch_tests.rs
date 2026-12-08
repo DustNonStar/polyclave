@@ -1011,6 +1011,40 @@ async fn resume_hardening_refuses_mismatches_and_non_resumable_gates_via_http_an
         .await
         .unwrap_err();
     assert!(err.to_string().contains("ticket"), "{err}");
+    // Path target is a run id carrying valid branch/job_branch AND a foreign resume_gate_id
+    // (different ticket or different project): refused, never falls through to admit_pr_gate.
+    let (s, m) = post_msg(
+        "/api/pr-gates/ra0000a02/run".into(),
+        json!({
+            "branch": "lead/resume-a2",
+            "job_branch": "lead/resume-a2",
+            "resume_gate_id": gate_a.id
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{m}");
+    assert!(m.contains("ticket"), "{m}");
+    let (s, m) = post_msg(
+        "/api/pr-gates/rb0000b02/run".into(),
+        json!({
+            "branch": "lead/resume-b",
+            "job_branch": "lead/resume-b",
+            "resume_gate_id": gate_a.id
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{m}");
+    assert!(m.contains("repo_cwd"), "{m}");
+    assert!(hub
+        .store
+        .active_job_branch_gate("t-a2", "lead/resume-a2")
+        .unwrap()
+        .is_none());
+    assert!(hub
+        .store
+        .active_job_branch_gate("t-b1", "lead/resume-b")
+        .unwrap()
+        .is_none());
     assert_eq!(hub.store.list_pr_gates().unwrap().len(), baseline_gates);
 
     // 4. Per-Run gate id -> refused naming per_run (HTTP + tool), no new gate row.

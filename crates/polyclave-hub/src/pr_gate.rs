@@ -815,25 +815,6 @@ fn is_ci_only_host_check(cmd: &HostCheckCommand) -> bool {
             && cmd.args == ["run", "test:browser"])
 }
 
-/// The subset of [`ci_aligned_host_checks`] that runs inside the macOS host-check
-/// sandbox (no network/loopback needed).
-pub fn ci_aligned_sandboxed_host_checks() -> Vec<HostCheckCommand> {
-    ci_aligned_host_checks()
-        .into_iter()
-        .filter(|cmd| !is_ci_only_host_check(cmd))
-        .collect()
-}
-
-/// CI-aligned checks intentionally skipped inside the sandboxed host-check
-/// runner along with their recorded skip reason.
-pub fn ci_aligned_skipped_host_checks() -> Vec<(HostCheckCommand, &'static str)> {
-    ci_aligned_host_checks()
-        .into_iter()
-        .filter(is_ci_only_host_check)
-        .map(|cmd| (cmd, LEFT_TO_HOST_GATE_AND_CI_REASON))
-        .collect()
-}
-
 fn git_object_exists_at_commit(worktree_path: &Path, base_sha: &str, rel_path: &str) -> bool {
     if base_sha.trim().is_empty() {
         return false;

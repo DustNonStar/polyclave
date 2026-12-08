@@ -100,7 +100,7 @@ Branch: `lead/gate-local`
 
 - Per-Run `polyclave/<runId>` gates still push before review and keep today's `MergeMode` routing (guarded by `a_pause_between_approval_and_arming_never_reaches_github`, `unverified_revise_result_escalates_instead_of_reaching_review`, `a_branch_that_moved_under_a_revise_escalates_instead_of_being_forced`, `out_of_scope_revise_escalates_with_a_hub_notice_and_pushes_nothing`, and `repository_modes_route_reviewed_low_and_sensitive_paths`). Retire per-Run gates or move them to the job-branch order once job-branch gates are in use.
 - GitHub push and PR opening for job-branch gates is a later job (B1 stops at `awaiting_human_approval` with no push or PR; B2 adds `local_only` local merge).
-- `gate-sandbox` (planned: Job B2, 3 Tasks): run job-branch host checks inside the `worker-sandbox` OS profile (network denied, `$HOME` and credential stores unreadable, only the disposable worktree and check cache writable); job-branch host checks are off by default until then.
+- `gate-sandbox` (Job B2, 3 Tasks): job-branch host checks run inside the `worker-sandbox` OS profile (network denied, `$HOME` and credential stores unreadable, only the disposable worktree and check cache writable), default-on where the cached `sandbox-exec` probe succeeds (off with `NO_SANDBOX_REASON` elsewhere), using per-project prerequisites (failing if a branch removes a prerequisite present at base) and the sandbox-compatible CI-aligned subset (leaving full `cargo test --locked --workspace` and `npm run test:browser` to the host gate and CI).
 
 ---
 
@@ -153,3 +153,7 @@ Branch: `lead/gate-cleanup`
 - [ ] **Step 1:** apply the same confirmed-merge and one-time cleanup rules to the mirror's `refs/bases/<runId>` for deleted Runs (never prune a ref for an unmerged or checked-out Run).
 - [ ] **Step 2: acceptance (real-path).** Through the real path on a scratch repository, `refs/bases/<runId>` is pruned for deleted Runs while unmerged and checked-out Runs' refs survive.
 - [ ] **Step 3:** commit `feat(hub): prune mirror refs/bases for deleted runs`.
+
+### Task C3: sweep stale `polyclave-check-*` scratch dirs at daemon start
+
+- [ ] **Step 1:** at daemon start, sweep stale `polyclave-check-*` scratch directories from the temp directory (they leak if the daemon is killed with `SIGKILL` while a sandboxed host check is running).
