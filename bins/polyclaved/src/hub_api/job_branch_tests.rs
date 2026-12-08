@@ -314,6 +314,7 @@ async fn job_branch_ownership_validates_every_commit_at_admission_resume_and_app
     hub.close().await;
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_failing_check_stays_awaiting_checks_and_retries_through_run_route() {
     let (dir, hub, _rx) = test_hub().await;
@@ -355,8 +356,11 @@ async fn job_branch_failing_check_stays_awaiting_checks_and_retries_through_run_
     }
     hub.set_reviewer(Arc::new(CountingReviewer(review_calls.clone())));
 
-    let counter_file = dir.path().join("pass-count.txt");
-    let marker_file = dir.path().join("fixed-marker.txt");
+    let check_cache = hub.runs.shared_cargo_target_dir(&repo);
+    std::fs::create_dir_all(&check_cache).unwrap();
+    let check_cache = polyclave_os::canonical_real_path(&check_cache).unwrap();
+    let counter_file = check_cache.join("pass-count.txt");
+    let marker_file = check_cache.join("fixed-marker.txt");
     let pass_cmd = polyclave_hub::pr_gate::HostCheckCommand {
         program: "sh".into(),
         args: vec![

@@ -3729,3 +3729,275 @@ fn hub_home_migration_for_dsh_skips_worker_cwd_sessions_and_keeps_hub_cwd_sessio
     );
     assert!(hub_home.join(".migrated-from-isolated").is_file());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn worker_seatbelt_profile_text_remains_unchanged_after_shared_builder() {
+    use polyclave_adapters::{MacosSeatbeltIsolation, WorkerIsolation};
+    use polyclave_proto::Vendor;
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = state.join("worktrees/r1-a1");
+    let staging = state.join("staging/r1-a1.git");
+    let scratch = state.join("tmp/turn-1");
+    let fake_home = root.join("fake-home");
+    for d in [&state, &work, &staging, &scratch, &fake_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(fake_home.clone())
+        .with_dsh_home(fake_home.join(".dsh"));
+
+    let simple = iso.build_profile(std::slice::from_ref(&work)).unwrap();
+    assert!(simple.contains("(allow network-bind (local ip \"localhost:*\"))"));
+    assert!(simple.contains("(allow network-inbound (local ip \"localhost:*\"))"));
+    assert!(simple.contains("(allow network-outbound"));
+    assert!(!simple.contains(&format!(
+        "(deny file-read* (subpath \"{}\"))",
+        fake_home.display()
+    )));
+
+    let config = state.join("tmp/mcp-turn-1.json");
+    let mcp_url = "http://127.0.0.1:4310/mcp";
+    let (start_p, end_p) = polyclave_adapters::dev_port_range_for_worktree(&work);
+    let mut expected_ports = String::from(" (remote tcp \"localhost:4310\")");
+    for p in start_p..=end_p {
+        expected_ports.push_str(&format!(" (remote tcp \"localhost:{p}\")"));
+    }
+
+    let (_, claude_args) = iso
+        .verified_worker_command_for(
+            Vendor::Claude,
+            Path::new("/usr/bin/true"),
+            &[],
+            &[work.clone(), staging.clone()],
+            Some(&config),
+            mcp_url,
+        )
+        .unwrap();
+    let claude_profile = claude_args[1].to_str().unwrap();
+    let uid = std::fs::metadata(&state).unwrap().uid();
+    let claude_iso_home = state.join("isolated-homes/claude");
+    let claude_tmp = state.join("staging/r1-a1.git/polyclave-tmp");
+    let claude_uid_tmp = PathBuf::from(format!("/private/tmp/claude-{uid}"));
+    let expected_claude = format!(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process*)\n\
+         (allow sysctl-read)\n\
+         (allow mach-lookup)\n\
+         (allow ipc-posix*)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow file-read*)\n\
+         (deny file-read* (require-all (subpath \"{state}\")\n\
+              (require-not (require-any (subpath \"{claude_iso_home}\") (subpath \"{work}\") (subpath \"{claude_tmp}\") (subpath \"{claude_uid_tmp}\") (literal \"{config}\")))))\n\
+         (allow file-read-metadata (literal \"{state}\") (literal \"{state}/isolated-homes\") (literal \"{state}/worktrees\") (literal \"{state}/staging\") (literal \"{staging}\") (literal \"{state}/tmp\"))\n\
+         (deny file-read* (subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\") (subpath \"{home}/.codex\") (subpath \"{home}/.gemini\") (subpath \"{home}/Library/Keychains\") (subpath \"{home}/.dsh\") (subpath \"{home}/.ssh\") (subpath \"{home}/.config/gh\") (subpath \"{home}/.aws\") (subpath \"{home}/.gnupg\") (subpath \"{home}/.kube\") (subpath \"{home}/.config/gcloud\") (subpath \"{home}/.zsh_sessions\") (subpath \"{home}/Library/Safari\") (subpath \"{home}/Library/Application Support/Google/Chrome\") (subpath \"{home}/Library/Application Support/Chromium\") (subpath \"{home}/Library/Application Support/Microsoft Edge\") (subpath \"{home}/Library/Application Support/BraveSoftware/Brave-Browser\") (subpath \"{home}/Library/Application Support/Arc\") (subpath \"{home}/Library/Application Support/Firefox\") (subpath \"{home}/Library/Cookies\") (subpath \"{home}/Library/Mail\") (subpath \"{home}/Library/Messages\") (literal \"{home}/.netrc\") (literal \"{home}/.git-credentials\") (literal \"{home}/.zsh_history\") (literal \"{home}/.bash_history\"))\n\
+         (allow network-bind (local ip \"localhost:*\"))\n\
+         (allow network-inbound (local ip \"localhost:*\"))\n\
+         (deny file-read* (regex #\"^/dev/ttys[0-9]+$\"))\n\
+         (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"{claude_iso_home}\") (subpath \"{work}\") (subpath \"{claude_tmp}\") (subpath \"{claude_uid_tmp}\"))\n\
+         (allow network-outbound{expected_ports}\n\
+              (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
+              (require-all (remote tcp \"*:80\") (require-not (remote ip \"localhost:*\")))\n\
+              (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\")))\n\
+              (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))\n\
+         (deny file-write* (subpath \"{work}/.git\"))",
+        state = state.display(),
+        claude_iso_home = claude_iso_home.display(),
+        work = work.display(),
+        claude_tmp = claude_tmp.display(),
+        claude_uid_tmp = claude_uid_tmp.display(),
+        config = config.display(),
+        staging = staging.display(),
+        home = fake_home.display(),
+    );
+    assert_eq!(claude_profile, expected_claude);
+
+    for (vendor, expect_pty) in [
+        (Vendor::Codex, false),
+        (Vendor::Agy, true),
+        (Vendor::Dsh, true),
+    ] {
+        let (_, args) = iso
+            .verified_worker_command_for(
+                vendor,
+                Path::new("/usr/bin/true"),
+                &[],
+                &[work.clone(), staging.clone(), scratch.clone()],
+                None,
+                mcp_url,
+            )
+            .unwrap();
+        let profile = args[1].to_str().unwrap();
+        assert_eq!(profile.contains("(allow pseudo-tty)"), expect_pty);
+        assert!(profile.contains("(allow network-bind (local ip \"localhost:*\"))"));
+        assert!(profile.contains("(allow network-outbound"));
+        assert!(profile.contains(&format!(
+            "(deny file-write* (subpath \"{}/.git\"))",
+            work.display()
+        )));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn host_check_seatbelt_profile_denies_network_real_home_credentials_and_state_dir() {
+    use polyclave_adapters::{HostCheckSandboxPaths, MacosSeatbeltIsolation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let fake_home = root.join("fake-home");
+    let cargo_home = fake_home.join(".cargo");
+    let rustup_home = fake_home.join(".rustup");
+    let nvm_dir = fake_home.join(".nvm");
+    let worktree = root.join("review-wt");
+    let cargo_target_dir = state.join("cache/cargo-target/proj-abc");
+    let scratch_home = root.join("check-scratch/home");
+    let scratch_tmpdir = root.join("check-scratch/tmp");
+    let mirror_path = state.join("mirrors/repo.git");
+    let node_modules = root.join("checkout/apps/polyclave-app/ui/node_modules");
+    for d in [
+        &state,
+        &fake_home,
+        &cargo_home,
+        &rustup_home,
+        &nvm_dir,
+        &worktree,
+        &cargo_target_dir,
+        &scratch_home,
+        &scratch_tmpdir,
+        &mirror_path,
+        &node_modules,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(fake_home.clone());
+    let profile = iso
+        .build_host_check_profile(&HostCheckSandboxPaths {
+            worktree: worktree.clone(),
+            cargo_target_dir: Some(cargo_target_dir.clone()),
+            scratch_home: scratch_home.clone(),
+            scratch_tmpdir: scratch_tmpdir.clone(),
+            read_only_paths: vec![
+                cargo_home.clone(),
+                rustup_home.clone(),
+                nvm_dir.clone(),
+                mirror_path.clone(),
+                node_modules.clone(),
+            ],
+            denied_read_paths: vec![
+                cargo_home.join("credentials"),
+                cargo_home.join("credentials.toml"),
+            ],
+        })
+        .unwrap();
+
+    // No network rules allowed at all (outbound, inbound, bind, loopback all denied by default).
+    assert!(profile.contains("(deny default)"));
+    assert!(!profile.contains("(allow network-"));
+
+    // State dir denied except check cache and mirror_path.
+    assert!(profile.contains(&format!(
+        "(deny file-read* (require-all (subpath \"{}\")",
+        state.display()
+    )));
+    assert!(profile.contains(&format!("(subpath \"{}\")", cargo_target_dir.display())));
+    assert!(profile.contains(&format!("(subpath \"{}\")", mirror_path.display())));
+    assert!(!profile.contains("isolated-homes"));
+
+    // Real home denied except read-only toolchains.
+    assert!(profile.contains(&format!(
+        "(deny file-read* (require-all (subpath \"{}\")",
+        fake_home.display()
+    )));
+    assert!(profile.contains(&format!("(subpath \"{}\")", cargo_home.display())));
+    assert!(profile.contains(&format!("(subpath \"{}\")", rustup_home.display())));
+    assert!(profile.contains(&format!("(subpath \"{}\")", nvm_dir.display())));
+
+    // Explicit credential store denials (including all 4 vendors + system keychains + cargo credentials).
+    for expected in [
+        "(subpath \"/Library/Keychains\")",
+        "(subpath \"/System/Library/Keychains\")",
+        &format!("(subpath \"{}\")", fake_home.join(".ssh").display()),
+        &format!("(subpath \"{}\")", fake_home.join(".config/gh").display()),
+        &format!(
+            "(literal \"{}\")",
+            fake_home.join(".git-credentials").display()
+        ),
+        &format!("(literal \"{}\")", fake_home.join(".netrc").display()),
+        &format!(
+            "(subpath \"{}\")",
+            fake_home.join("Library/Keychains").display()
+        ),
+        &format!("(subpath \"{}\")", fake_home.join(".claude").display()),
+        &format!("(subpath \"{}\")", fake_home.join(".codex").display()),
+        &format!("(subpath \"{}\")", fake_home.join(".gemini").display()),
+        &format!("(subpath \"{}\")", fake_home.join(".dsh").display()),
+        &format!("(subpath \"{}\")", cargo_home.join("credentials").display()),
+        &format!(
+            "(subpath \"{}\")",
+            cargo_home.join("credentials.toml").display()
+        ),
+    ] {
+        assert!(
+            profile.contains(expected),
+            "missing denial {expected}:\n{profile}"
+        );
+    }
+
+    // Write rule contains ONLY /dev/null, /dev/tty, worktree, scratch_home, scratch_tmpdir, cargo_target_dir.
+    let write_line = profile
+        .lines()
+        .find(|line| line.starts_with("(allow file-write*"))
+        .expect("allow file-write* line missing");
+    assert_eq!(
+        write_line,
+        format!(
+            "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"{}\") (subpath \"{}\") (subpath \"{}\") (subpath \"{}\"))",
+            worktree.display(),
+            scratch_home.display(),
+            scratch_tmpdir.display(),
+            cargo_target_dir.display(),
+        )
+    );
+    assert!(!write_line.contains(&cargo_home.display().to_string()));
+    assert!(!write_line.contains(&rustup_home.display().to_string()));
+    assert!(!write_line.contains(&nvm_dir.display().to_string()));
+    assert!(!write_line.contains(&mirror_path.display().to_string()));
+    assert!(!write_line.contains(&node_modules.display().to_string()));
+    assert!(profile.contains(&format!(
+        "(deny file-write* (subpath \"{}\"))",
+        worktree.join(".git").display()
+    )));
+
+    // Empty home_read_exceptions produces a valid direct subpath denial without empty (require-any ).
+    let bare_home = root.join("bare-home");
+    std::fs::create_dir_all(&bare_home).unwrap();
+    let bare_iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(bare_home.clone());
+    let bare_profile = bare_iso
+        .build_host_check_profile(&HostCheckSandboxPaths {
+            worktree,
+            cargo_target_dir: None,
+            scratch_home,
+            scratch_tmpdir,
+            read_only_paths: Vec::new(),
+            denied_read_paths: Vec::new(),
+        })
+        .unwrap();
+    assert!(bare_profile.contains(&format!(
+        "(deny file-read* (subpath \"{}\"))",
+        bare_home.display()
+    )));
+    assert!(!bare_profile.contains("(require-any )"));
+}

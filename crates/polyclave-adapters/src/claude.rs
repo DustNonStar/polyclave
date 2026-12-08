@@ -74,6 +74,48 @@ const ALWAYS_DENIED_HOME_LITERALS: &[&str] = &[
 ];
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Debug)]
+pub struct HostCheckSandboxPaths {
+    pub worktree: PathBuf,
+    pub cargo_target_dir: Option<PathBuf>,
+    pub scratch_home: PathBuf,
+    pub scratch_tmpdir: PathBuf,
+    pub read_only_paths: Vec<PathBuf>,
+    pub denied_read_paths: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+struct SeatbeltProfileSpec<'a> {
+    write_roots: &'a [PathBuf],
+    read_only_subpaths: &'a [PathBuf],
+    read_only_literals: &'a [PathBuf],
+    extra_denied_reads: &'a [PathBuf],
+    exempt_vendor_credentials: Option<Vendor>,
+    allow_home_by_default: bool,
+    allow_network: bool,
+    pty: bool,
+    loopback_rules: &'a [String],
+    proxy_rules: &'a [String],
+    deny_write_subpath: Option<&'a Path>,
+}
+
+#[cfg(target_os = "macos")]
+fn canonical_or_parent_join(path: &Path) -> Result<PathBuf, Error> {
+    if let Ok(canon) = canonical_real_path(path) {
+        return Ok(canon);
+    }
+    let Some(parent) = path.parent() else {
+        return Err(Error::Invalid);
+    };
+    let Some(name) = path.file_name() else {
+        return Err(Error::Invalid);
+    };
+    canonical_real_path(parent)
+        .map(|p| p.join(name))
+        .map_err(|_| Error::Invalid)
+}
+
+#[cfg(target_os = "macos")]
 pub struct MacosSeatbeltIsolation {
     sandbox_exec: PathBuf,
     state_dir: PathBuf,
@@ -271,6 +313,61 @@ impl MacosSeatbeltIsolation {
         self.profile_for_vendor(Vendor::Claude, roots, None, None, None)
     }
 
+    /// Build the macOS Seatbelt profile for a single host-side PR-gate check.
+    ///
+    /// Reuses the Worker Seatbelt renderer while tightening the profile for
+    /// host checks: all network access (including loopback) is denied, the real
+    /// home directory and credential stores are unreadable except explicit
+    /// read-only toolchain/repo paths, and only the disposable worktree, shared
+    /// Cargo cache, scratch HOME, and scratch TMPDIR are writable.
+    pub fn build_host_check_profile(&self, paths: &HostCheckSandboxPaths) -> Result<String, Error> {
+        let worktree = canonical_or_parent_join(&paths.worktree)?;
+        let scratch_home = canonical_or_parent_join(&paths.scratch_home)?;
+        let scratch_tmpdir = canonical_or_parent_join(&paths.scratch_tmpdir)?;
+        let mut write_roots = vec![worktree.clone(), scratch_home, scratch_tmpdir];
+        if let Some(target_dir) = &paths.cargo_target_dir {
+            write_roots.push(canonical_or_parent_join(target_dir)?);
+        }
+        let mut read_only_subpaths = Vec::with_capacity(paths.read_only_paths.len());
+        for p in &paths.read_only_paths {
+            let canon = canonical_or_parent_join(p).unwrap_or_else(|_| p.clone());
+            if !read_only_subpaths.contains(&canon) {
+                read_only_subpaths.push(canon);
+            }
+        }
+        let mut extra_denied_reads = Vec::with_capacity(paths.denied_read_paths.len());
+        for p in &paths.denied_read_paths {
+            let canon = canonical_or_parent_join(p).unwrap_or_else(|_| p.clone());
+            if !extra_denied_reads.contains(&canon) {
+                extra_denied_reads.push(canon);
+            }
+        }
+        let git_subpath = worktree.join(".git");
+        self.render_seatbelt_profile(&SeatbeltProfileSpec {
+            write_roots: &write_roots,
+            read_only_subpaths: &read_only_subpaths,
+            read_only_literals: &[],
+            extra_denied_reads: &extra_denied_reads,
+            exempt_vendor_credentials: None,
+            allow_home_by_default: false,
+            allow_network: false,
+            pty: false,
+            loopback_rules: &[],
+            proxy_rules: &[],
+            deny_write_subpath: Some(&git_subpath),
+        })
+    }
+
+    pub fn wrap_host_check(
+        &self,
+        program: &Path,
+        args: &[OsString],
+        paths: &HostCheckSandboxPaths,
+    ) -> Result<(PathBuf, Vec<OsString>), Error> {
+        let profile = self.build_host_check_profile(paths)?;
+        Ok(self.wrap(program, args, profile))
+    }
+
     fn profile_for_vendor(
         &self,
         vendor: Vendor,
@@ -282,68 +379,17 @@ impl MacosSeatbeltIsolation {
         if roots.is_empty() {
             return Err(Error::Invalid);
         }
-        let state = Self::escape_sbpl_path(&self.state_dir)?;
-        let isolated_home = Self::escape_sbpl_path(&self.isolated_home_for(vendor))?;
-        let mut write_roots = format!("(subpath \"{isolated_home}\")");
-        for root in roots {
-            let escaped = Self::escape_sbpl_path(root)?;
-            write_roots.push_str(&format!(" (subpath \"{escaped}\")"));
-        }
-        let mut state_read_exceptions = write_roots.clone();
-        let mut allowed_paths: Vec<PathBuf> = vec![self.isolated_home_for(vendor)];
-        allowed_paths.extend(roots.iter().cloned());
+        let mut write_roots = Vec::with_capacity(roots.len() + 1);
+        write_roots.push(self.isolated_home_for(vendor));
+        write_roots.extend(roots.iter().cloned());
+
+        let mut read_only_literals = Vec::new();
         if let Some(config) = config {
-            let canon_config = canonical_real_path(config).ok().or_else(|| {
-                Some(
-                    canonical_real_path(config.parent()?)
-                        .ok()?
-                        .join(config.file_name()?),
-                )
-            });
-            let config_path = canon_config.clone().unwrap_or_else(|| config.to_path_buf());
-            let config = Self::escape_sbpl_path(&config_path)?;
-            state_read_exceptions.push_str(&format!(" (literal \"{config}\")"));
-            allowed_paths.push(config_path);
+            let config_path =
+                canonical_or_parent_join(config).unwrap_or_else(|_| config.to_path_buf());
+            read_only_literals.push(config_path);
         }
-        // Runtimes resolve real paths and stat every parent directory, so the
-        // directories between the state root and each allowed path must be
-        // stat-able. Only metadata: their contents and listings stay denied.
-        let state_metadata = self.state_ancestor_literals(&allowed_paths)?;
-        let mut sensitive_reads = String::from(
-            "(subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\")",
-        );
-        if let Some(home) = &self.home_dir {
-            for entry in VENDOR_CREDENTIAL_PATHS {
-                if entry.vendor == vendor {
-                    continue;
-                }
-                for rel in entry.home_subpaths {
-                    let path = Self::escape_sbpl_path(&home.join(rel))?;
-                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
-                }
-                for rel in entry.home_literals {
-                    let path = Self::escape_sbpl_path(&home.join(rel))?;
-                    sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
-                }
-            }
-            for rel in ALWAYS_DENIED_HOME_SUBPATHS {
-                let path = Self::escape_sbpl_path(&home.join(rel))?;
-                sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
-            }
-            for rel in ALWAYS_DENIED_HOME_LITERALS {
-                let path = Self::escape_sbpl_path(&home.join(rel))?;
-                sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
-            }
-        }
-        if vendor != Vendor::Dsh {
-            if let Some(dsh_home) = &self.dsh_home {
-                let default_dsh = self.home_dir.as_ref().map(|h| h.join(".dsh"));
-                if default_dsh.as_ref() != Some(dsh_home) {
-                    let path = Self::escape_sbpl_path(dsh_home)?;
-                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
-                }
-            }
-        }
+
         let mut loopback_rules = Vec::new();
         if let Some(port) = mcp_port {
             loopback_rules.push(format!("(remote tcp \"localhost:{port}\")"));
@@ -364,21 +410,6 @@ impl MacosSeatbeltIsolation {
                 }
             }
         }
-        // agy and dsh run shell commands through a pseudo-terminal. Allow only
-        // terminals the sandboxed process allocates itself (the pty extension),
-        // never another session's /dev/ttys*.
-        let pty = if matches!(vendor, Vendor::Agy | Vendor::Dsh) {
-            "(allow pseudo-tty)\n\
-             (allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n\
-             (allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n"
-        } else {
-            ""
-        };
-        let loopback = if loopback_rules.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", loopback_rules.join(" "))
-        };
         let mut proxy_rules = Vec::new();
         for raw in &self.proxy_urls {
             if let Some(rule) = Self::parse_proxy_sbpl_rule(raw) {
@@ -387,11 +418,216 @@ impl MacosSeatbeltIsolation {
                 }
             }
         }
-        let proxies = if proxy_rules.is_empty() {
-            String::new()
+
+        self.render_seatbelt_profile(&SeatbeltProfileSpec {
+            write_roots: &write_roots,
+            read_only_subpaths: &[],
+            read_only_literals: &read_only_literals,
+            extra_denied_reads: &[],
+            exempt_vendor_credentials: Some(vendor),
+            allow_home_by_default: true,
+            allow_network: true,
+            pty: matches!(vendor, Vendor::Agy | Vendor::Dsh),
+            loopback_rules: &loopback_rules,
+            proxy_rules: &proxy_rules,
+            deny_write_subpath: None,
+        })
+    }
+
+    fn render_seatbelt_profile(&self, spec: &SeatbeltProfileSpec<'_>) -> Result<String, Error> {
+        let state = Self::escape_sbpl_path(&self.state_dir)?;
+        let mut write_root_clauses = Vec::with_capacity(spec.write_roots.len());
+        let mut state_exception_clauses = Vec::new();
+        let mut allowed_paths: Vec<PathBuf> = Vec::new();
+
+        for root in spec.write_roots {
+            let escaped = Self::escape_sbpl_path(root)?;
+            write_root_clauses.push(format!("(subpath \"{escaped}\")"));
+            if root != &self.state_dir {
+                state_exception_clauses.push(format!("(subpath \"{escaped}\")"));
+                allowed_paths.push(root.clone());
+            }
+        }
+        let write_roots = write_root_clauses.join(" ");
+
+        for path in spec.read_only_subpaths {
+            if path == &self.state_dir {
+                continue;
+            }
+            let escaped = Self::escape_sbpl_path(path)?;
+            let clause = format!("(subpath \"{escaped}\")");
+            if !state_exception_clauses.contains(&clause) {
+                state_exception_clauses.push(clause);
+            }
+            if !allowed_paths.contains(path) {
+                allowed_paths.push(path.clone());
+            }
+        }
+        for path in spec.read_only_literals {
+            if path == &self.state_dir {
+                continue;
+            }
+            let escaped = Self::escape_sbpl_path(path)?;
+            let clause = format!("(literal \"{escaped}\")");
+            if !state_exception_clauses.contains(&clause) {
+                state_exception_clauses.push(clause);
+            }
+            if !allowed_paths.contains(path) {
+                allowed_paths.push(path.clone());
+            }
+        }
+
+        let state_read_rule = if state_exception_clauses.is_empty() {
+            format!("(deny file-read* (subpath \"{state}\"))\n")
         } else {
-            format!(" {}", proxy_rules.join(" "))
+            // Runtimes resolve real paths and stat every parent directory, so the
+            // directories between the state root and each allowed path must be
+            // stat-able. Only metadata: their contents and listings stay denied.
+            let state_metadata = Self::ancestor_literals(&self.state_dir, &allowed_paths)?;
+            let state_read_exceptions = state_exception_clauses.join(" ");
+            format!(
+                "(deny file-read* (require-all (subpath \"{state}\")\n\
+                      (require-not (require-any {state_read_exceptions}))))\n\
+                 (allow file-read-metadata {state_metadata})\n"
+            )
         };
+
+        let home_read_rule = if !spec.allow_home_by_default {
+            if let Some(home) = &self.home_dir {
+                let home_escaped = Self::escape_sbpl_path(home)?;
+                let mut home_exception_clauses = Vec::new();
+                let mut home_allowed_paths = Vec::new();
+                for path in spec
+                    .write_roots
+                    .iter()
+                    .chain(spec.read_only_subpaths.iter())
+                {
+                    if path != home && path.strip_prefix(home).is_ok() {
+                        let escaped = Self::escape_sbpl_path(path)?;
+                        let clause = format!("(subpath \"{escaped}\")");
+                        if !home_exception_clauses.contains(&clause) {
+                            home_exception_clauses.push(clause);
+                        }
+                        if !home_allowed_paths.contains(path) {
+                            home_allowed_paths.push(path.clone());
+                        }
+                    }
+                }
+                for path in spec.read_only_literals {
+                    if path != home && path.strip_prefix(home).is_ok() {
+                        let escaped = Self::escape_sbpl_path(path)?;
+                        let clause = format!("(literal \"{escaped}\")");
+                        if !home_exception_clauses.contains(&clause) {
+                            home_exception_clauses.push(clause);
+                        }
+                        if !home_allowed_paths.contains(path) {
+                            home_allowed_paths.push(path.clone());
+                        }
+                    }
+                }
+                if home_exception_clauses.is_empty() {
+                    format!("(deny file-read* (subpath \"{home_escaped}\"))\n")
+                } else {
+                    let home_metadata = Self::ancestor_literals(home, &home_allowed_paths)?;
+                    let home_exceptions = home_exception_clauses.join(" ");
+                    format!(
+                        "(deny file-read* (require-all (subpath \"{home_escaped}\")\n\
+                              (require-not (require-any {home_exceptions}))))\n\
+                         (allow file-read-metadata {home_metadata})\n"
+                    )
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut sensitive_reads = String::from(
+            "(subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\")",
+        );
+        if let Some(home) = &self.home_dir {
+            for entry in VENDOR_CREDENTIAL_PATHS {
+                if Some(entry.vendor) == spec.exempt_vendor_credentials {
+                    continue;
+                }
+                for rel in entry.home_subpaths {
+                    let path = Self::escape_sbpl_path(&home.join(rel))?;
+                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
+                }
+                for rel in entry.home_literals {
+                    let path = Self::escape_sbpl_path(&home.join(rel))?;
+                    sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
+                }
+            }
+            for rel in ALWAYS_DENIED_HOME_SUBPATHS {
+                let path = Self::escape_sbpl_path(&home.join(rel))?;
+                sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
+            }
+            for rel in ALWAYS_DENIED_HOME_LITERALS {
+                let path = Self::escape_sbpl_path(&home.join(rel))?;
+                sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
+            }
+        }
+        if spec.exempt_vendor_credentials != Some(Vendor::Dsh) {
+            if let Some(dsh_home) = &self.dsh_home {
+                let default_dsh = self.home_dir.as_ref().map(|h| h.join(".dsh"));
+                if default_dsh.as_ref() != Some(dsh_home) {
+                    let path = Self::escape_sbpl_path(dsh_home)?;
+                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
+                }
+            }
+        }
+        for path in spec.extra_denied_reads {
+            let escaped = Self::escape_sbpl_path(path)?;
+            sensitive_reads.push_str(&format!(" (subpath \"{escaped}\")"));
+        }
+
+        // agy and dsh run shell commands through a pseudo-terminal. Allow only
+        // terminals the sandboxed process allocates itself (the pty extension),
+        // never another session's /dev/ttys*.
+        let pty = if spec.pty {
+            "(allow pseudo-tty)\n\
+             (allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n\
+             (allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n"
+        } else {
+            ""
+        };
+        let network_bind_and_inbound = if spec.allow_network {
+            "(allow network-bind (local ip \"localhost:*\"))\n\
+             (allow network-inbound (local ip \"localhost:*\"))\n"
+        } else {
+            ""
+        };
+        let network_outbound = if spec.allow_network {
+            let loopback = if spec.loopback_rules.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", spec.loopback_rules.join(" "))
+            };
+            let proxies = if spec.proxy_rules.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", spec.proxy_rules.join(" "))
+            };
+            format!(
+                "\n(allow network-outbound{loopback}{proxies}\n\
+                      (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
+                      (require-all (remote tcp \"*:80\") (require-not (remote ip \"localhost:*\")))\n\
+                      (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\")))\n\
+                      (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))"
+            )
+        } else {
+            String::new()
+        };
+        let deny_write = match spec.deny_write_subpath {
+            Some(path) => format!(
+                "\n(deny file-write* (subpath \"{}\"))",
+                Self::escape_sbpl_path(path)?
+            ),
+            None => String::new(),
+        };
+
         Ok(format!(
             "(version 1)\n\
              (deny default)\n\
@@ -401,32 +637,27 @@ impl MacosSeatbeltIsolation {
              (allow ipc-posix*)\n\
              (allow signal (target same-sandbox))\n\
              (allow file-read*)\n\
-             (deny file-read* (require-all (subpath \"{state}\")\n\
-                  (require-not (require-any {state_read_exceptions}))))\n\
-             (allow file-read-metadata {state_metadata})\n\
+             {state_read_rule}\
+             {home_read_rule}\
              (deny file-read* {sensitive_reads})\n\
-             (allow network-bind (local ip \"localhost:*\"))\n\
-             (allow network-inbound (local ip \"localhost:*\"))\n\
+             {network_bind_and_inbound}\
              (deny file-read* (regex #\"^/dev/ttys[0-9]+$\"))\n\
              {pty}\
-             (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") {write_roots})\n\
-             (allow network-outbound{loopback}{proxies}\n\
-                  (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
-                  (require-all (remote tcp \"*:80\") (require-not (remote ip \"localhost:*\")))\n\
-                  (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\")))\n\
-                  (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))"
+             (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") {write_roots})\
+             {network_outbound}\
+             {deny_write}"
         ))
     }
 
-    /// `(literal ...)` rules for the state directory and every directory between
-    /// it and each allowed path, so those directories can be stat'ed.
-    fn state_ancestor_literals(&self, allowed: &[PathBuf]) -> Result<String, Error> {
-        let mut dirs: Vec<PathBuf> = vec![self.state_dir.clone()];
+    /// `(literal ...)` rules for `base` and every directory between it and each
+    /// allowed path, so those directories can be stat'ed.
+    fn ancestor_literals(base: &Path, allowed: &[PathBuf]) -> Result<String, Error> {
+        let mut dirs: Vec<PathBuf> = vec![base.to_path_buf()];
         for path in allowed {
-            let Ok(rest) = path.strip_prefix(&self.state_dir) else {
+            let Ok(rest) = path.strip_prefix(base) else {
                 continue;
             };
-            let mut current = self.state_dir.clone();
+            let mut current = base.to_path_buf();
             let components: Vec<_> = rest.components().collect();
             for component in components.iter().take(components.len().saturating_sub(1)) {
                 current.push(component);

@@ -9063,6 +9063,7 @@ print(json.dumps({{"type": "final", "sessionId": "dsh-gate", "reason": {{"kind":
     hub.close().await;
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
     let (dir, hub, _rx) = test_hub().await;
@@ -9345,7 +9346,7 @@ async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
     hub.close().await;
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_auto_offer_populates_work_list_and_revises_via_worker_run() {
     use std::os::unix::fs::PermissionsExt;
@@ -9696,6 +9697,7 @@ impl polyclave_hub::pr_gate::ReviewerExecutor for ApprovingB2Reviewer {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_states() {
     let (dir, hub, _rx) = test_hub().await;
@@ -10155,6 +10157,7 @@ async fn job_branch_gate_refuses_caller_base_branch_per_run_job_branch_and_forei
     hub.close().await;
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_gate_hub_recovers_awaiting_checks_on_restart() {
     let (dir, hub, _rx) = test_hub().await;
@@ -10211,7 +10214,10 @@ async fn job_branch_gate_hub_recovers_awaiting_checks_on_restart() {
         .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::AwaitingChecks)
         .unwrap();
 
-    let counter_file = dir.path().join("hub-restart-count.txt");
+    let check_cache = hub.runs.shared_cargo_target_dir(&repo);
+    std::fs::create_dir_all(&check_cache).unwrap();
+    let check_cache = polyclave_os::canonical_real_path(&check_cache).unwrap();
+    let counter_file = check_cache.join("hub-restart-count.txt");
     let cmd = polyclave_hub::pr_gate::HostCheckCommand {
         program: "sh".into(),
         args: vec![

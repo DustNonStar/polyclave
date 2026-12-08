@@ -797,6 +797,27 @@ pub fn ci_aligned_host_checks() -> Vec<HostCheckCommand> {
     ]
 }
 
+pub const NO_SANDBOX_REASON: &str = "host checks not run: no sandbox on this platform";
+
+pub fn host_check_sandbox_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Path::new("/usr/bin/sandbox-exec").is_file()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HostCheckContext {
+    pub state_dir: Option<PathBuf>,
+    pub mirror_path: Option<PathBuf>,
+    pub cargo_target_dir: Option<PathBuf>,
+    pub project_checkout: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostCheckOutcome {
     pub command: String,
@@ -815,6 +836,18 @@ pub trait HostCheckRunner: Send + Sync {
         head_sha: &'a str,
         cmd: &'a HostCheckCommand,
     ) -> BoxFuture<'a, Result<HostCheckOutcome>>;
+
+    fn run_check_in_context<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        base_sha: &'a str,
+        head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+        ctx: &'a HostCheckContext,
+    ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+        let _ = ctx;
+        self.run_check(worktree_path, base_sha, head_sha, cmd)
+    }
 }
 
 type CheckFreeSpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
@@ -823,6 +856,9 @@ pub struct RealHostCheckRunner {
     commands: Vec<HostCheckCommand>,
     cargo_target_dir: Option<PathBuf>,
     project_checkout: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    #[cfg(test)]
+    home_dir: Option<PathBuf>,
     free_space_guard: Option<(Store, Arc<CheckFreeSpaceProbe>)>,
 }
 
@@ -832,6 +868,9 @@ impl RealHostCheckRunner {
             commands: ci_aligned_host_checks(),
             cargo_target_dir: None,
             project_checkout: None,
+            state_dir: None,
+            #[cfg(test)]
+            home_dir: None,
             free_space_guard: None,
         }
     }
@@ -841,6 +880,9 @@ impl RealHostCheckRunner {
             commands,
             cargo_target_dir: None,
             project_checkout: None,
+            state_dir: None,
+            #[cfg(test)]
+            home_dir: None,
             free_space_guard: None,
         }
     }
@@ -852,6 +894,12 @@ impl RealHostCheckRunner {
 
     pub fn with_project_checkout(mut self, dir: PathBuf) -> Self {
         self.project_checkout = Some(dir);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_home_dir(mut self, dir: PathBuf) -> Self {
+        self.home_dir = Some(dir);
         self
     }
 
@@ -931,15 +979,11 @@ fn remove_symlink_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Resul
 fn check_command_allowed_env(cmd: &mut Command) {
     const ALLOWED_ENV_KEYS: &[&str] = &[
         "PATH",
-        "HOME",
         "USER",
         "LOGNAME",
         "SHELL",
         "TERM",
         "LANG",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
         "CARGO_HOME",
         "RUSTUP_HOME",
         "RUSTC",
@@ -948,13 +992,11 @@ fn check_command_allowed_env(cmd: &mut Command) {
         "CXX",
         "SDKROOT",
         "DEVELOPER_DIR",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
         "NVM_DIR",
         "NODE_PATH",
         "POLYCLAVE_BROWSER_CHANNEL",
         "POLYCLAVE_CHROMIUM",
+        "PLAYWRIGHT_BROWSERS_PATH",
         "SystemRoot",
         "WINDIR",
         "COMSPEC",
@@ -982,6 +1024,82 @@ fn check_command_allowed_env(cmd: &mut Command) {
         .env("GIT_ALLOW_PROTOCOL", "file")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C");
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_worktree_common_git_dir(wt: &Path) -> Option<PathBuf> {
+    let dot_git = wt.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let contents = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if gitdir_raw.is_empty() {
+        return None;
+    }
+    let gitdir = {
+        let p = PathBuf::from(gitdir_raw);
+        if p.is_absolute() {
+            p
+        } else {
+            wt.join(p)
+        }
+    };
+    let common_file = gitdir.join("commondir");
+    if common_file.is_file() {
+        if let Ok(rel) = std::fs::read_to_string(&common_file) {
+            let trimmed = rel.trim();
+            if !trimmed.is_empty() {
+                let candidate = gitdir.join(trimmed);
+                if let Ok(canon) = polyclave_os::canonical_real_path(&candidate) {
+                    return Some(canon);
+                }
+            }
+        }
+    }
+    polyclave_os::canonical_real_path(&gitdir).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn canonical_if_exists(path: &Path) -> Option<PathBuf> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    polyclave_os::canonical_real_path(path).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn app_bundle_root(path: &Path) -> &Path {
+    for ancestor in path.ancestors() {
+        if ancestor.extension().is_some_and(|ext| ext == "app") {
+            return ancestor;
+        }
+    }
+    path
+}
+
+fn detect_sandbox_denial(output: &str) -> Option<&'static str> {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("sandbox-exec:") || lower.contains("sandbox_apply") {
+        return Some("sandbox-exec denied");
+    }
+    if lower.contains("operation not permitted") || lower.contains("eperm") {
+        return Some("Operation not permitted");
+    }
+    if lower.contains("permission denied") || lower.contains("eacces") {
+        return Some("Permission denied");
+    }
+    None
 }
 
 /// Returns `true` when `cmd` runs a browser-based check.
@@ -1029,35 +1147,304 @@ fn is_missing_browser_error(output: &str) -> bool {
                 || lower.contains("no such file")))
 }
 
-impl HostCheckRunner for RealHostCheckRunner {
-    fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand> {
-        self.commands
-            .iter()
-            .filter(|cmd| match cmd.when_touches_prefix.as_deref() {
-                None => true,
-                Some(prefix) => {
-                    let prefix_slash = format!("{prefix}/");
-                    touched_files
-                        .iter()
-                        .any(|path| path == prefix || path.starts_with(&prefix_slash))
+#[cfg(target_os = "macos")]
+struct CheckScratchDir(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl CheckScratchDir {
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = polyclave_os::canonical_real_path(&std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = base.join(format!("polyclave-check-{pid}-{nanos}-{n}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => {
+                    let canon = polyclave_os::canonical_real_path(&candidate).unwrap_or(candidate);
+                    return Ok(Self(canon));
                 }
-            })
-            .cloned()
-            .collect()
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique check scratch dir",
+        ))
     }
 
-    fn run_check<'a>(
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CheckScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn prepare_macos_sandboxed_command(
+    wt: &Path,
+    workdir: &Path,
+    executable: &Path,
+    cmd_spec: &HostCheckCommand,
+    base_sha: &str,
+    cargo_target_dir: Option<&Path>,
+    project_checkout: Option<&Path>,
+    state_dir: Option<&Path>,
+    mirror_path: Option<&Path>,
+    home_override: Option<&Path>,
+) -> std::result::Result<(Command, CheckScratchDir), HostCheckOutcome> {
+    let display = cmd_spec.display_command();
+    let fail = |msg: String| HostCheckOutcome {
+        command: display.clone(),
+        exit_status: -1,
+        output: msg,
+        passed: false,
+    };
+    let scratch = CheckScratchDir::create()
+        .map_err(|err| fail(format!("failed to create check scratch dir: {err}")))?;
+    let scratch_home = scratch.path().join("home");
+    let scratch_tmp = scratch.path().join("tmp");
+    polyclave_os::create_private_dir(&scratch_home)
+        .map_err(|err| fail(format!("failed to create check scratch home: {err}")))?;
+    polyclave_os::create_private_dir(&scratch_tmp)
+        .map_err(|err| fail(format!("failed to create check scratch tmp: {err}")))?;
+
+    let canon_wt = polyclave_os::canonical_real_path(wt)
+        .map_err(|err| fail(format!("failed to canonicalize check worktree: {err}")))?;
+    let canon_workdir = polyclave_os::canonical_real_path(workdir)
+        .map_err(|err| fail(format!("failed to canonicalize check workdir: {err}")))?;
+
+    let canon_target_dir = match cargo_target_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .map_err(|err| fail(format!("failed to prepare shared Cargo target dir: {err}")))?;
+            Some(polyclave_os::canonical_real_path(dir).map_err(|err| {
+                fail(format!(
+                    "failed to canonicalize shared Cargo target dir: {err}"
+                ))
+            })?)
+        }
+        None => None,
+    };
+
+    let host_real_home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| canonical_if_exists(Path::new(&v)));
+    let profile_home = match home_override {
+        Some(dir) => canonical_if_exists(dir).or_else(|| Some(dir.to_path_buf())),
+        None => host_real_home.clone(),
+    };
+
+    let effective_state_dir = state_dir
+        .and_then(canonical_if_exists)
+        .or_else(|| {
+            std::env::var_os("POLYCLAVE_STATE_DIR")
+                .filter(|v| !v.is_empty())
+                .and_then(|v| canonical_if_exists(Path::new(&v)))
+        })
+        .or_else(|| {
+            profile_home
+                .as_ref()
+                .and_then(|h| canonical_if_exists(&h.join("Library/Application Support/polyclave")))
+        })
+        .unwrap_or_else(|| scratch.path().to_path_buf());
+
+    let mut read_only_paths = Vec::new();
+    let mut denied_read_paths = Vec::new();
+
+    if let Some(mirror) = mirror_path.and_then(canonical_if_exists) {
+        push_unique_path(&mut read_only_paths, mirror);
+    } else if let Some(common_git) = resolve_worktree_common_git_dir(&canon_wt) {
+        push_unique_path(&mut read_only_paths, common_git);
+    }
+
+    if let Some(co) = project_checkout {
+        if let Some(nm) = canonical_if_exists(&co.join("apps/polyclave-app/ui/node_modules")) {
+            push_unique_path(&mut read_only_paths, nm);
+        }
+    }
+
+    let toolchain_home = host_real_home.as_ref().or(profile_home.as_ref());
+    let resolved_cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| canonical_if_exists(Path::new(&v)))
+        .or_else(|| toolchain_home.and_then(|h| canonical_if_exists(&h.join(".cargo"))));
+    if let Some(ref cargo_home) = resolved_cargo_home {
+        let under_override_home = home_override.is_some()
+            && profile_home
+                .as_ref()
+                .is_some_and(|h| cargo_home.starts_with(h));
+        if !under_override_home {
+            push_unique_path(&mut read_only_paths, cargo_home.clone());
+        }
+        push_unique_path(&mut denied_read_paths, cargo_home.join("credentials"));
+        push_unique_path(&mut denied_read_paths, cargo_home.join("credentials.toml"));
+    }
+
+    let resolved_rustup_home = std::env::var_os("RUSTUP_HOME")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| canonical_if_exists(Path::new(&v)))
+        .or_else(|| toolchain_home.and_then(|h| canonical_if_exists(&h.join(".rustup"))));
+    if let Some(ref rustup_home) = resolved_rustup_home {
+        let under_override_home = home_override.is_some()
+            && profile_home
+                .as_ref()
+                .is_some_and(|h| rustup_home.starts_with(h));
+        if !under_override_home {
+            push_unique_path(&mut read_only_paths, rustup_home.clone());
+        }
+    }
+
+    let resolved_nvm_dir = std::env::var_os("NVM_DIR")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| canonical_if_exists(Path::new(&v)))
+        .or_else(|| toolchain_home.and_then(|h| canonical_if_exists(&h.join(".nvm"))));
+    if let Some(ref nvm_dir) = resolved_nvm_dir {
+        let under_override_home = home_override.is_some()
+            && profile_home
+                .as_ref()
+                .is_some_and(|h| nvm_dir.starts_with(h));
+        if !under_override_home {
+            push_unique_path(&mut read_only_paths, nvm_dir.clone());
+        }
+    }
+
+    if let Some(pw_dir) = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
+        .filter(|v| !v.is_empty())
+        .and_then(|v| canonical_if_exists(Path::new(&v)))
+    {
+        push_unique_path(&mut read_only_paths, pw_dir);
+    }
+
+    if is_browser_check(cmd_spec) {
+        if let Some(browser_path) = configured_chromium_path(cmd_spec) {
+            if let Some(canon_browser) = canonical_if_exists(Path::new(&browser_path)) {
+                push_unique_path(
+                    &mut read_only_paths,
+                    app_bundle_root(&canon_browser).to_path_buf(),
+                );
+            }
+        }
+    }
+
+    if let Some(canon_exe) = canonical_if_exists(executable) {
+        if let Some(ref home) = profile_home {
+            if canon_exe.starts_with(home)
+                && !canon_exe.starts_with(&canon_wt)
+                && !read_only_paths.iter().any(|p| canon_exe.starts_with(p))
+            {
+                let toolchain_root = canon_exe
+                    .parent()
+                    .and_then(|p| {
+                        if p.file_name().is_some_and(|n| n == "bin") {
+                            p.parent().filter(|gp| *gp != home.as_path()).or(Some(p))
+                        } else {
+                            Some(p)
+                        }
+                    })
+                    .filter(|p| *p != home.as_path())
+                    .unwrap_or(&canon_exe);
+                push_unique_path(&mut read_only_paths, toolchain_root.to_path_buf());
+            }
+        }
+    }
+
+    let mut iso = polyclave_adapters::MacosSeatbeltIsolation::detect(&effective_state_dir)
+        .ok_or_else(|| fail(NO_SANDBOX_REASON.to_owned()))?;
+    if let Some(home) = profile_home {
+        iso = iso.with_home_dir(home);
+    }
+
+    let mut target_args: Vec<std::ffi::OsString> =
+        cmd_spec.args.iter().map(std::ffi::OsString::from).collect();
+    if cmd_spec.pass_base_sha {
+        target_args.push(std::ffi::OsString::from(base_sha));
+    }
+
+    let sandbox_paths = polyclave_adapters::HostCheckSandboxPaths {
+        worktree: canon_wt,
+        cargo_target_dir: canon_target_dir.clone(),
+        scratch_home: scratch_home.clone(),
+        scratch_tmpdir: scratch_tmp.clone(),
+        read_only_paths,
+        denied_read_paths,
+    };
+    let (sandbox_bin, sandbox_args) = iso
+        .wrap_host_check(executable, &target_args, &sandbox_paths)
+        .map_err(|err| fail(format!("failed to prepare host check sandbox: {err}")))?;
+
+    let mut child = Command::new(&sandbox_bin);
+    check_command_allowed_env(&mut child);
+    for (key, val) in &cmd_spec.env {
+        if std::env::var_os(key).filter(|v| !v.is_empty()).is_none() {
+            child.env(key, val);
+        }
+    }
+    child
+        .env("HOME", &scratch_home)
+        .env("TMPDIR", &scratch_tmp)
+        .env("TMP", &scratch_tmp)
+        .env("TEMP", &scratch_tmp)
+        .env("XDG_CACHE_HOME", scratch_home.join(".cache"))
+        .env("XDG_CONFIG_HOME", scratch_home.join(".config"))
+        .env("XDG_DATA_HOME", scratch_home.join(".local/share"));
+    if let Some(ref cargo_home) = resolved_cargo_home {
+        child.env("CARGO_HOME", cargo_home);
+    }
+    if let Some(ref rustup_home) = resolved_rustup_home {
+        child.env("RUSTUP_HOME", rustup_home);
+    }
+    if let Some(ref target_dir) = canon_target_dir {
+        child.env("CARGO_TARGET_DIR", target_dir);
+    }
+    child
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(&canon_workdir)
+        .args(&sandbox_args);
+    Ok((child, scratch))
+}
+
+impl RealHostCheckRunner {
+    fn run_check_inner<'a>(
         &'a self,
         worktree_path: &'a Path,
         base_sha: &'a str,
-        _head_sha: &'a str,
         cmd: &'a HostCheckCommand,
+        ctx: &'a HostCheckContext,
     ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
         let wt = worktree_path.to_path_buf();
         let base_sha = base_sha.to_owned();
         let cmd_spec = cmd.clone();
-        let cargo_target_dir = self.cargo_target_dir.clone();
-        let project_checkout = self.project_checkout.clone();
+        let cargo_target_dir = self
+            .cargo_target_dir
+            .clone()
+            .or_else(|| ctx.cargo_target_dir.clone());
+        let project_checkout = self
+            .project_checkout
+            .clone()
+            .or_else(|| ctx.project_checkout.clone());
+        let state_dir = self.state_dir.clone().or_else(|| ctx.state_dir.clone());
+        let mirror_path = ctx.mirror_path.clone();
+        #[cfg(test)]
+        let home_override = self.home_dir.clone();
+        #[cfg(not(test))]
+        let home_override: Option<PathBuf> = None;
         let free_space_guard = self.free_space_guard.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
@@ -1123,177 +1510,231 @@ impl HostCheckRunner for RealHostCheckRunner {
                         }
                     }
                 }
-                let executable = if cmd_spec.program.contains('/') {
-                    wt.join(&cmd_spec.program)
-                } else {
-                    match resolve_cli_binary(Path::new(&cmd_spec.program)) {
-                        Ok(bin) => bin,
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (&workdir, &base_sha, &state_dir, &mirror_path, &home_override);
+                    return Ok(HostCheckOutcome {
+                        command: display,
+                        exit_status: -1,
+                        output: NO_SANDBOX_REASON.to_owned(),
+                        passed: false,
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let executable = if cmd_spec.program.contains('/') {
+                        wt.join(&cmd_spec.program)
+                    } else {
+                        match resolve_cli_binary(Path::new(&cmd_spec.program)) {
+                            Ok(bin) => bin,
+                            Err(err) => {
+                                return Ok(HostCheckOutcome {
+                                    command: display,
+                                    exit_status: -1,
+                                    output: format!("failed to resolve check command: {err}"),
+                                    passed: false,
+                                });
+                            }
+                        }
+                    };
+                    let (mut child, _scratch_guard) = match prepare_macos_sandboxed_command(
+                        &wt,
+                        &workdir,
+                        &executable,
+                        &cmd_spec,
+                        &base_sha,
+                        cargo_target_dir.as_deref(),
+                        project_checkout.as_deref(),
+                        state_dir.as_deref(),
+                        mirror_path.as_deref(),
+                        home_override.as_deref(),
+                    ) {
+                        Ok(prepared) => prepared,
+                        Err(outcome) => return Ok(outcome),
+                    };
+                    const MAX_OUTPUT_BYTES: usize = 8192;
+                    let mut spawned = match child.spawn() {
+                        Ok(child) => child,
                         Err(err) => {
                             return Ok(HostCheckOutcome {
                                 command: display,
                                 exit_status: -1,
-                                output: format!("failed to resolve check command: {err}"),
+                                output: format!("failed to execute check command: {err}"),
                                 passed: false,
                             });
                         }
-                    }
-                };
-                let mut child = Command::new(executable);
-                check_command_allowed_env(&mut child);
-                for (key, val) in &cmd_spec.env {
-                    if std::env::var_os(key).filter(|v| !v.is_empty()).is_none() {
-                        child.env(key, val);
-                    }
-                }
-                if let Some(ref target_dir) = cargo_target_dir {
-                    if let Err(err) = std::fs::create_dir_all(target_dir) {
-                        return Ok(HostCheckOutcome {
-                            command: display,
-                            exit_status: -1,
-                            output: format!("failed to prepare shared Cargo target dir: {err}"),
-                            passed: false,
-                        });
-                    }
-                    child.env("CARGO_TARGET_DIR", target_dir);
-                }
-                child
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .current_dir(&workdir)
-                    .args(&cmd_spec.args);
-                if cmd_spec.pass_base_sha {
-                    child.arg(&base_sha);
-                }
-                const MAX_OUTPUT_BYTES: usize = 8192;
-                let mut spawned = match child.spawn() {
-                    Ok(child) => child,
-                    Err(err) => {
-                        return Ok(HostCheckOutcome {
-                            command: display,
-                            exit_status: -1,
-                            output: format!("failed to execute check command: {err}"),
-                            passed: false,
-                        });
-                    }
-                };
-                fn drain_bounded_pipe(
-                    reader: Option<impl std::io::Read>,
-                    max_bytes: usize,
-                ) -> std::io::Result<(Vec<u8>, bool)> {
-                    let Some(mut reader) = reader else {
-                        return Ok((Vec::new(), false));
                     };
-                    let mut buf = Vec::new();
-                    let mut truncated = false;
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        match reader.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if buf.len() < max_bytes {
-                                    let take = (max_bytes - buf.len()).min(n);
-                                    buf.extend_from_slice(&chunk[..take]);
-                                    if take < n {
+                    fn drain_bounded_pipe(
+                        reader: Option<impl std::io::Read>,
+                        max_bytes: usize,
+                    ) -> std::io::Result<(Vec<u8>, bool)> {
+                        let Some(mut reader) = reader else {
+                            return Ok((Vec::new(), false));
+                        };
+                        let mut buf = Vec::new();
+                        let mut truncated = false;
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match reader.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if buf.len() < max_bytes {
+                                        let take = (max_bytes - buf.len()).min(n);
+                                        buf.extend_from_slice(&chunk[..take]);
+                                        if take < n {
+                                            truncated = true;
+                                        }
+                                    } else {
                                         truncated = true;
                                     }
-                                } else {
-                                    truncated = true;
                                 }
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(err) => return Err(err),
                             }
-                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(err) => return Err(err),
                         }
+                        Ok((buf, truncated))
                     }
-                    Ok((buf, truncated))
-                }
-                let stdout_pipe = spawned.stdout.take();
-                let stderr_pipe = spawned.stderr.take();
-                let (stdout_res, stderr_res) = std::thread::scope(|scope| {
-                    let stdout_handle =
-                        scope.spawn(|| drain_bounded_pipe(stdout_pipe, MAX_OUTPUT_BYTES));
-                    let stderr_res = drain_bounded_pipe(stderr_pipe, MAX_OUTPUT_BYTES);
-                    let stdout_res = stdout_handle
-                        .join()
-                        .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
-                    (stdout_res, stderr_res)
-                });
-                let status = match spawned.wait() {
-                    Ok(status) => status,
-                    Err(err) => {
-                        return Ok(HostCheckOutcome {
-                            command: display,
-                            exit_status: -1,
-                            output: format!("failed to wait for check command: {err}"),
-                            passed: false,
-                        });
-                    }
-                };
-                let (stdout_bytes, stdout_truncated) = match stdout_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return Ok(HostCheckOutcome {
-                            command: display,
-                            exit_status: -1,
-                            output: format!("failed to read check stdout: {err}"),
-                            passed: false,
-                        });
-                    }
-                };
-                let (stderr_bytes, stderr_truncated) = match stderr_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return Ok(HostCheckOutcome {
-                            command: display,
-                            exit_status: -1,
-                            output: format!("failed to read check stderr: {err}"),
-                            passed: false,
-                        });
-                    }
-                };
-                let stdout = String::from_utf8_lossy(&stdout_bytes);
-                let stderr = String::from_utf8_lossy(&stderr_bytes);
-                let combined = match (stdout.trim(), stderr.trim()) {
-                    ("", "") => String::new(),
-                    (_, "") => stdout.into_owned(),
-                    ("", _) => stderr.into_owned(),
-                    _ => format!("{stdout}\n{stderr}"),
-                };
-                let stream_truncated = stdout_truncated || stderr_truncated;
-                let bounded = if !stream_truncated && combined.len() <= MAX_OUTPUT_BYTES {
-                    combined.clone()
-                } else {
-                    let cut = combined.floor_char_boundary(MAX_OUTPUT_BYTES);
-                    format!("{}\n[output truncated]", &combined[..cut])
-                };
-                let final_output = if !status.success()
-                    && is_browser_check(&cmd_spec)
-                    && is_missing_browser_error(&combined)
-                {
-                    if bounded.is_empty() {
-                        "browser not installed".to_owned()
+                    let stdout_pipe = spawned.stdout.take();
+                    let stderr_pipe = spawned.stderr.take();
+                    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+                        let stdout_handle =
+                            scope.spawn(|| drain_bounded_pipe(stdout_pipe, MAX_OUTPUT_BYTES));
+                        let stderr_res = drain_bounded_pipe(stderr_pipe, MAX_OUTPUT_BYTES);
+                        let stdout_res = stdout_handle
+                            .join()
+                            .unwrap_or_else(|_| Err(std::io::Error::other("stdout reader panicked")));
+                        (stdout_res, stderr_res)
+                    });
+                    let status = match spawned.wait() {
+                        Ok(status) => status,
+                        Err(err) => {
+                            return Ok(HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output: format!("failed to wait for check command: {err}"),
+                                passed: false,
+                            });
+                        }
+                    };
+                    let (stdout_bytes, stdout_truncated) = match stdout_res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Ok(HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output: format!("failed to read check stdout: {err}"),
+                                passed: false,
+                            });
+                        }
+                    };
+                    let (stderr_bytes, stderr_truncated) = match stderr_res {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return Ok(HostCheckOutcome {
+                                command: display,
+                                exit_status: -1,
+                                output: format!("failed to read check stderr: {err}"),
+                                passed: false,
+                            });
+                        }
+                    };
+                    let stdout = String::from_utf8_lossy(&stdout_bytes);
+                    let stderr = String::from_utf8_lossy(&stderr_bytes);
+                    let combined = match (stdout.trim(), stderr.trim()) {
+                        ("", "") => String::new(),
+                        (_, "") => stdout.into_owned(),
+                        ("", _) => stderr.into_owned(),
+                        _ => format!("{stdout}\n{stderr}"),
+                    };
+                    let stream_truncated = stdout_truncated || stderr_truncated;
+                    let bounded = if !stream_truncated && combined.len() <= MAX_OUTPUT_BYTES {
+                        combined.clone()
                     } else {
-                        let prefixed = format!("browser not installed: {bounded}");
-                        if prefixed.len() <= MAX_OUTPUT_BYTES {
-                            prefixed
+                        let cut = combined.floor_char_boundary(MAX_OUTPUT_BYTES);
+                        format!("{}\n[output truncated]", &combined[..cut])
+                    };
+                    let final_output = if !status.success()
+                        && is_browser_check(&cmd_spec)
+                        && is_missing_browser_error(&combined)
+                    {
+                        if bounded.is_empty() {
+                            "browser not installed".to_owned()
                         } else {
-                            let cut = prefixed.floor_char_boundary(MAX_OUTPUT_BYTES);
-                            format!("{}\n[output truncated]", &prefixed[..cut])
+                            let prefixed = format!("browser not installed: {bounded}");
+                            if prefixed.len() <= MAX_OUTPUT_BYTES {
+                                prefixed
+                            } else {
+                                let cut = prefixed.floor_char_boundary(MAX_OUTPUT_BYTES);
+                                format!("{}\n[output truncated]", &prefixed[..cut])
+                            }
                         }
-                    }
-                } else {
-                    bounded
-                };
-                Ok(HostCheckOutcome {
-                    command: display,
-                    exit_status: status.code().unwrap_or(-1),
-                    output: final_output,
-                    passed: status.success(),
-                })
+                    } else if !status.success() && bounded.is_empty() {
+                        use std::os::unix::process::ExitStatusExt;
+                        if let Some(sig) = status.signal() {
+                            format!("sandboxed check terminated by signal {sig}")
+                        } else {
+                            format!(
+                                "sandboxed check exited with status {}",
+                                status.code().unwrap_or(-1)
+                            )
+                        }
+                    } else {
+                        bounded
+                    };
+                    Ok(HostCheckOutcome {
+                        command: display,
+                        exit_status: status.code().unwrap_or(-1),
+                        output: final_output,
+                        passed: status.success(),
+                    })
+                }
             })
             .await
             .map_err(|_| Error::Transport)?
         })
+    }
+}
+
+impl HostCheckRunner for RealHostCheckRunner {
+    fn commands_for_range(&self, touched_files: &[String]) -> Vec<HostCheckCommand> {
+        self.commands
+            .iter()
+            .filter(|cmd| match cmd.when_touches_prefix.as_deref() {
+                None => true,
+                Some(prefix) => {
+                    let prefix_slash = format!("{prefix}/");
+                    touched_files
+                        .iter()
+                        .any(|path| path == prefix || path.starts_with(&prefix_slash))
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn run_check<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        base_sha: &'a str,
+        _head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+    ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+        Box::pin(async move {
+            let ctx = HostCheckContext::default();
+            self.run_check_inner(worktree_path, base_sha, cmd, &ctx)
+                .await
+        })
+    }
+
+    fn run_check_in_context<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        base_sha: &'a str,
+        _head_sha: &'a str,
+        cmd: &'a HostCheckCommand,
+        ctx: &'a HostCheckContext,
+    ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+        self.run_check_inner(worktree_path, base_sha, cmd, ctx)
     }
 }
 
@@ -4100,6 +4541,30 @@ async fn execute_job_branch_gate(
         return Ok(waiting);
     }
 
+    if !host_check_sandbox_available() {
+        gate = deps
+            .store
+            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::Approved)
+            .map_err(map_store_err)?;
+        if gate.status != PrGateStatus::Approved {
+            return Ok(gate);
+        }
+        let waiting = deps
+            .store
+            .await_human_approval_with_detail(&gate.id, &current_head, Some(NO_SANDBOX_REASON))
+            .map_err(map_store_err)?;
+        enqueue_hub_notice(
+            &deps.store,
+            notice_hub.as_deref(),
+            &format!("pr_gate:{}:awaiting_human", waiting.id),
+            &format!(
+                "PR gate {} passed review on {}; {NO_SANDBOX_REASON}; awaiting human approval",
+                waiting.id, waiting.branch
+            ),
+        );
+        return Ok(waiting);
+    }
+
     // Run CI-aligned host checks in a disposable worktree at `current_head`
     // before waiting for human approval.
     gate = deps
@@ -4119,6 +4584,7 @@ async fn execute_job_branch_gate(
     let changed_files =
         polyclave_core::scope::read_touched_paths(&req.mirror_path, &req.base_sha, &current_head)
             .map_err(map_git_err)?;
+    let state_dir = deps.store.db_path().parent().map(Path::to_path_buf);
     let cargo_target_dir = req.cargo_target_dir.clone().or_else(|| {
         let repo = req.repo_cwd.as_deref()?;
         let state = req.mirror_path.parent()?.parent()?;
@@ -4127,6 +4593,12 @@ async fn execute_job_branch_gate(
             &cache, repo,
         ))
     });
+    let check_ctx = HostCheckContext {
+        state_dir,
+        mirror_path: Some(req.mirror_path.clone()),
+        cargo_target_dir: cargo_target_dir.clone(),
+        project_checkout: req.repo_cwd.clone(),
+    };
     let runner: Arc<dyn HostCheckRunner> = deps.check_runner.clone().unwrap_or_else(|| {
         let mut runner = RealHostCheckRunner::ci_aligned();
         if let Some(dir) = cargo_target_dir {
@@ -4161,7 +4633,10 @@ async fn execute_job_branch_gate(
                 {
                     return Err(GitError::Invalid("failed to record host check start"));
                 }
-                let outcome = match runner.run_check(&wt_path, &base_sha, &head_sha, &cmd).await {
+                let outcome = match runner
+                    .run_check_in_context(&wt_path, &base_sha, &head_sha, &cmd, &check_ctx)
+                    .await
+                {
                     Ok(out) => out,
                     Err(err) => HostCheckOutcome {
                         command: display,
@@ -4197,9 +4672,15 @@ async fn execute_job_branch_gate(
 
     if let Some(failed) = check_failure {
         let missing_browser = failed.output.starts_with("browser not installed");
+        let sandbox_denial = detect_sandbox_denial(&failed.output);
         let detail = if missing_browser {
             format!(
                 "host check failed: {} (browser not installed)",
+                failed.command
+            )
+        } else if let Some(reason) = sandbox_denial {
+            format!(
+                "host check failed: {} (sandbox denied: {reason})",
                 failed.command
             )
         } else {
@@ -4212,6 +4693,11 @@ async fn execute_job_branch_gate(
         let notice = if missing_browser {
             format!(
                 "PR gate {} host check failed ({}, exit {}): browser not installed",
+                awaiting_gate.id, failed.command, failed.exit_status
+            )
+        } else if let Some(reason) = sandbox_denial {
+            format!(
+                "PR gate {} host check failed ({}, exit {}): sandbox denied ({reason})",
                 awaiting_gate.id, failed.command, failed.exit_status
             )
         } else {

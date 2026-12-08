@@ -183,6 +183,11 @@ impl Store {
         })))
     }
 
+    /// Returns the filesystem path to the SQLite database file.
+    pub fn db_path(&self) -> &Path {
+        &self.0.path
+    }
+
     #[cfg(test)]
     pub fn gate_next_read(&self, gate: impl FnOnce() + Send + 'static) {
         let mut slot = self.0.read_gate.lock().unwrap_or_else(|e| e.into_inner());

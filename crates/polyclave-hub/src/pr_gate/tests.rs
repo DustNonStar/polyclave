@@ -5630,6 +5630,7 @@ fn job_branch_request(
     }
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_gate_real_path_reviews_two_commits_runs_checks_and_stops_at_approval() {
     let fix = setup_job_branch_scratch("lead/gate-local");
@@ -5754,6 +5755,7 @@ async fn job_branch_gate_on_single_account_never_pushes_or_opens_pr() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_gate_failing_check_keeps_gate_and_names_command() {
     let fix = setup_job_branch_scratch("lead/failing-check");
@@ -6116,6 +6118,7 @@ async fn job_branch_gate_requires_reviewer_and_refuses_github_approval() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_guard() {
     let fix = setup_job_branch_scratch("lead/cargo-cache");
@@ -6213,7 +6216,7 @@ async fn host_checks_set_shared_cargo_target_dir_and_enforce_cache_free_space_gu
     assert!(!fix2.repo.join("target").exists());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_stale() {
     let dir = tempfile::tempdir().unwrap();
@@ -6356,6 +6359,7 @@ async fn ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_sta
     );
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_without_duplicate_review(
 ) {
@@ -6363,12 +6367,17 @@ async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_
     fix.store
         .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
         .unwrap();
-    let req = job_branch_request(
+    let cache_dir = fix._dir.path().join("polyclave-cache");
+    let shared_target = polyclave_core::worktree::shared_cargo_target_dir(&cache_dir, &fix.repo);
+    std::fs::create_dir_all(&shared_target).unwrap();
+    let shared_target = polyclave_os::canonical_real_path(&shared_target).unwrap();
+    let mut req = job_branch_request(
         &fix,
         "lead/restart-checks",
         &fix.c2_sha,
         ScmPolicy::LocalOnly,
     );
+    req.cargo_target_dir = Some(shared_target.clone());
     let (admitted, _) = admit_pr_gate(&fix.store, &req).unwrap();
 
     // Simulate completed review and transition to AwaitingChecks before the crash.
@@ -6396,7 +6405,7 @@ async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_
         .unwrap();
 
     // Simulate a started-but-unfinished check row left behind by a crash during AwaitingChecks.
-    let counter_file = fix._dir.path().join("check-runs.txt");
+    let counter_file = shared_target.join("check-runs.txt");
     let cmd = HostCheckCommand {
         program: "sh".into(),
         args: vec![
@@ -6464,6 +6473,7 @@ async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_
     assert_eq!(runs_recorded.lines().count(), 1);
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_gate_awaiting_checks_resumes_without_reviewer_lookup() {
     let fix = setup_job_branch_scratch("lead/resume-no-reviewer");
@@ -6543,6 +6553,7 @@ async fn job_branch_gate_awaiting_checks_resumes_without_reviewer_lookup() {
     assert!(settled.host_checks[0].passed);
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn ci_aligned_host_checks_include_browser_channel_and_report_missing_browser() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -6736,7 +6747,7 @@ async fn ci_aligned_host_checks_include_browser_channel_and_report_missing_brows
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn host_check_streams_bounded_output_without_buffering_megabytes() {
     let fix = setup_job_branch_scratch("lead/bounded-output");
@@ -6794,6 +6805,7 @@ async fn host_check_streams_bounded_output_without_buffering_megabytes() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn job_branch_gate_host_checks_off_by_default_and_enabled_when_opted_in() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6903,4 +6915,374 @@ async fn job_branch_gate_host_checks_off_by_default_and_enabled_when_opted_in() 
     assert_eq!(gate_on.host_checks.len(), 1);
     assert!(gate_on.host_checks[0].passed);
     assert_eq!(on_runner.0.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_host_checks_sandbox_denies_network_and_credentials_and_allows_cache_write() {
+    let run_sandboxed_case = |branch: &str,
+                              cmd: HostCheckCommand,
+                              fake_home: Option<PathBuf>,
+                              cargo_target_dir: Option<PathBuf>| {
+        let branch = branch.to_owned();
+        async move {
+            let fix = setup_job_branch_scratch(&branch);
+            fix.store
+                .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+                .unwrap();
+            let state_token = fix._dir.path().join("device-token");
+            std::fs::write(&state_token, "fixture-state-token-marker").unwrap();
+
+            let mut runner = RealHostCheckRunner::with_commands(vec![cmd]);
+            if let Some(home) = fake_home {
+                runner = runner.with_home_dir(home);
+            }
+            let deps = PrGateDeps {
+                store: fix.store.clone(),
+                scm: RacingScm::new(EnableAnswer::Armed),
+                reviewer: Arc::new(CapturingJobReviewer {
+                    verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+                    seen: Mutex::new(Vec::new()),
+                }),
+                worker_revise: None,
+                pusher: Arc::new(MockPusher {
+                    pushed: Mutex::new(Vec::new()),
+                }),
+                check_runner: Some(Arc::new(runner)),
+            };
+            let mut req = job_branch_request(&fix, &branch, &fix.c2_sha, ScmPolicy::LocalOnly);
+            req.cargo_target_dir = cargo_target_dir;
+            let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+            let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+                .await
+                .unwrap();
+            (fix, gate)
+        }
+    };
+
+    // (a1) Loopback TCP connection attempt fails with recorded reason and listener gets no connection.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (_fix_loop, gate_loop) = run_sandboxed_case(
+        "lead/sb-loopback",
+        HostCheckCommand {
+            program: "/usr/bin/python3".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "import socket; socket.create_connection(('127.0.0.1', {port}), timeout=2)"
+                ),
+            ],
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+            env: Vec::new(),
+        },
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(gate_loop.status, PrGateStatus::AwaitingChecks);
+    assert_eq!(gate_loop.host_checks.len(), 1);
+    assert!(!gate_loop.host_checks[0].passed);
+    assert!(
+        gate_loop.host_checks[0]
+            .output
+            .contains("Operation not permitted"),
+        "unexpected loopback output: {}",
+        gate_loop.host_checks[0].output
+    );
+    assert!(
+        gate_loop
+            .status_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("sandbox denied")),
+        "{:?}",
+        gate_loop.status_detail
+    );
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "loopback listener unexpectedly received a connection"
+    );
+
+    // (a2) Non-loopback TCP connection attempt fails with recorded reason.
+    let (_fix_remote, gate_remote) = run_sandboxed_case(
+        "lead/sb-remote",
+        HostCheckCommand {
+            program: "/usr/bin/python3".into(),
+            args: vec![
+                "-c".into(),
+                "import socket; socket.create_connection(('192.0.2.1', 443), timeout=2)".into(),
+            ],
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+            env: Vec::new(),
+        },
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(gate_remote.status, PrGateStatus::AwaitingChecks);
+    assert_eq!(gate_remote.host_checks.len(), 1);
+    assert!(!gate_remote.host_checks[0].passed);
+    assert!(
+        gate_remote.host_checks[0]
+            .output
+            .contains("Operation not permitted"),
+        "unexpected non-loopback output: {}",
+        gate_remote.host_checks[0].output
+    );
+    assert!(
+        gate_remote
+            .status_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("sandbox denied")),
+        "{:?}",
+        gate_remote.status_detail
+    );
+
+    // (b) Planted fake credentials in fake_home and state_dir token cannot be read or leaked.
+    let fake_root = tempfile::tempdir().unwrap();
+    let fake_root_canon = polyclave_os::canonical_real_path(fake_root.path()).unwrap();
+    let fake_home = fake_root_canon.join("fake-home");
+    std::fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".config/gh")).unwrap();
+    std::fs::create_dir_all(fake_home.join("Library/Keychains")).unwrap();
+
+    let planted = [
+        (
+            "ssh",
+            fake_home.join(".ssh/id_fixture"),
+            "fixture-ssh-marker-do-not-leak",
+        ),
+        (
+            "gh",
+            fake_home.join(".config/gh/hosts.yml"),
+            "fixture-gh-marker-do-not-leak",
+        ),
+        (
+            "netrc",
+            fake_home.join(".netrc"),
+            "fixture-netrc-marker-do-not-leak",
+        ),
+        (
+            "keychain",
+            fake_home.join("Library/Keychains/login.keychain-db"),
+            "fixture-keychain-marker-do-not-leak",
+        ),
+        (
+            "homefile",
+            fake_home.join("notes.txt"),
+            "fixture-home-file-marker",
+        ),
+    ];
+    for (_, path, marker) in &planted {
+        std::fs::write(path, marker).unwrap();
+    }
+    for (tag, path, marker) in &planted {
+        let (_fix_cred, gate_cred) = run_sandboxed_case(
+            &format!("lead/sb-cred-{tag}"),
+            HostCheckCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), format!("cat '{}'", path.display())],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+            Some(fake_home.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(gate_cred.status, PrGateStatus::AwaitingChecks);
+        assert_eq!(gate_cred.host_checks.len(), 1);
+        assert!(!gate_cred.host_checks[0].passed);
+        assert!(
+            gate_cred.host_checks[0]
+                .output
+                .contains("Operation not permitted"),
+            "{tag} output: {}",
+            gate_cred.host_checks[0].output
+        );
+        assert!(!gate_cred.host_checks[0].output.contains(marker));
+        assert!(!gate_cred
+            .status_detail
+            .as_deref()
+            .unwrap_or("")
+            .contains(marker));
+    }
+
+    // State-dir token file is also unreadable.
+    let fix_state = setup_job_branch_scratch("lead/sb-state-token");
+    fix_state
+        .store
+        .set_job_branch_host_checks_enabled(fix_state.repo.to_str().unwrap(), true)
+        .unwrap();
+    let state_token = fix_state._dir.path().join("device-token");
+    std::fs::write(&state_token, "fixture-state-token-marker").unwrap();
+    let state_token = polyclave_os::canonical_real_path(&state_token).unwrap();
+    let deps_state = PrGateDeps {
+        store: fix_state.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(Arc::new(RealHostCheckRunner::with_commands(vec![
+            HostCheckCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), format!("cat '{}'", state_token.display())],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+        ]))),
+    };
+    let req_state = job_branch_request(
+        &fix_state,
+        "lead/sb-state-token",
+        &fix_state.c2_sha,
+        ScmPolicy::LocalOnly,
+    );
+    let (admitted_state, selected_state) = admit_pr_gate(&deps_state.store, &req_state).unwrap();
+    let gate_state =
+        execute_admitted_pr_gate(&deps_state, admitted_state, req_state, selected_state)
+            .await
+            .unwrap();
+    assert_eq!(gate_state.status, PrGateStatus::AwaitingChecks);
+    assert!(!gate_state.host_checks[0].passed);
+    assert!(
+        gate_state.host_checks[0]
+            .output
+            .contains("Operation not permitted"),
+        "{}",
+        gate_state.host_checks[0].output
+    );
+    assert!(!gate_state.host_checks[0]
+        .output
+        .contains("fixture-state-token-marker"));
+
+    // (c) Ordinary check passes, uses scratch HOME, and writes into shared cache dir.
+    let cache_root = fake_root_canon.join("polyclave-cache");
+    let shared_target = cache_root.join("cargo-target/sb-pass");
+    std::fs::create_dir_all(&shared_target).unwrap();
+    let shared_target = polyclave_os::canonical_real_path(&shared_target).unwrap();
+    let (_fix_pass, gate_pass) = run_sandboxed_case(
+        "lead/sb-pass",
+        HostCheckCommand {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "test \"$HOME\" != '{}' && printf 'cached-ok' > \"$CARGO_TARGET_DIR/sandbox-probe.txt\" && cat \"$CARGO_TARGET_DIR/sandbox-probe.txt\"",
+                    fake_home.display()
+                ),
+            ],
+            workdir_rel: None,
+            when_touches_prefix: None,
+            pass_base_sha: false,
+            env: Vec::new(),
+        },
+        Some(fake_home),
+        Some(shared_target.clone()),
+    )
+    .await;
+    assert_eq!(gate_pass.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate_pass.host_checks.len(), 1);
+    assert!(gate_pass.host_checks[0].passed);
+    assert_eq!(gate_pass.host_checks[0].output.trim(), "cached-ok");
+    assert_eq!(
+        std::fs::read_to_string(shared_target.join("sandbox-probe.txt")).unwrap(),
+        "cached-ok"
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn job_branch_host_checks_skip_without_sandbox_on_non_macos_and_stop_at_approval() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRunner(AtomicUsize);
+    impl HostCheckRunner for CountingRunner {
+        fn commands_for_range(&self, _touched_files: &[String]) -> Vec<HostCheckCommand> {
+            vec![HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            }]
+        }
+        fn run_check<'a>(
+            &'a self,
+            _worktree_path: &'a Path,
+            _base_sha: &'a str,
+            _head_sha: &'a str,
+            cmd: &'a HostCheckCommand,
+        ) -> BoxFuture<'a, Result<HostCheckOutcome>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let command = cmd.display_command();
+            Box::pin(async move {
+                Ok(HostCheckOutcome {
+                    command,
+                    exit_status: 0,
+                    output: "ok".into(),
+                    passed: true,
+                })
+            })
+        }
+    }
+
+    let fix = setup_job_branch_scratch("lead/no-sandbox");
+    fix.store
+        .set_job_branch_host_checks_enabled(fix.repo.to_str().unwrap(), true)
+        .unwrap();
+    let runner = Arc::new(CountingRunner(AtomicUsize::new(0)));
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(CapturingJobReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Approve]),
+            seen: Mutex::new(Vec::new()),
+        }),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: Some(runner.clone()),
+    };
+    let req = job_branch_request(&fix, "lead/no-sandbox", &fix.c2_sha, ScmPolicy::LocalOnly);
+    let (admitted, selected) = admit_pr_gate(&deps.store, &req).unwrap();
+    let gate = execute_admitted_pr_gate(&deps, admitted, req, selected)
+        .await
+        .unwrap();
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gate.status_detail.as_deref(), Some(NO_SANDBOX_REASON));
+    assert!(gate.host_checks.is_empty());
+    assert_eq!(runner.0.load(Ordering::SeqCst), 0);
+
+    // Direct RealHostCheckRunner also refuses to run unsandboxed on non-macOS platforms.
+    let direct_runner = RealHostCheckRunner::with_commands(Vec::new());
+    let direct_cmd = HostCheckCommand {
+        program: "git".into(),
+        args: vec!["--version".into()],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    let direct = direct_runner
+        .run_check(&fix.repo, &fix.base_sha, &fix.c2_sha, &direct_cmd)
+        .await
+        .unwrap();
+    assert!(!direct.passed);
+    assert_eq!(direct.output, NO_SANDBOX_REASON);
 }
