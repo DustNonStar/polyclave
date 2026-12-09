@@ -1295,6 +1295,10 @@ Tests: host: fmt clean, clippy -D warnings clean on polyclave-adapters, acp_brid
 Live check: the daemon was rebuilt with e623c42 and restarted; the lead on agy gemini-4-neon-high called list_branches and branch_commits main and both succeeded (message 1965).
 Not done: merge into main (waits for CI on lead/agy-acp-capture @ e623c42).
 
+### Merge review (merge reviewer, 2026-12-09)
+
+Merged after the handover was written: CI on e623c42 green (check on macOS and Windows, privacy-scan). Step 1 of the handover's next steps is done; the running daemon already has this fix.
+
 ## Merge reviewer handover (2026-12-09, Claude quota out; next merge reviewer: an agy Neon session, then Claude again after the 5-hour reset)
 
 ### State now
