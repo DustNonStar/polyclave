@@ -122,3 +122,80 @@ fn setup_overrides_and_eof_do_not_touch_default_paths() {
         );
     }
 }
+
+#[test]
+fn homebrew_formula_has_install_and_setup_instructions() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let formula = fs::read_to_string(root.join("packaging/homebrew/polyclave.rb")).unwrap();
+    assert!(formula.contains("class Polyclave < Formula"));
+    assert!(formula.contains("bin.install"));
+    assert!(formula.contains("polyclaved setup"));
+}
+
+#[cfg(unix)]
+#[test]
+fn package_checksum_and_install_work() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let result = Command::new("bash")
+        .arg(root.join("scripts/package-cli.sh"))
+        .arg("--binary")
+        .arg(env!("CARGO_BIN_EXE_polyclaved"))
+        .arg("--out-dir")
+        .arg(&out)
+        .args(["--version", "0.0.0-test"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let sums = fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+    let (checksum, filename) = sums.trim().split_once("  ").unwrap();
+    assert!(filename.starts_with("polyclave-cli-0.0.0-test-"));
+    assert!(out.join(filename).is_file());
+    let mut hash = if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("shasum");
+        cmd.args(["-a", "256"]);
+        cmd
+    } else {
+        Command::new("sha256sum")
+    };
+    let actual = hash.arg(out.join(filename)).output().unwrap();
+    assert!(actual.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap(),
+        checksum
+    );
+    assert!(Command::new("tar")
+        .args(["-xzf"])
+        .arg(out.join(filename))
+        .arg("-C")
+        .arg(dir.path())
+        .status()
+        .unwrap()
+        .success());
+    let name = filename.strip_suffix(".tar.gz").unwrap();
+    let prefix = dir.path().join("prefix");
+    assert!(Command::new(dir.path().join(name).join("install.sh"))
+        .env("PREFIX", &prefix)
+        .status()
+        .unwrap()
+        .success());
+    let status = Command::new(prefix.join("bin/polyclaved"))
+        .args(["status", "--json"])
+        .env("POLYCLAVE_STATE_DIR", dir.path().join("state"))
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&status.stdout).unwrap()["status"],
+        "stopped"
+    );
+    assert!(status.stderr.is_empty());
+}
