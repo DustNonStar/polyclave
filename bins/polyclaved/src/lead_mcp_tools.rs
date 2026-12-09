@@ -34,6 +34,7 @@ pub(crate) fn lead_tool_list() -> Value {
         {"name":"get_review_policy","description":"Get the review policy.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"set_review_policy","description":"Set the review policy.","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["mode","blind_seats"],"properties":{"mode":{"type":"string"},"blind_seats":{"type":"array","items":{"type":"object"}},"scm_policy":{"type":"string"},"auto_gate_on_done":{"type":"boolean"},"max_revise_rounds":{"type":"integer","minimum":0}},"additionalProperties":false}},
         {"name":"get_repo_scm","description":"Get repository SCM settings.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"repo_slug":{"type":"string"}},"additionalProperties":false}},
+        {"name":"list_attention","description":"List items needing attention.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"set_repo_scm","description":"Set repository SCM settings.","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["repo_slug"],"properties":{"repo_slug":{"type":"string"},"protected_mode":{"type":["string","null"]},"merger_login":{"type":["string","null"]},"merge_mode":{"type":["string","null"]},"extra_sensitive_paths":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}},
     ]);
     let existing = json!([
@@ -215,7 +216,8 @@ pub(crate) fn lead_tool_list() -> Value {
                         "minimum": 50,
                         "maximum": 30000,
                         "description": "Polling interval in milliseconds (50-30000, default 5000)."
-                    }
+                    },
+                    "notify": { "type": "boolean", "description": "Enable a desktop notification for attention items." }
                 }
             }
         },
@@ -399,6 +401,17 @@ pub(crate) fn dispatch_tool_with_cancel(
             )
         }
         "wait_runs" => dispatch_wait_runs(config, args, cancel),
+        "list_attention" => {
+            require_empty_object(args, "list_attention")?;
+            daemon_request_with_cancel(
+                config.port,
+                &config.state_dir,
+                "GET",
+                "/api/attention",
+                None,
+                Some(cancel),
+            )
+        }
         "resolve_run" => {
             let id = required_id(args, "run_id")?;
             let decision = required_enum(args, "decision", ALLOWED_DECISIONS)?;
@@ -674,6 +687,9 @@ pub(crate) struct WaitRunsArgs {
 }
 
 pub(crate) fn validate_wait_runs_args(args: &Value) -> Result<WaitRunsArgs, String> {
+    if args.get("notify").is_some_and(|v| !v.is_boolean()) {
+        return Err("notify must be a boolean".into());
+    }
     let ids = parse_string_array(args, "run_ids", true)?;
     for id in &ids {
         validate_id_segment("run_id", id)?;
@@ -721,10 +737,117 @@ pub(crate) fn dispatch_wait_runs(
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
     let parsed = validate_wait_runs_args(args)?;
-    match wait_runs_long_poll(config, &parsed, cancel)? {
-        Some(result) => Ok(result),
-        None => wait_runs_with_poll_timeout(config, &parsed, cancel, DEFAULT_HTTP_TIMEOUT),
+    let mut result = match wait_runs_long_poll(config, &parsed, cancel)? {
+        Some(result) => result,
+        None => wait_runs_with_poll_timeout(config, &parsed, cancel, DEFAULT_HTTP_TIMEOUT)?,
+    };
+    let gates = daemon_request_with_deadline(
+        config.port,
+        &config.state_dir,
+        "GET",
+        "/api/pr-gates",
+        None,
+        Instant::now() + Duration::from_secs(2),
+        Some(cancel),
+    )
+    .ok()
+    .and_then(|v| v.as_array().cloned())
+    .unwrap_or_default();
+    if cancel.load(Ordering::SeqCst) {
+        return Err("wait_runs cancelled".into());
     }
+    let completed = result["completed"].as_bool().unwrap_or(false);
+    let runs = result["runs"].as_array_mut().expect("wait result runs");
+    let attention = build_attention(runs, &gates, completed, parsed.timeout_secs);
+    for run in runs {
+        if let Some(obj) = run.as_object_mut() {
+            obj.remove("resolution");
+        }
+    }
+    let enabled = args.get("notify").and_then(Value::as_bool).unwrap_or(false)
+        || std::env::var("POLYCLAVE_CLI_NOTIFY").is_ok_and(|v| v == "1");
+    if let Some(notified) = notify_attention(enabled, &attention, os_notify) {
+        result["notified"] = json!(notified);
+    }
+    result["attention"] = json!(attention);
+    Ok(result)
+}
+
+pub(crate) fn build_attention(
+    runs: &[Value],
+    gates: &[Value],
+    completed: bool,
+    timeout_secs: u64,
+) -> Vec<Value> {
+    let mut items = Vec::new();
+    for run in runs {
+        let id = run["id"].as_str().unwrap_or("");
+        let status = run["status"].as_str().unwrap_or("");
+        let summary = match status {
+            "needs_review" => "Review and resolve this Run".to_owned(),
+            "failed" if run["resolution"].is_null() => "Resolve this failed Run".to_owned(),
+            "interrupted" => "Resolve this interrupted Run".to_owned(),
+            "pending" | "running" if !completed => {
+                format!("Wait elapsed after {timeout_secs} seconds; check this Run")
+            }
+            _ => continue,
+        };
+        items.push(json!({"kind":"run","id":id,"run_id":id,"status":status,"summary":summary}));
+    }
+    for gate in gates {
+        let run_id = gate["run_id"].as_str().unwrap_or("");
+        if !runs.iter().any(|run| run["id"] == run_id) {
+            continue;
+        }
+        let status = gate["status"].as_str().unwrap_or("");
+        let summary = match status {
+            "awaiting_human_approval" => "Review and approve this PR gate",
+            "scope_violation" => "Review this PR gate scope violation",
+            "escalated" => "Review this escalated PR gate",
+            "failed" if gate["resolution"].is_null() => "Review this failed PR gate",
+            _ => continue,
+        };
+        items.push(json!({"kind":"pr_gate","id":gate["id"],"run_id":run_id,"status":status,"summary":summary}));
+    }
+    items
+}
+
+pub(crate) fn notify_attention(
+    enabled: bool,
+    attention: &[Value],
+    notifier: impl FnOnce(&str) -> Result<(), ()>,
+) -> Option<bool> {
+    if !enabled {
+        return None;
+    }
+    if attention.is_empty() {
+        return Some(false);
+    }
+    Some(
+        notifier(&format!(
+            "{} Polyclave items need attention",
+            attention.len()
+        ))
+        .is_ok(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn os_notify(message: &str) -> Result<(), ()> {
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("osascript").args(["-e", "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run", "Polyclave", message]).status();
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("notify-send")
+        .args(["Polyclave", message])
+        .status();
+    status
+        .map_err(|_| ())
+        .and_then(|s| if s.success() { Ok(()) } else { Err(()) })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn os_notify(_message: &str) -> Result<(), ()> {
+    Err(())
 }
 
 fn wait_runs_long_poll(
@@ -803,7 +926,7 @@ fn wait_runs_long_poll(
             for (index, candidate) in parsed.ids.iter().enumerate() {
                 if candidate == id {
                     latest[index] = Some(
-                        json!({"id": id, "status": status, "result_sha": run.get("result_sha").cloned().unwrap_or(Value::Null), "observed_sha": run.get("observed_sha").cloned().unwrap_or(Value::Null), "detail": run.get("detail").cloned().unwrap_or(Value::Null)}),
+                        json!({"id": id, "status": status, "result_sha": run.get("result_sha").cloned().unwrap_or(Value::Null), "observed_sha": run.get("observed_sha").cloned().unwrap_or(Value::Null), "detail": run.get("detail").cloned().unwrap_or(Value::Null), "resolution": run.get("resolution").cloned().unwrap_or(Value::Null)}),
                     );
                 }
             }
@@ -874,7 +997,8 @@ pub(crate) fn wait_runs_with_poll_timeout(
                 "status": status,
                 "result_sha": run.get("result_sha").cloned().unwrap_or(Value::Null),
                 "observed_sha": run.get("observed_sha").cloned().unwrap_or(Value::Null),
-                "detail": run.get("detail").cloned().unwrap_or(Value::Null)
+                "detail": run.get("detail").cloned().unwrap_or(Value::Null),
+                "resolution": run.get("resolution").cloned().unwrap_or(Value::Null)
             }));
         }
         if cancel.load(Ordering::SeqCst) {

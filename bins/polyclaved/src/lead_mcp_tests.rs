@@ -838,6 +838,9 @@ fn lead_mcp_wait_runs_handles_timeout_duplicates_partial_and_missing() {
         let (port, handle) = spawn_mock_daemon(
             Arc::new((Mutex::new(false), Condvar::new())),
             move |_, path, _, _| {
+                if path == "/api/pr-gates" {
+                    return (404, "not found".into());
+                }
                 let mut calls = recorded.lock().unwrap();
                 calls.push(path.to_owned());
                 let count = calls.len();
@@ -1251,7 +1254,7 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
 fn lead_tool_list_sets_mcp_annotations() {
     let tools = crate::lead_mcp_tools::lead_tool_list();
     let arr = tools.as_array().expect("lead_tool_list must return array");
-    assert_eq!(arr.len(), 19);
+    assert_eq!(arr.len(), 20);
     for name in [
         "register_project",
         "list_projects",
@@ -1269,6 +1272,7 @@ fn lead_tool_list_sets_mcp_annotations() {
     }
 
     let read_only = [
+        "list_attention",
         "list_sessions",
         "list_tickets",
         "get_run",
@@ -1370,6 +1374,179 @@ fn lead_tool_list_sets_mcp_annotations() {
         } else {
             panic!("unexpected tool in lead_tool_list: {name}");
         }
+    }
+}
+
+#[test]
+fn attention_building_and_notifications() {
+    use crate::lead_mcp_tools::{build_attention, notify_attention};
+    let runs = json!([
+        {"id":"r1","status":"needs_review"},
+        {"id":"r2","status":"failed","resolution":null},
+        {"id":"r3","status":"failed","resolution":"confirm_failed"},
+        {"id":"r4","status":"running"},
+        {"id":"r5","status":"done"}
+    ]);
+    let gates = json!([
+        {"id":"g1","run_id":"r1","status":"awaiting_human_approval"},
+        {"id":"g2","run_id":"other","status":"escalated"}
+    ]);
+    let attention = build_attention(
+        runs.as_array().unwrap(),
+        gates.as_array().unwrap(),
+        false,
+        3,
+    );
+    assert_eq!(attention.len(), 4);
+    assert_eq!(attention[2]["status"], "running");
+    assert!(attention[2]["summary"].as_str().unwrap().contains("3"));
+    assert_eq!(attention[3]["id"], "g1");
+    let mut called = 0;
+    assert_eq!(
+        notify_attention(false, &attention, |_| {
+            called += 1;
+            Ok(())
+        }),
+        None
+    );
+    assert_eq!(
+        notify_attention(true, &[], |_| {
+            called += 1;
+            Ok(())
+        }),
+        Some(false)
+    );
+    assert_eq!(
+        notify_attention(true, &attention, |message| {
+            called += 1;
+            assert_eq!(message, "4 Polyclave items need attention");
+            Ok(())
+        }),
+        Some(true)
+    );
+    assert_eq!(notify_attention(true, &attention, |_| Err(())), Some(false));
+    assert_eq!(called, 1);
+    assert!(build_attention(&[json!({"id":"r5","status":"done"})], &[], true, 1).is_empty());
+    let more = build_attention(
+        &[
+            json!({"id":"r1","status":"interrupted"}),
+            json!({"id":"r2","status":"pending"}),
+        ],
+        &[
+            json!({"id":"g1","run_id":"r1","status":"scope_violation"}),
+            json!({"id":"g2","run_id":"r1","status":"escalated"}),
+            json!({"id":"g3","run_id":"r1","status":"failed"}),
+            json!({"id":"g4","run_id":"r1","status":"failed","resolution":"done"}),
+        ],
+        false,
+        2,
+    );
+    assert_eq!(more.len(), 5);
+    assert!(crate::lead_mcp_tools::validate_wait_runs_args(
+        &json!({"run_ids":["r1"],"notify":"yes"})
+    )
+    .is_err());
+}
+
+#[test]
+fn attention_tools_use_daemon_routes_and_scrub() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = "private-value";
+    std::fs::write(crate::local_auth_path(dir.path()), credential).unwrap();
+    let (port, handle) = spawn_mock_daemon(
+        Arc::new((Mutex::new(false), Condvar::new())),
+        move |_, path, _, _| {
+            if path == "/api/attention" {
+                return (
+                    200,
+                    json!([{ "title": format!("pending {credential}") }]).to_string(),
+                );
+            }
+            if path == "/api/pr-gates" {
+                return (
+                    200,
+                    json!([{ "id":"g1", "run_id":"r1", "status":"awaiting_human_approval" }])
+                        .to_string(),
+                );
+            }
+            (
+                200,
+                json!({"runs":[{"id":"r1","status":"needs_review"}],"missing_ids":[]}).to_string(),
+            )
+        },
+    );
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_owned(),
+    };
+    let cancel = AtomicBool::new(false);
+    let result =
+        crate::lead_mcp_tools::dispatch_wait_runs(&cfg, &json!({"run_ids":["r1"]}), &cancel)
+            .unwrap();
+    assert_eq!(result["attention"].as_array().unwrap().len(), 2);
+    assert_eq!(result["attention"][1]["id"], "g1");
+    let list = crate::lead_mcp_tools::dispatch_tool_with_cancel(
+        &cfg,
+        "list_attention",
+        &json!({}),
+        &cancel,
+    )
+    .unwrap();
+    assert!(!list.to_string().contains(credential));
+    assert!(list.to_string().contains("[REDACTED]"));
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        credential,
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn wait_runs_attention_handles_failed_and_missing_gate_endpoint() {
+    for (status, resolution, count) in [
+        ("failed", Value::Null, 1),
+        ("failed", json!("confirm_failed"), 0),
+        ("done", Value::Null, 0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = "private-value";
+        std::fs::write(crate::local_auth_path(dir.path()), credential).unwrap();
+        let (port, handle) = spawn_mock_daemon(
+            Arc::new((Mutex::new(false), Condvar::new())),
+            move |_, path, _, _| {
+                if path == "/api/pr-gates" {
+                    return (404, "not found".into());
+                }
+                (200, json!({"runs":[{"id":"r1","status":status,"resolution":resolution}],"missing_ids":[]}).to_string())
+            },
+        );
+        let cfg = LeadMcpConfig {
+            port,
+            state_dir: dir.path().to_owned(),
+        };
+        let result = crate::lead_mcp_tools::dispatch_wait_runs(
+            &cfg,
+            &json!({"run_ids":["r1"]}),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result["attention"].as_array().unwrap().len(), count);
+        assert!(result["runs"][0].get("resolution").is_none());
+        let _ = http_json_call(
+            port,
+            "GET",
+            "/__shutdown",
+            credential,
+            None,
+            Instant::now() + DEFAULT_HTTP_TIMEOUT,
+            None,
+        );
+        handle.join().unwrap();
     }
 }
 
