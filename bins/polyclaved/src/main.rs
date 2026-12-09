@@ -8,6 +8,7 @@ mod lead_mcp_tests;
 mod lead_mcp_tools;
 mod routes;
 mod service;
+mod setup;
 
 use polyclave_adapters::mcp::Mcp;
 use polyclave_core::{
@@ -44,6 +45,9 @@ fn main() {
     }
     if args.first().is_some_and(|s| s == "mcp-setup") {
         std::process::exit(lead_mcp::mcp_setup_main(&args[1..]));
+    }
+    if args.first().is_some_and(|s| s == "setup") {
+        std::process::exit(setup::command(&args[1..]));
     }
     if args.first().is_some_and(|s| s == "service") {
         std::process::exit(service::command(&args[1..]));
