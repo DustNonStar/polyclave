@@ -1475,3 +1475,26 @@ Verdict: merged into `main` by fast-forward at `268b5fa` (3 lead commits `8e99ce
 - **Review:** `rc37863f9` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`) `VERDICT: APPROVE WITH NITS` (zero blocking findings).
 - **Authorized existing-test updates:** `lead_tool_list_sets_mcp_annotations` (`12 -> 19 -> 20`, retaining all 12 original assertions) and `lead_mcp_wait_runs_handles_timeout_duplicates_partial_and_missing` (404 `/api/pr-gates` mock branch without weakening any assertion).
 - **Next:** rebuild and restart `polyclaved` on `main`, close Ticket `t45b417fe`, and draft the 8.4c `cli-setup-and-package` work list.
+
+## 8.4c cli-setup-and-package — polyclaved setup, CLI packaging, quick start, and spec-46 clean-HOME acceptance (`lead/cli-setup-and-package`)
+
+Commits (on main @ 40bcd63, from polyclave/ra3c7817f + Windows lock_host fix):
+- `c2fb527` `feat(daemon): add polyclaved setup to configure Claude Code and Codex MCP entries` (Task S1, Run `r93257cb9`)
+- `1486f45` `build(cli): add CLI release tarball packager and Homebrew formula template` (Task S2, Run `r40ebd9ab`)
+- `22faf57` `docs(cli): add CLI quick start and end-to-end clean-HOME acceptance test` (Task S3, Run `r313c34af`)
+- `530bda3` `fix(cli): use setup --help in Homebrew formula test block` (Fix round 1, Run `ra3c7817f`)
+- `1ee14dc` `fix(daemon): avoid truncating an open host.lock in lock_host on Windows` (Merge reviewer Windows CI fix)
+
+What the job delivers:
+- **S1 (`c2fb527`):** `polyclaved setup [--client claude|codex|all] [--label <label>] [--dry-run] [--yes] [--claude-config <path>] [--codex-config <path>]` resolving default paths directly from `HOME` / `USERPROFILE`, issuing a local CLI token (placeholder on `--dry-run`), updating Claude Code `.claude.json` and Codex `.codex/config.toml` (dependency-free section updater preserving comments and sibling entries, escaping Windows paths), printing a `<redacted>` token diff and requiring confirmation unless `--yes`, and writing atomically with `0600` private permissions.
+- **S2 (`1486f45`, refined in `530bda3`):** executable `scripts/package-cli.sh` producing `polyclave-cli-<version>-<os>-<arch>.tar.gz` (containing `bin/polyclaved`, `install.sh`, `README.txt`) and `SHA256SUMS`; `packaging/homebrew/polyclave.rb` formula template with `polyclaved setup --help` in `test do`.
+- **S3 (`22faf57`):** `docs/CLI-QUICK-START.md` linked from `README.md` and `README.en.md`, plus the cross-platform spec-46 clean-`HOME` end-to-end acceptance test (`packaged_setup_clean_home_dispatches_over_stdio`: packaged install → `setup --yes` → stdio MCP `register_project` → `create_ticket` → `dispatch_run` → `wait_runs` → `status`/`stop`, with no browser and no manual daemon start).
+- **Windows `lock_host` fix (`1ee14dc`):** `bins/polyclaved/src/main.rs` `lock_host` now creates `host.lock` via `write_private_file` only when absent, eliminating Windows `ERROR_SHARING_VIOLATION` (`os error 32`) during concurrent `mcp-lead` autostart.
+
+### Merge review (merge reviewer, 2026-12-09)
+
+Verdict: merged into `main` by fast-forward at `1ee14dc` (4 lead commits `c2fb527..530bda3` plus Windows `lock_host` fix `1ee14dc`). Note: the lead hit its `agy-cli` individual quota right after `ra3c7817f` passed R1 verification, before posting the ready line; the merge reviewer inspected `530bda3` directly and completed the host gate, CI, and merge.
+- **Host gate (`530bda3` & `1ee14dc`):** `cargo fmt --all -- --check` clean; `cargo clippy --locked --offline -p polyclaved --all-targets -- -D warnings` clean; `setup::tests` **3 passed, 0 failed**; `cli_daemon_lifecycle` **5 passed, 0 failed**; `cli_setup_and_package` **5 passed, 0 failed** (including `packaged_setup_clean_home_dispatches_over_stdio`); `scripts/privacy-scan.sh` clean.
+- **Review:** `r246e47d7` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`) `VERDICT: APPROVE WITH NITS` — single correctness finding (`polyclave.rb` `test do` running bare `polyclaved --help`) fixed in `530bda3`.
+- **CI (`1ee14dc`):** native macOS and Windows `check` (`48241790529`) both green; `privacy-scan` (`48241790726`) green.
+- **Milestone:** all 8.x jobs (`8.3 project-delete` + `8.4a/b/c cli-edition`) are now merged into `main`. **STOP** for the user's pre-Batch-9 full audit (`docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md`); do not write a Batch 9 work list until the user says to continue.

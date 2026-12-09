@@ -1,12 +1,17 @@
-# Next job: 8.4c cli-setup-and-package — `lead/cli-setup-and-package`
+# STOP — Pre-Batch-9 Full Audit
 
-**Current state (2026-12-09):** 8.4a (`277a961`) and 8.4b (`b03f28c`) merged and live daemon restarted. Queue: **8.4c `cli-setup-and-package`** (this — final slice of 8.4), then **STOP** for the user's full audit before Batch 9 (`docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md`). Do not write a Batch 9 work list.
+**Current state (2026-12-09):** All 8.x jobs through 8.4 (`cli-edition`) are merged into `main`:
+- 8.2: `hub-chat-fixes` (`91dae1b`), `hub-chat-layout` (`708fefc`)
+- 8.3: `project-delete` (`430c06d`, live UI hand check passed; `p0b3-bash`/`p0b3-gh`/`p0b4-free` deleted, clean daemon startup log)
+- 8.4a: `cli-daemon-lifecycle` (`277a961`)
+- 8.4b: `cli-onboarding-tools` (`b03f28c`)
+- 8.4c: `cli-setup-and-package` (`1ee14dc`, spec-46 clean-`HOME` packaged acceptance passed on macOS and Windows CI)
 
 ## Do
 
-1. Read spec decision 46 (`PLAN-ISSUES.md`) and `docs/superpowers/plans/2026-12-09-polyclave-v5-cli-setup-and-package.md`.
-2. One Ticket for 8.4c (6 Runs, paths in the work list). Tasks `S1 -> S2 -> S3` in order, each on the previous Task's result.
-3. Early check after S1 or S2; one `review_only` Run (`claude` / `claude-sonnet-5-5` `medium`) across the whole job range before the ready line.
+**STOP here.** Wait for the user's full pre-Batch-9 project audit (`docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md`).
+- Do **not** write a Batch 9 work list or dispatch new code Runs until the user completes the audit and says when to continue.
+- Planned after the audit (per handover): C1 eval first, then add MiniMax M4 (API) as a manager, then Batch 9.
 
 ## Models
 
