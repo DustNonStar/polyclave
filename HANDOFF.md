@@ -1385,3 +1385,48 @@ Verdict: merged into `main` by fast-forward at `dd80e01` (4 lead commits `cd7cc3
 - **CI (`dd80e01`):** native macOS and Windows `check` (`48219216607`) green; `privacy-scan` (`48219216612`) green.
 - **Reviews:** Round 1 `rbcc14cf7` (`claude` / `claude-sonnet-5-5` / `medium`) `REQUEST CHANGES`; Round 2 `rc79a07fa` (`claude` / `claude-sonnet-5-5` / `medium`) `APPROVE WITH NITS` (zero blocking findings).
 - **Next:** rebuild UI and `polyclaved`, restart daemon when idle, close Ticket `t3cfea7fb`, and run live UI hand check at 1440 and 375 px (including deleting `p0b3-bash`, `p0b3-gh`, and `p0b4-free` through the UI and checking the restart log).
+
+## 8.4a cli-daemon-lifecycle — daemon metadata, status/stop, mcp-lead autostart, and macOS launchd service (`lead/cli-daemon-lifecycle`)
+
+Commits (on main @ fd8820d, from polyclave/rbd526d3b):
+b143a89 feat(daemon): record daemon metadata and add status and stop subcommands (Task L1, Run rbd0a6755)
+5f58f64 feat(mcp-lead): start the local daemon on demand when not running (Task L2, Run r5e6d0602)
+a35e275 feat(daemon): add opt-in macOS launchd service management (Task L3, Run rbd526d3b)
+
+What the job delivers:
+- L1 (`b143a89`): writes private `<state>/daemon.json` (`{ pid, port, started_at }`, atomic temp+rename, no tokens) under `host.lock` and removes it on clean exit alongside `local-auth.token`. Adds `/api/health` and local-token-only `/api/shutdown` (rejecting any `AuthenticatedDeviceId` with `403`). Adds `polyclaved status [--json]` (checks lock, metadata, and authenticated loopback health; exits 0 running, 1 stopped/stale) and `polyclaved stop` (verifies held lock, valid metadata, and health PID match before requesting graceful shutdown and waiting for lock release; never signals an unrelated PID; cleans stale metadata when lock is free).
+- L2 (`5f58f64`): `mcp-lead` starts a detached loopback daemon on demand when connection is refused or `local-auth.token` is missing while `host.lock` is free, redirecting stdout/stderr to private `<state>/daemon.log` and stripping `POLYCLAVE_TOKEN` / `POLYCLAVE_PRINT_TOKEN` from the child env. Polls boundedly for readiness and retries the request once; concurrent cold `mcp-lead` processes converge on the single daemon enforced by `host.lock`. Opt-out via `--no-autostart` or `POLYCLAVE_NO_AUTOSTART=1`; never autostart on HTTP 4xx/5xx or auth errors.
+- L3 (`a35e275`): `polyclaved service install | uninstall | status [--plist-dir <dir>] [--no-load]`. On macOS, generates an XML-escaped `LaunchAgent` plist (`dev.polyclave.daemon.plist`, validated with `plutil`, never overwriting an existing plist, no token literals) and loads/unloads via `launchctl` unless `--no-load`. On non-macOS, prints a clear unsupported-OS message and exits non-zero.
+
+Tests:
+- Host check at `a35e275` (merge reviewer): `cargo fmt --check` clean; `cargo clippy --workspace --all-targets -D warnings` clean; `cargo test -p polyclaved --test cli_daemon_lifecycle`: 5 passed, 0 failed (running status/stop, stale metadata with unrelated live PID, single and concurrent `mcp-lead` autostart, service XML plist); `cargo test -p polyclaved lead_mcp_tests`: 16 passed, 0 failed; `scripts/privacy-scan.sh` (`fd8820d..a35e275`) clean.
+- Reviewer sandbox (`r56380ba4`): `cargo fmt --check` clean; `cargo clippy --locked -p polyclaved --all-targets -- -D warnings` clean; `daemon::tests`, `service::tests`, `autostart_tests`: 3 passed, 0 failed; `cli_daemon_lifecycle -- service`: 1 passed, 0 failed.
+- Existing tests: none deleted, skipped, weakened, or edited (`lead_mcp_tests.rs` required no edits because `AUTOSTART` defaults to false outside `lead_mcp_main`; `hub_api/tests.rs` untouched).
+- Pending on CI at `a35e275`: native macOS + Windows CI (including Windows detached-spawn and non-macOS `service` exit paths) and full workspace gate.
+
+Review:
+- `r56380ba4` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`): `VERDICT: APPROVE WITH NITS`. Zero blocking findings. Non-blocking nits: (1) two concurrent cold starters can race after `host.lock` check before spawn (second exits cleanly via `host.lock` with a log line); (2) `service uninstall` aborts before removing the plist if `launchctl unload` fails on an unloaded agent; (3) `daemon.rs` and `service.rs` duplicate log-file setup; (4) `status` leaves stale `daemon.json` for `stop` to clean.
+
+Hand check: none required (no UI change; `service install --no-load` and `mcp-lead` autostart are covered by real-binary tests).
+
+Issues:
+- Worker `Co-authored-by:` trailers in `b143a89`, `5f58f64`, and `a35e275` used name only (no verified vendor email).
+
+Cleanup:
+- The lead started no processes; all builds and tests ran in Worker sandboxes or on the host.
+
+Privacy scan:
+- Clean (`fd8820d..a35e275`, merge reviewer).
+
+Not done:
+- Nits 1–3 from `r56380ba4` (non-blocking; can be folded into 8.4c or a follow-up if needed).
+- Jobs 8.4b (`cli-onboarding-tools`) and 8.4c (`cli-setup-and-package`) follow after 8.4a merges.
+
+### Merge review (merge reviewer, 2026-12-09)
+
+Verdict: merged into `main` by fast-forward at `8f480e7` (3 lead commits `b143a89..a35e275` plus Windows portability fix `8f480e7`).
+- **Host checks (`a35e275` & `8f480e7`):** `cargo fmt --all -- --check` clean; `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` clean; `cargo test --locked --offline -p polyclaved --test cli_daemon_lifecycle` **5 passed, 0 failed** (running status/stop, stale metadata with unrelated live PID, single and concurrent `mcp-lead` autostart, XML-escaped macOS LaunchAgent plist); `cargo test --locked --offline -p polyclaved lead_mcp_tests` **16 passed, 0 failed**; `scripts/privacy-scan.sh` clean.
+- **Windows CI fix (`8f480e7`):** initial CI run (`48225407552`) passed macOS and failed Windows in `concurrent_mcp_leads_share_one_daemon` (`os error 32` `ERROR_SHARING_VIOLATION`) because `start_on_demand` unconditionally called `write_private_file(&log_path, b"")` on an existing `daemon.log` held open by a concurrently spawned daemon. Fixed by only creating `daemon.log` via `write_private_file` when absent and opening in append mode otherwise.
+- **CI (`8f480e7`):** native macOS and Windows `check` (`48226945996`) green; `privacy-scan` (`48226945903`) green.
+- **Review:** `r56380ba4` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`) `VERDICT: APPROVE WITH NITS` (zero blocking findings).
+- **Next:** rebuild and sign `polyclaved`, restart daemon when idle, verify `polyclaved status --json` live, close Ticket `tcd35c2b9`, and draft the 8.4b `cli-onboarding-tools` work list.
