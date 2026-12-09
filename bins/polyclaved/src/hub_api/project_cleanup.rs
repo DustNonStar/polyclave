@@ -57,10 +57,17 @@ pub(super) fn cleanup(state: &Path, mirror: &Path, deleted: &DeletedProject) -> 
             return vec![message];
         }
     };
-    let mut paths = vec![mirror.to_path_buf()];
+    // Replace only the root prefix; never resolve symlinks below the root.
+    let normalize = |path: &Path| {
+        path.strip_prefix(state)
+            .map(|relative| root.join(relative))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut paths = vec![normalize(mirror)];
     let mut errors = Vec::new();
     for path in &deleted.worktree_paths {
-        let path = PathBuf::from(path);
+        let original = PathBuf::from(path);
+        let path = normalize(&original);
         let valid = path.parent() == Some(root.join("worktrees").as_path())
             && path
                 .file_name()
@@ -68,7 +75,7 @@ pub(super) fn cleanup(state: &Path, mirror: &Path, deleted: &DeletedProject) -> 
                 .is_some_and(|name| deleted.run_ids.iter().any(|id| attempt_entry(name, id, "")));
         if valid {
             // Claude groups its per-worktree session files by an encoded cwd.
-            let encoded: String = path
+            let encoded: String = original
                 .to_string_lossy()
                 .chars()
                 .map(|c| {
@@ -169,6 +176,27 @@ mod tests {
         for name in ["worktrees/r2-a1", "staging/r2-a1.git", "hub-homes/claude"] {
             assert!(root.join(name).exists(), "{name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_accepts_symlinked_state_root() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let state = root.join("state");
+        let alias = root.join("alias");
+        fs::create_dir_all(state.join("mirrors/a.git")).unwrap();
+        fs::create_dir_all(state.join("worktrees/r1-a1")).unwrap();
+        symlink(&state, &alias).unwrap();
+        let deleted = DeletedProject {
+            run_ids: vec!["r1".into()],
+            session_ids: vec![],
+            worktree_paths: vec![alias.join("worktrees/r1-a1").to_string_lossy().into()],
+        };
+        assert!(cleanup(&alias, &alias.join("mirrors/a.git"), &deleted).is_empty());
+        assert!(!state.join("mirrors/a.git").exists());
+        assert!(!state.join("worktrees/r1-a1").exists());
     }
 
     #[cfg(unix)]

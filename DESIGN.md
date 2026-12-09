@@ -654,6 +654,6 @@ Ticket close uses a Second Tap row in the inspector: Done and Cancel ticket send
 ## Sidebar cleanup (2026-12-04)
 
 Hiding is host-owned presentation state, reversible in Settings → Projects. It never deletes sessions, Tickets, Runs or history. Hidden projects are excluded from the sidebar, the Global Hub overview, initial/fallback selection, and session message/memory loading; hiding the open project's session moves selection to the last visible choice (remembered per browser), else the first visible Hub session, else Global Hub. Opening a hidden project’s Run or session shows “This project is hidden. Show it in Settings to open it.” The attention count and its badges exclude resolved failures, superseded gates and hidden projects; the Review browsers keep every item.
-# Destructive confirmations
+## Destructive confirmations
 
 Project deletion uses a separate confirmation dialog naming the project and path, describing removed and preserved data, and offering cancel alongside a destructive final action. Server refusals remain visible in the dialog.

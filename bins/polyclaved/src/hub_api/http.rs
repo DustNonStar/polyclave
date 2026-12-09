@@ -335,7 +335,7 @@ async fn delete_project(
     device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
     Json(body): Json<DeleteProjectBody>,
 ) -> Reply {
-    if device.is_some_and(|device| device.0.is_remote()) {
+    if device.is_some() {
         return Err(HttpError(
             StatusCode::FORBIDDEN,
             "forbidden",

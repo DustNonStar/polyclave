@@ -290,6 +290,33 @@ async fn refuses_paired_device_and_live_run_without_removing_files() {
         delete(&hub, &repos[0], &device).await.status(),
         StatusCode::FORBIDDEN
     );
+    let (_, ticket) = hub
+        .store
+        .create_pairing_ticket(polyclave_proto::ClientKind::Ios, "phone", 600)
+        .unwrap();
+    let (_, remote) = hub
+        .store
+        .exchange_pairing_ticket(&ticket, Some("peer".into()))
+        .unwrap();
+    let app = router(hub.clone()).layer(axum::middleware::from_fn_with_state(
+        crate::auth::LocalAuth::with_store("owner".into(), 4310, Some(hub.store.clone())),
+        crate::auth::require,
+    ));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/settings/projects/delete")
+                .header("host", "device.example:443")
+                .header("tailscale-user-login", "peer")
+                .header("authorization", format!("Bearer {remote}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"repo_cwd":repos[0]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
     hub.store
         .write(|db| {
             db.execute("UPDATE runs SET status='running' WHERE id='r0000000a'", [])?;

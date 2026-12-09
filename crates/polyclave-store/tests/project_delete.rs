@@ -282,6 +282,30 @@ fn unknown_project_does_not_change_the_ledger() {
 }
 
 #[test]
+fn deletes_orphan_hidden_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db.sqlite")).unwrap();
+    store
+        .write(|db| {
+            db.execute("INSERT INTO hidden_projects VALUES('/orphan','now')", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let deleted = store.delete_project("/orphan").unwrap();
+    assert!(deleted.session_ids.is_empty());
+    store
+        .read(|db| {
+            assert_eq!(count(db, "hidden_projects"), 0);
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        store.delete_project("/orphan"),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
 fn cross_project_turn_reference_rolls_back_the_deletion() {
     let (_dir, store) = setup();
     store
