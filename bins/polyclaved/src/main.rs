@@ -300,12 +300,20 @@ fn ensure_private_dir_canonical(p: &Path) -> io::Result<PathBuf> {
 
 fn lock_host(state: &Path) -> io::Result<std::fs::File> {
     let lock = state.join("host.lock");
-    match write_private_file(&lock, b"") {
-        Ok(()) => (),
-        Err(e)
-            if e.kind() == io::ErrorKind::AlreadyExists
-                && lock.symlink_metadata()?.file_type().is_file() => {}
-        Err(e) => return Err(e),
+    if lock.symlink_metadata().is_err() {
+        match write_private_file(&lock, b"") {
+            Ok(()) => (),
+            Err(e)
+                if (e.kind() == io::ErrorKind::AlreadyExists
+                    || lock.symlink_metadata().is_ok())
+                    && lock.symlink_metadata()?.file_type().is_file() => {}
+            Err(e) => return Err(e),
+        }
+    } else if !lock.symlink_metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "host.lock is not a regular file",
+        ));
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
