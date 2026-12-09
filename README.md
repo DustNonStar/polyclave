@@ -50,6 +50,8 @@ flowchart LR
 
 ## 快速开始
 
+无需桌面界面的用法请参阅 [CLI 快速开始](docs/CLI-QUICK-START.md)。
+
 ### 前置条件
 
 - **Rust stable**、**Node.js 26**（构建前端，与 CI 一致）、**git**

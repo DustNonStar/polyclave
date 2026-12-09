@@ -50,6 +50,8 @@ flowchart LR
 
 ## Quick Start
 
+For the CLI workflow without the desktop app, see the [CLI quick start](docs/CLI-QUICK-START.md).
+
 ### Prerequisites
 
 - **Rust stable**, **Node.js 26** (for the UI build, matching CI), and **git**
