@@ -153,4 +153,5 @@ export interface Actions {
   problem(e: unknown): void;
   refresh(): Promise<void>;
   hideProject(repo_cwd: string, hidden: boolean): Promise<void>;
+  deleteProject(repo_cwd: string): Promise<void>;
 }

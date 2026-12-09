@@ -474,10 +474,29 @@ function projectsSection(_api: Api, act: Actions): HTMLElement {
         toggle.disabled = true;
         void act.hideProject(repo, !hidden).then(draw).catch(e => { error.textContent = e instanceof Error ? e.message : String(e); toggle.disabled = false; });
       }, 'btn-ghost', { 'data-project-toggle': '' });
+      const remove = button(t('settings.deleteProject'), () => {
+        const dialog = h('dialog', { 'aria-labelledby': 'delete-project-title', 'data-project-delete-dialog': '' });
+        const error = h('p', { role: 'alert' });
+        const cancel = button(t('settings.deleteCancel'), () => dialog.close(), 'btn-ghost');
+        const confirm = button(t('settings.deleteConfirm'), () => {
+          confirm.disabled = true; cancel.disabled = true;
+          void act.deleteProject(repo).then(() => { dialog.close(); draw(); }).catch(e => {
+            error.textContent = e instanceof Error ? e.message : String(e);
+            confirm.disabled = false; cancel.disabled = false;
+          });
+        }, 'btn-danger', { 'data-delete-confirm': '' });
+        dialog.append(h('header', { class: 'dlg-head' }, h('h2', { id: 'delete-project-title', text: t('settings.deleteTitle') })),
+          h('div', { class: 'dlg-body' }, h('strong', { text: labels.get(repo) ?? repo }),
+            h('div', { class: 'mono project-setting-path', text: repo }), h('p', { text: t('settings.deleteWarning') }), error),
+          h('footer', { class: 'dlg-foot' }, cancel, confirm));
+        dialog.addEventListener('close', () => dialog.remove(), { once: true });
+        dialog.addEventListener('cancel', event => { if (confirm.disabled) event.preventDefault(); });
+        document.body.append(dialog); dialog.showModal();
+      }, 'btn-danger', { 'data-project-delete': '' });
       wrap.append(h('div', { class: 'project-setting', 'data-repo': repo },
         h('div', { class: 'card-title', text: labels.get(repo) ?? repo }),
         h('div', { class: 'mono project-setting-path', title: t('settings.projectPath'), text: repo }),
-        h('span', { text: t(hidden ? 'settings.projectHiddenState' : 'settings.projectVisible') }), toggle, error));
+        h('span', { text: t(hidden ? 'settings.projectHiddenState' : 'settings.projectVisible') }), toggle, remove, error));
     }
   };
   draw(); return wrap;

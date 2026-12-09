@@ -162,6 +162,26 @@ const act: Actions = {
       act.tell(t(hidden ? 'settings.projectHidden' : 'settings.projectShown'), 'info');
     } catch (e) { act.problem(e); throw e; }
   },
+  async deleteProject(repo_cwd) {
+    const result = await api.deleteProject(repo_cwd);
+    ++hiddenSeq;
+    appliedSeq = ++syncSeq;
+    const removed = new Set(S.sessions.filter(s => s.repo_cwd === repo_cwd).map(s => s.id));
+    const removedRuns = new Set(S.runs.filter(run => run.repo_cwd === repo_cwd).map(run => run.id));
+    S.sessions = S.sessions.filter(s => s.repo_cwd !== repo_cwd);
+    S.hiddenProjects = S.hiddenProjects.filter(repo => repo !== repo_cwd);
+    S.runs = S.runs.filter(run => run.repo_cwd !== repo_cwd);
+    S.prGates = S.prGates.filter(gate => !removedRuns.has(gate.run_id));
+    S.tickets = S.tickets.filter(ticket => ticket.repo !== repo_cwd);
+    S.councils = S.councils.filter(council => council.repo_cwd !== repo_cwd);
+    for (const id of removed) S.live.delete(id);
+    for (const id of removedRuns) { S.live.delete(id); S.details.delete(id); }
+    if (!S.global && S.selected && removed.has(S.selected)) {
+      if (ensureVisibleSelection()) { act.rerender(); await loadSession().catch(act.problem); }
+      else { S.global = true; act.rerender(); }
+    } else act.rerender();
+    if (result.cleanup_errors.length) act.tell(result.cleanup_errors.join(' · '));
+  },
   refresh: () => sync(),
 };
 

@@ -52,6 +52,7 @@ export function api(connection: () => Connection | null) {
     reviewPolicy: () => call<ReviewPolicyDto>('/api/settings/review-policy'),
     saveRolePreset: (preset: RolePresetDto) => { const c = connection(); return c ? request<RolePresetDto>(c, '/api/settings/role-presets', preset, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
     saveReviewPolicy: (body: { mode: ReviewMode; blind_seats: RolePresetDto[]; max_revise_rounds?: number }) => { const c = connection(); return c ? request<ReviewPolicyDto>(c, '/api/settings/review-policy', body, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
+    deleteProject: (repo_cwd: string) => call<{ cleanup_errors: string[] }>('/api/settings/projects/delete', { repo_cwd }),
     hiddenProjects: () => call<string[]>('/api/settings/hidden-projects'),
     setProjectHidden: (repo_cwd: string, hidden: boolean) => { const c = connection(); return c ? request<string[]>(c, '/api/settings/hidden-projects', { repo_cwd, hidden }, 'PUT') : Promise.reject(Error('Connect to the local daemon first')); },
     repoScmSettings: () => call<RepoScmSettingDto[]>('/api/settings/repo-scm'),
