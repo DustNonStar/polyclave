@@ -1284,3 +1284,51 @@ Not verified: the agy 1.5.26 permission payload fixture is derived, not captured
 ### Merge review (merge reviewer, 2026-12-09)
 
 Merged. The execute kind is accepted only when the payload names the host server explicitly and one host tool; other kinds, bare mcp_host_ names and built-in tools still fail closed. Follow-up: the polyclave-core worker test hangs inside the Worker sandbox and should be listed as host-only for Workers.
+
+## agy-acp-capture (agy 1.5.26 real permission payload)
+
+Commits:
+- e623c42 fix(adapters): allow agy's captured call_mcp_tool request for the host server (merge reviewer)
+
+After agy-acp-1526 merged (678e408) the lead on agy gemini-4-neon-high was still denied ("Polyclave denied: MCP Tool list_branches (execute)"). The 1526 fixture was derived and wrong. A one-off capture on the host (temporary local logging, never committed) showed the real request: kind "execute", name "call_mcp_tool", no `_meta`, server and tool in `rawInput` and `args` as `ServerName` / `ToolName`, title "MCP Tool <tool>", options allow_once and reject_once. e623c42 accepts exactly that shape for the host server (exact "host", plain tool name, args and title agree) and fails closed otherwise; the new test acp_bridge.rs agy_1526_captured_host_call_mcp_tool_is_allowed_and_impostors_are_cancelled uses the captured payload plus impostor cases.
+Tests: host: fmt clean, clippy -D warnings clean on polyclave-adapters, acp_bridge 24 passed. CI on e623c42 was still running at handover time.
+Live check: the daemon was rebuilt with e623c42 and restarted; the lead on agy gemini-4-neon-high called list_branches and branch_commits main and both succeeded (message 1965).
+Not done: merge into main (waits for CI on lead/agy-acp-capture @ e623c42).
+
+## Merge reviewer handover (2026-12-09, Claude quota out; next merge reviewer: an agy Neon session, then Claude again after the 5-hour reset)
+
+### State now
+
+- main: this handover commit on top of 678e408 (docs: merge review of agy-acp-1526). Pushed.
+- Branch lead/agy-acp-capture @ e623c42: ONE commit, the real agy payload fix. CI was running at handover. It is not in main yet.
+- Daemon: started by hand with nohup from the main checkout, `./target/debug/polyclaved`, on 127.0.0.1:4310. The binary is built from main + e623c42 (the working tree was on main with e623c42's changes when it was built). No Run is running.
+- Lead: Hub session s51f53f46 on agy-cli / gemini-4-neon-high. Host tool calls work (checked live).
+- Workers: codex gpt-6.1-terra (the temporary dsh deepseek-flash window ended 2026-12-09 01:20 UTC; the lead was told in message 1954). Reviewer Runs: agy gemini-4-hydrogen-medium.
+- Ticket t9e9b527d (agy-acp-1526): 1 of 4 Runs used (r72eb1bb0, cancelled and resolved failed); the lead was told to close it after the merge.
+- Codex priority tier is on and free until 2027-01-01. Before then remind the user and turn it off: PUT /api/settings/codex-service-tier with {"codex_service_tier":null}.
+
+### Next steps, in order
+
+1. When CI on lead/agy-acp-capture @ e623c42 is green (both check jobs on macOS and Windows, and privacy-scan): rebase it on origin/main (this handover commit is newer), append a one-line verdict to HANDOFF.md under "agy-acp-capture", fast-forward main, run scripts/privacy-scan.sh, push main, then `git push origin --delete lead/agy-acp-capture` and `git branch -D lead/agy-acp-capture`. If CI is red, read the failing job's log (`gh run view <id> --log-failed`) and fix on the same branch; never force-push.
+2. After that merge: no daemon restart is needed (the running binary already has e623c42), but rebuild and restart on main at the next idle moment so the binary matches main exactly. Restart only when no Run is running (`select count(*) from runs where status in ('running','starting','queued')` is 0).
+3. 8.3 project-delete: NEXT.md. Ticket budget already approved by the user. The lead has not started it; tell the lead "go" when the user says so. Hand check after merge deletes p0b3-bash, p0b3-gh and p0b4-free through the UI.
+4. Then 8.4 cli-edition. Then STOP for the user's full audit before Batch 9 (docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md). After the audit: add MiniMax M4 (API) as a manager; C1 eval first.
+5. Follow-up worth a small job: the existing test polyclave-core tests/worker.rs released_worker_cancels_without_correction_and_removes_only_turn_files hangs (0% CPU) inside the Worker sandbox; it hung r72eb1bb0 twice. Workers should treat it as host-only, or the test should get a deadline.
+
+### How the merge reviewer works here
+
+- Talk to the lead: POST http://127.0.0.1:4310/api/sessions/s51f53f46/messages with header `Authorization: Bearer <contents of ~/Library/Application Support/polyclave/local-auth.token>` and JSON {"request_id": "<new uuid>", "text": "..."}. Messages to the lead are English. The merge reviewer's messages count as the user's (Ticket approvals included).
+- Read the lead: sqlite3 on ~/Library/Application Support/polyclave/polyclave.sqlite, `select id, source, text from messages where id > N order by id` (source agent = the lead; host = host notes). Runs: `select id, status from runs order by rowid desc limit 5`. Watch both with a background poll every 20 s; never poll CI in the foreground.
+- Switch the lead's model: POST /api/sessions/s51f53f46/profile with {"profile_id":"agy-cli","model":"gemini-4-neon-high"} or {"profile_id":"claude-cli","model":"claude-opus-5-5"}.
+- Cancel a stuck Run: POST /api/runs/<id>/cancel {}. Resolve: POST /api/runs/<id>/resolve {"decision":"accept"|"fail","note":"...","seen_sha":"<FULL 40-char sha>"} (a short sha gives 409).
+- Run results live in the mirror ~/Library/Application Support/polyclave/mirrors/e2580b1cc7c50de4.git as refs/heads/agent/<runId>/a1. Fetch: `git fetch -q "<mirror>" refs/heads/agent/<id>/a1:refs/remotes/mirror/<id>`.
+- Host gate before pushing a lead branch: in a separate worktree, with CARGO_TARGET_DIR=<checkout>/target: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`. For UI changes also `npx tsc --noEmit` and `npm run build` in apps/polyclave-app/ui, and a browser check at 1440 and 375 px.
+- CI: push `<sha>:refs/heads/lead/<job>`, then wait in the background on `gh run list --branch lead/<job> --json headSha,status,conclusion,name` filtered by headSha (the `--commit` filter does not work). A flaky Windows network failure: `gh run rerun <id> --failed`.
+- Merge: rebase on origin/main, append the lead's report verbatim plus a short verdict to HANDOFF.md, ff main, privacy scan, push, delete the lead branch (remote and local). Then rebuild (`cargo build --locked -p polyclaved`, and `npm run build` for UI changes) and restart the daemon when idle.
+- Hand-check fixtures go under /tmp/polyclave-hc/<job>/. Never force-push, never read credential contents, never put secrets, local paths or emails in docs.
+
+### Lessons from this stretch
+
+- A permission or protocol fix built on a derived payload is unproven. Capture the real payload on the host first; it took one capture to find that agy 1.5.26 sends call_mcp_tool with rawInput, not the derived `_meta` shape.
+- Credential files are copied, not linked, on Windows; a test that expects a stale credential to vanish holds on Unix only.
+- A Worker cannot receive messages mid-Run and the lead cannot cancel Runs; a Run stuck in a hung test needs the host (cancel via the API) or the user.
