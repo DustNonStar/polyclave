@@ -49,7 +49,7 @@ fn attempt_entry(name: &str, id: &str, suffix: &str) -> bool {
 }
 
 pub(super) fn cleanup(state: &Path, mirror: &Path, deleted: &DeletedProject) -> Vec<String> {
-    let root = match fs::canonicalize(state) {
+    let root = match polyclave_os::canonical_real_path(state) {
         Ok(root) => root,
         Err(err) => {
             let message = format!("state root: {err}");

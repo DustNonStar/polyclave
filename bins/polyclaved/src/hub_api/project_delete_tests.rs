@@ -57,7 +57,7 @@ async fn deletion_route_refuses_unknown_projects() {
 
 async fn make_hub() -> (tempfile::TempDir, Hub, Vec<PathBuf>) {
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
     let state = root.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let store = Store::open(state.join("state.db")).unwrap();
