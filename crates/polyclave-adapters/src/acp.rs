@@ -222,6 +222,44 @@ fn title_mcp_tool_name(title: &str) -> Option<&str> {
     Some(rest.trim().trim_start_matches(':').trim())
 }
 
+/// `agy` 1.5.26 (captured on the host) asks permission for every MCP tool call
+/// as `kind: "execute"`, `name: "call_mcp_tool"`, with no `_meta`; the server
+/// and tool are in `rawInput` (and `args`) as `ServerName` / `ToolName`. Allowed
+/// only when `rawInput` names exactly the `host` server and one plain tool name,
+/// `args` (when present) says the same, and the title (when present) is
+/// `MCP Tool <that name>`. Anything else fails closed.
+fn is_agy_call_mcp_tool_for_host(tool_call: &serde_json::Map<String, Value>) -> bool {
+    if tool_call.get("kind").and_then(Value::as_str) != Some("execute") {
+        return false;
+    }
+    let ids = |v: Option<&Value>| -> Option<(String, String)> {
+        let o = v?.as_object()?;
+        let server = o.get("ServerName")?.as_str()?.to_owned();
+        let tool = o.get("ToolName")?.as_str()?.to_owned();
+        Some((server, tool))
+    };
+    let Some((server, tool)) = ids(tool_call.get("rawInput")) else {
+        return false;
+    };
+    if server != "host"
+        || tool.is_empty()
+        || !tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    if let Some(args) = tool_call.get("args").filter(|v| !v.is_null()) {
+        if ids(Some(args)).as_ref() != Some(&(server.clone(), tool.clone())) {
+            return false;
+        }
+    }
+    match tool_call.get("title") {
+        None | Some(Value::Null) => true,
+        Some(t) => t.as_str() == Some(format!("MCP Tool {tool}").as_str()),
+    }
+}
+
 /// Checks whether a `session/request_permission` payload unambiguously identifies
 /// a tool belonging to the `host` MCP server. Fails closed on missing,
 /// conflicting, or ambiguous payloads.
@@ -239,6 +277,9 @@ pub fn is_host_mcp_tool_call(params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
         return false;
     };
+    if tool_call.get("name").and_then(Value::as_str) == Some("call_mcp_tool") {
+        return is_agy_call_mcp_tool_for_host(tool_call);
+    }
     let Some(kind) = tool_call.get("kind").and_then(Value::as_str) else {
         return false;
     };

@@ -2104,3 +2104,70 @@ for line in sys.stdin:
     assert_eq!(reply_lines[2]["event"], "result");
     assert_eq!(reply_lines[2]["result"]["status"], "SUCCESS");
 }
+
+/// The permission request agy 1.5.26 actually sends for a host MCP tool call,
+/// captured on the host (2026-12-09): `kind: "execute"`, `name: "call_mcp_tool"`,
+/// no `_meta`, the server and tool in `rawInput` / `args`.
+fn agy_1526_captured_call_mcp_tool(server: &str, tool: &str) -> serde_json::Value {
+    json!({
+        "options": [
+            {"kind": "allow_once", "name": "Allow", "optionId": "allow"},
+            {"kind": "reject_once", "name": "Deny", "optionId": "deny"}
+        ],
+        "sessionId": "s",
+        "toolCall": {
+            "args": {"Arguments": {"prefix": "lead/"}, "ServerName": server, "ToolName": tool},
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "rawInput": {"Arguments": {"prefix": "lead/"}, "ServerName": server, "ToolName": tool},
+            "sessionUpdate": "tool_call",
+            "status": "pending",
+            "title": format!("MCP Tool {tool}"),
+            "toolCallId": "call_1"
+        }
+    })
+}
+
+#[test]
+fn agy_1526_captured_host_call_mcp_tool_is_allowed_and_impostors_are_cancelled() {
+    let host = agy_1526_captured_call_mcp_tool("host", "list_branches");
+    assert!(is_host_mcp_tool_call(&host));
+    let answer = permission_answer_with_policy(&host, PermissionPolicy::HostToolsOnly);
+    assert_eq!(answer["outcome"]["optionId"], "allow");
+
+    // Another MCP server through the same tool is cancelled.
+    assert!(!is_host_mcp_tool_call(&agy_1526_captured_call_mcp_tool(
+        "other",
+        "list_branches"
+    )));
+    assert!(!is_host_mcp_tool_call(&agy_1526_captured_call_mcp_tool(
+        "HOST ",
+        "list_branches"
+    )));
+    // A malformed or empty tool name is cancelled.
+    assert!(!is_host_mcp_tool_call(&agy_1526_captured_call_mcp_tool(
+        "host", ""
+    )));
+    assert!(!is_host_mcp_tool_call(&agy_1526_captured_call_mcp_tool(
+        "host", "a b"
+    )));
+
+    // args naming a different server or tool than rawInput is cancelled.
+    let mut split = host.clone();
+    split["toolCall"]["args"]["ServerName"] = json!("other");
+    assert!(!is_host_mcp_tool_call(&split));
+    let mut split = host.clone();
+    split["toolCall"]["args"]["ToolName"] = json!("dispatch_run");
+    assert!(!is_host_mcp_tool_call(&split));
+    // A title naming another tool is cancelled.
+    let mut retitled = host.clone();
+    retitled["toolCall"]["title"] = json!("MCP Tool dispatch_run");
+    assert!(!is_host_mcp_tool_call(&retitled));
+    // No rawInput, or a kind other than execute, is cancelled.
+    let mut bare = host.clone();
+    bare["toolCall"].as_object_mut().unwrap().remove("rawInput");
+    assert!(!is_host_mcp_tool_call(&bare));
+    let mut other_kind = host.clone();
+    other_kind["toolCall"]["kind"] = json!("edit");
+    assert!(!is_host_mcp_tool_call(&other_kind));
+}
