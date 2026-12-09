@@ -1,4 +1,5 @@
 mod auth;
+mod daemon;
 mod hub_api;
 mod lead_http;
 mod lead_mcp;
@@ -42,6 +43,9 @@ fn main() {
     }
     if args.first().is_some_and(|s| s == "mcp-setup") {
         std::process::exit(lead_mcp::mcp_setup_main(&args[1..]));
+    }
+    if args.first().is_some_and(|s| s == "status" || s == "stop") {
+        std::process::exit(daemon::command(&args));
     }
     let outcome = (|| -> io::Result<()> {
         let state = state_dir()?;
@@ -148,10 +152,13 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     hub.start_mesh_heartbeat().await;
     hub.start_evolution_scheduler().await;
     let stop_hub = hub.clone();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let route_stop = stop.clone();
     let result = serve_startup_tail(
         api,
         &state,
         move |token, port| {
+            let auth = auth::LocalAuth::with_store(token, port, Some(store.clone()));
             routes::router(
                 routes::App {
                     store: store.clone(),
@@ -160,12 +167,13 @@ async fn serve(state: PathBuf) -> io::Result<()> {
                     stream,
                     hub: Some(hub),
                 },
-                auth::LocalAuth::with_store(token, port, Some(store)),
+                auth.clone(),
             )
+            .merge(daemon::router(auth, route_stop))
         },
         async move { observer_hub.try_start_scm_observer_from_keychain().await },
         async move {
-            shutdown_signal().await;
+            tokio::select! { _ = shutdown_signal() => {}, _ = stop.notified() => {} }
             stop_hub.close().await;
         },
     )
@@ -205,6 +213,10 @@ async fn serve_startup_tail(
     let token_file = local_auth_path(state);
     remove_if_present(&token_file)?;
     write_private_file(&token_file, token.as_bytes())?;
+    if let Err(err) = daemon::write_metadata(state, port) {
+        let _ = remove_if_present(&token_file);
+        return Err(err);
+    }
     let app = make_app(token.clone(), port);
     let print_token = std::env::var("POLYCLAVE_PRINT_TOKEN").as_deref() == Ok("1");
     for line in startup_lines(port, &token_file, print_token.then_some(token.as_str())) {
@@ -212,8 +224,9 @@ async fn serve_startup_tail(
     }
     tokio::spawn(observer_start);
     let result = axum::serve(api, app).with_graceful_shutdown(shutdown).await;
-    let _ = remove_if_present(&token_file);
-    result
+    let token_result = remove_if_present(&token_file);
+    let metadata_result = remove_if_present(&state.join("daemon.json"));
+    result.and(token_result).and(metadata_result)
 }
 
 async fn shutdown_signal() {
@@ -290,7 +303,10 @@ fn lock_host(state: &Path) -> io::Result<std::fs::File> {
         .read(true)
         .write(true)
         .open(lock)?;
-    file.try_lock().map_err(io::Error::other)?;
+    file.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+        std::fs::TryLockError::Error(err) => err,
+    })?;
     Ok(file)
 }
 

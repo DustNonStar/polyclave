@@ -1,0 +1,219 @@
+use crate::{auth, lead_http};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    middleware,
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    ffi::OsString,
+    io,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Notify;
+
+#[derive(Serialize, Deserialize)]
+struct Metadata {
+    pid: u32,
+    port: u16,
+    started_at: u64,
+}
+
+pub(crate) fn write_metadata(state: &Path, port: u16) -> io::Result<()> {
+    let metadata = Metadata {
+        pid: std::process::id(),
+        port,
+        started_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs(),
+    };
+    let tmp = state.join(format!(".daemon-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        polyclave_os::write_private_file(
+            &tmp,
+            &serde_json::to_vec(&metadata).map_err(io::Error::other)?,
+        )?;
+        std::fs::rename(&tmp, state.join("daemon.json"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({"pid": std::process::id()}))
+}
+async fn shutdown(
+    State(stop): State<Arc<Notify>>,
+    device: Option<Extension<auth::AuthenticatedDeviceId>>,
+) -> (StatusCode, Json<Value>) {
+    if device.is_some() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"forbidden"})));
+    }
+    stop.notify_one();
+    (StatusCode::OK, Json(json!({"ok":true})))
+}
+pub(crate) fn router(auth: auth::LocalAuth, stop: Arc<Notify>) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/shutdown", post(shutdown))
+        .with_state(stop)
+        .layer(middleware::from_fn_with_state(auth, auth::require))
+}
+
+fn request(state: &Path, meta: &Metadata, method: &str, path: &str) -> Result<Value, String> {
+    let token =
+        std::fs::read_to_string(crate::local_auth_path(state)).map_err(|e| e.to_string())?;
+    let (status, body) = lead_http::http_json_call(
+        meta.port,
+        method,
+        path,
+        token.trim(),
+        None,
+        Instant::now() + Duration::from_secs(2),
+        None,
+    )
+    .map_err(|_| "daemon request failed".to_string())?;
+    if status != 200 {
+        return Err(format!("daemon returned HTTP {status}"));
+    }
+    serde_json::from_str(&body).map_err(|_| "invalid daemon response".to_string())
+}
+
+fn metadata(state: &Path) -> io::Result<Metadata> {
+    serde_json::from_slice(&std::fs::read(state.join("daemon.json"))?).map_err(io::Error::other)
+}
+fn lock_free(state: &Path) -> io::Result<Option<std::fs::File>> {
+    match crate::lock_host(state) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn running(state: &Path) -> Result<Metadata, String> {
+    let meta = metadata(state).map_err(|_| "missing or invalid metadata".to_string())?;
+    if meta.pid == 0 || meta.port == 0 {
+        return Err("invalid metadata".into());
+    }
+    let health = request(state, &meta, "GET", "/api/health")?;
+    if health["pid"].as_u64() != Some(u64::from(meta.pid)) {
+        return Err("daemon PID does not match metadata".into());
+    }
+    Ok(meta)
+}
+pub(crate) fn command(args: &[OsString]) -> i32 {
+    let status = args[0] == "status";
+    let json_output = status && args.len() == 2 && args[1] == "--json";
+    if (!status && args.len() != 1) || (status && args.len() != 1 && !json_output) {
+        eprintln!("usage: polyclaved status [--json] | stop");
+        return 1;
+    }
+    match execute(status, json_output) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("daemon lifecycle: {err}");
+            1
+        }
+    }
+}
+fn execute(status: bool, json_output: bool) -> Result<i32, String> {
+    let state = crate::state_dir().map_err(|e| e.to_string())?;
+    if let Some(_lock) = lock_free(&state).map_err(|e| e.to_string())? {
+        if !status {
+            crate::remove_if_present(&state.join("daemon.json")).map_err(|e| e.to_string())?;
+        }
+        if json_output {
+            println!("{}", json!({"status":"stopped", "state_dir":state}));
+        } else {
+            println!("stopped: {}", state.display());
+        }
+        return Ok(1);
+    }
+    let meta = match running(&state) {
+        Ok(meta) => meta,
+        Err(err) => {
+            if json_output {
+                println!("{}", json!({"status":"stale", "state_dir":state}));
+            } else {
+                eprintln!("stale daemon: {err}");
+            }
+            return Ok(1);
+        }
+    };
+    if status {
+        if json_output {
+            println!(
+                "{}",
+                json!({"status":"running", "pid":meta.pid, "port":meta.port, "state_dir":state})
+            );
+        } else {
+            println!(
+                "running: pid {} port {} state_dir {}",
+                meta.pid,
+                meta.port,
+                state.display()
+            );
+        }
+        return Ok(0);
+    }
+    request(&state, &meta, "POST", "/api/shutdown")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if lock_free(&state).map_err(|e| e.to_string())?.is_some() {
+            return Ok(0);
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for daemon shutdown".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn paired_device_cannot_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = polyclave_store::Store::open(dir.path().join("db.sqlite")).unwrap();
+        let (_, token) = store.issue_local_cli_device_token("test").unwrap();
+        let stop = Arc::new(Notify::new());
+        let app = Router::new()
+            .nest(
+                "/api",
+                Router::new().route("/runs", get(|| async { StatusCode::OK })),
+            )
+            .merge(router(
+                auth::LocalAuth::with_store("local-test".into(), 4310, Some(store)),
+                stop.clone(),
+            ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/shutdown")
+                    .header("host", "127.0.0.1:4310")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), stop.notified())
+                .await
+                .is_err()
+        );
+    }
+}
