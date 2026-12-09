@@ -115,3 +115,82 @@ fn stale_metadata_never_signals_live_unrelated_process() {
         .success());
     assert!(!dir.path().join("daemon.json").exists());
 }
+
+fn start_lead(dir: &std::path::Path, port: u16) -> Child {
+    let mut child = command(dir)
+        .env("POLYCLAVE_PORT", port.to_string())
+        .env_remove("POLYCLAVE_NO_AUTOSTART")
+        .arg("mcp-lead")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.as_mut().unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+    )
+    .unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}})).unwrap();
+    input.flush().unwrap();
+    child
+}
+
+fn lead_result(child: &mut Child) -> Value {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 1);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn available_port() -> u16 {
+    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn running_pid(dir: &std::path::Path) -> u64 {
+    let output = command(dir).args(["status", "--json"]).output().unwrap();
+    assert!(output.status.success());
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["pid"]
+        .as_u64()
+        .unwrap()
+}
+
+#[test]
+fn mcp_lead_starts_daemon_and_stops_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lead = Daemon(start_lead(dir.path(), available_port()));
+    let result = lead_result(&mut lead.0);
+    assert!(result.is_array(), "{result}");
+    assert!(running_pid(dir.path()) > 0);
+    assert!(command(dir.path()).arg("stop").status().unwrap().success());
+    assert!(!dir.path().join("daemon.json").exists());
+    assert!(!dir.path().join("local-auth.token").exists());
+}
+
+#[test]
+fn concurrent_mcp_leads_share_one_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = available_port();
+    let mut first = Daemon(start_lead(dir.path(), port));
+    let mut second = Daemon(start_lead(dir.path(), port));
+    let a = lead_result(&mut first.0);
+    let pid = running_pid(dir.path());
+    let b = lead_result(&mut second.0);
+    assert!(a.is_array());
+    assert!(b.is_array());
+    assert_eq!(pid, running_pid(dir.path()));
+    assert!(command(dir.path()).arg("stop").status().unwrap().success());
+}

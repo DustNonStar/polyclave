@@ -12,7 +12,10 @@ use std::{
     ffi::OsString,
     io,
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
@@ -95,6 +98,101 @@ fn lock_free(state: &Path) -> io::Result<Option<std::fs::File>> {
         Ok(lock) => Ok(Some(lock)),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn start_on_demand(
+    state: &Path,
+    port: u16,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), lead_http::DaemonError> {
+    use lead_http::DaemonError;
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(DaemonError::Cancelled);
+    }
+    let error = |err: io::Error| DaemonError::Other(format!("daemon startup: {err}"));
+    let state = crate::ensure_private_dir_canonical(state).map_err(error)?;
+    if let Some(lock) = lock_free(&state).map_err(error)? {
+        let log_path = state.join("daemon.log");
+        match polyclave_os::write_private_file(&log_path, b"") {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(error(err)),
+        }
+        if !log_path
+            .symlink_metadata()
+            .map_err(error)?
+            .file_type()
+            .is_file()
+        {
+            return Err(DaemonError::Other(
+                "daemon log is not a regular file".into(),
+            ));
+        }
+        let log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .map_err(error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            log.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(error)?;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().map_err(error)?);
+        command
+            .env("POLYCLAVE_PORT", port.to_string())
+            .env("POLYCLAVE_STATE_DIR", &state)
+            .env_remove("POLYCLAVE_TOKEN")
+            .env_remove("POLYCLAVE_PRINT_TOKEN")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(error)?)
+            .stderr(log);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0000_0200 | 0x0000_0008);
+        }
+        drop(lock);
+        let mut child = command.spawn().map_err(error)?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    let startup_deadline = deadline.min(Instant::now() + Duration::from_secs(10));
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(DaemonError::Cancelled);
+        }
+        if let Ok(token) = std::fs::read_to_string(crate::local_auth_path(&state)) {
+            if !token.trim().is_empty() {
+                let probe_deadline =
+                    startup_deadline.min(Instant::now() + Duration::from_millis(250));
+                if let Ok((200, _)) = lead_http::http_json_call(
+                    port,
+                    "GET",
+                    "/api/health",
+                    token.trim(),
+                    None,
+                    probe_deadline,
+                    cancel,
+                ) {
+                    return Ok(());
+                }
+            }
+        }
+        if Instant::now() >= startup_deadline {
+            return Err(DaemonError::Other(
+                "timed out waiting for local daemon startup".into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 fn running(state: &Path) -> Result<Metadata, String> {

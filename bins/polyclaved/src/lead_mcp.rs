@@ -113,6 +113,10 @@ pub fn lead_mcp_main(args: &[OsString]) -> i32 {
             return 2;
         }
     };
+    crate::lead_http::set_autostart(
+        !args.iter().any(|arg| arg == "--no-autostart")
+            && std::env::var("POLYCLAVE_NO_AUTOSTART").as_deref() != Ok("1"),
+    );
     let reader = BufReader::new(io::stdin());
     let mut writer = io::stdout();
     if let Err(err) = serve_stdio(&config, reader, &mut writer) {
@@ -139,6 +143,7 @@ fn parse_config(args: &[OsString]) -> Result<LeadMcpConfig, String> {
     while idx < args.len() {
         let arg = args[idx].to_string_lossy();
         match arg.as_ref() {
+            "--no-autostart" => {}
             "--daemon-url" => {
                 idx += 1;
                 let Some(val) = args.get(idx) else {
@@ -165,7 +170,7 @@ fn parse_config(args: &[OsString]) -> Result<LeadMcpConfig, String> {
             }
             "--help" | "-h" => {
                 return Err(
-                    "usage: polyclaved mcp-lead [--port 4310] [--daemon-url <loopback>] [--state-dir <dir>]"
+                    "usage: polyclaved mcp-lead [--port 4310] [--daemon-url <loopback>] [--state-dir <dir>] [--no-autostart]"
                         .into(),
                 );
             }

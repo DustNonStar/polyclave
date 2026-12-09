@@ -12,6 +12,46 @@ const CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+static AUTOSTART: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_autostart(enabled: bool) {
+    AUTOSTART.store(enabled, Ordering::SeqCst);
+}
+
+fn should_autostart(result: &Result<Value, DaemonError>, missing_token: bool) -> bool {
+    matches!(result, Err(DaemonError::Other(message)) if
+        message.starts_with("Failed to connect to polyclaved:")
+        || (missing_token && message.starts_with("Could not read daemon auth file (")))
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+
+    #[test]
+    fn startup_only_for_missing_token_or_failed_connection() {
+        let missing = Err(DaemonError::Other(
+            "Could not read daemon auth file (missing)".into(),
+        ));
+        let connection = Err(DaemonError::Other(
+            "Failed to connect to polyclaved: refused".into(),
+        ));
+        assert!(should_autostart(&missing, true));
+        assert!(!should_autostart(&missing, false));
+        assert!(should_autostart(&connection, false));
+        for message in [
+            "HTTP 401: denied",
+            "HTTP 500: error",
+            "Daemon auth file is empty",
+        ] {
+            assert!(!should_autostart(
+                &Err(DaemonError::Other(message.into())),
+                true
+            ));
+        }
+        assert!(!should_autostart(&Err(DaemonError::Cancelled), true));
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum DaemonError {
@@ -70,6 +110,27 @@ pub(crate) fn daemon_request_with_cancel(
 }
 
 pub(crate) fn daemon_request_with_deadline(
+    port: u16,
+    state_dir: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value, DaemonError> {
+    let result = daemon_request_once(port, state_dir, method, path, body, deadline, cancel);
+    let missing_token = std::env::var("POLYCLAVE_TOKEN")
+        .ok()
+        .is_none_or(|value| value.trim().is_empty())
+        && matches!(std::fs::metadata(crate::local_auth_path(state_dir)), Err(ref e) if e.kind() == io::ErrorKind::NotFound);
+    if AUTOSTART.load(Ordering::SeqCst) && should_autostart(&result, missing_token) {
+        crate::daemon::start_on_demand(state_dir, port, deadline, cancel)?;
+        return daemon_request_once(port, state_dir, method, path, body, deadline, cancel);
+    }
+    result
+}
+
+fn daemon_request_once(
     port: u16,
     state_dir: &Path,
     method: &str,
