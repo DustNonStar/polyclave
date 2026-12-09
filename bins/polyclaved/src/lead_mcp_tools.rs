@@ -27,7 +27,16 @@ const ALLOWED_REVIEW_MODES: &[&str] = &[
 ];
 
 pub(crate) fn lead_tool_list() -> Value {
-    json!([
+    let mut tools = json!([
+        {"name":"register_project","description":"Register a repository.","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["repo_cwd"],"properties":{"repo_cwd":{"type":"string"},"name":{"type":"string"}},"additionalProperties":false}},
+        {"name":"list_projects","description":"List registered projects.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"include_hidden":{"type":"boolean","default":true}},"additionalProperties":false}},
+        {"name":"set_project_hidden","description":"Set project visibility.","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["repo_cwd","hidden"],"properties":{"repo_cwd":{"type":"string"},"hidden":{"type":"boolean"}},"additionalProperties":false}},
+        {"name":"get_review_policy","description":"Get the review policy.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"set_review_policy","description":"Set the review policy.","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["mode","blind_seats"],"properties":{"mode":{"type":"string"},"blind_seats":{"type":"array","items":{"type":"object"}},"scm_policy":{"type":"string"},"auto_gate_on_done":{"type":"boolean"},"max_revise_rounds":{"type":"integer","minimum":0}},"additionalProperties":false}},
+        {"name":"get_repo_scm","description":"Get repository SCM settings.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"repo_slug":{"type":"string"}},"additionalProperties":false}},
+        {"name":"set_repo_scm","description":"Set repository SCM settings.","annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","required":["repo_slug"],"properties":{"repo_slug":{"type":"string"},"protected_mode":{"type":["string","null"]},"merger_login":{"type":["string","null"]},"merge_mode":{"type":["string","null"]},"extra_sensitive_paths":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}},
+    ]);
+    let existing = json!([
         {
             "name": "list_sessions",
             "description": "List Polyclave Hub sessions and registered repositories from the local daemon.",
@@ -307,7 +316,12 @@ pub(crate) fn lead_tool_list() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    tools
+        .as_array_mut()
+        .expect("tool array")
+        .extend(existing.as_array().expect("tool array").iter().cloned());
+    tools
 }
 
 pub(crate) fn dispatch_tool_with_cancel(
@@ -317,6 +331,10 @@ pub(crate) fn dispatch_tool_with_cancel(
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
     match name {
+        "register_project" | "list_projects" | "set_project_hidden" | "get_review_policy"
+        | "set_review_policy" | "get_repo_scm" | "set_repo_scm" => {
+            onboarding_tool(config, name, args, cancel)
+        }
         "list_sessions" => {
             require_empty_object(args, "list_sessions")?;
             daemon_request_with_cancel(
@@ -898,6 +916,237 @@ pub(crate) fn wait_runs_with_poll_timeout(
             std::thread::sleep(slice);
         }
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyInput {
+    mode: polyclave_proto::ReviewMode,
+    blind_seats: Vec<polyclave_proto::RolePresetDto>,
+    #[serde(default)]
+    scm_policy: polyclave_proto::ScmPolicy,
+    auto_gate_on_done: Option<bool>,
+    max_revise_rounds: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScmInput {
+    repo_slug: String,
+    protected_mode: Option<polyclave_proto::ProtectedMode>,
+    merger_login: Option<String>,
+    merge_mode: Option<Option<String>>,
+    extra_sensitive_paths: Option<Vec<String>>,
+}
+
+fn onboarding_tool(
+    config: &LeadMcpConfig,
+    name: &str,
+    args: &Value,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    let obj = args.as_object().ok_or("arguments must be an object")?;
+    let allowed: &[&str] = match name {
+        "register_project" => &["repo_cwd", "name"],
+        "list_projects" => &["include_hidden"],
+        "set_project_hidden" => &["repo_cwd", "hidden"],
+        "get_review_policy" => &[],
+        "set_review_policy" => &[
+            "mode",
+            "blind_seats",
+            "scm_policy",
+            "auto_gate_on_done",
+            "max_revise_rounds",
+        ],
+        "get_repo_scm" => &["repo_slug"],
+        "set_repo_scm" => &[
+            "repo_slug",
+            "protected_mode",
+            "merger_login",
+            "merge_mode",
+            "extra_sensitive_paths",
+        ],
+        _ => unreachable!(),
+    };
+    if obj.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err("unknown argument".into());
+    }
+    let request = |method, path, body: Option<&Value>| {
+        daemon_request_with_cancel(
+            config.port,
+            &config.state_dir,
+            method,
+            path,
+            body,
+            Some(cancel),
+        )
+    };
+    match name {
+        "register_project" => {
+            let repo = required_str(args, "repo_cwd")?;
+            let default_name = std::path::Path::new(repo)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Hub");
+            let project_name = optional_non_empty_str(args, "name")?.unwrap_or(default_name);
+            if project_name.len() > 256 {
+                return Err("invalid session name".into());
+            }
+            request(
+                "POST",
+                "/api/sessions",
+                Some(&json!({"repo_cwd":repo,"name":project_name})),
+            )
+        }
+        "list_projects" => {
+            let include_hidden = match args.get("include_hidden") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                _ => return Err("include_hidden must be a boolean".into()),
+            };
+            let sessions = request("GET", "/api/sessions", None)?;
+            let hidden = request("GET", "/api/settings/hidden-projects", None)?;
+            let sessions = sessions.as_array().ok_or("invalid sessions response")?;
+            let hidden = hidden
+                .as_array()
+                .ok_or("invalid hidden projects response")?;
+            let mut projects = std::collections::BTreeMap::<String, (Option<String>, usize)>::new();
+            for session in sessions {
+                let repo = session["repo_cwd"]
+                    .as_str()
+                    .ok_or("invalid session repo_cwd")?;
+                let entry = projects.entry(repo.to_owned()).or_default();
+                entry.1 += 1;
+                if session["role"] == "hub" {
+                    entry.0 = Some(
+                        session["id"]
+                            .as_str()
+                            .ok_or("invalid hub session id")?
+                            .to_owned(),
+                    );
+                }
+            }
+            Ok(Value::Array(projects.into_iter().filter_map(|(repo, (hub, count))| {
+                let is_hidden = hidden.iter().any(|v| v.as_str() == Some(repo.as_str()));
+                (include_hidden || !is_hidden).then(|| json!({"repo_cwd":repo,"hub_session_id":hub,"hidden":is_hidden,"session_count":count}))
+            }).collect()))
+        }
+        "set_project_hidden" => {
+            let repo = required_str(args, "repo_cwd")?.trim();
+            if !std::path::Path::new(repo).is_absolute() {
+                return Err("repo_cwd must be an absolute path".into());
+            }
+            let hidden = args
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .ok_or("hidden must be a boolean")?;
+            request(
+                "PUT",
+                "/api/settings/hidden-projects",
+                Some(&json!({"repo_cwd":repo,"hidden":hidden})),
+            )
+        }
+        "get_review_policy" => request("GET", "/api/settings/review-policy", None),
+        "set_review_policy" => {
+            let policy: PolicyInput =
+                serde_json::from_value(args.clone()).map_err(|_| "invalid review policy")?;
+            if policy.scm_policy == polyclave_proto::ScmPolicy::DesignatedMerger
+                || policy
+                    .blind_seats
+                    .iter()
+                    .any(|seat| seat.model.as_ref().is_some_and(|m| m.trim().is_empty()))
+            {
+                return Err("invalid review policy".into());
+            }
+            let _ = (
+                policy.mode,
+                policy.auto_gate_on_done,
+                policy.max_revise_rounds,
+            );
+            request("PUT", "/api/settings/review-policy", Some(args))
+        }
+        "get_repo_scm" => {
+            let slug = optional_non_empty_str(args, "repo_slug")?;
+            if slug.is_some_and(|s| !valid_onboarding_slug(s)) {
+                return Err("repo_slug must be owner/repo".into());
+            }
+            let result = request("GET", "/api/settings/repo-scm", None)?;
+            if let Some(slug) = slug {
+                let items = result.as_array().ok_or("invalid repo scm response")?;
+                Ok(Value::Array(
+                    items
+                        .iter()
+                        .filter(|v| v["repo_slug"] == slug)
+                        .cloned()
+                        .collect(),
+                ))
+            } else {
+                Ok(result)
+            }
+        }
+        "set_repo_scm" => {
+            let scm: ScmInput =
+                serde_json::from_value(args.clone()).map_err(|_| "invalid repo scm setting")?;
+            if !valid_onboarding_slug(&scm.repo_slug) {
+                return Err("repo_slug must be owner/repo".into());
+            }
+            let designated =
+                scm.protected_mode == Some(polyclave_proto::ProtectedMode::DesignatedMerger);
+            if designated {
+                let valid = scm.merger_login.as_deref().is_some_and(|s| {
+                    !s.is_empty()
+                        && s.len() <= 39
+                        && !s.starts_with('-')
+                        && !s.ends_with('-')
+                        && !s.contains("--")
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                });
+                if !valid {
+                    return Err("a designated merger needs a GitHub login".into());
+                }
+            } else if scm.merger_login.is_some() {
+                return Err("merger_login is only for a designated merger".into());
+            }
+            if scm
+                .merge_mode
+                .flatten()
+                .is_some_and(|s| !["human", "direct", "by_risk"].contains(&s.as_str()))
+            {
+                return Err("invalid merge_mode".into());
+            }
+            if args.get("extra_sensitive_paths") == Some(&Value::Null)
+                || scm.extra_sensitive_paths.is_some_and(|paths| {
+                    paths.iter().any(|p| {
+                        p.is_empty()
+                            || p.starts_with('/')
+                            || p.contains("..")
+                            || p.contains('\\')
+                            || p.chars().any(char::is_control)
+                            || p.as_bytes().get(1) == Some(&b':')
+                    })
+                })
+            {
+                return Err("invalid extra_sensitive_paths".into());
+            }
+            request("PUT", "/api/settings/repo-scm", Some(args))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn valid_onboarding_slug(slug: &str) -> bool {
+    let mut parts = slug.split('/');
+    let owner = parts.next().unwrap_or_default();
+    let repo = parts.next().unwrap_or_default();
+    !owner.is_empty()
+        && !repo.is_empty()
+        && parts.next().is_none()
+        && !owner.contains("..")
+        && !repo.contains("..")
+        && slug
+            .chars()
+            .all(|c| c == '/' || c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 fn require_empty_object(args: &Value, tool: &str) -> Result<(), String> {

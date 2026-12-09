@@ -1251,7 +1251,22 @@ async fn lead_mcp_real_router_preserves_busy_hub_and_handles_auth_refusal() {
 fn lead_tool_list_sets_mcp_annotations() {
     let tools = crate::lead_mcp_tools::lead_tool_list();
     let arr = tools.as_array().expect("lead_tool_list must return array");
-    assert_eq!(arr.len(), 12);
+    assert_eq!(arr.len(), 19);
+    for name in [
+        "register_project",
+        "list_projects",
+        "set_project_hidden",
+        "get_review_policy",
+        "set_review_policy",
+        "get_repo_scm",
+        "set_repo_scm",
+    ] {
+        assert_eq!(
+            arr.iter().filter(|tool| tool["name"] == name).count(),
+            1,
+            "{name}"
+        );
+    }
 
     let read_only = [
         "list_sessions",
@@ -1275,6 +1290,40 @@ fn lead_tool_list_sets_mcp_annotations() {
             .as_object()
             .unwrap_or_else(|| panic!("{name} missing annotations object"));
         assert_eq!(ann.len(), 4, "{name}");
+        if [
+            "register_project",
+            "list_projects",
+            "set_project_hidden",
+            "get_review_policy",
+            "set_review_policy",
+            "get_repo_scm",
+            "set_repo_scm",
+        ]
+        .contains(&name)
+        {
+            let read = ["list_projects", "get_review_policy", "get_repo_scm"].contains(&name);
+            assert_eq!(
+                ann.get("readOnlyHint").and_then(Value::as_bool),
+                Some(read),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("destructiveHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("idempotentHint").and_then(Value::as_bool),
+                Some(true),
+                "{name}"
+            );
+            assert_eq!(
+                ann.get("openWorldHint").and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            continue;
+        }
         assert_eq!(
             ann.get("idempotentHint").and_then(Value::as_bool),
             Some(read_only.contains(&name)),
@@ -1322,6 +1371,220 @@ fn lead_tool_list_sets_mcp_annotations() {
             panic!("unexpected tool in lead_tool_list: {name}");
         }
     }
+}
+
+#[test]
+fn onboarding_rejects_invalid_arguments_before_http() {
+    let cfg = LeadMcpConfig {
+        port: 1,
+        state_dir: PathBuf::new(),
+    };
+    let cancel = AtomicBool::new(false);
+    for (name, args) in [
+        (
+            "register_project",
+            json!({"repo_cwd":"x", "profile_id":"x"}),
+        ),
+        ("list_projects", json!({"include_hidden":"yes"})),
+        (
+            "set_project_hidden",
+            json!({"repo_cwd":"relative", "hidden":true}),
+        ),
+        ("get_review_policy", json!({"extra":true})),
+        (
+            "set_review_policy",
+            json!({"mode":"off", "blind_seats":[], "scm_policy":"designated_merger"}),
+        ),
+        ("get_repo_scm", json!({"repo_slug":"invalid"})),
+        (
+            "set_repo_scm",
+            json!({"repo_slug":"owner/repo", "merge_mode":"invalid"}),
+        ),
+    ] {
+        let error = crate::lead_mcp_tools::dispatch_tool_with_cancel(&cfg, name, &args, &cancel)
+            .unwrap_err();
+        assert!(!error.contains("connect"), "{name}: {error}");
+        assert!(!error.contains("Unknown tool"), "{name}: {error}");
+        assert!(!error.contains("unknown tool"), "{name}: {error}");
+    }
+}
+
+#[test]
+fn onboarding_tools_forward_requests_and_scrub_daemon_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = "fixture-credential";
+    std::fs::write(crate::local_auth_path(dir.path()), credential).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::<(String, String, Value)>::new()));
+    let seen = calls.clone();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(release, move |method, path, _, body| {
+        seen.lock().unwrap().push((
+            method.into(),
+            path.into(),
+            serde_json::from_str(body).unwrap_or(Value::Null),
+        ));
+        match (method, path) {
+            ("GET", "/api/sessions") => (200, json!([{ "id":"h1", "role":"hub", "repo_cwd":"/repo" }, { "id":"w1", "role":"worker", "repo_cwd":"/repo" }]).to_string()),
+            ("GET", "/api/settings/hidden-projects") => (200, json!(["/repo"]).to_string()),
+            ("GET", "/api/settings/repo-scm") => (200, json!([{ "repo_slug":"a/b" }, { "repo_slug":"c/d" }]).to_string()),
+            (_, "/api/settings/review-policy") if method == "PUT" && body.contains("daily_heterogeneous") => (400, json!({"error":credential}).to_string()),
+            _ => (200, json!({"ok":true}).to_string()),
+        }
+    });
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let cancel = AtomicBool::new(false);
+    let call = |name, args: Value| {
+        crate::lead_mcp_tools::dispatch_tool_with_cancel(&cfg, name, &args, &cancel)
+    };
+    assert_eq!(
+        call("register_project", json!({"repo_cwd":"/repo"})).unwrap(),
+        json!({"ok":true})
+    );
+    assert_eq!(
+        call("list_projects", json!({})).unwrap(),
+        json!([{"repo_cwd":"/repo","hub_session_id":"h1","hidden":true,"session_count":2}])
+    );
+    assert_eq!(
+        call("list_projects", json!({"include_hidden":false})).unwrap(),
+        json!([])
+    );
+    call(
+        "set_project_hidden",
+        json!({"repo_cwd":dir.path().to_str().unwrap(),"hidden":true}),
+    )
+    .unwrap();
+    call("get_review_policy", json!({})).unwrap();
+    call("set_review_policy", json!({"mode":"off","blind_seats":[]})).unwrap();
+    assert_eq!(
+        call("get_repo_scm", json!({"repo_slug":"a/b"})).unwrap(),
+        json!([{"repo_slug":"a/b"}])
+    );
+    call("set_repo_scm", json!({"repo_slug":"a/b","merge_mode":null})).unwrap();
+    let error = call(
+        "set_review_policy",
+        json!({"mode":"daily_heterogeneous","blind_seats":[]}),
+    )
+    .unwrap_err();
+    assert!(error.contains("HTTP 400"), "{error}");
+    assert!(!error.contains(credential), "{error}");
+    let recorded = calls.lock().unwrap();
+    assert_eq!(
+        recorded[0],
+        (
+            "POST".into(),
+            "/api/sessions".into(),
+            json!({"repo_cwd":"/repo","name":"repo"})
+        )
+    );
+    assert!(recorded.iter().any(|(method, path, body)| method == "PUT"
+        && path == "/api/settings/repo-scm"
+        && body == &json!({"repo_slug":"a/b","merge_mode":null})));
+    drop(recorded);
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        credential,
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn onboarding_tools_scrub_all_daemon_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = "fixture-credential";
+    std::fs::write(crate::local_auth_path(dir.path()), credential).unwrap();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(release, move |_, _, _, _| {
+        (400, json!({"error": credential}).to_string())
+    });
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let cancel = AtomicBool::new(false);
+    for (name, args) in [
+        ("register_project", json!({"repo_cwd":"/repo"})),
+        ("list_projects", json!({})),
+        (
+            "set_project_hidden",
+            json!({"repo_cwd":dir.path().to_str().unwrap(), "hidden":true}),
+        ),
+        ("get_review_policy", json!({})),
+        ("set_review_policy", json!({"mode":"off", "blind_seats":[]})),
+        ("get_repo_scm", json!({})),
+        ("set_repo_scm", json!({"repo_slug":"a/b"})),
+    ] {
+        let error = crate::lead_mcp_tools::dispatch_tool_with_cancel(&cfg, name, &args, &cancel)
+            .unwrap_err();
+        assert!(error.contains("HTTP 400"), "{name}: {error}");
+        assert!(!error.contains(credential), "{name}: {error}");
+    }
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        credential,
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn onboarding_tools_are_callable_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let credential = "fixture-credential";
+    std::fs::write(crate::local_auth_path(dir.path()), credential).unwrap();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let (port, handle) = spawn_mock_daemon(release, |method, path, _, _| {
+        let body = match (method, path) {
+            ("GET", "/api/sessions")
+            | ("GET", "/api/settings/hidden-projects")
+            | ("GET", "/api/settings/repo-scm") => json!([]),
+            _ => json!({"ok":true}),
+        };
+        (200, body.to_string())
+    });
+    let cfg = LeadMcpConfig {
+        port,
+        state_dir: dir.path().to_path_buf(),
+    };
+    let args = [
+        ("register_project", json!({"repo_cwd":"/repo"})),
+        ("list_projects", json!({})),
+        (
+            "set_project_hidden",
+            json!({"repo_cwd":dir.path().to_str().unwrap(), "hidden":true}),
+        ),
+        ("get_review_policy", json!({})),
+        ("set_review_policy", json!({"mode":"off", "blind_seats":[]})),
+        ("get_repo_scm", json!({})),
+        ("set_repo_scm", json!({"repo_slug":"a/b"})),
+    ];
+    let requests: Vec<_> = args.iter().enumerate().map(|(id, (name, arguments))| json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":name, "arguments":arguments}})).collect();
+    let replies = run_rpc(&cfg, &requests);
+    assert_eq!(replies.len(), args.len());
+    for reply in replies {
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    let _ = http_json_call(
+        port,
+        "GET",
+        "/__shutdown",
+        credential,
+        None,
+        Instant::now() + DEFAULT_HTTP_TIMEOUT,
+        None,
+    );
+    handle.join().unwrap();
 }
 
 #[test]
