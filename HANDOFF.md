@@ -1267,3 +1267,20 @@ Verdict: merged. Branch head 4fcaf98, rebased onto main (only docs commits in be
   - 375 x 812: a tag click switches to the Inspect pane with both Runs; no overflow in main.conversation, document width 375; the reviewer toggle fits (scrollWidth 143 = clientWidth 143) and wraps.
   - Not checked by hand: sending as merge reviewer end to end (it would start a real Hub turn); covered by the daemon test (prompt prefix, device token refused with 403) and reviewer-sender.mjs in CI.
 - Cleanup: test daemon stopped.
+
+## agy-acp-1526 (agy 1.5.26 host MCP permission kind and login token sync)
+
+Commits:
+- 3a5fc5a fix(adapters): accept agy 1.5.26 host MCP permission requests
+- ef5eb84 fix(adapters): sync the agy login token into Hub and Worker homes
+- c341877 fix(adapters): avoid a complex type in the agy login token test
+- 5e28731 fix(adapters): read the MCP Tool title only for the execute kind
+- 6d7f627 test(adapters): check the cleared agy login link on Unix only (merge reviewer)
+
+Run: r72eb1bb0 (dsh deepseek-flash, Ticket t9e9b527d). The Worker hung twice in the sandbox on the existing polyclave-core test released_worker_cancels_without_correction_and_removes_only_turn_files (0% CPU, 20+ min each). The user chose to take the Worker's work as is: the Run was cancelled and resolved failed; its four commits on the mirror match the uncommitted diff byte for byte and were used unchanged. The Worker commits carry no AI trailer.
+Tests: host gate on the Worker diff: fmt and clippy clean, cargo test --workspace 764 passed, 0 failed. CI on 5e28731 failed on windows-latest only (the new agy login token test expected the copied credential to vanish when its source is gone; Windows copies credential files and keeps the copy, as for every other credential). 6d7f627 scopes those two assertions to Unix; the test is new in this job. CI on 6d7f627: check success (macOS and Windows), privacy-scan success.
+Not verified: the agy 1.5.26 permission payload fixture is derived, not captured (PLAN-ISSUES.md note). The real check is the lead on agy gemini-4-neon-high calling a host tool after this merge.
+
+### Merge review (merge reviewer, 2026-12-09)
+
+Merged. The execute kind is accepted only when the payload names the host server explicitly and one host tool; other kinds, bare mcp_host_ names and built-in tools still fail closed. Follow-up: the polyclave-core worker test hangs inside the Worker sandbox and should be listed as host-only for Workers.
