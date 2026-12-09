@@ -1,12 +1,12 @@
-# Next job: 8.4a cli-daemon-lifecycle — `lead/cli-daemon-lifecycle`
+# Next job: 8.4b cli-onboarding-tools — `lead/cli-onboarding-tools`
 
-**Current state (2026-12-09):** 8.3 project-delete merged (`430c06d`), live daemon restarted cleanly, `p0b3-bash`/`p0b3-gh`/`p0b4-free` deleted via UI. Queue: **8.4a `cli-daemon-lifecycle`** (this) → 8.4b `cli-onboarding-tools` → 8.4c `cli-setup-and-package`, then **STOP** for the user's full audit before Batch 9 (`docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md`). Do not write a Batch 9 work list.
+**Current state (2026-12-09):** 8.4a cli-daemon-lifecycle merged (`277a961`), live daemon restarted (`polyclaved status --json` verified). Queue: **8.4b `cli-onboarding-tools`** (this) → 8.4c `cli-setup-and-package`, then **STOP** for the user's full audit before Batch 9 (`docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md`). Do not write a Batch 9 work list.
 
 ## Do
 
-1. Read spec decision 46 (`PLAN-ISSUES.md`) and `docs/superpowers/plans/2026-12-09-polyclave-v5-cli-daemon-lifecycle.md`.
-2. One Ticket for 8.4a (6 Runs, paths in the work list). Tasks `L1 -> L2 -> L3` in order, each on the previous Task's result.
-3. Early check after L1 or L2; one `review_only` Run (`claude` / `claude-sonnet-5-5` `medium`) across the whole job range before the ready line.
+1. Read spec decision 46 (`PLAN-ISSUES.md`) and `docs/superpowers/plans/2026-12-09-polyclave-v5-cli-onboarding-tools.md`.
+2. One Ticket for 8.4b (6 Runs, paths in the work list). Tasks `O1 -> O2 -> O3` in order, each on the previous Task's result.
+3. Early check after O1 or O2; one `review_only` Run (`claude` / `claude-sonnet-5-5` `medium`) across the whole job range before the ready line.
 
 ## Models
 
