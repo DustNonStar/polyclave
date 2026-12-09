@@ -807,13 +807,19 @@ fn agy_login_token_links_into_worker_and_hub_homes_refreshes_and_clears_when_abs
         assert_eq!(home_again, home);
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "fixture-login-b");
 
-        // A source without the login file leaves no stale link behind.
+        // A source without the login file leaves no stale link behind. Unix
+        // only: Windows copies credential files instead of linking them, and a
+        // copy is kept when the source goes away, as for every other
+        // credential entry.
         prepare(&state, &src_without_login).unwrap();
-        assert!(
-            !dst.exists(),
-            "{dst:?} must not resolve after the source went away"
-        );
-        assert!(std::fs::symlink_metadata(&dst).is_err(), "{dst:?}");
+        #[cfg(unix)]
+        {
+            assert!(
+                !dst.exists(),
+                "{dst:?} must not resolve after the source went away"
+            );
+            assert!(std::fs::symlink_metadata(&dst).is_err(), "{dst:?}");
+        }
     }
 }
 
