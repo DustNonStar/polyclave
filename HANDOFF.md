@@ -1430,3 +1430,48 @@ Verdict: merged into `main` by fast-forward at `8f480e7` (3 lead commits `b143a8
 - **CI (`8f480e7`):** native macOS and Windows `check` (`48226945996`) green; `privacy-scan` (`48226945903`) green.
 - **Review:** `r56380ba4` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`) `VERDICT: APPROVE WITH NITS` (zero blocking findings).
 - **Next:** rebuild and sign `polyclaved`, restart daemon when idle, verify `polyclaved status --json` live, close Ticket `tcd35c2b9`, and draft the 8.4b `cli-onboarding-tools` work list.
+
+## 8.4b cli-onboarding-tools — UI-less project onboarding, policy tools, and wait_runs attention (`lead/cli-onboarding-tools`)
+
+Commits (on main @ c4e2eb9, from polyclave/r7010f64e):
+8e99ce6 feat(mcp-lead): add project onboarding and policy tools (Task O1, Run r99efcc8c)
+5ce70f9 feat(mcp-lead): surface attention items in wait_runs and add opt-in OS notifications (Task O2, Run r55710f73)
+268b5fa test(mcp-lead): exercise UI-less onboarding, policy setup, dispatch and attention over stdio (Task O3, Run r7010f64e)
+
+What the job delivers:
+- O1 (`8e99ce6`): adds 7 `mcp-lead` tools in `bins/polyclaved/src/lead_mcp_tools.rs` backed by existing daemon HTTP routes with explicit MCP annotations, strict input validation, and token scrubbing: `register_project` (`POST /api/sessions`, `{ name, repo_cwd }`), `list_projects` (`GET /api/sessions` + `GET /api/settings/hidden-projects`), `set_project_hidden` (`PUT /api/settings/hidden-projects`), `get_review_policy` / `set_review_policy` (`GET/PUT /api/settings/review-policy`), and `get_repo_scm` / `set_repo_scm` (`GET/PUT /api/settings/repo-scm`).
+- O2 (`5ce70f9`): enriches `wait_runs` with a structured `attention` array (flagging `needs_review`, unresolved `failed`, `interrupted`, timed-out still-running Runs, and PR gates in `awaiting_human_approval`/`scope_violation`/`escalated`/unresolved `failed`; degrades gracefully if `GET /api/pr-gates` returns 404/unavailable; preserves existing `completed` and `runs` shapes). Adds read-only `list_attention` (`GET /api/attention`). Adds opt-in OS notification (`notify: true` or `POLYCLAVE_CLI_NOTIFY=1`, default off) passing safe count-only text via argv (`osascript` `on run argv` on macOS, `notify-send` on Linux, fail-soft elsewhere, unit-tested via injectable seam).
+- O3 (`268b5fa`): adds cross-platform real-path integration test `bins/polyclaved/tests/cli_onboarding.rs` driving `polyclaved mcp-lead` over stdio against a clean scratch state dir and git repo with no manual daemon start (8.4a autostart) and no browser: registers project, lists/hides/unhides, updates review and SCM policies, creates Ticket, queries `list_attention`, dispatches a fake-codex Run (`.cmd` on Windows, `sh` on Unix), asserts structured `wait_runs` `attention`, and verifies `status`/`stop` with a `Drop` cleanup guard.
+
+Tests:
+- Host early check on O1 (`8e99ce6`, merge reviewer): `cargo fmt --check` clean; `cargo clippy -p polyclaved --all-targets -D warnings` clean; `cargo test -p polyclaved lead_mcp_tests`: 20 passed, 0 failed; `scripts/privacy-scan.sh` (`c4e2eb9..8e99ce6`) clean.
+- Reviewer sandbox (`rc37863f9` at `268b5fa`): `cargo fmt --check` clean; `cargo clippy --locked -p polyclaved --all-targets -- -D warnings` clean; `lead_tool_list`: 1 passed, 0 failed; non-loopback `lead_` unit tests: 13 passed (12 loopback-dependent mock tests blocked by sandbox `os error 1`).
+- Authorized existing-test updates (merge reviewer, AGENTS.md rule 4): `lead_tool_list_sets_mcp_annotations` updated `12 → 19 → 20` with explicit annotation assertions for all 8 new tools, retaining all 12 original assertions unchanged; `lead_mcp_wait_runs_handles_timeout_duplicates_partial_and_missing` gained a 404 mock branch for `/api/pr-gates` before call recording without removing or weakening any assertion. `bins/polyclaved/src/hub_api/tests.rs` untouched.
+- Pending on host / CI at `268b5fa`: `cargo test --locked -p polyclaved lead_mcp_tests`, `cargo test --locked -p polyclaved --test cli_onboarding`, full `cargo test --locked --workspace`, `scripts/privacy-scan.sh` (`c4e2eb9..268b5fa`), and native macOS + Windows CI.
+
+Review:
+- `rc37863f9` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`): `VERDICT: APPROVE WITH NITS`. Zero blocking findings. Non-blocking nits: `Option<Option<String>>` in `PolicyInput`/`ScmInput`, `let _ = (...)` dead-field suppression, tool-list ordering.
+
+Hand check: none required (no UI change; full stdio flow covered by `cli_onboarding.rs`).
+
+Issues:
+- Three initial O1 dispatches blocked with no changes (`rbdfea9a9` `register_project` schema; `r8eaeea14` `lead_tool_list_sets_mcp_annotations` exact count; `r9a3ea095` sandbox heredoc `/tmp` EPERM), all resolved as `fail`; Ticket `t45b417fe` was extended from 6 to 8 Runs (7/8 used).
+- Worker `Co-authored-by:` trailers in `8e99ce6`, `5ce70f9`, and `268b5fa` used name only (no verified vendor email).
+
+Cleanup:
+- The lead started no processes; all builds and tests ran in Worker sandboxes or on the host.
+
+Privacy scan:
+- Clean on `c4e2eb9..8e99ce6` (merge reviewer); final scan on `c4e2eb9..268b5fa` pending host/CI.
+
+Not done:
+- Job 8.4c (`cli-setup-and-package`: `polyclaved setup`, packaged release tarball + Homebrew formula template, `docs/CLI-QUICK-START.md`, and clean-`HOME` packaged-artifact acceptance test) follows after 8.4b merges.
+
+### Merge review (merge reviewer, 2026-12-09)
+
+Verdict: merged into `main` by fast-forward at `268b5fa` (3 lead commits `8e99ce6..268b5fa`, zero fix commits needed).
+- **Host gate (`268b5fa`):** `cargo fmt --all -- --check` clean; `cargo clippy --locked --offline -p polyclaved --all-targets -- -D warnings` clean; `cargo test --locked --offline -p polyclaved lead_mcp_tests` **23 passed, 0 failed**; `cargo test --locked --offline -p polyclaved --test cli_onboarding` **1 passed, 0 failed** (`onboarding_over_stdio_autostarts_and_stops_daemon`); `scripts/privacy-scan.sh` clean.
+- **CI (`268b5fa`):** native macOS and Windows `check` (`48232101870`) both green on first push; `privacy-scan` (`48232101775`) green.
+- **Review:** `rc37863f9` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`) `VERDICT: APPROVE WITH NITS` (zero blocking findings).
+- **Authorized existing-test updates:** `lead_tool_list_sets_mcp_annotations` (`12 -> 19 -> 20`, retaining all 12 original assertions) and `lead_mcp_wait_runs_handles_timeout_duplicates_partial_and_missing` (404 `/api/pr-gates` mock branch without weakening any assertion).
+- **Next:** rebuild and restart `polyclaved` on `main`, close Ticket `t45b417fe`, and draft the 8.4c `cli-setup-and-package` work list.
