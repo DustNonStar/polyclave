@@ -11,7 +11,7 @@
 
 ## Models
 
-Lead: Hub session s51f53f46 on `agy-cli` / `gemini-4-neon-high` (user, 2026-12-08).
+Lead: Hub session s51f53f46 on `agy-cli` / `gemini-4-neon-medium` (user, 2026-12-08).
 
 
-As in `scripts/lead/README.md`: Workers `codex` / `gpt-6.1-terra` (`medium`; `high` for hard items); reviewers `agy` / `gemini-4-hydrogen-medium`. If a vendor hits its quota, stop and ask the user.
+As in `scripts/lead/README.md`: Workers `codex` / `gpt-6.1-terra` (`medium`; `high` for hard items); reviewers `claude` / `claude-sonnet-5-5` (`medium`). If a vendor hits its quota, stop and ask the user.
