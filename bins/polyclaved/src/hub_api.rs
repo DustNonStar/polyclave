@@ -60,9 +60,12 @@ use tokio::{
 const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 
 mod http;
+mod project_cleanup;
 mod tools;
 pub use http::{mesh_router, router};
 use tools::tool_list;
+#[cfg(test)]
+mod project_delete_tests;
 #[cfg(test)]
 mod reviewer_sender_tests;
 #[cfg(test)]

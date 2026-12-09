@@ -193,6 +193,11 @@ pub fn write_min_free_bytes(store: &Store, bytes: u64) -> Result<()> {
 }
 
 impl RunManager {
+    /// Serialize deletion and its filesystem cleanup with Run admission and retry.
+    pub fn with_project_delete<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _gate = self.gate.lock().map_err(|_| Error::Closed)?;
+        f()
+    }
     /// State-volume dispatch threshold, persisted alongside local Run settings.
     pub fn min_free_bytes(&self) -> Result<u64> {
         read_min_free_bytes(&self.store)

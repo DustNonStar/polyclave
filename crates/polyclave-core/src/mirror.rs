@@ -202,7 +202,7 @@ impl MirrorManager {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
     }
 
-    pub(crate) fn mirror_path(&self, repo: &Path) -> PathBuf {
+    pub fn mirror_path(&self, repo: &Path) -> PathBuf {
         let key = format!("{:x}", Sha256::digest(repo.as_os_str().as_encoded_bytes()));
         self.root
             .join("mirrors")

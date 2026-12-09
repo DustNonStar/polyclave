@@ -142,6 +142,7 @@ pub fn router(hub: Hub) -> Router {
             "/settings/hidden-projects",
             axum::routing::get(hidden_projects).put(save_hidden_project),
         )
+        .route("/settings/projects/delete", post(delete_project))
         .route(
             "/settings/repo-scm/apply-protection",
             post(apply_branch_protection),
@@ -321,6 +322,58 @@ async fn hidden_projects(State(hub): State<Hub>) -> Reply {
     let projects =
         run_blocking(move || hub.store.list_hidden_projects().map_err(HttpError::from)).await?;
     Ok(Json(json!(projects)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteProjectBody {
+    repo_cwd: String,
+}
+
+async fn delete_project(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    Json(body): Json<DeleteProjectBody>,
+) -> Reply {
+    if device.is_some_and(|device| device.0.is_remote()) {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner token required",
+        ));
+    }
+    let repo = body.repo_cwd;
+    let failures = run_blocking(move || {
+        hub.runs
+            .with_project_delete(|| {
+                let deleted = hub.store.delete_project(&repo)?;
+                {
+                    let mut sessions = hub
+                        .lifecycle
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for session in &deleted.session_ids {
+                        if let Some(dispatch) = sessions.remove(session) {
+                            dispatch.stop.cancel();
+                        }
+                    }
+                }
+                let mirror = hub.runs.git.mirror_path(std::path::Path::new(&repo));
+                Ok(super::project_cleanup::cleanup(
+                    &hub.state, &mirror, &deleted,
+                ))
+            })
+            .map_err(|err| match err {
+                err @ (polyclave_store::Error::ProjectLiveWork(_)
+                | polyclave_store::Error::ProjectReferenced) => {
+                    HttpError(StatusCode::CONFLICT, "project_live_work", err.to_string())
+                }
+                other => HttpError::from(other),
+            })
+    })
+    .await?;
+    Ok(Json(json!({"cleanup_errors": failures})))
 }
 
 #[derive(Deserialize)]
