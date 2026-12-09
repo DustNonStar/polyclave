@@ -379,3 +379,37 @@ A Worker that cannot run a check reports the work as done anyway; the first plac
 
 **Rule.** Until the sandbox can run them, a UI Run cites where each API or proto property it uses is declared (`file:line`), copies the launch options and helpers of an existing browser test instead of writing new ones, and reads text with `textContent`. The host runs `tsc` and the build on every Run result before pushing it for CI.
 
+
+## 48. A fix for an external interface is proven by real data, not by a derived fixture
+
+Tests built on a guessed payload prove only that the code agrees with the guess.
+
+**Incident (2026-12-08/09, `agy-acp-1526`).** agy 1.5.26 denied every host MCP call. The lead chose the fast option (derive the new payload shape instead of capturing it) without waiting for the user's choice. The fix passed 764 host tests and green CI, and the lead on agy was still denied. One capture on the host showed a different shape (`name: "call_mcp_tool"`, server and tool in `rawInput`, no `_meta`); the real fix (e623c42) took minutes once the payload was known.
+
+**Rule.** For any change that parses or answers another program's output (protocol messages, permission requests, CLI output), capture a real sample on the host first and build the test fixture from it. Acceptance is a real call through the production path, not the test suite. When the user has not chosen between a fast unverified option and a slower verified one, do not pick the unverified one for them.
+
+## 49. Every long-running autonomous unit needs a deadline and an external stop
+
+A unit that only a person can stop turns one hung step into an hour of nobody working.
+
+**Incident (2026-12-08, Run `r72eb1bb0`).** An existing test hung (0% CPU) inside the Worker sandbox, twice, 20+ minutes each. The Worker cannot receive messages mid-Run, the lead had no tool to cancel a Run, and the merge reviewer's process kill was blocked; the user had to kill the test by hand, and the Run was finally cancelled through the host API.
+
+**Rule.** Tests that spawn processes or wait on events get a deadline. The coordinating role (the lead) must be able to cancel a Run it dispatched. A Worker's test step that makes no progress for a set time ends the step and reports, rather than waiting forever.
+
+## 50. A long-lived service must not be a child of an agent session
+
+**Incident (2026-12-09).** The Polyclave daemon was started as a background task of the merge reviewer's session. When that session restarted, the daemon stopped with it, unnoticed until the next API call failed.
+
+**Rule.** Start daemons and other long-lived services detached from any agent session (a launch agent or `nohup`), and check after a session restart that they still answer.
+
+## 51. A test of file-system or process behaviour states which platform's semantics it relies on
+
+**Incident (2026-12-09, `agy-acp-1526`).** A new test expected a linked credential to disappear once its source was gone. That holds on Unix, where the credential is a symlink; Windows copies credential files and keeps the copy, so the test failed only on `windows-latest`.
+
+**Rule.** When a test asserts links, permissions, process groups or signals, write the expectation per platform (or scope it with `cfg`) and say why in a comment.
+
+## 52. Any role can be handed to another model because its state lives in the repository
+
+**Incident (2026-12-09).** The merge reviewer's quota ran out mid-job. The role moved to another model because HANDOFF.md held the state, the next steps and the exact API calls. The reviewer's helper scripts lived in a session scratch folder and did not survive the session; only the handover text did.
+
+**Rule.** Before a role stops (quota, end of day, model switch), it writes a handover a newcomer can act on alone: current state with SHAs, ordered next steps, and the commands and endpoints it uses. Nothing a successor needs lives only in a session's memory or temporary files.
