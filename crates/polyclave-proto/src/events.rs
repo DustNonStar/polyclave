@@ -21,6 +21,7 @@ pub enum ChangeTopic {
     Notification,
     Evolution,
     Skill,
+    ProjectDeleted,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]

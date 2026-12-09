@@ -3543,6 +3543,8 @@ impl Hub {
                     let kind = match error {
                         StoreError::BusyError => "busy",
                         StoreError::ConflictError => "conflict",
+                        StoreError::ProjectLiveWork(_) => "project_live_work",
+                        StoreError::ProjectReferenced => "project_referenced",
                         StoreError::Refused(_) => "refused",
                         StoreError::Missing(_) => "missing",
                         StoreError::TicketMessageNotFound => "ticket_message_not_found",

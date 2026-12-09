@@ -153,7 +153,7 @@ export type LocalSkillDto = { id: string, name: string, version: number, superse
 
 export type CommunityDraftDto = { opt_in: boolean, title: string, redacted_markdown: string, stripped_items: number, generated_at: string, };
 
-export type ChangeTopic = "message" | "turn" | "ticket" | "run" | "attempt" | "memory" | "hub_receipt" | "inbox" | "council" | "pr_gate" | "pause" | "device" | "mesh_node" | "notification" | "evolution" | "skill";
+export type ChangeTopic = "message" | "turn" | "ticket" | "run" | "attempt" | "memory" | "hub_receipt" | "inbox" | "council" | "pr_gate" | "pause" | "device" | "mesh_node" | "notification" | "evolution" | "skill" | "project_deleted";
 
 export type SseEnvelope = { seq: number, topic: ChangeTopic, entity_id: string, payload: JsonValue, created_at: string, };
 

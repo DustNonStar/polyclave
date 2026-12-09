@@ -4,6 +4,7 @@ mod hidden_projects;
 mod hub;
 mod memory;
 pub mod mesh_limits;
+mod project_delete;
 mod publish;
 pub mod remote_dispatch;
 mod repo_scm;
@@ -14,6 +15,7 @@ pub use hub::{
     ApiHistoryRow, HubCompletion, HubMessage, HubTurn, ThreadDelta, TicketIntent,
     HOST_OBSERVATION_KIND,
 };
+pub use project_delete::{DeletedProject, LiveWork};
 pub use publish::{insert_run_origin_snapshot, OriginSnapshot};
 mod stage2;
 pub mod stage3;
@@ -37,6 +39,10 @@ pub const MAX_TICKET_RUNS: u32 = 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("project has live work: {0:?}")]
+    ProjectLiveWork(LiveWork),
+    #[error("another project references this project")]
+    ProjectReferenced,
     #[error("the execution slot is busy")]
     BusyError,
     #[error("state conflicts with the request")]
