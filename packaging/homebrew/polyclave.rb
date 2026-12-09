@@ -18,6 +18,6 @@ class Polyclave < Formula
   end
 
   test do
-    assert_match "polyclaved", shell_output("#{bin}/polyclaved --help")
+    assert_match "polyclaved", shell_output("#{bin}/polyclaved setup --help")
   end
 end

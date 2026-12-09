@@ -130,6 +130,8 @@ fn homebrew_formula_has_install_and_setup_instructions() {
     assert!(formula.contains("class Polyclave < Formula"));
     assert!(formula.contains("bin.install"));
     assert!(formula.contains("polyclaved setup"));
+    assert!(formula.contains("shell_output(\"#{bin}/polyclaved setup --help\")"));
+    assert!(!formula.contains("shell_output(\"#{bin}/polyclaved --help\")"));
 }
 
 #[cfg(unix)]
