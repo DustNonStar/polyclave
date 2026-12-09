@@ -1336,3 +1336,52 @@ Merged after the handover was written: CI on e623c42 green (check on macOS and W
 - A permission or protocol fix built on a derived payload is unproven. Capture the real payload on the host first; it took one capture to find that agy 1.5.26 sends call_mcp_tool with rawInput, not the derived `_meta` shape.
 - Credential files are copied, not linked, on Windows; a test that expects a stale credential to vanish holds on Unix only.
 - A Worker cannot receive messages mid-Run and the lead cannot cancel Runs; a Run stuck in a hung test needs the host (cancel via the API) or the user.
+
+## 8.3 project-delete — delete a project and its Polyclave-owned files (`lead/project-delete`)
+
+Commits (on main @ c131fee, from polyclave/r9a60f3e7):
+cd7cc35 feat(store): delete every record of one project in one transaction (Task D1, Run r1ec3b05e)
+6e3cdbe feat(daemon): delete a project and its Polyclave-owned files (Task D2, Run r6d8d93c9)
+71777c7 feat(ui): delete a project from Settings with a confirm step (Task D3, Run rb6740a3c)
+0a44001 fix(project-delete): reject any paired-device token, allow orphan hidden projects, and normalize cleanup root (Fix round 1, Run r9a60f3e7)
+
+What the job delivers:
+- D1 (`cd7cc35`, refined in `0a44001`): `Store::delete_project` and `Store::project_live_work` in a single-writer transaction (`PRAGMA defer_foreign_keys = ON` + `pragma_foreign_key_check`), deleting all project-tied tables, clearing `source_run_id`/`source_turn_id`/`supersedes_id` on global `memory_items`, updating FTS via triggers, pruning project `change_log` rows and appending `ChangeTopic::ProjectDeleted` (`"project_deleted"`, added to `polyclave-proto` and regenerated in `proto.ts`). Refuses live work (non-terminal Run, running Hub turn, non-terminal PR gate, running/awaiting_user council) with `Error::ProjectLiveWork`, refuses cross-project memory references with `Error::ProjectReferenced`, and returns `Error::NotFound` only when no project-keyed table (`sessions`, `runs`, `tickets`, `councils`, `hidden_projects`, `project_settings`, `admission_policies`, `project_branch_cleanups`, `merge_branch_cleanups`, project/run `memory_items`) has that `repo_cwd`.
+- D2 (`6e3cdbe`, refined in `0a44001`): `POST /api/settings/projects/delete` (local token only; any paired-device token—loopback or remote—gets 403; live work or cross-project reference gets 409 with reason; unknown gets 404). Serialized with Run admission via `RunManager::with_project_delete`. After store commit, drops in-memory Hub/session state and removes only Polyclave-owned paths under the state root (mirror computed from stored `repo_cwd` without canonicalizing a missing repo, attempt worktrees, `staging/<run>-a<n>.git`, `commit-stage/<run>-a<n>`, and Claude's encoded per-worktree project dir under isolated homes), refusing `..` escapes and symlinked parents/components inside the state root while handling symlinked state roots. Never touches the user's repository or `<state>/hub-homes/<vendor>`. Cleanup failures are logged and returned without rolling back the store. Startup branch cleanup skips deleted projects because their `runs` rows are gone.
+- D3 (`71777c7`, refined in `0a44001`): `api.deleteProject` in `client.ts`; Delete + two-click destructive confirm dialog in Settings → Projects (including hidden projects), naming the project and path, stating that Polyclave records/mirror/worktrees are deleted while the repo is untouched; Cancel no-op; 409 refusal shown in-dialog; success prunes sidebar, Global Hub overview and Settings live without reload and moves selection to a visible session or Global Hub; zh-CN strings in `i18n.ts`; destructive-confirm section in `DESIGN.md`; `apps/polyclave-app/ui/tests/project-delete.mjs` at 1440 and 375 registered in `package.json`.
+
+Tests:
+- Reviewer sandbox (`rc79a07fa` at `0a44001`): `cargo fmt --check` clean; `cargo clippy --locked -p polyclave-store -p polyclaved --all-targets -- -D warnings` clean; `cargo test --locked -p polyclave-store --test project_delete`: 8 passed, 0 failed; `cargo test --locked -p polyclaved project_delete`: 4 passed, 0 failed; `cargo test --locked -p polyclaved cleanup`: 4 passed, 0 failed.
+- Host check on `71777c7` (merge reviewer): UI `npx tsc --noEmit`, `npm run build`, and full `npm run test:browser` (including `project-delete.mjs`, `hidden-projects.mjs`, `sidebar-cleanup.mjs`, `i18n-zh-cn.mjs`, `chat-layout.mjs`, `markdown-safety.mjs`, `reviewer-sender.mjs`) all green; `scripts/privacy-scan.sh` (`c131fee..71777c7`) clean.
+- Existing tests: none deleted, skipped, or weakened; `bins/polyclaved/src/hub_api/tests.rs` untouched (new daemon tests in `bins/polyclaved/src/hub_api/project_delete_tests.rs`).
+- Pending on host / CI at `0a44001`: full `cargo test --locked --workspace`, final `scripts/privacy-scan.sh` (`c131fee..0a44001`), and native macOS + Windows CI on `lead/project-delete`.
+
+Review:
+- Round 1 `rbcc14cf7` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only`, `valid_review: true`): `VERDICT: REQUEST CHANGES` — Finding 1 (paired-device loopback token got 200 instead of 403), Finding 2 (orphan `hidden_projects` row returned 404), and nits (`DESIGN.md` heading `#` → `##`, symlinked state-root prefix in `project_cleanup.rs`). All fixed in `0a44001`.
+- Round 2 `rc79a07fa` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only`, `valid_review: true`): `VERDICT: APPROVE WITH NITS` — all Round 1 findings verified fixed; no blocking issues (minor nit: single-line `UNION ALL` SQL string in `project_delete.rs`).
+
+Hand check (pending merge reviewer):
+- Settings → Projects at 1440 and 375 px (no horizontal overflow at 375).
+- After merge, delete `p0b3-bash`, `p0b3-gh`, and `p0b4-free` through the UI, restart the daemon, and confirm the startup log no longer has a worktree-check failure for them.
+
+Issues:
+- Two initial D1 dispatches blocked with no changes (`rb9a7dac1` cross-project memory ownership rule; `r95926195` missing `ChangeTopic::ProjectDeleted` variant), both resolved as `fail` and settled via lead/reviewer detail decisions before `r1ec3b05e`. Ticket `t3cfea7fb` was extended from 6 to 8 Runs to accommodate the fix round and Round 2 re-review.
+- Worker `Co-authored-by:` trailers in `cd7cc35`, `6e3cdbe`, `71777c7`, and `0a44001` used name only (no verified vendor email).
+
+Cleanup:
+- The lead started no processes; all builds and tests ran in Worker sandboxes or on the host.
+
+Privacy scan:
+- Clean on `c131fee..71777c7` (merge reviewer); final scan on `c131fee..0a44001` pending host/CI.
+
+Not done:
+- SSE live-sync across a second open browser tab on `ChangeTopic::ProjectDeleted` (the deleting tab updates immediately; other tabs sync on next refresh).
+
+### Merge review (merge reviewer, 2026-12-09)
+
+Verdict: merged into `main` by fast-forward at `dd80e01` (4 lead commits `cd7cc35..0a44001` plus Windows portability fix `dd80e01`).
+- **Host gate (`0a44001`):** `cargo fmt --all -- --check` clean; `cargo clippy --locked --offline --workspace --all-targets -- -D warnings` clean; `cargo test --locked --offline --workspace` **780 passed, 0 failed** (including loopback, `sandbox-exec`, `test_hub`, and all 4 `project_delete_tests`); `proto.ts` in sync; UI `tsc --noEmit`, `npm run build`, and full `npm run test:browser` all green; `scripts/privacy-scan.sh` clean.
+- **Windows CI fix (`dd80e01`):** initial Windows CI run (`48216791742`) passed macOS and failed Windows in `project_delete_tests` because `std::fs::canonicalize` keeps the `\\?\` verbatim prefix on Windows while `MirrorManager` uses `polyclave_os::canonical_real_path`. Aligned `project_cleanup.rs` and `project_delete_tests.rs` to `polyclave_os::canonical_real_path` (verified locally: `fmt`, `clippy`, `project_delete` 4/4, `cleanup` 4/4).
+- **CI (`dd80e01`):** native macOS and Windows `check` (`48219216607`) green; `privacy-scan` (`48219216612`) green.
+- **Reviews:** Round 1 `rbcc14cf7` (`claude` / `claude-sonnet-5-5` / `medium`) `REQUEST CHANGES`; Round 2 `rc79a07fa` (`claude` / `claude-sonnet-5-5` / `medium`) `APPROVE WITH NITS` (zero blocking findings).
+- **Next:** rebuild UI and `polyclaved`, restart daemon when idle, close Ticket `t3cfea7fb`, and run live UI hand check at 1440 and 375 px (including deleting `p0b3-bash`, `p0b3-gh`, and `p0b4-free` through the UI and checking the restart log).
