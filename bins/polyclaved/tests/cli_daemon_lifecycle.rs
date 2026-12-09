@@ -194,3 +194,83 @@ fn concurrent_mcp_leads_share_one_daemon() {
     assert_eq!(pid, running_pid(dir.path()));
     assert!(command(dir.path()).arg("stop").status().unwrap().success());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn service_install_status_uninstall_real_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let plist_dir = dir.path().join("agent & <test>");
+    let state = dir.path().join("state & <test>");
+    let plist = plist_dir.join("dev.polyclave.daemon.plist");
+    let run = |action: &str, no_load: bool| {
+        let mut cmd = command(&state);
+        cmd.args(["service", action, "--plist-dir"]).arg(&plist_dir);
+        if no_load {
+            cmd.arg("--no-load");
+        }
+        cmd.env("POLYCLAVE_TOKEN", "private-test-value")
+            .output()
+            .unwrap()
+    };
+    let output = run("install", true);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let contents = std::fs::read_to_string(&plist).unwrap();
+    assert!(contents.contains("dev.polyclave.daemon"));
+    assert!(contents.contains(
+        &std::fs::canonicalize(env!("CARGO_BIN_EXE_polyclaved"))
+            .unwrap()
+            .to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    ));
+    assert!(!contents.contains("private-test-value"));
+    assert!(contents.contains("state &amp; &lt;test&gt;"));
+    assert_eq!(
+        std::fs::metadata(&plist).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(state.join("daemon.log"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(Command::new("plutil")
+        .args(["-lint", "--"])
+        .arg(&plist)
+        .status()
+        .unwrap()
+        .success());
+    let status = run("status", false);
+    assert!(status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Service installed"));
+    assert!(run("uninstall", true).status.success());
+    assert!(!plist.exists());
+    let status = run("status", false);
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stdout).contains("not installed"));
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn service_reports_unsupported_os() {
+    let dir = tempfile::tempdir().unwrap();
+    for action in ["status", "install"] {
+        let output = command(dir.path())
+            .args(["service", action])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported"));
+    }
+}
