@@ -115,10 +115,14 @@ pub(crate) fn start_on_demand(
     let state = crate::ensure_private_dir_canonical(state).map_err(error)?;
     if let Some(lock) = lock_free(&state).map_err(error)? {
         let log_path = state.join("daemon.log");
-        match polyclave_os::write_private_file(&log_path, b"") {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(error(err)),
+        if log_path.symlink_metadata().is_err() {
+            match polyclave_os::write_private_file(&log_path, b"") {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::AlreadyExists
+                        || log_path.symlink_metadata().is_ok() => {}
+                Err(err) => return Err(error(err)),
+            }
         }
         if !log_path
             .symlink_metadata()
