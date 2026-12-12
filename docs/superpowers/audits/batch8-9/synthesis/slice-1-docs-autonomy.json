@@ -1,0 +1,1385 @@
+{
+ "slice": "slice-1-docs-autonomy",
+ "reports_present": [
+  "codex-gpt-6.2-sol.md",
+  "claude-opus-5.5.md",
+  "agy-gemini-4-neon.md",
+  "dsh-deepseek-4.1-flash.md",
+  "minimax-m4.md"
+ ],
+ "reports_missing": [],
+ "clusters": [
+  {
+   "id": "S1-C01",
+   "title": "Job-branch gate cannot finish on a GitHub-backed repo",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F1",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F1",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2 (part 4)",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F4 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1830-1839; crates/polyclave-hub/src/pr_gate.rs:5452",
+   "summary": "approve_pr_gate returns 409 'GitHub push for job-branch gates is a later job' for any non-local_only job gate; no push/CI/merge leg, so every 8.x job was hand-pushed and hand fast-forwarded (A2/A5).",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": "Real GitHub-backed job: run_pr_gate on lead/<job> through approval, CI and merge at expectedHeadOid",
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C02",
+   "title": "Job-branch host checks skip cargo test and test:browser, recorded as passed",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F2",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2 (part 4)",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F4 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:807-816,897-898,5068-5085,4944-4999",
+   "summary": "is_ci_only_host_check skips full workspace tests and browser suite with passed=true, skipped=true ('left to the host gate and CI') yet job gates never reach CI; disabled/no-sandbox paths go straight to awaiting_human_approval (A1). dsh's 'host runs full cargo test' claim is refuted by these lines.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C03",
+   "title": "Dispatch needs a local base branch; admission failure surfaces as 'Tool request refused'",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F3",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2 (part 3)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/mirror.rs:235-245; crates/polyclave-core/src/runs.rs:741-744; crates/polyclave-hub/src/triage.rs:206; bins/polyclaved/src/hub_api/http.rs:107",
+   "summary": "mirror.admit reads only refs/heads/<base>; any error maps to Invalid then Policy then the generic MCP text, so the Hub cannot tell a missing base from a policy refusal and partial needs_review work is unreachable as a base (A3). Kept P1: autonomy breakpoint with a manual workaround.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C04",
+   "title": "Hub session cannot raise a Ticket budget; only the external lead MCP can",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F4",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2 (part 2)",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F4 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/tools.rs:668; crates/polyclave-store/src/hub.rs:601-611; bins/polyclaved/src/lead_mcp_tools.rs:117,363",
+   "summary": "ticket_tool refuses max_runs increases; budget exhaustion moves the Ticket to blocked_on_user until a new user message (A4). Guard is intentional: the fix must be an owner-approved per-job ceiling, not removal.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C05",
+   "title": "No cancel_run on Hub or lead MCP and no Worker liveness watchdog",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F3",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2 (part 1)",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F2 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/tools.rs:884-909; bins/polyclaved/src/lead_mcp_tools.rs:31-321; bins/polyclaved/src/routes.rs:46,407-416; crates/polyclave-core/src/runner.rs (no stall/inactivity timer)",
+   "summary": "HTTP cancel exists but neither agent tool surface exposes it; a hung sandbox test (r72eb1bb0, 2x 20+ min) holds one of 3 local slots until a person cancels (LESSONS 49 unimplemented). Hang = P1.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C06",
+   "title": "Lead/reviewer quota is a single point of failure with no classified error or handover",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F5",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F2",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F3",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F2 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3882-3909; scripts/lead/README.md:11-14; docs/superpowers/plans/2026-12-04-polyclave-v5-batch9.md:109; HANDOFF.md:1302,1496",
+   "summary": "finish_error writes a generic 'Hub turn failed' hub_error with no quota kind or state snapshot; playbook says stop and ask; two stops in 24h. Batch 9 Task 2 makes Hub auto-fallback default-on, contradicting the stop-and-ask rule: needs an owner direction call before dispatch.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": "Real vendor 429/quota exhaustion on the Hub provider, then daemon restart; confirm notice, resume-once and no duplicate side effects",
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C07",
+   "title": "Merge reviewer authors and merges production commits no Run reviewed",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F2",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F1",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F5 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "HANDOFF.md:1278,1291,1382-1384,1427-1429,1486,1496",
+   "summary": "Five commits in the window (two adapter fixes, three Windows portability fixes) went to main outside any Ticket/Attempt/R1/review Run; the reviewed range ends before the merged code. Process breach of decision 43 separation, not of the git red lines.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C08",
+   "title": "Windows check intermittently red on identical tree; HANDOFF claims the os error 32 is eliminated",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F5",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/main.rs:301-311; bins/polyclaved/src/daemon.rs:114-119; HANDOFF.md:1492",
+   "summary": "lock_host and daemon.log use check-then-write_private_file, which can still race concurrent mcp-lead autostarts on Windows; S0 shows the same tree green then red. Root cause belongs to slices 4/5b; slice-1 defect is the overclaim plus a flaky required check.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": "Windows, 30 loops: cargo test --locked -p polyclaved --test cli_daemon_lifecycle concurrent_mcp_leads_share_one_daemon -- --exact",
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C09",
+   "title": "Resolve notes become verified host memory; AI-role accept/approve/basis recorded as the user",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F1",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "codex",
+     "finding_id": "F6",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runs.rs:1326,1342; crates/polyclave-store/src/memory.rs:81-93; crates/polyclave-adapters/src/mcp.rs:454-466; scripts/lead/README.md:59-62",
+   "summary": "Every resolve writes its free-text note as memory_items status='verified', created_by='host', which memory_brief serves to later Workers, bypassing the candidate stage (decision 9); accept writes result_source='user' whoever called it, and the playbook has the lead post the user-basis message. Persistent injection/provenance channel on invariant 5; the audit plan already works around it.",
+   "invariant": 5,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C10",
+   "title": "review_only Worker preamble and fixed instruction block lack the untrusted-data boundary",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F7",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F10 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runner.rs:1135-1137; scripts/lead/README.md:74-82; contrast crates/polyclave-hub/src/pr_gate.rs:38-41",
+   "summary": "All real code reviews in 8.2-8.4c ran as review_only Runs whose host preamble only covers delivery/VERDICT; unlike REVIEWER_SYSTEM_PROMPT it never says diffs, commits and Worker reports are data. Rated P1 (not P2) because this is the de facto pre-merge review path; fix is ~3 lines.",
+   "invariant": 5,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C11",
+   "title": "PRODUCT.md:23 'done only when' omits manual accept",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F7",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5 (part 1)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F6",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F5",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "PRODUCT.md:23; README.md:204; crates/polyclave-core/src/runs.rs:1326",
+   "summary": "Code matches README: accept yields done with result_source='user'; gate still refuses such SHAs. Docs-only fix.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C12",
+   "title": "README:113 still grants agy unrestricted loopback",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F12",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5 (part 3)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F8",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "README.md:113; README.en.md:113",
+   "summary": "Outbound loopback is now MCP port plus per-Run dev ports for all sandboxed vendors; docs understate the sandbox. Docs-only.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C13",
+   "title": "README 'no CLI flags' and spec ~/.polyclave/--state-dir are stale",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F12",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5 (part 2)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F6",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "F8 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "README.md:126; README.en.md:126; docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md:338; README.md:130",
+   "summary": "Daemon has setup/status/stop/service/mcp-lead subcommands; state dir is OS data dir via env only.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C14",
+   "title": "README state-dir table and platform row incomplete",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5 (part 4)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F12 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "README.md:91,177-190",
+   "summary": "Table lacks hub-homes/<vendor>, daemon.json, daemon.log; platform row names Seatbelt for Claude only and omits agy/dsh refusal on Windows.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C15",
+   "title": "PRODUCT.md:41 says real-environment acceptance is pending",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F7",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5 (part 4)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "F7 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "PRODUCT.md:41 vs README.md:220-231",
+   "summary": "Contradicts README's live acceptance table; point PRODUCT at the table.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C16",
+   "title": "CLI quick start gaps",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F8",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5 (part 5)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F6 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "docs/CLI-QUICK-START.md:3-33",
+   "summary": "No native Windows install step, no get_pr_gate/resolve/review step; packaged clean-HOME test checks attention only, not R1 or approval.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C17",
+   "title": "Lead get_run omits report/verdict; Hub and lead tool surfaces asymmetric",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2 (callers)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/routes.rs:335-344; bins/polyclaved/src/hub_api/tools.rs:554",
+   "summary": "Lead route returns run/commit/evidence only, while playbook says reviews are read via get_run; Hub lacks extend/resolve/gate tools, lead lacks report/diff.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C18",
+   "title": "Lead playbook contradicts itself on push, gate.sh and branch switching",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F9",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "F9 (part)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F12 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "scripts/lead/README.md:3,16,23,26,28,29,92",
+   "summary": "'Never push / never run gate.sh' coexists with 'push lead/<job> at milestones' and gate.sh recipes; name one actor per action.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C19",
+   "title": "Playbook Ticket-basis recipe superseded by create_ticket; lead writes the user-basis message",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F8",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F12 (part)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F6 (part)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "F6 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "scripts/lead/README.md:59-62; bins/polyclaved/src/lead_mcp_tools.rs:72",
+   "summary": "3-step POST message / cancel Hub turn / POST ticket recipe remains although create_ticket records a basis atomically; lesson 47 tsc/build-before-CI rule also missing.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C20",
+   "title": "REVIEWER.md:101 says agents on the machine are trusted",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "safety-constraints note",
+     "orig_severity": "n/a"
+    }
+   ],
+   "verified_anchor": "REVIEWER.md:101 vs spec :20",
+   "summary": "Contradicts invariant 5 threat model; doc text with no code path, so P2; fix inside the REVIEWER.md rewrite (S1-C39).",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C21",
+   "title": "No data-vs-instruction rule for HANDOFF/PLAN-ISSUES/NEXT in playbooks",
+   "final_severity": "P2",
+   "status": "partial",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F4",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F10 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "AGENTS.md:12-27 (file table); scripts/lead/README.md (no untrusted rule); docs/superpowers/plans/2026-12-04-polyclave-v5-batch9.md:16",
+   "summary": "Gap confirmed (no untrusted-data line in AGENTS or lead README; PLAN-ISSUES.md is in Batch 9 Ticket paths); minimax's escalation chain to user authority is plausible but unshown, so P2.",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C22",
+   "title": "Gate approver not recorded; approval is a token capability",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F3",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F5",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F1 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/stage2.rs:374-397; bins/polyclaved/src/lead_mcp_tools.rs:303",
+   "summary": "pr_gates has no approver column; any local-token session, including the dispatching lead, can approve. Evidence/attribution gap within the single-user trust model, so P2; pairs with S1-C09.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C23",
+   "title": "Reviewer-retirement contract (E18/E19) undefined; decision 11 vs 43 approver unreconciled",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F10",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F12",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F2 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md:58-64; spec decisions 11/43",
+   "summary": "No exact-SHA 1440/375 evidence on the gate and no N-clean-jobs promote/demote rule; 8.3-8.4c merges never used gate approval.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": "Exact-SHA 1440x900 and 375x812 browser walkthrough attached to the gate on a real UI job",
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C24",
+   "title": "Agenda #22 persistent read-only managers vs blind ephemeral review",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F13",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F10",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md:70; crates/polyclave-core/src/runs.rs:771-777",
+   "summary": "Reuse could mix scopes and break reviewer blindness (decisions 15/22/27); limit to audits/advisory, bind task/SHA, measure cold vs resumed cost.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C25",
+   "title": "Batch 9 plan is stale (absent file, old roster, Run-per-Task)",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F12",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F7",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "docs/superpowers/plans/2026-12-04-polyclave-v5-batch9.md:14,95",
+   "summary": "Names crates/polyclave-hub/src/tools.rs, which does not exist (tools live in bins/polyclaved/src/hub_api/tools.rs); roster and dispatch rules predate AGENTS delivery rules; #22/E17 absent.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C26",
+   "title": "NEXT.md lead entry stale",
+   "final_severity": "P2",
+   "status": "partial",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F9",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "NEXT.md:12,18,20",
+   "summary": "Roster lines match the 2026-12-08 user decision in scripts/lead/README.md (minimax's 'wrong model' reading is weak); only the STOP pointer lacks the v2.1 plan and CI snapshot.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C27",
+   "title": "Mixed success/error branch cleanup is marked complete and never retried (D16)",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F11",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8 (part 3)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:1748-1752",
+   "summary": "Skips recording only when errors and no deletions; one deletion plus one error records completion. Route to slice 2.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C28",
+   "title": "Ticket settlement leaves superseded Run attention; no auto-supersede (A6)",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F14",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2 (part)",
+     "orig_severity": "P1"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/hub.rs:113-128",
+   "summary": "auto_close_ticket_if_settled closes the Ticket without resolving earlier needs_review/failed Runs.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C29",
+   "title": "Agenda D15 'cap of 9' premise refuted",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F13",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "verification",
+     "orig_severity": "n/a"
+    },
+    {
+     "model": "claude",
+     "finding_id": "verification",
+     "orig_severity": "n/a"
+    },
+    {
+     "model": "agy",
+     "finding_id": "verification",
+     "orig_severity": "n/a"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "verification",
+     "orig_severity": "n/a"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/lib.rs:38; crates/polyclave-store/src/schema.sql:62-63; crates/polyclave-store/src/hub.rs:601-611",
+   "summary": "Create/extend 1-20, total <=100, default 4; basis_msg_id UNIQUE confirms one Ticket per message. Correct the agenda, not code.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C30",
+   "title": "## Findings required by playbook but not host-validated",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F11",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:32-33",
+   "summary": "REVIEW_REQUIRED_HEADINGS has 3 entries; the audit plan adds a manual check to compensate. +2 LOC fix.",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C31",
+   "title": "S0 fact-pack errors",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F13 (part)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F11",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "callers note",
+     "orig_severity": "n/a"
+    }
+   ],
+   "verified_anchor": "docs/superpowers/audits/batch8-9/fact-pack.md:112,182-189",
+   "summary": "Lists 0 Hub MCP tools (about 20 exist, defined via a helper); section 8 omits three in-range HANDOFF sections and the promised intervention statistics.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C32",
+   "title": "HANDOFF.md mirror directory name fingerprints the local repo path",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F13 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "HANDOFF.md:1328; crates/polyclave-core/src/mirror.rs:205-210; scripts/privacy-scan.sh:10",
+   "summary": "Mirror name is the first 16 hex chars (64 bits) of SHA-256 over the absolute repo path; a guessed path (user name + folder) can be confirmed offline. privacy-scan pattern does not match it. Low risk; replace with a placeholder.",
+   "invariant": 6,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C33",
+   "title": "Spec annotations stale vs code",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F8 (part 1)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md:114,175,216,417,858",
+   "summary": "MAX_REVISE_ROUNDS is 2 (pr_gate.rs:30, checked); other annotations (is_distinct_reviewer, wait_runs default, CUA, SQL) unchecked.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C34",
+   "title": "PLAN-ISSUES open index drift",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F8 (part 2)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "verification",
+     "orig_severity": "n/a"
+    }
+   ],
+   "verified_anchor": "PLAN-ISSUES.md:13,1266,1361-1367",
+   "summary": "Implemented item still open, duplicate SCM entry hides the open Windows 10060 flake, mixed resolved/open sub-items.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C35",
+   "title": "Carried open code items still open (route to other slices)",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F8 (part 2)",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "verification",
+     "orig_severity": "n/a"
+    }
+   ],
+   "verified_anchor": "apps/polyclave-app/ui/src/state/focus.ts:1-14; crates/polyclave-core/tests/worker.rs:859; crates/polyclave-hub/src/repo_tools.rs:334",
+   "summary": "Decision-note value lost on re-render, yield_now busy-spin in test helper, get_run_diff self-refusal on key-like literals.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C36",
+   "title": "Run instructions duplicated; complete/host-only rules absent from worker_instructions",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F9",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F1 (parts 2,4)",
+     "orig_severity": "P1"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "B9/B10 verification",
+     "orig_severity": "n/a"
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runner.rs:1135-1145; AGENTS.md:78-111; scripts/lead/README.md:72-82",
+   "summary": "Code-Run preamble says 'complete: false if you stop before the work is finished' with no host-only test definition; rules reach Workers only if the lead pastes the block (8.2B false needs_review).",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C37",
+   "title": "Role and file-ownership drift in AGENTS.md (B7)",
+   "final_severity": "P2",
+   "status": "not-verified (P2)",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F10",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "B7 verification",
+     "orig_severity": "n/a"
+    },
+    {
+     "model": "claude",
+     "finding_id": "B7 verification",
+     "orig_severity": "n/a"
+    },
+    {
+     "model": "agy",
+     "finding_id": "B7 verification",
+     "orig_severity": "n/a"
+    }
+   ],
+   "verified_anchor": "AGENTS.md:8,17-18,56",
+   "summary": "File table still assigns NEXT.md/REVIEWER.md to a 'reviewer' role; detail items go to lead (:8) and reviewer (:56).",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S1-C38",
+   "title": "Retire AGENTS.md local-implementer loop and Gemini App section",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F14",
+     "orig_severity": "Cut"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F14",
+     "orig_severity": "Cut"
+    },
+    {
+     "model": "agy",
+     "finding_id": "F10 (part)",
+     "orig_severity": "Cut"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F10",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "codex",
+     "finding_id": "F9 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "AGENTS.md:37-57,115-133",
+   "summary": "Legacy relay loop has the implementer push main (:53) against 'only the merge reviewer merges' (:9) and routes detail items to the reviewer (:56). Keep the ~/.ssh-out-of-sandbox and privacy-scan-before-push sentences in the standing rules (invariants 3/6) when deleting.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": 40,
+   "cut_reachability": "Doc-only; legacy flow retired 2026-11-26 / Gemini App lead setup no longer used; read by every agent each turn"
+  },
+  {
+   "id": "S1-C39",
+   "title": "Rewrite or retire REVIEWER.md",
+   "final_severity": "Cut",
+   "status": "partial",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F10 (part) + F4",
+     "orig_severity": "Cut/P1"
+    },
+    {
+     "model": "claude",
+     "finding_id": "F14 (part) + F12",
+     "orig_severity": "Cut/P2"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F10",
+     "orig_severity": "P2"
+    },
+    {
+     "model": "minimax",
+     "finding_id": "action list",
+     "orig_severity": "Cut"
+    },
+    {
+     "model": "codex",
+     "finding_id": "F9 (part)",
+     "orig_severity": "P2"
+    }
+   ],
+   "verified_anchor": "REVIEWER.md:7,22-32,46,71,95,99,101",
+   "summary": "Describes retired dot/ flow, reviewer-written code, deleted CUA, nonexistent CLI flags. Partial: :46 (self-reports are untrusted) and :99 (no local paths/secrets) carry invariant 5/6 content and must move into AGENTS.md; :101 must be replaced, not kept.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": 90,
+   "cut_reachability": "Doc-only; AGENTS.md:8 still sends the lead to it as handover notes"
+  },
+  {
+   "id": "S1-C40",
+   "title": "Delete scripts/lead/wait.sh",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F10 (part)",
+     "orig_severity": "Cut"
+    }
+   ],
+   "verified_anchor": "scripts/lead/wait.sh:1-9",
+   "summary": "macOS-hardcoded 30 s curl poll that reads the local auth token; superseded by wait_runs / GET /api/runs/wait; referenced only in archived handoff notes.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": 9,
+   "cut_reachability": "Unreferenced by live docs, scripts, CI or code"
+  },
+  {
+   "id": "S1-C41",
+   "title": "Retire scripts/lead/gate.sh after A1",
+   "final_severity": "Cut",
+   "status": "partial",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F10 (part)",
+     "orig_severity": "Cut"
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F14 (part)",
+     "orig_severity": "Cut"
+    }
+   ],
+   "verified_anchor": "scripts/lead/gate.sh:1-23; crates/polyclave-hub/src/pr_gate.rs:809-816",
+   "summary": "Today it is the only host runner of cargo test --workspace and test:browser, which the job gate skips (S1-C02); dsh's premise that the host gate already runs them is wrong. Cut only once A1 lands; leaves multi-GB target dirs.",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": 23,
+   "cut_reachability": "Manual merge-reviewer path; playbook forbids the lead from running it, PLAN-ISSUES.md:1079 still requires it"
+  }
+ ],
+ "anchor_accuracy": {
+  "codex": {
+   "exact": 5,
+   "near": 1,
+   "wrong_line": 0,
+   "missing": 0
+  },
+  "claude": {
+   "exact": 4,
+   "near": 1,
+   "wrong_line": 1,
+   "missing": 0
+  },
+  "agy": {
+   "exact": 5,
+   "near": 0,
+   "wrong_line": 0,
+   "missing": 0
+  },
+  "dsh": {
+   "exact": 3,
+   "near": 0,
+   "wrong_line": 0,
+   "missing": 0
+  },
+  "minimax": {
+   "exact": 2,
+   "near": 2,
+   "wrong_line": 0,
+   "missing": 0
+  },
+  "minimax_p2_sample": {
+   "exact": 29,
+   "near": 1,
+   "wrong_line": 0,
+   "missing": 0
+  }
+ },
+ "batch9_seams": [
+  "Job gate to SCM publication: execute_job_branch_gate (crates/polyclave-hub/src/pr_gate.rs:4272) and approve_pr_gate 409 (bins/polyclaved/src/hub_api.rs:1830-1839, pr_gate.rs:5452); reuse per-Run push/CI path, expectedHeadOid, Pause and ref locks (S1-C01)",
+  "Host-check disposition to approval evidence: is_ci_only_host_check (pr_gate.rs:809-816) and the skipped=true records (pr_gate.rs:5068-5085); A1 full-suite runner design (S1-C02, S1-C41)",
+  "Admission seam: mirror.admit (crates/polyclave-core/src/mirror.rs:235) -> runs.rs:741-744 -> triage.rs:206 -> hub_api/http.rs:107; typed missing-base refusal and verified-mirror base refs (S1-C03)",
+  "Ticket reservation/extension: hub_api/tools.rs:668 and store hub.rs:601-625; owner-approved per-job ceiling the Hub draws from (S1-C04)",
+  "Hub/lead tool-surface parity: add cancel_run, resolve_run, get_pr_gate, list_tickets to bins/polyclaved/src/hub_api/tools.rs:884-909; return bounded report/verdict from lead get_run (bins/polyclaved/src/routes.rs:335) (S1-C05, S1-C17)",
+  "Worker liveness: extend Batch 9 Task 3 manager liveness (batch9 plan:146) to Worker turns in crates/polyclave-core/src/runner.rs (S1-C05)",
+  "Provider outcome to Hub resume: classify quota/429 in finish_error (hub_api.rs:3882) and cli_provider.rs:342-361; persist SHA/gate/next action; owner decision on Batch 9 Task 2 default-on auto-fallback (batch9 plan:109) before dispatch (S1-C06)",
+  "Single per-mode instruction block in worker_instructions (crates/polyclave-core/src/runner.rs:1135) carrying untrusted-data framing, review headings, complete/host-only rules; shrink scripts/lead/README.md:74-82 accordingly (S1-C10, S1-C36)",
+  "Memory provenance: record_run_memory (crates/polyclave-store/src/memory.rs:81) should store non-UI resolve notes as candidate; actor field on accept/approve; approver_kind columns on pr_gates (crates/polyclave-store/src/stage2.rs:374) (S1-C09, S1-C22)",
+  "Agenda #22 persistent read-only manager sessions (hub_provider_threads --resume): review_only admission today spawns a fresh session (crates/polyclave-core/src/runs.rs:771-777); bind each consult to task/SHA and tool scope, keep code reviews blind and ephemeral (decisions 15/22/27), measure cold vs resumed cost before adopting (S1-C24)",
+  "Batch 9 plan repairs before lifting STOP: replace absent crates/polyclave-hub/src/tools.rs with bins/polyclaved/src/hub_api/tools.rs, refresh roster, re-split Run-per-Task, add E17/#22 (S1-C25)",
+  "Add '## Findings' to REVIEW_REQUIRED_HEADINGS (crates/polyclave-hub/src/pr_gate.rs:32) plus its heading test (S1-C30)",
+  "Ticket settlement supersession: auto_close_ticket_if_settled (crates/polyclave-store/src/hub.rs:115) resolving superseded Runs by matching task identity and landed SHA (S1-C28)"
+ ],
+ "host_checks": [
+  "Windows, 30 loops: cargo test --locked -p polyclaved --test cli_daemon_lifecycle concurrent_mcp_leads_share_one_daemon -- --exact (S1-C08)",
+  "Windows: crates/polyclave-core/tests/worker.rs:880 10060 flake (PLAN-ISSUES.md:1270)",
+  "Real GitHub-backed job-branch gate end to end: push, same-SHA CI, approval, merge, cleanup (S1-C01)",
+  "Real vendor quota/429 on the Hub provider plus daemon restart; resume exactly once (S1-C06)",
+  "Exact-SHA 1440x900 and 375x812 UI walkthrough attached to the gate (S1-C23)",
+  "Windows native package install and CLI-only R1 plus approval of one exact SHA (S1-C16)",
+  "Host sqlite query: whether approve_pr_gate leaves any approver trace in events/change_log (S1-C22)",
+  "scripts/privacy-scan.sh was not run by any model; run it after HANDOFF.md:1328 placeholder fix (S1-C32)"
+ ],
+ "not_reviewed": [
+  "DESIGN.md, docs/superpowers/research/** and reviews/** (all five models)",
+  "HANDOFF.md before 8.2 and closed PLAN-ISSUES.md entries (all)",
+  "Tauri IPC/CSP/Keyring, Mesh inbound, HTTP auth matrix internals (slices 4/6; all)",
+  ".github/workflows/ contents (claude, agy, minimax)",
+  "docs/superpowers/plans/2026-12-04-polyclave-v5-roadmap.md batch order (dsh)",
+  "A3 refusal text end to end and /api/usage quota path (claude)",
+  "D16 internals left to slice 2 (dsh)",
+  "codex excluded the agy-acp-1526/capture and merge-reviewer-handover HANDOFF sections from its counts; fact-pack section 8 omitted them (S1-C31)"
+ ],
+ "verdicts": {
+  "codex": "REQUEST CHANGES",
+  "claude": "REQUEST CHANGES",
+  "agy": "REQUEST CHANGES",
+  "dsh": "REQUEST CHANGES",
+  "minimax": "REQUEST CHANGES"
+ }
+}
