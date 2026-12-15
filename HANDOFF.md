@@ -1598,3 +1598,12 @@ Not done: Task 3 real mcode check (merge reviewer, host, with the user's go); fu
 - Not verified (Task 3, real mcode): login in the isolated data dir, model and reasoning ids over ACP, quota source, and whether the real mcode launcher needs to write under ~/.minimax-code (the profile does not allow it).
 - Follow-ups: hub_api/tests.rs has about 125 bytes left under the 400 KB privacy-scan limit, so the next test added there must split the file first; the inline Python wrapper in that test is long.
 - Fast-forwarded main; deleted lead/m00-mcode-acp and polyclave/rf4a5896f, re447dba5, r162b5613, ra3448a30.
+
+### m00-mcode-acp Task 3: real mcode review (Claude, merge reviewer, 2026-12-15)
+
+- Daemon rebuilt from 94edb8e and restarted (the old 12-09 build stopped cleanly with no active Runs; the live database was backed up first to /tmp/polyclave-hc/mcode-acp/pre-restart.sqlite). The live database migrated: 535 runs and 125 tickets kept, integrity_check ok.
+- The user signed in once with MINIMAX_DATA_DIR set to the isolated data dir (cn region); ~/.minimax was not touched.
+- First Run r9223ed05 (ticket tedfd2f4c): failed 1.6 s after start, before any model call. The mcode 0.8.8 launcher writes <install prefix>/.mcode-active/<pid>.json first, and the Reviewer profile allowed no write there. Fixed in 829a6c3 (merge reviewer, user's request): mcode_active_dir finds that directory from the install.json above the launcher, and only it becomes writable. Two new tests, including a real sandbox-exec test that fails without the fix. Host: fmt and clippy clean, workspace 827 passed / 0 failed, privacy scan clean.
+- Retry r94bb7395 (ticket t54c395fc): MiniMax-M4, default effort, about 2 minutes, attempt 1 with 0 corrections, status done, verdict APPROVE with all four report sections. Its one write probe in the worktree root got "Operation not permitted"; the worktree has no changes. Note: the sandbox also blocks /tmp and a Cargo target dir, so an mcode Reviewer cannot run cargo test and says so in its report.
+- Not visible in Polyclave: token usage and which quota paid; check the MiniMax account side.
+- Task 3 passed. mcode may be used for review_only Runs on a daemon built at or after 829a6c3.

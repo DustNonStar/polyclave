@@ -10,6 +10,8 @@
 
 mcode 入口核对（2026-12-15，P2，只读帮助、README 和安装包代码，未发出推理请求）：用户用官方脚本装了 mcode 0.8.8（npm 包 @minimax-ai/code，装在 ~/.minimax-code，用 Homebrew 的 Node，未用脚本自带的 Node）。它是 MiniMax Code 的命令行版，和桌面端共用同一 Runtime。mcode acp 走标准输入输出，实现 initialize、session/new、session/load、session/resume、session/prompt、session/cancel、session/set_model、session/set_config_option、session/set_mode，并会向客户端发 session/request_permission、fs 和 terminal 请求。session/new 接受 mcpServers（stdio、http、sse），MCP 列表里有“Client session”一类。数据目录由 MINIMAX_DATA_DIR（或 --profile，对应 ~/.minimax-<名>）决定，用户 mcp.json、config.yaml 和插件都在其中。README 说桌面端与命令行只在数据目录、构建、区域和客户端 ID 都相同时才共用登录，所以隔离目录要在该目录下用 mcode login 单独登录一次，不复制凭据。会话工作目录的 .mcp.json 总会被加载，未找到关闭开关；本仓库没有跟踪的 .mcp.json。mcode exec 有 --model、--effort、--permission、--output-format stream-json 和 --timeout。ACP 下型号与推理强度的具体选项名、登录状态、额度归属都要等真实会话再核对。
 
+mcode 真机审查（2026-12-15，m00-mcode-acp Task 3，用户批准）：用户用 MINIMAX_DATA_DIR 指向 Polyclave 隔离目录登录（cn 区），桌面端 ~/.minimax 未动。第一次只读审查 Run r9223ed05 在启动 1.6 秒后失败，未调用模型：mcode 0.8.8 启动器一开始就写 <安装前缀>/.mcode-active/<进程号>.json，前缀按启动器上方 install.json 推出，没有环境变量能改。829a6c3 让 Reviewer 沙箱只放开这一目录的写权限。重试 Run r94bb7395 用 MiniMax-M4、默认推理强度，约 2 分钟完成，一次通过，零修正，结论 APPROVE，四段报告齐全。它在工作树写探针文件时得到 Operation not permitted，工作树无改动；它也写不了 /tmp 和 Cargo 目标目录，所以审查中跑不了 cargo test，报告里已写明。用量和额度归属 Polyclave 还看不到，要在 MiniMax 账户侧核对。
+
 基线 1a78d7f 的 model_vendor.rs 已可识别 MiniMax 模型家族。dto.rs 的 Vendor 和 ProviderKind 尚无专用 MiniMax CLI 类型。兼容 API、文本 CLI 和完整编程 Agent 各自验收，不能因模型名称可识别就判定已可派工。
 
 ## M00　先获得可用模型入口
