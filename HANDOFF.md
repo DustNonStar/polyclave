@@ -1524,3 +1524,26 @@ Privacy scan: clean.
 - Task 1 checked against `bins/polyclaved/src/{setup,daemon,service,main}.rs`: the setup usage line, `MCP lead` default label, `~/.claude.json` and `~/.codex/config.toml` defaults, dry-run and confirm prompt, `status [--json]` output and exit codes (0 running, 1 stopped or stale), `POLYCLAVE_STATE_DIR` and the platform data-dir default, and the macOS-only `service` usage, plist name and `launchctl` all match. The installed `/opt/homebrew/bin/polyclaved` and `target/debug/polyclaved` predate 8.4, so their help could not be used; the check is against source.
 - Task 2 checked against the README verification table: consistent. Follow-up nits, not blocking: line 45 counts `polyclaved mcp-lead` as passed, but the table only says it connects with its token; the old "installed WebView" item is dropped instead of being marked covered or pending.
 - Rebased onto main (two docs commits had landed since 23c881b) and fast-forwarded; Run result branches and the job branch deleted.
+
+## m00-product-nits — precise mcp-lead and WebView acceptance status
+
+Commits (result branch polyclave/r58ecf1c9 @ 83f1534, based on main 79fbaab):
+83f1534 docs(product): state the mcp-lead and WebView acceptance status precisely (Run r58ecf1c9, agy gemini-4-hydrogen-medium)
+
+Changes: PRODUCT.md line 45 only: moved polyclaved mcp-lead out of the passed list and described it as the README verification table does (connects a lead client to the local daemon using its token; no separate pass claim in the table); listed installed WebView as pending and not covered by the table; kept desktop UI flows on real devices (approvals and settings, plus project-delete live UI hand check and spec-46 clean-HOME packaged acceptance on macOS and Windows CI). Nothing else changed.
+
+Tests: docs only; no code or test changes. scripts/privacy-scan.sh 79fbaab: clean (Worker; origin/main absent in its worktree). Review confirmed added lines contain no private paths or secrets.
+Attribution: subject as required; commit message contains the required line Co-authored-by: gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>; the harness also appended Run-Id: r58ecf1c9 after it.
+Review: r503c9d8b (claude / claude-sonnet-5-5 / medium, review_only, valid_review true) reviewed 79fbaab..83f1534: VERDICT: APPROVE WITH NITS. No blockers. Nits: the wording places project-delete live UI hand check and spec-46 clean-HOME packaged acceptance (CI) under "real devices" though the README table lists approvals and settings as real-device coverage; the trailing Run-Id trailer after the Co-authored-by line.
+Hand check: none (docs only).
+Issues: none.
+Cleanup: lead started no processes; merge reviewer must build lead/m00-product-nits from polyclave/r58ecf1c9 @ 83f1534 because the lead shell is read-only.
+Privacy scan: clean (Worker on 79fbaab..HEAD; review confirmed).
+Not done: local lead/m00-product-nits branch creation (lead shell read-only).
+
+### Merge review (Claude, 2026-12-15): merged
+
+- Both nits from the m00-docs review are fixed against the README table: `polyclaved mcp-lead` is out of the passed list and described as the table does; installed WebView is listed as pending. Nothing else changed.
+- Reviewer nit accepted as is: the sentence names CI explicitly for the spec-46 packaged acceptance, so it is not presented as a real-device result.
+- The commit carries the Gemini co-author trailer (user, 2026-12-15); `Run-Id` sits in the same trailer block, which GitHub still parses.
+- Fast-forwarded main from 79fbaab; the first Run rf2cf735f failed on an agy sign-in that the user's re-login fixed.
