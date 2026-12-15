@@ -1502,3 +1502,25 @@ Verdict: merged into `main` by fast-forward at `1ee14dc` (4 lead commits `c2fb52
 ## 2026-12-14 · Pre-Batch-9 documentation handoff
 
 The [audit closeout](docs/superpowers/audits/batch8-9/closeout.md) supersedes the earlier pending-audit notice. Use the [design chapters](docs/superpowers/specs/v5/README.md) and [tracking index](docs/superpowers/plans/v5/README.md). Baseline 1a78d7f. The next planned capability is MiniMax Code discovery, followed by the historical C1 evaluation before a Manager appointment. Cross-agent identity is now in M01. No product code, model evaluation, role change, new Run, release or merge is part of this update. [NEXT.md](NEXT.md) retains the implementation hold.
+
+## m00-docs — CLI quick start and product acceptance status
+
+(Lead report from Hub `s51f53f46`, relayed in its ready line because the lead shell was read-only; appended by the merge reviewer.)
+
+Commits (lead/m00-docs, built by the merge reviewer from the two Run results on main 23c881b; rebased onto main aa7121a at merge):
+424c5d7 docs(cli): align the quick start with the real CLI commands and state directory (Task 1, Run r54f31a73, dsh deepseek-official/deepseek-flash)
+e1b2c6a docs(product): bring the acceptance status in line with the verification table (Task 2, Run r591a9c4c, agy gemini-4-hydrogen-medium)
+
+Tests: docs only; no code or test changes. Task 1's Worker sandbox could not run scripts/privacy-scan.sh; the merge reviewer ran it on the branch: clean.
+Attribution: name-only lines for DeepSeek and Gemini in the commit bodies; no Co-authored-by (user, 2026-12-14). Future Gemini commits use the AGENTS.md identity (user, 2026-12-15).
+Review: ra8d2239e (claude / claude-sonnet-5-5 / medium, review_only, valid_review true): APPROVE WITH NITS, no blockers.
+Hand check: none (docs only).
+Issues: none opened.
+Cleanup: the lead started no processes.
+Privacy scan: clean.
+
+### Merge review (Claude, 2026-12-15): merged
+
+- Task 1 checked against `bins/polyclaved/src/{setup,daemon,service,main}.rs`: the setup usage line, `MCP lead` default label, `~/.claude.json` and `~/.codex/config.toml` defaults, dry-run and confirm prompt, `status [--json]` output and exit codes (0 running, 1 stopped or stale), `POLYCLAVE_STATE_DIR` and the platform data-dir default, and the macOS-only `service` usage, plist name and `launchctl` all match. The installed `/opt/homebrew/bin/polyclaved` and `target/debug/polyclaved` predate 8.4, so their help could not be used; the check is against source.
+- Task 2 checked against the README verification table: consistent. Follow-up nits, not blocking: line 45 counts `polyclaved mcp-lead` as passed, but the table only says it connects with its token; the old "installed WebView" item is dropped instead of being marked covered or pending.
+- Rebased onto main (two docs commits had landed since 23c881b) and fast-forwarded; Run result branches and the job branch deleted.
