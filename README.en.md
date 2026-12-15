@@ -14,6 +14,10 @@
 </p>
 
 <p align="center">
+  <sub>Co-developed by ChatGPT · Claude · DeepSeek · Gemini · MiniMax</sub>
+</p>
+
+<p align="center">
   <a href="#quick-start">Quick Start</a> ·
   <a href="#workflow-overview">Workflow</a> ·
   <a href="#core-capabilities">Capabilities</a> ·

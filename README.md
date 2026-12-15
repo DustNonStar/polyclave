@@ -14,6 +14,10 @@
 </p>
 
 <p align="center">
+  <sub>由 ChatGPT · Claude · DeepSeek · Gemini · MiniMax 共同开发</sub>
+</p>
+
+<p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#工作流一览">工作流一览</a> ·
   <a href="#核心能力">核心能力</a> ·
