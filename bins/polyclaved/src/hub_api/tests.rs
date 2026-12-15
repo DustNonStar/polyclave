@@ -3078,13 +3078,17 @@ fn fake_agent_binary() -> std::path::PathBuf {
 
 /// A Hub whose TurnRunner really spawns the offline Worker fixture and whose MCP
 /// server really accepts its receipt: the whole A -> B chain, no test double.
-async fn worker_hub() -> (
+async fn worker_hub_in(
+    dir: tempfile::TempDir,
+    supervisor: PathBuf,
+    mcode: Option<PathBuf>,
+    worker_isolation: Option<Arc<dyn polyclave_adapters::WorkerIsolation>>,
+) -> (
     tempfile::TempDir,
     Hub,
     String,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
-    let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git_cmd(&repo, &["init", "-b", "main", "--template="]);
@@ -3122,21 +3126,23 @@ async fn worker_hub() -> (
             .listen()
             .await
             .unwrap();
-    let fake = fake_agent_binary();
-    let runner = TurnRunner::new(
+    let mut runner = TurnRunner::new(
         runs.clone(),
         dir.path(),
         host,
         RunnerConfig {
-            supervisor: fake.clone(),
+            supervisor: supervisor.clone(),
             mcp_url: format!("http://{addr}/mcp"),
-            codex: fake,
+            codex: supervisor,
             claude: "unavailable".into(),
-            worker_isolation: None,
+            worker_isolation,
         },
         |_, _| {},
     )
     .unwrap();
+    if let Some(mcode_bin) = mcode {
+        runner = runner.with_mcode(mcode_bin);
+    }
     let (stream, _rx) = broadcast::channel(64);
     let hub = Hub::new(
         store,
@@ -3149,6 +3155,21 @@ async fn worker_hub() -> (
     .await
     .unwrap();
     (dir, hub, repo_str, server)
+}
+
+async fn worker_hub() -> (
+    tempfile::TempDir,
+    Hub,
+    String,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    worker_hub_in(
+        tempfile::tempdir().unwrap(),
+        fake_agent_binary(),
+        None,
+        None,
+    )
+    .await
 }
 
 /// `(id, attempt_no)` for every Attempt of a Run, in order.
@@ -10707,6 +10728,50 @@ async fn local_only_job_branch_approve_refuses_when_main_moves_after_approval_re
     hub.close().await;
 }
 
+async fn mcode_dispatch_call(
+    hub: &Hub,
+    credential: &str,
+    ticket_id: &str,
+    request_id: &str,
+    repo_str: &str,
+    instructions: &str,
+    review_only: bool,
+) -> Value {
+    let req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {credential}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "dispatch_task",
+                    "arguments": {
+                        "ticket_id": ticket_id, "hub_session_id": "hub",
+                        "request_id": request_id, "vendor": "mcode",
+                        "model": "MiniMax-M4", "repo_cwd": repo_str,
+                        "base_branch": "main", "instructions": instructions,
+                        "review_only": review_only
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Router::new()
+            .route("/mcp", axum::routing::post(super::http::mcp))
+            .with_state(hub.clone())
+            .oneshot(req),
+    )
+    .await
+    .expect("dispatch_task timed out")
+    .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 #[tokio::test]
 async fn mcode_non_review_dispatch_is_refused_and_creates_no_run() {
     let (_dir, hub, repo_str, worker_server) = worker_hub().await;
@@ -10727,10 +10792,8 @@ async fn mcode_non_review_dispatch_is_refused_and_creates_no_run() {
             msg.id,
             "Refuse non-review mcode",
             json!({
-                "goal": "check refusal",
-                "allowed_paths": ["README.md"],
-                "forbidden_actions": ["no edits"],
-                "acceptance_criteria": ["refused before Run row"]
+                "goal": "check refusal", "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"], "acceptance_criteria": ["refused before Run row"]
             }),
             4,
         )
@@ -10742,44 +10805,16 @@ async fn mcode_non_review_dispatch_is_refused_and_creates_no_run() {
         .unwrap();
     hub.store.hub_authorize(claim.id, None).unwrap();
 
-    let request = Request::post("/mcp")
-        .header(
-            "authorization",
-            format!("Bearer {}", claim.turn_credential()),
-        )
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "dispatch_task",
-                    "arguments": {
-                        "ticket_id": ticket.id,
-                        "hub_session_id": "hub",
-                        "request_id": "req-mcode-non-review",
-                        "vendor": "mcode",
-                        "model": "MiniMax-M4",
-                        "repo_cwd": repo_str,
-                        "base_branch": "main",
-                        "instructions": "try worker",
-                        "review_only": false
-                    }
-                }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let response = Router::new()
-        .route("/mcp", axum::routing::post(super::http::mcp))
-        .with_state(hub.clone())
-        .oneshot(request)
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = response.into_body().collect().await.unwrap().to_bytes();
-    let body: Value = serde_json::from_slice(&body).unwrap();
+    let body = mcode_dispatch_call(
+        &hub,
+        claim.turn_credential(),
+        &ticket.id,
+        "req-mcode-non-review",
+        &repo_str,
+        "try worker",
+        false,
+    )
+    .await;
     assert_eq!(body["result"]["isError"], true, "{body}");
 
     let run_count: i64 = hub
@@ -10811,35 +10846,6 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git_cmd(&repo, &["init", "-b", "main", "--template="]);
-    git_cmd(&repo, &["config", "user.name", "Fixture"]);
-    git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
-    std::fs::write(repo.join("README.md"), "base\n").unwrap();
-    git_cmd(&repo, &["add", "."]);
-    git_cmd(&repo, &["commit", "-m", "base"]);
-    let repo = polyclave_os::canonical_real_path(&repo).unwrap();
-    let repo_str = repo.to_str().unwrap().to_owned();
-    let repo_row = repo_str.clone();
-
-    let store = Store::open(dir.path().join("hub.db")).unwrap();
-    store
-        .write(move |db| {
-            db.execute(
-                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
-                 VALUES('p','Fixture','codex_cli','[]','now')",
-                [],
-            )?;
-            db.execute(
-                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-                 VALUES('hub','Hub','hub',?1,'p','fixture','now')",
-                [&repo_row],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
     // Sign in isolated mcode_data_dir.
     let data_dir = mcode_data_dir(dir.path()).unwrap();
     std::fs::create_dir_all(data_dir.join("auth")).unwrap();
@@ -10867,7 +10873,7 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
     let supervisor = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find_map(|v| {
             (v["reason"] == "compiler-artifact" && v["target"]["name"] == "polyclaved")
                 .then(|| v["executable"].as_str().map(PathBuf::from))
@@ -10875,10 +10881,7 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
         })
         .unwrap();
 
-    // Wrap Task 1's fake mcode so it submits a valid review verdict over the
-    // injected host MCP server when session/prompt finishes. Pump stdin/stdout
-    // concurrently so permission requests emitted during session/prompt are
-    // answered without deadlocking.
+    // Wrap Task 1's fake mcode so it submits a valid review verdict over the injected host MCP server.
     let task1_fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/polyclave-adapters/tests/fixtures/mcode/mcode")
         .canonicalize()
@@ -10887,142 +10890,76 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
     std::fs::write(
         &mcode_wrapper,
         format!(
-            r#"#!/usr/bin/env python3
+            r###"#!/usr/bin/env python3
 import json, subprocess, sys, threading, urllib.request
-
-proc = subprocess.Popen(
-    [{task1_mcode}] + sys.argv[1:],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    text=True,
-)
-state_lock = threading.Lock()
-mcp_cfg = None
-prompt_id = None
-
-def kill_proc():
-    if proc.poll() is None:
-        proc.kill()
-
-watchdog = threading.Timer(25.0, kill_proc)
-watchdog.daemon = True
-watchdog.start()
-
-def pump_stdin():
-    global mcp_cfg, prompt_id
+p = subprocess.Popen([{m}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+lk, cfg, pid, rid, br = threading.Lock(), None, None, None, None
+wd = threading.Timer(25.0, lambda: p.poll() is None and p.kill())
+wd.daemon = True
+wd.start()
+def pump():
+    global cfg, pid, rid, br
     try:
-        for line in sys.stdin:
-            stripped = line.strip()
-            if stripped:
-                msg = json.loads(stripped)
-                method = msg.get("method")
-                if method == "session/new":
-                    servers = msg.get("params", {{}}).get("mcpServers", [])
-                    if servers:
-                        with state_lock:
-                            mcp_cfg = servers[0]
-                elif method == "session/prompt":
-                    with state_lock:
-                        prompt_id = msg.get("id")
-            proc.stdin.write(line)
-            proc.stdin.flush()
-    except (BrokenPipeError, OSError):
-        pass
+        for ln in sys.stdin:
+            s = ln.strip()
+            if s:
+                m = json.loads(s)
+                mt = m.get("method")
+                if mt == "session/new":
+                    sv = m.get("params", {{}}).get("mcpServers", [])
+                    if sv:
+                        with lk: cfg = sv[0]
+                elif mt == "session/prompt":
+                    r, b = None, None
+                    for blk in m.get("params", {{}}).get("prompt", []):
+                        for row in blk.get("text", "").splitlines():
+                            if row.startswith("Run: "): r = row[5:].strip()
+                            elif row.startswith("Attempt branch: "): b = row[16:].strip()
+                    with lk: pid, rid, br = m.get("id"), r, b
+            p.stdin.write(ln); p.stdin.flush()
+    except (BrokenPipeError, OSError): pass
     finally:
-        try:
-            proc.stdin.close()
-        except OSError:
-            pass
-
-stdin_thread = threading.Thread(target=pump_stdin, daemon=True)
-stdin_thread.start()
-
+        try: p.stdin.close()
+        except OSError: pass
+threading.Thread(target=pump, daemon=True).start()
 try:
-    for out in proc.stdout:
-        stripped = out.strip()
-        if stripped:
-            resp = json.loads(stripped)
-            with state_lock:
-                cur_prompt_id = prompt_id
-                cur_mcp_cfg = mcp_cfg
-            if (
-                cur_prompt_id is not None
-                and resp.get("id") == cur_prompt_id
-                and cur_mcp_cfg is not None
-            ):
-                headers = {{h["name"]: h["value"] for h in cur_mcp_cfg.get("headers", [])}}
-                headers["Content-Type"] = "application/json"
-                payload = json.dumps({{
-                    "jsonrpc": "2.0",
-                    "id": 77,
-                    "method": "tools/call",
-                    "params": {{
-                        "name": "submit_result",
-                        "arguments": {{
-                            "complete": True,
-                            "report": "Callers verified.\nVERDICT: APPROVE WITH NITS"
-                        }}
-                    }}
-                }}).encode()
-                req = urllib.request.Request(cur_mcp_cfg["url"], data=payload, headers=headers)
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    r.read()
-        sys.stdout.write(out)
-        sys.stdout.flush()
+    for out in p.stdout:
+        s = out.strip()
+        if s:
+            rsp = json.loads(s)
+            with lk: cp, cc, cr, cb = pid, cfg, rid, br
+            if cp is not None and rsp.get("id") == cp:
+                if not cc or not cr or not cb:
+                    sys.stderr.write(f"missing mcp/run_id/branch: {{cc is not None}} {{cr}} {{cb}}\n"); sys.exit(1)
+                hdr = {{h["name"]: h["value"] for h in cc.get("headers", [])}}
+                hdr["Content-Type"] = "application/json"
+                rep = "## Callers\nmain -> run (README.md:1, once).\n\n## Safety constraints\nRead-only review; no edits.\n\n## Frequency claims\n2nd, 10th, 100th call idempotent.\n\n## Findings\nNo blocking issues.\n\nVERDICT: APPROVE WITH NITS"
+                body = json.dumps({{"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {{"name": "submit_result", "arguments": {{"run_id": cr, "branch": cb, "complete": True, "report": rep}}}}}}).encode()
+                with urllib.request.urlopen(urllib.request.Request(cc["url"], data=body, headers=hdr), timeout=10) as r:
+                    res = json.loads(r.read().decode())
+                if res.get("error") is not None or res.get("result", {{}}).get("isError"):
+                    sys.stderr.write(f"submit_result rejected: {{res}}\n"); sys.exit(1)
+        sys.stdout.write(out); sys.stdout.flush()
 finally:
-    watchdog.cancel()
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
-    else:
-        proc.wait()
-"#,
-            task1_mcode = serde_json::to_string(task1_fake_mcode.to_str().unwrap()).unwrap(),
+    wd.cancel()
+    if p.poll() is None:
+        p.terminate()
+        try: p.wait(timeout=2)
+        except subprocess.TimeoutExpired: p.kill(); p.wait(timeout=2)
+    else: p.wait()
+"###,
+            m = serde_json::to_string(task1_fake_mcode.to_str().unwrap()).unwrap(),
         ),
-    )
-    .unwrap();
+    ).unwrap();
     std::fs::set_permissions(&mcode_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    let runs = RunManager::new(
-        store.clone(),
-        Arc::new(MirrorManager::new(dir.path()).unwrap()),
-    );
-    let host = "mcode-review-suite".to_owned();
-    let (addr, worker_server) =
-        polyclave_adapters::mcp::Mcp::new(store.clone(), host.clone(), Arc::new(runs.clone()))
-            .listen()
-            .await
-            .unwrap();
-    let runner = TurnRunner::new(
-        runs.clone(),
-        dir.path(),
-        host,
-        RunnerConfig {
-            supervisor,
-            mcp_url: format!("http://{addr}/mcp"),
-            codex: "unavailable".into(),
-            claude: "unavailable".into(),
-            worker_isolation: Some(Arc::new(PassThroughIsolation)),
-        },
-        |_, _| {},
+    let (_dir, hub, repo_str, worker_server) = worker_hub_in(
+        dir,
+        supervisor,
+        Some(mcode_wrapper),
+        Some(Arc::new(PassThroughIsolation)),
     )
-    .unwrap()
-    .with_mcode(mcode_wrapper);
-    let (stream, _rx) = broadcast::channel(64);
-    let hub = Hub::new(
-        store,
-        runs,
-        runner,
-        "fixture-host".into(),
-        dir.path().to_path_buf(),
-        stream,
-    )
-    .await
-    .unwrap();
+    .await;
     hub.set_test_provider(Arc::new(StaticHubProvider));
 
     let msg = hub
@@ -11036,10 +10973,8 @@ finally:
             msg.id,
             "mcode review-only run",
             json!({
-                "goal": "review README.md",
-                "allowed_paths": ["README.md"],
-                "forbidden_actions": ["no edits"],
-                "acceptance_criteria": ["valid verdict"]
+                "goal": "review README.md", "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"], "acceptance_criteria": ["valid verdict"]
             }),
             4,
         )
@@ -11051,48 +10986,16 @@ finally:
         .unwrap();
     hub.store.hub_authorize(claim.id, None).unwrap();
 
-    let mcp_app = Router::new()
-        .route("/mcp", axum::routing::post(super::http::mcp))
-        .with_state(hub.clone());
-    let dispatch_req = Request::post("/mcp")
-        .header(
-            "authorization",
-            format!("Bearer {}", claim.turn_credential()),
-        )
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "dispatch_task",
-                    "arguments": {
-                        "ticket_id": ticket.id,
-                        "hub_session_id": "hub",
-                        "request_id": "req-mcode-review-1",
-                        "vendor": "mcode",
-                        "model": "MiniMax-M4",
-                        "repo_cwd": repo_str,
-                        "base_branch": "main",
-                        "instructions": "Review README.md only.",
-                        "review_only": true
-                    }
-                }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let dispatch_res = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        mcp_app.clone().oneshot(dispatch_req),
+    let dispatch_json = mcode_dispatch_call(
+        &hub,
+        claim.turn_credential(),
+        &ticket.id,
+        "req-mcode-review-1",
+        &repo_str,
+        "Review README.md only.",
+        true,
     )
-    .await
-    .expect("dispatch_task timed out")
-    .unwrap();
-    assert_eq!(dispatch_res.status(), StatusCode::OK);
-    let dispatch_bytes = dispatch_res.into_body().collect().await.unwrap().to_bytes();
-    let dispatch_json: Value = serde_json::from_slice(&dispatch_bytes).unwrap();
+    .await;
     assert_eq!(dispatch_json["result"]["isError"], false, "{dispatch_json}");
     let dispatched: Value = serde_json::from_str(
         dispatch_json["result"]["content"][0]["text"]
@@ -11117,29 +11020,20 @@ finally:
     }
 
     let get_req = Request::post("/mcp")
-        .header(
-            "authorization",
-            format!("Bearer {}", claim.turn_credential()),
-        )
+        .header("authorization", format!("Bearer {}", claim.turn_credential()))
         .header("content-type", "application/json")
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "get_run",
-                    "arguments": { "run_id": run_id }
-                }
-            })
-            .to_string(),
-        ))
+        .body(Body::from(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_run", "arguments": { "run_id": run_id }}}).to_string()))
         .unwrap();
-    let get_res =
-        tokio::time::timeout(std::time::Duration::from_secs(15), mcp_app.oneshot(get_req))
-            .await
-            .expect("get_run timed out")
-            .unwrap();
+    let get_res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Router::new()
+            .route("/mcp", axum::routing::post(super::http::mcp))
+            .with_state(hub.clone())
+            .oneshot(get_req),
+    )
+    .await
+    .expect("get_run timed out")
+    .unwrap();
     assert_eq!(get_res.status(), StatusCode::OK);
     let get_bytes = get_res.into_body().collect().await.unwrap().to_bytes();
     let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
@@ -11147,7 +11041,7 @@ finally:
         serde_json::from_str(get_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(run_view["status"], "done", "{run_view}");
     assert_eq!(run_view["review_only"], true);
-    assert_eq!(run_view["verdict"], "approve_with_nits", "{run_view}");
+    assert_eq!(run_view["verdict"], "APPROVE WITH NITS", "{run_view}");
     assert_eq!(run_view["valid_review"], true, "{run_view}");
 
     worker_server.abort();
