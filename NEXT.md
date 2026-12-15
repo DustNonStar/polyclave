@@ -15,7 +15,26 @@ The [audit review](docs/superpowers/audits/batch8-9/closeout.md) and [design upd
 
 Task workflows and native agent capabilities are designed in [D32](docs/superpowers/specs/v5/32-task-workflows.md) and [D33](docs/superpowers/specs/v5/33-native-capabilities.md); the roadmap section on their rollout assigns them to existing modules. Use the [module dependencies](docs/superpowers/plans/v5/58-roadmap.md) and [tracking keys](docs/superpowers/plans/v5/57-tracks.csv). M01 includes stable cross-agent project identity. M10 imports authorized history. Export remains optional. No UI overhaul or automatic merge is enabled here.
 
-## Authorized job · `m00-docs` (user, 2026-12-14)
+## Authorized job · `m00-product-nits` (user, 2026-12-15)
+
+`m00-docs` merged on 2026-12-15 (`424c5d7`, `e1b2c6a`; verdict in `HANDOFF.md`). The user authorized one more small job so that a Gemini commit carries Google's co-author identity. Everything else stays on hold; do not use codex.
+
+New Ticket, budget 2 Runs (one Worker, one review). Branch `lead/m00-product-nits` from the latest `main`; if the lead shell cannot create it, say so in the ready line and the merge reviewer builds it from the Run result branch.
+
+| Worker | Allowed paths | Commit message |
+|---|---|---|
+| `agy` / `gemini-4-hydrogen-medium` | `PRODUCT.md` | `docs(product): state the mcp-lead and WebView acceptance status precisely` |
+
+- **Task.** Fix the two follow-up nits from the `m00-docs` merge review in the real-environment acceptance line of `PRODUCT.md` (currently line 45), using only the verification table in `README.md`:
+  1. `polyclaved mcp-lead` is listed as passed, but the table only says it connects a lead client to the local daemon using its token. Move it out of the passed list, or describe exactly what the table says.
+  2. The earlier "installed WebView" item was dropped. Say plainly whether the table covers it (desktop UI flows on real devices) or that it is still pending; do not claim more than the table shows.
+  Change nothing else.
+- **Attribution (user, 2026-12-15).** End the commit message with exactly `Co-authored-by: gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>`, as AGENTS.md rule 6 records. No other attribution line.
+- **Review.** One `review_only` Run by `claude` / `claude-sonnet-5-5` (`medium`) before the ready line.
+- **Checks.** Docs only: `scripts/privacy-scan.sh` must print `clean`.
+- **Done.** Post `ready for merge review: lead/m00-product-nits @ <sha>` (or the Run result branch and SHA) with the report text for `HANDOFF.md`.
+
+## Done job · `m00-docs` (user, 2026-12-14; merged 2026-12-15)
 
 The user authorized one small M00 documentation job so that DeepSeek and Gemini each deliver a commit. Everything else above stays on hold. Codex is out of quota: do not use it for this job.
 
