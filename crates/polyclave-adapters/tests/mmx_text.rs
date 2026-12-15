@@ -317,7 +317,7 @@ fn real_mmx_acceptance_check() {
         "MiniMax-M4",
         vec![MmxMessage::user("Reply with the single word ok.")],
     );
-    req.max_tokens = 16;
+    req.max_tokens = 256;
 
     let reply = run_text(&req).expect("real mmx request should succeed");
     assert!(
