@@ -205,6 +205,7 @@ fn args_with_effort(
             a.push("-".into());
             a
         }
+        Vendor::Mcode => Vec::new(),
     }
 }
 
@@ -569,6 +570,7 @@ impl SupervisedCli {
                 env.push(("DSH_HOME".into(), self.home.clone().into_os_string()));
                 env.push(("DSH_PERMISSION_MODE".into(), "read-only".into()));
             }
+            Vendor::Mcode => return Err(Error::Profile),
         }
         let (system_prompt, prompt_text) = format_prompt(
             self.vendor,
@@ -1202,7 +1204,7 @@ impl CliOutputCollector {
         let event = match self.vendor {
             Vendor::Codex => polyclave_adapters::parse_codex(line),
             Vendor::Claude => polyclave_adapters::parse_claude(line),
-            Vendor::Agy => polyclave_adapters::parse_agy(line),
+            Vendor::Agy | Vendor::Mcode => polyclave_adapters::parse_agy(line),
             Vendor::Dsh => polyclave_adapters::parse_dsh(line),
         };
         match event {

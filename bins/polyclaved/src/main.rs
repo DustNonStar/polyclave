@@ -113,7 +113,12 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     )
     .map_err(io::Error::other)?
     .with_agy(resolve_cli_binary(Path::new("agy")).unwrap_or_else(|_| PathBuf::from("agy")))
-    .with_dsh(resolve_cli_binary(Path::new("dsh")).unwrap_or_else(|_| PathBuf::from("dsh")));
+    .with_dsh(resolve_cli_binary(Path::new("dsh")).unwrap_or_else(|_| PathBuf::from("dsh")))
+    .with_mcode(resolve_cli_binary(Path::new("mcode")).unwrap_or_else(|_| {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".minimax-code/bin/mcode"))
+            .unwrap_or_else(|| PathBuf::from("mcode"))
+    }));
     runner.recover().map_err(io::Error::other)?;
     let sweep_runner = runner.clone();
     let sweep_task = tokio::spawn(async move {

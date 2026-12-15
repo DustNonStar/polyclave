@@ -124,6 +124,7 @@ pub fn sync_skill_to_isolated_homes(state_dir: &Path, skill: &LocalSkillDto) -> 
             Vendor::Claude => "claude",
             Vendor::Agy => "agy",
             Vendor::Dsh => "dsh",
+            Vendor::Mcode => continue,
         };
         let iso_root = state_dir.join("isolated-homes");
         let vendor_root = iso_root.join(vendor_dir);

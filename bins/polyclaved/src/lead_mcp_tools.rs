@@ -16,7 +16,7 @@ const MAX_WAIT_TIMEOUT_SECS: u64 = 3600;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 5000;
 const MIN_POLL_INTERVAL_MS: u64 = 50;
 const MAX_POLL_INTERVAL_MS: u64 = 30_000;
-const ALLOWED_VENDORS: &[&str] = &["codex", "claude", "agy", "dsh"];
+const ALLOWED_VENDORS: &[&str] = &["codex", "claude", "agy", "dsh", "mcode"];
 const ALLOWED_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const ALLOWED_DECISIONS: &[&str] = &["accept", "fail", "allow_retry", "confirm_failed"];
 const ALLOWED_REVIEW_MODES: &[&str] = &[
@@ -160,7 +160,7 @@ pub(crate) fn lead_tool_list() -> Value {
                     "hub_session_id": { "type": "string" },
                     "request_id": { "type": "string", "description": "Optional idempotency key (auto-generated UUID if omitted)." },
                     "ticket_id": { "type": "string" },
-                    "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh"] },
+                    "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh", "mcode"] },
                     "model": { "type": "string" },
                     "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] },
                     "repo_cwd": { "type": "string" },
@@ -272,7 +272,7 @@ pub(crate) fn lead_tool_list() -> Value {
                             "required": ["vendor", "model"],
                             "additionalProperties": false,
                             "properties": {
-                                "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh"] },
+                                "vendor": { "type": "string", "enum": ["codex", "claude", "agy", "dsh", "mcode"] },
                                 "model": { "type": "string" },
                                 "reasoning_effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"] }
                             }
@@ -664,11 +664,16 @@ fn tool_dispatch_run(
     if let Some(effort) = optional_enum(args, "reasoning_effort", ALLOWED_EFFORTS)? {
         body["reasoning_effort"] = json!(effort);
     }
+    let mut review_only = false;
     if let Some(v) = args.get("review_only") {
         let b = v
             .as_bool()
             .ok_or_else(|| "review_only must be a boolean".to_owned())?;
+        review_only = b;
         body["review_only"] = json!(b);
+    }
+    if vendor == "mcode" && !review_only {
+        return Err("mcode is only allowed with review_only: true".to_owned());
     }
     daemon_request_with_cancel(
         config.port,

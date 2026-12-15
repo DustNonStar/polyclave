@@ -2609,6 +2609,7 @@ fn vendor_slug(vendor: Vendor) -> &'static str {
         Vendor::Claude => "claude",
         Vendor::Agy => "agy",
         Vendor::Dsh => "dsh",
+        Vendor::Mcode => "mcode",
     }
 }
 
@@ -2618,6 +2619,7 @@ fn parse_vendor(raw: &str) -> Result<Vendor> {
         "claude" => Ok(Vendor::Claude),
         "agy" => Ok(Vendor::Agy),
         "dsh" => Ok(Vendor::Dsh),
+        "mcode" => Ok(Vendor::Mcode),
         _ => Err(Error::Store),
     }
 }

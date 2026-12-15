@@ -10707,5 +10707,391 @@ async fn local_only_job_branch_approve_refuses_when_main_moves_after_approval_re
     hub.close().await;
 }
 
+#[tokio::test]
+async fn mcode_non_review_dispatch_is_refused_and_creates_no_run() {
+    let (_dir, hub, repo_str, worker_server) = worker_hub().await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
+
+    let msg = hub
+        .store
+        .hub_enqueue(
+            "hub",
+            "mcode-refuse-1",
+            "dispatch mcode without review_only",
+        )
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "Refuse non-review mcode",
+            json!({
+                "goal": "check refusal",
+                "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"],
+                "acceptance_criteria": ["refused before Run row"]
+            }),
+            4,
+        )
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+
+    let request = Request::post("/mcp")
+        .header(
+            "authorization",
+            format!("Bearer {}", claim.turn_credential()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_task",
+                    "arguments": {
+                        "ticket_id": ticket.id,
+                        "hub_session_id": "hub",
+                        "request_id": "req-mcode-non-review",
+                        "vendor": "mcode",
+                        "model": "MiniMax-M4",
+                        "repo_cwd": repo_str,
+                        "base_branch": "main",
+                        "instructions": "try worker",
+                        "review_only": false
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["result"]["isError"], true, "{body}");
+
+    let run_count: i64 = hub
+        .store
+        .read(|db| Ok(db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(run_count, 0);
+
+    worker_server.abort();
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdict() {
+    use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), polyclave_adapters::Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "user.name", "Fixture"]);
+    git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git_cmd(&repo, &["add", "."]);
+    git_cmd(&repo, &["commit", "-m", "base"]);
+    let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let repo_row = repo_str.clone();
+
+    let store = Store::open(dir.path().join("hub.db")).unwrap();
+    store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('p','Fixture','codex_cli','[]','now')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','Hub','hub',?1,'p','fixture','now')",
+                [&repo_row],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Sign in isolated mcode_data_dir.
+    let data_dir = mcode_data_dir(dir.path()).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    // Build polyclaved so the real ACP bridge drives the fake mcode.
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            "polyclaved",
+            "--bin",
+            "polyclaved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let supervisor = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|v| {
+            (v["reason"] == "compiler-artifact" && v["target"]["name"] == "polyclaved")
+                .then(|| v["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .unwrap();
+
+    // Wrap Task 1's fake mcode so it submits a valid review verdict over the
+    // injected host MCP server when session/prompt finishes.
+    let task1_fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/polyclave-adapters/tests/fixtures/mcode/mcode")
+        .canonicalize()
+        .unwrap();
+    let mcode_wrapper = dir.path().join("mcode");
+    std::fs::write(
+        &mcode_wrapper,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, subprocess, sys, urllib.request
+
+proc = subprocess.Popen(
+    [{task1_mcode}] + sys.argv[1:],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    text=True,
+)
+mcp_cfg = None
+prompt_id = None
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "session/new":
+        servers = msg.get("params", {{}}).get("mcpServers", [])
+        if servers:
+            mcp_cfg = servers[0]
+    elif msg.get("method") == "session/prompt":
+        prompt_id = msg.get("id")
+    proc.stdin.write(line)
+    proc.stdin.flush()
+    while True:
+        out = proc.stdout.readline()
+        if not out:
+            break
+        resp = json.loads(out)
+        if resp.get("id") == prompt_id and mcp_cfg is not None:
+            headers = {{h["name"]: h["value"] for h in mcp_cfg.get("headers", [])}}
+            headers["Content-Type"] = "application/json"
+            payload = json.dumps({{
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "tools/call",
+                "params": {{
+                    "name": "submit_result",
+                    "arguments": {{
+                        "complete": True,
+                        "report": "Callers verified.\nVERDICT: APPROVE WITH NITS"
+                    }}
+                }}
+            }}).encode()
+            req = urllib.request.Request(mcp_cfg["url"], data=payload, headers=headers)
+            urllib.request.urlopen(req).read()
+            sys.stdout.write(out)
+            sys.stdout.flush()
+            break
+        sys.stdout.write(out)
+        sys.stdout.flush()
+        if resp.get("id") == msg.get("id"):
+            break
+"#,
+            task1_mcode = serde_json::to_string(task1_fake_mcode.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mcode_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let runs = RunManager::new(
+        store.clone(),
+        Arc::new(MirrorManager::new(dir.path()).unwrap()),
+    );
+    let host = "mcode-review-suite".to_owned();
+    let (addr, worker_server) =
+        polyclave_adapters::mcp::Mcp::new(store.clone(), host.clone(), Arc::new(runs.clone()))
+            .listen()
+            .await
+            .unwrap();
+    let runner = TurnRunner::new(
+        runs.clone(),
+        dir.path(),
+        host,
+        RunnerConfig {
+            supervisor,
+            mcp_url: format!("http://{addr}/mcp"),
+            codex: "unavailable".into(),
+            claude: "unavailable".into(),
+            worker_isolation: Some(Arc::new(PassThroughIsolation)),
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_mcode(mcode_wrapper);
+    let (stream, _rx) = broadcast::channel(64);
+    let hub = Hub::new(
+        store,
+        runs,
+        runner,
+        "fixture-host".into(),
+        dir.path().to_path_buf(),
+        stream,
+    )
+    .await
+    .unwrap();
+    hub.set_test_provider(Arc::new(StaticHubProvider));
+
+    let msg = hub
+        .store
+        .hub_enqueue("hub", "mcode-review-1", "dispatch mcode review")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "mcode review-only run",
+            json!({
+                "goal": "review README.md",
+                "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"],
+                "acceptance_criteria": ["valid verdict"]
+            }),
+            4,
+        )
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+
+    let mcp_app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let dispatch_req = Request::post("/mcp")
+        .header(
+            "authorization",
+            format!("Bearer {}", claim.turn_credential()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_task",
+                    "arguments": {
+                        "ticket_id": ticket.id,
+                        "hub_session_id": "hub",
+                        "request_id": "req-mcode-review-1",
+                        "vendor": "mcode",
+                        "model": "MiniMax-M4",
+                        "repo_cwd": repo_str,
+                        "base_branch": "main",
+                        "instructions": "Review README.md only.",
+                        "review_only": true
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let dispatch_res = mcp_app.clone().oneshot(dispatch_req).await.unwrap();
+    assert_eq!(dispatch_res.status(), StatusCode::OK);
+    let dispatch_bytes = dispatch_res.into_body().collect().await.unwrap().to_bytes();
+    let dispatch_json: Value = serde_json::from_slice(&dispatch_bytes).unwrap();
+    assert_eq!(dispatch_json["result"]["isError"], false, "{dispatch_json}");
+    let dispatched: Value = serde_json::from_str(
+        dispatch_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let run_id = dispatched["id"].as_str().unwrap().to_owned();
+
+    let runner = hub.runner.clone();
+    assert!(tokio::task::spawn_blocking(move || {
+        runner.wait_idle(std::time::Duration::from_secs(60))
+    })
+    .await
+    .unwrap());
+
+    let get_req = Request::post("/mcp")
+        .header(
+            "authorization",
+            format!("Bearer {}", claim.turn_credential()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_run",
+                    "arguments": { "run_id": run_id }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let get_res = mcp_app.oneshot(get_req).await.unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let get_bytes = get_res.into_body().collect().await.unwrap().to_bytes();
+    let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+    let run_view: Value =
+        serde_json::from_str(get_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(run_view["status"], "done", "{run_view}");
+    assert_eq!(run_view["review_only"], true);
+    assert_eq!(run_view["verdict"], "approve_with_nits", "{run_view}");
+    assert_eq!(run_view["valid_review"], true, "{run_view}");
+
+    worker_server.abort();
+    hub.close().await;
+}
+
 #[path = "job_branch_tests.rs"]
 mod job_branch_tests;

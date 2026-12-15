@@ -34,14 +34,16 @@ pub fn is_mcode_signed_in(data_dir: &Path) -> bool {
 
 /// Builds a confined read-only Reviewer command driving `mcode acp` behind the
 /// host ACP bridge.
+///
+/// Reviewer read-only is enforced by the Seatbelt sandbox profile (the worktree
+/// is readable but not writable, while only `mcode_data_dir`, staging tmp, and
+/// scratch are writable), not by the `session/request_permission` answers alone.
 pub fn mcode_acp_reviewer(
     ctx: &WorkerContext<'_>,
     bridge: &Path,
     isolation: Option<&dyn WorkerIsolation>,
 ) -> Result<WorkerCommand, Error> {
-    // Task 2 introduces `Vendor::Mcode`; use `Vendor::Agy` for ACP-bridge
-    // confinement until then.
-    let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Agy))?;
+    let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Mcode))?;
     let paths = roots(ctx)?;
     if std::fs::symlink_metadata(paths[0].join(".mcp.json")).is_ok() {
         return Err(Error::Io(std::io::Error::new(
@@ -78,7 +80,7 @@ pub fn mcode_acp_reviewer(
     let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
     let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
     let (executable, args) = isolation.verified_worker_command_for(
-        Vendor::Agy,
+        Vendor::Mcode,
         bridge,
         &bridge_args,
         &isolation_roots,

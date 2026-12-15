@@ -53,6 +53,7 @@ fn vendor_slug(vendor: Vendor) -> &'static str {
         Vendor::Claude => "claude",
         Vendor::Agy => "agy",
         Vendor::Dsh => "dsh",
+        Vendor::Mcode => "mcode",
     }
 }
 

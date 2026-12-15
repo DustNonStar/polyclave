@@ -2,7 +2,7 @@
 CREATE TABLE provider_profiles (
   id              TEXT PRIMARY KEY,
   display_name    TEXT NOT NULL,
-  kind            TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic_compat', 'codex_cli', 'claude_cli', 'agy_cli', 'dsh_cli')),
+  kind            TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic_compat', 'codex_cli', 'claude_cli', 'agy_cli', 'dsh_cli', 'mcode_cli')),
   base_url        TEXT,
   keyring_account TEXT,
   models_json     TEXT NOT NULL,
@@ -74,7 +74,7 @@ CREATE TABLE runs (
   worker_session_id   TEXT NOT NULL UNIQUE REFERENCES sessions(id),
   request_id          TEXT NOT NULL,
   repo_cwd            TEXT NOT NULL,
-  vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh')),
+  vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh', 'mcode')),
   model               TEXT,
   instructions        TEXT NOT NULL,
   context_refs_json   TEXT,

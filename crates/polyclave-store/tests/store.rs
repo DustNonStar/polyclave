@@ -3035,3 +3035,103 @@ fn hub_claim_claims_every_queued_message_in_id_order() {
         vec![u3.id]
     );
 }
+
+#[test]
+fn pre_mcode_schema_migrates_keeping_existing_rows_and_allowing_mcode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pre-mcode.sqlite");
+    drop(Store::open(&path).unwrap());
+
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    db.execute_batch(
+        "CREATE TABLE provider_profiles_old (
+            id              TEXT PRIMARY KEY,
+            display_name    TEXT NOT NULL,
+            kind            TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic_compat', 'codex_cli', 'claude_cli', 'agy_cli', 'dsh_cli')),
+            base_url        TEXT,
+            keyring_account TEXT,
+            models_json     TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+         );
+         DROP TABLE provider_profiles;
+         ALTER TABLE provider_profiles_old RENAME TO provider_profiles;
+         CREATE TABLE runs_old (
+            id                  TEXT PRIMARY KEY,
+            ticket_id           TEXT NOT NULL REFERENCES tickets(id),
+            hub_session_id      TEXT NOT NULL REFERENCES sessions(id),
+            worker_session_id   TEXT NOT NULL UNIQUE REFERENCES sessions(id),
+            request_id          TEXT NOT NULL,
+            repo_cwd            TEXT NOT NULL,
+            vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh')),
+            model               TEXT,
+            instructions        TEXT NOT NULL,
+            context_refs_json   TEXT,
+            mirror_remote       TEXT NOT NULL,
+            base_branch         TEXT NOT NULL,
+            base_sha            TEXT NOT NULL,
+            review_only         INTEGER NOT NULL DEFAULT 0 CHECK (review_only IN (0, 1)),
+            status              TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'interrupted', 'failed', 'needs_review')),
+            current_attempt     INTEGER NOT NULL DEFAULT 0,
+            max_attempts        INTEGER NOT NULL DEFAULT 5,
+            accepted_attempt_id INTEGER,
+            detail              TEXT,
+            result_sha          TEXT,
+            observed_sha        TEXT,
+            result_source       TEXT CHECK (result_source IN ('agent', 'user')),
+            resolution          TEXT,
+            created_at          TEXT NOT NULL,
+            updated_at          TEXT NOT NULL,
+            reasoning_effort    TEXT
+         );
+         DROP TABLE runs;
+         ALTER TABLE runs_old RENAME TO runs;
+         CREATE UNIQUE INDEX idx_runs_idempotent_req ON runs(hub_session_id, request_id);
+         INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+           VALUES('builtin-hub','Hub','codex_cli','[]','now'),
+                 ('builtin-agy','Agy','agy_cli','[]','now');
+         INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+           VALUES('s1','Hub','hub',NULL,'/tmp/repo','builtin-hub','default','now'),
+                 ('w1','Worker','worker','agy','/tmp/repo','builtin-agy','default','now'),
+                 ('w2','Reviewer','worker','mcode','/tmp/repo','builtin-agy','MiniMax-M4','now');
+         INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+           VALUES('t1','s1','/tmp/repo','Existing ticket','{}','explicit_user',4,'active','now','now');
+         INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,review_only,status,created_at,updated_at,reasoning_effort)
+           VALUES('r1','t1','s1','w1','req-1','/tmp/repo','agy','gemini-4-hydrogen-medium','keep me','/tmp/m','main','abc',1,'done','now','now','medium');",
+    )
+    .unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    drop(db);
+
+    let reopened = Store::open(&path).unwrap();
+    reopened
+        .write(|db| {
+            let existing: (String, String, i64, String, Option<String>) = db.query_row(
+                "SELECT vendor, instructions, review_only, status, reasoning_effort FROM runs WHERE id='r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            assert_eq!(
+                existing,
+                (
+                    "agy".to_owned(),
+                    "keep me".to_owned(),
+                    1,
+                    "done".to_owned(),
+                    Some("medium".to_owned())
+                )
+            );
+            db.execute(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('p-mcode','MiniMax Code','mcode_cli','[\"MiniMax-M4\"]','now')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,review_only,status,created_at,updated_at)
+                 VALUES('r-mcode','t1','s1','w2','req-mcode','/tmp/repo','mcode','MiniMax-M4','review','/tmp/m','main','abc',1,'pending','now','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}

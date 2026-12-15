@@ -90,6 +90,15 @@ pub const fn vendor_capabilities(vendor: Vendor) -> VendorCapabilities {
             supports_reasoning_effort: false,
             requires_external_isolation: true,
         },
+        Vendor::Mcode => VendorCapabilities {
+            vendor,
+            cli_name: "mcode",
+            hub_provider_kind: "mcode_cli",
+            uses_host_staging: true,
+            mcp_injection: McpInjection::AcpBridge,
+            supports_reasoning_effort: true,
+            requires_external_isolation: true,
+        },
     }
 }
 
@@ -99,6 +108,7 @@ const fn isolation_vendor_label(vendor: Vendor) -> &'static str {
         Vendor::Claude => "Claude",
         Vendor::Agy => "agy",
         Vendor::Dsh => "dsh",
+        Vendor::Mcode => "mcode",
     }
 }
 
@@ -224,6 +234,7 @@ fn default_vendor_source(vendor: Vendor) -> Option<PathBuf> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| user_home_dir().map(|h| h.join(".dsh"))),
+        Vendor::Mcode => None,
     }
 }
 
@@ -367,6 +378,7 @@ fn prepare_home_under_with_migration(
             "antigravity-cli/antigravity-oauth-token",
         ],
         Vendor::Dsh => &[".credentials.yaml", "auth.json", "credentials.json"],
+        Vendor::Mcode => &[],
     };
     let parent = state_dir.join(bucket);
     let isolated = parent.join(vendor_name);
@@ -397,7 +409,9 @@ fn prepare_home_under_with_migration(
             }
             sync_isolated_entry(&src_entry, &dst_entry)?;
         }
-        sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
+        if vendor != Vendor::Mcode {
+            sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
+        }
     }
     if migrate_hub_state {
         migrate_hub_session_state(state_dir, vendor, &isolated, hub_thread_ids)?;
@@ -438,6 +452,7 @@ fn migrate_hub_session_state(
                 &ids,
             )?,
             Vendor::Agy => migrate_thread_subdirs(&src_home, dst_home, &["antigravity-cli"], &ids)?,
+            Vendor::Mcode => 0,
         }
     } else {
         0

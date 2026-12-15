@@ -21,6 +21,7 @@ pub fn model_vendor(cli: Vendor, model: &str) -> ModelVendor {
             Vendor::Claude => ModelVendor::Anthropic,
             Vendor::Agy => ModelVendor::Google,
             Vendor::Dsh => ModelVendor::Deepseek,
+            Vendor::Mcode => ModelVendor::Minimax,
         };
     }
     if ["gpt-", "o1", "o3", "o4", "sol"]
@@ -65,6 +66,9 @@ mod tests {
             (Vendor::Codex, "  CLAUDE-OPUS  ", ModelVendor::Anthropic),
             (Vendor::Codex, "", ModelVendor::Openai),
             (Vendor::Agy, "MiniMax-M2", ModelVendor::Minimax),
+            (Vendor::Mcode, "MiniMax-M4", ModelVendor::Minimax),
+            (Vendor::Mcode, "default", ModelVendor::Minimax),
+            (Vendor::Mcode, "", ModelVendor::Minimax),
         ] {
             assert_eq!(model_vendor(cli, model), expected);
         }

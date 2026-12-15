@@ -558,7 +558,7 @@ impl Store {
                 params![repo,profile,model],|r|r.get(0)).optional()?;
             if let Some(id)=existing{return Ok(id);}
             let id=crate::new_id('s');
-            let vendor=match kind.as_str(){"codex_cli"=>Some("codex"),"claude_cli"=>Some("claude"),"agy_cli"=>Some("agy"),"dsh_cli"=>Some("dsh"),_=>None};
+            let vendor=match kind.as_str(){"codex_cli"=>Some("codex"),"claude_cli"=>Some("claude"),"agy_cli"=>Some("agy"),"dsh_cli"=>Some("dsh"),"mcode_cli"=>Some("mcode"),_=>None};
             db.execute("INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
                 VALUES(?1,?2,'manager',?3,?4,?5,?6,?7)",
                 params![id,name,vendor,repo,profile,model,now(db)?])?;

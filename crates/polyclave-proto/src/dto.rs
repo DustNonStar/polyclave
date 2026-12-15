@@ -18,6 +18,7 @@ pub enum Vendor {
     Claude,
     Agy,
     Dsh,
+    Mcode,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
@@ -280,6 +281,7 @@ pub enum ProviderKind {
     ClaudeCli,
     AgyCli,
     DshCli,
+    McodeCli,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]

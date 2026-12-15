@@ -787,6 +787,7 @@ fn reviewer_cli_name(vendor: Vendor) -> Option<&'static str> {
         Vendor::Claude => Some("claude"),
         Vendor::Agy => Some("agy"),
         Vendor::Dsh => Some("dsh"),
+        Vendor::Mcode => Some("mcode"),
     }
 }
 

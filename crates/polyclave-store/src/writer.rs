@@ -514,7 +514,7 @@ fn upgrade_provider_profiles(db: &mut Connection) -> Result<()> {
     let Some(sql) = sql else {
         return Ok(());
     };
-    if sql.contains("'agy_cli'") && sql.contains("'dsh_cli'") {
+    if sql.contains("'agy_cli'") && sql.contains("'dsh_cli'") && sql.contains("'mcode_cli'") {
         return Ok(());
     }
     db.pragma_update(None, "foreign_keys", false)?;
@@ -524,7 +524,7 @@ fn upgrade_provider_profiles(db: &mut Connection) -> Result<()> {
             "CREATE TABLE provider_profiles_rebuilt (
                 id              TEXT PRIMARY KEY,
                 display_name    TEXT NOT NULL,
-                kind            TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic_compat', 'codex_cli', 'claude_cli', 'agy_cli', 'dsh_cli')),
+                kind            TEXT NOT NULL CHECK (kind IN ('openai_compat', 'anthropic_compat', 'codex_cli', 'claude_cli', 'agy_cli', 'dsh_cli', 'mcode_cli')),
                 base_url        TEXT,
                 keyring_account TEXT,
                 models_json     TEXT NOT NULL,
@@ -554,7 +554,7 @@ fn upgrade_runs_vendor(db: &mut Connection) -> Result<()> {
     let Some(sql) = sql else {
         return Ok(());
     };
-    if sql.contains("'agy'") && sql.contains("'dsh'") {
+    if sql.contains("'agy'") && sql.contains("'dsh'") && sql.contains("'mcode'") {
         return Ok(());
     }
     db.pragma_update(None, "foreign_keys", false)?;
@@ -568,13 +568,14 @@ fn upgrade_runs_vendor(db: &mut Connection) -> Result<()> {
                 worker_session_id   TEXT NOT NULL UNIQUE REFERENCES sessions(id),
                 request_id          TEXT NOT NULL,
                 repo_cwd            TEXT NOT NULL,
-                vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh')),
+                vendor              TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh', 'mcode')),
                 model               TEXT,
                 instructions        TEXT NOT NULL,
                 context_refs_json   TEXT,
                 mirror_remote       TEXT NOT NULL,
                 base_branch         TEXT NOT NULL,
                 base_sha            TEXT NOT NULL,
+                review_only         INTEGER NOT NULL DEFAULT 0 CHECK (review_only IN (0, 1)),
                 status              TEXT NOT NULL CHECK (status IN ('pending', 'running', 'done', 'interrupted', 'failed', 'needs_review')),
                 current_attempt     INTEGER NOT NULL DEFAULT 0,
                 max_attempts        INTEGER NOT NULL DEFAULT 5,
@@ -588,8 +589,8 @@ fn upgrade_runs_vendor(db: &mut Connection) -> Result<()> {
                 updated_at          TEXT NOT NULL,
                 reasoning_effort    TEXT
              );
-             INSERT INTO runs_rebuilt(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,context_refs_json,mirror_remote,base_branch,base_sha,status,current_attempt,max_attempts,accepted_attempt_id,detail,result_sha,observed_sha,result_source,resolution,created_at,updated_at,reasoning_effort)
-               SELECT id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,context_refs_json,mirror_remote,base_branch,base_sha,status,current_attempt,max_attempts,accepted_attempt_id,detail,result_sha,observed_sha,result_source,resolution,created_at,updated_at,reasoning_effort
+             INSERT INTO runs_rebuilt(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,context_refs_json,mirror_remote,base_branch,base_sha,review_only,status,current_attempt,max_attempts,accepted_attempt_id,detail,result_sha,observed_sha,result_source,resolution,created_at,updated_at,reasoning_effort)
+               SELECT id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,context_refs_json,mirror_remote,base_branch,base_sha,review_only,status,current_attempt,max_attempts,accepted_attempt_id,detail,result_sha,observed_sha,result_source,resolution,created_at,updated_at,reasoning_effort
                FROM runs;
              DROP TABLE runs;
              ALTER TABLE runs_rebuilt RENAME TO runs;

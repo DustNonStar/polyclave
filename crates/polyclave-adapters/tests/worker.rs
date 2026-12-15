@@ -4139,3 +4139,171 @@ fn host_check_seatbelt_profile_denies_network_real_home_credentials_and_state_di
     )));
     assert!(!bare_profile.contains("(require-any )"));
 }
+
+#[test]
+fn mcode_vendor_capabilities_match_reviewer_contract() {
+    let cap = vendor_capabilities(Vendor::Mcode);
+    assert_eq!(cap.vendor, Vendor::Mcode);
+    assert_eq!(cap.cli_name, "mcode");
+    assert_eq!(cap.hub_provider_kind, "mcode_cli");
+    assert!(cap.uses_host_staging);
+    assert_eq!(cap.mcp_injection, McpInjection::AcpBridge);
+    assert!(cap.supports_reasoning_effort);
+    assert!(cap.requires_external_isolation);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mcode_reviewer_seatbelt_profile_keeps_worktree_read_only_and_data_dir_writable() {
+    use polyclave_adapters::{mcode_acp_reviewer, mcode_data_dir, MacosSeatbeltIsolation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let worktree = root.join("worktree");
+    let staging = root.join("staging");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let fake_home = root.join("fake-home");
+    for d in [&state, &worktree, &staging, &primary, &mirror, &fake_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let data_dir = mcode_data_dir(&state).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+    let fake_bridge = Path::new("/usr/bin/true");
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home.clone());
+
+    let ctx = WorkerContext {
+        executable: &fake_mcode,
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        turn_id: 1,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        token: "tok",
+        model: Some("MiniMax-M4"),
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let cmd = mcode_acp_reviewer(&ctx, fake_bridge, Some(&iso)).unwrap();
+    assert_eq!(cmd.executable, Path::new("/usr/bin/sandbox-exec"));
+    let profile = cmd.args[1].to_str().unwrap();
+
+    let write_line = profile
+        .lines()
+        .find(|line| line.starts_with("(allow file-write*"))
+        .expect("allow file-write* rule");
+    assert!(
+        write_line.contains(&format!("(subpath \"{}\")", data_dir.display())),
+        "data_dir must be writable: {write_line}"
+    );
+    assert!(
+        !write_line.contains(&format!("(subpath \"{}\")", worktree.display())),
+        "worktree must NOT be writable for mcode Reviewer: {write_line}"
+    );
+    assert!(
+        profile.contains(&format!(
+            "(subpath \"{}\")",
+            fake_home.join(".minimax").display()
+        )),
+        "real ~/.minimax must be in sensitive_reads denial: {profile}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mcode_reviewer_seatbelt_allows_data_dir_writes_and_blocks_worktree_writes() {
+    use polyclave_adapters::{mcode_acp_reviewer, mcode_data_dir, MacosSeatbeltIsolation};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let worktree = root.join("worktree");
+    let staging = root.join("staging");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let fake_home = root.join("fake-home");
+    let fake_minimax = fake_home.join(".minimax");
+    for d in [
+        &state,
+        &worktree,
+        &staging,
+        &primary,
+        &mirror,
+        &fake_minimax,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(worktree.join("README.md"), b"hello").unwrap();
+    std::fs::write(fake_minimax.join("secret.json"), b"secret").unwrap();
+
+    let data_dir = mcode_data_dir(&state).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+    let fake_bridge = Path::new("/usr/bin/true");
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home);
+
+    let ctx = WorkerContext {
+        executable: &fake_mcode,
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        turn_id: 1,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        token: "tok",
+        model: Some("MiniMax-M4"),
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let cmd = mcode_acp_reviewer(&ctx, fake_bridge, Some(&iso)).unwrap();
+    assert_eq!(cmd.executable, Path::new("/usr/bin/sandbox-exec"));
+    let profile = cmd.args[1].to_str().unwrap();
+
+    // 1. Writing in data_dir succeeds; 2. Reading worktree succeeds;
+    // 3. Writing in worktree fails; 4. Reading ~/.minimax fails.
+    let script = r#"
+set -e
+echo ok > "$1/probe.txt"
+cat "$2/README.md" >/dev/null
+if (echo bad > "$2/evil.txt") 2>/dev/null; then
+  echo "worktree write unexpectedly succeeded" >&2
+  exit 1
+fi
+if (cat "$3/secret.json") >/dev/null 2>&1; then
+  echo "real .minimax read unexpectedly succeeded" >&2
+  exit 1
+fi
+"#;
+    let out = Command::new(&cmd.executable)
+        .args(["-p", profile, "/bin/sh", "-c", script, "sh"])
+        .arg(&data_dir)
+        .arg(&worktree)
+        .arg(&fake_minimax)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sandbox-exec probe failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(data_dir.join("probe.txt").is_file());
+    assert!(!worktree.join("evil.txt").exists());
+}

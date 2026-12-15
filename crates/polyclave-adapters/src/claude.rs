@@ -42,6 +42,11 @@ const VENDOR_CREDENTIAL_PATHS: &[VendorSensitivePaths] = &[
         home_subpaths: &[".dsh"],
         home_literals: &[],
     },
+    VendorSensitivePaths {
+        vendor: Vendor::Mcode,
+        home_subpaths: &[".minimax"],
+        home_literals: &[],
+    },
 ];
 
 #[cfg(target_os = "macos")]
@@ -383,6 +388,19 @@ impl MacosSeatbeltIsolation {
         write_roots.push(self.isolated_home_for(vendor));
         write_roots.extend(roots.iter().cloned());
 
+        let mut read_only_subpaths = Vec::new();
+        if vendor == Vendor::Mcode {
+            // For the mcode Reviewer, the first root passed to `profile_for_vendor`
+            // is the worktree (readable, never writable); remaining roots are
+            // staging tmp and scratch.
+            if let Some((worktree, writable)) = roots.split_first() {
+                write_roots.clear();
+                write_roots.push(self.isolated_home_for(vendor));
+                write_roots.extend(writable.iter().cloned());
+                read_only_subpaths.push(worktree.clone());
+            }
+        }
+
         let mut read_only_literals = Vec::new();
         if let Some(config) = config {
             let config_path =
@@ -421,10 +439,10 @@ impl MacosSeatbeltIsolation {
 
         self.render_seatbelt_profile(&SeatbeltProfileSpec {
             write_roots: &write_roots,
-            read_only_subpaths: &[],
+            read_only_subpaths: &read_only_subpaths,
             read_only_literals: &read_only_literals,
             extra_denied_reads: &[],
-            exempt_vendor_credentials: Some(vendor),
+            exempt_vendor_credentials: (vendor != Vendor::Mcode).then_some(vendor),
             allow_home_by_default: true,
             allow_network: true,
             pty: matches!(vendor, Vendor::Agy | Vendor::Dsh),
@@ -725,6 +743,17 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
                 worktree.clone(),
                 staging.join("polyclave-tmp"),
                 claude_uid_tmp,
+            ]
+        } else if vendor == Vendor::Mcode {
+            let [worktree, staging, scratch] = roots else {
+                return Err(Error::Invalid);
+            };
+            // Pass worktree first so `profile_for_vendor` keeps it read-only
+            // while allowing writes to `isolated_home`, `staging/polyclave-tmp`, and `scratch`.
+            vec![
+                worktree.clone(),
+                staging.join("polyclave-tmp"),
+                scratch.clone(),
             ]
         } else {
             let [worktree, staging, scratch] = roots else {

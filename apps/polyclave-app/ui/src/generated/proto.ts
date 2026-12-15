@@ -3,7 +3,7 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | { [key:
 
 export type SessionRole = "hub" | "manager" | "worker";
 
-export type Vendor = "codex" | "claude" | "agy" | "dsh";
+export type Vendor = "codex" | "claude" | "agy" | "dsh" | "mcode";
 
 export type ModelVendor = "openai" | "anthropic" | "google" | "deepseek" | "minimax" | "other";
 
@@ -59,7 +59,7 @@ export type MemoryKind = "decision" | "constraint" | "progress" | "codebase_fact
 
 export type MemoryStatus = "candidate" | "verified" | "superseded" | "archived";
 
-export type ProviderKind = "openai_compat" | "anthropic_compat" | "codex_cli" | "claude_cli" | "agy_cli" | "dsh_cli";
+export type ProviderKind = "openai_compat" | "anthropic_compat" | "codex_cli" | "claude_cli" | "agy_cli" | "dsh_cli" | "mcode_cli";
 
 export type SessionDto = { id: string, name: string, role: SessionRole, vendor: Vendor | null, repo_cwd: string, profile_id: string, provider_model: string, rolling_summary: string, agent_thread_id: string | null, created_at: string, };
 

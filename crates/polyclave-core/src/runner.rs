@@ -1,8 +1,8 @@
 use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
 use polyclave_adapters::{
-    agy_acp_worker, claude_worker, codex_worker, dsh_worker, parse_agy, parse_claude, parse_codex,
-    parse_dsh, tmp_config_path, tmp_dsh_patch_path, tmp_worker_scratch_dir, vendor_capabilities,
-    WorkerCommand, WorkerContext, WorkerIsolation,
+    agy_acp_worker, claude_worker, codex_worker, dsh_worker, mcode_acp_reviewer, parse_agy,
+    parse_claude, parse_codex, parse_dsh, tmp_config_path, tmp_dsh_patch_path,
+    tmp_worker_scratch_dir, vendor_capabilities, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{
     boot_epoch, canonical_real_path, create_private_dir, hard_stop_excludes_writers,
@@ -129,6 +129,7 @@ pub struct TurnRunner {
     claude: PathBuf,
     agy: PathBuf,
     dsh: PathBuf,
+    mcode: PathBuf,
     confinement: Option<Arc<dyn WorkerIsolation>>,
     active: Arc<Mutex<Active>>,
     idle: Arc<Condvar>,
@@ -161,6 +162,7 @@ impl TurnRunner {
             claude: "unused".into(),
             agy: "unused".into(),
             dsh: "unused".into(),
+            mcode: "unused".into(),
             confinement: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             idle: Arc::new(Condvar::new()),
@@ -227,6 +229,7 @@ impl TurnRunner {
             claude: config.claude,
             agy: PathBuf::from("agy"),
             dsh: PathBuf::from("dsh"),
+            mcode: PathBuf::from("mcode"),
             confinement: config.worker_isolation,
             active: Arc::new(Mutex::new(HashMap::new())),
             idle: Arc::new(Condvar::new()),
@@ -314,6 +317,11 @@ impl TurnRunner {
 
     pub fn with_dsh(mut self, path: PathBuf) -> Self {
         self.dsh = path;
+        self
+    }
+
+    pub fn with_mcode(mut self, path: PathBuf) -> Self {
+        self.mcode = path;
         self
     }
 
@@ -705,7 +713,7 @@ impl TurnRunner {
                     let ev = match vendor {
                         Vendor::Codex => parse_codex(&text),
                         Vendor::Claude => parse_claude(&text),
-                        Vendor::Agy => parse_agy(&text),
+                        Vendor::Agy | Vendor::Mcode => parse_agy(&text),
                         Vendor::Dsh => parse_dsh(&text),
                     };
                     if let Some(ev) = ev {
@@ -833,6 +841,7 @@ impl TurnRunner {
                 Vendor::Claude => &self.claude,
                 Vendor::Agy => &self.agy,
                 Vendor::Dsh => &self.dsh,
+                Vendor::Mcode => &self.mcode,
             },
             state_dir: &self.state,
             worktree: &work.workspace.cwd,
@@ -873,6 +882,12 @@ impl TurnRunner {
             // supervises Workers.
             Vendor::Agy => agy_acp_worker(&ctx, &self.supervisor, isolation),
             Vendor::Dsh => dsh_worker(&ctx, isolation),
+            Vendor::Mcode => {
+                if !work.review_only {
+                    return Err(polyclave_adapters::Error::Invalid);
+                }
+                mcode_acp_reviewer(&ctx, &self.supervisor, isolation)
+            }
         }
     }
 
