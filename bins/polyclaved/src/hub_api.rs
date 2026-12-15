@@ -3650,7 +3650,7 @@ impl Hub {
         .await?;
         if matches!(
             kind.as_str(),
-            "codex_cli" | "claude_cli" | "agy_cli" | "dsh_cli"
+            "codex_cli" | "claude_cli" | "agy_cli" | "dsh_cli" | "mcode_cli"
         ) {
             let hub = self.clone();
             let flag = stop.flag.clone();
@@ -3660,6 +3660,7 @@ impl Hub {
                     "claude_cli" => Vendor::Claude,
                     "agy_cli" => Vendor::Agy,
                     "dsh_cli" => Vendor::Dsh,
+                    "mcode_cli" => Vendor::Mcode,
                     _ => return Err(Error::Profile),
                 };
                 let binary = polyclave_adapters::vendor_capabilities(vendor).cli_name;

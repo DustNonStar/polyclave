@@ -86,6 +86,8 @@ prompt_id = None
 mcp_server = None
 run_id = None
 attempt_branch = None
+session_id = "mcode-sess-1"
+resumed = False
 
 
 def mcp_call(name, arguments):
@@ -138,6 +140,28 @@ for line in sys.stdin:
                 },
             }
         )
+    elif method == "session/load":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        if servers:
+            mcp_server = servers[0]
+        session_id = msg.get("params", {}).get("sessionId") or session_id
+        resumed = True
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "sessionId": session_id,
+                    "configOptions": [
+                        {
+                            "id": "reasoning_effort",
+                            "category": "thought_level",
+                            "options": ["low", "medium", "high"],
+                        }
+                    ],
+                },
+            }
+        )
     elif method == "session/set_model":
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
     elif method == "session/set_config_option":
@@ -152,6 +176,29 @@ for line in sys.stdin:
                     attempt_branch = row[16:].strip()
         if MODE == "stall":
             threading.Event().wait()
+        elif MODE == "hub":
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 910,
+                    "method": "session/request_permission",
+                    "params": {
+                        "options": [
+                            {"kind": "reject_once", "optionId": "deny-host"},
+                            {"kind": "allow_once", "optionId": "allow-host"},
+                        ],
+                        "toolCall": {
+                            "toolCallId": "tc-host-1",
+                            "name": "call_mcp_tool",
+                            "kind": "execute",
+                            "rawInput": {
+                                "ServerName": "host",
+                                "ToolName": "read_repo_file",
+                            },
+                        },
+                    },
+                }
+            )
         else:
             send(
                 {
@@ -184,6 +231,55 @@ for line in sys.stdin:
                     },
                 }
             )
+    elif msg.get("id") == 910:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("optionId") != "allow-host":
+            sys.stderr.write(f"expected allow-host for host MCP tool, got: {msg}\n")
+            sys.exit(1)
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 911,
+                "method": "session/request_permission",
+                "params": {
+                    "options": [
+                        {"kind": "reject_once", "optionId": "deny-other"},
+                        {"kind": "allow_once", "optionId": "allow-other"},
+                    ],
+                    "toolCall": {
+                        "toolCallId": "tc-other-1",
+                        "kind": "execute",
+                        "title": "Run shell command",
+                    },
+                },
+            }
+        )
+    elif msg.get("id") == 911:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("outcome") != "cancelled":
+            sys.stderr.write(f"expected cancelled for non-host tool, got: {msg}\n")
+            sys.exit(1)
+        reply = "mcode hub resumed" if resumed else "mcode hub reply"
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": reply},
+                    },
+                },
+            }
+        )
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": {"stopReason": "end_turn"},
+            }
+        )
     elif msg.get("id") == 901:
         send(
             {

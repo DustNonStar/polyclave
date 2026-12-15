@@ -3512,3 +3512,275 @@ finally:
     worker_server.abort();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
 }
+
+#[cfg(unix)]
+#[test]
+fn mcode_hub_turn_through_supervisor_enforces_mcp_permissions_resume_and_cancel_reaps_group() {
+    use polyclave_hub::cli_provider::{CliHubProvider, SupervisedCli};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let repo = root.join("repo");
+    let scratch = root.join("hub-read-only");
+    let home = root.join("hub-homes/mcode");
+    let tmp = root.join("tmp");
+    for d in [&repo, &scratch, &home, &tmp] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(home.join("auth")).unwrap();
+    std::fs::write(home.join("auth/token.json"), b"{}").unwrap();
+
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            "polyclaved",
+            "--bin",
+            "polyclaved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let supervisor = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|v| {
+            (v["reason"] == "compiler-artifact" && v["target"]["name"] == "polyclaved")
+                .then(|| v["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .unwrap();
+
+    let fixture_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/polyclave-adapters/tests/fixtures/mcode/mcode")
+        .canonicalize()
+        .unwrap();
+    let log = root.join("mcode-hub.jsonl");
+    let mode_file = root.join("mcode-mode");
+    let parent_pid_file = root.join("parent.pid");
+    let helper_pid_file = root.join("helper.pid");
+    std::fs::write(&mode_file, "hub").unwrap();
+
+    let fake_mcode = root.join("fake-mcode");
+    std::fs::write(
+        &fake_mcode,
+        format!(
+            "#!/bin/sh\nexport FAKE_MCODE_MODE=\"$(cat {mode_file:?})\"\nexport FAKE_MCODE_LOG={log:?}\nexport FAKE_MCODE_PARENT_PID={parent_pid_file:?}\nexport FAKE_MCODE_HELPER_PID={helper_pid_file:?}\nexec {fixture_mcode:?} \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_mcode, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let store = Store::open(root.join("hub.db")).unwrap();
+    store.builtin_profiles().unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+    store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('s-mcode','Mcode Hub','hub',?1,'builtin-mcode','MiniMax-M4','now')",
+                [&repo_str],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let make_provider = |manager: bool, stop: Arc<AtomicBool>| {
+        CliHubProvider::new(
+            store.clone(),
+            Arc::new(SupervisedCli {
+                store: store.clone(),
+                vendor: Vendor::Mcode,
+                supervisor: supervisor.clone(),
+                executable: fake_mcode.clone(),
+                home: home.clone(),
+                scratch: scratch.clone(),
+                tmp: tmp.clone(),
+                mcp_url: "http://127.0.0.1:4310/mcp".into(),
+                manager,
+                stop,
+            }),
+        )
+    };
+
+    // Turn 1: fresh Hub turn through supervisor.
+    store
+        .hub_enqueue("s-mcode", "turn-1", "hello mcode")
+        .unwrap();
+    let claim1 = store
+        .hub_claim("s-mcode", "host-1", "boot-1")
+        .unwrap()
+        .unwrap();
+    let (tx1, _) = broadcast::channel(16);
+    let reply1 = make_provider(false, stop.clone())
+        .reply(claim1, "system", &[], tx1)
+        .unwrap();
+    assert_eq!(reply1.native_thread.as_deref(), Some("mcode-sess-1"));
+    assert_eq!(reply1.text, "mcode hub reply");
+
+    let msgs1 = store.hub_messages("s-mcode").unwrap();
+    assert!(
+        msgs1
+            .iter()
+            .any(|m| m.source == "agent" && m.text == "mcode hub reply"),
+        "reply text must reach session messages: {msgs1:?}"
+    );
+
+    let records1: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let startup1 = records1
+        .iter()
+        .find(|r| r["event"] == "startup")
+        .expect("startup record");
+    assert_eq!(
+        startup1["minimax_data_dir"],
+        home.to_string_lossy().as_ref()
+    );
+    assert_eq!(startup1["cwd"], scratch.to_string_lossy().as_ref());
+    assert!(startup1["mavis_data_dir"].is_null());
+    assert!(startup1["minimax_profile"].is_null());
+    assert!(startup1["mavis_profile"].is_null());
+    assert_eq!(startup1["token_in_env"], false);
+
+    let new_req = records1
+        .iter()
+        .find(|r| r["method"] == "session/new")
+        .expect("session/new");
+    let servers = new_req["params"]["mcpServers"].as_array().unwrap();
+    assert_eq!(
+        servers.len(),
+        1,
+        "expected exactly 1 MCP server: {servers:?}"
+    );
+    assert_eq!(servers[0]["name"], "host");
+
+    let perm_host_resp = records1
+        .iter()
+        .find(|r| r["id"] == 910 && r.get("result").is_some())
+        .expect("host tool permission response");
+    assert_eq!(
+        perm_host_resp["result"]["outcome"]["optionId"],
+        "allow-host"
+    );
+    let perm_other_resp = records1
+        .iter()
+        .find(|r| r["id"] == 911 && r.get("result").is_some())
+        .expect("other tool permission response");
+    assert_eq!(perm_other_resp["result"]["outcome"]["outcome"], "cancelled");
+
+    // Turn 2: resumes native thread via session/load.
+    std::fs::write(&log, "").unwrap();
+    store.hub_enqueue("s-mcode", "turn-2", "follow up").unwrap();
+    let claim2 = store
+        .hub_claim("s-mcode", "host-1", "boot-1")
+        .unwrap()
+        .unwrap();
+    let (tx2, _) = broadcast::channel(16);
+    let reply2 = make_provider(false, stop.clone())
+        .reply(claim2, "system", &[], tx2)
+        .unwrap();
+    assert_eq!(reply2.native_thread.as_deref(), Some("mcode-sess-1"));
+    assert_eq!(reply2.text, "mcode hub resumed");
+
+    let records2: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let load_req = records2
+        .iter()
+        .find(|r| r["method"] == "session/load")
+        .expect("second turn must resume via session/load");
+    assert_eq!(load_req["params"]["sessionId"], "mcode-sess-1");
+    assert!(
+        !records2.iter().any(|r| r["method"] == "session/new"),
+        "resumed turn must not call session/new"
+    );
+
+    // Manager turn uses the same launch.
+    let manager_id = store
+        .register_manager("s-mcode", "builtin-mcode", "default", "Mcode Advisor")
+        .unwrap();
+    let manager_vendor: Option<String> = store
+        .read({
+            let id = manager_id.clone();
+            move |db| {
+                Ok(
+                    db.query_row("SELECT vendor FROM sessions WHERE id=?1", [&id], |r| {
+                        r.get(0)
+                    })?,
+                )
+            }
+        })
+        .unwrap();
+    assert_eq!(manager_vendor.as_deref(), Some("mcode"));
+    store.hub_enqueue(&manager_id, "mgr-1", "advise").unwrap();
+    let mgr_claim = store
+        .hub_claim(&manager_id, "host-1", "boot-1")
+        .unwrap()
+        .unwrap();
+    let (tx_mgr, _) = broadcast::channel(16);
+    let mgr_reply = make_provider(true, stop.clone())
+        .reply(mgr_claim, "system", &[], tx_mgr)
+        .unwrap();
+    assert_eq!(mgr_reply.text, "mcode hub reply");
+
+    // Cancel turn reaps whole process group (runtime + long-lived helper child).
+    std::fs::write(&mode_file, "stall").unwrap();
+    let _ = std::fs::remove_file(&parent_pid_file);
+    let _ = std::fs::remove_file(&helper_pid_file);
+    store.hub_enqueue("s-mcode", "turn-cancel", "hang").unwrap();
+    let claim_cancel = store
+        .hub_claim("s-mcode", "host-1", "boot-1")
+        .unwrap()
+        .unwrap();
+    let cancel_stop = Arc::new(AtomicBool::new(false));
+    let cancel_provider = make_provider(false, cancel_stop.clone());
+    let handle = std::thread::spawn(move || {
+        let (tx, _) = broadcast::channel(16);
+        cancel_provider.reply(claim_cancel, "system", &[], tx)
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (!parent_pid_file.exists() || !helper_pid_file.exists())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let parent_pid: u32 = std::fs::read_to_string(&parent_pid_file)
+        .expect("parent pid written")
+        .trim()
+        .parse()
+        .unwrap();
+    let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file)
+        .expect("helper pid written")
+        .trim()
+        .parse()
+        .unwrap();
+
+    cancel_stop.store(true, Ordering::Release);
+    let cancel_err = handle.join().unwrap().unwrap_err();
+    assert!(
+        matches!(cancel_err, polyclave_hub::Error::Cancelled),
+        "expected Error::Cancelled, got {cancel_err:?}"
+    );
+    for pid in [parent_pid, helper_pid] {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "process {pid} must be reaped on cancel");
+    }
+}

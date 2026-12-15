@@ -873,6 +873,7 @@ impl Store {
                 ("claude-cli","Claude CLI","claude_cli",None,None,"[\"default\",\"claude-opus-5-5\"]"),
                 ("agy-cli","Antigravity CLI","agy_cli",None,None,"[\"default\"]"),
                 ("dsh-cli","DeepSeek Harness CLI","dsh_cli",None,None,"[\"default\"]"),
+                ("builtin-mcode","MiniMax Code CLI","mcode_cli",None,None,"[\"default\"]"),
                 ("deepseek-api","DeepSeek API","openai_compat",Some("https://api.deepseek.com"),Some("deepseek"),"[\"deepseek-flash\",\"deepseek-v4-pro\"]"),
             ] {
                 db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)

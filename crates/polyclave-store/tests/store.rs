@@ -3135,3 +3135,56 @@ fn pre_mcode_schema_migrates_keeping_existing_rows_and_allowing_mcode() {
         })
         .unwrap();
 }
+
+#[test]
+fn builtin_mcode_profile_seeded_and_role_presets_accept_mcode_without_default() {
+    use polyclave_proto::{AgentRole, ReasoningEffort, RolePresetDto, Vendor};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("mcode-store.db")).unwrap();
+    store.builtin_profiles().unwrap();
+
+    let profiles = store.hub_profiles().unwrap();
+    let mcode = profiles
+        .iter()
+        .find(|p| p["id"] == "builtin-mcode")
+        .expect("builtin-mcode must be seeded");
+    assert_eq!(mcode["kind"], "mcode_cli");
+
+    // mcode must not be the default for any role or the project hub.
+    assert!(store.get_role_presets().unwrap().is_empty());
+    let (hub_id, created) = store.project_hub("/tmp/mcode-repo", "Hub").unwrap();
+    assert!(created);
+    let hub_profile: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT profile_id FROM sessions WHERE id=?1",
+                [&hub_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_ne!(hub_profile, "builtin-mcode");
+
+    for role in [
+        AgentRole::Hub,
+        AgentRole::Worker,
+        AgentRole::Reviewer,
+        AgentRole::CouncilSeat,
+    ] {
+        let saved = store
+            .upsert_role_preset(RolePresetDto {
+                role,
+                vendor: Vendor::Mcode,
+                model: Some("MiniMax-M4".into()),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+                updated_at: String::new(),
+            })
+            .unwrap();
+        assert_eq!(saved.vendor, Vendor::Mcode);
+        assert_eq!(saved.role, role);
+    }
+    let all = store.get_role_presets().unwrap();
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|p| p.vendor == Vendor::Mcode));
+}

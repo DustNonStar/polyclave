@@ -209,6 +209,16 @@ fn args_with_effort(
     }
 }
 
+fn reasoning_effort_level(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max => "max",
+    }
+}
+
 fn claude_hub_max_turns(raw: Option<&str>) -> u32 {
     const DEFAULT: u32 = 100;
     match raw {
@@ -501,6 +511,19 @@ impl SupervisedCli {
         if scratch.starts_with(&repo) || repo.starts_with(&scratch) {
             return Err(Error::NotStarted);
         }
+        if self.vendor == Vendor::Mcode
+            && std::fs::symlink_metadata(scratch.join(".mcp.json")).is_ok()
+        {
+            return Err(Error::Refused(
+                "refusing to start mcode hub: scratch dir contains .mcp.json".into(),
+            ));
+        }
+        if self.vendor == Vendor::Mcode && !polyclave_adapters::is_mcode_signed_in(&self.home) {
+            return Err(Error::Refused(format!(
+                "mcode Hub home is not signed in; run: MINIMAX_DATA_DIR={} mcode login --region cn",
+                self.home.display()
+            )));
+        }
         let config = if self.vendor == Vendor::Dsh {
             self.tmp.join(format!("dsh-patch-turn-{}.yml", claim.id))
         } else {
@@ -570,7 +593,16 @@ impl SupervisedCli {
                 env.push(("DSH_HOME".into(), self.home.clone().into_os_string()));
                 env.push(("DSH_PERMISSION_MODE".into(), "read-only".into()));
             }
-            Vendor::Mcode => return Err(Error::Profile),
+            Vendor::Mcode => {
+                env.retain(|(k, _)| {
+                    k != "MAVIS_DATA_DIR" && k != "MINIMAX_PROFILE" && k != "MAVIS_PROFILE"
+                });
+                env.push((
+                    "MINIMAX_DATA_DIR".into(),
+                    self.home.clone().into_os_string(),
+                ));
+                env.push(("POLYCLAVE_MCP_TOKEN".into(), claim.turn_credential().into()));
+            }
         }
         let (system_prompt, prompt_text) = format_prompt(
             self.vendor,
@@ -580,27 +612,52 @@ impl SupervisedCli {
         let sys_arg = system_prompt
             .as_ref()
             .map(|(text, append)| (text.as_str(), *append));
-        let (worker, args) = if self.vendor == Vendor::Agy {
-            let resolved_agy = polyclave_os::resolve_cli_binary(&self.executable)
-                .map_err(|_| Error::NotStarted)?;
-            let opts = polyclave_adapters::acp::BridgeOptions {
-                agy: resolved_agy,
-                gemini_dir: self.home.clone(),
-                cwd: scratch.clone(),
-                add_dirs: Vec::new(),
-                model: (!claim.model.trim().is_empty() && claim.model.trim() != "default")
-                    .then(|| claim.model.trim().to_owned()),
-                resume: conversation.native_thread.clone(),
-                mcp_url: Some(self.mcp_url.clone()),
-                permission_policy: polyclave_adapters::acp::PermissionPolicy::HostToolsOnly,
-                strict_resume: true,
-            };
-            (
-                self.supervisor.clone(),
-                polyclave_adapters::acp::bridge_args(&opts),
-            )
-        } else {
-            (
+        let (worker, args) = match self.vendor {
+            Vendor::Agy => {
+                let resolved_agy = polyclave_os::resolve_cli_binary(&self.executable)
+                    .map_err(|_| Error::NotStarted)?;
+                let opts = polyclave_adapters::acp::BridgeOptions {
+                    agy: resolved_agy,
+                    gemini_dir: self.home.clone(),
+                    cwd: scratch.clone(),
+                    add_dirs: Vec::new(),
+                    model: (!claim.model.trim().is_empty() && claim.model.trim() != "default")
+                        .then(|| claim.model.trim().to_owned()),
+                    resume: conversation.native_thread.clone(),
+                    mcp_url: Some(self.mcp_url.clone()),
+                    permission_policy: polyclave_adapters::acp::PermissionPolicy::HostToolsOnly,
+                    strict_resume: true,
+                };
+                (
+                    self.supervisor.clone(),
+                    polyclave_adapters::acp::bridge_args(&opts),
+                )
+            }
+            Vendor::Mcode => {
+                let resolved_mcode = polyclave_os::resolve_cli_binary(&self.executable)
+                    .map_err(|_| Error::NotStarted)?;
+                let opts = polyclave_adapters::acp::AcpBridgeOptions {
+                    agent: polyclave_adapters::acp::AcpAgent::Mcode,
+                    executable: resolved_mcode,
+                    data_dir: self.home.clone(),
+                    cwd: scratch.clone(),
+                    add_dirs: Vec::new(),
+                    model: (!claim.model.trim().is_empty() && claim.model.trim() != "default")
+                        .then(|| claim.model.trim().to_owned()),
+                    reasoning_effort: conversation
+                        .reasoning_effort
+                        .map(|e| reasoning_effort_level(e).to_owned()),
+                    resume: conversation.native_thread.clone(),
+                    mcp_url: Some(self.mcp_url.clone()),
+                    permission_policy: polyclave_adapters::acp::PermissionPolicy::HostToolsOnly,
+                    strict_resume: true,
+                };
+                (
+                    self.supervisor.clone(),
+                    polyclave_adapters::acp::acp_bridge_args(&opts),
+                )
+            }
+            _ => (
                 polyclave_os::resolve_cli_binary(&self.executable)
                     .map_err(|_| Error::NotStarted)?,
                 args_with_effort(
@@ -612,7 +669,7 @@ impl SupervisedCli {
                     &config,
                     sys_arg,
                 ),
-            )
+            ),
         };
         Ok(PreparedLaunch {
             spec: polyclave_os::SpawnSpec {
@@ -1265,7 +1322,9 @@ impl CliOutputCollector {
         fallback_thread: Option<String>,
         events: &broadcast::Sender<ProviderEvent>,
     ) -> Result<HubReply> {
-        if self.vendor != Vendor::Agy && is_missing_thread_text(stderr_text) {
+        if !matches!(self.vendor, Vendor::Agy | Vendor::Mcode)
+            && is_missing_thread_text(stderr_text)
+        {
             self.refused_thread = true;
         }
         if status != 0 || !self.done {
@@ -2930,5 +2989,159 @@ for i in range(12):
             "#!/bin/sh\necho first-line\nwhile [ ! -f \"$POLYCLAVE_TEST_GATE\" ]; do :; done\n/bin/sleep 60 &\nexec /bin/sleep 60\n",
             false,
         );
+    }
+
+    fn mcode_hub_fixture(signed_in: bool) -> (tempfile::TempDir, Store, SupervisedCli, HubTurn) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+        let repo = root.join("repo");
+        let scratch = root.join("scratch");
+        let home = root.join("hub-homes/mcode");
+        let tmp = root.join("tmp");
+        for path in [&repo, &scratch, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        if signed_in {
+            std::fs::create_dir_all(home.join("auth")).unwrap();
+            std::fs::write(home.join("auth/token.json"), b"{}").unwrap();
+        }
+        let mcode = root.join("fake-mcode");
+        std::fs::write(&mcode, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mcode, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = Store::open(root.join("mcode-hub.db")).unwrap();
+        store.builtin_profiles().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('s-mcode','Hub','hub',?1,'builtin-mcode','MiniMax-M4','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .hub_enqueue("s-mcode", "turn-1", "hello mcode hub")
+            .unwrap();
+        let claim = store
+            .hub_claim("s-mcode", "host-1", "boot-1")
+            .unwrap()
+            .unwrap();
+        let cli = SupervisedCli {
+            store: store.clone(),
+            vendor: Vendor::Mcode,
+            supervisor: root.join("polyclaved"),
+            executable: mcode,
+            home,
+            scratch,
+            tmp,
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            manager: false,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        (dir, store, cli, claim)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcode_hub_unsigned_home_fails_with_login_command() {
+        let (_dir, _store, cli, claim) = mcode_hub_fixture(false);
+        let conv = Conversation {
+            native_thread: None,
+            history: vec![ChatMessage::text(Role::User, "hi")],
+            included: Vec::new(),
+            reasoning_effort: None,
+        };
+        let err = match cli.prepare_launch(&claim, &conv) {
+            Ok(_) => panic!("unsigned mcode hub home must fail"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        let expected = format!(
+            "MINIMAX_DATA_DIR={} mcode login --region cn",
+            cli.home.display()
+        );
+        assert!(
+            matches!(err, Error::Refused(_)) && msg.contains(&expected),
+            "expected login command {expected:?} in error, got: {msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcode_hub_scratch_mcp_json_refused() {
+        let (_dir, _store, cli, claim) = mcode_hub_fixture(true);
+        std::fs::write(cli.scratch.join(".mcp.json"), b"{}").unwrap();
+        let conv = Conversation {
+            native_thread: None,
+            history: vec![ChatMessage::text(Role::User, "hi")],
+            included: Vec::new(),
+            reasoning_effort: None,
+        };
+        let err = match cli.prepare_launch(&claim, &conv) {
+            Ok(_) => panic!("scratch .mcp.json must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, Error::Refused(_)) && err.to_string().contains(".mcp.json"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcode_hub_prepare_launch_uses_acp_bridge_for_hub_and_manager() {
+        for manager in [false, true] {
+            let (_dir, _store, mut cli, claim) = mcode_hub_fixture(true);
+            cli.manager = manager;
+            let conv = Conversation {
+                native_thread: Some("mcode-thread-1".into()),
+                history: vec![ChatMessage::text(Role::User, "hi")],
+                included: Vec::new(),
+                reasoning_effort: Some(ReasoningEffort::Medium),
+            };
+            let prepared = cli.prepare_launch(&claim, &conv).unwrap();
+            assert_eq!(prepared.spec.worker, cli.supervisor);
+            assert_eq!(
+                prepared.spec.cwd,
+                polyclave_os::canonical_real_path(&cli.scratch).unwrap()
+            );
+
+            let parsed = polyclave_adapters::acp::parse_acp_bridge_args(&prepared.spec.args[1..])
+                .expect("mcode hub must pass valid AcpBridgeOptions");
+            assert_eq!(parsed.agent, polyclave_adapters::acp::AcpAgent::Mcode);
+            assert_eq!(parsed.data_dir, cli.home);
+            assert_eq!(parsed.cwd, prepared.spec.cwd);
+            assert_eq!(parsed.model.as_deref(), Some("MiniMax-M4"));
+            assert_eq!(parsed.reasoning_effort.as_deref(), Some("medium"));
+            assert_eq!(parsed.resume.as_deref(), Some("mcode-thread-1"));
+            assert_eq!(parsed.mcp_url.as_deref(), Some("http://127.0.0.1:4310/mcp"));
+            assert_eq!(
+                parsed.permission_policy,
+                polyclave_adapters::acp::PermissionPolicy::HostToolsOnly
+            );
+            assert!(parsed.strict_resume);
+
+            assert!(prepared
+                .spec
+                .env
+                .iter()
+                .any(|(k, v)| k == "MINIMAX_DATA_DIR" && v == cli.home.as_os_str()));
+            assert!(prepared
+                .spec
+                .env
+                .iter()
+                .any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == claim.turn_credential()));
+            for forbidden in ["MAVIS_DATA_DIR", "MINIMAX_PROFILE", "MAVIS_PROFILE"] {
+                assert!(
+                    !prepared.spec.env.iter().any(|(k, _)| k == forbidden),
+                    "{forbidden} must be absent from env"
+                );
+            }
+        }
     }
 }
