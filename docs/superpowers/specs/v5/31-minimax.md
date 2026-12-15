@@ -6,6 +6,8 @@
 
 已见 MiniMax Code 3.1.26（构建 3.1.26.244）和 mmx-cli 1.0.31。隔离临时 HOME 下的 mmx text chat --help 显示可指定模型、标准输入消息、流式输出和工具定义，默认 MiniMax-M3.1-Flash。不能据此确认账号能使用 M4、订阅共享、已有登录可复用或可控制桌面编程会话。mcode-tools 是连接器工具，未确认独立的 mcode 编程命令。本段仅检查本机安装和帮助，没有发出真实推理请求。回环模拟服务的结果见下文入口清单。
 
+2026-12-15 补充：用户用订阅 OAuth 登录了 mmx（国内站 api.minimaxi.com），凭据在 ~/.mmx/config.json。额度为 TokenPlan 的统一“通用”池，按 5 小时窗口和周期计。登录前本周已用 11%，推断与桌面端共用订阅额度，未直接核实。用户确认此订阅用过 MiniMax-M4。mmx 源码的退出码：1 一般错误、2 用法、3 认证、4 额度、5 超时、6 网络、130 中断。mmx agent setup 可为 dsh 等配置 MiniMax 型号，但要求 Token Plan 的 sk-cp 密钥，订阅 OAuth 能否替代未验证。本段仍未发出真实推理请求，最小通路见 [m00-mmx-text 工作清单](../../plans/2026-12-15-polyclave-v5-m00-mmx-text.md)。
+
 基线 1a78d7f 的 model_vendor.rs 已可识别 MiniMax 模型家族。dto.rs 的 Vendor 和 ProviderKind 尚无专用 MiniMax CLI 类型。兼容 API、文本 CLI 和完整编程 Agent 各自验收，不能因模型名称可识别就判定已可派工。
 
 ## M00　先获得可用模型入口
