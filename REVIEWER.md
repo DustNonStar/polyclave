@@ -1,5 +1,14 @@
 # Reviewer handover
 
+## Current handoff · 2026-12-14
+
+Use [NEXT.md](NEXT.md) for the current job and [AGENTS.md](AGENTS.md) for roles and branch rules. The project uses local Git, with GitHub optional. The designated Hub plans and dispatches work. Claude reviews the exact lead branch head and is the only merge reviewer for main. Read the [review checklist](docs/lessons/reviewer.md) and [audit closeout](docs/superpowers/audits/batch8-9/closeout.md) before planning follow-ups. Product design changes do not authorize a reviewer to edit or merge code in this documentation phase.
+
+The old remote-only workflow, retired branch prefix, old model choices and backlog below are archival. Use the [current roadmap](docs/superpowers/plans/v5/58-roadmap.md) instead.
+
+<details>
+<summary>Archived handover from November 2026</summary>
+
 You are taking over the **reviewer** role on Polyclave: you plan the work, write the jobs, review what implementers deliver, and keep the project moving. The previous reviewer wrote this on 2026-11-26. Read it once in full, then use it as a reference.
 
 `AGENTS.md` holds the rules every agent follows, the file table, the loop and the report format. This file adds what only the reviewer needs: the current state, how to review, how to write a job, the decisions already made, and the lessons learned.
@@ -103,3 +112,5 @@ Keep the message self-contained: the implementer sees only the message and the r
 ## 8. Backlog (not yet scheduled)
 
 See open items in `PLAN-ISSUES.md` (mesh 429/400/403 Ticket refund, `dsh` `mcp_url` injection and model selection) and the unverified real-environment capabilities in `README.md`. Paused until the single-story milestone passes: new mesh dispatch features, desktop control/CUA, and self-evolution/community distillation.
+
+</details>

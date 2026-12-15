@@ -1,3 +1,7 @@
+# Existing interface and future redesign
+
+This inventory describes the current UI and historical design choices. [Decision D27](docs/superpowers/specs/v5/27-ui-schedule.md) defers the redesign until functionality is complete. Preserve current browser checks, evidence and access controls. Reassess the [UI records in class F](docs/superpowers/plans/v5/57-tracks.md) against actual user tasks when redesign starts. Host authorization, process supervision and package integrity remain separate responsibilities.
+
 - **v5 Desktop & Mobile UI (`apps/polyclave-app/ui/`):** Deep Obsidian / Daylight Crystal themes, 3-column workspace (1440×900) and responsive mobile tabs (375×812), zero `backdrop-filter` GPU thrash, zero external requests.
 - **Stage 2 additions:**
   - **Global Pause (`#pause-toggle`):** Prominent top-header control (`Pause` / `Paused · Resume`) backed by `/api/pause` and `/api/resume`, mirrored in the bottom status bar.

@@ -1,11 +1,30 @@
 # Polyclave v5 设计规范：全栈 Rust 守护进程 + Tauri v2 轻量中枢控制台
 
 - 日期：2026-11-26
-- 状态：v5 正式定稿设计规范（已完成两轮架构审查、纳入双层记忆系统，并完成桌面端 UI 与品牌 Logo 视觉定稿，源稿见 `docs/superpowers/design/polyclave-v5-desktop-ui.fig`；待指令后生成阶段 1A 实施计划）
+- 状态：2026-12-14 正式设计同步。已合入 8.4c，阶段审查已收尾。下列目标按模块实施，实际能力以当前候选的验收结果为准。
 - 取代：`docs/superpowers/specs/2026-11-25-agent-console-design-v4.md` 中的 Node.js 26 后端、Capacitor 手机壳、纯外部 CLI 托管总主会话模式，以及“点取消即冻结整个会话”的旧交互。
 - 仓库归档策略：本规范面向全栈 Rust 演进。进入阶段 1A 实施时，先将现有 Node 26 实现移入 `legacy-node/` 归档对照（用于逐条迁移现有的 133 个幂等、竞态与崩溃恢复边界测试），保留 `docs/superpowers/research/` 与 `DESIGN.md` 资产；阶段 1A 验收通过后移除 `legacy-node/`（2026-11-26 用户决定）。
 
 ---
+
+## 2026-12-14 生效范围
+
+[设计分篇 D01–D31](v5/README.md) · [开发路线](../plans/v5/58-roadmap.md) · [审查收尾](../audits/batch8-9/closeout.md) · [当前任务](../../../NEXT.md)
+
+以下修订是产品设计基线。与历史决定、旧接口示例或旧路线有差异时，以下表和对应分篇的用户确认条款为准。保留原编号便于追溯。示例参数、候选阈值和待测能力不能作为已发布承诺。当前仓库的操作权限仍由 AGENTS.md、NEXT.md 和实际委托决定。
+
+| 领域 | 生效的产品规则 | 详细规范 |
+|---|---|---|
+| 模型与项目身份 | 下一阶段优先验证 MiniMax Code 及可用文本通路。实际型号通过 C1 后再决定 Manager 任职，不静默改用付费 API。跨厂商项目归一前移到 M01。已授权历史按项目增量归集，保留原线程、来源和权限。导出另行授权。 | [D31](v5/31-minimax.md)、[D30](v5/30-project-identity.md)、[D01](v5/01-project.md) |
+| 角色与会议 | Hub 协调。Manager 按当前有效责任只读。Worker 自检后交独立 Reviewer，Worker 不合并。圆桌由用户主动发起，用户持续参与时保留控场，结束后压缩并保留原记录。 | [D26](v5/26-manager-task-access.md)、[D02](v5/02-roundtable.md) |
+| 审查与直改 | 常规首次独立盲审。返工在同基线、覆盖完整、低风险时允许独立增量复审，新结论绑定新版本。Hub、Manager、Reviewer 合规直改无需另派 Worker 或独立模型复审，记录实际修改、原因、定向测试和结果。旧批准不转移，其他门禁仍生效。 | [D06](v5/06-fast-track.md)、[D12](v5/12-review.md)、[D29](v5/29-orchestration.md) |
+| 任务与预算 | 相关功能一张总工单，逐仓绑定授权。按任务数量增加 50% 共享余量，Hub 总额内调配，越额交用户。两轮普通返工后同一门禁在授权和预算内最多一次负责人修正。咨询来回单独计数。 | [D19](v5/19-budget.md)、[D20](v5/20-handoff.md) |
+| 暂停与交付 | 暂停期间不合并，恢复范围显式选择。缺失必需检查默认自动补验，可改手动。CI 默认要求全部明确必需项通过，可选全部适用项通过；来源不全或必需性未知均等待。关联组联合验证并收齐各仓所需批准后按依赖落地。只有用户决定解除重大标记，Hub 可按明确指令代办。 | [D08](v5/08-merge.md)、[D17](v5/17-authorization.md) |
+| 验证与人工接受 | 独立验证只交证据。人工接受用 manually_accepted 独立终态，提供存档、继续验收、继续开发三种选择。不能据此生成 R1、合并批准或交付事实。 | [D18](v5/18-acceptance.md)、[D24](v5/24-verification.md)、[D25](v5/25-verification-contract.md) |
+| 存储和恢复 | 不确定旧执行已退出时隔离旧代。缓存默认 24 小时可调或关闭，可恢复冗余副本 24 小时，失败、中断和取消成果默认 7 天，完成归档默认 30 天。取消确认并安全停写后计时。唯一未交付且无法证明可恢复的成果到期转待确认，通知 Hub 和用户。 | [D13](v5/13-storage.md) |
+| 记忆与工具 | 项目共享记忆分范围、可追溯，私有笔记不自动共享。Hub 与长期 Manager 会话空闲 15 分钟检查是否需要压缩。必需工具预载，低频按需；宿主本地校验。 | [D03](v5/03-tools.md)、[D05](v5/05-context.md)、[D14](v5/14-memory.md) |
+| 设备与网络 | 本人新配对设备默认同权，可选角色。项目删除仍需同等显式确认。审查者身份单独授权。Tailcat 优先，能力不足时使用 Tailscale Serve；Tailcat 仅用官方免费 DERP。Worker 默认自主联网，私有资料外发与发布仍需授权。 | [D21](v5/21-tailcat.md)、[D22](v5/22-worker-network.md) |
+| 排期和成本 | 功能完成后整体重做 UI。对抗审查依据实际影响、可恢复性和成本收敛。额外抽检默认关闭，本地模型对照实验最后实施。 | [D23](v5/23-review-tradeoffs.md)、[D27](v5/27-ui-schedule.md)、[D28](v5/28-review-sampling.md) |
 
 ## 1. 文档定位与演进背景
 
@@ -63,8 +82,9 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
 14. **单条端到端用户故事里程碑收窄**（2026-11-27 用户决定）：在跑通“Mac 真实任务 → 中途重启恢复 → 异构 Reviewer 要求修改 → 返工提交新 SHA → 手机端查看 diff/测试/未决项并批准该精确 SHA”前，暂停 Mesh、CUA、自我进化/社区蒸馏的新功能。
 15. **遇阻四段式上报协议、异构盲审隔离与 2 轮返工熔断**（2026-11-27 用户决定）：
     - **遇阻结构化上报（`raise_plan_issue`）**：执行或评审遇到未预期冲突/设计缺口时，必须按四要素上报（发生了什么与精确证据、为什么出现及是否暴露设计前提盲区、2–3 个选项的含义/优缺点/取舍、结合项目目的的推荐方案与理由）；`detail` 级由 Hub 自动裁决落盘，`direction` 级生成决策卡片呈递用户拍板。
-    - **异构盲审隔离**：PR Gate 传给 Reviewer 的上下文必须与 Worker 的自我背书（“已自检/测试全绿”等话术）隔离，只传客观产物（精确 SHA 完整 `base..head` diff、Ticket 约束、宿主核证事实）；返工提交走与初稿同等严格的独立评审。
-    - **返工熔断回设计层**：同一任务经评审打回返工达到上限（默认 2 轮）仍未通过时，停止继续局部打补丁，强制升级回 Hub 做设计前提复盘并带选项向用户汇报。
+    - **异构盲审隔离**：PR Gate 传给 Reviewer 的上下文必须与 Worker 的自我背书（“已自检/测试全绿”等话术）隔离，只传客观产物（精确 SHA 的 diff、Ticket 约束、宿主核证事实）。
+    - **Independent review of revisions (confirmed 2026-12-13):** The initial blind review covers the full `base..head` diff. A revision may receive independent incremental review only when it is related to the original finding, demonstrably low-risk, and uses the same repository, Ticket, target, baseline, and policy with documented full initial coverage. The reviewer checks cumulative changes and their effects and issues a fresh verdict bound to the exact new SHA. High risk, unrelated or unclear effects, incomplete evidence, or a changed baseline require full review. Never transfer an old approval or permit an editor to approve their own change.
+    - **返工熔断回设计层**：同一任务经评审打回返工达到上限（默认 2 轮）仍未通过时，停止继续局部打补丁，escalate through the accountable Manager and eligible substitutes as specified in decisions 22 and 31–33, then to Hub when needed. Do not open a roundtable automatically.
 16. **GitHub 合并账号与分支保护：默认不设，可按仓库开启**（2026-11-30 用户决定）：
     - **默认（单账号，不设分支保护）**：Polyclave 不要求、也不自动设置 GitHub 分支保护。由一个账号推送、开 PR、以 `COMMENT` 发评审；用户在 Polyclave 中显式批准精确 SHA 后，由同一账号带 `expectedHeadOid` 合并。
     - **可选“受保护分支”模式（按仓库开关）**：
@@ -87,7 +107,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
       - 所有评审 approve；
       - 合并的是评审所见的精确 R1 核验 SHA；
       - 无越界路径；
-      - 该 SHA 上 GitHub 报告的检查全部完成且通过；
+      - CI evidence for the exact candidate SHA satisfies the per-project policy (confirmed 2026-12-13): **A (default)** requires all known required checks to pass and warns about failures or pending results only for checks explicitly known to be optional; **B (optional)** requires all applicable checks to pass. Both read GitHub Check Runs and legacy Commit Statuses. Unknown, unreadable, or incomplete evidence never counts as optional or as a pass; an empty result alone does not prove that no CI applies. Neither policy enables auto-merge or overrides required checks, pause, or human approval.
       - 宿主未暂停。
     - **高风险由宿主按真实 diff 判定，Hub 只能调高、不能调低。** 规则包括：
       - 原有规则：超过 40 个文件、自动化路径、配置与依赖文件、敏感目录名；
@@ -113,7 +133,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
 22. **返工上限 2 轮，超限交给 `manager` 出方案**（2026-12-03 用户决定，具体化第 15 条中的“返工熔断”）：
     - 同一 PR Gate 的返工上限定为 **2 轮**（代码中现为 `MAX_REVISE_ROUNDS = 3`，需改为 2）。返工 2 次后仍不通过，视为设计出现偏差或问题，不再局部打补丁。
     - 第 2 轮返工后仍有问题时，Reviewer 按四要素写出结构化报告（发生了什么与证据、为什么出现及是否暴露设计前提问题、2–3 个选项及取舍、推荐方案），上报给负责该部分设计的 **`manager`**。负责人按第 31 条“设计决定归属”确定，替补按第 32 条；与 Worker 实现中遇到问题的上报走同一套路由（第 33 条）。
-    - `manager` 出修正方案，由宿主派给对应的 Worker 执行；`manager` 认为需要用户决定时，上报主控，由主控通知用户。同一 PR Gate 只给 `manager` 一次修正机会，修正后的评审仍不通过则交主控。
+    - `manager` 出修正方案，由宿主派给对应的 Worker 执行；`manager` 认为需要用户决定时，上报主控，由主控通知用户。The same PR Gate permits at most one Manager-led correction, separate from the two ordinary revision rounds, only within the existing authorization and Ticket budget. Escalate to Hub if no eligible Manager can handle it, the correction cannot be dispatched within those limits, or independent review still fails. Do not auto-extend the budget; consultation exchanges use a separate counter.
     - 角色区分：`manager` 是可直聊的长期顾问会话（权限见第 28 条）；`reviewer` 是 PR Gate 每次临时启动、在一次性 worktree 中盲审精确 SHA 的审查，不是会话。（2026-12-04 修订：原写“只读”，现按第 28 条扩大权限。）
 23. **Run 会话导出到厂商自己的历史目录（PLAN-ISSUES 方案 A）**（2026-12-03 用户决定）：
     - 每个 Run 的会话在去除令牌、把 `cwd` 映射回真实项目路径后，导出到该厂商自己的历史目录，并归到对应的项目下；该项目在厂商目录中不存在时新建。
@@ -224,7 +244,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 主控**不**编辑代码、不在主检出里切换分支、不跑 `gate.sh`、不 push、不盯 CI。派发完就结束回合；结果以宿主通知的形式回来，开启新的一轮。
     - 一个回合结束不代表工作结束：Run 在后台继续，完成时宿主唤醒主控。
 43. **每个 Worker 结果都走 PR gate 流水线**（2026-12-05 用户决定）：
-    - 流程：异构审查 → 修复轮（上限 2 轮，之后升级给主控）→ 宿主 push、开 PR、盯 CI → gate 停在 `awaiting_human_approval`。
+    - 流程：异构审查 → revision (at most two ordinary rounds, then use the Manager escalation path in decision 22)→ 宿主 push、开 PR、盯 CI → gate 停在 `awaiting_human_approval`。
     - 合并审查（Claude）做最后核查：diff、CI、UI 在 1440 与 375 的浏览器检查，然后批准；随后宿主合并、关闭 Ticket、通知主控。
     - push 与合并都由宿主用**自己的凭据**完成；任何 agent 沙箱都不持有 GitHub 凭据。
     - 在流水线稳定运行之前，**永不自动合并**；用户明确切换后才考虑自动合并。
@@ -275,7 +295,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - **不碰用户的东西**：不读写用户仓库、其分支或远端；仓库路径已不存在时也必须能删除（镜像路径用登记时存下的路径计算，不重新规范化）。
     - **按仓库 slug 共享的设置保留**（`repo_scm_settings`、SCM 游标），其他项目与全局表不变。
     - **拒绝条件**：该项目有任何未结束的 Run、正在运行的 Hub turn、未结束的 PR gate，或运行中/等待用户选择的 council 时，拒绝删除并说明原因；先取消或结束再删。
-    - **权限**：只接受本机令牌，配对设备一律拒绝。
+    - **权限演进**：8.3 实现只接受本机令牌。目标按[设备角色](v5/21-tailcat.md)校验，具有同等权限的本人设备可显式确认项目删除。旧设备不自动提权，第 48 条审查者身份仍独立核对。
     - **界面**：设置 → 项目里每个项目有“删除”；确认步骤写出项目名与路径，说明会删除什么、不会碰仓库，需再点一次确认。删除后侧栏与全局 Hub 概览不再出现该项目。
     - **验收（真实路径）**：守护进程测试登记两个项目、各自建记录、删其一，断言被删项目在每张表零行、另一项目各表行数不变、镜像与 worktree 已删、重启后不再有该项目的 worktree 检查日志；浏览器测试在 1440 与 375 覆盖确认流程。落在 Batch 8.3。
 
@@ -708,7 +728,7 @@ CREATE TABLE change_log (
 
 - **模型厂商**：`ModelVendor` 枚举（`openai`、`anthropic`、`google`、`deepseek`、`minimax`、`other`），由宿主内置的“模型 ID → 模型厂商”对照表给出，用户可在设置中为新模型补充映射。判断规则：先查对照表；查不到时按 CLI 工具的默认厂商推断（codex → openai、claude → anthropic、agy 的 Gemini 模型 → google、dsh 按其提供商）；仍无法确定时记为 `other`，且 `other` 与任何厂商都**不算异构**。
 - **异构判断**：`is_heterogeneous(a, b) = a.model_vendor != b.model_vendor && a, b 均不为 other`。Reviewer 选择、manager 排序和替补都只用这一函数。
-- **项目身份**：`project_id` 由宿主计算并持久化，识别依据依次为 git 公共目录的规范化真实路径、规范化远端地址（去凭证、统一 `https`/`ssh` 写法）、根提交哈希。主控会话、manager 会话、设计决定与会话导出都按 `project_id` 归属；`repo_cwd` 保留为当前检出路径。
+- **项目身份**（M01，详见[跨厂商归集](v5/30-project-identity.md)）：`project_id` 由宿主计算并持久化，识别依据依次为 git 公共目录的规范化真实路径、规范化远端地址（去凭证、统一 `https`/`ssh` 写法）、根提交哈希。主控会话、manager 会话、设计决定与会话导出都按 `project_id` 归属；`repo_cwd` 保留为当前检出路径。
 
 #### 4.7.2 数据模型（新增表，均在 `polyclave.sqlite`）
 
@@ -848,7 +868,7 @@ CLI 型 manager 运行在宿主沙箱中：可写范围为其临时目录、隔�
 - **阶段 2：多模型内阁 `council` + 真实 GitHub PR 门禁与 `SCM Observer`**
   - 接入 **Antigravity (`agy`)** 与 **DeepSeek Harness (`dsh`)** 适配器。
   - 实现 `council` 原子宏流程：主控发起方案讨论 → 各家 `manager` 并行独立输出结构化 `Proposal` → 代码剥离厂商标识呈递“方案甲/乙/丙” → `direction` 级交用户拍板、`detail` 级结合偏好决策。
-  - 实现 `pr_gate` 与后台 `SCM Observer`：三层 `touched_paths` 范围契约校验；强制异构模型 Reviewer 在一次性 Worktree 中盲审确切 `head_sha` 的完整 `base..head` diff（隔离编写者 Worker 原生线程与其自检背书）；Bot 账号与 Reviewer 账号物理隔离、将本地镜像通过 R1 的精确 `result_sha` 推送到入库 `origin` 快照、Reviewer 通过后进入 `awaiting_human_approval` 等待用户批准确切 SHA 再开 auto-merge；返工达上限（2 轮）自动熔断回 Hub 重审设计前提；PR/CI 失败或评论变更实时作为 `source='host'` 事件推回主控收件箱。
+  - 实现 `pr_gate` 与后台 `SCM Observer`：三层 `touched_paths` 范围契约校验；强制异构模型 Reviewer 在一次性 Worktree 中blind review of the exact `head_sha` (full `base..head` initially; a revision may use the independent incremental path in decision 15; isolate the author's native Worker thread and self-assessment)；Bot 账号与 Reviewer 账号物理隔离、将本地镜像通过 R1 的精确 `result_sha` 推送到入库 `origin` 快照、Reviewer 通过后进入 `awaiting_human_approval` 等待用户批准确切 SHA 再开 auto-merge；after two ordinary revisions, stop patching and escalate per decisions 22 and 31–33；PR/CI 失败或评论变更实时作为 `source='host'` 事件推回主控收件箱。
 - **阶段 3：Tauri v2 移动双端（iOS / Android）、`google/agentmesh` 跨设备联邦与纯私有通知配对**
   - 编译打包 iOS 与 Android Tauri v2 客户端，适配真机 375px 触控交互。
   - 引入 **`google/agentmesh`（Apache-2.0，`polyclave-mesh`）**：支持基于 `agentmesh-one` / `agentmesh-node` 的全自托管跨设备零信任组网（与 Tailscale 并行或替代），实现跨机客户端访问与主控对远端 Windows/Linux 设备 Worker/MCP 的联邦调度，并以 `deny-by-default` 策略及可衰减 Biscuit Token 锁死跨机工具调用权限（R1 核证与主账本仍由主控 `polyclaved` 独占）。

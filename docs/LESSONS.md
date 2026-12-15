@@ -1,5 +1,7 @@
 # Polyclave 多 Agent 协作与工程经验库（Lessons Learned）
 
+按角色快速查阅[主控、Manager、Worker 和 Reviewer 的短清单](lessons/README.md)。以下是历史复盘。当前任务以 [NEXT.md](../NEXT.md) 为准。
+
 > 本文档专门沉淀 Polyclave 开发过程中“人工中枢 + 审查 Agent + 分支执行 Agent”协作的实战经验，以及可直接反哺 Polyclave 产品设计的洞察（对应未来 `polyclave.sqlite` `memory_items` 中的 `pitfall` / `decision` 种子数据）。
 > - 硬性站立规则见 `AGENTS.md`
 > - 逐轮交付流水与验收结论见 `HANDOFF.md`

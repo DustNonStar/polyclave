@@ -1498,3 +1498,7 @@ Verdict: merged into `main` by fast-forward at `1ee14dc` (4 lead commits `c2fb52
 - **Review:** `r246e47d7` (`claude` / `claude-sonnet-5-5` / `medium`, `review_only: true`, `valid_review: true`) `VERDICT: APPROVE WITH NITS` — single correctness finding (`polyclave.rb` `test do` running bare `polyclaved --help`) fixed in `530bda3`.
 - **CI (`1ee14dc`):** native macOS and Windows `check` (`48241790529`) both green; `privacy-scan` (`48241790726`) green.
 - **Milestone:** all 8.x jobs (`8.3 project-delete` + `8.4a/b/c cli-edition`) are now merged into `main`. **STOP** for the user's pre-Batch-9 full audit (`docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md`); do not write a Batch 9 work list until the user says to continue.
+
+## 2026-12-14 · Pre-Batch-9 documentation handoff
+
+The [audit closeout](docs/superpowers/audits/batch8-9/closeout.md) supersedes the earlier pending-audit notice. Use the [design chapters](docs/superpowers/specs/v5/README.md) and [tracking index](docs/superpowers/plans/v5/README.md). Baseline 1a78d7f. The next planned capability is MiniMax Code discovery, followed by the historical C1 evaluation before a Manager appointment. Cross-agent identity is now in M01. No product code, model evaluation, role change, new Run, release or merge is part of this update. [NEXT.md](NEXT.md) retains the implementation hold.

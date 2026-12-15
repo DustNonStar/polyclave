@@ -18,16 +18,20 @@ The project owner first: a developer who hands coding work to several vendors' a
 
 Polyclave runs coding agents from several vendors (Codex, Claude Code, Antigravity, DeepSeek Harness) under a local daemon. A Hub session plans the work and dispatches Worker Runs within a Ticket's budget. The page is where the user talks to the Hub, advisers and Workers, watches what agents do, and decides on anything the host could not settle by itself. Success means the user always knows what each agent is doing, what finished, and what is waiting on them.
 
+## Development scope
+
+The [v5 design](docs/superpowers/specs/v5/README.md) describes the target. The existing UI remains a temporary operating surface until the selected functionality is complete. Preserve current acceptance checks. The [roadmap](docs/superpowers/plans/v5/58-roadmap.md) separates model discovery, project identity and permission to read external histories.
+
 ## Positioning
 
-Polyclave checks delivery itself instead of taking an agent's report of completion. A Run is `done` only when the agent's signed receipt (one `submit_result` under that turn's one-time MCP token) names a SHA, the Attempt branch tip in the host's own bare mirror equals that SHA, the Run base is its ancestor, and every commit in the range carries a `Run-Id: <runId>` trailer. The PR gate reviews and pushes only that exact R1-verified SHA, and turns on GitHub auto-merge with `expectedHeadOid` set to it, so the approval does not carry over to a branch that has moved. This is what Polyclave checks; it makes no claim about how other tools work.
+For verified code delivery, the host checks the one-time receipt, exact mirror tip, base ancestry and Run attribution. Track human acceptance, technical verification, review, approval and actual integration separately. A result branch can be ready before the target branch changes. Repository settings determine which approvals are needed. Enabling automatic merge remains a separate decision. See [delivery policy](docs/superpowers/specs/v5/08-merge.md).
 
 ## Operating Context
 
 - The daemon runs on the user's Mac or Windows machine. The page is on `127.0.0.1`; a phone reaches it over Tailscale after pairing.
 - Sessions, Runs, Attempts, turns and messages come from the daemon's SQLite store, with live updates over SSE (`Last-Event-ID` resume).
-- Session roles: `hub` (the manager), `manager` (resident advisers), `worker` (one Run). Hub and managers only read repositories; all writes happen in a Worker's Attempt worktree.
-- Run statuses the user must tell apart at a glance: `pending`, `running`, `done` ("delivered (verified)"), `interrupted`, `failed`, `needs_review`.
+- The Hub coordinates work. Managers advise within their assigned scope. Workers implement changes in isolated Attempts. Independent reviewers assess the candidate. The planned [Fast Track](docs/superpowers/specs/v5/06-fast-track.md) grants a temporary, scoped editing path with targeted tests.
+- Keep execution status separate from verification in all views. The planned `manually_accepted` outcome must remain distinct from verified delivery. [Acceptance criteria](docs/superpowers/specs/v5/18-acceptance.md)
 - Attempt isolation (v5 §4.3) replaces v4's whole-session freeze. A cancel or crash holds only the affected Run. When the host cannot prove an old Worker has stopped writing (macOS, after the Worker started), that Attempt is marked `cancelled` or `superseded`, and the next try opens Attempt `n+1` from a clean checkout of the Run base. Stopping a Hub or manager turn holds nothing.
 - User decisions happen on the page: accept a `needs_review` Run with the SHA they saw, fail it, or allow a retry; cancel a turn; retry an interrupted Run; confirm a memory before it becomes `verified`; approve or revoke a paired device.
 

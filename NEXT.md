@@ -1,4 +1,4 @@
-# STOP — Pre-Batch-9 Full Audit
+# Documentation baseline updated · development on hold
 
 **Current state (2026-12-09):** All 8.x jobs through 8.4 (`cli-edition`) are merged into `main`:
 - 8.2: `hub-chat-fixes` (`91dae1b`), `hub-chat-layout` (`708fefc`)
@@ -7,11 +7,13 @@
 - 8.4b: `cli-onboarding-tools` (`b03f28c`)
 - 8.4c: `cli-setup-and-package` (`1ee14dc`, spec-46 clean-`HOME` packaged acceptance passed on macOS and Windows CI)
 
-## Do
+## Current handoff · 2026-12-14
 
-**STOP here.** Wait for the user's full pre-Batch-9 project audit (`docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md`).
-- Do **not** write a Batch 9 work list or dispatch new code Runs until the user completes the audit and says when to continue.
-- Planned after the audit (per handover): C1 eval first, then add MiniMax M4 (API) as a manager, then Batch 9.
+The [audit review](docs/superpowers/audits/batch8-9/closeout.md) and [design update](docs/superpowers/specs/v5/README.md) are complete. The product baseline remains 8.4c. No implementation or model evaluation has been authorized by this documentation update.
+
+**Hold code dispatch and Batch 9 work lists until the user starts development.** The next priority is [MiniMax Code](docs/superpowers/specs/v5/31-minimax.md). Verify the local entry point, actual model, account and billing path before using it. Run the [historical C1 evaluation](docs/superpowers/evals/2026-12-08-c1-cleanup-bug.md) without hints before a Manager appointment. Retain existing roles while the result is unknown.
+
+Use the [module dependencies](docs/superpowers/plans/v5/58-roadmap.md) and [tracking keys](docs/superpowers/plans/v5/57-tracks.csv). M01 includes stable cross-agent project identity. M10 imports authorized history. Export remains optional. No UI overhaul or automatic merge is enabled here.
 
 ## Models
 

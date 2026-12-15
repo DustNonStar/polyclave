@@ -28,6 +28,14 @@ Polyclave acts as an external control and verification layer over your machine, 
 
 > This is **v5** (Rust daemon `polyclaved` + Tauri v2 desktop shell + TypeScript UI). The Node v4 prototype was removed in `01c8645`; see [the v5 design spec](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md).
 
+## Development status
+
+The project has merged 8.4c and completed its audit and design review. The next priority is to verify [MiniMax Code](docs/superpowers/specs/v5/31-minimax.md) before assigning roles. [Cross-agent project matching](docs/superpowers/specs/v5/30-project-identity.md), authorized history aggregation and Tailcat-first connections remain planned. For current setup, see the [CLI quick start](docs/CLI-QUICK-START.md).
+
+Human acceptance does not establish host verification, approval to merge or integration into the target branch. The [acceptance design](docs/superpowers/specs/v5/18-acceptance.md) describes the planned separate outcome and follow-up actions.
+
+[Design chapters](docs/superpowers/specs/v5/README.md) · [Roadmap](docs/superpowers/plans/v5/58-roadmap.md) · [Audit and tracking](docs/superpowers/plans/v5/README.md)
+
 ## Core Capabilities
 
 - **Not an IDE — plugs into your existing setup:** No built-in code editor, terminal emulator, or browser. It drives the vendor CLIs and APIs you already use without replacing your local workflow.
@@ -254,7 +262,7 @@ npm run typecheck && npm run build && POLYCLAVE_BROWSER_CHANNEL=chrome npm run t
 |---|---|
 | v5 Design Spec | [2026-11-26-polyclave-v5-rust-design.md](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md) |
 | Work Plans | [phase1a](docs/superpowers/plans/2026-11-26-polyclave-v5-phase1a.md) · [phase1b](docs/superpowers/plans/2026-11-26-polyclave-v5-phase1b.md) · [stage2](docs/superpowers/plans/2026-11-27-polyclave-v5-stage2.md) · [stage3](docs/superpowers/plans/2026-11-27-polyclave-v5-stage3.md) |
-| Collaboration & Handoff | [AGENTS.md](AGENTS.md) · [REVIEWER.md](REVIEWER.md) · [HANDOFF.md](HANDOFF.md) · [PLAN-ISSUES.md](PLAN-ISSUES.md) |
+| Collaboration & Handoff | [AGENTS.md](AGENTS.md) · [Design and review tradeoffs](scripts/lead/README.md#design-and-review-tradeoffs) · [REVIEWER.md](REVIEWER.md) · [HANDOFF.md](HANDOFF.md) · [PLAN-ISSUES.md](PLAN-ISSUES.md) |
 | Product, Design & Lessons | [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md) · [docs/LESSONS.md](docs/LESSONS.md) |
 
 ## License

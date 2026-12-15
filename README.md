@@ -28,6 +28,14 @@ Polyclave 作为外部控制与核证层，接入你现有的电脑、编辑器�
 
 > 当前为 **v5** 版本（Rust 守护进程 `polyclaved` + Tauri v2 桌面壳 + TypeScript 页面）。Node v4 原型已于 `01c8645` 移除，核心设计见 [v5 设计规范](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md)。
 
+## 开发状态
+
+已合入 8.4c，阶段审查与设计同步完成。下一阶段先验证 [MiniMax Code 接入](docs/superpowers/specs/v5/31-minimax.md)，再按角色开放实际通过验收的能力。[同目录项目自动归集](docs/superpowers/specs/v5/30-project-identity.md)、跨厂商历史汇总和 Tailcat 优先连接仍在规划中。当前配置方法见 [CLI 快速开始](docs/CLI-QUICK-START.md)。
+
+查看任务时请区分人工接受、宿主验证、批准合并与目标分支已更新。人工接受本身不能证明另外三项。新设计的独立终态与三种后续操作见[人工接受规范](docs/superpowers/specs/v5/18-acceptance.md)。
+
+[设计分篇](docs/superpowers/specs/v5/README.md) · [开发路线](docs/superpowers/plans/v5/58-roadmap.md) · [审查结论与追踪](docs/superpowers/plans/v5/README.md)
+
 ## 核心能力
 
 - **不是 IDE，无缝接入现有工作流**：没有内置编辑器、终端或浏览器，不抢占日常开发习惯；同时驱动你已登录的多家 CLI 与 API。
@@ -254,7 +262,7 @@ npm run typecheck && npm run build && POLYCLAVE_BROWSER_CHANNEL=chrome npm run t
 |---|---|
 | v5 设计规范 | [2026-11-26-polyclave-v5-rust-design.md](docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md) |
 | 工作清单 | [phase1a](docs/superpowers/plans/2026-11-26-polyclave-v5-phase1a.md) · [phase1b](docs/superpowers/plans/2026-11-26-polyclave-v5-phase1b.md) · [stage2](docs/superpowers/plans/2026-11-27-polyclave-v5-stage2.md) · [stage3](docs/superpowers/plans/2026-11-27-polyclave-v5-stage3.md) |
-| 协作与交接 | [AGENTS.md](AGENTS.md) · [REVIEWER.md](REVIEWER.md) · [HANDOFF.md](HANDOFF.md) · [PLAN-ISSUES.md](PLAN-ISSUES.md) |
+| 协作与交接 | [AGENTS.md](AGENTS.md) · [设计与审查取舍](scripts/lead/README.md#design-and-review-tradeoffs) · [REVIEWER.md](REVIEWER.md) · [HANDOFF.md](HANDOFF.md) · [PLAN-ISSUES.md](PLAN-ISSUES.md) |
 | 产品、设计与经验 | [PRODUCT.md](PRODUCT.md) · [DESIGN.md](DESIGN.md) · [docs/LESSONS.md](docs/LESSONS.md) |
 
 ## 开源协议

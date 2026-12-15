@@ -1,11 +1,15 @@
 # Polyclave v5 — roadmap after batch 7 (2026-12-04)
 
+**2026-12-14 update.** The [module roadmap](v5/58-roadmap.md) and [dependency table](v5/58-modules.csv) govern sequencing after 8.4c. The batch numbers below preserve the original scope and acceptance examples. Read the [design amendments](../specs/2026-11-26-polyclave-v5-rust-design.md) before deriving work lists. [NEXT.md](../../../NEXT.md) controls the start of implementation.
+
+MiniMax Code capability discovery precedes the historical C1 blind evaluation and any Manager appointment. M01 brings project identity forward from 13.1. M10 groups authorized histories. M15 handles optional export and retrieval. Existing role guidance now lives in [role notes](../../lessons/README.md). The separate Mesh work remains conditional. No runtime hook or new model call follows from these documentation changes.
+
 - **Source:** the 2026-12-03/04 design-versus-code audit and design sessions with the user; spec decisions 21–40 and section 4.7 (`docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md`); open items in `PLAN-ISSUES.md`.
 - **User's ordering rule (decision 26):** functions first. The UI pass, Windows and Linux checks, the native phone apps and the README contributors section come last.
 - **The product goal behind batches 8–12 (decisions 27–35):** pin the design down at the start of a project, with one Hub, one deep-research `manager` per model vendor and signed reports, so that implementation needs as little rework as possible and nothing is built that the user did not want. Problems during implementation go to the manager that proposed that part of the design.
 - **Each batch** gets its own detailed work list under `docs/superpowers/plans/` when it starts. Batch 8 is written out now (`2026-12-04-polyclave-v5-batch8.md`). Later batches are scoped here with enough detail to write their lists from.
 
-## Order
+## Original batch order and revised entry conditions
 
 | Batch | Theme | Spec | Entry condition |
 |---|---|---|---|
@@ -19,14 +23,14 @@
 | 8.2 | Hub chat layout: the middle column is the conversation only, Runs become inline tags that open in the right panel, host notices collapse; hide-switch, hidden-session polling and cross-session "thinking" bugs | new decision | gate pipeline merged |
 | 8.3 | Project delete: remove every Polyclave record of one project from Settings, in one transaction, refusing while work is live | new decision | hub chat layout merged |
 | 8.4 | CLI edition: two editions on one daemon — one-step install, daemon lifecycle, first run and attention without a window | 46 | project delete merged (2–3 jobs, split as written when it comes up) |
-| 9 | Manager foundation: one manager per model vendor, model floors, wider permissions, deep-research runtime; Hub and manager context compaction, notebook and Hub model fallback | 27, 28, 39, 40 | **every 8.x row through 8.4 (cli-edition) merged, then STOP**: the user runs a full project audit (agenda: `2026-12-08-pre-batch9-audit-agenda.md`) and says when to continue. Do not write the Batch 9 work list or dispatch anything for it before that |
+| 9 | Manager foundation, model floors, notebook, compaction and fallback | 27, 28, 39, 40 | 8.4c and audit complete. Follow NEXT.md and M09 before implementation |
 | 10 | Design phase: research tasks, signed reports, Hub integration, design decisions with owners | 29, 30, 31 | batch 9 merged |
 | 11 | Problem routing: owners, priority list, quota fallback, two-stage consultation, manager↔Worker messages | 22, 32, 33, 34 | batch 10 merged |
 | 12 | Milestone audits | 35 | batch 10 merged (may run beside 11) |
-| 13 | Project identity across agents, then Run sessions exported into the vendors' own history | 37, 23 | batch 8 merged; spike 13.0 answered |
+| 13 | Project identity in M01, authorized history in M10, optional export in M15 | 37, 23 | Verify each vendor format before export |
 | 14 | Real embedding model for memory | 25 | the user has picked the model |
-| 15 | Role lessons: one short lessons document per role, wired into what each role reads | 47 | every job queued before it merged, batch 9 included |
-| 15 | Mesh against `google/agentmesh`, and a two-daemon test | 10, 13, 26 | batch 8 merged |
+| Role notes (formerly also labelled 15) | Short guidance for each role | 47 | Documents available. Runtime preamble integration still pending |
+| 15 | Optional Mesh and a two-daemon test | 10, 13, 26 | M16 after the end-to-end milestone and an explicit scope decision |
 | 16 | Lead work inside Polyclave: Worker gates, `allowed_paths`, Task splitting | PLAN-ISSUES detail items | the user's own lead-job decision is settled |
 | 17 | Non-code tasks | 24 | the user approves a short design note first |
 | last | UI pass (usage page, design-phase screens), Windows checks and the Windows Claude Worker, Linux host, native phone apps, README contributors, agent and API expansion (MiniMax) | 26, 38, 39 | all functional batches merged |
@@ -116,7 +120,7 @@ First use: the three hidden hand-check projects under `/private/tmp/polyclave-hc
 3. When a milestone's Tickets are all `done`, an enabled audit sends every participating manager the current approved decision version and the implementation summary (merged gates, diffs, open issues); each submits an `audit` document; the Hub summarizes and discusses with the user. A direction change produces a new decision version.
 4. **Tests to pin:** an audit compares against the latest approved version, not the first; a disabled audit never runs; turning a switch off mid-run stops before the next manager starts.
 
-## Batch 13 — project identity, then vendor history export (decisions 37, 23)
+## Batch 13 — identity moved to M01, export remains optional (decisions 37, 23)
 
 - **13.1 Project identity:** compute and store `project_id` (git common dir real path → normalized remote → root commit hash). Hub, managers, decisions and exports key on it. Test: two worktrees of one repository and a moved clone resolve to one project.
 - **13.0 spike (before 13.2):** in a scratch copy of each vendor home, never the user's real one, check whether a session file placed in Codex `archived_sessions/` with the real `cwd` appears in the Codex app's archive under that project without writing `state_5.sqlite` or `session_index.jsonl`; which rollout fields must change; the same for Claude `~/.claude/projects/<encoded path>/`, agy and dsh. Write the answers into `PLAN-ISSUES.md`; an app that needs its index written is a `direction` question for the user.
