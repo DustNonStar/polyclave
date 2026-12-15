@@ -3084,86 +3084,20 @@ async fn mcode_dispatch_call(
     serde_json::from_slice(&bytes).unwrap()
 }
 
-#[tokio::test]
-async fn mcode_non_review_dispatch_is_refused_and_creates_no_run() {
-    let (_dir, hub, repo_str, worker_server) = worker_hub().await;
-    hub.set_test_provider(Arc::new(StaticHubProvider));
+struct PassThroughMcodeIsolation;
 
-    let msg = hub
-        .store
-        .hub_enqueue(
-            "hub",
-            "mcode-refuse-1",
-            "dispatch mcode without review_only",
-        )
-        .unwrap();
-    let ticket = hub
-        .store
-        .hub_ticket(
-            "hub",
-            msg.id,
-            "Refuse non-review mcode",
-            json!({
-                "goal": "check refusal", "allowed_paths": ["README.md"],
-                "forbidden_actions": ["no edits"], "acceptance_criteria": ["refused before Run row"]
-            }),
-            4,
-        )
-        .unwrap();
-    let claim = hub
-        .store
-        .hub_claim("hub", "fixture-host", &hub.boot)
-        .unwrap()
-        .unwrap();
-    hub.store.hub_authorize(claim.id, None).unwrap();
-
-    let body = mcode_dispatch_call(
-        &hub,
-        claim.turn_credential(),
-        &ticket.id,
-        "req-mcode-non-review",
-        &repo_str,
-        "try worker",
-        false,
-    )
-    .await;
-    assert_eq!(body["result"]["isError"], true, "{body}");
-
-    let run_count: i64 = hub
-        .store
-        .read(|db| Ok(db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?))
-        .unwrap();
-    assert_eq!(run_count, 0);
-
-    worker_server.abort();
-    hub.close().await;
+impl polyclave_adapters::WorkerIsolation for PassThroughMcodeIsolation {
+    fn verified_command(
+        &self,
+        worker: &std::path::Path,
+        args: &[std::ffi::OsString],
+        _roots: &[PathBuf],
+    ) -> Result<(PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error> {
+        Ok((worker.to_path_buf(), args.to_vec()))
+    }
 }
 
-#[tokio::test]
-async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdict() {
-    use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
-    use std::ffi::OsString;
-    use std::os::unix::fs::PermissionsExt;
-
-    struct PassThroughIsolation;
-    impl WorkerIsolation for PassThroughIsolation {
-        fn verified_command(
-            &self,
-            worker: &std::path::Path,
-            args: &[OsString],
-            _roots: &[PathBuf],
-        ) -> Result<(PathBuf, Vec<OsString>), polyclave_adapters::Error> {
-            Ok((worker.to_path_buf(), args.to_vec()))
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    // Sign in isolated mcode_data_dir.
-    let data_dir = mcode_data_dir(dir.path()).unwrap();
-    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
-    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
-
-    // Build polyclaved so the real ACP bridge drives the fake mcode.
+fn build_polyclaved_bin() -> PathBuf {
     let output = std::process::Command::new(env!("CARGO"))
         .args([
             "build",
@@ -3182,7 +3116,7 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let supervisor = String::from_utf8(output.stdout)
+    String::from_utf8(output.stdout)
         .unwrap()
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -3191,7 +3125,226 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
                 .then(|| v["executable"].as_str().map(PathBuf::from))
                 .flatten()
         })
+        .unwrap()
+}
+
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[tokio::test]
+async fn mcode_non_review_dispatch_runs_worker_and_lands_result_commit() {
+    use polyclave_adapters::mcode_data_dir;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = mcode_data_dir(dir.path()).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    let supervisor = build_polyclaved_bin();
+    let runtime_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/polyclave-adapters/tests/fixtures/mcode/mcode-acp-runtime.py")
+        .canonicalize()
         .unwrap();
+    let helper_pid_file = dir.path().join("mcode-worker-helper.pid");
+    let mcode_wrapper = dir.path().join("mcode");
+    std::fs::write(
+        &mcode_wrapper,
+        format!(
+            "#!/bin/sh\nexport FAKE_MCODE_MODE=worker\nexport FAKE_MCODE_HELPER_PID={pid}\nexec {rt} \"$@\"\n",
+            pid = sh_single_quote(helper_pid_file.to_str().unwrap()),
+            rt = sh_single_quote(runtime_script.to_str().unwrap()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mcode_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (_dir, hub, repo_str, worker_server) = worker_hub_in(
+        dir,
+        supervisor,
+        Some(mcode_wrapper),
+        Some(Arc::new(PassThroughMcodeIsolation)),
+    )
+    .await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
+
+    let msg = hub
+        .store
+        .hub_enqueue(
+            "hub",
+            "mcode-worker-1",
+            "dispatch mcode worker without review_only",
+        )
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "mcode worker run",
+            json!({
+                "goal": "edit README.md", "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits outside README.md"], "acceptance_criteria": ["result commit holds edit"]
+            }),
+            4,
+        )
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+
+    let dispatch_json = mcode_dispatch_call(
+        &hub,
+        claim.turn_credential(),
+        &ticket.id,
+        "req-mcode-non-review",
+        &repo_str,
+        "Edit README.md.",
+        false,
+    )
+    .await;
+    assert_eq!(dispatch_json["result"]["isError"], false, "{dispatch_json}");
+    let dispatched: Value = serde_json::from_str(
+        dispatch_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let run_id = dispatched["id"].as_str().unwrap().to_owned();
+
+    let runner = hub.runner.clone();
+    let idle = tokio::time::timeout(
+        std::time::Duration::from_secs(35),
+        tokio::task::spawn_blocking(move || runner.wait_idle(std::time::Duration::from_secs(30))),
+    )
+    .await
+    .map(|res| res.unwrap())
+    .unwrap_or(false);
+    if !idle {
+        worker_server.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
+        panic!("mcode worker run {run_id} did not become idle within 30s");
+    }
+
+    let get_req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {}", claim.turn_credential()))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_run", "arguments": { "run_id": run_id }}}).to_string()))
+        .unwrap();
+    let get_res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Router::new()
+            .route("/mcp", axum::routing::post(super::http::mcp))
+            .with_state(hub.clone())
+            .oneshot(get_req),
+    )
+    .await
+    .expect("get_run timed out")
+    .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let get_bytes = get_res.into_body().collect().await.unwrap().to_bytes();
+    let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+    let run_view: Value =
+        serde_json::from_str(get_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(run_view["status"], "done", "{run_view}");
+    assert_eq!(run_view["review_only"], false, "{run_view}");
+    let result_sha = run_view["result_sha"]
+        .as_str()
+        .expect("result_sha should be set for mcode worker run");
+
+    let mirror_remote: String = hub
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT mirror_remote FROM runs WHERE id=?1",
+                [&run_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let mirror = PathBuf::from(&mirror_remote);
+    let diff_out = std::process::Command::new("git")
+        .args([
+            "-C",
+            mirror.to_str().unwrap(),
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            result_sha,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        diff_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&diff_out.stdout).trim(),
+        "README.md"
+    );
+
+    let show_out = std::process::Command::new("git")
+        .args([
+            "-C",
+            mirror.to_str().unwrap(),
+            "show",
+            &format!("{result_sha}:README.md"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        show_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&show_out.stdout),
+        "mcode worker edit\n"
+    );
+
+    let helper_pid = std::fs::read_to_string(&helper_pid_file)
+        .expect("helper pid file should exist")
+        .trim()
+        .to_owned();
+    let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &helper_pid])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < reap_deadline,
+            "mcode worker helper child {helper_pid} was not reaped within 5s"
+        );
+        std::thread::yield_now();
+    }
+
+    worker_server.abort();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
+}
+
+#[tokio::test]
+async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdict() {
+    use polyclave_adapters::mcode_data_dir;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Sign in isolated mcode_data_dir.
+    let data_dir = mcode_data_dir(dir.path()).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    // Build polyclaved so the real ACP bridge drives the fake mcode.
+    let supervisor = build_polyclaved_bin();
 
     // Wrap Task 1's fake mcode so it submits a valid review verdict over the injected host MCP server.
     let task1_fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3269,7 +3422,7 @@ finally:
         dir,
         supervisor,
         Some(mcode_wrapper),
-        Some(Arc::new(PassThroughIsolation)),
+        Some(Arc::new(PassThroughMcodeIsolation)),
     )
     .await;
     hub.set_test_provider(Arc::new(StaticHubProvider));

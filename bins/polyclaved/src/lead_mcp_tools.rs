@@ -664,16 +664,11 @@ fn tool_dispatch_run(
     if let Some(effort) = optional_enum(args, "reasoning_effort", ALLOWED_EFFORTS)? {
         body["reasoning_effort"] = json!(effort);
     }
-    let mut review_only = false;
     if let Some(v) = args.get("review_only") {
         let b = v
             .as_bool()
             .ok_or_else(|| "review_only must be a boolean".to_owned())?;
-        review_only = b;
         body["review_only"] = json!(b);
-    }
-    if vendor == "mcode" && !review_only {
-        return Err("mcode is only allowed with review_only: true".to_owned());
     }
     daemon_request_with_cancel(
         config.port,

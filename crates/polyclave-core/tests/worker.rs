@@ -1792,3 +1792,87 @@ print(json.dumps({"type": "final", "sessionId": "dsh-scratch-1", "reason": {"kin
         "normal turn end left turn scratch/config files behind: {leftovers:?}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcode_non_review_run_uses_worker_policy_and_review_only_uses_reviewer_policy() {
+    use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RecordingIsolation(Arc<Mutex<Vec<Vec<String>>>>);
+    impl WorkerIsolation for RecordingIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[OsString],
+            _roots: &[std::path::PathBuf],
+        ) -> std::result::Result<(std::path::PathBuf, Vec<OsString>), polyclave_adapters::Error>
+        {
+            self.0.lock().unwrap().push(
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+            );
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let mut f = fixture().await;
+    let data_dir = mcode_data_dir(&f._temp.path().join("state")).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    let fake_mcode = f._temp.path().join("fake-mcode");
+    std::fs::write(&fake_mcode, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_mcode, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    f.runner = f
+        .runner
+        .clone()
+        .with_mcode(fake_mcode)
+        .with_isolation(Some(Arc::new(RecordingIsolation(recorded.clone()))));
+
+    // 1. Non-review mcode Run is accepted and launches mcode_acp_worker.
+    let mut worker_req = f.request.clone();
+    worker_req.request_id = "mcode-worker-policy".into();
+    worker_req.vendor = polyclave_proto::Vendor::Mcode;
+    worker_req.review_only = false;
+    let (worker_run, _) = f.manager.accept(worker_req).unwrap();
+    let job = f
+        .runner
+        .schedule(&worker_run.id, TurnMode::Start, "edit file".into())
+        .unwrap();
+    let _ = finished(job).await;
+
+    // 2. Review-only mcode Run is accepted and launches mcode_acp_reviewer.
+    let mut review_req = f.request.clone();
+    review_req.request_id = "mcode-reviewer-policy".into();
+    review_req.vendor = polyclave_proto::Vendor::Mcode;
+    review_req.review_only = true;
+    let (review_run, _) = f.manager.accept(review_req).unwrap();
+    let job = f
+        .runner
+        .schedule(&review_run.id, TurnMode::Start, "Review only: check".into())
+        .unwrap();
+    let _ = finished(job).await;
+
+    let calls = recorded.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        6,
+        "expected 3 worker + 3 reviewer invocations: {calls:?}"
+    );
+    let policy_of = |args: &[String]| -> String {
+        let pos = args
+            .iter()
+            .position(|a| a == "--permission-policy")
+            .expect("missing --permission-policy");
+        args[pos + 1].clone()
+    };
+    assert!(calls[..3].iter().all(|a| policy_of(a) == "worker"));
+    assert!(calls[0].iter().any(|a| a == "--add-dir"));
+    assert!(calls[3..].iter().all(|a| policy_of(a) == "reviewer"));
+    assert!(!calls[3].iter().any(|a| a == "--add-dir"));
+}

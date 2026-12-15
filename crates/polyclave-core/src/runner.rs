@@ -1,7 +1,7 @@
 use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
 use polyclave_adapters::{
-    agy_acp_worker, claude_worker, codex_worker, dsh_worker, mcode_acp_reviewer, parse_agy,
-    parse_claude, parse_codex, parse_dsh, tmp_config_path, tmp_dsh_patch_path,
+    agy_acp_worker, claude_worker, codex_worker, dsh_worker, mcode_acp_reviewer, mcode_acp_worker,
+    parse_agy, parse_claude, parse_codex, parse_dsh, tmp_config_path, tmp_dsh_patch_path,
     tmp_worker_scratch_dir, vendor_capabilities, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{
@@ -883,10 +883,11 @@ impl TurnRunner {
             Vendor::Agy => agy_acp_worker(&ctx, &self.supervisor, isolation),
             Vendor::Dsh => dsh_worker(&ctx, isolation),
             Vendor::Mcode => {
-                if !work.review_only {
-                    return Err(polyclave_adapters::Error::Invalid);
+                if work.review_only {
+                    mcode_acp_reviewer(&ctx, &self.supervisor, isolation)
+                } else {
+                    mcode_acp_worker(&ctx, &self.supervisor, isolation)
                 }
-                mcode_acp_reviewer(&ctx, &self.supervisor, isolation)
             }
         }
     }

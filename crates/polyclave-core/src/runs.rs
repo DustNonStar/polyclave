@@ -659,11 +659,6 @@ impl RunManager {
         {
             return Err(Error::Invalid("missing or oversized admission fields"));
         }
-        if request.vendor == Vendor::Mcode && !request.review_only {
-            return Err(Error::Refused(
-                "mcode is only allowed for review_only Runs".into(),
-            ));
-        }
         let review_only = request.review_only;
         let existing = self.store.read(|db| {
             Ok(db

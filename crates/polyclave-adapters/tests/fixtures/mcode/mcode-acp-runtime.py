@@ -6,9 +6,12 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 LOG_PATH = os.environ.get("FAKE_MCODE_LOG")
 MODE = os.environ.get("FAKE_MCODE_MODE", "normal")
+EDIT_FILE = os.environ.get("FAKE_MCODE_EDIT_FILE", "README.md")
+EDIT_CONTENT = os.environ.get("FAKE_MCODE_EDIT_CONTENT", "mcode worker edit\n")
 PARENT_PID_FILE = os.environ.get("FAKE_MCODE_PARENT_PID")
 HELPER_PID_FILE = os.environ.get("FAKE_MCODE_HELPER_PID")
 
@@ -80,6 +83,32 @@ log_record(
 )
 
 prompt_id = None
+mcp_server = None
+run_id = None
+attempt_branch = None
+
+
+def mcp_call(name, arguments):
+    if not mcp_server:
+        raise RuntimeError("missing mcpServers[0] in session/new")
+    headers = {h["name"]: h["value"] for h in mcp_server.get("headers", [])}
+    headers["Content-Type"] = "application/json"
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }
+    ).encode()
+    req = urllib.request.Request(mcp_server["url"], data=payload, headers=headers)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        res = json.loads(resp.read().decode())
+    if res.get("error") is not None or res.get("result", {}).get("isError"):
+        raise RuntimeError(f"{name} rejected: {res}")
+    return res["result"]
+
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -90,6 +119,9 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
     elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        if servers:
+            mcp_server = servers[0]
         send(
             {
                 "jsonrpc": "2.0",
@@ -112,6 +144,12 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
     elif method == "session/prompt":
         prompt_id = msg["id"]
+        for blk in msg.get("params", {}).get("prompt", []):
+            for row in blk.get("text", "").splitlines():
+                if row.startswith("Run: "):
+                    run_id = row[5:].strip()
+                elif row.startswith("Attempt branch: "):
+                    attempt_branch = row[16:].strip()
         if MODE == "stall":
             threading.Event().wait()
         else:
@@ -166,6 +204,46 @@ for line in sys.stdin:
             }
         )
     elif msg.get("id") == 902:
+        if MODE == "worker":
+            outcome = msg.get("result", {}).get("outcome", {})
+            if outcome.get("optionId") != "allow-write":
+                sys.stderr.write(f"expected allow-write under Worker policy, got: {msg}\n")
+                sys.exit(1)
+            if not run_id or not attempt_branch:
+                sys.stderr.write(f"missing run_id/branch: {run_id} {attempt_branch}\n")
+                sys.exit(1)
+            try:
+                with open(EDIT_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(EDIT_CONTENT)
+                staged = mcp_call(
+                    "commit_and_stage",
+                    {"message": "mcode worker edit", "paths": [EDIT_FILE]},
+                )
+                sha = staged["structuredContent"]["sha"]
+                mcp_call(
+                    "submit_result",
+                    {
+                        "run_id": run_id,
+                        "branch": attempt_branch,
+                        "sha": sha,
+                        "complete": True,
+                        "tests": "fake-mcode",
+                        "tests_status": "passed",
+                    },
+                )
+            except Exception as exc:
+                sys.stderr.write(f"mcode worker mcp error: {exc}\n")
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": prompt_id,
+                        "error": {"code": -32000, "message": str(exc)},
+                    }
+                )
+                if helper.poll() is None:
+                    helper.kill()
+                    helper.wait(timeout=2)
+                sys.exit(1)
         send(
             {
                 "jsonrpc": "2.0",
