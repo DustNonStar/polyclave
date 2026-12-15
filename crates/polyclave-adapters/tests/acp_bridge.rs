@@ -2718,7 +2718,10 @@ fn mcode_acp_worker_builds_confined_command_with_worker_policy_add_dir_and_resum
     let parsed = polyclave_adapters::acp::parse_acp_bridge_args(&cmd.args[1..]).unwrap();
     assert_eq!(parsed.agent, polyclave_adapters::acp::AcpAgent::Mcode);
     assert_eq!(parsed.permission_policy, PermissionPolicy::Worker);
-    assert_eq!(parsed.add_dirs, vec![staging.join("polyclave-tmp")]);
+    assert_eq!(
+        parsed.add_dirs,
+        vec![polyclave_os::canonical_real_path(&staging.join("polyclave-tmp")).unwrap()]
+    );
     assert_eq!(parsed.resume.as_deref(), Some("mcode-sess-1"));
     assert_eq!(parsed.model.as_deref(), Some("MiniMax-M4"));
     assert_eq!(parsed.reasoning_effort.as_deref(), Some("medium"));
