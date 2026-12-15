@@ -22,6 +22,7 @@
   - the ACP methods it implements (`initialize` capabilities, `session/prompt`, `session/cancel`, permission requests).
   
   If P2 shows that a Task below cannot be built as written, the merge reviewer updates this work list before dispatch.
+- P1 done 2026-12-15 (mcode 0.8.8). P2 done 2026-12-15: facts in spec 31; Task 1 below uses them. Still open before Task 3: the user signs in the isolated data directory once.
 - The lead dispatches nothing from this list until `NEXT.md` says P1 and P2 are done.
 
 ## Tasks
@@ -34,10 +35,11 @@ Commit: `feat(adapters): drive mcode acp through the host ACP bridge`
 
 Allowed paths: `crates/polyclave-adapters/src/acp.rs`, `crates/polyclave-adapters/src/mcode.rs` (new), `crates/polyclave-adapters/src/lib.rs` (mod line and re-exports only), `crates/polyclave-adapters/tests/acp_bridge.rs`, `crates/polyclave-adapters/tests/fixtures/mcode/` (new), `HANDOFF.md`.
 
-1. The bridge today launches `agy acp --gemini-dir <home>` (`acp.rs` `BridgeOptions`, spawn near line 1292). Make the child agent a choice, agy or mcode, with the mcode launch using exactly the flags and environment recorded in P2. Keep the agy bridge arguments as they are: existing tests must pass unchanged.
-2. Inject the host MCP server only through ACP `session/new` `mcpServers`, with the token from `POLYCLAVE_MCP_TOKEN`, as for agy. Write no MCP config to disk, and keep project `.mcp.json` and user MCP config from loading by the means P2 records.
+1. The bridge today launches `agy acp --gemini-dir <home>` (`acp.rs` `BridgeOptions`, spawn near line 1292). Make the child agent a choice, agy or mcode. The mcode launch is `<mcode> acp` with `MINIMAX_DATA_DIR` set to the isolated home (P2, spec 31); `MAVIS_DATA_DIR`, `MINIMAX_PROFILE` and `MAVIS_PROFILE` are removed from its environment. Keep the agy bridge arguments as they are: existing tests must pass unchanged.
+2. Inject the host MCP server only through ACP `session/new` `mcpServers`, with the token from `POLYCLAVE_MCP_TOKEN`, as for agy. Write no MCP config to disk. The isolated data directory keeps the user's `~/.minimax/mcp.json`, config and plugins out. mcode always loads the session cwd's `.mcp.json` and has no switch for it, so the Reviewer refuses to start, with a clear error, when the worktree root holds a `.mcp.json`.
 3. Reviewer permission policy: read tools allowed, every write, shell-mutating or network permission request denied. Use the existing `PermissionPolicy` if it fits; otherwise add a reviewer policy and test it.
-4. `mcode_acp_reviewer(ctx, bridge, isolation)` in `mcode.rs` builds the `WorkerCommand` through `verified_worker_command_for`, as `agy_acp_worker` does, with an isolated home from `prepare_isolated_home`. Only the login file names P2 lists may be linked in.
+4. `mcode_acp_reviewer(ctx, bridge, isolation)` in `mcode.rs` builds the `WorkerCommand` through `verified_worker_command_for`, as `agy_acp_worker` does. Its data directory is a fixed Polyclave-owned directory under the state dir (for example `isolated-homes/mcode`), created private, and signed in once by the user with `MINIMAX_DATA_DIR=<that dir> mcode login`. Nothing is copied or linked from `~/.minimax`. If the directory is not signed in, the Run fails with an error that names that command.
+5. Select the model through ACP (`session/set_model`, or `session/set_config_option` for the reasoning level) with the ids the real session reports; the fake mirrors that shape, and the merge reviewer confirms the ids in Task 3.
 
 **Acceptance through the real path.** Add a fake `mcode`: a `/bin/sh` wrapper that `exec`s a differently named script implementing the minimal ACP methods and leaving a long-lived helper child. Run it end to end through the bridge as the real launch does. Tests:
 - `session/new` received exactly one MCP server, the host's, with the token, and no other config was read;

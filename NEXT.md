@@ -19,7 +19,7 @@ Task workflows and native agent capabilities are designed in [D32](docs/superpow
 
 `m00-mmx-text` merged (`2ec0ddb`), and MiniMax-M4 passed the blind C1 eval in the MiniMax Code desktop app (`3dc9ab0`). Next, make M4 a read-only Reviewer through `mcode acp`. Work list: [m00-mcode-acp](docs/superpowers/plans/2026-12-15-polyclave-v5-m00-mcode-acp.md).
 
-**Waiting on prerequisites.** P1: the user installs and signs in `mcode`. P2: the merge reviewer records the `mcode` entry facts in spec 31. Do not create the Ticket or dispatch until this section says both are done. Then: new Ticket, budget 4 Runs; Workers `agy` / `gemini-4-hydrogen-medium`; review `claude` / `claude-sonnet-5-5`; no codex; Gemini commits use the AGENTS.md co-author line.
+**Prerequisites.** P1 done (mcode 0.8.8 installed, 2026-12-15). P2 done (entry facts in spec 31, work list updated). Do not create the Ticket or dispatch until the merge reviewer relays the go. Then: new Ticket, budget 4 Runs; Workers `agy` / `gemini-4-hydrogen-medium`; review `claude` / `claude-sonnet-5-5`; no codex; Gemini commits use the AGENTS.md co-author line.
 
 ## Done job · `m00-mmx-text` (user, 2026-12-15; merged `2ec0ddb`)
 
