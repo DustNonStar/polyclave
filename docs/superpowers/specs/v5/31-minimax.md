@@ -34,6 +34,8 @@ mcode 真机审查（2026-12-15，m00-mcode-acp Task 3，用户批准）：用�
 
 ## M09　再按角色扩大能力
 
+角色授权（用户，2026-12-15）：“M4 的能力可以对标 deepseek flash 了，所有的角色都可以做了。” MiniMax-M4 可以担任 DeepSeek Flash 能担任的全部角色：Worker、Reviewer、Hub 主控、Manager、PR Gate 审查和议会席位。下列每项能力仍按本段的验收要求逐项开放，各自可单独禁用。顺序是只读 Reviewer（已通过，r94bb7395），然后编程 Worker（m00-mcode-worker），最后 Hub、Manager、PR Gate 审查和议会席位（m00-mcode-hub）。
+
 先开放通过验收的咨询或只读能力。正式 Reviewer 另验盲审隔离、结构化结论和候选归属。Manager 接入会话恢复、工具权限、笔记、预算与交接。编程 Worker 只有在非交互执行、隔离工作区、受控工具、取消回收和结果核验全部通过后再启用。无法恢复原生会话时显式使用宿主上下文续接。各能力独立禁用，失败不损坏默认模型、已有登录或历史。
 
 项目索引使用[统一项目身份](30-project-identity.md)。可调用模型和可读取原生历史分别标记，不假定安装了客户端就能导入全部会话。
