@@ -2630,3 +2630,188 @@ fn mcode_acp_bridge_cancel_and_timeout_kill_and_reap_group_including_helper() {
     assert!(!pid_is_alive(parent_pid), "cancelled mcode must be reaped");
     assert!(!pid_is_alive(helper_pid), "cancelled helper must be reaped");
 }
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_worker_builds_confined_command_with_worker_policy_add_dir_and_resume() {
+    use polyclave_adapters::{
+        mcode_acp_worker, mcode_data_dir, Error, WorkerContext, WorkerIsolation,
+    };
+    use polyclave_proto::ReasoningEffort;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let worktree = dir.path().join("worktree");
+    let staging = dir.path().join("staging");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    for d in [&state, &worktree, &staging, &primary, &mirror] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mcode_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+    let bridge = dir.path().join("polyclaved");
+    std::fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ctx = WorkerContext {
+        executable: &mcode_bin,
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 43,
+        token: "turn-worker-token",
+        model: Some("MiniMax-M4"),
+        reasoning_effort: Some(ReasoningEffort::Medium),
+        codex_service_tier: None,
+        thread: Some("mcode-sess-1"),
+    };
+
+    // 1. Unsigned data dir fails with the login hint.
+    let err = match mcode_acp_worker(&ctx, &bridge, Some(&PassThroughIsolation)) {
+        Ok(_) => panic!("unsigned data dir must fail"),
+        Err(e) => e,
+    };
+    let expected_dir = mcode_data_dir(&state).unwrap();
+    let expected_hint = format!("MINIMAX_DATA_DIR={} mcode login", expected_dir.display());
+    assert!(
+        format!("{err:?}").contains(&expected_hint),
+        "error should name `{expected_hint}`, got: {err:?}"
+    );
+
+    // Sign in the isolated data dir.
+    std::fs::create_dir_all(expected_dir.join("auth")).unwrap();
+    std::fs::write(expected_dir.join("auth/token.json"), "{}").unwrap();
+
+    // 2. Worktree containing `.mcp.json` refuses to start.
+    std::fs::write(worktree.join(".mcp.json"), "{}").unwrap();
+    let mcp_err = match mcode_acp_worker(&ctx, &bridge, Some(&PassThroughIsolation)) {
+        Ok(_) => panic!("worktree with .mcp.json must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{mcp_err:?}").contains(".mcp.json"),
+        "error should mention .mcp.json, got: {mcp_err:?}"
+    );
+    std::fs::remove_file(worktree.join(".mcp.json")).unwrap();
+
+    // 3. Valid setup produces Worker policy, staging tmp add_dir, resume id, and env.
+    let cmd = mcode_acp_worker(&ctx, &bridge, Some(&PassThroughIsolation)).unwrap();
+    assert_eq!(cmd.executable, bridge);
+    let parsed = polyclave_adapters::acp::parse_acp_bridge_args(&cmd.args[1..]).unwrap();
+    assert_eq!(parsed.agent, polyclave_adapters::acp::AcpAgent::Mcode);
+    assert_eq!(parsed.permission_policy, PermissionPolicy::Worker);
+    assert_eq!(parsed.add_dirs, vec![staging.join("polyclave-tmp")]);
+    assert_eq!(parsed.resume.as_deref(), Some("mcode-sess-1"));
+    assert_eq!(parsed.model.as_deref(), Some("MiniMax-M4"));
+    assert_eq!(parsed.reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(parsed.data_dir, expected_dir);
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "MINIMAX_DATA_DIR" && v == expected_dir.as_os_str()));
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == "turn-worker-token"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_bridge_worker_allows_write_permission_while_reviewer_denies_it() {
+    use polyclave_adapters::acp::{run_acp_bridge, AcpAgent, AcpBridgeOptions};
+
+    let _guard = MCODE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("isolated-mcode");
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), "{}").unwrap();
+    let cwd = dir.path().join("worktree");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+
+    let run_with_policy = |policy: PermissionPolicy, tag: &str| {
+        let log_path = dir.path().join(format!("mcode-{tag}.jsonl"));
+        let helper_pid_file = dir.path().join(format!("helper-{tag}.pid"));
+        std::env::set_var("FAKE_MCODE_LOG", &log_path);
+        std::env::set_var("FAKE_MCODE_MODE", "normal");
+        std::env::set_var("FAKE_MCODE_HELPER_PID", &helper_pid_file);
+
+        let opts = AcpBridgeOptions {
+            agent: AcpAgent::Mcode,
+            executable: fake_mcode.clone(),
+            data_dir: data_dir.clone(),
+            cwd: cwd.clone(),
+            add_dirs: Vec::new(),
+            model: Some("MiniMax-M4".into()),
+            reasoning_effort: Some("high".into()),
+            resume: None,
+            mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+            permission_policy: policy,
+            strict_resume: false,
+        };
+        let mut out = Vec::new();
+        let code = run_acp_bridge(&opts, "edit src/lib.rs", Some("turn-key"), &mut out);
+
+        std::env::remove_var("FAKE_MCODE_LOG");
+        std::env::remove_var("FAKE_MCODE_MODE");
+        std::env::remove_var("FAKE_MCODE_HELPER_PID");
+
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{tag}: {out_str}");
+
+        let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup = PidCleanupGuard(vec![helper_pid]);
+        assert!(
+            !pid_is_alive(helper_pid),
+            "{tag}: mcode helper child {helper_pid} must be reaped"
+        );
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let read_reply = records.iter().find(|r| r["id"] == 901).unwrap()["result"].clone();
+        let write_reply = records.iter().find(|r| r["id"] == 902).unwrap()["result"].clone();
+        (read_reply, write_reply)
+    };
+
+    let (worker_read, worker_write) = run_with_policy(PermissionPolicy::Worker, "worker");
+    assert_eq!(
+        worker_read,
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-read"}})
+    );
+    assert_eq!(
+        worker_write,
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-write"}})
+    );
+
+    let (reviewer_read, reviewer_write) = run_with_policy(PermissionPolicy::Reviewer, "reviewer");
+    assert_eq!(
+        reviewer_read,
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-read"}})
+    );
+    assert_eq!(reviewer_write, json!({"outcome": {"outcome": "cancelled"}}));
+}

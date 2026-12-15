@@ -315,7 +315,7 @@ impl MacosSeatbeltIsolation {
     }
 
     pub fn build_profile(&self, roots: &[PathBuf]) -> Result<String, Error> {
-        self.profile_for_vendor(Vendor::Claude, roots, None, None, None)
+        self.profile_for_vendor(Vendor::Claude, roots, None, None, None, false)
     }
 
     /// Build the macOS Seatbelt profile for a single host-side PR-gate check.
@@ -380,6 +380,7 @@ impl MacosSeatbeltIsolation {
         config: Option<&Path>,
         mcp_port: Option<u16>,
         dev_ports: Option<(u16, u16)>,
+        mcode_worker_writable: bool,
     ) -> Result<String, Error> {
         if roots.is_empty() {
             return Err(Error::Invalid);
@@ -389,10 +390,12 @@ impl MacosSeatbeltIsolation {
         write_roots.extend(roots.iter().cloned());
 
         let mut read_only_subpaths = Vec::new();
-        if vendor == Vendor::Mcode {
+        if vendor == Vendor::Mcode && !mcode_worker_writable {
             // For the mcode Reviewer, the first root passed to `profile_for_vendor`
             // is the worktree (readable, never writable); remaining roots are
-            // staging tmp and scratch.
+            // staging tmp, scratch and optional `.mcode-active`. For the mcode
+            // Worker (`mcode_worker_writable`), the worktree stays in `write_roots`
+            // while `<worktree>/.git` is still denied below.
             if let Some((worktree, writable)) = roots.split_first() {
                 write_roots.clear();
                 write_roots.push(self.isolated_home_for(vendor));
@@ -771,8 +774,18 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
             ]
         };
         let dev_ports = crate::dev_port_range_for_worktree(&roots[0]);
-        let mut profile =
-            self.profile_for_vendor(vendor, &write_roots, config, Some(port), Some(dev_ports))?;
+        let mcode_worker_writable = vendor == Vendor::Mcode
+            && args
+                .windows(2)
+                .any(|w| w[0] == "--permission-policy" && w[1] == "worker");
+        let mut profile = self.profile_for_vendor(
+            vendor,
+            &write_roots,
+            config,
+            Some(port),
+            Some(dev_ports),
+            mcode_worker_writable,
+        )?;
         let git = Self::escape_sbpl_path(&roots[0].join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
         Ok(self.wrap(worker, args, profile))

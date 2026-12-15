@@ -71,23 +71,57 @@ pub fn mcode_active_dir(launcher: &Path) -> Option<PathBuf> {
 /// Builds a confined read-only Reviewer command driving `mcode acp` behind the
 /// host ACP bridge.
 ///
-/// Reviewer read-only is enforced by the Seatbelt sandbox profile (the worktree
-/// is readable but not writable, while only `mcode_data_dir`, staging tmp,
-/// scratch and the launcher's `.mcode-active` marker directory are writable), not by the `session/request_permission` answers alone.
+/// Write permissions by role (enforced by the macOS Seatbelt sandbox profile
+/// in `claude.rs` alongside ACP `PermissionPolicy`):
+/// - **Reviewer** (`mcode_acp_reviewer`): the worktree is readable only (never
+///   writable); only `mcode_data_dir`, staging tmp, scratch and the launcher's
+///   `.mcode-active` marker directory are writable. ACP permission requests
+///   use `PermissionPolicy::Reviewer`.
+/// - **Worker** (`mcode_acp_worker`): the worktree is writable (with
+///   `<worktree>/.git` denied), plus `mcode_data_dir`, staging tmp, scratch and
+///   `.mcode-active`. ACP permission requests use `PermissionPolicy::Worker`.
+/// - Both roles keep `~/.minimax` denied for reads and writes.
 pub fn mcode_acp_reviewer(
     ctx: &WorkerContext<'_>,
     bridge: &Path,
     isolation: Option<&dyn WorkerIsolation>,
 ) -> Result<WorkerCommand, Error> {
+    mcode_acp_command(ctx, bridge, isolation, PermissionPolicy::Reviewer)
+}
+
+/// Builds a confined coding Worker command driving `mcode acp` behind the host
+/// ACP bridge.
+///
+/// Shaped like `agy_acp_worker`: uses `PermissionPolicy::Worker`, passes the
+/// staging tmp directory as an added dir and `ctx.thread` as the resume id,
+/// and shares `mcode_data_dir`, sign-in check, `.mcp.json` refusal, environment
+/// cleanup and host-MCP injection with [`mcode_acp_reviewer`]. See
+/// [`mcode_acp_reviewer`] for the per-role Seatbelt write rules.
+pub fn mcode_acp_worker(
+    ctx: &WorkerContext<'_>,
+    bridge: &Path,
+    isolation: Option<&dyn WorkerIsolation>,
+) -> Result<WorkerCommand, Error> {
+    mcode_acp_command(ctx, bridge, isolation, PermissionPolicy::Worker)
+}
+
+fn mcode_acp_command(
+    ctx: &WorkerContext<'_>,
+    bridge: &Path,
+    isolation: Option<&dyn WorkerIsolation>,
+    permission_policy: PermissionPolicy,
+) -> Result<WorkerCommand, Error> {
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Mcode))?;
     let paths = roots(ctx)?;
+    let is_worker = permission_policy == PermissionPolicy::Worker;
+    let role = if is_worker { "worker" } else { "reviewer" };
     if std::fs::symlink_metadata(paths[0].join(".mcp.json")).is_ok() {
         return Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "refusing to start mcode reviewer: worktree root contains .mcp.json",
+            format!("refusing to start mcode {role}: worktree root contains .mcp.json"),
         )));
     }
-    let _staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
+    let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let mcode = resolve_cli_binary(ctx.executable)?;
     let active_dir = mcode_active_dir(&mcode);
     let data_dir = mcode_data_dir(ctx.state_dir)?;
@@ -105,12 +139,20 @@ pub fn mcode_acp_reviewer(
         executable: mcode,
         data_dir: data_dir.clone(),
         cwd: paths[0].clone(),
-        add_dirs: Vec::new(),
+        add_dirs: if is_worker {
+            vec![staging_tmp]
+        } else {
+            Vec::new()
+        },
         model: ctx.model.map(str::to_owned),
         reasoning_effort: ctx.reasoning_effort.map(|e| effort_level(e).to_owned()),
-        resume: None,
+        resume: if is_worker {
+            ctx.thread.map(str::to_owned)
+        } else {
+            None
+        },
         mcp_url: Some(ctx.mcp_url.to_owned()),
-        permission_policy: PermissionPolicy::Reviewer,
+        permission_policy,
         strict_resume: false,
     };
     let bridge_args = acp_bridge_args(&opts);

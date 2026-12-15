@@ -21,7 +21,9 @@ pub use dsh::{
     dsh_final_failure_text, dsh_model_override, dsh_split_provider_model, dsh_user_headless_patch,
     dsh_user_headless_patch_from, dsh_worker, dsh_worker_from, parse_dsh, render_dsh_patch_yaml,
 };
-pub use mcode::{is_mcode_signed_in, mcode_acp_reviewer, mcode_active_dir, mcode_data_dir};
+pub use mcode::{
+    is_mcode_signed_in, mcode_acp_reviewer, mcode_acp_worker, mcode_active_dir, mcode_data_dir,
+};
 pub use minimax::{run_text, MmxError, MmxMessage, MmxReply, MmxTextRequest, MmxUsage};
 
 use polyclave_os::{
