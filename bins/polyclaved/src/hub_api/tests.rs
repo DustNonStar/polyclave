@@ -10876,7 +10876,9 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
         .unwrap();
 
     // Wrap Task 1's fake mcode so it submits a valid review verdict over the
-    // injected host MCP server when session/prompt finishes.
+    // injected host MCP server when session/prompt finishes. Pump stdin/stdout
+    // concurrently so permission requests emitted during session/prompt are
+    // answered without deadlocking.
     let task1_fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/polyclave-adapters/tests/fixtures/mcode/mcode")
         .canonicalize()
@@ -10886,7 +10888,7 @@ async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdic
         &mcode_wrapper,
         format!(
             r#"#!/usr/bin/env python3
-import json, subprocess, sys, urllib.request
+import json, subprocess, sys, threading, urllib.request
 
 proc = subprocess.Popen(
     [{task1_mcode}] + sys.argv[1:],
@@ -10894,48 +10896,90 @@ proc = subprocess.Popen(
     stdout=subprocess.PIPE,
     text=True,
 )
+state_lock = threading.Lock()
 mcp_cfg = None
 prompt_id = None
 
-for line in sys.stdin:
-    msg = json.loads(line)
-    if msg.get("method") == "session/new":
-        servers = msg.get("params", {{}}).get("mcpServers", [])
-        if servers:
-            mcp_cfg = servers[0]
-    elif msg.get("method") == "session/prompt":
-        prompt_id = msg.get("id")
-    proc.stdin.write(line)
-    proc.stdin.flush()
-    while True:
-        out = proc.stdout.readline()
-        if not out:
-            break
-        resp = json.loads(out)
-        if resp.get("id") == prompt_id and mcp_cfg is not None:
-            headers = {{h["name"]: h["value"] for h in mcp_cfg.get("headers", [])}}
-            headers["Content-Type"] = "application/json"
-            payload = json.dumps({{
-                "jsonrpc": "2.0",
-                "id": 77,
-                "method": "tools/call",
-                "params": {{
-                    "name": "submit_result",
-                    "arguments": {{
-                        "complete": True,
-                        "report": "Callers verified.\nVERDICT: APPROVE WITH NITS"
+def kill_proc():
+    if proc.poll() is None:
+        proc.kill()
+
+watchdog = threading.Timer(25.0, kill_proc)
+watchdog.daemon = True
+watchdog.start()
+
+def pump_stdin():
+    global mcp_cfg, prompt_id
+    try:
+        for line in sys.stdin:
+            stripped = line.strip()
+            if stripped:
+                msg = json.loads(stripped)
+                method = msg.get("method")
+                if method == "session/new":
+                    servers = msg.get("params", {{}}).get("mcpServers", [])
+                    if servers:
+                        with state_lock:
+                            mcp_cfg = servers[0]
+                elif method == "session/prompt":
+                    with state_lock:
+                        prompt_id = msg.get("id")
+            proc.stdin.write(line)
+            proc.stdin.flush()
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+stdin_thread = threading.Thread(target=pump_stdin, daemon=True)
+stdin_thread.start()
+
+try:
+    for out in proc.stdout:
+        stripped = out.strip()
+        if stripped:
+            resp = json.loads(stripped)
+            with state_lock:
+                cur_prompt_id = prompt_id
+                cur_mcp_cfg = mcp_cfg
+            if (
+                cur_prompt_id is not None
+                and resp.get("id") == cur_prompt_id
+                and cur_mcp_cfg is not None
+            ):
+                headers = {{h["name"]: h["value"] for h in cur_mcp_cfg.get("headers", [])}}
+                headers["Content-Type"] = "application/json"
+                payload = json.dumps({{
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": {{
+                        "name": "submit_result",
+                        "arguments": {{
+                            "complete": True,
+                            "report": "Callers verified.\nVERDICT: APPROVE WITH NITS"
+                        }}
                     }}
-                }}
-            }}).encode()
-            req = urllib.request.Request(mcp_cfg["url"], data=payload, headers=headers)
-            urllib.request.urlopen(req).read()
-            sys.stdout.write(out)
-            sys.stdout.flush()
-            break
+                }}).encode()
+                req = urllib.request.Request(cur_mcp_cfg["url"], data=payload, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    r.read()
         sys.stdout.write(out)
         sys.stdout.flush()
-        if resp.get("id") == msg.get("id"):
-            break
+finally:
+    watchdog.cancel()
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
+    else:
+        proc.wait()
 "#,
             task1_mcode = serde_json::to_string(task1_fake_mcode.to_str().unwrap()).unwrap(),
         ),
@@ -11039,7 +11083,13 @@ for line in sys.stdin:
             .to_string(),
         ))
         .unwrap();
-    let dispatch_res = mcp_app.clone().oneshot(dispatch_req).await.unwrap();
+    let dispatch_res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        mcp_app.clone().oneshot(dispatch_req),
+    )
+    .await
+    .expect("dispatch_task timed out")
+    .unwrap();
     assert_eq!(dispatch_res.status(), StatusCode::OK);
     let dispatch_bytes = dispatch_res.into_body().collect().await.unwrap().to_bytes();
     let dispatch_json: Value = serde_json::from_slice(&dispatch_bytes).unwrap();
@@ -11053,11 +11103,18 @@ for line in sys.stdin:
     let run_id = dispatched["id"].as_str().unwrap().to_owned();
 
     let runner = hub.runner.clone();
-    assert!(tokio::task::spawn_blocking(move || {
-        runner.wait_idle(std::time::Duration::from_secs(60))
-    })
+    let idle = tokio::time::timeout(
+        std::time::Duration::from_secs(35),
+        tokio::task::spawn_blocking(move || runner.wait_idle(std::time::Duration::from_secs(30))),
+    )
     .await
-    .unwrap());
+    .map(|res| res.unwrap())
+    .unwrap_or(false);
+    if !idle {
+        worker_server.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
+        panic!("mcode review_only run {run_id} did not become idle within 30s");
+    }
 
     let get_req = Request::post("/mcp")
         .header(
@@ -11078,7 +11135,11 @@ for line in sys.stdin:
             .to_string(),
         ))
         .unwrap();
-    let get_res = mcp_app.oneshot(get_req).await.unwrap();
+    let get_res =
+        tokio::time::timeout(std::time::Duration::from_secs(15), mcp_app.oneshot(get_req))
+            .await
+            .expect("get_run timed out")
+            .unwrap();
     assert_eq!(get_res.status(), StatusCode::OK);
     let get_bytes = get_res.into_body().collect().await.unwrap().to_bytes();
     let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
@@ -11090,7 +11151,7 @@ for line in sys.stdin:
     assert_eq!(run_view["valid_review"], true, "{run_view}");
 
     worker_server.abort();
-    hub.close().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
 }
 
 #[path = "job_branch_tests.rs"]
