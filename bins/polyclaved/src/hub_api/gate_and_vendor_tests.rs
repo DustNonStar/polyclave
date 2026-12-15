@@ -1,0 +1,3361 @@
+use super::tests::*;
+use super::*;
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use polyclave_core::mirror::MirrorManager;
+use std::sync::atomic::AtomicUsize;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn local_gate_merge_closes_settled_ticket() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, head_sha) = setup_git_run_fixture(dir.path(), &hub);
+    let snapshot_run_id = run_id.clone();
+    hub.store.write(move |db| {
+        db.execute("UPDATE run_publish_origins SET urls_json = '[]', push_urls_json = '[]' WHERE run_id = ?1", [&snapshot_run_id])?;
+        Ok(())
+    }).unwrap();
+    let (req, deps, _) = hub
+        .prepare_pr_gate_run(PrGateRunInputs {
+            target_id: run_id,
+            resume_gate_id: None,
+            ticket_id: None,
+            repo_cwd: None,
+            hub_session_id: Some("hub".into()),
+            repo_slug: None,
+            branch: None,
+            job_branch: None,
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: Some(ReviewMode::Off),
+            work_list: None,
+        })
+        .ok()
+        .unwrap();
+    let gate = hub.start_pr_gate_async(deps, req).await.unwrap();
+    hub.wait_pr_gate(&gate.id).await;
+    hub.approve_pr_gate(&gate.id, &head_sha, None)
+        .await
+        .unwrap();
+    let status: String = hub
+        .store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT status FROM tickets WHERE id='t-gate'", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(status, "done");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base_sha, head_sha) = setup_git_run_fixture(dir.path(), &hub);
+    let snapshot_run_id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE run_publish_origins SET urls_json = '[]', push_urls_json = '[]' WHERE run_id = ?1",
+                [&snapshot_run_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (req, deps, _) = hub
+        .prepare_pr_gate_run(PrGateRunInputs {
+            target_id: run_id.clone(),
+            resume_gate_id: None,
+            ticket_id: None,
+            repo_cwd: None,
+            hub_session_id: Some("hub".into()),
+            repo_slug: None,
+            branch: None,
+            job_branch: None,
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: Some(ReviewMode::Off),
+            work_list: None,
+        })
+        .ok()
+        .unwrap();
+    assert_eq!(req.scm_policy, polyclave_proto::ScmPolicy::LocalOnly);
+    let gate = hub.start_pr_gate_async(deps, req).await.unwrap();
+    hub.wait_pr_gate(&gate.id).await;
+    let gate = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        gate.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(gate.head_sha, head_sha);
+
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    let branch = format!("refs/heads/polyclave/{run_id}");
+    std::fs::write(repo.join("scratch.txt"), "uncommitted").unwrap();
+    let main_before = git_cmd(&repo, &["rev-parse", "main"]);
+    let head_before = git_cmd(&repo, &["symbolic-ref", "HEAD"]);
+    let status_before = git_cmd(&repo, &["status", "--porcelain"]);
+
+    // A stale SHA is never approved.
+    assert!(hub
+        .approve_pr_gate(&gate.id, &base_sha, None)
+        .await
+        .is_err());
+
+    // The user moved the branch to their own work: refused, nothing changes.
+    git_cmd(&repo, &["commit", "--allow-empty", "-m", "user work"]);
+    let user_work = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["reset", "--soft", &main_before]);
+    git_cmd(&repo, &["update-ref", &branch, &user_work]);
+    let err = hub
+        .approve_pr_gate(&gate.id, &head_sha, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Http { status: 409, detail } if detail.contains("diverged")),
+        "{err:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", &branch]), user_work);
+    assert_eq!(
+        hub.store.pr_gate(&gate.id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Back at the base: approval fast-forwards the branch to the head.
+    git_cmd(&repo, &["update-ref", &branch, &base_sha]);
+    let merged = hub
+        .approve_pr_gate(&gate.id, &head_sha, Some("hub".into()))
+        .await
+        .unwrap();
+    assert_eq!(merged.status, polyclave_proto::PrGateStatus::Merged);
+    assert_eq!(git_cmd(&repo, &["rev-parse", &branch]), head_sha);
+    let again = hub
+        .approve_pr_gate(&gate.id, &head_sha, None)
+        .await
+        .unwrap();
+    assert_eq!(again.status, polyclave_proto::PrGateStatus::Merged);
+
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(git_cmd(&repo, &["symbolic-ref", "HEAD"]), head_before);
+    assert_eq!(git_cmd(&repo, &["status", "--porcelain"]), status_before);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn offer_recovery_never_back_fills_old_or_already_offered_runs() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    // A Run that settled long before this start: recovery leaves it alone,
+    // even with auto_gate_on_done on.
+    let id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE runs SET updated_at='2020-01-01T00:00:00.000Z' WHERE id=?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+            true,
+        )
+        .unwrap();
+    hub.recover_pr_gate_offers().await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (0, 0));
+
+    // A recent Run that was already offered while auto-gate was off: turning
+    // auto-gate on later does not start a gate for it on the next recovery.
+    let id = run_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE runs SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+                [&id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+            false,
+        )
+        .unwrap();
+    hub.offer_pr_gate_for_done(&run_id).await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+            true,
+        )
+        .unwrap();
+    hub.recover_pr_gate_offers().await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn apply_protection_reports_existing_protection_without_reviews() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let state = Arc::new(MockScmState::default());
+    *state.protection_without_reviews.lock().unwrap() = true;
+    hub.set_scm(Arc::new(MockScmClient {
+        state,
+        polled: None,
+    }));
+    hub.store
+        .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+            repo_slug: "org/repo".into(),
+            protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
+            merger_login: Some("merger".into()),
+            merge_mode: None,
+            extra_sensitive_paths: vec![],
+            updated_at: String::new(),
+        })
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/settings/repo-scm/apply-protection")
+        .header("host", "127.0.0.1:4310")
+        .header("authorization", "Bearer test-only")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}).to_string(),
+        ))
+        .unwrap();
+    let response = daemon_router(&hub).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["message"], "this branch already has protection without required reviews; add the review requirement in GitHub's branch settings");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn apply_protection_rejects_invalid_inputs_and_missing_client() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+            repo_slug: "org/repo".into(),
+            protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
+            merger_login: Some("merger".into()),
+            merge_mode: None,
+            extra_sensitive_paths: vec![],
+            updated_at: String::new(),
+        })
+        .unwrap();
+    let app = daemon_router(&hub);
+    for (branch, confirm, status, message) in [
+        (
+            "main",
+            json!("true"),
+            StatusCode::BAD_REQUEST,
+            "confirm must be true",
+        ),
+        (
+            "main",
+            json!(1),
+            StatusCode::BAD_REQUEST,
+            "confirm must be true",
+        ),
+        (
+            "x/../../other/repo/branches/main",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "a//b",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "./x",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "-x",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "a b",
+            json!(true),
+            StatusCode::BAD_REQUEST,
+            "base_branch must be a branch name",
+        ),
+        (
+            "release/1.2",
+            json!(true),
+            StatusCode::CONFLICT,
+            "GitHub account is not configured",
+        ),
+        (
+            "feat/x_y-z",
+            json!(true),
+            StatusCode::CONFLICT,
+            "GitHub account is not configured",
+        ),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/settings/repo-scm/apply-protection")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"repo_slug":"org/repo","base_branch":branch,"confirm":confirm}).to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{branch}");
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], message);
+    }
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn apply_protection_route_requires_confirmation_and_mode() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let state = Arc::new(MockScmState::default());
+    hub.set_scm(Arc::new(MockScmClient {
+        state: state.clone(),
+        polled: None,
+    }));
+    let app = daemon_router(&hub);
+    let send = |body: Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/settings/repo-scm/apply-protection")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    for (body, status, message) in [
+        (
+            json!({"repo_slug":"org/repo","base_branch":"main"}),
+            StatusCode::BAD_REQUEST,
+            "confirm must be true",
+        ),
+        (
+            json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}),
+            StatusCode::CONFLICT,
+            "turn on protected-branch mode first",
+        ),
+        (
+            json!({"repo_slug":"org/%repo","base_branch":"main","confirm":true}),
+            StatusCode::BAD_REQUEST,
+            "repo_slug must be owner/repo",
+        ),
+    ] {
+        let response = app.clone().oneshot(send(body)).await.unwrap();
+        assert_eq!(response.status(), status);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], message);
+    }
+    hub.store
+        .set_repo_scm_setting(polyclave_proto::RepoScmSettingDto {
+            repo_slug: "Org/Repo".into(),
+            protected_mode: Some(polyclave_proto::ProtectedMode::DesignatedMerger),
+            merger_login: Some("merger".into()),
+            merge_mode: None,
+            extra_sensitive_paths: vec![],
+            updated_at: String::new(),
+        })
+        .unwrap();
+    for (plan, message) in [(true, "GitHub does not offer branch protection for this repository's plan; protected-branch mode still applies in Polyclave"), (false, "the GitHub account cannot change branch protection here")] {
+        *state.protection_error.lock().unwrap() = Some(plan);
+        let response = app.clone().oneshot(send(json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let value: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(value["message"], message);
+    }
+    *state.protection_error.lock().unwrap() = None;
+    let response = app
+        .oneshot(send(
+            json!({"repo_slug":"org/repo","base_branch":"main","confirm":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value, json!({"required_approving_review_count":1}));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn scm_accounts_reports_only_reviewer_presence() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let response = daemon_router(&hub)
+        .oneshot(authed_get("/api/settings/scm-accounts"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value, json!({"reviewer_account": false}));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn repo_scm_merge_fields_preserve_and_validate() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let put = |body: Value| {
+        Request::builder()
+            .method("PUT")
+            .uri("/api/settings/repo-scm")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = app.clone().oneshot(put(json!({"repo_slug":"org/repo", "merge_mode":"by_risk", "extra_sensitive_paths":["private/"]}))).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(put(json!({"repo_slug":"org/repo"})))
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["merge_mode"], "by_risk");
+    assert_eq!(value["extra_sensitive_paths"], json!(["private/"]));
+    for bad in [
+        json!({"merge_mode":"unknown"}),
+        json!({"extra_sensitive_paths":[""]}),
+        json!({"extra_sensitive_paths":["/absolute"]}),
+        json!({"extra_sensitive_paths":["C:/absolute"]}),
+        json!({"extra_sensitive_paths":["../escape"]}),
+        json!({"extra_sensitive_paths":["a\\b"]}),
+        json!({"extra_sensitive_paths":["a\nb"]}),
+    ] {
+        let mut body = bad;
+        body["repo_slug"] = json!("org/repo");
+        let response = app.clone().oneshot(put(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(value["message"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()));
+    }
+    let response = app
+        .oneshot(put(
+            json!({"repo_slug":"org/repo", "merge_mode":null, "extra_sensitive_paths":[]}),
+        ))
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(value["merge_mode"].is_null());
+    assert_eq!(value["extra_sensitive_paths"], json!([]));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn repo_scm_settings_validate_and_round_trip() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let path = "/api/settings/repo-scm";
+    let request = |method: &str, path: &str, body: Value, _auth: bool| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let cases = [
+        (
+            json!({"repo_slug":"bad", "protected_mode":"designated_merger"}),
+            StatusCode::BAD_REQUEST,
+            "repo_slug must be owner/repo",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":"designated_merger", "merger_login":"a--b"}),
+            StatusCode::BAD_REQUEST,
+            "a designated merger needs a GitHub login",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":"designated_merger"}),
+            StatusCode::BAD_REQUEST,
+            "a designated merger needs a GitHub login",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":"second_account", "merger_login":"a"}),
+            StatusCode::CONFLICT,
+            "add a reviewer account before choosing a second account",
+        ),
+        (
+            json!({"repo_slug":"org/repo", "protected_mode":null, "merger_login":"a"}),
+            StatusCode::BAD_REQUEST,
+            "merger_login is only for a designated merger",
+        ),
+    ];
+    for (body, status, message) in cases {
+        let response = app
+            .clone()
+            .oneshot(request("PUT", path, body, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], message);
+    }
+    let response = app.clone().oneshot(request("PUT", path, json!({"repo_slug":"org/repo", "protected_mode":"designated_merger", "merger_login":"test-user"}), true)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app.clone().oneshot(authed_get(path)).await.unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value[0]["merger_login"], "test-user");
+    let client = GitHubScmClient::new(GitHubConfig::new(
+        SecretToken::new("bot"),
+        Some(SecretToken::new("reviewer")),
+    ))
+    .unwrap();
+    hub.set_scm(Arc::new(client));
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            path,
+            json!({"repo_slug":"org/repo", "protected_mode":"second_account", "merger_login":"a"}),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            path,
+            json!({"repo_slug":"org/repo", "protected_mode":"second_account"}),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            path,
+            json!({"repo_slug":"org/repo", "protected_mode":null}),
+            true,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = app.oneshot(authed_get(path)).await.unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value, json!([]));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn designated_merger_is_never_a_global_policy_and_slugs_use_github_characters() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let put = |path: &str, body: Value| {
+        Request::builder()
+            .method("PUT")
+            .uri(path)
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let cases = [
+        (
+            "/api/settings/review-policy",
+            json!({"mode":"daily_heterogeneous","blind_seats":[],"scm_policy":"designated_merger"}),
+            "a designated merger is set per repository",
+        ),
+        (
+            "/api/settings/repo-scm",
+            json!({"repo_slug":"org/re@po","protected_mode":"designated_merger","merger_login":"someone"}),
+            "repo_slug must be owner/repo",
+        ),
+    ];
+    for (path, body, message) in cases {
+        let response = app.clone().oneshot(put(path, body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains(message), "{text}");
+    }
+    assert_ne!(
+        hub.store.get_review_policy().unwrap().scm_policy,
+        polyclave_proto::ScmPolicy::DesignatedMerger
+    );
+}
+
+#[test]
+fn local_slug_fallback_uses_repository_directory() {
+    assert_eq!(local_repo_slug("/work/my repo"), "local/my_repo");
+    assert_eq!(local_repo_slug("/"), "local/repository");
+}
+
+#[tokio::test]
+async fn gate_tool_accepts_run_id_alone_and_schema_marks_defaults_optional() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    let tools = tool_list(true);
+    let gate = tools.iter().find(|t| t["name"] == "run_pr_gate").unwrap();
+    let required = gate["inputSchema"]["required"].as_array().unwrap();
+    assert_eq!(required, &vec![json!("run_id")]);
+    hub.store
+        .hub_enqueue("hub", "gate-default-only", "gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let run = hub.runs.get(&run_id).unwrap();
+    let defaults = hub
+        .pr_gate_defaults(&run, polyclave_proto::ScmPolicy::SingleAccount)
+        .ok()
+        .unwrap();
+    assert_eq!(defaults.branch, format!("polyclave/{run_id}"));
+    assert_eq!(defaults.pr_title, run.instructions.lines().next().unwrap());
+    let (prepared, _, _) = hub
+        .prepare_pr_gate_run(PrGateRunInputs {
+            target_id: run_id.clone(),
+            resume_gate_id: None,
+            ticket_id: None,
+            repo_cwd: None,
+            hub_session_id: Some("hub".into()),
+            repo_slug: None,
+            branch: None,
+            job_branch: None,
+            head_sha: None,
+            pr_title: None,
+            pr_body: None,
+            is_high_risk: None,
+            reviewers: None,
+            review_mode: None,
+            work_list: None,
+        })
+        .ok()
+        .unwrap();
+    assert_eq!(prepared.pr_title, run.instructions.lines().next().unwrap());
+    let gate = hub
+        .call_tool(&scope, "run_pr_gate", json!({"run_id":run_id}))
+        .await
+        .unwrap();
+    assert_eq!(gate["branch"], defaults.branch);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn ticket_and_gate_http_refusals_explain_the_cause() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let message = hub
+        .store
+        .hub_enqueue("hub", "ticket-reasons", "make a ticket")
+        .unwrap()
+        .id;
+    let app = daemon_router(&hub);
+    let mandate = json!({"goal":"fix", "allowed_paths":["hello.txt"], "forbidden_actions":[], "acceptance_criteria":[]});
+    let request = |message_id, max_runs, title| json!({"message_id":message_id,"title":title,"mandate":mandate,"max_runs":max_runs});
+    for (body, expected) in [
+        (
+            request(message, 21, "one"),
+            "max_runs must be between 1 and 20",
+        ),
+        (request(-1, 1, "one"), "message not found in this session"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(authed_post("/api/sessions/hub/tickets", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(value["message"], expected);
+    }
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/sessions/hub/tickets",
+            request(message, 1, "one"),
+        ))
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let response = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/sessions/hub/tickets",
+            request(message, 1, "different"),
+        ))
+        .await
+        .unwrap();
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(value["message"], "this message already has a ticket");
+    let response = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({"head_sha":"wrong"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        value["message"],
+        "head_sha must equal the run's R1-verified result_sha"
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn completion_sink_offers_gate_once_per_settled_run() {
+    let (_dir, hub, repo, server) = worker_hub().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let completion_hub = hub.clone();
+    let count = calls.clone();
+    let runtime = tokio::runtime::Handle::current();
+    hub.runner.set_completion_sink(Some(Arc::new(move |id| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hub = completion_hub.clone();
+        runtime.spawn(async move { hub.offer_pr_gate_for_done(&id).await });
+    })));
+    let message = hub
+        .store
+        .hub_enqueue("hub", "req-completion-sink", "deliver once")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            message.id,
+            "Completion sink",
+            json!({
+                "goal": "deliver once",
+                "allowed_paths": ["result-*.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": []
+            }),
+            4,
+        )
+        .unwrap();
+    let (run, _) = hub
+        .runs
+        .accept_local_worker(polyclave_core::runs::RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: "req-completion-sink".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: std::path::PathBuf::from(&repo),
+            instructions: "Fixture: first delivery".into(),
+            base_branch: "main".into(),
+            ticket_id: Some(ticket.id.clone()),
+            review_only: false,
+        })
+        .unwrap();
+    let run_id = run.id.clone();
+
+    let mut stream = hub.stream.subscribe();
+    let done = run_turn(&hub, &run_id, TurnMode::Start, "Fixture: first delivery").await;
+    assert_eq!(done.status, polyclave_proto::RunStatus::Done, "{done:?}");
+
+    // Wait for the offer itself: each hub event is a chance to re-check the
+    // store, so an earlier, unrelated hub event cannot end the wait.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while gate_offer_counts(&hub, &run_id).0 == 0 {
+            match stream.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(err) => panic!("hub stream closed before gate offer drained: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("completion sink offered gate");
+
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // A second settle/offer for the same Run sends no second offer.
+    hub.offer_pr_gate_for_done(&run_id).await;
+    assert_eq!(gate_offer_counts(&hub, &run_id), (1, 0));
+
+    hub.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn messages_route_returns_created_at() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    hub.store.hub_enqueue("hub", "route-msg", "hello").unwrap();
+
+    let response = app
+        .oneshot(authed_get("/api/sessions/hub/messages"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let list = body.as_array().expect("messages array");
+    assert_eq!(list.len(), 1);
+    let created_at = list[0]["created_at"]
+        .as_str()
+        .expect("created_at string on message");
+    assert!(!created_at.is_empty());
+    assert!(
+        created_at.ends_with('Z') && created_at.contains('T'),
+        "{created_at}"
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn withdraw_route_refuses_a_started_message_and_accepts_a_queued_one() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+
+    // 1. Enqueue a queued message and withdraw it -> 200 with {"text": ...}.
+    let queued = hub
+        .store
+        .hub_enqueue("hub", "wd-1", "take me back")
+        .unwrap();
+    let ok = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/sessions/hub/messages/{}/withdraw", queued.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let ok_body: Value =
+        serde_json::from_slice(&ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_body["text"], "take me back");
+
+    // 2. Enqueue a message and claim it into a turn -> withdraw returns 409 conflict.
+    let started = hub.store.hub_enqueue("hub", "wd-2", "in flight").unwrap();
+    let _claim = hub.store.hub_claim("hub", "host", "boot").unwrap().unwrap();
+    let conflict = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/sessions/hub/messages/{}/withdraw", started.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body: Value =
+        serde_json::from_slice(&conflict.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(conflict_body["code"], "conflict");
+
+    // 3. Queued host observation -> 409 conflict and stays in GET /api/sessions/{id}/messages.
+    let host_msg = hub
+        .store
+        .hub_enqueue_external("hub", "wd-host", "Run r1 is done and verified")
+        .unwrap();
+    let host_conflict = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/sessions/hub/messages/{}/withdraw", host_msg.id),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(host_conflict.status(), StatusCode::CONFLICT);
+    let host_conflict_body: Value = serde_json::from_slice(
+        &host_conflict
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(host_conflict_body["code"], "conflict");
+    assert_eq!(
+        host_conflict_body["message"],
+        "only your own queued messages can be withdrawn"
+    );
+
+    let list_res = app
+        .clone()
+        .oneshot(authed_get("/api/sessions/hub/messages"))
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_body: Vec<Value> =
+        serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        list_body.iter().any(|m| m["id"] == host_msg.id),
+        "queued host message must remain in GET /api/sessions/hub/messages"
+    );
+
+    // 4. Unknown id -> 404.
+    let missing = app
+        .oneshot(authed_post(
+            "/api/sessions/hub/messages/999999/withdraw",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_mcp_request_updates_turn_last_mcp_activity() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .hub_enqueue("hub", "lead-mcp-activity", "check liveness")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    assert!(hub.store.last_hub_mcp_activity(claim.id).is_none());
+
+    let app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+
+    let unknown = Request::post("/mcp")
+        .header("authorization", "Bearer unknown-turn-token")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+        ))
+        .unwrap();
+    let unknown_res = app.clone().oneshot(unknown).await.unwrap();
+    assert_eq!(unknown_res.status(), StatusCode::UNAUTHORIZED);
+    assert!(hub.store.last_hub_mcp_activity(claim.id).is_none());
+
+    let first_req = Request::post("/mcp")
+        .header(
+            "authorization",
+            format!("Bearer {}", claim.turn_credential()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+        ))
+        .unwrap();
+    let first_res = app.clone().oneshot(first_req).await.unwrap();
+    assert_eq!(first_res.status(), StatusCode::OK);
+    let first_ts = hub.store.last_hub_mcp_activity(claim.id).unwrap();
+
+    let second_req = Request::post("/mcp")
+        .header(
+            "authorization",
+            format!("Bearer {}", claim.turn_credential()),
+        )
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
+        ))
+        .unwrap();
+    let second_res = app.oneshot(second_req).await.unwrap();
+    assert_eq!(second_res.status(), StatusCode::OK);
+    let second_ts = hub.store.last_hub_mcp_activity(claim.id).unwrap();
+    assert!(
+        second_ts > first_ts,
+        "second MCP request must move last_hub_mcp_activity forward"
+    );
+
+    hub.close().await;
+}
+
+/// Real-path acceptance (Job A Task A2):
+/// 1. A non-dsh fake Hub CLI dispatches a review-only Run via `dispatch_task`.
+/// 2. The supervised Worker (`polyclave-fake-agent`) makes no commit and calls
+///    `submit_result` without a SHA, submitting a report ending in
+///    `VERDICT: APPROVE WITH NITS`.
+/// 3. The Hub reads that Run via the new read-only `get_run` tool through `/mcp`
+///    and observes `status == "done"`, the report text, and verdict
+///    `APPROVE WITH NITS`.
+#[cfg(unix)]
+#[tokio::test]
+async fn review_only_run_dispatches_submits_report_and_hub_reads_via_get_run() {
+    use polyclave_hub::cli_provider::{CliHubProvider, SupervisedCli};
+    use std::future::IntoFuture;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let (dir, hub, repo_str, worker_server) = worker_hub().await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
+    for name in ["scratch", "home", "tmp"] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+    }
+    hub.store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('api','API','openai_compat','[]','now')",
+                [],
+            )?;
+            db.execute(
+                "UPDATE sessions SET profile_id='api', provider_model='default' WHERE id='hub'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let msg = hub
+        .store
+        .hub_enqueue("hub", "review-dispatch-1", "dispatch review only")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "Review-only run",
+            json!({
+                "goal": "review README.md without editing files",
+                "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"],
+                "acceptance_criteria": ["report submitted"]
+            }),
+            4,
+        )
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let mcp_server = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new()
+                .route("/mcp", axum::routing::post(super::http::mcp))
+                .with_state(hub.clone()),
+        )
+        .into_future(),
+    );
+
+    let cli = dir.path().join("fake-claude-review-hub");
+    std::fs::write(
+        &cli,
+        format!(
+            r##"#!/usr/bin/env python3
+import json, sys, urllib.request
+args = sys.argv[1:]
+config = json.load(open(args[args.index('--mcp-config') + 1]))['mcpServers']['host']
+allowed = args[args.index('--allowedTools') + 1].split(',')
+assert 'mcp__host__dispatch_task' in allowed, allowed
+assert 'mcp__host__get_run' in allowed, allowed
+prompt = sys.stdin.read()
+
+def call_tool(name, arguments):
+    data = json.dumps({{'jsonrpc':'2.0','id':1,'method':'tools/call','params':{{'name':name,'arguments':arguments}}}}).encode()
+    req = urllib.request.Request(config['url'], data=data, headers={{**config['headers'], 'Content-Type':'application/json'}})
+    res = json.load(urllib.request.urlopen(req))['result']
+    assert res['isError'] is False, res
+    return json.loads(res['content'][0]['text'])
+
+if 'PHASE:GET_RUN:' in prompt:
+    run_id = prompt.split('PHASE:GET_RUN:', 1)[1].strip().splitlines()[0].strip()
+    out = call_tool('get_run', {{'run_id': run_id}})
+elif 'PHASE:DISPATCH_JSON:' in prompt:
+    spec = json.loads(prompt.split('PHASE:DISPATCH_JSON:', 1)[1].strip().splitlines()[0])
+    out = call_tool('dispatch_task', {{
+        'ticket_id': {ticket_id},
+        'hub_session_id': 'hub',
+        'request_id': spec['request_id'],
+        'vendor': 'codex',
+        'repo_cwd': {repo_cwd},
+        'base_branch': 'main',
+        'review_only': True,
+        'instructions': f"Review only, do not change files\nFixture: review only report\nFixture report: {{spec['report']}}"
+    }})
+else:
+    out = call_tool('dispatch_task', {{
+        'ticket_id': {ticket_id},
+        'hub_session_id': 'hub',
+        'request_id': 'rev-only-accept-1',
+        'vendor': 'codex',
+        'repo_cwd': {repo_cwd},
+        'base_branch': 'main',
+        'review_only': True,
+        'instructions': 'Review only, do not change files\nFixture: review only report\nFixture report: Callers verified at call sites; minor doc nit.\\nVERDICT: APPROVE WITH NITS'
+    }})
+
+print(json.dumps({{'type':'system','subtype':'init','session_id':'fixture-hub'}}), flush=True)
+print(json.dumps({{'type':'assistant','message':{{'content':[{{'type':'text','text':json.dumps(out)}}]}}}}), flush=True)
+print(json.dumps({{'type':'result','is_error':False}}), flush=True)
+"##,
+            ticket_id = serde_json::to_string(&ticket.id).unwrap(),
+            repo_cwd = serde_json::to_string(&repo_str).unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            "polyclaved",
+            "--bin",
+            "polyclaved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let supervisor = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|v| {
+            (v["reason"] == "compiler-artifact" && v["target"]["name"] == "polyclaved")
+                .then(|| v["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .unwrap();
+
+    let make_provider = || {
+        CliHubProvider::new(
+            hub.store.clone(),
+            Arc::new(SupervisedCli {
+                store: hub.store.clone(),
+                vendor: Vendor::Claude,
+                supervisor: supervisor.clone(),
+                executable: cli.clone(),
+                home: dir.path().join("home"),
+                scratch: dir.path().join("scratch"),
+                tmp: dir.path().join("tmp"),
+                mcp_url: mcp_url.clone(),
+                manager: false,
+                stop: Arc::new(AtomicBool::new(false)),
+            }),
+        )
+    };
+
+    // Turn 1: Hub dispatches the review-only Run via `dispatch_task`.
+    let claim1 = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let provider1 = make_provider();
+    let (tx1, _) = broadcast::channel(16);
+    let reply1 = tokio::task::spawn_blocking(move || provider1.reply(claim1, "system", &[], tx1))
+        .await
+        .unwrap()
+        .unwrap();
+    let dispatched: Value = serde_json::from_str(&reply1.text).unwrap();
+    let run_id = dispatched["id"].as_str().unwrap().to_owned();
+
+    // Wait for the Worker Run to settle off the single-threaded Tokio executor
+    // so `worker_server` can accept and handle `submit_result`, claim the
+    // worker_receipt idempotently so `track()` cannot kick later, and drain
+    // any already-started Hub drain.
+    let runner = hub.runner.clone();
+    assert!(tokio::task::spawn_blocking(move || {
+        runner.wait_idle(std::time::Duration::from_secs(60))
+    })
+    .await
+    .unwrap());
+    let claimed_here = hub.triage.worker_receipt(&run_id).unwrap().is_some();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let drained = hub.lifecycle.drained.notified();
+            tokio::pin!(drained);
+            drained.as_mut().enable();
+            let active = hub.lifecycle.sessions.lock().unwrap().contains_key("hub");
+            let track_pending = !claimed_here && !hub.store.hub_idle_sessions().unwrap().is_empty();
+            if !active && !track_pending {
+                break;
+            }
+            if active {
+                drained.await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Turn 2: Hub inspects the Run through the new `get_run` tool over `/mcp`.
+    hub.store
+        .hub_enqueue("hub", "review-get-1", &format!("PHASE:GET_RUN:{run_id}"))
+        .unwrap();
+    let claim2 = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let provider2 = make_provider();
+    let (tx2, _) = broadcast::channel(16);
+    let reply2 = tokio::task::spawn_blocking(move || provider2.reply(claim2, "system", &[], tx2))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let run_view: Value = serde_json::from_str(&reply2.text).unwrap();
+    assert_eq!(run_view["run_id"], run_id);
+    assert_eq!(run_view["ticket_id"], ticket.id);
+    assert_eq!(run_view["status"], "done", "{run_view}");
+    assert_eq!(run_view["review_only"], true);
+    assert_eq!(run_view["current_attempt"], 1);
+    assert_eq!(run_view["attempt_status"], "completed");
+    assert_eq!(run_view["end_reason"], "exit");
+    assert!(run_view["result_sha"].is_null());
+    assert!(run_view["observed_sha"].is_null());
+    assert_eq!(run_view["report_truncated"], false);
+    assert_eq!(
+        run_view["report"],
+        "Callers verified at call sites; minor doc nit.\nVERDICT: APPROVE WITH NITS"
+    );
+    assert_eq!(run_view["verdict"], "APPROVE WITH NITS");
+    assert_eq!(
+        run_view["missing_sections"],
+        json!(["## Callers", "## Safety constraints", "## Frequency claims"])
+    );
+    assert_eq!(run_view["valid_review"], false);
+
+    // Confirm no commit or result branch was created in the repo.
+    let has_branch = std::process::Command::new("git")
+        .current_dir(&repo_str)
+        .args(["rev-parse", "--verify", &format!("polyclave/{run_id}")])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(
+        !has_branch,
+        "review-only run must not create a commit branch"
+    );
+
+    // Task A3 real-path acceptance:
+    // - A review-only Run missing `## Callers` is accepted (`status == "done"`),
+    //   and `get_run` flags `missing_sections: ["## Callers"]` and `valid_review: false`.
+    // - A complete review-only Run with all three headings and `VERDICT:` returns
+    //   `missing_sections: []` and `valid_review: true`.
+    let dispatch_and_read = |req_id: &str, report_escaped: &str| {
+        let hub = hub.clone();
+        let req_id = req_id.to_owned();
+        let report_escaped = report_escaped.to_owned();
+        async move {
+            let dispatch_prompt = format!(
+                "PHASE:DISPATCH_JSON:{}",
+                json!({"request_id": req_id, "report": report_escaped})
+            );
+            hub.store
+                .hub_enqueue("hub", &format!("{req_id}-dispatch"), &dispatch_prompt)
+                .unwrap();
+            let claim_d = hub
+                .store
+                .hub_claim("hub", "fixture-host", &hub.boot)
+                .unwrap()
+                .unwrap();
+            let prov_d = make_provider();
+            let (tx_d, _) = broadcast::channel(16);
+            let reply_d =
+                tokio::task::spawn_blocking(move || prov_d.reply(claim_d, "system", &[], tx_d))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let dispatched: Value = serde_json::from_str(&reply_d.text).unwrap();
+            let rid = dispatched["id"].as_str().unwrap().to_owned();
+
+            let runner = hub.runner.clone();
+            assert!(tokio::task::spawn_blocking(move || {
+                runner.wait_idle(std::time::Duration::from_secs(60))
+            })
+            .await
+            .unwrap());
+            let claimed_here = hub.triage.worker_receipt(&rid).unwrap().is_some();
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let drained = hub.lifecycle.drained.notified();
+                    tokio::pin!(drained);
+                    drained.as_mut().enable();
+                    let active = hub.lifecycle.sessions.lock().unwrap().contains_key("hub");
+                    let track_pending =
+                        !claimed_here && !hub.store.hub_idle_sessions().unwrap().is_empty();
+                    if !active && !track_pending {
+                        break;
+                    }
+                    if active {
+                        drained.await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            hub.store
+                .hub_enqueue(
+                    "hub",
+                    &format!("{req_id}-get"),
+                    &format!("PHASE:GET_RUN:{rid}"),
+                )
+                .unwrap();
+            let claim_g = hub
+                .store
+                .hub_claim("hub", "fixture-host", &hub.boot)
+                .unwrap()
+                .unwrap();
+            let prov_g = make_provider();
+            let (tx_g, _) = broadcast::channel(16);
+            let reply_g =
+                tokio::task::spawn_blocking(move || prov_g.reply(claim_g, "system", &[], tx_g))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            serde_json::from_str::<Value>(&reply_g.text).unwrap()
+        }
+    };
+
+    let missing_callers_view = dispatch_and_read(
+        "rev-only-accept-2",
+        "## Safety constraints\\nMatches mandate.\\n\\n## Frequency claims\\n2nd, 10th, 100th ok.\\n\\nVERDICT: APPROVE",
+    )
+    .await;
+    assert_eq!(
+        missing_callers_view["status"], "done",
+        "{missing_callers_view}"
+    );
+    assert_eq!(missing_callers_view["verdict"], "APPROVE");
+    assert_eq!(
+        missing_callers_view["missing_sections"],
+        json!(["## Callers"])
+    );
+    assert_eq!(missing_callers_view["valid_review"], false);
+
+    let complete_view = dispatch_and_read(
+        "rev-only-accept-3",
+        "## Callers\\nmain -> run (src/lib.rs:10, once).\\n\\n## Safety constraints\\nMatches mandate.\\n\\n## Frequency claims\\n2nd, 10th, 100th ok.\\n\\nVERDICT: APPROVE WITH NITS",
+    )
+    .await;
+    assert_eq!(complete_view["status"], "done", "{complete_view}");
+    assert_eq!(complete_view["verdict"], "APPROVE WITH NITS");
+    assert_eq!(complete_view["missing_sections"], json!([]));
+    assert_eq!(complete_view["valid_review"], true);
+
+    mcp_server.abort();
+    worker_server.abort();
+    hub.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gate_with_host_reviewer_enforces_sections_and_passes_work_list() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, hub, repo, server) = worker_hub().await;
+    let message = hub
+        .store
+        .hub_enqueue("hub", "req-gate-sections", "deliver change")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            message.id,
+            "Gate sections",
+            json!({
+                "goal": "deliver change",
+                "allowed_paths": ["result-*.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": []
+            }),
+            4,
+        )
+        .unwrap();
+    let (run, _) = hub
+        .runs
+        .accept_local_worker(polyclave_core::runs::RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: "req-gate-sections".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: std::path::PathBuf::from(&repo),
+            instructions: "Fixture: first delivery".into(),
+            base_branch: "main".into(),
+            ticket_id: Some(ticket.id.clone()),
+            review_only: false,
+        })
+        .unwrap();
+    let run_id = run.id.clone();
+    let first_delivery = run_turn(&hub, &run_id, TurnMode::Start, "Fixture: first delivery").await;
+    assert_eq!(
+        first_delivery.status,
+        polyclave_proto::RunStatus::Done,
+        "{first_delivery:?}"
+    );
+    let first_head_sha = first_delivery
+        .result_sha
+        .clone()
+        .expect("initial delivery is R1-verified");
+
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            false,
+        )
+        .unwrap();
+
+    let captured_prompt_1 = dir.path().join("gate-prompt-1.txt");
+    let captured_prompt_2 = dir.path().join("gate-prompt-2.txt");
+    let mode_file = dir.path().join("gate-review-mode.txt");
+    std::fs::write(&mode_file, "incomplete").unwrap();
+    let incomplete_comments =
+        "Mentioned ## Callers inline only.\n\n## Safety constraints\nok\n\n## Frequency claims\n2nd, 10th, 100th ok\n\nVERDICT: APPROVE";
+    let complete_comments =
+        "## Callers\nfoo (src/lib.rs:1, once)\n\n## Safety constraints\nok\n\n## Frequency claims\n2nd, 10th, 100th ok\n\nVERDICT: APPROVE";
+    let fake_dsh = dir.path().join("fake-dsh-gate");
+    let script = format!(
+        r###"#!/usr/bin/env python3
+import json, pathlib, sys
+prompt = sys.stdin.read()
+files = []
+for line in prompt.splitlines():
+    if line.startswith("Files: "):
+        files = [f.strip() for f in line[len("Files: "):].split(",") if f.strip()]
+        break
+mode_path = pathlib.Path({mode_file:?})
+mode = mode_path.read_text().strip()
+if mode == "incomplete":
+    pathlib.Path({captured_1:?}).write_text(prompt)
+    mode_path.write_text("complete")
+    comments = {incomplete:?}
+else:
+    pathlib.Path({captured_2:?}).write_text(prompt)
+    comments = {complete:?}
+reply = json.dumps({{"verdict": "approve", "comments": comments, "files": files}})
+print(json.dumps({{"type": "final", "sessionId": "dsh-gate", "reason": {{"kind": "completed"}}, "text": reply}}))
+"###,
+        captured_1 = captured_prompt_1,
+        captured_2 = captured_prompt_2,
+        mode_file = mode_file,
+        incomplete = incomplete_comments,
+        complete = complete_comments,
+    );
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let executor = HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Dsh, fake_dsh)],
+    };
+    hub.set_reviewer(Arc::new(executor));
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Dsh,
+        model: "default".into(),
+    }]);
+
+    let work_list_text = "Task A3 work list: check callers and worker-sandbox constraints";
+    let app = daemon_router(&hub);
+    let res = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({
+                "work_list": work_list_text
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let g: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = g["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+    let settled = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval,
+        "{settled:?}"
+    );
+    assert_eq!(settled.revise_rounds, 1);
+    assert_ne!(settled.head_sha, first_head_sha);
+    assert_eq!(attempts_of(&hub, &run_id).len(), 2);
+    assert_eq!(settled.reviews.len(), 2);
+    assert_eq!(settled.reviews[0].verdict, ReviewVerdict::Revise);
+    assert_eq!(
+        settled.reviews[0].comments,
+        format!(
+            "Review approval rejected by host: missing required section(s): ## Callers.\n\n{incomplete_comments}"
+        )
+    );
+    assert_eq!(settled.reviews[1].verdict, ReviewVerdict::Approve);
+    assert_eq!(settled.reviews[1].comments, complete_comments);
+
+    let seen_prompt_1 = std::fs::read_to_string(&captured_prompt_1).unwrap();
+    for needle in [
+        "## Callers",
+        "## Safety constraints",
+        "## Frequency claims",
+        work_list_text,
+        "\"allowed_paths\":[\"result-*.txt\"]",
+        "result-1.txt",
+    ] {
+        assert!(
+            seen_prompt_1.contains(needle),
+            "round 1 prompt missing {needle}"
+        );
+    }
+    let seen_prompt_2 = std::fs::read_to_string(&captured_prompt_2).unwrap();
+    assert!(
+        seen_prompt_2.contains(work_list_text),
+        "round 2 prompt missing work_list"
+    );
+    assert!(
+        seen_prompt_2.contains("result-2.txt"),
+        "round 2 prompt missing revised file result-2.txt"
+    );
+
+    server.abort();
+    hub.close().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_gate_http_tool_defaults_and_single_active_enforcement() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(&repo, &["config", "core.autocrlf", "false"]);
+    git_cmd(&repo, &["config", "core.eol", "lf"]);
+    git_cmd(&repo, &["config", "user.name", "Fixture"]);
+    git_cmd(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+    git_cmd(&repo, &["add", "."]);
+    git_cmd(&repo, &["commit", "-m", "main base"]);
+    let base_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    let mirrors = MirrorManager::new(dir.path()).unwrap();
+    let run1_id = "ra0000001".to_owned();
+    let run_git_1 = mirrors.admit(&repo, &run1_id, "main").unwrap();
+    let work = dir.path().join("work-jb");
+    git_cmd(
+        dir.path(),
+        &[
+            "clone",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            repo.to_str().unwrap(),
+            work.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&work, &["config", "core.autocrlf", "false"]);
+    git_cmd(&work, &["config", "core.eol", "lf"]);
+    git_cmd(&work, &["config", "user.name", "Worker"]);
+    git_cmd(&work, &["config", "user.email", "worker@example.invalid"]);
+    std::fs::write(work.join("src/one.rs"), "pub fn one() -> i32 { 1 }\n").unwrap();
+    git_cmd(&work, &["add", "."]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 1",
+            "--trailer",
+            &format!("Run-Id: {run1_id}"),
+        ],
+    );
+    let c1_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run1_id}/a1"),
+        ],
+    );
+    git_cmd(&repo, &["branch", "lead/gate-local", &base_sha]);
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            run_git_1.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run1_id}/a1:refs/heads/lead/gate-local"),
+        ],
+    );
+
+    let run2_id = "ra0000002".to_owned();
+    let run_git_2 = mirrors.admit(&repo, &run2_id, "lead/gate-local").unwrap();
+    git_cmd(&work, &["checkout", "-B", "task2", &c1_sha]);
+    std::fs::write(work.join("src/two.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+    git_cmd(&work, &["add", "."]);
+    git_cmd(
+        &work,
+        &[
+            "commit",
+            "-m",
+            "task 2",
+            "--trailer",
+            &format!("Run-Id: {run2_id}"),
+        ],
+    );
+    let c2_sha = git_cmd(&work, &["rev-parse", "HEAD"]);
+    git_cmd(
+        &work,
+        &[
+            "push",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("HEAD:refs/heads/agent/{run2_id}/a1"),
+        ],
+    );
+    git_cmd(
+        &repo,
+        &[
+            "fetch",
+            run_git_2.mirror.to_str().unwrap(),
+            &format!("refs/heads/agent/{run2_id}/a1:refs/heads/lead/gate-local"),
+        ],
+    );
+
+    let repo_str = repo.to_str().unwrap().to_owned();
+    let mirror_str = run_git_2.mirror.to_str().unwrap().to_owned();
+    let r1 = run1_id.clone();
+    let r2 = run2_id.clone();
+    let b_sha = base_sha.clone();
+    let c1 = c1_sha.clone();
+    let c2 = c2_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-jb','Worker','worker','codex',?1,'api','gpt-5','now'),
+                       ('w-jb2','Worker2','worker','codex',?1,'api','gpt-5','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                 VALUES('t-jb','hub',?1,'Job B1','{\"goal\":\"deliver job b1\",\"allowed_paths\":[\"src/**\"],\"acceptance_criteria\":[\"both tasks\"]}', 'explicit_user',6,2,'active','now','now')",
+                [&repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,observed_sha,result_sha,status,accepted_attempt_id,result_source,created_at,updated_at)
+                 VALUES(?1,'t-jb','hub','w-jb','req-jb1',?3,'codex','gpt-5','task 1',?4,'main',?5,?6,?6,'done',71,'agent','now','now'),
+                       (?2,'t-jb','hub','w-jb2','req-jb2',?3,'codex','gpt-5','task 2',?4,'lead/gate-local',?6,?7,?7,'done',72,'agent','now','now')",
+                params![r1, r2, repo_str, mirror_str, b_sha, c1, c2],
+            )?;
+            db.execute(
+                "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at,ended_at)
+                 VALUES(71,?1,1,?3,?5,'completed','now','now'),
+                       (72,?2,1,?4,?5,'completed','now','now')",
+                params![r1, r2, format!("agent/{r1}/a1"), format!("agent/{r2}/a1"), repo_str],
+            )?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at,ended_at)
+                 VALUES(71,'w-jb',?1,71,'start','completed','authorized','host','boot','tok-71','now','now'),
+                       (72,'w-jb2',?2,72,'start','completed','authorized','host','boot','tok-72','now','now')",
+                params![r1, r2],
+            )?;
+            db.execute(
+                "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                 VALUES(?1,71,71,1,?3,'now'),
+                       (?2,72,72,1,?4,'now')",
+                params![
+                    r1,
+                    r2,
+                    format!("{{\"sha\":\"{c1}\",\"tests\":null}}"),
+                    format!("{{\"sha\":\"{c2}\",\"tests\":null}}"),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    struct CaptureReviewer(Mutex<Vec<polyclave_hub::pr_gate::ReviewWorktreeRequest>>);
+    impl polyclave_hub::pr_gate::ReviewerExecutor for CaptureReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<(), polyclave_hub::Error> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            req: polyclave_hub::pr_gate::ReviewWorktreeRequest,
+        ) -> polyclave_hub::scm::BoxFuture<
+            'a,
+            Result<polyclave_hub::pr_gate::ReviewOutcome, polyclave_hub::Error>,
+        > {
+            self.0.lock().unwrap().push(req);
+            Box::pin(async {
+                Ok(polyclave_hub::pr_gate::ReviewOutcome {
+                    verdict: ReviewVerdict::Approve,
+                    comments: "## Callers\nNo callers.\n\n## Safety constraints\nSafe.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                })
+            })
+        }
+    }
+    let reviewer = Arc::new(CaptureReviewer(Mutex::new(Vec::new())));
+    hub.set_reviewer(reviewer.clone());
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    let defaults_res = app
+        .clone()
+        .oneshot(authed_get(&format!("/api/runs/{run2_id}/pr-gate-defaults")))
+        .await
+        .unwrap();
+    assert_eq!(defaults_res.status(), StatusCode::OK);
+    let defaults_body: Value =
+        serde_json::from_slice(&defaults_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(defaults_body["branch"], "lead/gate-local");
+
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    assert_eq!(gate_json["kind"], "job_branch");
+    assert_eq!(gate_json["job_branch"], "lead/gate-local");
+    hub.wait_pr_gate(&gate_id).await;
+
+    let settled = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(settled.base_sha, base_sha);
+    assert_eq!(settled.head_sha, c2_sha);
+    assert_eq!(settled.host_checks.len(), 1);
+    assert!(settled.host_checks[0].passed);
+    {
+        let seen = reviewer.0.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].chunk_text.contains("pub fn one()"));
+        assert!(seen[0].chunk_text.contains("pub fn two()"));
+        assert!(seen[0]
+            .work_list
+            .as_deref()
+            .is_some_and(|w| w.contains("deliver job b1")
+                && w.contains("task 1")
+                && w.contains("task 2")));
+    }
+
+    // Second active gate for the same job branch via HTTP (from run1) or Hub tool is rejected.
+    let dup_http = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run1_id}/run"),
+            json!({ "job_branch": "lead/gate-local" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dup_http.status(), StatusCode::CONFLICT);
+
+    hub.store
+        .hub_enqueue("hub", "req-dup-jb-tool", "gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    assert!(hub
+        .call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({"run_id": run1_id, "branch": "lead/gate-local"})
+        )
+        .await
+        .is_err());
+
+    hub.close().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_auto_offer_populates_work_list_and_revises_via_worker_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, hub, repo, server) = worker_hub().await;
+    let repo_path = polyclave_os::canonical_real_path(FsPath::new(&repo)).unwrap();
+    std::fs::write(repo_path.join("result-0.txt"), "prior\n").unwrap();
+    git_cmd(&repo_path, &["add", "result-0.txt"]);
+    git_cmd(&repo_path, &["commit", "-m", "seed result-0"]);
+    let base_sha = git_cmd(&repo_path, &["rev-parse", "main"]);
+    git_cmd(&repo_path, &["branch", "lead/auto-job", &base_sha]);
+    hub.store
+        .set_job_branch_host_checks_enabled(repo_path.to_str().unwrap(), true)
+        .unwrap();
+
+    let message = hub
+        .store
+        .hub_enqueue("hub", "req-jb-auto", "deliver auto job")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            message.id,
+            "Auto job branch",
+            json!({
+                "goal": "deliver auto job branch",
+                "allowed_paths": ["result-*.txt"],
+                "forbidden_actions": ["no push"],
+                "acceptance_criteria": ["passes check"]
+            }),
+            6,
+        )
+        .unwrap();
+    let (run, _) = hub
+        .runs
+        .accept_local_worker(polyclave_core::runs::RunRequest {
+            hub_session_id: "hub".into(),
+            request_id: "req-jb-auto".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: std::path::PathBuf::from(&repo),
+            instructions: "Fixture: job delivery".into(),
+            base_branch: "lead/auto-job".into(),
+            ticket_id: Some(ticket.id.clone()),
+            review_only: false,
+        })
+        .unwrap();
+    let delivered = run_turn(&hub, &run.id, TurnMode::Start, "Fixture: job delivery").await;
+    assert_eq!(delivered.status, polyclave_proto::RunStatus::Done);
+    let r1_sha = delivered.result_sha.clone().unwrap();
+    let mirror = hub
+        .store
+        .read({
+            let rid = run.id.clone();
+            move |db| {
+                db.query_row("SELECT mirror_remote FROM runs WHERE id=?1", [&rid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(Into::into)
+            }
+        })
+        .unwrap();
+    polyclave_core::mirror::MirrorManager::fast_forward_job_branch_in_repo(
+        &repo_path,
+        FsPath::new(&mirror),
+        "lead/auto-job",
+        &git_cmd(&repo_path, &["rev-parse", "refs/heads/lead/auto-job"]),
+        &r1_sha,
+    )
+    .unwrap();
+
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            true,
+        )
+        .unwrap();
+
+    let captured_prompt = dir.path().join("auto-job-prompt.txt");
+    let count_file = dir.path().join("auto-job-count.txt");
+    std::fs::write(&count_file, "0").unwrap();
+    let fake_dsh = dir.path().join("fake-dsh-auto-job");
+    let approve_comments =
+        "## Callers\nNone.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE";
+    let revise_comments =
+        "## Callers\nNone.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nOnce.\n\nVERDICT: REQUEST CHANGES";
+    let script = format!(
+        r###"#!/usr/bin/env python3
+import json, pathlib, sys
+prompt = sys.stdin.read()
+files = []
+for line in prompt.splitlines():
+    if line.startswith("Files: "):
+        files = [f.strip() for f in line[len("Files: "):].split(",") if f.strip()]
+pathlib.Path(r"{captured}").write_text(prompt)
+cnt_p = pathlib.Path(r"{cnt}")
+n = int(cnt_p.read_text().strip()) + 1
+cnt_p.write_text(str(n))
+verdict = "revise" if n == 1 else "approve"
+comments = {revise} if n == 1 else {approve}
+reply = json.dumps({{"verdict": verdict, "comments": comments, "files": files}})
+print(json.dumps({{"type": "final", "sessionId": "s-auto", "reason": {{"kind": "completed"}}, "text": reply}}))
+"###,
+        captured = captured_prompt.display(),
+        cnt = count_file.display(),
+        revise = serde_json::to_string(revise_comments).unwrap(),
+        approve = serde_json::to_string(approve_comments).unwrap(),
+    );
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    hub.set_reviewer(Arc::new(HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Dsh, fake_dsh)],
+    }));
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Dsh,
+        model: "default".into(),
+    }]);
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), "test -f result-0.txt && test -f result-1.txt && test -f result-2.txt && echo ok".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+        ]),
+    ));
+
+    hub.offer_pr_gate_for_done_locked(&run.id).await;
+    let gate = hub
+        .store
+        .active_job_branch_gate(&ticket.id, "lead/auto-job")
+        .unwrap()
+        .expect("auto-offered job branch gate");
+    hub.wait_pr_gate(&gate.id).await;
+
+    let settled = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval,
+        "{settled:?}"
+    );
+    assert_eq!(settled.revise_rounds, 1);
+    assert_eq!(settled.base_sha, base_sha);
+    assert_ne!(settled.head_sha, r1_sha);
+    assert_eq!(
+        git_cmd(&repo_path, &["rev-parse", "refs/heads/lead/auto-job"]),
+        settled.head_sha
+    );
+    assert_eq!(settled.host_checks.len(), 1);
+    assert!(settled.host_checks[0].passed);
+    let prompt_seen = std::fs::read_to_string(&captured_prompt).unwrap();
+    assert!(prompt_seen.contains("deliver auto job branch"));
+    assert!(prompt_seen.contains("Fixture: job delivery"));
+
+    server.abort();
+    hub.close().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn local_only_job_branch_gate_merges_main_end_to_end_and_refuses_unsafe_states() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, base_sha, c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-local-b2");
+    // Confirm the scratch project has no remote at all.
+    assert!(git_cmd(&repo, &["remote"]).is_empty());
+
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "test -f src/one.rs && test -f src/two.rs && echo b2-checks-ok".into(),
+                ],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    // Reviewer stays required for job-branch gates: ReviewMode::Off must be refused.
+    let off_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local-b2", "review_mode": "off" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(off_res.status(), StatusCode::BAD_REQUEST);
+    let off_body: Value =
+        serde_json::from_slice(&off_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        off_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("reviewer")),
+        "{off_body:?}"
+    );
+
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local-b2" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    let awaiting = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        awaiting.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // 1. Dirty checked-out `main` is refused, leaves gate at awaiting_human_approval, and preserves file contents.
+    assert_eq!(git_cmd(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    std::fs::write(repo.join("src/base.rs"), "pub fn dirty_user_edit() {}\n").unwrap();
+    std::fs::write(repo.join("scratch.txt"), "keep-me\n").unwrap();
+    let dirty_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(dirty_res.status(), StatusCode::CONFLICT);
+    let dirty_body: Value =
+        serde_json::from_slice(&dirty_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        dirty_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("dirty")),
+        "{dirty_body:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_sha);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("src/base.rs")).unwrap(),
+        "pub fn dirty_user_edit() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("scratch.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Restore clean working tree on main.
+    git_cmd(&repo, &["checkout", "--", "src/base.rs"]);
+    std::fs::remove_file(repo.join("scratch.txt")).unwrap();
+
+    // 2. Non-fast-forward `main` (diverged commit) is refused and leaves main and gate untouched.
+    std::fs::write(repo.join("diverged.txt"), "side\n").unwrap();
+    git_cmd(&repo, &["add", "diverged.txt"]);
+    git_cmd(&repo, &["commit", "-m", "diverged on main"]);
+    let diverged_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let non_ff_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(non_ff_res.status(), StatusCode::CONFLICT);
+    let non_ff_body: Value =
+        serde_json::from_slice(&non_ff_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(
+        non_ff_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("fast-forward")),
+        "{non_ff_body:?}"
+    );
+    assert_eq!(
+        git_cmd(&repo, &["rev-parse", "refs/heads/main"]),
+        diverged_sha
+    );
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Reset main back to base_sha, then test CAS refusal when main moved forward to c1_sha != base_sha.
+    git_cmd(&repo, &["reset", "--hard", &c1_sha]);
+    let cas_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cas_res.status(), StatusCode::CONFLICT);
+    let cas_body: Value =
+        serde_json::from_slice(&cas_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        cas_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("moved")),
+        "{cas_body:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c1_sha);
+
+    // Reset main back to base_sha cleanly.
+    git_cmd(&repo, &["reset", "--hard", &base_sha]);
+
+    // 3. Clean checked-out `main` fast-forwards to c2_sha and updates the working tree.
+    let approve_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::OK);
+    let merged_body: Value =
+        serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(merged_body["status"], "merged");
+    assert_eq!(merged_body["base_branch"], "main");
+    assert_eq!(merged_body["merged_sha"], c2_sha);
+    assert!(merged_body["approved_at"].as_str().is_some());
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c2_sha);
+    assert_eq!(
+        git_cmd(&repo, &["rev-parse", "refs/heads/lead/gate-local-b2"]),
+        c2_sha
+    );
+    assert!(repo.join("src/one.rs").is_file());
+    assert!(repo.join("src/two.rs").is_file());
+    assert!(git_cmd(&repo, &["remote"]).is_empty());
+
+    // 4. Second approval is idempotent and returns the same merged gate.
+    let second_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second_res.status(), StatusCode::OK);
+    let second_body: Value =
+        serde_json::from_slice(&second_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(second_body["status"], "merged");
+    assert_eq!(second_body["merged_sha"], c2_sha);
+    assert_eq!(second_body["approved_at"], merged_body["approved_at"]);
+
+    // 5. Gate history is readable from GET /api/pr-gates/{id}.
+    let get_res = app
+        .clone()
+        .oneshot(authed_get(&format!("/api/pr-gates/{gate_id}")))
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let history: Value =
+        serde_json::from_slice(&get_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(history["status"], "merged");
+    assert_eq!(history["base_branch"], "main");
+    assert_eq!(history["merged_sha"], c2_sha);
+    assert!(history["approved_at"].as_str().is_some());
+    assert!(history["status_detail"]
+        .as_str()
+        .is_some_and(|d| d.contains("lead/gate-local-b2") && d.contains(&c2_sha)));
+    assert_eq!(history["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(history["host_checks"].as_array().unwrap().len(), 1);
+    assert!(history["host_checks"][0]["passed"].as_bool().unwrap());
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn github_mode_job_branch_gate_approval_refuses_with_later_job_message() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-gh-refuse");
+    let r2 = run2_id.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO run_publish_origins(run_id,urls_json,push_urls_json,captured_at)
+                 VALUES(?1,'[\"https://github.com/org/repo.git\"]','[]','now')",
+                [&r2],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "git".into(),
+                args: vec!["status".into(), "--short".into()],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-gh-refuse", "repo_slug": "org/repo" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    let approve_res = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve_res.status(), StatusCode::CONFLICT);
+    let body: Value =
+        serde_json::from_slice(&approve_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(
+        body["message"],
+        "GitHub push for job-branch gates is a later job"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_sha);
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn job_branch_gate_refuses_caller_base_branch_per_run_job_branch_and_foreign_job_branch() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, run1_id, run2_id, base_sha, _c1_sha, _c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/owned-job");
+
+    // Create another branch `lead/foreign` whose commit does NOT belong to ticket `t-b2`,
+    // and another per-Run ticket/run `r-per-run` on `main`.
+    let foreign_work = dir.path().join("foreign-work");
+    git_cmd(
+        dir.path(),
+        &[
+            "clone",
+            repo.to_str().unwrap(),
+            foreign_work.to_str().unwrap(),
+        ],
+    );
+    git_cmd(&foreign_work, &["config", "user.name", "Other"]);
+    git_cmd(
+        &foreign_work,
+        &["config", "user.email", "other@example.invalid"],
+    );
+    git_cmd(
+        &foreign_work,
+        &["checkout", "-b", "lead/foreign", &base_sha],
+    );
+    std::fs::write(foreign_work.join("src/foreign.rs"), "pub fn foreign() {}\n").unwrap();
+    git_cmd(&foreign_work, &["add", "."]);
+    git_cmd(&foreign_work, &["commit", "-m", "foreign commit"]);
+    git_cmd(
+        &foreign_work,
+        &[
+            "push",
+            repo.to_str().unwrap(),
+            "HEAD:refs/heads/lead/foreign",
+        ],
+    );
+
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    let app = daemon_router(&hub);
+    hub.store
+        .hub_enqueue("hub", "req-jb-scope-tool", "check scope")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+
+    // 1. A job-branch request carrying caller `base_branch` is refused (HTTP + Hub tool).
+    let http_base_override = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/owned-job", "job_branch": "lead/owned-job", "base_branch": "release" }),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        http_base_override.status().is_client_error(),
+        "{}",
+        http_base_override.status()
+    );
+    assert!(matches!(
+        hub.call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({
+                "run_id": run2_id,
+                "job_branch": "lead/owned-job",
+                "base_branch": "release"
+            }),
+        )
+        .await,
+        Err(Error::Policy)
+    ));
+
+    // 2. A per-Run request carrying `job_branch` is refused (HTTP + Hub tool).
+    let http_per_run_jb = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run1_id}/run"),
+            json!({ "branch": "feat/per-run", "job_branch": "lead/owned-job" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(http_per_run_jb.status(), StatusCode::BAD_REQUEST);
+    assert!(matches!(
+        hub.call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({
+                "run_id": run1_id,
+                "branch": "feat/per-run",
+                "job_branch": "lead/owned-job"
+            }),
+        )
+        .await,
+        Err(Error::Refused(_))
+    ));
+
+    // 3. A `job_branch` not belonging to the Ticket (or with non-lead/<job> form) is refused.
+    for bad_body in [
+        json!({ "job_branch": "lead/foreign" }),
+        json!({ "branch": "lead/foreign" }),
+        json!({ "job_branch": "main" }),
+        json!({ "job_branch": "lead/" }),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(authed_post(
+                &format!("/api/pr-gates/{run1_id}/run"),
+                bad_body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad_body}");
+    }
+    assert!(matches!(
+        hub.call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({ "run_id": run1_id, "job_branch": "lead/foreign" }),
+        )
+        .await,
+        Err(Error::Refused(_))
+    ));
+
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    hub.close().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn job_branch_gate_hub_recovers_awaiting_checks_on_restart() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/hub-restart");
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id,
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/hub-restart".into(),
+                base_branch: "main".into(),
+                base_sha,
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Reviewing)
+        .unwrap();
+    hub.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: c2_sha.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: "## Callers\nNone.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::AwaitingChecks)
+        .unwrap();
+
+    let check_cache = hub.runs.shared_cargo_target_dir(&repo);
+    std::fs::create_dir_all(&check_cache).unwrap();
+    let check_cache = polyclave_os::canonical_real_path(&check_cache).unwrap();
+    let counter_file = check_cache.join("hub-restart-count.txt");
+    let cmd = polyclave_hub::pr_gate::HostCheckCommand {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            format!(
+                "echo run >> '{}' && echo hub-recovered-ok",
+                counter_file.display()
+            ),
+        ],
+        workdir_rel: None,
+        when_touches_prefix: None,
+        pass_base_sha: false,
+        env: Vec::new(),
+    };
+    hub.store
+        .begin_pr_gate_check(&gate.id, &c2_sha, &cmd.display_command())
+        .unwrap();
+
+    struct NeverCalledReviewer;
+    impl polyclave_hub::pr_gate::ReviewerExecutor for NeverCalledReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<(), polyclave_hub::Error> {
+            panic!("reviewer availability must not be required when resuming AwaitingChecks")
+        }
+        fn run_review<'a>(
+            &'a self,
+            _req: polyclave_hub::pr_gate::ReviewWorktreeRequest,
+        ) -> polyclave_hub::scm::BoxFuture<
+            'a,
+            Result<polyclave_hub::pr_gate::ReviewOutcome, polyclave_hub::Error>,
+        > {
+            panic!("reviewer must not run again on AwaitingChecks restart")
+        }
+    }
+    hub.set_reviewer(Arc::new(NeverCalledReviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![cmd]),
+    ));
+
+    hub.recover_job_branch_gates().await;
+    hub.wait_pr_gate(&gate.id).await;
+
+    let settled = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(settled.reviews.len(), 1);
+    assert_eq!(settled.host_checks.len(), 1);
+    assert!(settled.host_checks[0].passed);
+    assert_eq!(
+        std::fs::read_to_string(&counter_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn get_run_blocking_offload_lets_concurrent_runtime_task_progress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    let repo_str = repo.to_str().unwrap().to_owned();
+    hub.store
+        .write({
+            let repo_str = repo_str.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w-block','W Block','worker',?1,'api','m1','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES('t-block','hub',?1,'T','{}','explicit_user',1,1,'active','now','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                     VALUES('r-block','t-block','hub','w-block','req-block',?1,'codex','do work','/m','main','base','done','now','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let caller = ToolScope::new(1, "hub", "hub", &repo_str);
+    let runtime_thread = std::thread::current().id();
+
+    for via_execute_tool in [false, true] {
+        let entered = Arc::new(AtomicBool::new(false));
+        let unblocked = Arc::new(AtomicBool::new(false));
+        let off_runtime = Arc::new(AtomicBool::new(false));
+        let progressed = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let entered_hook = entered.clone();
+        let unblocked_hook = unblocked.clone();
+        let off_runtime_hook = off_runtime.clone();
+        hub.gate_next_get_run(move || {
+            off_runtime_hook.store(
+                std::thread::current().id() != runtime_thread,
+                Ordering::Release,
+            );
+            entered_hook.store(true, Ordering::Release);
+            if release_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                unblocked_hook.store(true, Ordering::Release);
+            }
+        });
+
+        let entered_task = entered.clone();
+        let progressed_task = progressed.clone();
+        let releaser = tokio::spawn(async move {
+            while !entered_task.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+            progressed_task.store(true, Ordering::Release);
+            let _ = release_tx.send(());
+        });
+
+        let res = if via_execute_tool {
+            hub.execute_tool(
+                caller.clone(),
+                "get_run".into(),
+                json!({"run_id": "r-block"}),
+                Stop::default(),
+            )
+            .await
+        } else {
+            hub.call_tool(&caller, "get_run", json!({"run_id": "r-block"}))
+                .await
+        };
+        releaser.await.unwrap();
+        assert!(
+            off_runtime.load(Ordering::Acquire),
+            "get_run executed on the async runtime thread (via_execute_tool={via_execute_tool})"
+        );
+        assert!(
+            progressed.load(Ordering::Acquire),
+            "concurrent task failed to run (via_execute_tool={via_execute_tool})"
+        );
+        assert!(
+            unblocked.load(Ordering::Acquire),
+            "get_run blocked the current_thread runtime while waiting on SQLite (via_execute_tool={via_execute_tool})"
+        );
+        assert_eq!(res.unwrap()["run_id"], "r-block");
+    }
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn get_run_returns_null_end_reason_for_still_running_attempt_and_documents_it() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    let repo_str = repo.to_str().unwrap().to_owned();
+    hub.store
+        .write({
+            let repo_str = repo_str.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w-live','W Live','worker',?1,'api','m1','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at)
+                     VALUES('t-live','hub',?1,'T','{}','explicit_user',1,1,'active','now','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,current_attempt,created_at,updated_at)
+                     VALUES('r-live','t-live','hub','w-live','req-live',?1,'codex','do work','/m','main','base','running',1,'now','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES(1,'r-live',1,'agent/r-live/a1','/tmp/wt-live','running','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,end_reason,started_at,ended_at)
+                     VALUES(1,'w-live','r-live',1,'start','completed','authorized','h','b','tok-live-1','exit','now','now'),
+                           (2,'w-live','r-live',1,'worker_chat','running','authorized','h','b','tok-live-2',NULL,'now',NULL)",
+                    [],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    for is_hub in [true, false] {
+        let tools = tool_list(is_hub);
+        let get_run_tool = tools.iter().find(|t| t["name"] == "get_run").unwrap();
+        let desc = get_run_tool["description"].as_str().unwrap();
+        assert!(desc.contains("end_reason"), "{desc}");
+        assert!(desc.contains("null"), "{desc}");
+    }
+
+    let caller = ToolScope::new(1, "hub", "hub", &repo_str);
+    let while_running = hub
+        .call_tool(&caller, "get_run", json!({"run_id": "r-live"}))
+        .await
+        .unwrap();
+    assert_eq!(while_running["attempt_status"], "running");
+    assert!(
+        while_running["end_reason"].is_null(),
+        "stale end_reason leaked for running attempt: {while_running}"
+    );
+
+    hub.store
+        .write(|db| {
+            db.execute_batch(
+                "UPDATE turns SET status='cancelled', end_reason='cancel', ended_at='now' WHERE id=2;
+                 UPDATE attempts SET status='cancelled', ended_at='now' WHERE id=1;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let after_cancel = hub
+        .call_tool(&caller, "get_run", json!({"run_id": "r-live"}))
+        .await
+        .unwrap();
+    assert_eq!(after_cancel["attempt_status"], "cancelled");
+    assert_eq!(after_cancel["end_reason"], "cancel");
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn local_only_job_branch_approve_handles_main_in_linked_worktree_clean_and_dirty() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-local-wt");
+
+    // Check out the job branch in the primary repo and check out `main` in a linked worktree.
+    git_cmd(&repo, &["checkout", "lead/gate-local-wt"]);
+    let wt_main = dir.path().join("wt-main");
+    git_cmd(
+        &repo,
+        &["worktree", "add", wt_main.to_str().unwrap(), "main"],
+    );
+    let wt_main = polyclave_os::canonical_real_path(&wt_main).unwrap();
+    assert_eq!(
+        git_cmd(&wt_main, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    assert!(!wt_main.join("src/one.rs").exists());
+
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "test -f src/one.rs && test -f src/two.rs && echo wt-checks-ok".into(),
+                ],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local-wt" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Dirty linked `main` worktree -> refused, linked worktree files and `main` untouched,
+    // gate stays at awaiting_human_approval.
+    std::fs::write(wt_main.join("src/base.rs"), "pub fn linked_dirty() {}\n").unwrap();
+    std::fs::write(wt_main.join("wt-keep.txt"), "keep-linked\n").unwrap();
+    let dirty_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    let dirty_status = dirty_res.status();
+    let dirty_bytes = dirty_res.into_body().collect().await.unwrap().to_bytes();
+    let dirty_text = String::from_utf8_lossy(&dirty_bytes);
+    assert_eq!(dirty_status, StatusCode::CONFLICT, "{dirty_text}");
+    let dirty_body: Value = serde_json::from_slice(&dirty_bytes).unwrap();
+    assert!(
+        dirty_body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("dirty")),
+        "{dirty_body:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_sha);
+    assert_eq!(git_cmd(&wt_main, &["rev-parse", "HEAD"]), base_sha);
+    assert_eq!(
+        std::fs::read_to_string(wt_main.join("src/base.rs")).unwrap(),
+        "pub fn linked_dirty() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_main.join("wt-keep.txt")).unwrap(),
+        "keep-linked\n"
+    );
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Restore clean linked `main` worktree -> approval merges by `git merge --ff-only` in that
+    // worktree and updates its files.
+    git_cmd(&wt_main, &["checkout", "--", "src/base.rs"]);
+    std::fs::remove_file(wt_main.join("wt-keep.txt")).unwrap();
+
+    let approve_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    let approve_status = approve_res.status();
+    let approve_bytes = approve_res.into_body().collect().await.unwrap().to_bytes();
+    let approve_text = String::from_utf8_lossy(&approve_bytes);
+    assert_eq!(approve_status, StatusCode::OK, "{approve_text}");
+    let merged_body: Value = serde_json::from_slice(&approve_bytes).unwrap();
+    assert_eq!(merged_body["status"], "merged");
+    assert_eq!(merged_body["merged_sha"], c2_sha);
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c2_sha);
+    assert_eq!(git_cmd(&wt_main, &["rev-parse", "HEAD"]), c2_sha);
+    assert!(wt_main.join("src/one.rs").is_file());
+    assert!(wt_main.join("src/two.rs").is_file());
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn local_only_job_branch_approve_refuses_when_main_moves_after_approval_readiness() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, _run1_id, run2_id, _base_sha, c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/gate-local-race");
+
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), true)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    hub.set_check_runner(Arc::new(
+        polyclave_hub::pr_gate::RealHostCheckRunner::with_commands(vec![
+            polyclave_hub::pr_gate::HostCheckCommand {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "test -f src/one.rs && test -f src/two.rs && echo race-checks-ok".into(),
+                ],
+                workdir_rel: None,
+                when_touches_prefix: None,
+                pass_base_sha: false,
+                env: Vec::new(),
+            },
+        ]),
+    ));
+
+    let app = daemon_router(&hub);
+    let run_res = app
+        .clone()
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2_id}/run"),
+            json!({ "branch": "lead/gate-local-race" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Move `main` forward to c1_sha (an ancestor of c2_sha) after gate reached awaiting_human_approval:
+    // the base check (`expected_base_sha`) must refuse, `main` keeps c1_sha, gate stays awaiting_human_approval.
+    git_cmd(&repo, &["merge", "--ff-only", &c1_sha]);
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c1_sha);
+
+    let err = hub
+        .approve_pr_gate(&gate_id, &c2_sha, Some("hub".into()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Http { status: 409, detail } if detail.contains("moved")),
+        "{err:?}"
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), c1_sha);
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    // Also land an independent commit on `main` after awaiting_human_approval:
+    // HTTP approve route refuses, `main` keeps the moved commit, gate stays awaiting_human_approval.
+    std::fs::write(repo.join("moved-on-main.txt"), "concurrent\n").unwrap();
+    git_cmd(&repo, &["add", "moved-on-main.txt"]);
+    git_cmd(&repo, &["commit", "-m", "concurrent commit on main"]);
+    let moved_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    let race_res = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{gate_id}/approve"),
+            json!({ "expected_sha": c2_sha, "hub_session_id": "hub" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(race_res.status(), StatusCode::CONFLICT);
+    assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), moved_sha);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("moved-on-main.txt")).unwrap(),
+        "concurrent\n"
+    );
+    assert_eq!(
+        hub.store.pr_gate(&gate_id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+
+    hub.close().await;
+}
+
+async fn mcode_dispatch_call(
+    hub: &Hub,
+    credential: &str,
+    ticket_id: &str,
+    request_id: &str,
+    repo_str: &str,
+    instructions: &str,
+    review_only: bool,
+) -> Value {
+    let req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {credential}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "dispatch_task",
+                    "arguments": {
+                        "ticket_id": ticket_id, "hub_session_id": "hub",
+                        "request_id": request_id, "vendor": "mcode",
+                        "model": "MiniMax-M4", "repo_cwd": repo_str,
+                        "base_branch": "main", "instructions": instructions,
+                        "review_only": review_only
+                    }
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Router::new()
+            .route("/mcp", axum::routing::post(super::http::mcp))
+            .with_state(hub.clone())
+            .oneshot(req),
+    )
+    .await
+    .expect("dispatch_task timed out")
+    .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn mcode_non_review_dispatch_is_refused_and_creates_no_run() {
+    let (_dir, hub, repo_str, worker_server) = worker_hub().await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
+
+    let msg = hub
+        .store
+        .hub_enqueue(
+            "hub",
+            "mcode-refuse-1",
+            "dispatch mcode without review_only",
+        )
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "Refuse non-review mcode",
+            json!({
+                "goal": "check refusal", "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"], "acceptance_criteria": ["refused before Run row"]
+            }),
+            4,
+        )
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+
+    let body = mcode_dispatch_call(
+        &hub,
+        claim.turn_credential(),
+        &ticket.id,
+        "req-mcode-non-review",
+        &repo_str,
+        "try worker",
+        false,
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+
+    let run_count: i64 = hub
+        .store
+        .read(|db| Ok(db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(run_count, 0);
+
+    worker_server.abort();
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdict() {
+    use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), polyclave_adapters::Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    // Sign in isolated mcode_data_dir.
+    let data_dir = mcode_data_dir(dir.path()).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    // Build polyclaved so the real ACP bridge drives the fake mcode.
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--message-format=json",
+            "-p",
+            "polyclaved",
+            "--bin",
+            "polyclaved",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let supervisor = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|v| {
+            (v["reason"] == "compiler-artifact" && v["target"]["name"] == "polyclaved")
+                .then(|| v["executable"].as_str().map(PathBuf::from))
+                .flatten()
+        })
+        .unwrap();
+
+    // Wrap Task 1's fake mcode so it submits a valid review verdict over the injected host MCP server.
+    let task1_fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/polyclave-adapters/tests/fixtures/mcode/mcode")
+        .canonicalize()
+        .unwrap();
+    let mcode_wrapper = dir.path().join("mcode");
+    std::fs::write(
+        &mcode_wrapper,
+        format!(
+            r###"#!/usr/bin/env python3
+import json, subprocess, sys, threading, urllib.request
+p = subprocess.Popen([{m}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+lk, cfg, pid, rid, br = threading.Lock(), None, None, None, None
+wd = threading.Timer(25.0, lambda: p.poll() is None and p.kill())
+wd.daemon = True
+wd.start()
+def pump():
+    global cfg, pid, rid, br
+    try:
+        for ln in sys.stdin:
+            s = ln.strip()
+            if s:
+                m = json.loads(s)
+                mt = m.get("method")
+                if mt == "session/new":
+                    sv = m.get("params", {{}}).get("mcpServers", [])
+                    if sv:
+                        with lk: cfg = sv[0]
+                elif mt == "session/prompt":
+                    r, b = None, None
+                    for blk in m.get("params", {{}}).get("prompt", []):
+                        for row in blk.get("text", "").splitlines():
+                            if row.startswith("Run: "): r = row[5:].strip()
+                            elif row.startswith("Attempt branch: "): b = row[16:].strip()
+                    with lk: pid, rid, br = m.get("id"), r, b
+            p.stdin.write(ln); p.stdin.flush()
+    except (BrokenPipeError, OSError): pass
+    finally:
+        try: p.stdin.close()
+        except OSError: pass
+threading.Thread(target=pump, daemon=True).start()
+try:
+    for out in p.stdout:
+        s = out.strip()
+        if s:
+            rsp = json.loads(s)
+            with lk: cp, cc, cr, cb = pid, cfg, rid, br
+            if cp is not None and rsp.get("id") == cp:
+                if not cc or not cr or not cb:
+                    sys.stderr.write(f"missing mcp/run_id/branch: {{cc is not None}} {{cr}} {{cb}}\n"); sys.exit(1)
+                hdr = {{h["name"]: h["value"] for h in cc.get("headers", [])}}
+                hdr["Content-Type"] = "application/json"
+                rep = "## Callers\nmain -> run (README.md:1, once).\n\n## Safety constraints\nRead-only review; no edits.\n\n## Frequency claims\n2nd, 10th, 100th call idempotent.\n\n## Findings\nNo blocking issues.\n\nVERDICT: APPROVE WITH NITS"
+                body = json.dumps({{"jsonrpc": "2.0", "id": 77, "method": "tools/call", "params": {{"name": "submit_result", "arguments": {{"run_id": cr, "branch": cb, "complete": True, "report": rep}}}}}}).encode()
+                with urllib.request.urlopen(urllib.request.Request(cc["url"], data=body, headers=hdr), timeout=10) as r:
+                    res = json.loads(r.read().decode())
+                if res.get("error") is not None or res.get("result", {{}}).get("isError"):
+                    sys.stderr.write(f"submit_result rejected: {{res}}\n"); sys.exit(1)
+        sys.stdout.write(out); sys.stdout.flush()
+finally:
+    wd.cancel()
+    if p.poll() is None:
+        p.terminate()
+        try: p.wait(timeout=2)
+        except subprocess.TimeoutExpired: p.kill(); p.wait(timeout=2)
+    else: p.wait()
+"###,
+            m = serde_json::to_string(task1_fake_mcode.to_str().unwrap()).unwrap(),
+        ),
+    ).unwrap();
+    std::fs::set_permissions(&mcode_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (_dir, hub, repo_str, worker_server) = worker_hub_in(
+        dir,
+        supervisor,
+        Some(mcode_wrapper),
+        Some(Arc::new(PassThroughIsolation)),
+    )
+    .await;
+    hub.set_test_provider(Arc::new(StaticHubProvider));
+
+    let msg = hub
+        .store
+        .hub_enqueue("hub", "mcode-review-1", "dispatch mcode review")
+        .unwrap();
+    let ticket = hub
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "mcode review-only run",
+            json!({
+                "goal": "review README.md", "allowed_paths": ["README.md"],
+                "forbidden_actions": ["no edits"], "acceptance_criteria": ["valid verdict"]
+            }),
+            4,
+        )
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+
+    let dispatch_json = mcode_dispatch_call(
+        &hub,
+        claim.turn_credential(),
+        &ticket.id,
+        "req-mcode-review-1",
+        &repo_str,
+        "Review README.md only.",
+        true,
+    )
+    .await;
+    assert_eq!(dispatch_json["result"]["isError"], false, "{dispatch_json}");
+    let dispatched: Value = serde_json::from_str(
+        dispatch_json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let run_id = dispatched["id"].as_str().unwrap().to_owned();
+
+    let runner = hub.runner.clone();
+    let idle = tokio::time::timeout(
+        std::time::Duration::from_secs(35),
+        tokio::task::spawn_blocking(move || runner.wait_idle(std::time::Duration::from_secs(30))),
+    )
+    .await
+    .map(|res| res.unwrap())
+    .unwrap_or(false);
+    if !idle {
+        worker_server.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
+        panic!("mcode review_only run {run_id} did not become idle within 30s");
+    }
+
+    let get_req = Request::post("/mcp")
+        .header("authorization", format!("Bearer {}", claim.turn_credential()))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_run", "arguments": { "run_id": run_id }}}).to_string()))
+        .unwrap();
+    let get_res = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Router::new()
+            .route("/mcp", axum::routing::post(super::http::mcp))
+            .with_state(hub.clone())
+            .oneshot(get_req),
+    )
+    .await
+    .expect("get_run timed out")
+    .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let get_bytes = get_res.into_body().collect().await.unwrap().to_bytes();
+    let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+    let run_view: Value =
+        serde_json::from_str(get_json["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(run_view["status"], "done", "{run_view}");
+    assert_eq!(run_view["review_only"], true);
+    assert_eq!(run_view["verdict"], "APPROVE WITH NITS", "{run_view}");
+    assert_eq!(run_view["valid_review"], true, "{run_view}");
+
+    worker_server.abort();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
+}

@@ -65,6 +65,8 @@ mod tools;
 pub use http::{mesh_router, router};
 use tools::tool_list;
 #[cfg(test)]
+mod gate_and_vendor_tests;
+#[cfg(test)]
 mod project_delete_tests;
 #[cfg(test)]
 mod reviewer_sender_tests;
