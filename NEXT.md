@@ -17,7 +17,7 @@ Task workflows and native agent capabilities are designed in [D32](docs/superpow
 
 ## Prepared job · `m00-mcode-worker` (user, 2026-12-15) · dispatch when the merge reviewer relays it
 
-The user decided that MiniMax-M4 may take every role DeepSeek Flash takes (spec 31, M09). This job makes it a coding Worker; `m00-mcode-hub` (Hub, Manager, PR Gate reviewer, council seat) follows after it merges. Work list: [m00-mcode-worker](docs/superpowers/plans/2026-12-15-polyclave-v5-m00-mcode-worker.md). New Ticket, budget 6 Runs: three Workers `agy` / `gemini-4-hydrogen-medium`; reviews `claude` / `claude-sonnet-5-5` (`medium`) and `mcode` / `MiniMax-M4`, both `review_only`; one fix. No codex. Gemini commits use the AGENTS.md co-author line.
+The user decided that MiniMax-M4 may take every role DeepSeek Flash takes (spec 31, M09). This job makes it a coding Worker; `m00-mcode-hub` (Hub, Manager, PR Gate reviewer, council seat) follows after it merges. Work list: [m00-mcode-worker](docs/superpowers/plans/2026-12-15-polyclave-v5-m00-mcode-worker.md). New Ticket, budget 6 Runs: three Workers `agy` / `gemini-4-hydrogen-medium`; one `review_only` review by `claude` / `claude-sonnet-5-5` (`medium`); up to two fixes. The user said on 2026-12-15 that M4 needs no more model evaluation ("不用继续测试m4模型了，可以直接接入了"), so the second M4 review is dropped. Then [m00-mcode-hub](docs/superpowers/plans/2026-12-15-polyclave-v5-m00-mcode-hub.md) after this job merges. No codex. Gemini commits use the AGENTS.md co-author line.
 
 ## Done job · `m00-mcode-acp` (user, 2026-12-15; merged, Task 3 passed)
 

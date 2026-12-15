@@ -1,14 +1,13 @@
 # M00 · `m00-mcode-worker`: MiniMax-M4 as a coding Worker through `mcode acp`
 
-**Decision (user, 2026-12-15).** "M4 的能力可以对标 deepseek flash 了，所有的角色都可以做了": MiniMax-M4 may take every role DeepSeek Flash takes (Worker, Reviewer, Hub/lead, Manager, PR Gate reviewer, council seat). Spec 31 records it. The roles come in two small jobs: this job (Worker), then `m00-mcode-hub` (Hub, PR Gate reviewer, council seat; outline at the end, detailed after this job merges).
+**Decision (user, 2026-12-15).** "M4 的能力可以对标 deepseek flash 了，所有的角色都可以做了": MiniMax-M4 may take every role DeepSeek Flash takes (Worker, Reviewer, Hub/lead, Manager, PR Gate reviewer, council seat). Spec 31 records it. The roles come in two small jobs: this job (Worker), then `m00-mcode-hub` (Hub, Manager, PR Gate reviewer, council seat).
 
 **Starting point.** `m00-mcode-acp` merged (`94edb8e`, fix `829a6c3`): `mcode acp` runs behind the host ACP bridge with `MINIMAX_DATA_DIR` set to `isolated-homes/mcode`, the user is signed in there, and a real `review_only` Run on MiniMax-M4 returned a valid verdict (`r94bb7395`). Dispatch refuses mcode unless `review_only` is true (`crates/polyclave-core/src/runs.rs`, `bins/polyclaved/src/lead_mcp_tools.rs`), the runner calls only `mcode_acp_reviewer`, and the mcode Seatbelt profile keeps the worktree read-only.
 
 ## Tasks
 
-New Ticket, budget 6 Runs (three Workers, two reviews, one fix). Workers `agy` / `gemini-4-hydrogen-medium`. Reviews, both `review_only` over the whole branch: `claude` / `claude-sonnet-5-5` (`medium`), and `mcode` / `MiniMax-M4` as a second reviewer. Compare the two verdicts in the report. Branch `lead/m00-mcode-worker` from the latest `main`, or Run result branches when the lead shell cannot create it. Workers never run the real `mcode`, never read `~/.minimax` or `~/.minimax-code`, and never run the installer. No new dependencies. No codex. Gemini commits end with the AGENTS.md co-author line.
+New Ticket, budget 6 Runs (three Workers, one review, up to two fixes). Workers `agy` / `gemini-4-hydrogen-medium`. Review: one `review_only` Run over the whole branch by `claude` / `claude-sonnet-5-5` (`medium`). (User, 2026-12-15: "不用继续测试m4模型了，可以直接接入了". The second M4 review and the verdict comparison are dropped.) Branch `lead/m00-mcode-worker` from the latest `main`, or Run result branches when the lead shell cannot create it. Workers never run the real `mcode`, never read `~/.minimax` or `~/.minimax-code`, and never run the installer. No new dependencies. No codex. Gemini commits end with the AGENTS.md co-author line.
 
-The daemon must run a build at or after `829a6c3` for the mcode review Run.
 
 ### Task 1 · split the hub_api test file
 
@@ -42,18 +41,13 @@ Allowed paths: `crates/polyclave-core/src/runner.rs`, `crates/polyclave-core/src
 
 **Acceptance through the real path.** A `hub_api` test dispatches a Worker Run to the fake mcode, the way real vendors launch: a `/bin/sh` wrapper that `exec`s a differently named script and leaves a long-lived helper child. The fake edits a file in the worktree and calls `submit_result`. The Run reaches `done` with a result commit holding that edit, inside the Ticket's allowed paths. The `review_only` mcode test still passes. Every wait has a deadline. The test must fail without step 1 or step 2.
 
-### Task 4 · real check (merge reviewer, host)
+### Task 4 · real launch check (merge reviewer, host)
 
-After the merge: rebuild and restart the daemon, then one real Worker Run on MiniMax-M4 with a one-file change the merge reviewer chooses (for example a doc wording fix), under its own Ticket. Record the model, wall time, corrections, the result commit, and any write the sandbox refused, in `HANDOFF.md` and spec 31. MiniMax quota needs no separate approval (user, 2026-12-15).
+This checks the Polyclave path, not the model: the first real Reviewer launch failed on a sandbox rule no fake could show (`r9223ed05`). After the merge: rebuild and restart the daemon, then one real Worker Run on MiniMax-M4 with a one-file change (for example a doc wording fix), under its own Ticket. Record any write the sandbox refused and the result commit in `HANDOFF.md`. MiniMax quota needs no separate approval (user, 2026-12-15).
 
-## Next job (outline) · `m00-mcode-hub`
+## Next job · `m00-mcode-hub`
 
-Detailed after this job merges, from what Task 4 shows.
-
-- mcode as a CLI Hub provider (lead and Manager): the ACP bridge with `PermissionPolicy::HostToolsOnly`, as the agy Hub does (`crates/polyclave-hub/src/cli_provider.rs`, today `Vendor::Mcode => return Err(Error::Profile)`); a `mcode_cli` provider profile the user can pick; native session resume through ACP `session/load` or `session/resume`, else host-context continuation.
-- mcode as a one-shot PR Gate reviewer (`DenyAll`, as `agy_one_shot_reviewer`) and as a council seat.
-- The UI lets the user choose mcode wherever it lets them choose dsh.
-- Skills sync (evolution) stays off for mcode until its skills format is known.
+Work list: [m00-mcode-hub](2026-12-15-polyclave-v5-m00-mcode-hub.md). It starts after this job merges (it needs the Task 1 split).
 
 ## Not in this job
 
