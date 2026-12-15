@@ -33,7 +33,7 @@ MiniMax Code capability discovery precedes the historical C1 blind evaluation an
 | 15 | Optional Mesh and a two-daemon test | 10, 13, 26 | M16 after the end-to-end milestone and an explicit scope decision |
 | 16 | Lead work inside Polyclave: Worker gates, `allowed_paths`, Task splitting | PLAN-ISSUES detail items | the user's own lead-job decision is settled |
 | 17 | Non-code tasks | 24 | the user approves a short design note first |
-| last | UI pass (usage page, design-phase screens), Windows checks and the Windows Claude Worker, Linux host, native phone apps, README contributors, agent and API expansion (MiniMax) | 26, 38, 39 | all functional batches merged |
+| last | UI pass (usage page, design-phase screens), Windows checks and the Windows Claude Worker, Linux host, native phone apps, README contributors, agent and API expansion (MiniMax: superseded 2026-12-14, minimal path moved to M00 per spec 31) | 26, 38, 39 | all functional batches merged |
 
 Superseded: the earlier batch 8 Task 3 ("the Hub reviews council proposals") is replaced by the design phase (batch 10). The existing blind council stays as it is; the design phase does not use it. CUA is dropped (decision 26). Self-hosting is the user's own test, not a batch.
 
@@ -77,7 +77,7 @@ First use: the three hidden hand-check projects under `/private/tmp/polyclave-hc
 
 ## Batch 9 — manager foundation (decisions 27, 28, 39, 40; spec 4.7.2 `manager_profiles`, `model_tiers`, `hub_summaries`, `session_notebooks`, `notebook_revisions`, 4.7.3, 4.7.6)
 
-1. **Managers per model vendor.** Table `manager_profiles` (unique per project and model vendor); a manager is a `role='manager'` session bound to one profile and model. Settings: add, enable, disable a manager per project; default reasoning effort `high`. API managers (OpenAI-compatible, for example DeepSeek) are allowed. MiniMax is deferred to the last stage (decision 39).
+1. **Managers per model vendor.** Table `manager_profiles` (unique per project and model vendor); a manager is a `role='manager'` session bound to one profile and model. Settings: add, enable, disable a manager per project; default reasoning effort `high`. API managers (OpenAI-compatible, for example DeepSeek) are allowed. MiniMax was deferred to the last stage (decision 39); superseded 2026-12-14 by M00/M09 ([spec 31](../specs/v5/31-minimax.md)).
 2. **Model floors (decision 39).** Table `model_tiers` (built-in rows plus user rows): model pattern → model vendor, tier, `manager_allowed`, `manager_default`. Merge it with the batch 8 `model_vendor()` mapping so there is one table. The host refuses a manager model below the floor, or one not in the table, when a manager is created or changed and when batch 11 picks a substitute, and says why.
    - OpenAI: Astra, Sol, Luna allowed; default Sol.
    - Anthropic: Fable, Opus, Sonnet allowed (order Fable > Opus > Sonnet > Haiku); default Opus. Haiku is refused.
@@ -153,4 +153,4 @@ A one-page design note first, approved by the user: where the output goes, netwo
 - Linux host support.
 - Native iOS and Android Tauri apps (the Tailscale web page stays the phone client until then).
 - README contributors section listing human and AI contributors (decision 38).
-- Agent and API expansion: MiniMax through its OpenAI-compatible API, and any other agent or API vendor the user adds then (decision 39).
+- Agent and API expansion: any other agent or API vendor the user adds then (decision 39). MiniMax no longer waits for this stage: since 2026-12-14 its minimal path is in M00 and full role support in M09 ([spec 31](../specs/v5/31-minimax.md)).

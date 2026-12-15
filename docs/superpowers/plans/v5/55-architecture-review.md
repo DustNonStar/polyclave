@@ -21,7 +21,7 @@
 
 ## 13 个原设计议题复查
 
-以最新用户确认及 [P1 补正](../../audits/batch8-9/closeout.md#r33)、[P2 收尾](../../audits/batch8-9/closeout.md#r50)、[Cut 确认](../../audits/batch8-9/closeout.md#r51) 对照 [D11 历史议题](../../specs/v5/11-decisions.md)。旧文档中的待定字样不一律重新提问。
+以最新用户确认及 [P1 补正](../../audits/batch8-9/closeout.md#审阅第-33-篇)、[P2 收尾](../../audits/batch8-9/closeout.md#审阅第-50-篇)、[Cut 确认](../../audits/batch8-9/closeout.md#审阅第-51-篇) 对照 [D11 历史议题](../../specs/v5/11-decisions.md)。旧文档中的待定字样不一律重新提问。
 
 | 原议题 | 当前有效方向 | 如何承接 |
 |---|---|---|

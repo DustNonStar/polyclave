@@ -5,11 +5,13 @@
 | 要解决的问题 | 入口 |
 |---|---|
 | 为什么合并这几条问题，哪些只能共用测试 | [53 归并边界](53-root-causes.md) · [54 原始映射](54-cross-level-ledger.csv) |
-| 哪些由用户决定，哪些仍待实施 | [55 架构对照](55-architecture-review.md) · [31 篇设计](../../specs/v5/README.md) |
+| 哪些由用户决定，哪些仍待实施 | [55 架构对照](55-architecture-review.md) · [33 篇设计](../../specs/v5/README.md) |
 | 排期属于哪一类 | [56 分类](56-classification.md) · [57 逐项排期](57-tracks.md) · [414 条记录](57-tracks.csv) |
 | 同一问题里具体哪些成员仍待验证 | [480 个成员](57-members.csv) · [32 个验证点](57-conditions.csv) |
 | 模块前置、可并行部分与交付条件 | [58 路线图](58-roadmap.md) · [20 个责任模块](58-modules.csv) |
 | 旧 Batch 编号和实测来源 | [原路线](../2026-12-04-polyclave-v5-roadmap.md) · [阶段收尾](../../audits/batch8-9/closeout.md) |
+
+[工作流与原生能力的实施顺序](58-roadmap.md#工作流与原生能力的实施顺序)将两项设计分配给现有责任模块。先核验真实入口，再按授权开放能力。
 
 ## 从追踪记录到验收
 

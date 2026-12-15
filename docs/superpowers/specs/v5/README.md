@@ -1,11 +1,15 @@
 # Polyclave v5　架构与执行优化设计集
 
+[本轮设计复核与处置](../../audits/batch8-9/design-review-disposition.md) · [六项用户决定](11-decisions.md#设计复核后的六项决定)
+
 ## 按工作查阅
 
 [主规范](../2026-11-26-polyclave-v5-rust-design.md) · [路线与台账](../../plans/v5/README.md) · [角色清单](../../../lessons/README.md) · [当前委托](../../../../NEXT.md)
 
 | 工作 | 先读 | 核心约束 |
 |---|---|---|
+| 工作流与验收 | [32](32-task-workflows.md)、[29](29-orchestration.md) | 按类型加载必要资源，核实问题归属与真实路径，按需盲评 |
+| 原生能力与蜂群 | [33](33-native-capabilities.md)、[07](07-scheduling.md)、[19](19-budget.md) | 分入口验证，区分外层 Run、内部任务和共享额度 |
 | 接入 MiniMax | [31](31-minimax.md)、[20](20-handoff.md) | 文本、原生线程、编程权限和实际计费分别验证 |
 | 统一项目与记忆 | [30](30-project-identity.md)、[14](14-memory.md)、[16](16-memory-retrieval.md) | 同目录异名可归一，外部历史只读授权，保持来源 |
 | 派发与接手 | [17](17-authorization.md)、[19](19-budget.md)、[26](26-manager-task-access.md) | 工单预算共享，逐仓授权，责任变更后及时失效 |
@@ -15,7 +19,7 @@
 
 ## 分篇与决定沿革
 
-[31 · 优先接入 MiniMax Code](31-minimax.md) · [30 · 跨 Agent 项目识别与会话归集](30-project-identity.md)
+[33 · 原生能力与多层并发](33-native-capabilities.md) · [32 · 任务工作流与验收](32-task-workflows.md) · [31 · 优先接入 MiniMax Code](31-minimax.md) · [30 · 跨 Agent 项目识别与会话归集](30-project-identity.md)
 
 2026-12-14 已确认　[直改免独立模型复审](06-fast-track.md) · [用户委托 Hub 解除重大标记](17-authorization.md) · [关联组批准齐全后合并](08-merge.md) · [取消成果默认保留 7 天](13-storage.md)
 

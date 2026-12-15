@@ -9,14 +9,15 @@
 
 ## 2026-12-14 生效范围
 
-[设计分篇 D01–D31](v5/README.md) · [开发路线](../plans/v5/58-roadmap.md) · [审查收尾](../audits/batch8-9/closeout.md) · [当前任务](../../../NEXT.md)
+[设计分篇 D01–D33](v5/README.md) · [开发路线](../plans/v5/58-roadmap.md) · [审查收尾](../audits/batch8-9/closeout.md) · [当前任务](../../../NEXT.md)
 
 以下修订是产品设计基线。与历史决定、旧接口示例或旧路线有差异时，以下表和对应分篇的用户确认条款为准。保留原编号便于追溯。示例参数、候选阈值和待测能力不能作为已发布承诺。当前仓库的操作权限仍由 AGENTS.md、NEXT.md 和实际委托决定。
 
 | 领域 | 生效的产品规则 | 详细规范 |
 |---|---|---|
+| 执行与原生能力 | 按任务提供最少资源与分类验收。优先发挥各 Agent 的原生能力，按入口独立验证。允许跨会话与内部并行，宿主保留工单、权限、预算和交付责任。 | [D32](v5/32-task-workflows.md)、[D33](v5/33-native-capabilities.md) |
 | 模型与项目身份 | 下一阶段优先验证 MiniMax Code 及可用文本通路。实际型号通过 C1 后再决定 Manager 任职，不静默改用付费 API。跨厂商项目归一前移到 M01。已授权历史按项目增量归集，保留原线程、来源和权限。导出另行授权。 | [D31](v5/31-minimax.md)、[D30](v5/30-project-identity.md)、[D01](v5/01-project.md) |
-| 角色与会议 | Hub 协调。Manager 按当前有效责任只读。Worker 自检后交独立 Reviewer，Worker 不合并。圆桌由用户主动发起，用户持续参与时保留控场，结束后压缩并保留原记录。 | [D26](v5/26-manager-task-access.md)、[D02](v5/02-roundtable.md) |
+| 角色与会议 | Hub 协调。Manager 查询任务进度与证据时按当前有效责任只读，其他权限按第 28 条和 D06。Worker 自检后交独立 Reviewer，Worker 不合并。圆桌由用户主动发起，用户持续参与时保留控场，结束后压缩并保留原记录。 | [D26](v5/26-manager-task-access.md)、[D02](v5/02-roundtable.md) |
 | 审查与直改 | 常规首次独立盲审。返工在同基线、覆盖完整、低风险时允许独立增量复审，新结论绑定新版本。Hub、Manager、Reviewer 合规直改无需另派 Worker 或独立模型复审，记录实际修改、原因、定向测试和结果。旧批准不转移，其他门禁仍生效。 | [D06](v5/06-fast-track.md)、[D12](v5/12-review.md)、[D29](v5/29-orchestration.md) |
 | 任务与预算 | 相关功能一张总工单，逐仓绑定授权。按任务数量增加 50% 共享余量，Hub 总额内调配，越额交用户。两轮普通返工后同一门禁在授权和预算内最多一次负责人修正。咨询来回单独计数。 | [D19](v5/19-budget.md)、[D20](v5/20-handoff.md) |
 | 暂停与交付 | 暂停期间不合并，恢复范围显式选择。缺失必需检查默认自动补验，可改手动。CI 默认要求全部明确必需项通过，可选全部适用项通过；来源不全或必需性未知均等待。关联组联合验证并收齐各仓所需批准后按依赖落地。只有用户决定解除重大标记，Hub 可按明确指令代办。 | [D08](v5/08-merge.md)、[D17](v5/17-authorization.md) |
@@ -32,7 +33,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
 
 ### 1.1 从 v4 继承的核心原则（不变）
 
-1. **R1 — 推送不等于完成**：只有当本轮唯一有效令牌签收了唯一的 `submit_result`、远端/宿主裸镜像目标分支 tip 与签收 SHA 一致、`base_sha` 是其祖先、区间提交非空且全区间每个提交均携带 `Run-Id: <runId>` git trailer 时，任务才算 `done`。
+1. **R1 — 推送不等于完成**：针对普通代码交付 Run，只有当本轮唯一有效令牌签收了唯一的 `submit_result`、远端/宿主裸镜像目标分支 tip 与签收 SHA 一致、`base_sha` 是其祖先、区间提交非空且全区间每个提交均携带 `Run-Id: <runId>` git trailer 时，该 Run 才算技术交付 `done`。验证模式、人工接受和直改验收分别记录，均不生成 R1。
 2. **四步启动握手**：先落库 `prepared` 轮次，启动受控包装器并将操作系统进程标识落库更新为 `authorized` 后，才向控制管道发送 `go` 放行；`go` 之前崩溃 100% 判定为 `never_started`。
 3. **每轮独立一次性 MCP 令牌与幂等结算**：每个任务轮次签发仅在当前轮次有效的 MCP Bearer Token；相同 `(session_id, request_id)` 幂等受理，相同 `submit_result` 幂等返回，不一致则拒收。
 4. **物理隔离用户全局 Agent 配置（同时持久保留隔离原生记忆）**：启动外部 CLI 时使用私有隔离目录 `<state-dir>/isolated-homes/<vendor>/`，仅通过系统链接或受控同步共享登录凭据与 `skills`（沿用 `cc-switch` 习惯），屏蔽用户全局杂乱 MCP 与自定义钩子，严禁把模型 API Key 或 GitHub 写权限 Token 注入不该持有的进程。各家 Agent 在 `<state-dir>/isolated-homes/<vendor>/` 下积累的对话历史与原生记忆**跨任务持久保留，绝不随任务完成删除**；仅在轮次结束/取消/恢复时立刻清理 `<state-dir>/tmp/` 下已作废的一次性 `0600` 临时 MCP 令牌配置文件。
@@ -76,7 +77,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
 10. **跨设备零信任互联与多机联邦（引入 `google/agentmesh`，阶段 3 落地）**（2026-11-26 用户决定）：
    - **跨设备全自托管访问**：除 Tailscale 外，引入 `google/agentmesh`（Apache-2.0，`agentmesh-one` / `agentmesh-node`）作为 100% 自托管的零信任私有网格，支持 Mac / Windows / Linux / 移动端跨 NAT 直连或中继访问主控 `polyclaved`；
    - **跨机 Worker 与远端 MCP 联邦**：允许主控 `hub` 经 `polyclave-mesh` 将子任务安全派发至另一台设备上的 Worker（如 Mac 主控调度 Windows/Linux 机器执行构建与测试），并通过 Agent Mesh 的 `deny-by-default` 策略与离线可验证的**可衰减 Biscuit Token** 锁死远端节点的工具与仓库权限边界，同时保持主控 `polyclaved` 对 R1 Git 核证与 `polyclave.sqlite` 账本的唯一控制权。
-11. **PR 门禁按入库 `origin` 快照发布精确 R1 SHA + 合并前显式人工批准**（2026-11-27 用户决定）：Run 受理时快照去凭证的 `origin`，推送仅限精确 R1 核验的 `result_sha` 到规范 `https://github.com/<owner/repo>.git`；异构 Reviewer 通过后停在 `awaiting_human_approval` 状态，由用户在手机/桌面查看该精确 SHA 的完整镜像 diff、同 SHA 测试结果（仅匹配 `result_sha` 的 `ci`/`host_run` 可变绿，Worker 自报恒标注自报）与未决项并显式 POST 批准后才允许合并 / `enableAutoMerge`。
+11. 本条描述普通 Run 在 human 策略的原路径，其他策略及直改验收按第 18 条与 [D06](v5/06-fast-track.md) 执行。**PR 门禁按入库 `origin` 快照发布精确 R1 SHA + 合并前显式人工批准**（2026-11-27 用户决定）：Run 受理时快照去凭证的 `origin`，推送仅限精确 R1 核验的 `result_sha` 到规范 `https://github.com/<owner/repo>.git`；异构 Reviewer 通过后停在 `awaiting_human_approval` 状态，由用户在手机/桌面查看该精确 SHA 的完整镜像 diff、同 SHA 测试结果（仅匹配 `result_sha` 的 `ci`/`host_run` 可变绿，Worker 自报恒标注自报）与未决项并显式 POST 批准后才允许合并 / `enableAutoMerge`。
 12. **宿主受限 `commit_and_stage` MCP 工具**（2026-11-27 用户决定）：沙箱 Worker（Codex `workspace-write`、Claude Seatbelt）无需直接写 `.git`，改由宿主在可信侧通过 `commit_and_stage` 校验 Ticket `allowed_paths`、自动附加 `Run-Id` trailer 并推入 Attempt staging。
 13. **Mesh 跨机 `worker_run` 预算采用 A + C 方案**（2026-11-27 用户决定）：远端 Run 计入主控 Ticket `runs_used`，接收端按来源节点强制并发上限（默认 3，可配 1–16，超限返回 429 不静默排队）。
 14. **单条端到端用户故事里程碑收窄**（2026-11-27 用户决定）：在跑通“Mac 真实任务 → 中途重启恢复 → 异构 Reviewer 要求修改 → 返工提交新 SHA → 手机端查看 diff/测试/未决项并批准该精确 SHA”前，暂停 Mesh、CUA、自我进化/社区蒸馏的新功能。
@@ -103,9 +104,9 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
       - `human`（默认）：评审通过后等待用户批准精确 SHA，即第 11 条的原有行为；
       - `direct`：满足安全底线即由宿主直接合并；
       - `by_risk`：低风险满足安全底线即自动合并，高风险等待用户批准。
-    - **安全底线（任何方式都不可跳过，有一项不满足就转为等待用户批准）：**
-      - 所有评审 approve；
-      - 合并的是评审所见的精确 R1 核验 SHA；
+    - **安全底线（任何方式都不可跳过，技术条件缺失先补验，仅缺人工授权时等待用户批准）：**
+      - 普通路径须满足全部必需审查席位并获批准，空集合不能放行。仅 [D06](v5/06-fast-track.md) 合规直改范围可以由宿主直改验收记录覆盖；
+      - 合并精确候选。普通 Run 交付必须有 R1 和对应审查。直改后的最终 SHA 必须有宿主验收，未被直改覆盖的部分仍需有效的原始交付及审查证据。缺必需证据先补齐，人工批准不能抵扣；
       - 无越界路径；
       - CI evidence for the exact candidate SHA satisfies the per-project policy (confirmed 2026-12-13): **A (default)** requires all known required checks to pass and warns about failures or pending results only for checks explicitly known to be optional; **B (optional)** requires all applicable checks to pass. Both read GitHub Check Runs and legacy Commit Statuses. Unknown, unreadable, or incomplete evidence never counts as optional or as a pass; an empty result alone does not prove that no CI applies. Neither policy enables auto-merge or overrides required checks, pause, or human approval.
       - 宿主未暂停。
@@ -116,7 +117,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
         - 删除或修改已有测试；
         - 仓库自定义的敏感路径。
     - **适用范围：** 只在 Polyclave 自己合并时生效，即单账号、`strict` 和 `local_only`。`designated_merger` 始终由指定的人在 GitHub 上合并。
-    - **工单自动关闭：** 门禁记为 `merged` 后，若该 Ticket 下没有排队或运行中的 Run，也没有其他未结束的门禁，宿主自动将 Ticket 关为 `done` 并通知 Hub。
+    - **工单自动关闭：** 门禁记为 `merged` 后，若该 Ticket 下没有排队或运行中的 Run，也没有其他未结束的门禁，宿主自动将 Ticket 关为 `done` 并通知 Hub。（2026-12-14 按 [D08](v5/08-merge.md) 修订：关联交付组内的执行票合并后先记为已落地、待联合复验，由功能工单在必要复验通过后汇总完成；复验失败不关闭为正常完成。）
 19. **agy 与 dsh Worker 改由宿主 Seatbelt 隔离**（2026-12-01 用户决定，修订第 17 条中 agy 的部分，并扩展到 dsh）：
     - batch 6A Task D 实机验证：`agy acp --sandbox` 下的 agy Worker 能写入 worktree 之外的路径和 worktree 的 `.git`，自带沙箱限制不住文件写入。
     - 用户原则：让已登录的 agent 干活，其进程必然能读到自己的登录凭据，这是所有同类工具共有的风险；Polyclave 按现有设计尽量收紧限制。
@@ -153,13 +154,13 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - **自举测试**（在 Polyclave 中由主控驱动 Polyclave 自身开发）由用户后续自行测试；当前主控在 Gemini App 中，其不允许外部调用。
 27. **角色总览：一个主控 + 每个模型厂商一个 manager + 按任务派发的 Worker 与 Reviewer**（2026-12-04 用户决定）：
     - **主控（`hub`）**：每个项目 1 个长期会话（第 21 条）。与用户讨论需求，组织 manager 调研，整合报告并与用户定案，生成任务清单，派发任务，处理 manager 上交的问题并通知用户。
-    - **`manager`**：每个项目、每个**模型厂商**一个长期会话（例如 OpenAI 用 Sol、Anthropic 用 Opus、Google 用 Gemini 4 Neon、DeepSeek 用 v4.1 flash，可增减；模型下限与默认值见第 39 条；MiniMax M4 推迟接入）。负责深度调研、出方案、对自己负责的设计决定答疑与修正、在里程碑审核项目方向。原生线程与记忆长期保留，设计阶段的调研上下文在实施阶段仍可用。
+    - **`manager`**：每个项目、每个**模型厂商**一个长期会话（例如 OpenAI 用 Sol、Anthropic 用 Opus、Google 用 Gemini 4 Neon、DeepSeek 用 v4.1 flash，可增减；模型下限与默认值见第 39 条；MiniMax 最小通路按 [D31](v5/31-minimax.md) 前移到 M00，M4 任职前须通过 C1 盲评）。负责深度调研、出方案、对自己负责的设计决定答疑与修正、在里程碑审核项目方向。原生线程与记忆长期保留，设计阶段的调研上下文在实施阶段仍可用。
     - **Worker**：按任务临时派发，一个 Run 一个会话，只在自己的 Attempt worktree 中写代码。
     - **Reviewer**：每次 PR Gate 临时启动，在一次性 worktree 中盲审精确 SHA，审完即销毁。
-    - 接入方式不限于 CLI：manager 可以是 CLI 型（codex、claude、agy、dsh）或 API 型（OpenAI 兼容端点，例如 DeepSeek；MiniMax 也走 OpenAI 兼容 API，推迟到最后的扩容阶段）。agy 可调用 Gemini 4 Neon / Carbon / Hydrogen 以及 Claude Opus / Sonnet（2026-12-04 用户截图确认）。
+    - 接入方式不限于 CLI：manager 可以是 CLI 型（codex、claude、agy、dsh）或 API 型（OpenAI 兼容端点，例如 DeepSeek；MiniMax 的最小通路已于 2026-12-14 按 [D31](v5/31-minimax.md) 前移到 M00，任职 Manager 前须通过 C1 盲评）。agy 可调用 Gemini 4 Neon / Carbon / Hydrogen 以及 Claude Opus / Sonnet（2026-12-04 用户截图确认）。
 28. **manager 权限扩大**（2026-12-04 用户决定，取代第 7 条中 `manager` “严格只读看仓”的部分）：
-    - **允许**：联网（搜索、读取网页与文档）；读取本项目代码；把外部项目拉取到 manager 专属临时目录并阅读；在宿主沙箱中运行拉下来的代码；写方案与调研文件。
-    - **禁止**：写本项目的代码或工作区、`git push`、自行派发 Worker、读取钥匙串与用户登录凭据。修正方案的派发由宿主执行。
+    - **允许**：联网（搜索、读取网页与文档）；读取本项目代码（目标分支与已合并内容，不含 Run/Attempt 结果引用和工作区，见 [D26](v5/26-manager-task-access.md)）；把外部项目拉取到 manager 专属临时目录并阅读；在宿主沙箱中运行拉下来的代码；写方案与调研文件。
+    - **禁止**：写本项目的代码或工作区（仅 [D06](v5/06-fast-track.md) 的一次性隔离直改例外，D26 查询权不含写权）、`git push`、自行派发 Worker、读取钥匙串与用户登录凭据。修正方案的派发由宿主执行。
     - **专属临时目录**：`<state-dir>/manager-scratch/<project-id>/<model-vendor>/`，跨轮次保留，可由用户在设置中清理；不放进项目仓库。
     - **沙箱**：运行拉下来的代码时使用宿主沙箱（macOS 为 Seatbelt），可写范围仅限该临时目录与该厂商隔离 home 及 state `tmp`，不可读钥匙串与 `~/.ssh` 等凭据目录，允许联网。
     - **联网工具**：有原生联网工具的厂商使用其原生工具（Codex、Claude、agy）；API 型 manager 使用宿主提供的统一 `web_search` / `web_fetch` 工具。网页内容按不可信数据处理。
@@ -193,8 +194,8 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 审核开关根据方案中的里程碑动态生成：大阶段默认开启、小阶段默认关闭，每个开关显示预计 token 花费，用户可随时关闭（例如为了节省 token 跳过中期审核）。
 36. **按模型厂商判断异构**（2026-12-04 用户决定）：
     - “异构”按**模型厂商**（OpenAI、Anthropic、Google、DeepSeek、MiniMax 等）判断，不按 CLI 工具判断。例如 agy 调用 Claude Opus 审查 Claude Code 写的代码属于同厂商，不算异构。当前代码（`crates/polyclave-hub/src/pr_gate.rs` 的 `is_distinct_reviewer`）只比较 CLI 工具，需要修正。
-    - 宿主维护“模型 → 模型厂商”对照表；遇到不认识的模型按同厂商处理（不放行）。该对照表同时用于 Reviewer 异构判断、manager 的厂商划分与第 31、32 条的负责人排序。
-37. **跨厂商识别同一项目**（2026-12-04 用户决定）：同一个项目在 Codex、Claude Code 等不同 agent 的历史中出现时，Polyclave 要能自动识别为同一项目。识别依据依次为：git 公共目录的真实路径（同一仓库的所有 worktree 都指向它）、规范化的远端地址、仓库根提交哈希（项目移动或重新 clone 后不变）。这也是第 23 条会话导出的前提。
+    - 宿主维护“模型 → 模型厂商”对照表；遇到不认识的模型按同厂商处理（不放行）。蜂群按 [D33](v5/33-native-capabilities.md) 的实际主模型与主要执行者判断，辅助成员不强制逐一异构。该对照表同时用于 Reviewer 异构判断、manager 的厂商划分与第 31、32 条的负责人排序。
+37. **跨厂商识别同一项目**（2026-12-04 用户决定）：同一个项目在 Codex、Claude Code 等不同 agent 的历史中出现时，Polyclave 要能自动识别为同一项目。识别依据依次为：git 公共目录的真实路径（同一仓库的所有 worktree 都指向它）、规范化的远端地址、仓库根提交哈希（项目移动或重新 clone 后不变）。2026-12-14 按 [D30](v5/30-project-identity.md) 细化：仅根提交命中、分叉或多个候选时只产生待用户核对的建议，不自动归并。同一仓库可以绑定多个项目，仓库命中后还须确认项目归属。这也是第 23 条会话导出的前提。
 38. **AI 贡献者署名**（2026-12-04 用户决定）：每一个参与本项目的 AI（Claude、Gemini、ChatGPT/Codex、DeepSeek 等）都有资格列在贡献者中。各 AI 在自己的提交中用其厂商的官方身份添加 `Co-authored-by:` 署名（不得编造邮箱；使用前确认该地址属于厂商官方账号）。README 贡献者栏同时列出人类与 AI 贡献者（该栏仍按第 26 条放到最后做）。
 39. **manager 的模型下限与默认模型**（2026-12-04 用户决定，强制执行）：
     - manager 需要深度思考，宿主强制模型下限：创建或修改 manager、以及第 32 条替补选人时，低于下限的模型一律拒绝，并说明原因。
@@ -210,7 +211,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 默认值的原则：OpenAI 与 Anthropic 默认用第二级模型（Sol、Opus），兼顾深度与额度；推理强度默认 `high`（第 28 条）。
     - 宿主维护“模型 → 厂商与档位”对照表（与第 36 条的厂商对照表合并），用户可在设置中为新出的模型补充档位；不在表中的模型不能作为 manager，直到用户补充。
     - Gemini 4 的档位顺序（2026-12-04 用户确认）：Carbon 高于 Neon，Hydrogen 低于 Neon。因此 Carbon 与 Neon 可做 manager，Hydrogen 不行（Hydrogen 仍可做 Worker 或 Reviewer）。
-    - MiniMax 使用 OpenAI 兼容 API，推迟到最后的“agent 与 API 扩容支持”阶段再接入（修订第 27 条中的示例）。
+    - MiniMax 使用 OpenAI 兼容 API，推迟到最后的“agent 与 API 扩容支持”阶段再接入（修订第 27 条中的示例）。2026-12-14 已由 [D31](v5/31-minimax.md) 取代：最小模型通路前移到 M00，完整角色能力留在 M09。
 40. **主控是会话不是模型；上下文压缩与记事本**（2026-12-04 用户决定）：
     - **主控是会话。** 主控会话（`role='hub'`）的全部消息留在 `polyclave.sqlite`（第 4 条），驱动它的模型可以替换。替换后，新模型按“记事本 → 最新摘要 → 摘要之后的消息”接手，不依赖旧模型的原生线程。
     - **额度用完自动换主控模型。** 主控也使用第 32 条的模型优先列表：当前模型额度不足（`/api/usage` 低于阈值，或上一次调用返回额度错误）时，宿主按列表换下一个可用模型，写一条宿主消息说明“从谁换到谁、为什么”，并通知用户。用户也可以随时手动换。
@@ -246,7 +247,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
 43. **每个 Worker 结果都走 PR gate 流水线**（2026-12-05 用户决定）：
     - 流程：异构审查 → revision (at most two ordinary rounds, then use the Manager escalation path in decision 22)→ 宿主 push、开 PR、盯 CI → gate 停在 `awaiting_human_approval`。
     - 合并审查（Claude）做最后核查：diff、CI、UI 在 1440 与 375 的浏览器检查，然后批准；随后宿主合并、关闭 Ticket、通知主控。
-    - push 与合并都由宿主用**自己的凭据**完成；任何 agent 沙箱都不持有 GitHub 凭据。
+    - push 与合并都由宿主用**自己的凭据**完成；任何 agent 沙箱都不持有 GitHub 凭据。厂商远端工作区按 [D33](v5/33-native-capabilities.md) 首次单独授权，不能隔离其写仓凭据时改用无凭据的受控副本或本地执行。
     - 在流水线稳定运行之前，**永不自动合并**；用户明确切换后才考虑自动合并。
 44. **并行工作用标准 git 流程**（2026-12-05 用户决定）：
     - 每个作业从最新 `main` 开自己的分支。
@@ -285,7 +286,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 今天合并审查者发给主控的消息与用户消息同为 `source = "user"`，主控和用户都分不清是谁说的。
     - 输入框加一个“以合并审查者身份发送”开关；消息带 `metadata.sender = "reviewer"` 发送。发送 API 只接受本机令牌带这个值，配对设备带这个值一律拒绝。`source` 不变，不新增消息来源。
     - 界面把这类消息显示为发送者“合并审查者”，样式与用户消息区分。
-    - 主控 prompt 构建时给这类消息加一行前缀，点明来自合并审查者，让主控按审查者而非用户来读；审查者消息仍按用户消息的权限对待。
+    - 主控 prompt 构建时给这类消息加一行前缀，点明来自合并审查者，让主控按审查者而非用户来读；审查者消息仍按用户消息的权限对待。2026-12-14 用户澄清：审查者转达的指令视为已取得用户授权，例如用户经审查者告诉主控解除重大标记，主控即可凭此授权代办；授权落在所转达的指令上，审查者并不因此持有用户的全部权限。来源单独显示和记录，配对设备不能冒用该身份，见 [D17](v5/17-authorization.md)。
     - 测试：守护进程测试断言前缀出现在主控 prompt 中、设备令牌带该值被拒；浏览器测试覆盖开关与标签。落在 Batch 8.2 job B（Task B3）。
 
 49. **删除项目**（2026-12-05 用户决定）：
@@ -331,7 +332,7 @@ polyclave/
 - **`polyclave-os`**：屏蔽 macOS 与 Windows 的系统差异，暴露纯正平台原语：`spawn_supervised`、`process_identity`、`boot_epoch`、`kill_process_tree`、`canonical_real_path`、`resolve_cli_binary`、`prepare_isolated_link`。上层业务代码严禁出现零散系统条件编译分支。
 - **`polyclave-store`**：唯一持有 `rusqlite::Connection` 的 crate。启用 `rusqlite` `bundled` 与 `fts5` 特性，采用“单写者专属线程/通道 + 读连接池（`PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`）”，消除异步 handler 持锁阻塞与写争用；所有状态跃迁在 `BEGIN IMMEDIATE` 事务内完成，并将 `SQLITE_CONSTRAINT_UNIQUE`（`2067`）映射为领域错误（`BusyError` / `ConflictError` / `BudgetExceededError`）；托管 `hub_provider_threads`、`memory_items` 与 `memory_items_fts` 全文检索表。
 - **`polyclave-adapters`**：封装各家 CLI 的参数构建、事件流解析（转为统一 `AgentEvent`）与宿主内置 HTTP MCP Server（阶段 1A 暴露 `submit_result`、`report_progress`、`consult`、`memory_brief`、`memory_search`、`memory_propose`）。
-- **`polyclave-core`（阶段 1A 核心执行引擎）**：承担不依赖上层模型大脑的确定性宿主底座能力——`MirrorManager`（宿主托管只追加本地裸镜像 + 每仓库异步互斥锁）、`WorktreeManager`、`TurnRunner`（四步启动握手与取消）、`RunManager`（Attempt 世代管理、`classify_run` 外部核证；手动 `POST /api/runs` 缺省 `ticket_id` 时在同一事务自动创建单 Run `explicit_user` 工单与专属 `worker` 会话）、`Recovery` 启动恢复，以及在 `Run` 进入 `done` 或人工 `resolve` 时自动向 `memory_items` 写入 `verified` 事实记录。
+- **`polyclave-core`（阶段 1A 核心执行引擎）**：承担不依赖上层模型大脑的确定性宿主底座能力——`MirrorManager`（宿主托管只追加本地裸镜像 + 每仓库异步互斥锁）、`WorktreeManager`、`TurnRunner`（四步启动握手与取消）、`RunManager`（Attempt 世代管理、`classify_run` 外部核证；手动 `POST /api/runs` 缺省 `ticket_id` 时在同一事务自动创建单 Run `explicit_user` 工单与专属 `worker` 会话）、`Recovery` 启动恢复，以及在 `Run` 经 R1 核验进入 `done` 时自动向 `memory_items` 写入 `verified` 事实记录；人工 `resolve` 或人工接受只写人工动作记录，不升级为技术核验（见 [D18](v5/18-acceptance.md)、[D15](v5/15-memory-curation.md)）。
 - **`polyclave-hub`（阶段 1B+ 中枢大脑，单向依赖 `polyclave-core`）**：管理 `hub` / `manager` 会话的 `HubModelProvider`（原生 API 流式推理 + 基于 `hub_provider_threads` 的 CLI 增量续接与双写归档）、只读看仓工具、`Admission / Ticket` 预算分诊循环、`<project_memory_brief>` 静态前缀注入、`memory_commit` / `memory_supersede` / `memory_archive` 记忆策展，以及阶段 2 的 `council` / `pr_gate` 宏流程与 `SCM Observer`。
 - **`polyclaved`**：无头后台服务进程；`fn main()` 最顶部首先检查是否携带 `--supervisor-exec`，若是则不初始化 Tokio/SQLite，直接进入纯同步轻量包装器逻辑。
 - **`polyclave-app`**：薄客户端。`src-tauri` 负责拉起 `polyclaved`、读写本地 `local-auth.token` 与系统钥匙串、系统托盘与原生通知；`ui` 为轻量静态 TS/HTML/CSS，支持 Tauri 容器内运行与浏览器免装访问。
@@ -596,7 +597,7 @@ CREATE TABLE change_log (
 
 1. **宿主托管的只追加本地裸镜像（R1/R3 在真实项目上的统一落地）**：
    - 无论 `repo_cwd` 的上游 `origin` 是 GitHub HTTPS/SSH URL 还是本地路径，宿主都自动在 `<state-dir>/mirrors/<sha256(real_repo_cwd)[..16]>.git` 初始化并维护一个裸仓，强制设置 `receive.denyDeletes=true` 与 `receive.denyNonFastForwards=true`。
-   - **不可变基线引用推送**：派发任务前，宿主在 `repo_cwd` 解析 `base_branch` 对应的 `base_sha`，统一执行 `git -C <repo_cwd> push <mirror_remote> <base_sha>:refs/bases/<runId>`（写入每个 `Run` 独占的不可变 `refs/bases/<runId>`，绝不往镜像推送易因用户本地 `rebase` / `amend` / `reset --hard` 触发非快进拒收的可变分支名）。Worker 在 `network_access=false` 沙箱下只能将提交推至 `<mirror_remote>` 的 `refs/heads/agent/<runId>/a<n>`。
+   - **不可变基线引用推送**：派发任务前，宿主在 `repo_cwd` 解析 `base_branch` 对应的 `base_sha`，统一执行 `git -C <repo_cwd> push <mirror_remote> <base_sha>:refs/bases/<runId>`（写入每个 `Run` 独占的不可变 `refs/bases/<runId>`，绝不往镜像推送易因用户本地 `rebase` / `amend` / `reset --hard` 触发非快进拒收的可变分支名）。Worker 沙箱只能将提交推至 `<mirror_remote>` 的 `refs/heads/agent/<runId>/a<n>`。
    - **分支引用回拉与非回滚语义**：当某个 `Run` 经 R1 核证通过进入 `done` 后，宿主执行 `git -C <repo_cwd> fetch <mirror_remote> refs/heads/agent/<runId>/a<n>:refs/heads/polyclave/<runId>` 并校验本地分支等于 `result_sha`；若因用户在 `repo_cwd` 并发操作 git 导致回拉短暂失败，仅记录可重试警告并支持幂等重同步，**绝不回滚已生效的 `done` 状态**（阶段 2 再由宿主用独立 Bot Token 推送到 GitHub 开 PR）。
    - **进程内每仓库异步互斥锁**：`polyclave-core` 的 `MirrorManager / WorktreeManager` 按规范化 `real_repo_cwd` 维护进程内互斥锁，串行化所有针对主仓库 `.git` 元数据的 `worktree add/prune`、镜像基线推送与 `done` 后回拉操作，杜绝并发任务互相踩坏 `.git` 锁。
 2. **三类会话的取消、直聊与 Attempt 世代边界**：
@@ -674,7 +675,7 @@ CREATE TABLE change_log (
 #### 下层编码 Worker（Codex / Claude）
 
 - **阶段 1A 统一采用每轮有界流式进程（保证轮次 Token 轮换与四步握手）**：
-  - **Codex Worker**：每轮启动 `codex exec --json` / `codex exec resume` + `--ignore-user-config`，`CODEX_HOME = <state-dir>/isolated-homes/codex`（持久保留对话与原生记忆），`sandbox_mode = "workspace-write"`、`network_access = false`、`writable_roots = [worktree_path, git_common_dir, mirror_remote]`，通过环境变量传入每轮一次性 `POLYCLAVE_MCP_TOKEN`。
+  - **Codex Worker**：每轮启动 `codex exec --json` / `codex exec resume` + `--ignore-user-config`，`CODEX_HOME = <state-dir>/isolated-homes/codex`（持久保留对话与原生记忆），`sandbox_mode = "workspace-write"`、`network_access = false`（当前实现；2026-12-14 起按 [D22](v5/22-worker-network.md) 改为默认开放公网，待 M02 实施）、`writable_roots = [worktree_path, git_common_dir, mirror_remote]`，通过环境变量传入每轮一次性 `POLYCLAVE_MCP_TOKEN`。
   - **Claude Code Worker**：每轮启动 `claude -p --verbose --output-format stream-json --include-partial-messages --session-id <uuid>`（同一 Attempt 内续接与直聊使用 `--resume <uuid>`），挂载 `--strict-mcp-config --mcp-config <state-dir>/tmp/mcp-turn-<id>.json --setting-sources ""`，使用在 `POLYCLAVE_REAL_CLAUDE=1` 实机门禁中核准的非交互工具放行参数（保留代码读写与 Shell 工具，**不传 `--tools ""`**；订阅登录模式下**不传 `--bare`**），`CLAUDE_CONFIG_DIR = <state-dir>/isolated-homes/claude`（持久保留项目上下文与自动记忆）。
   - **令牌隔离与垃圾清理**：每次 Worker 轮次结束、取消或守护进程重启恢复时，宿主必须**立即删除 `<state-dir>/tmp/mcp-turn-<id>.json`**；而 `<state-dir>/isolated-homes/` 下的原生对话历史与记忆永久留存。
 - **Worker MCP 工具权限边界**：仅暴露 `submit_result`、`report_progress`、`consult`（单层只读，深度=1）、`memory_brief`、`memory_search`、`memory_propose`；**物理不提供 `dispatch_task`、`create_or_update_ticket`、`memory_commit`、`memory_supersede`**。
@@ -728,7 +729,7 @@ CREATE TABLE change_log (
 
 - **模型厂商**：`ModelVendor` 枚举（`openai`、`anthropic`、`google`、`deepseek`、`minimax`、`other`），由宿主内置的“模型 ID → 模型厂商”对照表给出，用户可在设置中为新模型补充映射。判断规则：先查对照表；查不到时按 CLI 工具的默认厂商推断（codex → openai、claude → anthropic、agy 的 Gemini 模型 → google、dsh 按其提供商）；仍无法确定时记为 `other`，且 `other` 与任何厂商都**不算异构**。
 - **异构判断**：`is_heterogeneous(a, b) = a.model_vendor != b.model_vendor && a, b 均不为 other`。Reviewer 选择、manager 排序和替补都只用这一函数。
-- **项目身份**（M01，详见[跨厂商归集](v5/30-project-identity.md)）：`project_id` 由宿主计算并持久化，识别依据依次为 git 公共目录的规范化真实路径、规范化远端地址（去凭证、统一 `https`/`ssh` 写法）、根提交哈希。主控会话、manager 会话、设计决定与会话导出都按 `project_id` 归属；`repo_cwd` 保留为当前检出路径。
+- **项目身份**（M01，详见[跨厂商归集](v5/30-project-identity.md)）：宿主持久化独立的 `project_id`，用项目绑定表关联可共享的 `repository_id`。仓库识别依据依次为 git 公共目录的规范化真实路径、规范化远端地址（去凭证、统一 `https`/`ssh` 写法）、根提交哈希；仅根提交命中时只给出待核对建议，不自动归并。主控会话、manager 会话、设计决定与会话导出都按 `project_id` 归属；`repo_cwd` 保留为当前检出路径。
 
 #### 4.7.2 数据模型（新增表，均在 `polyclave.sqlite`）
 

@@ -434,7 +434,9 @@ Two existing tests encode the protocol behaviour that `beed1ad` deliberately cha
 
 **Resolved (lead, 2026-11-27):** both edits applied in `beed1ad`. They are fixture/protocol expectations, not guarantees: index `idx_runs_idempotent_req` on `(hub_session_id, request_id)`, the ledger key `(hub_session_id, request_id)` and every resend invariant stay exactly as before.
 
-## [direction] A dispatch the receiver refuses with 429/400/403 still spends a Ticket run
+## [direction decided, implementation pending M16] A dispatch the receiver refuses with 429/400/403 still spends a Ticket run
+
+2026-12-14 · [D19](docs/superpowers/specs/v5/19-budget.md) records the approved policy. Release a reservation exactly once on authoritative proof of non-execution. Keep uncertain requests reserved until reconciled. HTTP status alone is insufficient. The original analysis below describes the existing implementation.
 
 Raised by the 2026-11-27 review (merge reviewer #5) and confirmed in `bins/polyclaved/src/hub_api/tools.rs`: `dispatch_remote` charges the primary Ticket with `charge_remote_dispatch` **before** the HTTP call, and `crates/polyclave-store/src/remote_dispatch.rs` never refunds. A 429 from the receiver's per-node concurrency limit therefore burns one `runs_used` although nothing was started. A resend with the same `request_id` is free, but a Hub that gives up or renames the call loses that run.
 
@@ -1202,7 +1204,7 @@ Nothing is open for the user before batch 9.
 - **Why:** the constraint conflated the attention surface (count, subtab badges, Needs you navigation) with the Review browsers (history pickers). The browsers never were attention lists: today a "Runs" subtab badge can read 78 while its picker lists 283 Runs.
 - **Resolution (detail level, lead):** the selectors and the three attention consumers change; the Review browsers keep every item, hidden projects' included, so a hidden project's work stays reachable. The work list's Global Constraint and Lead decision 7 now say exactly that. Run `r5594dc85` is resolved `fail` (no commit) and Task 3 is re-dispatched with the scope spelled out.
 
-## [direction, queued 2026-12-05] Hub chat layout: conversation only, inline Run tags, quiet host notices
+## [direction, resolved — merged 708fefc, 2026-12-08] Hub chat layout: conversation only, inline Run tags, quiet host notices
 
 Recorded now, **not started**: it runs after `hub-hygiene` and before batch 9, on the user's order. A direction change needs a spec decision first, then a work list, and the user is asked before any dispatch.
 
@@ -1237,7 +1239,7 @@ Open question for the user when it starts: whether the inline tag is written by 
 - **Finding 5 — an unlisted test file.** `bins/polyclaved/tests/dsh_hub.rs` came with Task 5 but was not named in the list. It is kept: it covers a turn that finishes normally and one that is cancelled, which the `polyclave-os` unit tests cannot.
 - **Finding 6 — commit attribution.** The Gemini Worker commits on this branch carry no `Co-authored-by:` trailer in several cases; Gemini's official trailer address is not published, and inventing one is forbidden (spec decision 38). The two commits that do name a vendor (`792b489`, `b893cb9`) were written by hand by the Worker; the rest say `Run-Id` only. Recorded here instead of rewriting pushed commits.
 
-## [direction, queued 2026-12-05] Project delete: remove every Polyclave record of one project
+## [direction, resolved — merged 430c06d] Project delete: remove every Polyclave record of one project
 
 Recorded now, **not started**: it runs after `hub-chat-layout` and before batch 9, on the user's order. A new feature needs a spec decision first, then a work list, and the user is asked before any dispatch.
 
@@ -1251,7 +1253,7 @@ Recorded now, **not started**: it runs after `hub-chat-layout` and before batch 
 
 First use: the three hidden hand-check projects under `/private/tmp/polyclave-hc/` — `p0b3-bash/repo`, `p0b3-gh/repo` and `p0b4-free/repo`, which hold 6 sessions, 22 Runs, 11 PR gates and 103 messages between them. They are the fixture for the browser and manual checks, and deleting them is the acceptance the user cares about.
 
-## [direction, 2026-12-05] Hub turns end by activity, not by a wall clock (spec decision 41)
+## [direction, resolved — merged b2ccc87, 2026-12-06] Hub turns end by activity, not by a wall clock (spec decision 41)
 
 The user's decision after turn 928 recorded `53d2ca1` and was then killed by `Hub turn idle for 300 s` with no reply: the hub-hygiene Task 4 budgets only count stdout lines, while much real lead work is silent (`cargo build`, `cargo test`, a CI wait, `wait_runs` with its own 300 s default). The 5400 s ceiling also ends long but healthy turns. T3 Code and Orca have no wall-clock limit on a turn and pause the clock while a tool is open.
 
@@ -1269,7 +1271,7 @@ On 2026-12-06, macOS CI failed on `bins/polyclaved/src/hub_api/tests.rs:2865` wi
 
 On the same day, `windows-latest` failed on `crates/polyclave-core/tests/worker.rs:704` in `revision_commit_and_stage_preserves_prior_attempt_changes_with_partial_paths` with `Os { code: 10060, kind: TimedOut }` — a loopback connection that timed out on a loaded runner; the test is unchanged by this branch (`1255106` on `main`) and the re-run was green. On 2026-12-06 the `scm_events_route_to_the_owning_hub_and_wake_it` failure became reliable on macOS CI: it failed on run 47614348888 twice in a row, on a docs-only commit, while the branch head built minutes earlier was green — `hub-b` ends up with two host observations for one event (`left 2, right 1`). That blocks the gate of every push to `main` until it is fixed, so it is no longer a note: the next job on `main` must either de-duplicate the observation by event id or prove why two are written. Two pre-existing flakes hit this branch's gate in one evening; both pass on re-run, both are worth hardening (de-duplicate by event id; give the fake worker's connect a retry or a longer timeout) before either is relied on as a gate signal.
 
-## [direction, queued 2026-12-05] Worker sandbox: keep the sandbox, keep every permission work needs
+## [direction, resolved — merged f1fe918, 2026-12-06] Worker sandbox: keep the sandbox, keep every permission work needs
 
 Recorded now, **not started**: it runs right after `hub-turn-liveness` and before `hub-chat-layout`, on the user's order, and its work list is written when the liveness branch merges. Windows process isolation stays out of scope for now (the user: "later").
 
@@ -1288,7 +1290,7 @@ What no permission of work loses (tighten):
 
 **Acceptance.** For every vendor, a live Worker run still logs in, edits, runs `cargo test` and `npm run test:browser`, starts and stops its own dev server, and fails cleanly — not by hanging — on an action it is refused; plus profile unit tests for each rule change.
 
-## [direction, queued 2026-12-05] The lead as secretary, every result through the gate, parallel jobs, turns that do not wait (D1–D4)
+## [direction, resolved — merged 8eb88dd, 2026-12-06] The lead as secretary, every result through the gate, parallel jobs, turns that do not wait (D1–D4)
 
 The user's decisions, recorded as spec decisions 42–45 after turn 930 ran for hours inside one turn: it dispatched Runs one after another and waited for each, then did gates and CI by hand, so the user's and the reviewer's messages queued behind it for hours. The host already wakes a turn with a worker receipt when a Run ends, and the product already has a PR gate pipeline.
 
@@ -1301,7 +1303,7 @@ Queue: `hub-turn-liveness` (merged) → **ci-noise** (`2026-12-06-polyclave-v5-c
 
 **Interim, effective now and needing no code:** do not wait for Runs inside a turn — dispatch, report briefly and end the turn; the worker receipt wakes the lead. Until item 1 of the secretary loop merges this helps only between Runs, because a new turn still needs the session's Runs to be quiet. `hub-turn-liveness` finishes the current way for its gates and CI.
 
-## [direction, queued 2026-12-06] CLI edition: two editions on one daemon (spec decision 46)
+## [direction, resolved — merged 277a961, b03f28c, 1ee14dc (8.4a–c)] CLI edition: two editions on one daemon (spec decision 46)
 
 Recorded now, **not started**: queued after `project-delete` and before batch 9, split into 2–3 jobs under the speed rules (#1223) when it comes up.
 
@@ -1320,7 +1322,7 @@ Gaps, each its own mergeable slice:
 
 **Acceptance (real path, per #1223):** on a clean `HOME` with only a fake `claude` and a fake `codex` on `PATH`, install from the packaged artifact, run setup, then from an MCP client register a repo, create a Ticket, dispatch a codex Run, wait for it and read the result — with no browser and no manual daemon start; and assert the test fails on today's `main`.
 
-## [direction, queued 2026-12-06] Role lessons: every role learns from its own mistakes (spec decision 47)
+## [direction, resolved — role notes in docs/lessons/ since 56fb606; runtime injection tracked in the v5 roadmap] Role lessons: every role learns from its own mistakes (spec decision 47)
 
 Recorded now, **not started**: it runs after every job already queued is merged — `ci-noise`, `hub-secretary-loop`, `worker-sandbox`, `gate-pipeline`, `hub-chat-layout`, `project-delete`, `cli-edition`, and Batch 9.
 
