@@ -5,6 +5,7 @@ mod claude;
 mod codex;
 mod dsh;
 pub mod mcp;
+pub mod minimax;
 
 pub use agy::{agy_acp_worker, parse_agy};
 pub use claude::{
@@ -19,6 +20,7 @@ pub use dsh::{
     dsh_final_failure_text, dsh_model_override, dsh_split_provider_model, dsh_user_headless_patch,
     dsh_user_headless_patch_from, dsh_worker, dsh_worker_from, parse_dsh, render_dsh_patch_yaml,
 };
+pub use minimax::{run_text, MmxError, MmxMessage, MmxReply, MmxTextRequest, MmxUsage};
 
 use polyclave_os::{
     canonical_real_path, create_private_dir, prepare_isolated_link, write_private_file,
