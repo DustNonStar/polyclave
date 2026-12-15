@@ -42,7 +42,7 @@ For verified code delivery, the host checks the one-time receipt, exact mirror t
 - Worker and Hub memory proposals are `candidate` until the Hub or the user promotes them to `verified`.
 - Notifications go only to the local machine or self-hosted channels on the private network (for example `ntfy`), and carry metadata only.
 - Tokens and secrets never appear on the page.
-- Real-environment acceptance (real vendor CLIs, installed WebView, real GitHub, a real phone scan) is still pending; see the verification table in `README.md`.
+- Real-environment acceptance has passed for real vendor CLIs (`codex`, macOS `claude` with Seatbelt, `agy` ACP Worker, `polyclaved mcp-lead`, Codex/Claude CLI Hubs, and live DeepSeek API Hub calls), desktop UI flows (approvals, settings, `project-delete` live UI hand check, and spec-46 clean-`HOME` packaged acceptance on macOS and Windows CI), real GitHub PR Gate (`single_account`, `strict`, `local_only`, and SCM observer), and real phone Tailscale pairing; remaining `agy`/`dsh` roles, `designated_merger` live GitHub merge, multi-machine Mesh dispatch, and long-term local memory usage remain pending (see the verification table in `README.md`).
 
 ## Brand Commitments
 
