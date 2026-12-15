@@ -15,6 +15,24 @@ The [audit review](docs/superpowers/audits/batch8-9/closeout.md) and [design upd
 
 Task workflows and native agent capabilities are designed in [D32](docs/superpowers/specs/v5/32-task-workflows.md) and [D33](docs/superpowers/specs/v5/33-native-capabilities.md); the roadmap section on their rollout assigns them to existing modules. Use the [module dependencies](docs/superpowers/plans/v5/58-roadmap.md) and [tracking keys](docs/superpowers/plans/v5/57-tracks.csv). M01 includes stable cross-agent project identity. M10 imports authorized history. Export remains optional. No UI overhaul or automatic merge is enabled here.
 
+## Authorized job · `m00-docs` (user, 2026-12-14)
+
+The user authorized one small M00 documentation job so that DeepSeek and Gemini each deliver a commit. Everything else above stays on hold. Codex is out of quota: do not use it for this job.
+
+Branch `lead/m00-docs` from the latest `main`. Two Tasks, one Worker Run each, one commit each. The Tasks touch different files and may run in parallel.
+
+| Task | Worker | Tracks | Allowed paths | Commit message |
+|---|---|---|---|---|
+| 1 | `dsh` / `deepseek-official/deepseek-flash` | [S1-C13, S1-C16](docs/superpowers/plans/v5/57-tracks.md) | `docs/CLI-QUICK-START.md` | `docs(cli): align the quick start with the real CLI commands and state directory` |
+| 2 | `agy` / `gemini-4-hydrogen-medium` | [S1-C15](docs/superpowers/plans/v5/57-tracks.md) | `PRODUCT.md` | `docs(product): bring the acceptance status in line with the verification table` |
+
+- **Task 1.** Run `polyclaved --help` and the help of every subcommand the quick start mentions (`setup`, `status`, `stop`, `service install`, and any other), using a build of the current `main`. Correct every command, flag, default and state-directory path in `docs/CLI-QUICK-START.md` that differs from that output, and add any step a first-time user needs that is missing. Do not describe behaviour the help output does not show.
+- **Task 2.** Compare the acceptance and real-environment statements in `PRODUCT.md` (including line 45) with the verification table in `README.md` and the merged acceptance results listed above. Correct only what is out of date; keep pending items pending.
+- **Attribution (user, 2026-12-14: name only).** DeepSeek and Gemini have no published official co-author address. Do not add a `Co-authored-by:` trailer for them and do not invent or borrow an address. Put one line in the commit body instead: `Written by DeepSeek (deepseek-flash) via Polyclave; no official co-author address exists, name only.` or `Written by Gemini (gemini-4-hydrogen-medium) via Polyclave; no official co-author address exists, name only.`
+- **Review.** One `review_only` Run by `claude` / `claude-sonnet-5-5` (`medium`) over the whole branch before the ready line; it is heterogeneous to both Workers.
+- **Checks.** Docs only: run `scripts/privacy-scan.sh` (must print `clean`). No Rust or UI checks are needed unless a Worker touches a path outside its row; that is out of scope and must stop the Task.
+- **Done.** Append the report to `HANDOFF.md` on the branch and post `ready for merge review: lead/m00-docs @ <sha>`. The merge reviewer checks each change against the real help output and the README table, then merges.
+
 ## Models
 
 Lead: Hub session `s51f53f46` on `agy-cli` / `gemini-4-neon-medium` (user, 2026-12-08).
