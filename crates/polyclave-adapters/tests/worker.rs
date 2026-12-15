@@ -4547,7 +4547,9 @@ fn mcode_worker_seatbelt_profile_makes_worktree_writable_and_keeps_git_and_minim
 #[test]
 fn mcode_worker_seatbelt_allows_worktree_data_dir_and_active_dir_and_blocks_git_install_and_minimax(
 ) {
-    use polyclave_adapters::{mcode_acp_worker, mcode_data_dir, MacosSeatbeltIsolation};
+    use polyclave_adapters::{
+        mcode_acp_worker, mcode_data_dir, tmp_worker_scratch_dir, MacosSeatbeltIsolation,
+    };
     use std::process::Command;
 
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -4612,14 +4614,18 @@ fn mcode_worker_seatbelt_allows_worktree_data_dir_and_active_dir_and_blocks_git_
     let profile = cmd.args[1].to_str().unwrap();
     let active = inst.join(".mcode-active");
     assert!(active.is_dir());
+    let staging_tmp = staging.join("polyclave-tmp");
+    let scratch = tmp_worker_scratch_dir(&state, 3);
 
-    // Succeeds: writes to worktree, data_dir, and .mcode-active.
+    // Succeeds: writes to worktree, data_dir, .mcode-active, staging tmp, and scratch.
     // Fails: writes to worktree/.git, install root, install bin, and ~/.minimax; reads from ~/.minimax.
     let script = r#"
 set -e
 echo edited > "$1/edit.txt"
 echo ok > "$2/probe.txt"
 echo '{"pid":1}' > "$3/1.json"
+echo ok > "$6/tmp-probe.txt"
+echo ok > "$7/scratch-probe.txt"
 if (echo bad > "$1/.git/evil") 2>/dev/null; then
   echo "worktree .git write unexpectedly succeeded" >&2
   exit 1
@@ -4648,6 +4654,8 @@ fi
         .arg(&active)
         .arg(&inst)
         .arg(&fake_minimax)
+        .arg(&staging_tmp)
+        .arg(&scratch)
         .output()
         .unwrap();
     assert!(
@@ -4659,6 +4667,8 @@ fi
     assert!(worktree.join("edit.txt").is_file());
     assert!(data_dir.join("probe.txt").is_file());
     assert!(active.join("1.json").is_file());
+    assert!(staging_tmp.join("tmp-probe.txt").is_file());
+    assert!(scratch.join("scratch-probe.txt").is_file());
     assert!(!worktree.join(".git/evil").exists());
     assert!(!inst.join("evil.txt").exists());
     assert!(!inst.join("bin/evil").exists());
