@@ -15,11 +15,11 @@ The [audit review](docs/superpowers/audits/batch8-9/closeout.md) and [design upd
 
 Task workflows and native agent capabilities are designed in [D32](docs/superpowers/specs/v5/32-task-workflows.md) and [D33](docs/superpowers/specs/v5/33-native-capabilities.md); the roadmap section on their rollout assigns them to existing modules. Use the [module dependencies](docs/superpowers/plans/v5/58-roadmap.md) and [tracking keys](docs/superpowers/plans/v5/57-tracks.csv). M01 includes stable cross-agent project identity. M10 imports authorized history. Export remains optional. No UI overhaul or automatic merge is enabled here.
 
-## Prepared job · `m00-mcode-acp` (user, 2026-12-15) · do not dispatch yet
+## Done job · `m00-mcode-acp` (user, 2026-12-15; merged, Task 3 pending)
 
 `m00-mmx-text` merged (`2ec0ddb`), and MiniMax-M4 passed the blind C1 eval in the MiniMax Code desktop app (`3dc9ab0`). Next, make M4 a read-only Reviewer through `mcode acp`. Work list: [m00-mcode-acp](docs/superpowers/plans/2026-12-15-polyclave-v5-m00-mcode-acp.md).
 
-**Prerequisites.** P1 done (mcode 0.8.8 installed, 2026-12-15). P2 done (entry facts in spec 31, work list updated). Do not create the Ticket or dispatch until the merge reviewer relays the go. Then: new Ticket, budget 4 Runs; Workers `agy` / `gemini-4-hydrogen-medium`; review `claude` / `claude-sonnet-5-5`; no codex; Gemini commits use the AGENTS.md co-author line.
+Tasks 1 and 2 merged 2026-12-15 (verdict in `HANDOFF.md`). Task 3, the real mcode review, is the merge reviewer's, after the user signs in the isolated data directory and approves the spend. Do not dispatch mcode Runs until Task 3 passes. Then: new Ticket, budget 4 Runs; Workers `agy` / `gemini-4-hydrogen-medium`; review `claude` / `claude-sonnet-5-5`; no codex; Gemini commits use the AGENTS.md co-author line.
 
 ## Done job · `m00-mmx-text` (user, 2026-12-15; merged `2ec0ddb`)
 
