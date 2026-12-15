@@ -15,7 +15,13 @@ The [audit review](docs/superpowers/audits/batch8-9/closeout.md) and [design upd
 
 Task workflows and native agent capabilities are designed in [D32](docs/superpowers/specs/v5/32-task-workflows.md) and [D33](docs/superpowers/specs/v5/33-native-capabilities.md); the roadmap section on their rollout assigns them to existing modules. Use the [module dependencies](docs/superpowers/plans/v5/58-roadmap.md) and [tracking keys](docs/superpowers/plans/v5/57-tracks.csv). M01 includes stable cross-agent project identity. M10 imports authorized history. Export remains optional. No UI overhaul or automatic merge is enabled here.
 
-## Authorized job · `m00-mmx-text` (user, 2026-12-15)
+## Prepared job · `m00-mcode-acp` (user, 2026-12-15) · do not dispatch yet
+
+`m00-mmx-text` merged (`2ec0ddb`), and MiniMax-M4 passed the blind C1 eval in the MiniMax Code desktop app (`3dc9ab0`). Next, make M4 a read-only Reviewer through `mcode acp`. Work list: [m00-mcode-acp](docs/superpowers/plans/2026-12-15-polyclave-v5-m00-mcode-acp.md).
+
+**Waiting on prerequisites.** P1: the user installs and signs in `mcode`. P2: the merge reviewer records the `mcode` entry facts in spec 31. Do not create the Ticket or dispatch until this section says both are done. Then: new Ticket, budget 4 Runs; Workers `agy` / `gemini-4-hydrogen-medium`; review `claude` / `claude-sonnet-5-5`; no codex; Gemini commits use the AGENTS.md co-author line.
+
+## Done job · `m00-mmx-text` (user, 2026-12-15; merged `2ec0ddb`)
 
 M00 starts. The user signed `mmx` in to the MiniMax subscription (OAuth, `cn` region, TokenPlan; the user has used `MiniMax-M4`). Build the minimal text path from [the work list](docs/superpowers/plans/2026-12-15-polyclave-v5-m00-mmx-text.md): two Tasks, Workers `agy` / `gemini-4-hydrogen-medium`, review `claude` / `claude-sonnet-5-5`. New Ticket, budget 3 Runs (two Workers, one review); ask the user before extending. Branch `lead/m00-mmx-text` from the latest `main`; if the lead shell cannot create it, give the Run result branches and SHAs in the ready line. Workers never run the real `mmx`; the merge reviewer runs the opt-in real check. Other modules stay on hold; do not use codex. Gemini commits use the AGENTS.md co-author line.
 
