@@ -1547,3 +1547,23 @@ Not done: local lead/m00-product-nits branch creation (lead shell read-only).
 - Reviewer nit accepted as is: the sentence names CI explicitly for the spec-46 packaged acceptance, so it is not presented as a real-device result.
 - The commit carries the Gemini co-author trailer (user, 2026-12-15); `Run-Id` sits in the same trailer block, which GitHub still parses.
 - Fast-forwarded main from 79fbaab; the first Run rf2cf735f failed on an agy sign-in that the user's re-login fixed.
+
+## m00-mmx-text — minimal verified mmx text path
+
+Commits (result branch polyclave/ra88d6ed8 @ 7ad7b69, based on main 1266cf4):
+7e19c52 feat(adapters): run a single mmx text request with an explicit model and a checked receipt (Task 1, Run raa3fda04, agy gemini-4-hydrogen-medium)
+7ad7b69 test(adapters): add an opt-in real mmx acceptance check (Task 2, Run ra88d6ed8, agy gemini-4-hydrogen-medium)
+
+Changes: crates/polyclave-adapters/src/minimax.rs and the lib.rs mod/re-export add run_text(req) -> Result<MmxReply, MmxError>: explicit binary path, messages on stdin via --messages-file -, host timeout, cancellation that kills and reaps the process group, a checked receipt (text, requested and returned model, stop reason, usage) and distinct errors Auth/Quota/Timeout/Cancelled/Network/Usage/BadOutput/ModelMismatch/Truncated/ToolRequest (the last three fail even on exit 0). --quiet is omitted because mmx 1.0.31 prints plain text instead of JSON when it is set. Task 2 adds an #[ignore] real check gated on POLYCLAVE_REAL_MMX=1 (binary from POLYCLAVE_REAL_MMX_BIN or a PATH scan).
+Tests (Worker sandbox): fmt and clippy clean; mmx_text 10 passed, 1 ignored. Fake CLI is a /bin/sh wrapper exec'ing mmx-impl.sh with a long-lived sleep helper.
+Review: rb60a98c7 (claude / claude-sonnet-5-5 / medium, review_only, valid_review true) on 1266cf4..7ad7b69: VERDICT: APPROVE WITH NITS, no blockers.
+Hand check: none (no UI change).
+Not done (lead): host workspace tests, real mmx check, lead/m00-mmx-text branch (lead shell is read-only).
+
+### Merge review (Claude, 2026-12-15): merged
+
+- Host on lead/m00-mmx-text @ 7ad7b69: cargo fmt --check clean; clippy --workspace --all-targets -D warnings clean; workspace tests 814 passed, 0 failed.
+- The tests catch regressions: with the process-group kill, the model check and the truncation check disabled, 4 tests fail (host timeout, cancel, model mismatch, truncated); restored afterwards.
+- Real mmx check (user approved, subscription OAuth, region cn): the first run with max_tokens 16 returned Truncated("max_tokens"), because MiniMax-M4 emits a thinking block first; the work list's 16 was too small. Fixed by the merge reviewer in 7810e58 (real check only, 256). Second run passed: requested_model=MiniMax-M4 response_model=MiniMax-M4 usage input 13, output 10, cache_read 192. Receipt recorded in spec 31 (D31 table).
+- Follow-ups, not blocking: a helper child that outlives a normal exit can keep a reader pipe open and hang the join; output over 16 MiB reports BadOutput rather than its own error; group kill falls back to child.kill when process_identity is None; the timeout test checks helper death only when the pid file exists. Real quota and rate-limit receipts and Windows remain unverified. Nothing is wired into Hub roles or Workers yet.
+- Fast-forwarded main from 1266cf4; deleted lead/m00-mmx-text, polyclave/raa3fda04 and polyclave/ra88d6ed8.
