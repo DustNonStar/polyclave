@@ -745,16 +745,21 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
                 claude_uid_tmp,
             ]
         } else if vendor == Vendor::Mcode {
-            let [worktree, staging, scratch] = roots else {
-                return Err(Error::Invalid);
+            let (worktree, staging, scratch, active) = match roots {
+                [worktree, staging, scratch] => (worktree, staging, scratch, None),
+                [worktree, staging, scratch, active] => (worktree, staging, scratch, Some(active)),
+                _ => return Err(Error::Invalid),
             };
             // Pass worktree first so `profile_for_vendor` keeps it read-only
-            // while allowing writes to `isolated_home`, `staging/polyclave-tmp`, and `scratch`.
-            vec![
+            // while allowing writes to `isolated_home`, `staging/polyclave-tmp`,
+            // `scratch` and, for the real launcher, its `.mcode-active` directory.
+            let mut write = vec![
                 worktree.clone(),
                 staging.join("polyclave-tmp"),
                 scratch.clone(),
-            ]
+            ];
+            write.extend(active.cloned());
+            write
         } else {
             let [worktree, staging, scratch] = roots else {
                 return Err(Error::Invalid);

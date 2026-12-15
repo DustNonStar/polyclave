@@ -32,12 +32,48 @@ pub fn is_mcode_signed_in(data_dir: &Path) -> bool {
     std::fs::metadata(&auth_file).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
+/// Returns the directory where the real mcode launcher records running
+/// processes (`<install prefix>/.mcode-active/<pid>.json`), creating it when
+/// missing.
+///
+/// mcode derives the prefix from the `install.json` above its launcher (its
+/// `prefix` when `updateOwner` is `npm-prefix`, else that directory) and
+/// writes the marker before it starts; there is no setting to move it. The
+/// prefix is used only when it is an ancestor of the launcher. Returns `None`
+/// when no `install.json` is found, as for a test fixture.
+pub fn mcode_active_dir(launcher: &Path) -> Option<PathBuf> {
+    let launcher = canonical_real_path(launcher).ok()?;
+    let mut dir = launcher.parent()?;
+    let prefix = loop {
+        let install = dir.join("install.json");
+        if install.is_file() {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&install).ok()?).ok()?;
+            let prefix = match (
+                parsed.get("updateOwner").and_then(|v| v.as_str()),
+                parsed.get("prefix").and_then(|v| v.as_str()),
+            ) {
+                (Some("npm-prefix"), Some(p)) => canonical_real_path(Path::new(p)).ok()?,
+                _ => dir.to_path_buf(),
+            };
+            break prefix;
+        }
+        dir = dir.parent()?;
+    };
+    if !launcher.starts_with(&prefix) {
+        return None;
+    }
+    let active = prefix.join(".mcode-active");
+    private_dir(&active).ok()?;
+    canonical_real_path(&active).ok()
+}
+
 /// Builds a confined read-only Reviewer command driving `mcode acp` behind the
 /// host ACP bridge.
 ///
 /// Reviewer read-only is enforced by the Seatbelt sandbox profile (the worktree
-/// is readable but not writable, while only `mcode_data_dir`, staging tmp, and
-/// scratch are writable), not by the `session/request_permission` answers alone.
+/// is readable but not writable, while only `mcode_data_dir`, staging tmp,
+/// scratch and the launcher's `.mcode-active` marker directory are writable), not by the `session/request_permission` answers alone.
 pub fn mcode_acp_reviewer(
     ctx: &WorkerContext<'_>,
     bridge: &Path,
@@ -53,6 +89,7 @@ pub fn mcode_acp_reviewer(
     }
     let _staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let mcode = resolve_cli_binary(ctx.executable)?;
+    let active_dir = mcode_active_dir(&mcode);
     let data_dir = mcode_data_dir(ctx.state_dir)?;
     if !is_mcode_signed_in(&data_dir) {
         return Err(Error::Io(std::io::Error::new(
@@ -78,7 +115,10 @@ pub fn mcode_acp_reviewer(
     };
     let bridge_args = acp_bridge_args(&opts);
     let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
-    let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
+    let mut isolation_roots = vec![paths[0].clone(), paths[1].clone(), scratch.clone()];
+    // The real launcher writes its process marker before anything else; only
+    // that marker directory of the install is writable.
+    isolation_roots.extend(active_dir);
     let (executable, args) = isolation.verified_worker_command_for(
         Vendor::Mcode,
         bridge,

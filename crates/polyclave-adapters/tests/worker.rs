@@ -4307,3 +4307,149 @@ fi
     assert!(data_dir.join("probe.txt").is_file());
     assert!(!worktree.join("evil.txt").exists());
 }
+
+#[test]
+fn mcode_active_dir_follows_install_json_and_ignores_foreign_prefixes() {
+    use polyclave_adapters::mcode_active_dir;
+
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+
+    // npm-prefix install: the prefix is the install root above bin/.
+    let inst = root.join("inst");
+    std::fs::create_dir_all(inst.join("bin")).unwrap();
+    std::fs::copy(&fixture, inst.join("bin/mcode")).unwrap();
+    std::fs::write(
+        inst.join("install.json"),
+        format!(
+            r#"{{"updateOwner":"npm-prefix","prefix":"{}"}}"#,
+            inst.display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        mcode_active_dir(&inst.join("bin/mcode")),
+        Some(inst.join(".mcode-active"))
+    );
+    assert!(inst.join(".mcode-active").is_dir());
+
+    // A prefix that is not an ancestor of the launcher is not trusted.
+    let foreign = root.join("foreign");
+    std::fs::create_dir_all(foreign.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+    std::fs::copy(&fixture, foreign.join("bin/mcode")).unwrap();
+    std::fs::write(
+        foreign.join("install.json"),
+        format!(
+            r#"{{"updateOwner":"npm-prefix","prefix":"{}"}}"#,
+            root.join("elsewhere").display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(mcode_active_dir(&foreign.join("bin/mcode")), None);
+    assert!(!root.join("elsewhere/.mcode-active").exists());
+
+    // No install.json (a test fixture): nothing extra is writable.
+    assert_eq!(mcode_active_dir(&fixture), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mcode_reviewer_seatbelt_allows_only_the_launcher_marker_dir_in_the_install() {
+    use polyclave_adapters::{mcode_acp_reviewer, mcode_data_dir, MacosSeatbeltIsolation};
+    use std::process::Command;
+
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let worktree = root.join("worktree");
+    let staging = root.join("staging");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let fake_home = root.join("fake-home");
+    let inst = root.join("inst");
+    for d in [
+        &state,
+        &worktree,
+        &staging,
+        &primary,
+        &mirror,
+        &fake_home,
+        &inst.join("bin"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+    let launcher = inst.join("bin/mcode");
+    std::fs::copy(&fixture, &launcher).unwrap();
+    std::fs::write(
+        inst.join("install.json"),
+        format!(
+            r#"{{"updateOwner":"npm-prefix","prefix":"{}"}}"#,
+            inst.display()
+        ),
+    )
+    .unwrap();
+    let data_dir = mcode_data_dir(&state).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home);
+    let ctx = WorkerContext {
+        executable: &launcher,
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        turn_id: 1,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        token: "tok",
+        model: Some("MiniMax-M4"),
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let cmd = mcode_acp_reviewer(&ctx, Path::new("/usr/bin/true"), Some(&iso)).unwrap();
+    let profile = cmd.args[1].to_str().unwrap();
+    let active = inst.join(".mcode-active");
+    assert!(active.is_dir());
+
+    // The marker write succeeds; the rest of the install and the worktree stay read-only.
+    let script = r#"
+set -e
+echo '{"pid":1}' > "$1/1.json"
+if (echo bad > "$2/evil.txt") 2>/dev/null; then
+  echo "install root write unexpectedly succeeded" >&2
+  exit 1
+fi
+if (echo bad > "$2/bin/evil") 2>/dev/null; then
+  echo "install bin write unexpectedly succeeded" >&2
+  exit 1
+fi
+if (echo bad > "$3/evil.txt") 2>/dev/null; then
+  echo "worktree write unexpectedly succeeded" >&2
+  exit 1
+fi
+"#;
+    let out = Command::new(&cmd.executable)
+        .args(["-p", profile, "/bin/sh", "-c", script, "sh"])
+        .arg(&active)
+        .arg(&inst)
+        .arg(&worktree)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sandbox-exec probe failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(active.join("1.json").is_file());
+    assert!(!inst.join("evil.txt").exists());
+    assert!(!inst.join("bin/evil").exists());
+    assert!(!worktree.join("evil.txt").exists());
+}
