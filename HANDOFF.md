@@ -1640,3 +1640,11 @@ Not done: full host gate, full workspace tests, UI checks, nested sandbox-exec m
 - Mutation checks: keeping the worktree read-only for the mcode Worker fails both Worker seatbelt tests; making the runner launch only the Reviewer fails the hub_api Worker test and the core policy test. Restored.
 - Review nits accepted as follow-ups: the helper-reap wait spins on yield_now (bounded at 5 s); the profile infers the Worker role from the bridge's --permission-policy argument (the policy and profile therefore cannot disagree, but an explicit role would read better); the real sandbox probe does not write staging tmp or scratch.
 - Fast-forwarded main; deleted lead/m00-mcode-worker and polyclave/r4822dcb1, r66cb3a11, r527b30b0. Task 4 (real launch check) follows.
+
+### m00-mcode-worker Task 4: real mcode Worker launch check (Claude, merge reviewer, 2026-12-15)
+
+- Daemon rebuilt from d64c828 and restarted with no active Runs.
+- Run re3003838 (ticket t0bb3e17b): MiniMax-M4 through mcode acp as a coding Worker, default effort, about 2 minutes, attempt 1 with 0 corrections, status done, result commit 4344cd7 through host staging, inside the allowed path.
+- In its sandbox M4 compiled and ran cargo test (the worktree target dir is writable); fmt was clean. Refused writes it reported: /private/tmp (tempdir_in in the sandbox test fixture, as for every vendor, so nested sandbox tests stay host-only) and a content search under ~/.minimax (denied as intended). No refusal blocked its task.
+- Its change (the review's nit 3: staging tmp and scratch writes in the Worker sandbox probe) passes on the host; landed on main with MiniMax-M4 named in the body.
+- Task 4 passed. mcode may be used as a Worker.

@@ -34,7 +34,7 @@ mcode 真机审查（2026-12-15，m00-mcode-acp Task 3，用户批准）：用�
 
 ## M09　再按角色扩大能力
 
-角色授权（用户，2026-12-15）：“M4 的能力可以对标 deepseek flash 了，所有的角色都可以做了。” MiniMax-M4 可以担任 DeepSeek Flash 能担任的全部角色：Worker、Reviewer、Hub 主控、Manager、PR Gate 审查和议会席位。下列每项能力仍按本段的验收要求逐项开放，各自可单独禁用。顺序是只读 Reviewer（已通过，r94bb7395），然后编程 Worker（m00-mcode-worker），最后 Hub、Manager、PR Gate 审查和议会席位（m00-mcode-hub）。用户随后又说“不用继续测试m4模型了，可以直接接入了”，所以不再做模型评估，真机只核对 Polyclave 的启动路径。
+角色授权（用户，2026-12-15）：“M4 的能力可以对标 deepseek flash 了，所有的角色都可以做了。” MiniMax-M4 可以担任 DeepSeek Flash 能担任的全部角色：Worker、Reviewer、Hub 主控、Manager、PR Gate 审查和议会席位。下列每项能力仍按本段的验收要求逐项开放，各自可单独禁用。顺序是只读 Reviewer（已通过，r94bb7395），然后编程 Worker（m00-mcode-worker），最后 Hub、Manager、PR Gate 审查和议会席位（m00-mcode-hub）。用户随后又说“不用继续测试m4模型了，可以直接接入了”，所以不再做模型评估，真机只核对 Polyclave 的启动路径。编程 Worker 已合并（d64c828），真机 Run re3003838 用 MiniMax-M4 约 2 分钟完成，零修正，结果提交经宿主暂存落地，沙箱没有挡住它正常的写入。
 
 先开放通过验收的咨询或只读能力。正式 Reviewer 另验盲审隔离、结构化结论和候选归属。Manager 接入会话恢复、工具权限、笔记、预算与交接。编程 Worker 只有在非交互执行、隔离工作区、受控工具、取消回收和结果核验全部通过后再启用。无法恢复原生会话时显式使用宿主上下文续接。各能力独立禁用，失败不损坏默认模型、已有登录或历史。
 
