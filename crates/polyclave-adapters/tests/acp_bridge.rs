@@ -2171,3 +2171,462 @@ fn agy_1526_captured_host_call_mcp_tool_is_allowed_and_impostors_are_cancelled()
     other_kind["toolCall"]["kind"] = json!("edit");
     assert!(!is_host_mcp_tool_call(&other_kind));
 }
+
+#[test]
+fn mcode_acp_bridge_args_round_trip_and_reviewer_policy_parses() {
+    use polyclave_adapters::acp::{
+        acp_bridge_args, parse_acp_bridge_args, AcpAgent, AcpBridgeOptions,
+    };
+
+    let opts = AcpBridgeOptions {
+        agent: AcpAgent::Mcode,
+        executable: PathBuf::from("/usr/local/bin/mcode"),
+        data_dir: PathBuf::from("/state/isolated-homes/mcode"),
+        cwd: PathBuf::from("/work/tree"),
+        add_dirs: Vec::new(),
+        model: Some("MiniMax-M4".into()),
+        reasoning_effort: Some("high".into()),
+        resume: None,
+        mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+        permission_policy: PermissionPolicy::Reviewer,
+        strict_resume: false,
+    };
+    let args = acp_bridge_args(&opts);
+    assert_eq!(args[0], AGY_ACP_BRIDGE_ARG);
+    assert_eq!(parse_acp_bridge_args(&args[1..]), Some(opts));
+    assert_eq!(
+        PermissionPolicy::parse("reviewer"),
+        Some(PermissionPolicy::Reviewer)
+    );
+}
+
+#[test]
+fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_network() {
+    let opts = json!([
+        {"kind": "reject_once", "optionId": "deny"},
+        {"kind": "allow_once", "optionId": "allow"}
+    ]);
+    let allowed = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
+    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+
+    for kind in ["read", "search", "think", "READ"] {
+        let req = json!({
+            "options": opts,
+            "toolCall": {"toolCallId": "t1", "kind": kind, "title": "Read file"}
+        });
+        assert_eq!(
+            permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
+            allowed,
+            "kind {kind} should be allowed"
+        );
+    }
+
+    let host_req = agy_1526_host_mcp_permission_payload();
+    assert_eq!(
+        permission_answer_with_policy(&host_req, PermissionPolicy::Reviewer),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
+    );
+
+    for kind in ["edit", "delete", "move", "execute", "fetch", "other"] {
+        let req = json!({
+            "options": opts,
+            "toolCall": {"toolCallId": "t2", "kind": kind, "title": "Mutate or network"}
+        });
+        assert_eq!(
+            permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
+            cancelled,
+            "kind {kind} should be denied"
+        );
+    }
+
+    let missing_kind = json!({
+        "options": opts,
+        "toolCall": {"toolCallId": "t3", "title": "Unknown"}
+    });
+    assert_eq!(
+        permission_answer_with_policy(&missing_kind, PermissionPolicy::Reviewer),
+        cancelled
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_reviewer_builds_confined_command_and_refuses_mcp_json_or_unsigned_home() {
+    use polyclave_adapters::{
+        mcode_acp_reviewer, mcode_data_dir, Error, WorkerContext, WorkerIsolation,
+    };
+    use polyclave_proto::{ReasoningEffort, Vendor};
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let worktree = dir.path().join("worktree");
+    let staging = dir.path().join("staging");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    for d in [&state, &worktree, &staging, &primary, &mirror] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mcode_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+    let bridge = dir.path().join("polyclaved");
+    std::fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ctx = WorkerContext {
+        executable: &mcode_bin,
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 42,
+        token: "turn-secret-token",
+        model: Some("MiniMax-M4"),
+        reasoning_effort: Some(ReasoningEffort::High),
+        codex_service_tier: None,
+        thread: None,
+    };
+
+    // 1. Unsigned data dir fails with an error naming `MINIMAX_DATA_DIR=<dir> mcode login`.
+    let err = match mcode_acp_reviewer(&ctx, &bridge, Some(&PassThroughIsolation)) {
+        Ok(_) => panic!("unsigned data dir must fail"),
+        Err(e) => e,
+    };
+    let expected_dir = mcode_data_dir(&state).unwrap();
+    let expected_hint = format!("MINIMAX_DATA_DIR={} mcode login", expected_dir.display());
+    assert!(
+        format!("{err:?}").contains(&expected_hint),
+        "error should name `{expected_hint}`, got: {err:?}"
+    );
+    let mode = std::fs::metadata(&expected_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+
+    // Sign in the isolated data dir (no copy/link from ~/.minimax).
+    std::fs::create_dir_all(expected_dir.join("auth")).unwrap();
+    std::fs::write(expected_dir.join("auth/token.json"), "{}").unwrap();
+
+    // 2. Worktree containing `.mcp.json` refuses to start.
+    std::fs::write(worktree.join(".mcp.json"), "{}").unwrap();
+    let mcp_err = match mcode_acp_reviewer(&ctx, &bridge, Some(&PassThroughIsolation)) {
+        Ok(_) => panic!("worktree with .mcp.json must fail"),
+        Err(e) => e,
+    };
+    assert!(
+        format!("{mcp_err:?}").contains(".mcp.json"),
+        "error should mention .mcp.json, got: {mcp_err:?}"
+    );
+    std::fs::remove_file(worktree.join(".mcp.json")).unwrap();
+
+    // 3. Valid setup produces the confined bridge command with MINIMAX_DATA_DIR.
+    let cmd = mcode_acp_reviewer(&ctx, &bridge, Some(&PassThroughIsolation)).unwrap();
+    assert_eq!(cmd.executable, bridge);
+    let parsed = polyclave_adapters::acp::parse_acp_bridge_args(&cmd.args[1..]).unwrap();
+    assert_eq!(parsed.agent, polyclave_adapters::acp::AcpAgent::Mcode);
+    assert_eq!(parsed.permission_policy, PermissionPolicy::Reviewer);
+    assert_eq!(parsed.model.as_deref(), Some("MiniMax-M4"));
+    assert_eq!(parsed.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(parsed.data_dir, expected_dir);
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "MINIMAX_DATA_DIR" && v == expected_dir.as_os_str()));
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "POLYCLAVE_MCP_TOKEN" && v == "turn-secret-token"));
+    assert!(!cmd.env.iter().any(|(k, _)| matches!(
+        k.to_str(),
+        Some("MAVIS_DATA_DIR" | "MINIMAX_PROFILE" | "MAVIS_PROFILE")
+    )));
+    let _ = Vendor::Agy;
+}
+
+#[cfg(unix)]
+static MCODE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_bridge_end_to_end_with_fake_mcode() {
+    use polyclave_adapters::acp::{run_acp_bridge, AcpAgent, AcpBridgeOptions};
+
+    let _guard = MCODE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("mcode.jsonl");
+    let helper_pid_file = dir.path().join("helper.pid");
+    let data_dir = dir.path().join("isolated-mcode");
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), "{}").unwrap();
+    let cwd = dir.path().join("worktree");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+
+    std::env::set_var("FAKE_MCODE_LOG", &log_path);
+    std::env::set_var("FAKE_MCODE_MODE", "normal");
+    std::env::set_var("FAKE_MCODE_HELPER_PID", &helper_pid_file);
+    std::env::set_var("MAVIS_DATA_DIR", "/tmp/should-be-removed");
+    std::env::set_var("MINIMAX_PROFILE", "should-be-removed");
+    std::env::set_var("MAVIS_PROFILE", "should-be-removed");
+
+    let opts = AcpBridgeOptions {
+        agent: AcpAgent::Mcode,
+        executable: fake_mcode,
+        data_dir: data_dir.clone(),
+        cwd: cwd.clone(),
+        add_dirs: Vec::new(),
+        model: Some("MiniMax-M4".into()),
+        reasoning_effort: Some("high".into()),
+        resume: None,
+        mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+        permission_policy: PermissionPolicy::Reviewer,
+        strict_resume: false,
+    };
+
+    let mut out = Vec::new();
+    let code = run_acp_bridge(&opts, "review this diff", Some("turn-key"), &mut out);
+
+    std::env::remove_var("FAKE_MCODE_LOG");
+    std::env::remove_var("FAKE_MCODE_MODE");
+    std::env::remove_var("FAKE_MCODE_HELPER_PID");
+    std::env::remove_var("MAVIS_DATA_DIR");
+    std::env::remove_var("MINIMAX_PROFILE");
+    std::env::remove_var("MAVIS_PROFILE");
+
+    let out_str = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{out_str}");
+
+    let events: Vec<_> = out_str.lines().filter_map(parse_agy).collect();
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::Session {
+                id: "mcode-sess-1".into()
+            },
+            AgentEvent::TextDelta {
+                text: "reviewing ".into()
+            },
+            AgentEvent::TextDelta {
+                text: "done".into()
+            },
+            AgentEvent::Finished { success: true },
+        ]
+    );
+
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let startup = &records[0];
+    assert_eq!(startup["argv"], json!(["acp"]));
+    assert_eq!(
+        startup["minimax_data_dir"].as_str(),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+    assert!(startup["mavis_data_dir"].is_null());
+    assert!(startup["minimax_profile"].is_null());
+    assert!(startup["mavis_profile"].is_null());
+    assert_ne!(
+        startup["gemini_home"].as_str(),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+    assert_ne!(
+        startup["agy_home"].as_str(),
+        Some(data_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(startup["token_in_env"], json!(false));
+    assert_eq!(startup["read_user_config"], json!(false));
+
+    let session_new = records
+        .iter()
+        .find(|r| r["method"] == "session/new")
+        .unwrap();
+    assert_eq!(
+        session_new["params"]["mcpServers"],
+        json!([{
+            "type": "http",
+            "name": "host",
+            "url": "http://127.0.0.1:4310/mcp",
+            "headers": [{"name": "Authorization", "value": "Bearer turn-key"}],
+        }])
+    );
+    assert!(records
+        .iter()
+        .any(|r| { r["method"] == "session/set_model" && r["params"]["modelId"] == "MiniMax-M4" }));
+    assert!(records.iter().any(|r| {
+        r["method"] == "session/set_config_option"
+            && r["params"]["configId"] == "reasoning_effort"
+            && r["params"]["value"] == "high"
+    }));
+
+    // Read permission (901) allowed; write permission (902) denied.
+    let read_reply = records.iter().find(|r| r["id"] == 901).unwrap();
+    assert_eq!(
+        read_reply["result"],
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-read"}})
+    );
+    let write_reply = records.iter().find(|r| r["id"] == 902).unwrap();
+    assert_eq!(
+        write_reply["result"],
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+
+    // Helper child was reaped when the session ended.
+    let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _cleanup = PidCleanupGuard(vec![helper_pid]);
+    assert!(
+        !pid_is_alive(helper_pid),
+        "mcode helper child {helper_pid} must be reaped"
+    );
+
+    // `.mcp.json` in worktree refuses to start.
+    std::fs::write(cwd.join(".mcp.json"), "{}").unwrap();
+    let mut refused_out = Vec::new();
+    let refused_code = run_acp_bridge(&opts, "review", Some("turn-key"), &mut refused_out);
+    assert_eq!(refused_code, 1);
+    assert!(String::from_utf8(refused_out)
+        .unwrap()
+        .contains(".mcp.json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_bridge_cancel_and_timeout_kill_and_reap_group_including_helper() {
+    use polyclave_adapters::acp::{
+        run_acp_bridge_with_control, AcpAgent, AcpBridgeOptions, BridgeCancel, BridgeControl,
+    };
+    use std::time::{Duration, Instant};
+
+    let _guard = MCODE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let parent_pid_file = dir.path().join("parent.pid");
+    let helper_pid_file = dir.path().join("helper.pid");
+    let data_dir = dir.path().join("isolated-mcode");
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), "{}").unwrap();
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+
+    std::env::set_var("FAKE_MCODE_MODE", "stall");
+    std::env::set_var("FAKE_MCODE_PARENT_PID", &parent_pid_file);
+    std::env::set_var("FAKE_MCODE_HELPER_PID", &helper_pid_file);
+
+    let opts = AcpBridgeOptions {
+        agent: AcpAgent::Mcode,
+        executable: fake_mcode,
+        data_dir,
+        cwd: dir.path().to_path_buf(),
+        add_dirs: Vec::new(),
+        model: None,
+        reasoning_effort: None,
+        resume: None,
+        mcp_url: None,
+        permission_policy: PermissionPolicy::Reviewer,
+        strict_resume: false,
+    };
+
+    // (a) Host timeout kills and reaps both mcode and its helper child.
+    let mut out = Vec::new();
+    let started = Instant::now();
+    let code = run_acp_bridge_with_control(
+        &opts,
+        "stall",
+        None,
+        &mut out,
+        BridgeControl {
+            timeout: Some(Duration::from_millis(800)),
+            cancel: None,
+        },
+    );
+    let out_str = String::from_utf8(out).unwrap();
+    assert_eq!(code, 1, "{out_str}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(out_str.contains("timed out"), "{out_str}");
+
+    let parent_pid: u32 = std::fs::read_to_string(&parent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _timeout_cleanup = PidCleanupGuard(vec![parent_pid, helper_pid]);
+    assert_ne!(parent_pid, helper_pid);
+    assert!(!pid_is_alive(parent_pid), "timed-out mcode must be reaped");
+    assert!(!pid_is_alive(helper_pid), "timed-out helper must be reaped");
+
+    // (b) Cooperative cancellation kills and reaps both mcode and its helper child.
+    std::fs::remove_file(&parent_pid_file).unwrap();
+    std::fs::remove_file(&helper_pid_file).unwrap();
+    let cancel = BridgeCancel::new();
+    let trigger_cancel = cancel.clone();
+    let trigger_parent = parent_pid_file.clone();
+    let trigger_helper = helper_pid_file.clone();
+    let canceller = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(trigger_parent.exists() && trigger_helper.exists()) {
+            assert!(Instant::now() < deadline, "fake mcode never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        trigger_cancel.cancel();
+    });
+
+    let mut cancel_out = Vec::new();
+    let cancel_code = run_acp_bridge_with_control(
+        &opts,
+        "stall",
+        None,
+        &mut cancel_out,
+        BridgeControl {
+            timeout: Some(Duration::from_secs(30)),
+            cancel: Some(cancel),
+        },
+    );
+    canceller.join().unwrap();
+
+    std::env::remove_var("FAKE_MCODE_MODE");
+    std::env::remove_var("FAKE_MCODE_PARENT_PID");
+    std::env::remove_var("FAKE_MCODE_HELPER_PID");
+
+    let cancel_out_str = String::from_utf8(cancel_out).unwrap();
+    assert_eq!(cancel_code, 1, "{cancel_out_str}");
+    assert!(cancel_out_str.contains("cancelled"), "{cancel_out_str}");
+    let parent_pid: u32 = std::fs::read_to_string(&parent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _cancel_cleanup = PidCleanupGuard(vec![parent_pid, helper_pid]);
+    assert!(!pid_is_alive(parent_pid), "cancelled mcode must be reaped");
+    assert!(!pid_is_alive(helper_pid), "cancelled helper must be reaped");
+}

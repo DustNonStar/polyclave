@@ -38,7 +38,34 @@ const REDACTED: &str = "[REDACTED]";
 const SESSION_NOT_FOUND_CODE: &str = "session_not_found";
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
-/// Permission policy for `session/request_permission` requests from `agy acp`.
+/// Which ACP CLI binary the host bridge drives.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AcpAgent {
+    #[default]
+    Agy,
+    Mcode,
+}
+
+impl AcpAgent {
+    /// CLI flag value representing this agent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Mcode => "mcode",
+        }
+    }
+
+    /// Parses a CLI flag value into an [`AcpAgent`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "agy" => Some(Self::Agy),
+            "mcode" => Some(Self::Mcode),
+            _ => None,
+        }
+    }
+}
+
+/// Permission policy for `session/request_permission` requests from an ACP child.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionPolicy {
     /// Allow each tool call once (`allow_once`), or cancel if unavailable.
@@ -47,6 +74,9 @@ pub enum PermissionPolicy {
     /// Allow once only when the request's tool call belongs to the `host` MCP
     /// server; fail closed and cancel everything else.
     HostToolsOnly,
+    /// Allow read-only tools and `host` MCP tools; deny writes, shell-mutating,
+    /// network, and unknown requests.
+    Reviewer,
     /// Cancel every permission request.
     DenyAll,
 }
@@ -57,6 +87,7 @@ impl PermissionPolicy {
         match self {
             Self::Worker => "worker",
             Self::HostToolsOnly => "host_tools_only",
+            Self::Reviewer => "reviewer",
             Self::DenyAll => "deny_all",
         }
     }
@@ -66,13 +97,14 @@ impl PermissionPolicy {
         match value {
             "worker" => Some(Self::Worker),
             "host_tools_only" => Some(Self::HostToolsOnly),
+            "reviewer" => Some(Self::Reviewer),
             "deny_all" => Some(Self::DenyAll),
             _ => None,
         }
     }
 }
 
-/// Options the Worker, Hub, or Reviewer command passes to the bridge.
+/// Options the Worker, Hub, or Reviewer command passes to the `agy` bridge.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BridgeOptions {
     pub agy: PathBuf,
@@ -84,6 +116,129 @@ pub struct BridgeOptions {
     pub mcp_url: Option<String>,
     pub permission_policy: PermissionPolicy,
     pub strict_resume: bool,
+}
+
+/// Agent-agnostic options passed to the host ACP bridge (`agy` or `mcode`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AcpBridgeOptions {
+    pub agent: AcpAgent,
+    pub executable: PathBuf,
+    pub data_dir: PathBuf,
+    pub cwd: PathBuf,
+    pub add_dirs: Vec<PathBuf>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub resume: Option<String>,
+    pub mcp_url: Option<String>,
+    pub permission_policy: PermissionPolicy,
+    pub strict_resume: bool,
+}
+
+impl From<&BridgeOptions> for AcpBridgeOptions {
+    fn from(opts: &BridgeOptions) -> Self {
+        Self {
+            agent: AcpAgent::Agy,
+            executable: opts.agy.clone(),
+            data_dir: opts.gemini_dir.clone(),
+            cwd: opts.cwd.clone(),
+            add_dirs: opts.add_dirs.clone(),
+            model: opts.model.clone(),
+            reasoning_effort: None,
+            resume: opts.resume.clone(),
+            mcp_url: opts.mcp_url.clone(),
+            permission_policy: opts.permission_policy,
+            strict_resume: opts.strict_resume,
+        }
+    }
+}
+
+/// Parses the agent-agnostic bridge arguments that follow [`AGY_ACP_BRIDGE_ARG`].
+pub fn parse_acp_bridge_args(args: &[OsString]) -> Option<AcpBridgeOptions> {
+    let mut opts = AcpBridgeOptions::default();
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let flag_str = flag.to_str()?;
+        if flag_str == "--strict-resume" {
+            opts.strict_resume = true;
+            continue;
+        }
+        let value = it.next()?;
+        match flag_str {
+            "--agent" => opts.agent = AcpAgent::parse(value.to_str()?)?,
+            "--agy" | "--executable" => opts.executable = PathBuf::from(value),
+            "--gemini-dir" | "--data-dir" => opts.data_dir = PathBuf::from(value),
+            "--cwd" => opts.cwd = PathBuf::from(value),
+            "--add-dir" => opts.add_dirs.push(PathBuf::from(value)),
+            "--model" => opts.model = Some(value.to_str()?.to_owned()),
+            "--reasoning-effort" => opts.reasoning_effort = Some(value.to_str()?.to_owned()),
+            "--resume" => opts.resume = Some(value.to_str()?.to_owned()),
+            "--mcp-url" => {
+                let url = value.to_str()?;
+                if url.is_empty() {
+                    return None;
+                }
+                opts.mcp_url = Some(url.to_owned());
+            }
+            "--permission-policy" => {
+                opts.permission_policy = PermissionPolicy::parse(value.to_str()?)?;
+            }
+            _ => return None,
+        }
+    }
+    let complete = !opts.executable.as_os_str().is_empty()
+        && !opts.data_dir.as_os_str().is_empty()
+        && !opts.cwd.as_os_str().is_empty();
+    complete.then_some(opts)
+}
+
+/// Builds the bridge arguments, the inverse of [`parse_acp_bridge_args`].
+pub fn acp_bridge_args(opts: &AcpBridgeOptions) -> Vec<OsString> {
+    if opts.agent == AcpAgent::Agy && opts.reasoning_effort.is_none() {
+        let legacy = BridgeOptions {
+            agy: opts.executable.clone(),
+            gemini_dir: opts.data_dir.clone(),
+            cwd: opts.cwd.clone(),
+            add_dirs: opts.add_dirs.clone(),
+            model: opts.model.clone(),
+            resume: opts.resume.clone(),
+            mcp_url: opts.mcp_url.clone(),
+            permission_policy: opts.permission_policy,
+            strict_resume: opts.strict_resume,
+        };
+        return bridge_args(&legacy);
+    }
+    let mut args: Vec<OsString> = vec![AGY_ACP_BRIDGE_ARG.into()];
+    let mut push = |flag: &str, value: OsString| {
+        args.push(flag.into());
+        args.push(value);
+    };
+    push("--agent", opts.agent.as_str().into());
+    push("--executable", opts.executable.clone().into_os_string());
+    push("--data-dir", opts.data_dir.clone().into_os_string());
+    push("--cwd", opts.cwd.clone().into_os_string());
+    for dir in &opts.add_dirs {
+        push("--add-dir", dir.clone().into_os_string());
+    }
+    if let Some(model) = &opts.model {
+        push("--model", model.into());
+    }
+    if let Some(effort) = &opts.reasoning_effort {
+        push("--reasoning-effort", effort.into());
+    }
+    if let Some(resume) = &opts.resume {
+        push("--resume", resume.into());
+    }
+    if let Some(mcp_url) = &opts.mcp_url {
+        push("--mcp-url", mcp_url.into());
+    }
+    push(
+        "--permission-policy",
+        opts.permission_policy.as_str().into(),
+    );
+    if opts.strict_resume {
+        args.push("--strict-resume".into());
+    }
+    args
 }
 
 /// Parses the bridge arguments that follow [`AGY_ACP_BRIDGE_ARG`].
@@ -589,6 +744,16 @@ fn is_outside_worktree_edit(params: &Value, worktree: &Path) -> bool {
     })
 }
 
+fn is_reviewer_read_tool_call(params: &Value) -> bool {
+    let Some(kind) = params["toolCall"]["kind"].as_str() else {
+        return false;
+    };
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "read" | "search" | "think"
+    )
+}
+
 /// The answer to a `session/request_permission` request under `policy`,
 /// enforcing worktree containment for `edit`/`delete`/`move` tool calls when
 /// `worktree` is provided.
@@ -601,6 +766,13 @@ pub fn permission_answer_for_worktree(
         PermissionPolicy::DenyAll => json!({"outcome": {"outcome": "cancelled"}}),
         PermissionPolicy::HostToolsOnly => {
             if is_host_mcp_tool_call(params) {
+                allow_once_or_cancel(params)
+            } else {
+                json!({"outcome": {"outcome": "cancelled"}})
+            }
+        }
+        PermissionPolicy::Reviewer => {
+            if is_host_mcp_tool_call(params) || is_reviewer_read_tool_call(params) {
                 allow_once_or_cancel(params)
             } else {
                 json!({"outcome": {"outcome": "cancelled"}})
@@ -1037,6 +1209,7 @@ fn is_valid_session_id_token(token: &str) -> bool {
 }
 
 struct Session {
+    agent: AcpAgent,
     stdin_tx: Option<Sender<String>>,
     lines: Option<Receiver<String>>,
     writer_thread: Option<JoinHandle<()>>,
@@ -1072,12 +1245,13 @@ impl Drop for Session {
 
 impl Session {
     fn check_bounds(&self, method: &str) -> Result<(), BridgeError> {
+        let label = self.agent.as_str();
         if self.cancel.is_cancelled() {
-            return Err(BridgeError::Other("agy acp cancelled".to_owned()));
+            return Err(BridgeError::Other(format!("{label} acp cancelled")));
         }
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(BridgeError::Other(format!(
-                "agy acp timed out during {method}"
+                "{label} acp timed out during {method}"
             )));
         }
         Ok(())
@@ -1086,11 +1260,12 @@ impl Session {
     fn send(&mut self, message: &Value) -> Result<(), BridgeError> {
         let mut line = message.to_string();
         line.push('\n');
+        let label = self.agent.as_str();
         let Some(tx) = self.stdin_tx.as_ref() else {
-            return Err(BridgeError::Other("agy acp closed its input".to_owned()));
+            return Err(BridgeError::Other(format!("{label} acp closed its input")));
         };
         tx.send(line)
-            .map_err(|_| BridgeError::Other("agy acp closed its input".to_owned()))
+            .map_err(|_| BridgeError::Other(format!("{label} acp closed its input")))
     }
 
     /// Sends a request and serves the agent's own requests and updates until
@@ -1120,12 +1295,13 @@ impl Session {
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         loop {
             self.check_bounds(method)?;
+            let label = self.agent.as_str();
             let wait = match self.deadline {
                 Some(deadline) => {
                     let now = Instant::now();
                     if now >= deadline {
                         return Err(BridgeError::Other(format!(
-                            "agy acp timed out during {method}"
+                            "{label} acp timed out during {method}"
                         )));
                     }
                     deadline.saturating_duration_since(now).min(POLL_INTERVAL)
@@ -1137,7 +1313,7 @@ impl Session {
                 None => {
                     self.check_bounds(method)?;
                     return Err(BridgeError::Other(format!(
-                        "agy acp exited during {method}"
+                        "{label} acp exited during {method}"
                     )));
                 }
             };
@@ -1147,7 +1323,7 @@ impl Session {
                 Err(RecvTimeoutError::Disconnected) => {
                     self.check_bounds(method)?;
                     return Err(BridgeError::Other(format!(
-                        "agy acp exited during {method}"
+                        "{label} acp exited during {method}"
                     )));
                 }
             };
@@ -1275,42 +1451,68 @@ fn finish(
 }
 
 fn spawn_with_control(
-    opts: &BridgeOptions,
+    opts: &AcpBridgeOptions,
     token: Option<&str>,
     cancel: BridgeCancel,
     deadline: Option<Instant>,
     mode: ProcessTreeMode,
 ) -> Result<Session, BridgeError> {
+    let label = opts.agent.as_str();
     if cancel.is_cancelled() {
-        return Err(BridgeError::Other("agy acp cancelled".to_owned()));
+        return Err(BridgeError::Other(format!("{label} acp cancelled")));
     }
     if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Err(BridgeError::Other(
-            "agy acp timed out before start".to_owned(),
-        ));
+        return Err(BridgeError::Other(format!(
+            "{label} acp timed out before start"
+        )));
     }
-    let mut command = Command::new(&opts.agy);
-    command.arg("acp").arg("--gemini-dir").arg(&opts.gemini_dir);
-    // A Worker (the `worker` policy) always runs under the host Seatbelt
-    // profile (decision 19). agy's own `--sandbox` cannot nest inside it and
-    // writes profiles into the user's real home, which the host profile
-    // denies, so its shell tool would fail. Hub and reviewer launches keep it.
-    if opts.permission_policy != PermissionPolicy::Worker {
-        command.arg("--sandbox");
-    }
-    for dir in &opts.add_dirs {
-        command.arg("--add-dir").arg(dir);
-    }
-    command
-        .current_dir(&opts.cwd)
-        .env("GEMINI_HOME", &opts.gemini_dir)
-        .env("AGY_HOME", &opts.gemini_dir)
-        .env_remove("POLYCLAVE_MCP_TOKEN");
-    if opts.permission_policy == PermissionPolicy::Worker {
-        let (start, end) = crate::dev_port_range_for_worktree(&opts.cwd);
-        command
-            .env("POLYCLAVE_DEV_PORTS", format!("{start}-{end}"))
-            .env("PORT", start.to_string());
+    let mut command = Command::new(&opts.executable);
+    match opts.agent {
+        AcpAgent::Agy => {
+            command.arg("acp").arg("--gemini-dir").arg(&opts.data_dir);
+            // A Worker (the `worker` policy) always runs under the host Seatbelt
+            // profile (decision 19). agy's own `--sandbox` cannot nest inside it and
+            // writes profiles into the user's real home, which the host profile
+            // denies, so its shell tool would fail. Hub and reviewer launches keep it.
+            if opts.permission_policy != PermissionPolicy::Worker {
+                command.arg("--sandbox");
+            }
+            for dir in &opts.add_dirs {
+                command.arg("--add-dir").arg(dir);
+            }
+            command
+                .current_dir(&opts.cwd)
+                .env("GEMINI_HOME", &opts.data_dir)
+                .env("AGY_HOME", &opts.data_dir)
+                .env_remove("POLYCLAVE_MCP_TOKEN");
+            if opts.permission_policy == PermissionPolicy::Worker {
+                let (start, end) = crate::dev_port_range_for_worktree(&opts.cwd);
+                command
+                    .env("POLYCLAVE_DEV_PORTS", format!("{start}-{end}"))
+                    .env("PORT", start.to_string());
+            }
+        }
+        AcpAgent::Mcode => {
+            if std::fs::symlink_metadata(opts.cwd.join(".mcp.json")).is_ok() {
+                return Err(BridgeError::Other(
+                    "refusing to start mcode acp: worktree root contains .mcp.json".to_owned(),
+                ));
+            }
+            if !crate::mcode::is_mcode_signed_in(&opts.data_dir) {
+                return Err(BridgeError::Other(format!(
+                    "mcode data directory is not signed in; run: MINIMAX_DATA_DIR={} mcode login",
+                    opts.data_dir.display()
+                )));
+            }
+            command
+                .arg("acp")
+                .current_dir(&opts.cwd)
+                .env("MINIMAX_DATA_DIR", &opts.data_dir)
+                .env_remove("MAVIS_DATA_DIR")
+                .env_remove("MINIMAX_PROFILE")
+                .env_remove("MAVIS_PROFILE")
+                .env_remove("POLYCLAVE_MCP_TOKEN");
+        }
     }
     // The agent inherits the turn marker from this process's environment, so the
     // turn's own sweep still finds it. This bridge is not the turn's owner and must
@@ -1320,20 +1522,20 @@ fn spawn_with_control(
         ProcessTreeMode::Isolated => ManagedChild::spawn(&mut command),
         ProcessTreeMode::InheritParent => ManagedChild::spawn_in_parent_group(&mut command),
     }
-    .map_err(|_| BridgeError::Other("could not start agy acp".to_owned()))?;
+    .map_err(|_| BridgeError::Other(format!("could not start {label} acp")))?;
     let Some(mut stdin) = child.take_stdin() else {
         child.kill_and_wait();
-        return Err(BridgeError::Other("agy acp has no input".to_owned()));
+        return Err(BridgeError::Other(format!("{label} acp has no input")));
     };
     let Some(stdout) = child.take_stdout() else {
         child.kill_and_wait();
-        return Err(BridgeError::Other("agy acp has no output".to_owned()));
+        return Err(BridgeError::Other(format!("{label} acp has no output")));
     };
     cancel.register_child(child)?;
     let join_threads = cfg!(windows) || mode == ProcessTreeMode::Isolated;
     let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
     let writer_thread = match std::thread::Builder::new()
-        .name("agy-acp-stdin".into())
+        .name(format!("{label}-acp-stdin"))
         .spawn(move || {
             while let Ok(line) = stdin_rx.recv() {
                 if stdin.write_all(line.as_bytes()).is_err() || stdin.flush().is_err() {
@@ -1345,12 +1547,12 @@ fn spawn_with_control(
         Err(_) => {
             drop(stdin_tx);
             cancel.take_and_reap();
-            return Err(BridgeError::Other("could not start agy acp".to_owned()));
+            return Err(BridgeError::Other(format!("could not start {label} acp")));
         }
     };
     let (tx, lines) = mpsc::channel();
     let reader_thread = match std::thread::Builder::new()
-        .name("agy-acp-stdout".into())
+        .name(format!("{label}-acp-stdout"))
         .spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -1367,7 +1569,7 @@ fn spawn_with_control(
             if join_threads {
                 let _ = writer_thread.join();
             }
-            return Err(BridgeError::Other("could not start agy acp".to_owned()));
+            return Err(BridgeError::Other(format!("could not start {label} acp")));
         }
     };
     let effective_policy =
@@ -1377,6 +1579,7 @@ fn spawn_with_control(
             opts.permission_policy
         };
     Ok(Session {
+        agent: opts.agent,
         stdin_tx: Some(stdin_tx),
         lines: Some(lines),
         writer_thread: Some(writer_thread),
@@ -1395,8 +1598,26 @@ fn spawn_with_control(
     })
 }
 
+fn select_reasoning_config_id(session_meta: &Value) -> &str {
+    session_meta["configOptions"]
+        .as_array()
+        .and_then(|opts| {
+            opts.iter().find(|o| {
+                matches!(
+                    o["category"].as_str(),
+                    Some("thought_level" | "reasoning" | "reasoning_effort")
+                ) || matches!(
+                    o["id"].as_str(),
+                    Some("reasoning_effort" | "thought_level" | "reasoning" | "effort")
+                )
+            })
+        })
+        .and_then(|o| o["id"].as_str())
+        .unwrap_or("reasoning_effort")
+}
+
 fn drive_with_control(
-    opts: &BridgeOptions,
+    opts: &AcpBridgeOptions,
     prompt: &str,
     token: Option<&str>,
     out: &mut impl Write,
@@ -1432,7 +1653,7 @@ fn drive_with_control(
             out,
             false,
         ) {
-            Ok(_) => Some(id.clone()),
+            Ok(meta) => Some((id.clone(), meta)),
             Err(BridgeError::Rpc {
                 code: code @ (RpcCode::Absent | RpcCode::Int(_)),
                 message,
@@ -1456,13 +1677,17 @@ fn drive_with_control(
         },
         None => None,
     };
-    let id = match loaded {
-        Some(id) => id,
-        None => session.call("session/new", json!({"cwd": cwd, "mcpServers": mcp}), out)?
-            ["sessionId"]
-            .as_str()
-            .ok_or_else(|| BridgeError::Other("session/new returned no session id".to_owned()))?
-            .to_owned(),
+    let (id, session_meta) = match loaded {
+        Some((id, meta)) => (id, meta),
+        None => {
+            let created =
+                session.call("session/new", json!({"cwd": cwd, "mcpServers": mcp}), out)?;
+            let id = created["sessionId"]
+                .as_str()
+                .ok_or_else(|| BridgeError::Other("session/new returned no session id".to_owned()))?
+                .to_owned();
+            (id, created)
+        }
     };
     emit(
         out,
@@ -1476,11 +1701,20 @@ fn drive_with_control(
             out,
         )?;
     }
+    if let Some(effort) = &opts.reasoning_effort {
+        let config_id = select_reasoning_config_id(&session_meta).to_owned();
+        session.call(
+            "session/set_config_option",
+            json!({"sessionId": id, "configId": config_id, "value": effort}),
+            out,
+        )?;
+    }
     let done = session.call(
         "session/prompt",
         json!({"sessionId": id, "prompt": [{"type": "text", "text": prompt}]}),
         out,
     )?;
+    let label = opts.agent.as_str();
     match done["stopReason"].as_str() {
         Some("end_turn") => {
             if !session.emitted_agent_text && !session.denied_tools.is_empty() {
@@ -1498,16 +1732,18 @@ fn drive_with_control(
             }
             Ok(())
         }
-        Some(other) => Err(BridgeError::Other(format!("agy stopped: {other}"))),
-        None => Err(BridgeError::Other("agy returned no stop reason".to_owned())),
+        Some(other) => Err(BridgeError::Other(format!("{label} stopped: {other}"))),
+        None => Err(BridgeError::Other(format!(
+            "{label} returned no stop reason"
+        ))),
     }
 }
 
 /// Entry point for `polyclaved __agy-acp-bridge ...`; returns the exit code.
 pub fn agy_acp_bridge_main(args: &[OsString]) -> i32 {
     let mut out = std::io::stdout();
-    let Some(opts) = parse_bridge_args(args) else {
-        return finish(&mut out, Some("invalid agy bridge arguments"), None, None);
+    let Some(opts) = parse_acp_bridge_args(args) else {
+        return finish(&mut out, Some("invalid acp bridge arguments"), None, None);
     };
     let token = if opts.mcp_url.is_some() {
         match std::env::var("POLYCLAVE_MCP_TOKEN") {
@@ -1528,7 +1764,7 @@ pub fn agy_acp_bridge_main(args: &[OsString]) -> i32 {
             token.as_deref(),
         );
     }
-    run_bridge_with_mode(
+    run_acp_bridge_with_mode(
         &opts,
         &prompt,
         token.as_deref(),
@@ -1558,11 +1794,34 @@ pub fn run_bridge_with_control(
     out: &mut impl Write,
     control: BridgeControl,
 ) -> i32 {
-    run_bridge_with_mode(opts, prompt, token, out, control, ProcessTreeMode::Isolated)
+    run_acp_bridge_with_control(&AcpBridgeOptions::from(opts), prompt, token, out, control)
 }
 
-fn run_bridge_with_mode(
-    opts: &BridgeOptions,
+/// Runs one turn through `agy acp` or `mcode acp` and prints `parse_agy` lines
+/// to `out`, ending with a `result` line; returns the exit code.
+pub fn run_acp_bridge(
+    opts: &AcpBridgeOptions,
+    prompt: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+) -> i32 {
+    run_acp_bridge_with_control(opts, prompt, token, out, BridgeControl::default())
+}
+
+/// Runs one turn through `agy acp` or `mcode acp` with timeout and cooperative
+/// cancellation controls; returns the exit code.
+pub fn run_acp_bridge_with_control(
+    opts: &AcpBridgeOptions,
+    prompt: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    control: BridgeControl,
+) -> i32 {
+    run_acp_bridge_with_mode(opts, prompt, token, out, control, ProcessTreeMode::Isolated)
+}
+
+fn run_acp_bridge_with_mode(
+    opts: &AcpBridgeOptions,
     prompt: &str,
     token: Option<&str>,
     out: &mut impl Write,

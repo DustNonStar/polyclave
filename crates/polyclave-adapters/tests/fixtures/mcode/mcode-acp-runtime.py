@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+LOG_PATH = os.environ.get("FAKE_MCODE_LOG")
+MODE = os.environ.get("FAKE_MCODE_MODE", "normal")
+PARENT_PID_FILE = os.environ.get("FAKE_MCODE_PARENT_PID")
+HELPER_PID_FILE = os.environ.get("FAKE_MCODE_HELPER_PID")
+
+
+def log_record(obj):
+    if not LOG_PATH:
+        return
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+        f.flush()
+
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def write_pid_atomic(path, pid):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(str(pid))
+    os.replace(tmp, path)
+
+
+if MODE == "stall":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+# Spawn a long-lived helper child that inherits pipes and ignores SIGTERM,
+# matching real-world CLI daemons/subprocesses that must be reaped as a group.
+helper = subprocess.Popen(
+    [
+        "/bin/sh",
+        "-c",
+        'trap "" TERM; if [ -n "$1" ]; then printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"; fi; exec sleep 300',
+        "_",
+        HELPER_PID_FILE or "",
+    ],
+    close_fds=False,
+)
+if HELPER_PID_FILE:
+    while not os.path.exists(HELPER_PID_FILE):
+        time.sleep(0.01)
+if PARENT_PID_FILE:
+    write_pid_atomic(PARENT_PID_FILE, os.getpid())
+
+# Verify isolated MINIMAX_DATA_DIR is used and never fall back to ~/.minimax.
+data_dir = os.environ.get("MINIMAX_DATA_DIR", "")
+read_user_config = False
+if data_dir and os.path.isdir(data_dir):
+    # Only touch files inside MINIMAX_DATA_DIR if present; never ~/.minimax.
+    cfg = os.path.join(data_dir, "config.yaml")
+    read_user_config = os.path.exists(cfg)
+
+log_record(
+    {
+        "event": "startup",
+        "argv": sys.argv[1:],
+        "cwd": os.getcwd(),
+        "minimax_data_dir": os.environ.get("MINIMAX_DATA_DIR"),
+        "mavis_data_dir": os.environ.get("MAVIS_DATA_DIR"),
+        "minimax_profile": os.environ.get("MINIMAX_PROFILE"),
+        "mavis_profile": os.environ.get("MAVIS_PROFILE"),
+        "gemini_home": os.environ.get("GEMINI_HOME"),
+        "agy_home": os.environ.get("AGY_HOME"),
+        "token_in_env": "POLYCLAVE_MCP_TOKEN" in os.environ,
+        "read_user_config": read_user_config,
+        "helper_pid": helper.pid,
+    }
+)
+
+prompt_id = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    log_record(msg)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {
+                    "sessionId": "mcode-sess-1",
+                    "configOptions": [
+                        {
+                            "id": "reasoning_effort",
+                            "category": "thought_level",
+                            "options": ["low", "medium", "high"],
+                        }
+                    ],
+                },
+            }
+        )
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif method == "session/set_config_option":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+    elif method == "session/prompt":
+        prompt_id = msg["id"]
+        if MODE == "stall":
+            threading.Event().wait()
+        else:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "mcode-sess-1",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "reviewing "},
+                        },
+                    },
+                }
+            )
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 901,
+                    "method": "session/request_permission",
+                    "params": {
+                        "options": [
+                            {"kind": "reject_once", "optionId": "deny-read"},
+                            {"kind": "allow_once", "optionId": "allow-read"},
+                        ],
+                        "toolCall": {
+                            "toolCallId": "tc-read-1",
+                            "kind": "read",
+                            "title": "Read src/lib.rs",
+                        },
+                    },
+                }
+            )
+    elif msg.get("id") == 901:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "session/request_permission",
+                "params": {
+                    "options": [
+                        {"kind": "reject_once", "optionId": "deny-write"},
+                        {"kind": "allow_once", "optionId": "allow-write"},
+                    ],
+                    "toolCall": {
+                        "toolCallId": "tc-write-1",
+                        "kind": "edit",
+                        "title": "Edit src/lib.rs",
+                    },
+                },
+            }
+        )
+    elif msg.get("id") == 902:
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "mcode-sess-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "done"},
+                    },
+                },
+            }
+        )
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": prompt_id,
+                "result": {"stopReason": "end_turn"},
+            }
+        )
+    elif method == "session/cancel":
+        if prompt_id is not None:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": prompt_id,
+                    "result": {"stopReason": "cancelled"},
+                }
+            )
