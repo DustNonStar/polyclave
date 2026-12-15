@@ -277,3 +277,55 @@ fn bare_command_name_is_rejected_without_path_lookup() {
         "expected Usage, got {err:?}"
     );
 }
+
+fn resolve_real_mmx_binary() -> PathBuf {
+    if let Some(override_bin) = std::env::var_os("POLYCLAVE_REAL_MMX_BIN") {
+        if !override_bin.is_empty() {
+            let path = PathBuf::from(override_bin);
+            assert!(
+                path.is_file(),
+                "POLYCLAVE_REAL_MMX_BIN does not point to a file: {path:?}"
+            );
+            return path;
+        }
+    }
+
+    let bin_name = format!("mmx{}", std::env::consts::EXE_SUFFIX);
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(&bin_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    panic!("could not locate real mmx binary: set POLYCLAVE_REAL_MMX_BIN or ensure mmx is in PATH");
+}
+
+#[test]
+#[ignore = "opt-in real mmx acceptance check; requires POLYCLAVE_REAL_MMX=1"]
+fn real_mmx_acceptance_check() {
+    if std::env::var("POLYCLAVE_REAL_MMX").as_deref() != Ok("1") {
+        eprintln!("skipping real_mmx_acceptance_check: set POLYCLAVE_REAL_MMX=1 to run");
+        return;
+    }
+
+    let binary = resolve_real_mmx_binary();
+    let mut req = MmxTextRequest::new(
+        binary,
+        "MiniMax-M4",
+        vec![MmxMessage::user("Reply with the single word ok.")],
+    );
+    req.max_tokens = 16;
+
+    let reply = run_text(&req).expect("real mmx request should succeed");
+    assert!(
+        !reply.text.trim().is_empty(),
+        "real mmx reply text should not be empty"
+    );
+    println!(
+        "requested_model={} response_model={} usage={:?}",
+        reply.requested_model, reply.response_model, reply.usage
+    );
+}
