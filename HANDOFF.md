@@ -1607,3 +1607,36 @@ Not done: Task 3 real mcode check (merge reviewer, host, with the user's go); fu
 - Retry r94bb7395 (ticket t54c395fc): MiniMax-M4, default effort, about 2 minutes, attempt 1 with 0 corrections, status done, verdict APPROVE with all four report sections. Its one write probe in the worktree root got "Operation not permitted"; the worktree has no changes. Note: the sandbox also blocks /tmp and a Cargo target dir, so an mcode Reviewer cannot run cargo test and says so in its report.
 - Not visible in Polyclave: token usage and which quota paid; check the MiniMax account side.
 - Task 3 passed. mcode may be used for review_only Runs on a daemon built at or after 829a6c3.
+
+## m00-mcode-worker — MiniMax-M4 as a coding Worker through mcode acp
+
+Commits (result branch polyclave/r527b30b0 @ b51c5cf, based on main f6d24b7):
+99c3b36 test(hub): split the hub_api tests before the file reaches the size limit (Task 1, Run r4822dcb1)
+a860ab2 feat(adapters): drive mcode acp as a coding Worker (Task 2, Run r66cb3a11)
+b51c5cf feat(hub): allow mcode as a coding Worker (Task 3, Run r527b30b0)
+
+Changes:
+- Task 1: pure move of gate/vendor/mcode tests from hub_api/tests.rs into hub_api/gate_and_vendor_tests.rs with module line in hub_api.rs; shared helpers made pub(super); no test renamed, changed, removed or skipped; test attribute count 123 before and after (92 + 31); file sizes tests.rs 276,716, gate_and_vendor_tests.rs 129,009, hub_api.rs 215,823 bytes.
+- Task 2: mcode_acp_worker beside mcode_acp_reviewer sharing mcode_acp_command; Worker policy with staging tmp add_dir and ctx.thread resume id; Seatbelt profile: Worker worktree writable with worktree/.git still denied, plus data dir, staging tmp, scratch and .mcode-active; Reviewer unchanged (worktree read-only); ~/.minimax denied for both; mcode.rs documents per-role writes; adapter Worker-vs-Reviewer permission test and seatbelt profile tests added.
+- Task 3: runner launches mcode_acp_worker for non-review and mcode_acp_reviewer for review_only; removed review_only-only refusals in crates/polyclave-core/src/runs.rs and bins/polyclaved/src/lead_mcp_tools.rs; old test mcode_non_review_dispatch_is_refused_and_creates_no_run replaced by mcode_non_review_dispatch_runs_worker_and_lands_result_commit (commit body names the old test and cites the user's 2026-12-15 decision); fake mcode fixture gained FAKE_MCODE_MODE=worker; new core test asserts 3 worker and 3 reviewer invocations; review_only mcode test still passes; every wait bounded (30s/35s wait_idle, 15s get_run, 5s helper reap, 10s close).
+
+Tests: Worker sandbox: cargo fmt --check and clippy --workspace --all-targets -- -D warnings passed; polyclave-core --lib 41/0; core worker policy test 1/0; mcode acp_bridge 6/0; scripts/privacy-scan.sh a860ab2 clean. Review sandbox: static review only; combined cargo fmt/clippy/tests did not complete within 600s and produced no output, so no test counts are claimed; static test attribute count 123 = 92 + 31; UI checks not run. Reviewer ran scripts/privacy-scan.sh f6d24b7 clean. Host-only pending: hub mcode Worker test (loopback + cargo build of polyclaved), hub mcode review_only test (loopback), 4 nested sandbox-exec mcode profile tests including mcode_worker_seatbelt_allows_worktree_data_dir_and_active_dir_and_blocks_git_install_and_minimax, full workspace tests, UI tsc/build/test:browser, CI, and the Task 4 real check.
+
+Review: rde3402d9 (claude / claude-sonnet-5-5 / medium, review_only, valid_review true) over f6d24b7..b51c5cf: APPROVE WITH NITS, no blockers. Follow-up nits: helper reap busy-spins on yield_now for up to 5s; mcode_worker_writable inferred from --permission-policy worker args (tests pin both sides); seatbelt probe does not directly probe staging tmp/scratch; mutation checks for permission/seatbelt tests left to the host.
+
+Issues: old test name remains in a historical HANDOFF note; expected and no change made. Ticket t8256b3c4 has used 4/6 Runs, leaving 2 for a fix.
+
+Cleanup: lead started no processes; Workers ran in sandboxes and never ran real mcode; merge reviewer must build lead/m00-mcode-worker from polyclave/r527b30b0 @ b51c5cf because the lead shell is read-only.
+
+Privacy scan: clean (scripts/privacy-scan.sh f6d24b7, reviewer; a860ab2, Worker).
+
+Not done: full host gate, full workspace tests, UI checks, nested sandbox-exec mcode Worker probe, hub fake-mcode Worker and review_only tests, mutation checks, native CI, Task 4 real mcode Worker check.
+
+### Merge review (Claude, 2026-12-15): merged
+
+- Rebased onto main d52dff2 (docs only since f6d24b7) by cherry-pick; code identical to polyclave/r527b30b0 @ b51c5cf. All three commits carry the Gemini co-author trailer; b51c5cf names the replaced main test and gives the user's decision.
+- Host found one failure the Worker sandbox could not show: mcode_acp_worker_builds_confined_command_with_worker_policy_add_dir_and_resume (written in this job) compared the add-dir with /var/... while production returns the canonical /private/var/... path. Fixed in the merge reviewer's commit (canonical path in the expectation).
+- Host after that: cargo fmt --check clean; clippy --workspace --all-targets -D warnings clean; workspace --no-fail-fast 832 passed, 0 failed, including the real sandbox-exec Worker and Reviewer profile tests and mcode_non_review_dispatch_runs_worker_and_lands_result_commit; UI untouched; privacy scan clean. Task 1 kept the polyclaved bin test count at 209; hub_api/tests.rs is now 276,716 bytes.
+- Mutation checks: keeping the worktree read-only for the mcode Worker fails both Worker seatbelt tests; making the runner launch only the Reviewer fails the hub_api Worker test and the core policy test. Restored.
+- Review nits accepted as follow-ups: the helper-reap wait spins on yield_now (bounded at 5 s); the profile infers the Worker role from the bridge's --permission-policy argument (the policy and profile therefore cannot disagree, but an explicit role would read better); the real sandbox probe does not write staging tmp or scratch.
+- Fast-forwarded main; deleted lead/m00-mcode-worker and polyclave/r4822dcb1, r66cb3a11, r527b30b0. Task 4 (real launch check) follows.
