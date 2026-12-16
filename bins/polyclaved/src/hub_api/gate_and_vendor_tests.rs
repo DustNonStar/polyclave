@@ -3840,7 +3840,15 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "mcode-rev-1"}})
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "sessionId": "mcode-rev-1",
+            "configOptions": [{"id": "permissionMode", "currentValue": "auto", "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
+    elif method == "session/set_config_option":
+        val = m["params"]["value"]
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "configOptions": [{"id": "permissionMode", "currentValue": val, "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
     elif method == "session/set_model":
         send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
     elif method == "session/prompt":
@@ -3964,7 +3972,15 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "rev-fail"}})
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "sessionId": "rev-fail",
+            "configOptions": [{"id": "permissionMode", "currentValue": "auto", "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
+    elif method == "session/set_config_option":
+        val = m["params"]["value"]
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "configOptions": [{"id": "permissionMode", "currentValue": val, "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
     elif method == "session/set_model":
         send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "unknown model"}})
 "#,
@@ -4020,7 +4036,15 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "stalled-mcode-1"}})
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "sessionId": "stalled-mcode-1",
+            "configOptions": [{"id": "permissionMode", "currentValue": "auto", "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
+    elif method == "session/set_config_option":
+        val = m["params"]["value"]
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "configOptions": [{"id": "permissionMode", "currentValue": val, "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
     elif method == "session/set_model":
         send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
     elif method == "session/prompt":
@@ -4091,4 +4115,215 @@ async fn resolve_council_participants_seats_builtin_mcode() {
         participants.iter().any(|p| p.vendor == Vendor::Mcode),
         "builtin-mcode must be seated in resolve_council_participants"
     );
+}
+
+fn write_fake_mcode_reviewer_script(
+    path: &std::path::Path,
+    log_path: &std::path::Path,
+    reply_text: &str,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let msg_json = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "mcode-gate-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": reply_text}
+            }
+        }
+    })
+    .to_string();
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, sys\nLOG_PATH = {log_path:?}\nMSG_LINE = {msg_json:?}\n"
+    ) + r#"def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+def record(entry):
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+perm_mode = "auto"
+prompt_id = None
+for line in sys.stdin:
+    m = json.loads(line)
+    record(m)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "sessionId": "mcode-gate-1",
+            "configOptions": [{"id": "permissionMode", "currentValue": perm_mode, "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
+    elif method == "session/set_config_option":
+        if m["params"]["configId"] == "permissionMode":
+            perm_mode = m["params"]["value"]
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {
+            "configOptions": [{"id": "permissionMode", "currentValue": perm_mode, "options": [{"value": "default"}, {"value": "auto"}, {"value": "bypassPermissions"}]}]
+        }})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        prompt_id = m["id"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "mcode-gate-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "I'll verify the diff in src/lib.rs { first.\n"}}
+        }})
+        send({"jsonrpc": "2.0", "id": 11, "method": "session/request_permission", "params": {
+            "options": [{"kind": "allow_once", "optionId": "allow"}],
+            "toolCall": {"toolCallId": "t1", "kind": "execute", "title": "bash"}
+        }})
+    elif m.get("id") == 11:
+        sys.stdout.write(MSG_LINE + "\n"); sys.stdout.flush()
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let isolated_home = polyclave_adapters::prepare_hub_home(dir.path(), Vendor::Mcode).unwrap();
+    std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
+
+    let log_path = dir.path().join("mcode-gate-narration.jsonl");
+    let fake_mcode = dir.path().join("fake-mcode");
+    let final_json = json!({
+        "verdict": "approve",
+        "comments": "## Callers\nChecked.\n\n## Safety constraints\nChecked.\n\n## Frequency claims\nChecked.\n\nVERDICT: APPROVE",
+        "files": ["src/lib.rs"]
+    })
+    .to_string();
+    let reply_with_narration =
+        format!("Tool output was {{\"status\":\"ok\"}}.\n\n```json\n{final_json}\n```");
+    write_fake_mcode_reviewer_script(&fake_mcode, &log_path, &reply_with_narration);
+
+    let executor = HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Mcode, fake_mcode)],
+    };
+    hub.set_reviewer(Arc::new(executor));
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            1,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            false,
+        )
+        .unwrap();
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Mcode,
+        model: "MiniMax-M4".into(),
+    }]);
+
+    let app = daemon_router(&hub);
+    let res = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let g: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = g["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    let settled = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval,
+        "{settled:?}"
+    );
+    assert_eq!(settled.reviews.len(), 1, "{settled:?}");
+    assert_eq!(settled.reviews[0].verdict, ReviewVerdict::Approve);
+    assert!(settled.reviews[0].comments.contains("VERDICT: APPROVE"));
+
+    let log_lines: Vec<Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let perm_reply = log_lines.iter().find(|r| r["id"] == 11).unwrap();
+    assert_eq!(
+        perm_reply["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn mcode_one_shot_review_with_no_json_escalates_with_vendor_and_model_detail() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let isolated_home = polyclave_adapters::prepare_hub_home(dir.path(), Vendor::Mcode).unwrap();
+    std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
+
+    let log_path = dir.path().join("mcode-gate-nojson.jsonl");
+    let fake_mcode = dir.path().join("fake-mcode");
+    write_fake_mcode_reviewer_script(
+        &fake_mcode,
+        &log_path,
+        "Here is my prose review without any JSON object.",
+    );
+
+    let executor = HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Mcode, fake_mcode)],
+    };
+    hub.set_reviewer(Arc::new(executor));
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            false,
+        )
+        .unwrap();
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Mcode,
+        model: "MiniMax-M4".into(),
+    }]);
+
+    let app = daemon_router(&hub);
+    let res = app
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let g: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = g["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    let settled = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(settled.status, polyclave_proto::PrGateStatus::Escalated);
+    assert!(settled.reviews.is_empty(), "{settled:?}");
+    let detail = settled
+        .status_detail
+        .as_deref()
+        .expect("status_detail must be recorded on parse failure");
+    assert!(detail.contains("mcode"), "detail missing vendor: {detail}");
+    assert!(
+        detail.contains("MiniMax-M4"),
+        "detail missing model: {detail}"
+    );
+    assert!(
+        detail.to_lowercase().contains("parsed"),
+        "detail missing parse failure reason: {detail}"
+    );
+    hub.close().await;
 }

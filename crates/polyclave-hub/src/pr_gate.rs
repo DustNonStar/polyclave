@@ -2727,6 +2727,37 @@ pub fn close_settled_ticket(store: &Store, gate: &PrGateDto) -> Result<()> {
     Ok(())
 }
 
+/// Extracts the last top-level JSON object in `raw` whose keys satisfy `predicate`.
+/// Handles narration, tool output, or markdown code fences before the final JSON object.
+pub fn extract_last_json_object<F>(raw: &str, mut predicate: F) -> Option<serde_json::Value>
+where
+    F: FnMut(&serde_json::Map<String, serde_json::Value>) -> bool,
+{
+    let mut last_match = None;
+    let mut idx = 0;
+    while let Some(rel) = raw[idx..].find('{') {
+        let start = idx + rel;
+        let slice = &raw[start..];
+        let mut de = serde_json::Deserializer::from_str(slice).into_iter::<serde_json::Value>();
+        match de.next() {
+            Some(Ok(serde_json::Value::Object(map))) => {
+                let consumed = de.byte_offset().max(1);
+                if predicate(&map) {
+                    last_match = Some(serde_json::Value::Object(map));
+                }
+                idx = start + consumed;
+            }
+            Some(Ok(_)) => {
+                idx = start + de.byte_offset().max(1);
+            }
+            Some(Err(_)) | None => {
+                idx = start + 1;
+            }
+        }
+    }
+    last_match
+}
+
 fn escalate(
     deps: &PrGateDeps,
     gate_id: &str,
@@ -2736,7 +2767,7 @@ fn escalate(
 ) -> Result<PrGateDto> {
     let escalated = deps
         .store
-        .set_pr_gate_status(gate_id, PrGateStatus::Escalated)
+        .set_pr_gate_escalated_detail(gate_id, detail)
         .map_err(map_store_err)?;
     enqueue_hub_notice(
         &deps.store,
@@ -3598,7 +3629,24 @@ async fn execute_per_run_pr_gate(
                             &gate.id,
                             req.hub_session_id.as_deref(),
                             "review_coverage",
-                            &format!("Coverage verification failed for chunk {index}"),
+                            &format!(
+                                "Coverage verification failed for chunk {index} (reviewer {} {})",
+                                vendor_slug(spec.vendor),
+                                spec.model
+                            ),
+                        )
+                    }
+                    Err((index, Error::Protocol)) => {
+                        return escalate(
+                            deps,
+                            &gate.id,
+                            req.hub_session_id.as_deref(),
+                            "review_parse",
+                            &format!(
+                                "Reviewer {} ({}) reply could not be parsed after retry (chunk {index})",
+                                vendor_slug(spec.vendor),
+                                spec.model
+                            ),
                         )
                     }
                     Err((_, error)) => return Err(error),
@@ -4638,7 +4686,24 @@ async fn execute_job_branch_gate(
                                     &gate.id,
                                     notice_hub.as_deref(),
                                     "review_coverage",
-                                    &format!("Coverage verification failed for chunk {index}"),
+                                    &format!(
+                                        "Coverage verification failed for chunk {index} (reviewer {} {})",
+                                        vendor_slug(spec.vendor),
+                                        spec.model
+                                    ),
+                                );
+                            }
+                            Err((index, Error::Protocol)) => {
+                                return escalate_job_branch_with_detail(
+                                    deps,
+                                    &gate.id,
+                                    notice_hub.as_deref(),
+                                    "review_parse",
+                                    &format!(
+                                        "Reviewer {} ({}) reply could not be parsed after retry (chunk {index})",
+                                        vendor_slug(spec.vendor),
+                                        spec.model
+                                    ),
                                 );
                             }
                             Err((_, error)) => return Err(error),

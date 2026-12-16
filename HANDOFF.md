@@ -1694,3 +1694,7 @@ Scratch Hub session `sd4cea50f` on `/tmp/polyclave-hc/mcode-hub/real-repo`, daem
   2. **Review reply not parsed.** The bridge's text is every text chunk of the turn ("I'll verify the diff…" before tool calls, then the JSON), and `parse_review_outcome` needs the whole reply to be JSON, so it fails, retries once and escalates without saving the review or a reason. Fix: take the final JSON object (council's `extract_json_candidate` only strips fences, so it does not do this either), and record the parse failure as the gate's status_detail.
 - Missed in my merge review of m00-mcode-hub: the unit tests use a fake mcode that sends request_permission, which the real one in auto mode never does.
 - Cleanup: scratch ticket t8ed37d4a cancelled; scratch session left in place (hidden project candidates: real-repo, repo).
+
+### m00-mcode-perm Task 2 follow-up note
+
+- One-shot reviewers (`agy` and `mcode` via `run_acp_one_shot` in `bins/polyclaved/src/hub_api.rs`) still have no Seatbelt sandbox. With Task 1 (`permissionMode=default`), `mcode` can no longer run tools without asking and `DenyAll` refuses them, but adding a Seatbelt sandbox for one-shot reviewers remains a follow-up.

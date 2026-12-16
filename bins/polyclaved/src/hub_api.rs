@@ -726,15 +726,7 @@ fn one_shot_cli_args_with_patch(
     Ok(args)
 }
 
-fn parse_review_outcome(raw: &str) -> HubResult<ReviewOutcome> {
-    let trimmed = raw.trim();
-    let candidate = trimmed
-        .strip_prefix("```json")
-        .or_else(|| trimmed.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    let parsed: Value = serde_json::from_str(candidate).map_err(|_| Error::Protocol)?;
+fn parse_review_outcome_value(parsed: &Value) -> HubResult<ReviewOutcome> {
     let verdict_str = parsed["verdict"].as_str().ok_or(Error::Protocol)?;
     let verdict = match verdict_str {
         "approve" => ReviewVerdict::Approve,
@@ -746,6 +738,14 @@ fn parse_review_outcome(raw: &str) -> HubResult<ReviewOutcome> {
         .unwrap_or("Review completed.")
         .to_owned();
     Ok(ReviewOutcome { verdict, comments })
+}
+
+#[cfg(test)]
+fn parse_review_outcome(raw: &str) -> HubResult<ReviewOutcome> {
+    let parsed =
+        polyclave_hub::pr_gate::extract_last_json_object(raw, |map| map.contains_key("verdict"))
+            .ok_or(Error::Protocol)?;
+    parse_review_outcome_value(&parsed)
 }
 
 struct HostReviewerExecutor {
@@ -964,6 +964,7 @@ async fn execute_review_chunk_with_mandate(
         .iter()
         .map(|f| review_file_path(f))
         .collect();
+    let mut last_err = Error::Protocol;
     for _ in 0..2 {
         let reply = provider
             .complete(
@@ -979,28 +980,28 @@ async fn execute_review_chunk_with_mandate(
                 tx.clone(),
             )
             .await?;
-        let raw = reply.text.trim();
-        let candidate = raw
-            .strip_prefix("```json")
-            .or_else(|| raw.strip_prefix("```"))
-            .and_then(|s| s.strip_suffix("```"))
-            .map(str::trim)
-            .unwrap_or(raw);
-        if let Ok(value) = serde_json::from_str::<Value>(candidate) {
-            if let Some(files) = value.get("files").and_then(Value::as_array) {
-                let actual: Option<std::collections::HashSet<_>> = files
-                    .iter()
-                    .map(|f| f.as_str().map(review_file_path))
-                    .collect();
-                if actual.as_ref() == Some(&expected) {
-                    if let Ok(outcome) = parse_review_outcome(&reply.text) {
-                        return Ok(polyclave_hub::pr_gate::enforce_review_sections(outcome));
-                    }
-                }
+        let Some(value) = polyclave_hub::pr_gate::extract_last_json_object(&reply.text, |map| {
+            map.contains_key("verdict")
+        }) else {
+            last_err = Error::Protocol;
+            continue;
+        };
+        let Ok(outcome) = parse_review_outcome_value(&value) else {
+            last_err = Error::Protocol;
+            continue;
+        };
+        if let Some(files) = value.get("files").and_then(Value::as_array) {
+            let actual: Option<std::collections::HashSet<_>> = files
+                .iter()
+                .map(|f| f.as_str().map(review_file_path))
+                .collect();
+            if actual.as_ref() == Some(&expected) {
+                return Ok(polyclave_hub::pr_gate::enforce_review_sections(outcome));
             }
         }
+        last_err = Error::ReviewCoverage;
     }
-    Err(Error::ReviewCoverage)
+    Err(last_err)
 }
 
 /// Returns the Run's R1-verified `result_sha`. An `observed_sha` alone is a
@@ -4462,6 +4463,17 @@ mod stage2_host_executors_tests {
         assert_eq!(fenced.comments, "Fix bounds");
 
         assert!(parse_review_outcome(r#"{"verdict":"invalid","comments":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn parse_review_outcome_takes_last_json_object_with_verdict_after_narration() {
+        let narrated = "I will check `fn f() { 1 }` and {\"status\":\"ok\"}.\n\n```json\n{\"verdict\":\"approve\",\"comments\":\"First\"}\n```\nActually:\n{\"verdict\":\"revise\",\"comments\":\"Final\",\"files\":[\"src/a\"]}";
+        let outcome = parse_review_outcome(narrated).unwrap();
+        assert_eq!(outcome.verdict, ReviewVerdict::Revise);
+        assert_eq!(outcome.comments, "Final");
+
+        assert!(parse_review_outcome("No json here at all").is_err());
+        assert!(parse_review_outcome(r#"{"outer":{"verdict":"approve"}}"#).is_err());
     }
 
     #[tokio::test]

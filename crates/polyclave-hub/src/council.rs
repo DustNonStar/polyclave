@@ -101,24 +101,15 @@ fn assign_blind_labels(council_id: &str, count: usize) -> Vec<String> {
     labels
 }
 
-fn extract_json_candidate(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```json") {
-        if let Some(inner) = rest.strip_suffix("```") {
-            return inner.trim();
-        }
-    }
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        if let Some(inner) = rest.strip_suffix("```") {
-            return inner.trim();
-        }
-    }
-    trimmed
-}
-
 fn parse_proposal_payload(raw: &str) -> std::result::Result<ProposalPayload, String> {
-    let candidate = extract_json_candidate(raw);
-    let val: Value = serde_json::from_str(candidate).map_err(|e| format!("invalid JSON: {e}"))?;
+    let val = crate::pr_gate::extract_last_json_object(raw, |map| {
+        map.contains_key("summary") && map.contains_key("approach")
+    })
+    .or_else(|| crate::pr_gate::extract_last_json_object(raw, |_| true))
+    .ok_or_else(|| match serde_json::from_str::<Value>(raw.trim()) {
+        Ok(_) => "invalid JSON: expected JSON object".to_owned(),
+        Err(err) => format!("invalid JSON: {err}"),
+    })?;
     let payload: ProposalPayload =
         serde_json::from_value(val).map_err(|e| format!("schema mismatch: {e}"))?;
     if payload.summary.trim().is_empty() || payload.approach.trim().is_empty() {
@@ -1001,5 +992,17 @@ mod tests {
             .unwrap();
         assert_eq!(revealed.vendor, Some(Vendor::Mcode));
         assert_eq!(revealed.model.as_deref(), Some("MiniMax-M4"));
+    }
+
+    #[test]
+    fn parse_proposal_payload_accepts_narration_before_final_json() {
+        let payload_json = valid_payload_json("Plan after narration", &["src/lib.rs"]);
+        let raw = format!(
+            "Let me inspect `fn f() {{ 1 }}` and {{\"tool\":\"read\"}}.\n\n```json\n{payload_json}\n```"
+        );
+        let parsed = parse_proposal_payload(&raw).unwrap();
+        assert_eq!(parsed.summary, "Plan after narration");
+        assert!(parse_proposal_payload("123").is_err());
+        assert!(parse_proposal_payload("plain prose without json").is_err());
     }
 }
