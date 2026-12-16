@@ -2551,29 +2551,37 @@ impl Hub {
         }
         let (req, deps) = match self.prepare_job_branch_resume(&gate) {
             Ok(ok) => ok,
-            Err(PrGatePrepError::Invalid(detail)) => {
-                let _ = self.store.set_pr_gate_escalated_detail(&gate.id, detail);
+            Err(err) => {
+                // A failed read does not prove that the Run is gone. Keep
+                // the gate retryable; never substitute a weaker policy.
+                let refusal = match &err {
+                    PrGatePrepError::NotFound => Some("source Run not found"),
+                    PrGatePrepError::Invalid(detail) => Some(*detail),
+                    PrGatePrepError::InvalidDetail(detail) => Some(detail.as_str()),
+                    PrGatePrepError::Internal
+                    | PrGatePrepError::Paused
+                    | PrGatePrepError::ScmUnconfigured => None,
+                };
+                let (event, notice) = if let Some(detail) = refusal {
+                    let _ = self.store.set_pr_gate_escalated_detail(&gate.id, detail);
+                    ("resume_refused", format!("escalated on resume: {detail}"))
+                } else {
+                    eprintln!("PR gate resume deferred: gate preparation unavailable");
+                    (
+                        "resume_deferred",
+                        "resume deferred: gate preparation unavailable; retry after recovery"
+                            .to_owned(),
+                    )
+                };
                 if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
                     let _ = self.store.hub_enqueue_external(
                         &hub_id,
-                        &format!("pr_gate:{}:resume_refused", gate.id),
-                        &format!("PR gate {} escalated on resume: {detail}", gate.id),
+                        &format!("pr_gate:{}:{event}", gate.id),
+                        &format!("PR gate {} {notice}", gate.id),
                     );
                 }
                 return;
             }
-            Err(PrGatePrepError::InvalidDetail(detail)) => {
-                let _ = self.store.set_pr_gate_escalated_detail(&gate.id, &detail);
-                if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
-                    let _ = self.store.hub_enqueue_external(
-                        &hub_id,
-                        &format!("pr_gate:{}:resume_refused", gate.id),
-                        &format!("PR gate {} escalated on resume: {detail}", gate.id),
-                    );
-                }
-                return;
-            }
-            Err(_) => return,
         };
         let gate_id = gate.id.clone();
         let hub_session_id = req.hub_session_id.clone();
@@ -4883,8 +4891,11 @@ mod stage2_host_executors_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         let work = dir.path().join("worktree");
-        let isolated_home = state.join("hub-homes/agy");
-        std::fs::create_dir_all(&isolated_home).unwrap();
+        let hub_homes = state.join("hub-homes");
+        let isolated_home = hub_homes.join("agy");
+        polyclave_os::create_private_dir(&state).unwrap();
+        polyclave_os::create_private_dir(&hub_homes).unwrap();
+        polyclave_os::create_private_dir(&isolated_home).unwrap();
         std::fs::create_dir_all(&work).unwrap();
         let stale_mcp = isolated_home.join("mcp_config.json");
         std::fs::write(&stale_mcp, "{}").unwrap();

@@ -87,9 +87,20 @@ fn gate_escalation_and_ticket_close_are_host_observations() {
         check_runner: None,
     };
     escalate(&deps, &gate.id, Some("hub"), "test", "needs attention").unwrap();
+    let gate2 = fix
+        .store
+        .create_pr_gate(NewPrGate {
+            run_id: "run1".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feat/notice".into(),
+            base_sha: fix.base_sha.clone(),
+            head_sha: fix.good_head_sha.clone(),
+            touched_paths: Vec::new(),
+        })
+        .unwrap();
     let merged = fix
         .store
-        .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+        .set_pr_gate_status(&gate2.id, PrGateStatus::Merged)
         .unwrap();
     close_settled_ticket(&fix.store, &merged).unwrap();
     let notices = fix.store.hub_messages("hub").unwrap();
@@ -656,38 +667,6 @@ struct MockPusher {
     pushed: Mutex<Vec<(String, String)>>,
 }
 
-/// Succeeds once, then reports that the destination branch moved.
-struct FlakyPusher {
-    calls: AtomicUsize,
-}
-
-impl MirrorPusher for FlakyPusher {
-    fn confirm_review_base<'a>(
-        &'a self,
-        _target: &'a PublishTarget,
-        _mirror_path: &'a Path,
-        _base_branch: &'a str,
-        _base_sha: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn push_verified_sha<'a>(
-        &'a self,
-        _target: &'a PublishTarget,
-        _mirror_path: &'a Path,
-        _sha: &'a str,
-        _branch: &'a str,
-        _expected_remote_tip: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            match self.calls.fetch_add(1, Ordering::SeqCst) {
-                0 => Ok(()),
-                _ => Err(Error::Publish),
-            }
-        })
-    }
-}
-
 /// A pusher that refuses the way the real one does when the destination
 /// branch is not the gate's to overwrite.
 struct RefusingPusher;
@@ -870,6 +849,7 @@ async fn base_movement_prevents_clean_merge_and_designated_approval_until_revali
         if policy == ScmPolicy::DesignatedMerger {
             req.merger_login = Some("reviewer".into());
         } else if policy == ScmPolicy::SingleAccount {
+            authorize_review_off(&fix, req.scm_policy);
             req.review_mode = Some(ReviewMode::Off);
         }
         let gate = run_pr_gate(&deps, req).await.unwrap();
@@ -909,6 +889,18 @@ async fn automatic_approval_cannot_reuse_a_review_against_a_different_base() {
     fix.store
         .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
         .unwrap();
+    scm.state
+        .check_runs
+        .lock()
+        .unwrap()
+        .push(crate::scm::CheckRunInfo {
+            source: crate::scm::CheckSource::Run { app_id: None },
+            id: 1,
+            name: "ci".into(),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            html_url: None,
+        });
     *scm.state.base_sha.lock().unwrap() = "new-tip".into();
     let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm.clone());
     observer.poll_once().await.unwrap();
@@ -1245,6 +1237,7 @@ struct RacingState {
     fail_merge_status: AtomicBool,
     closed: AtomicBool,
     merged: AtomicBool,
+    check_runs: Mutex<Vec<crate::scm::CheckRunInfo>>,
 }
 
 impl RacingScm {
@@ -1513,9 +1506,10 @@ impl ScmClient for RacingScm {
         _pr_number: u64,
         _head_sha: &'a str,
     ) -> BoxFuture<'a, std::result::Result<PrChecksAndComments, ScmError>> {
-        Box::pin(async {
+        let check_runs = self.state.check_runs.lock().unwrap().clone();
+        Box::pin(async move {
             Ok(PrChecksAndComments {
-                check_runs: Vec::new(),
+                check_runs,
                 checks_complete: true,
                 comments: Vec::new(),
                 reviews: Vec::new(),
@@ -2783,11 +2777,13 @@ async fn per_run_revision_must_extend_the_last_published_head_not_just_its_base(
         let mut req = range_request(&fix, &fix.good_head_sha, "feat/revise");
         req.hub_session_id = Some("hub".into());
         let gate = run_pr_gate(&deps, req).await.unwrap();
-        let tip = git(&remote, &["rev-parse", "refs/heads/feat/revise"]);
         if case == "fork" {
-            assert_eq!(tip, fix.good_head_sha);
+            assert!(git(&remote, &["show-ref"])
+                .lines()
+                .all(|line| !line.ends_with("refs/heads/feat/revise")));
             assert_eq!(gate.status, PrGateStatus::Escalated);
             assert_eq!(gate.reviews.len(), 1);
+            assert_eq!(gate.head_sha, fix.good_head_sha);
             assert!(fix
                 .store
                 .hub_messages("hub")
@@ -2795,16 +2791,13 @@ async fn per_run_revision_must_extend_the_last_published_head_not_just_its_base(
                 .iter()
                 .any(|m| m.text.contains("fast-forward")));
         } else {
+            let tip = git(&remote, &["rev-parse", "refs/heads/feat/revise"]);
             assert_eq!(tip, next);
+            assert_eq!(gate.head_sha, tip);
             assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
             assert_eq!(gate.reviews.len(), 2);
         }
-        assert_eq!(gate.head_sha, tip);
-        if case == "advance" {
-            assert_eq!(scm.ops(), vec!["disable"]);
-        } else {
-            assert!(scm.ops().is_empty(), "{case}");
-        }
+        assert!(scm.ops().is_empty(), "{case}");
     }
 }
 
@@ -2813,13 +2806,11 @@ async fn repeat_revision_still_checks_the_remote_tip_without_disarming() {
     let fix = setup_git_and_store();
     let scm = RacingScm::new(EnableAnswer::Armed);
     *scm.state.enabled.lock().unwrap() = true;
-    let pusher = Arc::new(FlakyPusher {
-        calls: AtomicUsize::new(0),
-    });
+    let pusher = Arc::new(RefusingPusher);
     let mut deps = arming_deps(&fix, scm.clone()).await;
-    deps.pusher = pusher.clone();
+    deps.pusher = pusher;
     deps.reviewer = Arc::new(MockReviewer {
-        verdicts: Mutex::new(vec![ReviewVerdict::Revise]),
+        verdicts: Mutex::new(vec![ReviewVerdict::Revise, ReviewVerdict::Approve]),
         seen_worktrees: Mutex::new(Vec::new()),
     });
     deps.worker_revise = Some(Arc::new(MockRevise {
@@ -2829,7 +2820,6 @@ async fn repeat_revision_still_checks_the_remote_tip_without_disarming() {
     let gate = run_pr_gate(&deps, range_request(&fix, &fix.good_head_sha, "feat/retry"))
         .await
         .unwrap();
-    assert_eq!(pusher.calls.load(Ordering::SeqCst), 2);
     assert_eq!(gate.status, PrGateStatus::Escalated);
     assert_eq!(gate.head_sha, fix.good_head_sha);
     assert!(scm.ops().is_empty());
@@ -3693,7 +3683,7 @@ async fn publication_never_posts_an_unsafe_reviewer_report_or_records_approval()
         .await
         .unwrap();
     assert_eq!(gate.status, PrGateStatus::Escalated);
-    assert!(gate.pr_number.is_some());
+    assert!(gate.pr_number.is_none());
     assert!(gate.reviews.is_empty());
     assert!(!gate
         .status_detail
@@ -9803,6 +9793,7 @@ async fn r54_pause_interrupts_designated_comment_and_review_off_merge_preflight(
             request.scm_policy = ScmPolicy::DesignatedMerger;
             request.merger_login = Some("reviewer".into());
         } else {
+            authorize_review_off(&fix, request.scm_policy);
             request.review_mode = Some(ReviewMode::Off);
         }
         let gate = run_pr_gate(&deps, request).await.unwrap();
@@ -9912,10 +9903,10 @@ async fn immediate_merge_requires_a_pinned_receipt_or_a_single_matching_readback
         fix.store
             .record_pr_opened(&gate.id, 42, "https://github.com/org/repo/pull/42")
             .unwrap();
-        let gate = fix
-            .store
-            .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+        fix.store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
             .unwrap();
+        let gate = fix.store.approve_pr_gate(&gate.id, "head").unwrap();
         let id = gate.id.clone();
         let guard = auto_merge_locks().lock(&id).await;
         let merged = merge_immediately(

@@ -80,6 +80,36 @@ async fn remote(gate: &PrGateDto) -> (GitHubScmClient, Arc<Remote>) {
                 },
             ),
         )
+        .route(
+            "/repos/org/repo/branches/main/protection",
+            get(|| async { Json(json!({"required_status_checks":{"contexts":[]}})) }),
+        )
+        .route(
+            "/repos/org/repo/rules/branches/main",
+            get(|| async { Json(json!([])) }),
+        )
+        .route(
+            "/repos/org/repo/commits/{sha}/check-runs",
+            get(|axum::extract::Path(sha): axum::extract::Path<String>| async move {
+                Json(json!({
+                    "total_count": 1,
+                    "check_runs": [{
+                        "id": 1,
+                        "name": "build",
+                        "app": {"id": 45},
+                        "head_sha": sha,
+                        "status": "completed",
+                        "conclusion": "success"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/repos/org/repo/commits/{sha}/status",
+            get(|axum::extract::Path(sha): axum::extract::Path<String>| async move {
+                Json(json!({"sha": sha, "total_count": 0, "statuses": [], "state": "pending"}))
+            }),
+        )
         .with_state(remote.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -187,6 +217,7 @@ async fn observer_can_resolve_a_lost_disable_from_its_normal_read_only() {
     let gate = armed(&fix);
     let scm = RacingScm::new(EnableAnswer::Armed);
     scm.set_head(&gate.head_sha);
+    *scm.state.base_sha.lock().unwrap() = gate.base_sha.clone();
     *scm.state.enabled.lock().unwrap() = true;
     scm.state.lose_disable.store(true, Ordering::SeqCst);
     pause_all(&fix.store, scm.as_ref(), None).await.unwrap();

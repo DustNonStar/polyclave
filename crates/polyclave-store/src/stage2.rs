@@ -2556,6 +2556,40 @@ impl Store {
         })
     }
 
+    pub fn settle_stale_auto_merge_disable(&self, gate: &PrGateDto) -> Result<bool> {
+        let gate = gate.clone();
+        self.write(move |db| {
+            let status = if load_pause(db)?.paused {
+                PrGateStatus::Paused
+            } else {
+                PrGateStatus::AwaitingHumanApproval
+            };
+            let changed = db.execute(
+                "UPDATE pr_gates SET auto_merge_armed=0,remote_intent=NULL,status=?1,status_detail=NULL
+                 WHERE id=?2 AND auto_merge_armed=1 AND status='auto_merge_armed'
+                   AND remote_intent='disable' AND repo_slug=?3 AND pr_number=?4
+                   AND head_sha=?5 AND base_sha=?6 AND base_branch IS ?7
+                   AND approved_at IS ?8 AND updated_at=?9",
+                params![
+                    enum_value(status)?,
+                    gate.id,
+                    gate.repo_slug,
+                    gate.pr_number,
+                    gate.head_sha,
+                    gate.base_sha,
+                    gate.base_branch,
+                    gate.approved_at,
+                    gate.updated_at,
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            publish_pr_gate(db, &gate.id)?;
+            Ok(true)
+        })
+    }
+
     /// The remote auto-merge operation whose outcome is not confirmed yet.
     /// `Some("enable")` means GitHub may have armed the PR; `Some("disable")`
     /// means it was asked to disarm and the answer never arrived. Either way the

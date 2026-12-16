@@ -68,7 +68,13 @@ fn request(head: &str, base: &str) -> OpenPrRequest {
         head_branch: head.to_owned(),
         base_branch: base.to_owned(),
         title: "Fixture".into(),
-        body: "Example".into(),
+        body: crate::scm::publication::draft(
+            "Fixture",
+            "Example",
+            &"0".repeat(40),
+            &"1".repeat(40),
+        )
+        .unwrap(),
     }
 }
 

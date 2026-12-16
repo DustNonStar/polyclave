@@ -62,7 +62,9 @@ async fn respond(
         } else if query.contains("mutation") {
             gh.writes.fetch_add(1, Ordering::SeqCst);
             json!({"data":{"mergePullRequest":{"pullRequest":{"id":"test","merged":true,
-                "headRefOid":PAGED_SHA}}}})
+                "headRefOid":PAGED_SHA,"number":42,"baseRefName":"main",
+                "repository":{"nameWithOwner":"org/repo"},
+                "mergeCommit":{"oid":"f".repeat(40)}}}}})
         } else {
             json!({"data":{"node":{"mergeStateStatus":*gh.merge_state.lock().unwrap()}}})
         }

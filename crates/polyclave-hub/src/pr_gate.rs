@@ -3420,6 +3420,7 @@ async fn execute_per_run_pr_gate(
             "the requested PR target does not match the Run; nothing was published",
         );
     }
+    check_publication_source(&deps.store, &gate.id, &req, &req.head_sha, None)?;
     // Publish target: only the origin snapshotted at admission, and only when
     // it names exactly this GitHub repository. Checked before anything is
     // pushed or a PR is opened.
@@ -3530,6 +3531,15 @@ async fn execute_per_run_pr_gate(
             ),
         );
         }
+    }
+    if !local && publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &req.head_sha).is_none() {
+        return escalate(
+            deps,
+            &gate.id,
+            req.hub_session_id.as_deref(),
+            "publication_refused",
+            "PR draft withheld: check source, length and private content; nothing was pushed",
+        );
     }
 
     // 3-layer touched_paths scope check (1 worker bounce, escalate on 2nd violation)
@@ -5885,11 +5895,10 @@ pub(crate) fn matches_pr_target(gate: &PrGateDto, state: &PrState) -> bool {
 }
 
 pub(crate) fn check_open_candidate(gate: &PrGateDto, state: &PrState) -> Result<()> {
-    if state.state != "open"
-        || state.merged
-        || state.head_sha != gate.head_sha
-        || !matches_pr_target(gate, state)
-    {
+    if state.head_sha != gate.head_sha {
+        return Err(Error::StaleCandidate);
+    }
+    if state.state != "open" || state.merged || !matches_pr_target(gate, state) {
         return Err(Error::Policy);
     }
     if state.base.as_ref().is_none_or(|b| b.sha != gate.base_sha) {
@@ -6701,9 +6710,13 @@ pub(crate) async fn reconcile_arms(
                     );
                     continue;
                 }
-                enabled = false;
-                // Disarm back to AwaitingHumanApproval rather than Paused.
-                intent = None;
+                if store
+                    .settle_stale_auto_merge_disable(&current)
+                    .map_err(map_store_err)?
+                {
+                    settled += 1;
+                }
+                continue;
             }
         }
         if store

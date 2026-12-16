@@ -1007,14 +1007,32 @@ impl Store {
         // An explicit administrative close with no code delivery is still valid.
         // A manual acceptance, or a sibling's merge, cannot vouch for a candidate.
         let unresolved: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs r WHERE r.ticket_id=?1 AND (
+            "WITH RECURSIVE settled_job_runs(ticket_id, run_id, base_branch, job_branch, base_sha) AS (
+                SELECT g.ticket_id, r.id, g.base_branch, COALESCE(g.job_branch, g.branch), r.base_sha
+                FROM pr_gates g
+                JOIN runs r ON r.id=g.run_id AND r.ticket_id=g.ticket_id
+                WHERE g.ticket_id=?1 AND g.kind='job_branch' AND g.status='merged'
+                  AND g.merged_sha=g.head_sha AND r.result_sha=g.head_sha
+                  AND (r.base_branch=g.base_branch OR r.base_branch=COALESCE(g.job_branch, g.branch))
+                UNION
+                SELECT s.ticket_id, prev.id, s.base_branch, s.job_branch, prev.base_sha
+                FROM settled_job_runs s
+                JOIN runs prev ON prev.ticket_id=s.ticket_id AND prev.result_sha=s.base_sha
+                WHERE prev.base_branch IN (s.base_branch, s.job_branch)
+                  AND prev.id != s.run_id
+            )
+            SELECT EXISTS(SELECT 1 FROM runs r WHERE r.ticket_id=?1 AND (
                 r.status!='done' OR r.result_source='user' OR r.resolution='accept'
                 OR (r.review_only=0 AND r.result_sha IS NOT NULL AND (
-                    r.result_source IS NOT 'agent' OR NOT EXISTS (
-                        SELECT 1 FROM pr_gates g WHERE g.ticket_id=r.ticket_id
-                        AND g.status='merged' AND g.head_sha=r.result_sha
-                        AND ((g.kind='per_run' AND g.run_id=r.id AND g.base_sha=r.base_sha)
-                          OR (g.kind='job_branch' AND g.base_branch=r.base_branch AND g.merged_sha=r.result_sha))
+                    r.result_source IS NOT 'agent' OR NOT (
+                        EXISTS (
+                            SELECT 1 FROM pr_gates g WHERE g.ticket_id=r.ticket_id
+                            AND g.status='merged' AND g.head_sha=r.result_sha
+                            AND g.kind='per_run' AND g.run_id=r.id AND g.base_sha=r.base_sha
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM settled_job_runs s WHERE s.run_id=r.id
+                        )
                     )
                 ))))",
             [ticket],

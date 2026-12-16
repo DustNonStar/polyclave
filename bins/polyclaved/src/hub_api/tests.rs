@@ -7071,7 +7071,24 @@ async fn admit_running(f: &MeshCapFixture, request_id: &str) -> String {
     assert_eq!(code, StatusCode::OK, "{body}");
     let run_id = body["run_id"].as_str().unwrap().to_owned();
     mesh_run_settled(&f.remote, &run_id).await;
-    force_run_status(&f.remote, &run_id, "running");
+    let id = run_id.clone();
+    f.remote
+        .store
+        .write(move |db| {
+            let changed = db.execute(
+                "DELETE FROM run_ticket_releases WHERE run_id=?1 AND reacquired_at IS NULL",
+                [&id],
+            )?;
+            if changed == 1 {
+                db.execute(
+                    "UPDATE tickets SET runs_used=runs_used+1 WHERE id=(SELECT ticket_id FROM runs WHERE id=?1)",
+                    [&id],
+                )?;
+            }
+            db.execute("UPDATE runs SET status='running' WHERE id=?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
     run_id
 }
 

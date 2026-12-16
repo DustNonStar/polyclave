@@ -826,7 +826,7 @@ async fn enqueue(
             ));
         }
     }
-    if input.basis_only && device.is_some() {
+    if input.basis_only && device.is_some_and(|d| !d.0.can_manage_ticket()) {
         return Err(HttpError(
             StatusCode::FORBIDDEN,
             "lead_local_only",

@@ -170,7 +170,7 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
     let notices = hub.store.hub_messages("hub").unwrap();
     assert!(notices
         .iter()
-        .any(|m| m.text.contains("closed: result branch published")));
+        .any(|m| m.text.contains("closed: local result branch published")));
     assert!(!notices
         .iter()
         .any(|m| m.text.contains("closed: gate merged")));
@@ -3874,8 +3874,11 @@ async fn mcode_one_shot_reviewer_uses_acp_bridge_deny_all_and_parses_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let work = dir.path().join("worktree");
-    let isolated_home = state.join("hub-homes/mcode");
-    std::fs::create_dir_all(&isolated_home).unwrap();
+    let hub_homes = state.join("hub-homes");
+    let isolated_home = hub_homes.join("mcode");
+    polyclave_os::create_private_dir(&state).unwrap();
+    polyclave_os::create_private_dir(&hub_homes).unwrap();
+    polyclave_os::create_private_dir(&isolated_home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
 
@@ -4653,13 +4656,15 @@ async fn r54_job_auto_manual_and_recovery_share_one_admission_and_executor() {
     hub.store
         .set_pr_gate_status(&gate.id, PrGateStatus::Reviewing)
         .unwrap();
+    let plan = polyclave_hub::pr_gate::review_plan(&repo, &gate.base_sha, &gate.head_sha).unwrap();
+    let proof = polyclave_hub::pr_gate::coverage(&plan, &gate.base_sha, &gate.head_sha).unwrap();
     hub.store
         .record_pr_review(
             &gate.id,
             polyclave_store::NewPrReview {
-                coverage: None,
+                coverage: Some(proof),
                 reviewer_vendor: Vendor::Claude,
-                reviewer_model: "fixture".into(),
+                reviewer_model: "claude-sonnet-4-6".into(),
                 reviewed_sha: head.clone(),
                 verdict: ReviewVerdict::Approve,
                 comments: "Checked fixture".into(),

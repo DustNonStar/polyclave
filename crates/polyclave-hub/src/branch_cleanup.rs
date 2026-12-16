@@ -2558,6 +2558,26 @@ mod tests {
                 })
             })
         }
+        fn candidate_ci<'a>(
+            &'a self,
+            _repo_slug: &'a str,
+            _base_branch: &'a str,
+            _head_sha: &'a str,
+        ) -> BoxFuture<'a, Result<crate::scm::CandidateCi, ScmError>> {
+            Box::pin(async {
+                Ok(crate::scm::CandidateCi {
+                    required: vec![],
+                    checks: vec![crate::scm::CheckRunInfo {
+                        source: crate::scm::CheckSource::Run { app_id: None },
+                        id: 1,
+                        name: "ci".into(),
+                        status: "completed".into(),
+                        conclusion: Some("success".into()),
+                        html_url: None,
+                    }],
+                })
+            })
+        }
         fn list_pr_checks_and_comments<'a>(
             &'a self,
             _repo_slug: &'a str,

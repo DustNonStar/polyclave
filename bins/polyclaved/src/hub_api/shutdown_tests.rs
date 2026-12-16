@@ -45,7 +45,7 @@ async fn shutdown_wakes_wait_and_sse_before_drain_and_refuses_late_work() {
     let (_dir, hub, _rx) = test_hub().await;
     hub.store.write(|db| {
         db.execute_batch("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('w','Worker','worker','repo','api','fixture','now');
-            INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('t','hub','repo','Test','{}','explicit_user','active','now','now');
+            INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,runs_used,status,created_at,updated_at) VALUES('t','hub','repo','Test','{}','explicit_user',1,'active','now','now');
             INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('r12345678','t','hub','w','first','repo','codex','test','mirror','main','base','pending','now','now');")?;
         Ok(())
     }).unwrap();
