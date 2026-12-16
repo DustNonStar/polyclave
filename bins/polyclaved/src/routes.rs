@@ -68,7 +68,27 @@ pub fn router(app: App, auth: LocalAuth) -> Router {
     } else {
         root
     };
-    root.fallback_service(static_ui_service(directory))
+    with_static_ui(root, directory)
+}
+
+fn with_static_ui(root: Router, directory: Option<PathBuf>) -> Router {
+    if let Some(directory) = directory {
+        return root.fallback_service(static_ui_service(directory));
+    }
+    // Keep the CLI and the desktop shell's API available even without the web UI.
+    let message = if cfg!(debug_assertions) {
+        "Polyclave UI unavailable. Build apps/polyclave-app/ui and check POLYCLAVE_UI_DIR."
+    } else {
+        "Polyclave UI unavailable. Reinstall the application with its complete ui/dist assets."
+    };
+    eprintln!("{message}");
+    root.fallback(move || async move {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            message,
+        )
+    })
 }
 
 fn static_ui_service(
@@ -92,29 +112,55 @@ fn static_ui_service(
     )
 }
 
-fn resolve_ui_dir() -> PathBuf {
+fn resolve_ui_dir() -> Option<PathBuf> {
+    // A lead can start the daemon from any checkout. Never infer its UI from cwd.
+    #[cfg(debug_assertions)]
     if let Some(dir) = std::env::var_os("POLYCLAVE_UI_DIR") {
-        return PathBuf::from(dir);
+        return checked_ui_dir(PathBuf::from(dir).canonicalize().ok()?);
     }
-    let cwd_dist = PathBuf::from("apps/polyclave-app/ui/dist");
-    if cwd_dist.is_dir() {
-        return cwd_dist;
+
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let bin = exe.parent()?;
+    if let Some(installed) = installed_ui_dir(bin) {
+        return Some(installed);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join("ui/dist"),
-                dir.join("../Resources/ui/dist"),
-                dir.join("../../apps/polyclave-app/ui/dist"),
-                dir.join("../../../apps/polyclave-app/ui/dist"),
-            ] {
-                if candidate.is_dir() {
-                    return candidate;
-                }
-            }
+
+    // Keep the documented cargo run / debug shell workflow in the build's own
+    // checkout. A custom target outside that tree needs the explicit dev override.
+    #[cfg(debug_assertions)]
+    {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo = manifest.parent()?.parent()?.canonicalize().ok()?;
+        if bin.starts_with(repo.join("target")) {
+            return checked_ui_dir(repo.join("apps/polyclave-app/ui/dist"));
         }
     }
-    cwd_dist
+    None
+}
+
+fn installed_ui_dir(bin: &std::path::Path) -> Option<PathBuf> {
+    if bin.ends_with("Contents/MacOS") {
+        if let Some(dir) = checked_ui_dir(bin.parent()?.join("Resources/ui/dist")) {
+            return Some(dir);
+        }
+    }
+    checked_ui_dir(bin.join("ui/dist"))
+}
+
+// Require the built page and its entry modules, not an empty directory or a
+// placeholder. The candidate comes from a canonical root; reject redirected entries.
+fn checked_ui_dir(dir: PathBuf) -> Option<PathBuf> {
+    for name in ["index.html", "app.js", "assets/app.js"] {
+        let entry = dir.join(name);
+        if entry.canonicalize().ok()? != entry {
+            return None;
+        }
+        let metadata = entry.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return None;
+        }
+    }
+    Some(dir)
 }
 
 pub(crate) type Reply = std::result::Result<Json<Value>, HttpError>;
@@ -1125,6 +1171,125 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    fn write_ui(dir: &std::path::Path, contents: &str) {
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        for entry in ["index.html", "app.js", "assets/app.js"] {
+            std::fs::write(dir.join(entry), contents).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn static_ui_follows_the_install_not_the_launch_directory() {
+        // Use subprocesses so neither cwd nor environment changes leak to other tests.
+        if let Ok(expected) = std::env::var("POLYCLAVE_UI_FIXTURE_EXPECTED") {
+            let (_dir, _store, app) = fixture();
+            for path in ["/", "/app.js", "/assets/app.js"] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body, expected.as_bytes());
+            }
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let installed = root.join("bin");
+        let checkout = root.join("checkout");
+        let dev = checkout.join("apps/polyclave-app/ui/dist");
+        write_ui(&installed.join("ui/dist"), "installed");
+        write_ui(&dev, "development");
+        let exe = installed.join(format!("polyclaved{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        for (cwd, explicit) in [(checkout.as_path(), false), (root, false), (root, true)] {
+            let mut child = std::process::Command::new(&exe);
+            child.current_dir(cwd).env_remove("POLYCLAVE_UI_DIR");
+            if explicit {
+                child.env("POLYCLAVE_UI_DIR", &dev);
+            }
+            let expected = if explicit && cfg!(debug_assertions) {
+                "development"
+            } else {
+                "installed"
+            };
+            let output = child
+                .args([
+                    "--exact",
+                    "routes::tests::static_ui_follows_the_install_not_the_launch_directory",
+                    "--nocapture",
+                ])
+                .env("POLYCLAVE_UI_FIXTURE_EXPECTED", expected)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn static_ui_requires_a_complete_install_but_does_not_block_the_api() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let bin = root.join("target/release");
+        let adjacent = bin.join("ui/dist");
+        std::fs::create_dir_all(&adjacent).unwrap();
+        std::fs::write(adjacent.join("index.html"), "placeholder").unwrap();
+        write_ui(&root.join("apps/polyclave-app/ui/dist"), "development");
+        write_ui(&root.join("target/Resources/ui/dist"), "unrelated");
+        let app = with_static_ui(
+            Router::new().route("/api/health", get(|| async { StatusCode::OK })),
+            installed_ui_dir(&bin),
+        );
+        let response = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(std::str::from_utf8(&body)
+            .unwrap()
+            .contains("Polyclave UI unavailable"));
+        let api = app
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(api.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn static_ui_recognizes_the_macos_bundle_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let contents = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("Polyclave.app/Contents");
+        let resources = contents.join("Resources/ui/dist");
+        write_ui(&resources, "bundle");
+        let bin = contents.join("MacOS");
+        write_ui(&bin.join("ui/dist"), "adjacent");
+        assert_eq!(installed_ui_dir(&bin), Some(resources));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_ui_does_not_follow_an_install_redirect() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write_ui(&root.join("other/dist"), "other");
+        std::os::unix::fs::symlink(root.join("other"), root.join("ui")).unwrap();
+        assert_eq!(installed_ui_dir(&root), None);
     }
 
     #[tokio::test]
