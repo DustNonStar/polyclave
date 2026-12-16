@@ -3,17 +3,12 @@
 //! `<state_dir>/isolated-homes/<vendor>/skills/` only), and opt-in redacted
 //! community experience drafts.
 use crate::{Error, Result};
-use polyclave_os::{create_private_dir, write_private_file};
-use polyclave_proto::{
-    CommunityDraftDto, EvolutionKind, EvolutionStatus, EvolutionSuggestionDto, LocalSkillDto,
-    Vendor,
-};
+use polyclave_proto::{CommunityDraftDto, EvolutionKind, EvolutionStatus, EvolutionSuggestionDto};
 use polyclave_store::stage4::NewEvolutionSuggestion;
 use polyclave_store::{MemoryFilter, Store};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::Path;
 use std::time::Duration;
 
 /// Deterministic 128-dim unit-normalized hashed trigram embedding (zero external APIs).
@@ -106,59 +101,8 @@ fn sanitize_skill_dir_name(name: &str) -> Result<String> {
     Ok(trimmed)
 }
 
-/// Writes a Teach-Once skill ONLY inside `<state_dir>/isolated-homes/<vendor>/skills/<name>/SKILL.md`.
-/// Never mutates user global `~/.codex`, `~/.claude`, etc.
-pub fn sync_skill_to_isolated_homes(state_dir: &Path, skill: &LocalSkillDto) -> Result<usize> {
-    let dir_name = sanitize_skill_dir_name(&skill.name)?;
-    let content = format!(
-        "---\nname: {name}\ndescription: {desc}\nversion: {ver}\n---\n\n{body}\n",
-        name = dir_name,
-        desc = skill.description.replace('\n', " "),
-        ver = skill.version,
-        body = skill.body_md
-    );
-    let mut synced = 0usize;
-    for vendor in &skill.synced_vendors {
-        let vendor_dir = match vendor {
-            Vendor::Codex => "codex",
-            Vendor::Claude => "claude",
-            Vendor::Agy => "agy",
-            Vendor::Dsh => "dsh",
-            Vendor::Mcode => continue,
-        };
-        let iso_root = state_dir.join("isolated-homes");
-        let vendor_root = iso_root.join(vendor_dir);
-        let skills_root = vendor_root.join("skills");
-        let target_dir = skills_root.join(&dir_name);
-        for p in [&iso_root, &vendor_root, &skills_root, &target_dir] {
-            if let Ok(meta) = std::fs::symlink_metadata(p) {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(Error::Policy);
-                }
-            }
-            match create_private_dir(p) {
-                Ok(()) => {}
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::AlreadyExists
-                        && std::fs::symlink_metadata(p).is_ok_and(|m| {
-                            !m.file_type().is_symlink() && m.file_type().is_dir()
-                        }) => {}
-                Err(_) => return Err(Error::Store),
-            }
-        }
-        let canonical_iso =
-            polyclave_os::canonical_real_path(&iso_root).map_err(|_| Error::Store)?;
-        let canonical_target =
-            polyclave_os::canonical_real_path(&target_dir).map_err(|_| Error::Store)?;
-        if !canonical_target.starts_with(&canonical_iso) {
-            return Err(Error::Policy);
-        }
-        write_private_file(&canonical_target.join("SKILL.md"), content.as_bytes())
-            .map_err(|_| Error::Store)?;
-        synced += 1;
-    }
-    Ok(synced)
-}
+mod skills;
+pub use skills::{local_skill_statuses, resume_pending_skills, sync_skill_to_isolated_homes};
 
 /// Redacts local paths, emails, and secret-like tokens from text before generating
 /// an opt-in community experience draft. Never uploads anything automatically.
@@ -419,8 +363,8 @@ pub async fn submit_redacted_community_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polyclave_proto::MemoryScope;
-    use polyclave_store::stage4::NewLocalSkill;
+    use polyclave_proto::{MemoryScope, Vendor};
+    use polyclave_store::stage4::{NewLocalSkill, SkillChange};
 
     fn seed_runs(
         store: &Store,
@@ -468,15 +412,13 @@ mod tests {
         let suggestions = distill_local_suggestions(&store).unwrap();
         assert!(!suggestions.is_empty());
 
-        let skill = store
-            .save_local_skill(NewLocalSkill {
-                name: "Fast Check".into(),
-                description: "Run cargo test".into(),
-                body_md: "# Fast Check\ncargo test".into(),
-                synced_vendors: vec![Vendor::Codex, Vendor::Dsh],
-            })
-            .unwrap();
-        let synced = sync_skill_to_isolated_homes(dir.path(), &skill).unwrap();
+        let skill = SkillChange::Save(NewLocalSkill {
+            name: "Fast Check".into(),
+            description: "Run cargo test".into(),
+            body_md: "# Fast Check\ncargo test".into(),
+            synced_vendors: vec![Vendor::Codex, Vendor::Dsh],
+        });
+        let (_, synced) = sync_skill_to_isolated_homes(&store, dir.path(), skill).unwrap();
         assert_eq!(synced, 2);
         assert!(dir
             .path()
@@ -632,18 +574,17 @@ mod tests {
         polyclave_os::prepare_isolated_link(&outside, &skills_parent.join("skills")).unwrap();
 
         let store = Store::open(dir.path().join("s.sqlite")).unwrap();
-        let skill = store
-            .save_local_skill(NewLocalSkill {
-                name: "Unsafe".into(),
-                description: "Desc".into(),
-                body_md: "Body".into(),
-                synced_vendors: vec![Vendor::Codex],
-            })
-            .unwrap();
+        let skill = SkillChange::Save(NewLocalSkill {
+            name: "Unsafe".into(),
+            description: "Desc".into(),
+            body_md: "Body".into(),
+            synced_vendors: vec![Vendor::Codex],
+        });
         assert!(matches!(
-            sync_skill_to_isolated_homes(dir.path(), &skill),
-            Err(Error::Policy)
+            sync_skill_to_isolated_homes(&store, dir.path(), skill),
+            Err(polyclave_store::Error::Refused(_))
         ));
+        assert!(store.list_local_skills().unwrap().is_empty());
 
         let embedded = format!(
             "PATH=\"{}\" `file://{}` TOKEN={} user=<{}>",

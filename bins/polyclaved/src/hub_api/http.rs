@@ -3,7 +3,8 @@ use crate::routes::{HttpError, Reply};
 use polyclave_hub::{
     council::{start_council as run_start_council, StartCouncilRequest},
     evolution::{
-        build_redacted_community_draft, distill_local_suggestions, sync_skill_to_isolated_homes,
+        build_redacted_community_draft, distill_local_suggestions, local_skill_statuses,
+        sync_skill_to_isolated_homes,
     },
     notify::{
         validate_private_endpoint, HttpPrivateNotifier, NotificationMetadata, PrivateNotifier,
@@ -15,7 +16,7 @@ use polyclave_proto::{
     PlanningPreference, ReasoningEffort, ReviewMode, RolePresetDto, Vendor,
 };
 use polyclave_store::stage3::{NewMeshNode, NewNotificationChannel};
-use polyclave_store::stage4::NewLocalSkill;
+use polyclave_store::stage4::{NewLocalSkill, SkillChange};
 
 #[cfg(test)]
 mod model_discovery_tests {
@@ -1891,7 +1892,9 @@ async fn evolution_rollback(State(hub): State<Hub>, Path(id): Path<String>) -> R
 }
 
 async fn local_skills(State(hub): State<Hub>) -> Reply {
-    let list = run_blocking(move || hub.store.list_local_skills().map_err(HttpError::from)).await?;
+    let list =
+        run_blocking(move || local_skill_statuses(&hub.store, &hub.state).map_err(HttpError::from))
+            .await?;
     Ok(Json(json!(list)))
 }
 
@@ -1909,17 +1912,18 @@ async fn save_local_skill(State(hub): State<Hub>, Json(body): Json<SaveSkillBody
         .synced_vendors
         .unwrap_or_else(|| vec![Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh]);
     let saved = run_blocking(move || {
-        let skill = hub
-            .store
-            .save_local_skill(NewLocalSkill {
+        sync_skill_to_isolated_homes(
+            &hub.store,
+            &hub.state,
+            SkillChange::Save(NewLocalSkill {
                 name: body.name,
                 description: body.description,
                 body_md: body.body_md,
                 synced_vendors: vendors,
-            })
-            .map_err(HttpError::from)?;
-        sync_skill_to_isolated_homes(&hub.state, &skill).map_err(map_hub_err)?;
-        Ok(skill)
+            }),
+        )
+        .map(|(skill, _)| skill)
+        .map_err(HttpError::from)
     })
     .await?;
     Ok(Json(json!(saved)))
@@ -1927,15 +1931,80 @@ async fn save_local_skill(State(hub): State<Hub>, Json(body): Json<SaveSkillBody
 
 async fn rollback_local_skill(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
     let rolled = run_blocking(move || {
-        let skill = hub
-            .store
-            .rollback_local_skill(&id)
-            .map_err(HttpError::from)?;
-        sync_skill_to_isolated_homes(&hub.state, &skill).map_err(map_hub_err)?;
-        Ok(skill)
+        sync_skill_to_isolated_homes(&hub.store, &hub.state, SkillChange::Rollback(id))
+            .map(|(skill, _)| skill)
+            .map_err(HttpError::from)
     })
     .await?;
     Ok(Json(json!(rolled)))
+}
+
+#[tokio::test]
+async fn skill_routes_update_revoke_rollback_and_preserve_user_files() {
+    use super::tests::{authed_post, daemon_router, test_hub};
+    use tower::ServiceExt;
+
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let save = |body: &str, vendors: &[&str]| {
+        authed_post(
+            "/api/skills",
+            json!({
+                "name":"scope", "description":"fixture", "body_md":body, "synced_vendors":vendors
+            }),
+        )
+    };
+    let codex = hub.state.join("isolated-homes/codex/skills/scope/SKILL.md");
+    let claude = hub
+        .state
+        .join("isolated-homes/claude/skills/scope/SKILL.md");
+    let vendors = &["codex", "claude"];
+    assert_eq!(
+        app.clone()
+            .oneshot(save("first", vendors))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let first = std::fs::read(&codex).unwrap();
+    let sibling = claude.with_file_name("notes.md");
+    std::fs::write(&sibling, "personal").unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(save("second", &["codex"]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(std::fs::read_to_string(&codex).unwrap().contains("second"));
+    assert!(!claude.exists());
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "personal");
+    let id = hub.store.list_local_skills().unwrap()[0].id.clone();
+    let rollback = format!("/api/skills/{id}/rollback");
+    assert_eq!(
+        app.clone()
+            .oneshot(authed_post(&rollback, json!({})))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(std::fs::read(&codex).unwrap(), first);
+    assert_eq!(std::fs::read(&claude).unwrap(), first);
+
+    std::fs::write(&claude, "personal").unwrap();
+    assert_eq!(
+        app.oneshot(save("third", vendors)).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read(&codex).unwrap(), first);
+    assert_eq!(std::fs::read_to_string(&claude).unwrap(), "personal");
+    let rows = hub.store.list_local_skills().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].enabled);
+    hub.close().await;
 }
 
 async fn community_draft(State(hub): State<Hub>) -> Reply {
