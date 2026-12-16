@@ -3,7 +3,7 @@ import { t, getLangPref, setLangPref } from '../i18n.js';
 import { native } from '../api/sse.js';
 import type { Api, Profile } from '../api/client.js';
 import type { ClientKind, NotificationChannelKind, RolePresetDto, Vendor, ReasoningEffort, ReviewMode, RepoScmSettingDto } from '../generated/proto.js';
-import { S, hubSessions, hiddenProject, uniqueProjectLabels } from '../state/store.js';
+import { S, hubSessions, hiddenProject, uniqueProjectLabels, vendorLabel } from '../state/store.js';
 import type { Actions } from '../state/store.js';
 import { button, compact, h } from './elements.js';
 import { openDialog, segmented, textField, selectField } from './dialog.js';
@@ -295,11 +295,12 @@ function communitySection(api: Api, act: Actions): HTMLElement {
   return wrap;
 }
 
-const vendors = ['codex', 'claude', 'agy', 'dsh'] as const;
+const vendors = ['codex', 'claude', 'agy', 'dsh', 'mcode'] as const;
+const vendorNames: Record<Vendor, string> = { codex: vendorLabel('codex'), claude: vendorLabel('claude'), agy: vendorLabel('agy'), dsh: vendorLabel('dsh'), mcode: vendorLabel('mcode') };
 const efforts = ['default', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 function presetFields(preset: RolePresetDto, prefix: string, key: string): { element: HTMLElement; read: () => RolePresetDto } {
-  const [vendorL, vendor] = selectField(t('settings.fieldVendor', { role: prefix }), vendors, preset.vendor);
+  const [vendorL, vendor] = selectField(t('settings.fieldVendor', { role: prefix }), vendors, preset.vendor, vendorNames);
   const [modelL, model] = textField(t('settings.fieldModel', { role: prefix }), { value: preset.model ?? '', placeholder: t('settings.default') });
   const [effortL, effort] = selectField(t('settings.fieldEffort', { role: prefix }), efforts, preset.reasoning_effort ?? 'default', { default: t('settings.effortDefault'), low: t('settings.effortLow'), medium: t('settings.effortMedium'), high: t('settings.effortHigh'), xhigh: t('settings.effortXhigh'), max: t('settings.effortMax') });
   vendor.dataset.field = key + '.vendor';

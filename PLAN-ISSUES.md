@@ -1503,3 +1503,15 @@ Resolved (merge reviewer, 2026-12-08): GitHub-confirmed per-Run paths use option
 2026-12-08: option (B) implemented for merge_immediately and ScmObserver::poll_once; a Run had earlier stopped on the lead's no-fetch wording, clarified as production-only.
 
 agy 1.5.26 host MCP permission payload: fixture is derived; confirm with a real capture on the host.
+
+## [detail] 2026-12-16 m00-mcode-hub Task 2 — `council_proposals` and `pr_gate_reviews` SQLite CHECK constraints reject `'mcode'` outside allowed paths
+
+1. **What happened.** Running `cargo test --locked --offline -p polyclave-hub -- council` failed `council::tests::mcode_can_hold_council_seat_and_remains_blind_until_resolved` at `crates/polyclave-hub/src/council.rs:979` with `Err(Store)` (`SQLite CHECK constraint failed`). Inspection of `crates/polyclave-store/src/stage2.rs` shows:
+   - `council_proposals` (`stage2.rs:359`): `vendor TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh'))`
+   - `pr_gate_reviews` (`stage2.rs:401` and migration table at `stage2.rs:2534`): `reviewer_vendor TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh'))`
+   `crates/polyclave-store/src/stage2.rs` is not in Task 2's or the Owner Ticket's `allowed_paths`.
+2. **Why.** `m00-mcode-worker` updated `provider_profiles` and `sessions` in `crates/polyclave-store/src/schema.sql` and `crates/polyclave-store/src/writer.rs` to allow `'mcode'`/`'mcode_cli'`, but `stage2.rs` was not updated for `council_proposals` or `pr_gate_reviews`. Because `council` writes every seat proposal to `council_proposals` and PR Gate writes every review to `pr_gate_reviews`, neither seating `mcode` in a council nor recording an `mcode` PR Gate review can succeed in the store without modifying `crates/polyclave-store/src/stage2.rs` (including a migration for existing databases).
+3. **Options.**
+   - **Option A (recommended):** Authorize `crates/polyclave-store/src/stage2.rs` (and `crates/polyclave-store/tests/store.rs` if a migration test is added) in the Ticket `allowed_paths`, add `'mcode'` to the `CHECK` constraints in `council_proposals` and `pr_gate_reviews`, and add idempotent table-rebuild migrations for existing SQLite databases (following the pattern in `crates/polyclave-store/src/writer.rs:517-585`).
+   - **Option B:** Defer council and PR Gate persistence for `mcode` to a follow-up ticket. Cons: Task 2 acceptance ("A council test seats mcode") cannot pass without persisting `council_proposals`.
+4. **Recommendation.** Option A: add `crates/polyclave-store/src/stage2.rs` (and `crates/polyclave-store/tests/store.rs`) to `allowed_paths` so `council_proposals` and `pr_gate_reviews` accept `'mcode'` in both fresh and migrated databases.

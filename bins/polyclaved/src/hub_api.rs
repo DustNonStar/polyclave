@@ -243,36 +243,61 @@ impl Drop for CancelBridgeOnDrop {
     }
 }
 
-async fn run_agy_one_shot(
+struct AcpOneShotRequest {
+    agent: polyclave_adapters::acp::AcpAgent,
     executable: PathBuf,
     isolated_home: PathBuf,
     workdir: PathBuf,
     model: String,
+    reasoning_effort: Option<ReasoningEffort>,
     prompt: String,
     events: broadcast::Sender<ProviderEvent>,
     timeout: Duration,
-) -> HubResult<HubReply> {
+}
+
+async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
+    let AcpOneShotRequest {
+        agent,
+        executable,
+        isolated_home,
+        workdir,
+        model,
+        reasoning_effort,
+        prompt,
+        events,
+        timeout,
+    } = req;
     let cancel = polyclave_adapters::acp::BridgeCancel::new();
     let _cancel_guard = CancelBridgeOnDrop(cancel.clone());
     let cancel_for_task = cancel.clone();
     let (text, reasoning, code) = spawn_blocking(move || {
         let resolved =
             polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
-        let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
-        let opts = polyclave_adapters::acp::BridgeOptions {
-            agy: resolved,
-            gemini_dir: isolated_home,
+        if agent == polyclave_adapters::acp::AcpAgent::Agy {
+            let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
+        }
+        let opts = polyclave_adapters::acp::AcpBridgeOptions {
+            agent,
+            executable: resolved,
+            data_dir: isolated_home,
             cwd: workdir,
             add_dirs: Vec::new(),
             model: (!model.trim().is_empty() && model.trim() != "default")
                 .then(|| model.trim().to_owned()),
+            reasoning_effort: reasoning_effort.map(|e| match e {
+                ReasoningEffort::Low => "low".to_owned(),
+                ReasoningEffort::Medium => "medium".to_owned(),
+                ReasoningEffort::High => "high".to_owned(),
+                ReasoningEffort::Xhigh => "xhigh".to_owned(),
+                ReasoningEffort::Max => "max".to_owned(),
+            }),
             resume: None,
             mcp_url: None,
             permission_policy: polyclave_adapters::acp::PermissionPolicy::DenyAll,
             strict_resume: false,
         };
         let mut sink = AgyBridgeSink::new(events.clone());
-        let code = polyclave_adapters::acp::run_bridge_with_control(
+        let code = polyclave_adapters::acp::run_acp_bridge_with_control(
             &opts,
             &prompt,
             None,
@@ -298,6 +323,33 @@ async fn run_agy_one_shot(
         usage: None,
         native_thread: None,
     })
+}
+
+async fn run_agy_one_shot(
+    executable: PathBuf,
+    isolated_home: PathBuf,
+    workdir: PathBuf,
+    model: String,
+    prompt: String,
+    events: broadcast::Sender<ProviderEvent>,
+    timeout: Duration,
+) -> HubResult<HubReply> {
+    run_acp_one_shot(AcpOneShotRequest {
+        agent: polyclave_adapters::acp::AcpAgent::Agy,
+        executable,
+        isolated_home,
+        workdir,
+        model,
+        reasoning_effort: None,
+        prompt,
+        events,
+        timeout,
+    })
+    .await
+}
+
+async fn run_mcode_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
+    run_acp_one_shot(req).await
 }
 
 struct OneShotCliModelProvider {
@@ -413,6 +465,20 @@ impl HubModelProvider for OneShotCliModelProvider {
                     events,
                     AGY_REVIEW_TIMEOUT,
                 )
+                .await;
+            }
+            if vendor == Vendor::Mcode {
+                return run_mcode_one_shot(AcpOneShotRequest {
+                    agent: polyclave_adapters::acp::AcpAgent::Mcode,
+                    executable,
+                    isolated_home,
+                    workdir,
+                    model,
+                    reasoning_effort,
+                    prompt,
+                    events,
+                    timeout: AGY_REVIEW_TIMEOUT,
+                })
                 .await;
             }
             // The overlay and the child slot belong to this side of the call, so
@@ -1694,6 +1760,11 @@ impl Hub {
                 )?),
                 "dsh_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
                     Vendor::Dsh,
+                    &self.state,
+                    FsPath::new(repo_cwd),
+                )?),
+                "mcode_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                    Vendor::Mcode,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
@@ -4087,6 +4158,7 @@ fn infer_vendor(vendor_col: Option<&str>, profile_id: &str, base_url: &str) -> V
             "claude" => return Vendor::Claude,
             "agy" => return Vendor::Agy,
             "dsh" => return Vendor::Dsh,
+            "mcode" => return Vendor::Mcode,
             _ => {}
         }
     }
@@ -4094,6 +4166,11 @@ fn infer_vendor(vendor_col: Option<&str>, profile_id: &str, base_url: &str) -> V
     let lower_url = base_url.to_ascii_lowercase();
     if lower_id.contains("deepseek") || lower_id.contains("dsh") || lower_url.contains("deepseek") {
         Vendor::Dsh
+    } else if lower_id.contains("minimax")
+        || lower_id.contains("mcode")
+        || lower_url.contains("minimax")
+    {
+        Vendor::Mcode
     } else if lower_id.contains("claude") || lower_url.contains("anthropic") {
         Vendor::Claude
     } else if lower_id.contains("agy")

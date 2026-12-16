@@ -29,7 +29,7 @@ async function handle(route) {
   if (path.startsWith('/api/')) {
     if (route.request().headers()['authorization'] !== 'Bearer ' + 'f'.repeat(32)) return json({}, 401);
     if (path === '/api/events') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': ready\n\n' });
-    if (path === '/api/settings/role-presets') { if (route.request().method() === 'PUT') { const body = JSON.parse(route.request().postData()); puts.push(body); presets = [body]; return json(body); } return json(presets); }
+    if (path === '/api/settings/role-presets') { if (route.request().method() === 'PUT') { const body = JSON.parse(route.request().postData()); puts.push(body); presets = presets.filter(p => p.role !== body.role).concat(body); return json(body); } return json(presets); }
     if (path === '/api/settings/review-policy') { if (route.request().method() === 'PUT') { const body = JSON.parse(route.request().postData()); puts.push(body); policy = { ...body, updated_at: '' }; return json(policy); } return json(policy); }
     if (path === '/api/pr-gates') return json([gate]);
     if (path.endsWith('/run') && path.startsWith('/api/pr-gates/') && route.request().method() === 'POST') {
@@ -38,6 +38,31 @@ async function handle(route) {
       return json(gate);
     }
     if (path === '/api/sessions') return json([session]);
+    if (path === '/api/runs' && route.request().method() === 'POST') {
+      const body = JSON.parse(route.request().postData() ?? '{}');
+      posts.push({ path, body });
+      return json({
+        id: 'r-new', ticket_id: body.ticket_id ?? null, hub_session_id: body.hub_session_id, worker_session_id: 'w-new',
+        request_id: body.request_id, repo_cwd: body.repo_cwd, vendor: body.vendor, model: body.model ?? null,
+        instructions: body.instructions, context_refs_json: null, base_branch: body.base_branch, base_sha: gate.base_sha,
+        status: 'running', current_attempt: 1, max_attempts: 5, accepted_attempt_id: null, detail: null,
+        result_sha: null, observed_sha: null, result_source: null, resolution: null,
+        created_at: '2026-11-28T00:00:00Z', updated_at: '2026-11-28T00:00:00Z',
+      });
+    }
+    if (path === '/api/runs/r-new') {
+      return json({
+        run: {
+          id: 'r-new', ticket_id: null, hub_session_id: 'sfixture', worker_session_id: 'w-new', request_id: 'q-new',
+          repo_cwd: 'fixture', vendor: 'mcode', model: null, instructions: 'check minimax', context_refs_json: null,
+          base_branch: 'main', base_sha: gate.base_sha, status: 'running', current_attempt: 1, max_attempts: 5,
+          accepted_attempt_id: null, detail: null, result_sha: null, observed_sha: null, result_source: null,
+          resolution: null, created_at: '2026-11-28T00:00:00Z', updated_at: '2026-11-28T00:00:00Z',
+        },
+        commit: null,
+        evidence: null,
+      });
+    }
     if (path === '/api/runs/r1') {
       return json({
         run: {
@@ -87,6 +112,11 @@ try {
     await page.getByRole('button', { name: 'Save Reviewer' }).click();
     await presetSaved;
     assert.deepEqual(puts.at(-1), { role: 'reviewer', vendor: 'claude', model: 'custom-model', reasoning_effort: 'high', updated_at: '' });
+    await page.getByLabel('Worker Vendor').selectOption({ label: 'MiniMax' });
+    const workerPresetSaved = page.waitForResponse(r => r.url().endsWith('/api/settings/role-presets') && r.request().method() === 'PUT');
+    await page.getByRole('button', { name: 'Save Worker' }).click();
+    await workerPresetSaved;
+    assert.deepEqual(puts.at(-1), { role: 'worker', vendor: 'mcode', model: null, reasoning_effort: null, updated_at: '' });
     await page.locator('#set-review-mode').getByLabel('Review mode').selectOption('token_saver_blind');
     await page.locator('#set-review-mode').getByLabel('Max revise rounds').fill('5');
     await page.getByRole('button', { name: 'Add review seat' }).click();
@@ -105,12 +135,26 @@ try {
     if (width === 375) await page.getByRole('button', { name: 'Workspace', exact: true }).click();
     await page.getByRole('button', { name: /Settings/ }).first().click();
     assert.equal(await page.getByLabel('Reviewer Model').inputValue(), 'custom-model');
+    assert.equal(await page.getByLabel('Worker Vendor').inputValue(), 'mcode');
     assert.equal(await page.locator('#set-review-mode').getByLabel('Review mode').inputValue(), 'token_saver_blind');
     assert.equal(await page.locator('#set-review-mode').getByLabel('Max revise rounds').inputValue(), '5');
     assert.equal(await page.locator('#set-review-mode').getByLabel('Seat 2 Vendor').inputValue(), 'claude');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.getByRole('button', { name: 'Close' }).click();
     if (width === 375) await page.getByRole('button', { name: 'Inspect', exact: true }).click();
+    await page.locator('[data-focus-key="disp-free"]').click({ timeout: 5000 });
+    await page.locator('#dialog-title').waitFor({ state: 'visible', timeout: 5000 });
+    await page.locator('.dlg-body').getByRole('radio', { name: 'MiniMax' }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'no horizontal overflow in dispatch dialog');
+    await page.locator('.dlg-body textarea').fill('check minimax');
+    const workerDispatched = page.waitForResponse(r => r.url().endsWith('/api/runs') && r.request().method() === 'POST');
+    await page.locator('.dlg-foot').getByRole('button', { name: 'Dispatch Worker' }).click();
+    await workerDispatched;
+    await page.waitForFunction(() => !document.querySelector('dialog')?.open, null, { timeout: 5000 });
+    assert.equal(posts.at(-1).path, '/api/runs');
+    assert.equal(posts.at(-1).body.vendor, 'mcode');
+    posts.length = 0;
+
     await page.locator('#tab-review').click();
     await page.locator('[data-focus-key="rev-sub-pr_gates"]').click({ timeout: 5000 });
     await page.locator('.pr-gate-card').waitFor({ state: 'visible', timeout: 5000 });

@@ -3784,3 +3784,311 @@ fn mcode_hub_turn_through_supervisor_enforces_mcp_permissions_resume_and_cancel_
         assert!(!alive, "process {pid} must be reaped on cancel");
     }
 }
+
+#[tokio::test]
+async fn mcode_one_shot_reviewer_uses_acp_bridge_deny_all_and_parses_outcome() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const COMPLETE_REVIEW_COMMENTS: &str = "## Callers\nNo unchanged callers affected.\n\n## Safety constraints\nChecked against ticket mandate and prior safety rules.\n\n## Frequency claims\nExecuted once per gate round.\n\nVERDICT: APPROVE";
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("worktree");
+    let isolated_home = state.join("hub-homes/mcode");
+    std::fs::create_dir_all(&isolated_home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
+
+    let log = dir.path().join("mcode-review.jsonl");
+    let fake_mcode = dir.path().join("fake-mcode");
+    let review_payload = json!({
+        "verdict": "approve",
+        "comments": COMPLETE_REVIEW_COMMENTS,
+        "files": ["src/a", "src/b"]
+    })
+    .to_string();
+    let msg_json = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "mcode-rev-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": review_payload}
+            }
+        }
+    })
+    .to_string();
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, os, sys\nLOG_PATH = {log:?}\nMSG_LINE = {msg_json:?}\n"
+    ) + r#"def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+def record(entry):
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+record({
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "minimax_data_dir": os.environ.get("MINIMAX_DATA_DIR"),
+    "token_in_env": "POLYCLAVE_MCP_TOKEN" in os.environ,
+})
+prompt_id = None
+for line in sys.stdin:
+    m = json.loads(line)
+    record(m)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "mcode-rev-1"}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        prompt_id = m["id"]
+        send({"jsonrpc": "2.0", "id": 11, "method": "session/request_permission", "params": {
+            "options": [{"kind": "allow_once", "optionId": "allow"}],
+            "toolCall": {"toolCallId": "h1", "kind": "other", "title": "read_repo_file", "_meta": {"mcpServer": "host"}}
+        }})
+    elif m.get("id") == 11:
+        send({"jsonrpc": "2.0", "id": 12, "method": "session/request_permission", "params": {
+            "options": [{"kind": "allow_once", "optionId": "allow"}],
+            "toolCall": {"toolCallId": "e1", "kind": "edit", "title": "edit_file"}
+        }})
+    elif m.get("id") == 12:
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "mcode-rev-1", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "mcode checking"}}}})
+        sys.stdout.write(MSG_LINE + "\n"); sys.stdout.flush()
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&fake_mcode, script).unwrap();
+    std::fs::set_permissions(&fake_mcode, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let store = Store::open(dir.path().join("mcode-rev.sqlite")).unwrap();
+    let host = HostReviewerExecutor {
+        store,
+        state: state.clone(),
+        cli_overrides: vec![(Vendor::Mcode, fake_mcode.clone())],
+    };
+    let req = ReviewWorktreeRequest {
+        chunk_index: 1,
+        chunk_count: 1,
+        chunk_files: vec!["src/a".into(), "src/b".into()],
+        chunk_text: "patch".into(),
+        range_overview: "overview".into(),
+        reasoning_effort: None,
+        cross_review_summary: None,
+        gate_id: "gate".into(),
+        repo_slug: "owner/repo".into(),
+        pr_number: 1,
+        base_sha: "base".into(),
+        head_sha: "head".into(),
+        worktree_path: work.clone(),
+        vendor: Vendor::Mcode,
+        model: "MiniMax-M4".into(),
+        work_list: None,
+    };
+    let outcome = host.run_review(req).await.unwrap();
+    assert_eq!(outcome.verdict, ReviewVerdict::Approve);
+    assert_eq!(outcome.comments, COMPLETE_REVIEW_COMMENTS);
+
+    let provider = OneShotCliModelProvider::from_vendor_with_executable(
+        Vendor::Mcode,
+        Some(&fake_mcode),
+        &state,
+        &work,
+    )
+    .unwrap();
+    let (tx, _) = broadcast::channel(16);
+    let reply = provider
+        .complete(
+            HubRequest {
+                model: "MiniMax-M4".into(),
+                reasoning_effort: None,
+                messages: vec![ChatMessage::text(Role::User, "review")],
+                tools: Vec::new(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.reasoning, "mcode checking");
+    assert_eq!(
+        parse_review_outcome(&reply.text).unwrap().verdict,
+        ReviewVerdict::Approve
+    );
+
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let argv: Vec<String> = serde_json::from_value(records[0]["argv"].clone()).unwrap();
+    assert_eq!(argv.first().map(String::as_str), Some("acp"));
+    assert_eq!(records[0]["token_in_env"], false);
+    let canonical_work = polyclave_os::canonical_real_path(&work).unwrap();
+    let recorded_cwd = polyclave_os::canonical_real_path(std::path::Path::new(
+        records[0]["cwd"].as_str().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(recorded_cwd, canonical_work);
+    let canonical_home = polyclave_os::canonical_real_path(&isolated_home).unwrap();
+    assert_eq!(
+        records[0]["minimax_data_dir"].as_str(),
+        Some(canonical_home.to_string_lossy().as_ref())
+    );
+    let new_req = records
+        .iter()
+        .find(|r| r["method"] == "session/new")
+        .unwrap();
+    assert_eq!(new_req["params"]["mcpServers"], json!([]));
+    let model_req = records
+        .iter()
+        .find(|r| r["method"] == "session/set_model")
+        .unwrap();
+    assert_eq!(model_req["params"]["modelId"], "MiniMax-M4");
+    for id in [11, 12] {
+        let perm = records.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(perm["result"]["outcome"], json!({"outcome": "cancelled"}));
+    }
+
+    // A failing bridge turn never succeeds.
+    let fake_fail = dir.path().join("fake-mcode-fail");
+    std::fs::write(
+        &fake_fail,
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "rev-fail"}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32602, "message": "unknown model"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_fail, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fail_provider = OneShotCliModelProvider::from_vendor_with_executable(
+        Vendor::Mcode,
+        Some(&fake_fail),
+        &state,
+        &work,
+    )
+    .unwrap();
+    let (tx, _) = broadcast::channel(16);
+    assert!(fail_provider
+        .complete(
+            HubRequest {
+                model: "bad-model".into(),
+                reasoning_effort: None,
+                messages: vec![ChatMessage::text(Role::User, "review")],
+                tools: Vec::new(),
+            },
+            tx,
+        )
+        .await
+        .is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcode_one_shot_reviewer_times_out_and_reaps_process_group() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("worktree");
+    let pid_file = dir.path().join("stalled.pid");
+    let helper_pid_file = dir.path().join("helper.pid");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
+    let isolated_home = polyclave_adapters::prepare_hub_home(&state, Vendor::Mcode).unwrap();
+    std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
+
+    let fake_mcode = dir.path().join("fake-stalled-mcode");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, os, signal, subprocess, sys, threading\nPID_FILE = {pid_file:?}\nHELPER_PID_FILE = {helper_pid_file:?}\n"
+    ) + r#"signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "stalled-mcode-1"}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+    elif method == "session/prompt":
+        helper = subprocess.Popen(["sleep", "60"])
+        with open(HELPER_PID_FILE + ".tmp", "w") as f:
+            f.write(str(helper.pid))
+        os.replace(HELPER_PID_FILE + ".tmp", HELPER_PID_FILE)
+        with open(PID_FILE + ".tmp", "w") as f:
+            f.write(str(os.getpid()))
+        os.replace(PID_FILE + ".tmp", PID_FILE)
+        threading.Event().wait()
+"#;
+    std::fs::write(&fake_mcode, script).unwrap();
+    std::fs::set_permissions(&fake_mcode, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (tx, _) = broadcast::channel(16);
+    let started = std::time::Instant::now();
+    let timed_out = run_mcode_one_shot(AcpOneShotRequest {
+        agent: polyclave_adapters::acp::AcpAgent::Mcode,
+        executable: fake_mcode,
+        isolated_home,
+        workdir: work,
+        model: "default".into(),
+        reasoning_effort: None,
+        prompt: "review".into(),
+        events: tx,
+        timeout: Duration::from_millis(250),
+    })
+    .await;
+    assert!(matches!(timed_out, Err(Error::Transport)), "{timed_out:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    for path in [&pid_file, &helper_pid_file] {
+        let pid: u32 = std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "timed-out process {pid} must be reaped");
+    }
+}
+
+#[tokio::test]
+async fn resolve_council_participants_seats_builtin_mcode() {
+    let (dir, hub, _rx) = test_hub().await;
+    hub.store.builtin_profiles().unwrap();
+    let repo_cwd = dir.path().to_str().unwrap().to_owned();
+    hub.store
+        .write({
+            let repo_cwd = repo_cwd.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,vendor,created_at)
+                     VALUES('mgr-mcode','Manager MiniMax','manager',?1,'builtin-mcode','MiniMax-M4','mcode','now')",
+                    [repo_cwd],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let participants = hub.resolve_council_participants(&repo_cwd).unwrap();
+    assert!(
+        participants.iter().any(|p| p.vendor == Vendor::Mcode),
+        "builtin-mcode must be seated in resolve_council_participants"
+    );
+}

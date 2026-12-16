@@ -941,4 +941,65 @@ mod tests {
             .iter()
             .all(|p| p.vendor.is_none() && p.model.is_none()));
     }
+
+    #[tokio::test]
+    async fn mcode_can_hold_council_seat_and_remains_blind_until_resolved() {
+        let (_dir, store) = setup_store();
+        let p_codex = ScriptedProvider::new(vec![&valid_payload_json("Plan Codex", &["src/a.rs"])]);
+        let p_mcode = ScriptedProvider::new(vec![&valid_payload_json("Plan Mcode", &["src/b.rs"])]);
+
+        let council = start_council(
+            &store,
+            StartCouncilRequest {
+                review_mode: None,
+                council_id: None,
+                hub_session_id: Some("hub".into()),
+                ticket_id: None,
+                repo_cwd: "/tmp/repo".into(),
+                level: None,
+                preference: PlanningPreference::Balanced,
+                prompt: "Design feature M".into(),
+                participants: vec![
+                    CouncilParticipant {
+                        reasoning_effort: None,
+                        vendor: Vendor::Codex,
+                        model: "gpt-5.3-codex".into(),
+                        provider: p_codex.clone(),
+                    },
+                    CouncilParticipant {
+                        reasoning_effort: None,
+                        vendor: Vendor::Mcode,
+                        model: "MiniMax-M4".into(),
+                        provider: p_mcode.clone(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(council.status, CouncilStatus::AwaitingUser);
+        assert_eq!(council.proposals.len(), 2);
+        for prop in &council.proposals {
+            assert_eq!(prop.vendor, None);
+            assert_eq!(prop.model, None);
+        }
+
+        let mcode_label = council
+            .proposals
+            .iter()
+            .find(|p| p.payload.summary == "Plan Mcode")
+            .unwrap()
+            .label
+            .clone();
+        let decided =
+            resolve_council(&store, &council.id, &mcode_label, Some("pick mcode".into())).unwrap();
+        let revealed = decided
+            .proposals
+            .iter()
+            .find(|p| p.label == mcode_label)
+            .unwrap();
+        assert_eq!(revealed.vendor, Some(Vendor::Mcode));
+        assert_eq!(revealed.model.as_deref(), Some("MiniMax-M4"));
+    }
 }

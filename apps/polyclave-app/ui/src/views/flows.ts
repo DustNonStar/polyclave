@@ -74,7 +74,7 @@ export function dispatchWorker(api: Api, act: Actions, ticketId: string | null):
   const s = selectedSession();
   if (!s) { act.tell(t('flows.chooseAProjectHubFirst')); return; }
   let vendor: Vendor = 'codex';
-  const vendorSeg = segmented(t('flows.workerVendor'), ['codex', 'claude', 'agy', 'dsh'] as const, vendor, v => { vendor = v; }, { codex: vendorLabel('codex'), claude: vendorLabel('claude'), agy: vendorLabel('agy'), dsh: vendorLabel('dsh') });
+  const vendorSeg = segmented(t('flows.workerVendor'), ['codex', 'claude', 'agy', 'dsh', 'mcode'] as const, vendor, v => { vendor = v; }, { codex: vendorLabel('codex'), claude: vendorLabel('claude'), agy: vendorLabel('agy'), dsh: vendorLabel('dsh'), mcode: vendorLabel('mcode') });
   const [modelL, model] = textField(t('flows.model'), { placeholder: t('flows.vendorDefault'), hint: t('flows.leaveEmptyToUseTheVendorDefault'), mono: true });
   const [branchL, branch] = textField(t('flows.baseBranch'), { value: 'main', mono: true });
   const [instL, inst] = areaField(t('flows.instructions'), { rows: 6, placeholder: t('flows.describeTheChangeTheFilesInvolvedAnd') });
@@ -217,13 +217,13 @@ function showPrGateDialog(api: Api, act: Actions, run: RunDto, rerun?: PrGateDto
   model.addEventListener('input', () => { modelEdited = true; });
   const revSeg = segmented(
     t('flows.reviewerVendor'),
-    ['codex', 'claude', 'agy', 'dsh'] as const,
+    ['codex', 'claude', 'agy', 'dsh', 'mcode'] as const,
     reviewerVendor,
     v => {
       reviewerVendor = v;
       if (!modelEdited) model.value = v === 'claude' ? 'claude-sonnet-4-6' : 'default';
     },
-    { codex: vendorLabel('codex'), claude: vendorLabel('claude'), agy: vendorLabel('agy'), dsh: vendorLabel('dsh') },
+    { codex: vendorLabel('codex'), claude: vendorLabel('claude'), agy: vendorLabel('agy'), dsh: vendorLabel('dsh'), mcode: vendorLabel('mcode') },
   );
   const effortSeg = segmented(
     t('flows.reviewerReasoningEffort'),
