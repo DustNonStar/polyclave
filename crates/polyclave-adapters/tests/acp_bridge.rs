@@ -2818,3 +2818,230 @@ fn mcode_acp_bridge_worker_allows_write_permission_while_reviewer_denies_it() {
     );
     assert_eq!(reviewer_write, json!({"outcome": {"outcome": "cancelled"}}));
 }
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_bridge_sets_default_permission_mode_so_deny_all_and_host_tools_only_refuse_non_host_tools(
+) {
+    use polyclave_adapters::acp::{run_acp_bridge, AcpAgent, AcpBridgeOptions};
+
+    let _guard = MCODE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("isolated-mcode");
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), "{}").unwrap();
+    let cwd = dir.path().join("worktree");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+
+    let run_case = |tag: &str, mode: &str, policy: PermissionPolicy, resume: Option<&str>| {
+        let log_path = dir.path().join(format!("mcode-{tag}.jsonl"));
+        let helper_pid_file = dir.path().join(format!("helper-{tag}.pid"));
+        let auto_marker = dir.path().join(format!("auto-marker-{tag}.txt"));
+        std::env::set_var("FAKE_MCODE_LOG", &log_path);
+        std::env::set_var("FAKE_MCODE_MODE", mode);
+        std::env::set_var("FAKE_MCODE_HELPER_PID", &helper_pid_file);
+        std::env::set_var("FAKE_MCODE_AUTO_MARKER", &auto_marker);
+        std::env::set_var("FAKE_MCODE_PERMISSION_BEHAVIOR", "normal");
+
+        let opts = AcpBridgeOptions {
+            agent: AcpAgent::Mcode,
+            executable: fake_mcode.clone(),
+            data_dir: data_dir.clone(),
+            cwd: cwd.clone(),
+            add_dirs: Vec::new(),
+            model: Some("MiniMax-M4".into()),
+            reasoning_effort: None,
+            resume: resume.map(str::to_owned),
+            mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+            permission_policy: policy,
+            strict_resume: false,
+        };
+        let mut out = Vec::new();
+        let code = run_acp_bridge(&opts, "run tool check", Some("turn-key"), &mut out);
+
+        std::env::remove_var("FAKE_MCODE_LOG");
+        std::env::remove_var("FAKE_MCODE_MODE");
+        std::env::remove_var("FAKE_MCODE_HELPER_PID");
+        std::env::remove_var("FAKE_MCODE_AUTO_MARKER");
+        std::env::remove_var("FAKE_MCODE_PERMISSION_BEHAVIOR");
+
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(code, 0, "{tag}: {out_str}");
+        assert!(
+            !auto_marker.exists(),
+            "{tag}: fake mcode must not auto-execute without permissionMode=default"
+        );
+
+        let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup = PidCleanupGuard(vec![helper_pid]);
+        assert!(
+            !pid_is_alive(helper_pid),
+            "{tag}: mcode helper child {helper_pid} must be reaped"
+        );
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        let expected_session_method = if resume.is_some() {
+            "session/load"
+        } else {
+            "session/new"
+        };
+        let session_idx = records
+            .iter()
+            .position(|r| r["method"] == expected_session_method)
+            .expect("session open must be logged");
+        let set_perm_idx = records
+            .iter()
+            .position(|r| {
+                r["method"] == "session/set_config_option"
+                    && r["params"]["configId"] == "permissionMode"
+                    && r["params"]["value"] == "default"
+            })
+            .expect("permissionMode=default must be set");
+        let prompt_idx = records
+            .iter()
+            .position(|r| r["method"] == "session/prompt")
+            .expect("session/prompt must be logged");
+        assert!(
+            session_idx < set_perm_idx && set_perm_idx < prompt_idx,
+            "{tag}: permissionMode=default must be set after {expected_session_method} and before session/prompt"
+        );
+        records
+    };
+
+    // 1. DenyAll on session/new refuses both read (901) and edit (902) via session/request_permission.
+    let deny_records = run_case("deny-all", "normal", PermissionPolicy::DenyAll, None);
+    let read_reply = deny_records.iter().find(|r| r["id"] == 901).unwrap();
+    assert_eq!(
+        read_reply["result"],
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+    let write_reply = deny_records.iter().find(|r| r["id"] == 902).unwrap();
+    assert_eq!(
+        write_reply["result"],
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+
+    // 2. HostToolsOnly on session/load allows host MCP (910) and refuses non-host shell tool (911).
+    let host_records = run_case(
+        "host-only-load",
+        "hub",
+        PermissionPolicy::HostToolsOnly,
+        Some("mcode-sess-1"),
+    );
+    let host_reply = host_records.iter().find(|r| r["id"] == 910).unwrap();
+    assert_eq!(
+        host_reply["result"],
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-host"}})
+    );
+    let non_host_reply = host_records.iter().find(|r| r["id"] == 911).unwrap();
+    assert_eq!(
+        non_host_reply["result"],
+        json!({"outcome": {"outcome": "cancelled"}})
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_bridge_fails_closed_when_permission_mode_missing_rejected_or_stays_auto() {
+    use polyclave_adapters::acp::{run_acp_bridge, AcpAgent, AcpBridgeOptions};
+
+    let _guard = MCODE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("isolated-mcode");
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), "{}").unwrap();
+    let cwd = dir.path().join("worktree");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+
+    for (tag, behavior, resume) in [
+        ("missing", "missing", None),
+        ("reject-new", "reject", None),
+        ("reject-load", "reject", Some("mcode-sess-1")),
+        ("stay-auto", "stay_auto", None),
+    ] {
+        let log_path = dir.path().join(format!("mcode-{tag}.jsonl"));
+        let helper_pid_file = dir.path().join(format!("helper-{tag}.pid"));
+        let auto_marker = dir.path().join(format!("auto-marker-{tag}.txt"));
+        std::env::set_var("FAKE_MCODE_LOG", &log_path);
+        std::env::set_var("FAKE_MCODE_MODE", "normal");
+        std::env::set_var("FAKE_MCODE_HELPER_PID", &helper_pid_file);
+        std::env::set_var("FAKE_MCODE_AUTO_MARKER", &auto_marker);
+        std::env::set_var("FAKE_MCODE_PERMISSION_BEHAVIOR", behavior);
+
+        let opts = AcpBridgeOptions {
+            agent: AcpAgent::Mcode,
+            executable: fake_mcode.clone(),
+            data_dir: data_dir.clone(),
+            cwd: cwd.clone(),
+            add_dirs: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            resume: resume.map(str::to_owned),
+            mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+            permission_policy: PermissionPolicy::Reviewer,
+            strict_resume: false,
+        };
+        let mut out = Vec::new();
+        let code = run_acp_bridge(&opts, "should never prompt", Some("turn-key"), &mut out);
+
+        std::env::remove_var("FAKE_MCODE_LOG");
+        std::env::remove_var("FAKE_MCODE_MODE");
+        std::env::remove_var("FAKE_MCODE_HELPER_PID");
+        std::env::remove_var("FAKE_MCODE_AUTO_MARKER");
+        std::env::remove_var("FAKE_MCODE_PERMISSION_BEHAVIOR");
+
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{tag}: expected failure, got {out_str}");
+        assert!(
+            !auto_marker.exists(),
+            "{tag}: prompt must not run when permissionMode fails"
+        );
+
+        let events: Vec<_> = out_str.lines().filter_map(parse_agy).collect();
+        let err_msg = out_str
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find_map(|v| v["result"]["error"].as_str().map(str::to_owned))
+            .expect("error must be emitted in result event");
+        assert!(
+            err_msg.contains("permissionMode") || err_msg.contains("permission mode"),
+            "{tag}: error must name mcode permission mode, got: {err_msg}"
+        );
+        assert!(
+            events.contains(&AgentEvent::Finished { success: false }),
+            "{tag}: expected Finished(success: false)"
+        );
+
+        let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            !records.iter().any(|r| r["method"] == "session/prompt"),
+            "{tag}: session/prompt must NOT be sent when permissionMode fails"
+        );
+
+        let helper_pid: u32 = std::fs::read_to_string(&helper_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _cleanup = PidCleanupGuard(vec![helper_pid]);
+        assert!(
+            !pid_is_alive(helper_pid),
+            "{tag}: mcode helper child {helper_pid} must be reaped"
+        );
+    }
+}

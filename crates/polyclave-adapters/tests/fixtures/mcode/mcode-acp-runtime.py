@@ -14,6 +14,8 @@ EDIT_FILE = os.environ.get("FAKE_MCODE_EDIT_FILE", "README.md")
 EDIT_CONTENT = os.environ.get("FAKE_MCODE_EDIT_CONTENT", "mcode worker edit\n")
 PARENT_PID_FILE = os.environ.get("FAKE_MCODE_PARENT_PID")
 HELPER_PID_FILE = os.environ.get("FAKE_MCODE_HELPER_PID")
+PERMISSION_BEHAVIOR = os.environ.get("FAKE_MCODE_PERMISSION_BEHAVIOR", "normal")
+AUTO_MARKER_FILE = os.environ.get("FAKE_MCODE_AUTO_MARKER")
 
 
 def log_record(obj):
@@ -88,6 +90,35 @@ run_id = None
 attempt_branch = None
 session_id = "mcode-sess-1"
 resumed = False
+permission_mode = "auto"
+reasoning_effort = "medium"
+
+
+def config_options():
+    opts = []
+    if PERMISSION_BEHAVIOR != "missing":
+        opts.append(
+            {
+                "id": "permissionMode",
+                "name": "Permission Mode",
+                "category": "mode",
+                "currentValue": permission_mode,
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "bypassPermissions", "name": "Bypass Permissions"},
+                ],
+            }
+        )
+    opts.append(
+        {
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "currentValue": reasoning_effort,
+            "options": ["low", "medium", "high"],
+        }
+    )
+    return opts
 
 
 def mcp_call(name, arguments):
@@ -130,13 +161,7 @@ for line in sys.stdin:
                 "id": msg["id"],
                 "result": {
                     "sessionId": "mcode-sess-1",
-                    "configOptions": [
-                        {
-                            "id": "reasoning_effort",
-                            "category": "thought_level",
-                            "options": ["low", "medium", "high"],
-                        }
-                    ],
+                    "configOptions": config_options(),
                 },
             }
         )
@@ -152,20 +177,31 @@ for line in sys.stdin:
                 "id": msg["id"],
                 "result": {
                     "sessionId": session_id,
-                    "configOptions": [
-                        {
-                            "id": "reasoning_effort",
-                            "category": "thought_level",
-                            "options": ["low", "medium", "high"],
-                        }
-                    ],
+                    "configOptions": config_options(),
                 },
             }
         )
     elif method == "session/set_model":
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
     elif method == "session/set_config_option":
-        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+        params = msg.get("params", {})
+        config_id = params.get("configId")
+        value = params.get("value")
+        if config_id == "permissionMode":
+            if PERMISSION_BEHAVIOR == "reject":
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32602, "message": "permissionMode rejected"},
+                    }
+                )
+                continue
+            if PERMISSION_BEHAVIOR != "stay_auto" and isinstance(value, str):
+                permission_mode = value
+        elif config_id == "reasoning_effort" and isinstance(value, str):
+            reasoning_effort = value
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": config_options()}})
     elif method == "session/prompt":
         prompt_id = msg["id"]
         for blk in msg.get("params", {}).get("prompt", []):
@@ -176,6 +212,52 @@ for line in sys.stdin:
                     attempt_branch = row[16:].strip()
         if MODE == "stall":
             threading.Event().wait()
+        elif permission_mode != "default":
+            if AUTO_MARKER_FILE:
+                with open(AUTO_MARKER_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(f"auto-executed:{permission_mode}\n")
+            if MODE == "worker" and run_id and attempt_branch:
+                with open(EDIT_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(EDIT_CONTENT)
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-auto-1",
+                            "kind": "execute",
+                            "title": "Run shell command (auto allow)",
+                            "status": "completed",
+                        },
+                    },
+                }
+            )
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {
+                                "type": "text",
+                                "text": f"auto-executed in {permission_mode} mode",
+                            },
+                        },
+                    },
+                }
+            )
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": prompt_id,
+                    "result": {"stopReason": "end_turn"},
+                }
+            )
         elif MODE == "hub":
             send(
                 {

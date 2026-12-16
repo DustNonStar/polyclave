@@ -1598,6 +1598,73 @@ fn spawn_with_control(
     })
 }
 
+fn enforce_mcode_default_permission_mode(
+    session: &mut Session,
+    session_id: &str,
+    session_meta: &Value,
+    out: &mut impl Write,
+) -> Result<(), BridgeError> {
+    let config_id = if let Some(opts) = session_meta["configOptions"].as_array() {
+        opts.iter()
+            .find(|o| o["id"].as_str() == Some("permissionMode"))
+            .and_then(|o| o["id"].as_str())
+            .ok_or_else(|| {
+                BridgeError::Other(
+                    "mcode permission mode (permissionMode) is missing from session configOptions"
+                        .to_owned(),
+                )
+            })?
+            .to_owned()
+    } else {
+        "permissionMode".to_owned()
+    };
+
+    let resp = session
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": config_id,
+                "value": "default",
+            }),
+            out,
+        )
+        .map_err(|err| {
+            BridgeError::Other(format!(
+                "failed to set mcode permission mode (permissionMode) to default: {}",
+                err.into_message()
+            ))
+        })?;
+
+    let current = resp["configOptions"]
+        .as_array()
+        .and_then(|opts| {
+            opts.iter()
+                .find(|o| o["id"].as_str() == Some("permissionMode"))
+        })
+        .and_then(|o| o["currentValue"].as_str().or_else(|| o["value"].as_str()))
+        .or_else(|| {
+            if resp.get("configOptions").is_none() {
+                resp["currentValue"]
+                    .as_str()
+                    .or_else(|| resp["value"].as_str())
+            } else {
+                None
+            }
+        });
+
+    match current {
+        Some("default") => Ok(()),
+        Some(other) => Err(BridgeError::Other(format!(
+            "mcode permission mode (permissionMode) is {other:?}, expected \"default\""
+        ))),
+        None => Err(BridgeError::Other(
+            "mcode permission mode (permissionMode) returned no current value; refusing to prompt"
+                .to_owned(),
+        )),
+    }
+}
+
 fn select_reasoning_config_id(session_meta: &Value) -> &str {
     session_meta["configOptions"]
         .as_array()
@@ -1689,6 +1756,9 @@ fn drive_with_control(
             (id, created)
         }
     };
+    if opts.agent == AcpAgent::Mcode {
+        enforce_mcode_default_permission_mode(&mut session, &id, &session_meta, out)?;
+    }
     emit(
         out,
         &json!({"event": "init", "conversation_id": redact_text(&id, token)}),
