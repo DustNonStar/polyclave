@@ -127,3 +127,7 @@ main fast-forwarded to 15bf7a1. CI at 15bf7a1 (check run 49796633275): macOS suc
 
 After agy-legacy-login, the windows-ci review Run r0876f2c7 still failed in 2 s: three turns, each exit 1. Reproduced through `agy_acp_worker` with the real Seatbelt profile, agy 1.5.32 and the real state dir. The bridge printed `session/new: Authentication required`. With the same command, the pre-merge build (8b5ff9e) reached `init`. The integration added a `~/.gemini` read deny with exceptions only for the listed login files. agy's unified login also needs `~/.gemini/antigravity-unified-session` and `~/.gemini/antigravity-cli/antigravity-oauth-token-unified`. When both were allowed in the generated profile, agy reached `init`; allowing only the token did not. This was the open "agy unified-login" follow-up.
 Fix: add both to agy's `credential_entries`, so they are linked into the agy homes, allowed by literal in agy's own profile, and denied to every other vendor. Test `agy_reads_its_unified_login_and_other_vendors_do_not` (real sandbox-exec: agy reads both but not its conversation history; codex reads none) fails without the fix. Host: fmt, clippy -D warnings, workspace tests clean; the same real launch reached `init`.
+
+### Merge review verdict — agy-unified-login (merge reviewer, 2026-12-16): MERGED
+
+main fast-forwarded to 14b204c. CI at 14b204c (check run 49802280434): macOS success, privacy-scan success, Windows failure with only the same 12 test-code compile errors (windows-ci, review pending).
