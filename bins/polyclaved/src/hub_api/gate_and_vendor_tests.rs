@@ -12,6 +12,14 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn local_gate_merge_closes_settled_ticket() {
     let (dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
     let (run_id, _, head_sha) = setup_git_run_fixture(dir.path(), &hub);
     let snapshot_run_id = run_id.clone();
     hub.store.write(move |db| {
@@ -60,6 +68,14 @@ async fn local_gate_merge_closes_settled_ticket() {
 #[tokio::test]
 async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
     let (dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
     let (run_id, base_sha, head_sha) = setup_git_run_fixture(dir.path(), &hub);
     let snapshot_run_id = run_id.clone();
     hub.store
@@ -2550,11 +2566,13 @@ async fn job_branch_gate_hub_recovers_awaiting_checks_on_restart() {
     hub.store
         .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Reviewing)
         .unwrap();
+    let plan = polyclave_hub::pr_gate::review_plan(&repo, &gate.base_sha, &gate.head_sha).unwrap();
+    let proof = polyclave_hub::pr_gate::coverage(&plan, &gate.base_sha, &gate.head_sha).unwrap();
     hub.store
         .record_pr_review(
             &gate.id,
             polyclave_store::NewPrReview {
-                coverage: None,
+                coverage: Some(proof),
                 reviewer_vendor: Vendor::Claude,
                 reviewer_model: "claude-sonnet-4-6".into(),
                 reviewed_sha: c2_sha.clone(),

@@ -3042,6 +3042,76 @@ fn select_for_risk(
     Ok(selected)
 }
 
+/// A request may opt into stronger review, but cannot undo an admitted
+/// gate's mode or weaken the current host requirement. Blind modes retain
+/// *all* configured seats; the milestone mode also requires a second pass.
+pub fn checked_review_mode(
+    kind: PrGateKind,
+    active: ReviewMode,
+    snapshot: Option<ReviewMode>,
+    requested: Option<ReviewMode>,
+) -> std::result::Result<ReviewMode, &'static str> {
+    let mode = requested.or(snapshot).unwrap_or(active);
+    if kind == PrGateKind::JobBranch && mode == ReviewMode::Off {
+        return Err("job-branch gates require a reviewer");
+    }
+    if snapshot.is_some_and(|frozen| frozen != mode) {
+        return Err("review policy: cannot replace a gate's frozen review mode");
+    }
+    let permitted = match active {
+        ReviewMode::Off => true,
+        ReviewMode::DailyHeterogeneous => mode != ReviewMode::Off,
+        ReviewMode::TokenSaverBlind => matches!(
+            mode,
+            ReviewMode::TokenSaverBlind | ReviewMode::MilestoneCrossReview
+        ),
+        ReviewMode::MilestoneCrossReview => mode == ReviewMode::MilestoneCrossReview,
+    };
+    if !permitted {
+        return Err("review policy: requested mode would lower the host requirement");
+    }
+    Ok(mode)
+}
+
+fn enforce_review_policy(
+    store: &Store,
+    req: &RunPrGateRequest,
+    gate: Option<&PrGateDto>,
+) -> Result<ReviewMode> {
+    let policy = store.get_review_policy().map_err(map_store_err)?;
+    let mode = checked_review_mode(
+        req.kind,
+        policy.mode,
+        gate.and_then(|g| g.review_mode),
+        Some(req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous)),
+    )
+    .map_err(|reason| Error::Refused(reason.to_owned()))?;
+    // A caller-supplied list must not discard a mandatory seat, even if
+    // the mode name stays the same. Consume duplicates only once. Recovery
+    // at AwaitingChecks verifies existing receipts without launching seats.
+    if matches!(
+        policy.mode,
+        ReviewMode::TokenSaverBlind | ReviewMode::MilestoneCrossReview
+    ) && !gate.is_some_and(|g| g.status == PrGateStatus::AwaitingChecks)
+    {
+        let mut available: Vec<_> = req.reviewers.iter().collect();
+        for seat in policy.blind_seats {
+            let model = normalize_reviewer_model(seat.model.as_deref().unwrap_or_default());
+            let Some(index) = available.iter().position(|r| {
+                r.vendor == seat.vendor
+                    && normalize_reviewer_model(&r.model) == model
+                    && r.reasoning_effort == seat.reasoning_effort
+            }) else {
+                return Err(Error::Refused(
+                    "review policy: missing a configured blind reviewer".into(),
+                ));
+            };
+            available.swap_remove(index);
+        }
+    }
+    Ok(mode)
+}
+
 /// Admits a PR gate synchronously: checks global pause, heterogeneous reviewer
 /// selection, non-empty diff range, and creates the `pending` PR gate row
 /// (enforcing I1: at most one active/armed gate per Run).
@@ -3053,7 +3123,11 @@ pub fn admit_pr_gate(
     {
         return Err(Error::Policy);
     }
-    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    if req.kind == PrGateKind::JobBranch && req.review_mode == Some(ReviewMode::Off) {
+        return Err(Error::Policy);
+    }
+    // Re-read here, after async request preparation, before creating a row.
+    let mode = enforce_review_policy(store, req, None)?;
     let selected_reviewers = select_reviewers_for_gate(store, req)?;
 
     // The reviewed range must exist: a Run whose verified head is its own base
@@ -3169,6 +3243,7 @@ pub async fn recover_and_resume_job_branch_gate(
     {
         return Ok(gate);
     }
+    enforce_review_policy(&deps.store, &req, Some(&gate))?;
     let selected_reviewers = if gate.status == PrGateStatus::AwaitingChecks {
         Vec::new()
     } else {
@@ -3190,6 +3265,15 @@ pub async fn execute_admitted_pr_gate(
     req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
+    if req.kind != gate.kind
+        || gate
+            .review_mode
+            .is_some_and(|m| m != req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous))
+    {
+        return Err(Error::Refused(
+            "review policy: gate snapshot mismatch".into(),
+        ));
+    }
     match gate.kind {
         PrGateKind::PerRun => execute_per_run_pr_gate(deps, gate, req, selected_reviewers).await,
         PrGateKind::JobBranch => execute_job_branch_gate(deps, gate, req, selected_reviewers).await,

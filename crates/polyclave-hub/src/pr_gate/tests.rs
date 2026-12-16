@@ -1318,6 +1318,12 @@ async fn arming_deps(fix: &GitFixture, scm: Arc<RacingScm>) -> PrGateDeps {
     }
 }
 
+fn authorize_review_off(fix: &GitFixture, scm_policy: ScmPolicy) {
+    fix.store
+        .set_review_policy(ReviewMode::Off, vec![], 2, scm_policy)
+        .unwrap();
+}
+
 #[tokio::test]
 async fn off_approval_only_merges_when_immediately_mergeable() {
     for state in ["BLOCKED", "BEHIND", "CLEAN"] {
@@ -1327,6 +1333,7 @@ async fn off_approval_only_merges_when_immediately_mergeable() {
         *scm.state.merge_status.lock().unwrap() = Some(state.into());
         let deps = arming_deps(&fix, scm.clone()).await;
         let mut request = range_request(&fix, &fix.good_head_sha, "feat/off-approval");
+        authorize_review_off(&fix, request.scm_policy);
         request.review_mode = Some(ReviewMode::Off);
         let gate = run_pr_gate(&deps, request).await.unwrap();
         assert_eq!(
@@ -1362,6 +1369,7 @@ async fn off_approval_merge_state_error_preserves_kind_without_writes() {
     scm.state.fail_merge_status.store(true, Ordering::SeqCst);
     let deps = arming_deps(&fix, scm.clone()).await;
     let mut request = range_request(&fix, &fix.good_head_sha, "feat/off-error");
+    authorize_review_off(&fix, request.scm_policy);
     request.review_mode = Some(ReviewMode::Off);
     let gate = run_pr_gate(&deps, request).await.unwrap();
     let error = approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
@@ -1389,6 +1397,7 @@ async fn off_blocked_can_be_approved_after_becoming_clean() {
     *scm.state.merge_status.lock().unwrap() = Some("BLOCKED".into());
     let deps = arming_deps(&fix, scm.clone()).await;
     let mut request = range_request(&fix, &fix.good_head_sha, "feat/off-retry");
+    authorize_review_off(&fix, request.scm_policy);
     request.review_mode = Some(ReviewMode::Off);
     let gate = run_pr_gate(&deps, request).await.unwrap();
     let before: i64 = fix
@@ -1428,6 +1437,7 @@ async fn off_unknown_merge_state_keeps_gate_waiting() {
     *scm.state.merge_status.lock().unwrap() = None;
     let deps = arming_deps(&fix, scm.clone()).await;
     let mut request = range_request(&fix, &fix.good_head_sha, "feat/off-unknown");
+    authorize_review_off(&fix, request.scm_policy);
     request.review_mode = Some(ReviewMode::Off);
     let gate = run_pr_gate(&deps, request).await.unwrap();
     match approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
@@ -2816,6 +2826,7 @@ async fn excluded_only_ranges_require_human_review_unless_off() {
             reasoning_effort: None,
         });
         if off {
+            authorize_review_off(&fix, request.scm_policy);
             request.review_mode = Some(ReviewMode::Off);
         }
         let gate = run_pr_gate(&deps, request).await.unwrap();
@@ -3137,6 +3148,7 @@ async fn merged_github_gate_reapproval_is_idempotent() {
             let mut req = range_request(&fix, &head, "polyclave/parity");
             req.scm_policy = policy;
             if off {
+                authorize_review_off(&fix, req.scm_policy);
                 req.review_mode = Some(ReviewMode::Off);
             }
             let scm = RacingScm::new(EnableAnswer::Armed);
@@ -3284,6 +3296,7 @@ async fn single_account_blocked_review_decision_explains_both_approval_paths() {
             let mut req = range_request(&fix, &head, "polyclave/decision");
             req.scm_policy = ScmPolicy::SingleAccount;
             if off {
+                authorize_review_off(&fix, req.scm_policy);
                 req.review_mode = Some(ReviewMode::Off);
             }
             let scm = RacingScm::new(EnableAnswer::Armed);
@@ -3487,6 +3500,7 @@ async fn local_gate_review_off_awaits_approval_without_scm_even_when_paused() {
     let head = extend_good_head(&fix, "src/local.txt", "local change");
     let mut req = range_request(&fix, &head, "polyclave/local");
     req.scm_policy = ScmPolicy::LocalOnly;
+    authorize_review_off(&fix, req.scm_policy);
     req.review_mode = Some(ReviewMode::Off);
     let scm = RacingScm::new(EnableAnswer::Armed);
     let deps = arming_deps(&fix, scm.clone()).await;
@@ -3752,6 +3766,7 @@ async fn review_off_pushes_even_when_range_exceeds_chunk_limit() {
         check_runner: None,
     };
     let mut request = range_request(&fix, &head, "feat/off-big");
+    authorize_review_off(&fix, request.scm_policy);
     request.review_mode = Some(ReviewMode::Off);
     let gate = run_pr_gate(&deps, request).await.unwrap();
     assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
@@ -4914,6 +4929,7 @@ async fn review_mode_off_skips_reviewers_and_awaits_human_approval_without_auto_
         check_runner: None,
     };
     let mut request = range_request(&fix, &fix.good_head_sha, "feat/review-off");
+    authorize_review_off(&fix, request.scm_policy);
     request.review_mode = Some(ReviewMode::Off);
     request.reviewers.clear();
     let gate = run_pr_gate(&deps, request).await.unwrap();
