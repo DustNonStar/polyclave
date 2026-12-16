@@ -18,10 +18,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub const DAEMON_SHUTDOWN: &str = "Daemon is shutting down";
 
 /// Default maximum number of local Runs (`pending` or `running`) allowed at once.
 pub const DEFAULT_LOCAL_RUN_CAP: u32 = 3;
@@ -115,6 +120,7 @@ pub struct RunManager {
     pub git: Arc<MirrorManager>,
     cache_dir: PathBuf,
     gate: Arc<Mutex<()>>,
+    closing: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -457,6 +463,21 @@ impl RunManager {
             git,
             cache_dir,
             gate: Arc::new(Mutex::new(())),
+            closing: Arc::default(),
+        }
+    }
+
+    /// A one-way fence shared by REST, Mesh, the Hub and gate revisions. It
+    /// must not queue behind a repository operation holding the admission gate.
+    pub fn close_admission(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn ensure_accepting(&self) -> Result<()> {
+        if self.closing.load(Ordering::Acquire) {
+            Err(Error::Refused(DAEMON_SHUTDOWN.into()))
+        } else {
+            Ok(())
         }
     }
 
@@ -652,6 +673,7 @@ impl RunManager {
         require_staging_scope: bool,
     ) -> Result<(RunDto, bool)> {
         let _gate = self.gate.lock().map_err(|_| Error::Closed)?;
+        self.ensure_accepting()?;
         if request.request_id.trim().is_empty()
             || request.request_id.len() > 256
             || request.instructions.trim().is_empty()
@@ -746,7 +768,10 @@ impl RunManager {
         // admission, dispatch or verification.
         let origin = self.git.origin_snapshot(&repo);
         let effort = request.reasoning_effort;
+        // Git preparation may have outlived the daemon's admission window.
+        let manager = self.clone();
         let (run, created) = self.store.write(move |db|{
+            manager.ensure_accepting()?;
             let stamp=now(db)?;
             let ticket=if let Some(ticket)=request.ticket_id {
                 let owner:Option<String>=db.query_row("SELECT hub_session_id FROM tickets WHERE id=?1",[&ticket],|r|r.get(0)).optional()?;

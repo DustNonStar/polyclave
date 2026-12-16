@@ -165,8 +165,7 @@ async fn serve(state: PathBuf) -> io::Result<()> {
     hub.start_mesh_heartbeat().await;
     hub.start_evolution_scheduler().await;
     let stop_hub = hub.clone();
-    let stop = Arc::new(tokio::sync::Notify::new());
-    let route_stop = stop.clone();
+    let route_stop = hub.clone();
     let result = serve_startup_tail(
         api,
         &state,
@@ -182,11 +181,11 @@ async fn serve(state: PathBuf) -> io::Result<()> {
                 },
                 auth.clone(),
             )
-            .merge(daemon::router(auth, route_stop))
+            .merge(daemon::router(auth, move || route_stop.begin_shutdown()))
         },
         async move { observer_hub.try_start_scm_observer_from_keychain().await },
         async move {
-            tokio::select! { _ = shutdown_signal() => {}, _ = stop.notified() => {} }
+            tokio::select! { _ = shutdown_signal() => {}, _ = stop_hub.shutdown_requested() => {} }
             stop_hub.close().await;
         },
     )
