@@ -1773,6 +1773,65 @@ impl Store {
         })
     }
 
+    /// Commit the observed target commit, not the possibly different PR head.
+    /// A late receipt cannot settle another revision or replace a previous fact.
+    pub fn record_remote_merge(&self, gate: &PrGateDto, merged_sha: &str) -> Result<PrGateDto> {
+        ensure(
+            !merged_sha.is_empty() && gate.pr_number.is_some(),
+            "missing remote merge proof",
+        )?;
+        let (gate, sha) = (gate.clone(), merged_sha.to_owned());
+        self.write(move |db| {
+            let changed = db.execute(
+                "UPDATE pr_gates SET status='merged',merged_sha=?1,status_detail=NULL,
+                     auto_merge_armed=0,remote_intent=NULL
+                 WHERE id=?2 AND head_sha=?3 AND repo_slug=?4 AND pr_number=?5
+                    AND base_branch IS ?6 AND status=?7 AND status NOT IN ('merged','failed')
+                    AND scm_policy IS ?8 AND scm_policy IS NOT 'local_only'
+                    AND merger_login IS ?9 AND merged_sha IS NULL",
+                params![
+                    sha,
+                    gate.id,
+                    gate.head_sha,
+                    gate.repo_slug,
+                    gate.pr_number,
+                    gate.base_branch,
+                    enum_value(gate.status)?,
+                    gate.scm_policy.map(enum_value).transpose()?,
+                    gate.merger_login
+                ],
+            )?;
+            if changed != 1 {
+                return Err(Error::ConflictError);
+            }
+            publish_pr_gate(db, &gate.id)
+        })
+    }
+
+    /// PerRun local delivery ends at the result ref. Keep the terminal gate
+    /// status for compatibility, but never attest a merge into the target.
+    pub fn record_local_result_publication(
+        &self,
+        gate_id: &str,
+        expected_head: &str,
+    ) -> Result<PrGateDto> {
+        let (id, head) = (gate_id.to_owned(), expected_head.to_owned());
+        self.write(move |db| {
+            let changed = db.execute(
+                "UPDATE pr_gates SET status='merged',approved_at=?3,
+                    status_detail='Published polyclave/' || run_id || ' at ' || head_sha || '; not integrated into the target branch'
+                 WHERE id=?1 AND head_sha=?2 AND status='awaiting_human_approval'
+                    AND kind='per_run' AND scm_policy='local_only' AND pr_number IS NULL
+                    AND merged_sha IS NULL AND auto_merge_armed=0",
+                params![id, head, now(db)?],
+            )?;
+            if changed != 1 {
+                return Err(Error::ConflictError);
+            }
+            publish_pr_gate(db, &id)
+        })
+    }
+
     /// Records human approval and local fast-forward merge result on a `local_only`
     /// job-branch gate. Idempotent when already `Merged` at the same `expected_head_sha`.
     pub fn record_local_job_branch_merged(

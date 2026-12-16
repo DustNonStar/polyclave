@@ -338,6 +338,17 @@ impl ScmObserver {
                     self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
                     continue;
                 }
+                let Some(merged_sha) =
+                    crate::pr_gate::observed_merge_sha(&self.store, &gate, &pr_state)
+                else {
+                    crate::branch_cleanup::record_unconfirmed_github_merge(
+                        &self.store,
+                        &gate,
+                        "kept: PR merge target or commit not confirmed".into(),
+                    )
+                    .await;
+                    continue;
+                };
                 if gate.scm_policy == Some(ScmPolicy::DesignatedMerger)
                     && matches!(
                         gate.status,
@@ -386,7 +397,7 @@ impl ScmObserver {
                 }
                 let merged = self
                     .store
-                    .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+                    .record_remote_merge(&gate, merged_sha)
                     .map_err(map_store_err)?;
                 crate::pr_gate::close_settled_ticket(&self.store, &merged)?;
                 let designated_merger_matches = gate.scm_policy
@@ -785,11 +796,12 @@ mod tests {
             &'a self,
             _: &'a str,
             sha: &'a str,
-        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::MergeReceipt, ScmError>>
+        {
             Box::pin(async move {
                 assert_eq!(sha, self.state.head_sha);
                 self.merges.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(crate::scm::MergeReceipt::fixture(42))
             })
         }
         fn get_pr_state<'a>(
@@ -846,6 +858,8 @@ mod tests {
             };
             let scm = Arc::new(AutoScm {
                 state: PrState {
+                    base: Some(crate::scm::PrBase::fixture()),
+                    merge_commit_sha: None,
                     number: 42,
                     node_id: "node".into(),
                     state: "open".into(),
@@ -890,6 +904,8 @@ mod tests {
             .unwrap();
         let gate = store.pr_gate(&id).unwrap();
         let scm = ScriptedScm(PrState {
+            base: Some(crate::scm::PrBase::fixture()),
+            merge_commit_sha: None,
             number: 42,
             node_id: "node".into(),
             state: "open".into(),
@@ -945,6 +961,8 @@ mod tests {
         store.write({ let id = id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='single_account' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
         let scm = Arc::new(AutoScm {
             state: PrState {
+                base: Some(crate::scm::PrBase::fixture()),
+                merge_commit_sha: None,
                 number: 42,
                 node_id: "node".into(),
                 state: "open".into(),
@@ -1011,6 +1029,8 @@ mod tests {
         store.write({ let id = first.id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='local_only' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
         let scm = Arc::new(AutoScm {
             state: PrState {
+                base: Some(crate::scm::PrBase::fixture()),
+                merge_commit_sha: None,
                 number: 42,
                 node_id: "node".into(),
                 state: "open".into(),
@@ -1060,6 +1080,8 @@ mod tests {
             .unwrap();
         let gate = store.pr_gate(&id).unwrap();
         let scm = ScriptedScm(PrState {
+            base: Some(crate::scm::PrBase::fixture()),
+            merge_commit_sha: None,
             number: 42,
             node_id: "node".into(),
             state: "open".into(),
@@ -1151,7 +1173,8 @@ mod tests {
             &'a self,
             _: &'a str,
             _: &'a str,
-        ) -> crate::scm::BoxFuture<'a, std::result::Result<(), ScmError>> {
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::MergeReceipt, ScmError>>
+        {
             unreachable!()
         }
         fn get_pr_state<'a>(
@@ -1201,6 +1224,8 @@ mod tests {
             })
             .unwrap();
         let scm = ScriptedScm(PrState {
+            base: Some(crate::scm::PrBase::fixture()),
+            merge_commit_sha: Some("f".repeat(40)),
             number: 42,
             node_id: "node".into(),
             state: "closed".into(),
@@ -1226,6 +1251,8 @@ mod tests {
         let store = Store::open(dir.path().join("ledger")).unwrap();
         let gate = create_gate(&store);
         let scm = ScriptedScm(PrState {
+            base: Some(crate::scm::PrBase::fixture()),
+            merge_commit_sha: Some("f".repeat(40)),
             number: 42,
             node_id: "node".into(),
             state: "closed".into(),
@@ -1376,6 +1403,8 @@ mod tests {
                         "number": 42,
                         "node_id": "PR_node_42",
                         "state": if merged { "closed" } else { "open" },
+                        "base": {"ref":"main","sha":"advanced","repo":{"full_name":"org/repo"}},
+                        "merge_commit_sha":"f".repeat(40),
                         "merged": merged,
                         "mergeable": true,
                         "mergeable_state": "clean",
@@ -1523,6 +1552,8 @@ mod tests {
                     Json(json!({
                         "number": 42, "node_id": "PR_node_42",
                         "state": if merged { "closed" } else { "open" },
+                        "base": {"ref":"main","sha":"advanced","repo":{"full_name":"org/repo"}},
+                        "merge_commit_sha":"f".repeat(40),
                         "merged": merged, "mergeable": true, "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
                         "head": { "sha": PAGED_SHA }, "auto_merge": null

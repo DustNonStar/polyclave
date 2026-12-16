@@ -192,7 +192,52 @@ pub struct SubmittedReview {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrBase {
+    pub repo_slug: String,
+    pub branch: String,
+    pub sha: String,
+}
+
+#[cfg(test)]
+impl PrBase {
+    pub(crate) fn fixture() -> Self {
+        Self {
+            repo_slug: "org/repo".into(),
+            branch: "main".into(),
+            sha: "advanced".into(),
+        }
+    }
+}
+
+/// A positive merge response, already bound to the requested node and reviewed head.
+/// The target commit can differ from that head (notably after a squash).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MergeReceipt {
+    pub number: u64,
+    pub repo_slug: String,
+    pub base_branch: String,
+    pub merged_sha: String,
+}
+
+#[cfg(test)]
+impl MergeReceipt {
+    pub(crate) fn fixture(number: u64) -> Self {
+        Self {
+            number,
+            repo_slug: "org/repo".into(),
+            base_branch: "main".into(),
+            merged_sha: "f".repeat(40),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PrState {
+    #[serde(default)]
+    pub base: Option<PrBase>,
+    /// GitHub may also return a test merge SHA on an open PR; never use this alone.
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
     pub number: u64,
     pub node_id: String,
     pub state: String,
@@ -340,18 +385,19 @@ pub trait ScmClient: Send + Sync {
     fn disable_auto_merge<'a>(&'a self, pr_node_id: &'a str)
         -> BoxFuture<'a, Result<(), ScmError>>;
 
+    /// Return a receipt only on positive proof for this PR node at this head.
     fn merge_pull_request<'a>(
         &'a self,
         pr_node_id: &'a str,
         expected_head_oid: &'a str,
-    ) -> BoxFuture<'a, Result<(), ScmError>>;
+    ) -> BoxFuture<'a, Result<MergeReceipt, ScmError>>;
 
     fn merge_single_account<'a>(
         &'a self,
         _repo_slug: &'a str,
         pr_node_id: &'a str,
         expected_head_oid: &'a str,
-    ) -> BoxFuture<'a, Result<(), ScmError>> {
+    ) -> BoxFuture<'a, Result<MergeReceipt, ScmError>> {
         self.merge_pull_request(pr_node_id, expected_head_oid)
     }
 
@@ -652,6 +698,62 @@ impl GitHubScmClient {
             }
         }
         Ok(parsed.data.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// A successful envelope (even with no GraphQL errors) is not a receipt.
+    /// Pin the response to the same PR node and reviewed revision as the input.
+    async fn merge_pinned(
+        &self,
+        id: &str,
+        head: &str,
+        method: &str,
+    ) -> Result<MergeReceipt, ScmError> {
+        const OP: &str = "merge_pull_request";
+        let invalid = || ScmError::InvalidResponse { op: OP };
+        if id.trim().is_empty() || head.trim().is_empty() {
+            return Err(invalid());
+        }
+        let data = self.graphql(
+            r#"mutation MergePullRequest($pullRequestId: ID!, $expectedHeadOid: GitObjectID!, $mergeMethod: PullRequestMergeMethod!) {
+                mergePullRequest(input: {
+                    pullRequestId: $pullRequestId,
+                    expectedHeadOid: $expectedHeadOid,
+                    mergeMethod: $mergeMethod
+                }) {
+                    pullRequest {
+                        id number headRefOid merged baseRefName
+                        repository { nameWithOwner }
+                        mergeCommit { oid }
+                    }
+                }
+            }"#,
+            serde_json::json!({"pullRequestId": id, "expectedHeadOid": head, "mergeMethod": method}),
+            OP,
+        ).await?;
+        let pr = &data["mergePullRequest"]["pullRequest"];
+        if pr["id"].as_str() != Some(id) || pr["headRefOid"].as_str() != Some(head) {
+            return Err(invalid());
+        }
+        match pr["merged"].as_bool() {
+            Some(true) => Ok(MergeReceipt {
+                number: pr["number"].as_u64().ok_or_else(invalid)?,
+                repo_slug: pr["repository"]["nameWithOwner"]
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .into(),
+                base_branch: pr["baseRefName"].as_str().ok_or_else(invalid)?.into(),
+                merged_sha: pr["mergeCommit"]["oid"]
+                    .as_str()
+                    .filter(|s| crate::pr_gate::is_full_oid(s))
+                    .ok_or_else(invalid)?
+                    .into(),
+            }),
+            Some(false) => Err(ScmError::GraphQl {
+                op: OP,
+                message: "GitHub reported that the requested PR was not merged".into(),
+            }),
+            None => Err(invalid()),
+        }
     }
 
     fn sanitize_error_body(&self, bytes: &[u8]) -> String {
@@ -1526,34 +1628,8 @@ impl ScmClient for GitHubScmClient {
         &'a self,
         pr_node_id: &'a str,
         expected_head_oid: &'a str,
-    ) -> BoxFuture<'a, Result<(), ScmError>> {
-        Box::pin(async move {
-            const MUTATION: &str = r#"
-                mutation MergePullRequest($pullRequestId: ID!, $expectedHeadOid: GitObjectID!, $mergeMethod: PullRequestMergeMethod!) {
-                    mergePullRequest(input: {
-                        pullRequestId: $pullRequestId,
-                        expectedHeadOid: $expectedHeadOid,
-                        mergeMethod: $mergeMethod
-                    }) {
-                        pullRequest {
-                            id
-                            merged
-                        }
-                    }
-                }
-            "#;
-            self.graphql(
-                MUTATION,
-                serde_json::json!({
-                    "pullRequestId": pr_node_id,
-                    "expectedHeadOid": expected_head_oid,
-                    "mergeMethod": "SQUASH",
-                }),
-                "merge_pull_request",
-            )
-            .await?;
-            Ok(())
-        })
+    ) -> BoxFuture<'a, Result<MergeReceipt, ScmError>> {
+        Box::pin(self.merge_pinned(pr_node_id, expected_head_oid, "SQUASH"))
     }
 
     fn merge_single_account<'a>(
@@ -1561,7 +1637,7 @@ impl ScmClient for GitHubScmClient {
         repo_slug: &'a str,
         pr_node_id: &'a str,
         expected_head_oid: &'a str,
-    ) -> BoxFuture<'a, Result<(), ScmError>> {
+    ) -> BoxFuture<'a, Result<MergeReceipt, ScmError>> {
         Box::pin(async move {
             let (owner, repo) = parse_repo_slug(repo_slug)?;
             let info: GitHubRepo = self
@@ -1586,8 +1662,8 @@ impl ScmClient for GitHubScmClient {
                     message: "the repository allows no merge method; enable squash, merge or rebase merges".into(),
                 });
             };
-            self.graphql("mutation MergePullRequest($pullRequestId: ID!, $expectedHeadOid: GitObjectID!, $mergeMethod: PullRequestMergeMethod!) { mergePullRequest(input: { pullRequestId: $pullRequestId, expectedHeadOid: $expectedHeadOid, mergeMethod: $mergeMethod }) { pullRequest { id merged } } }", serde_json::json!({"pullRequestId": pr_node_id, "expectedHeadOid": expected_head_oid, "mergeMethod": method}), "merge_pull_request").await?;
-            Ok(())
+            self.merge_pinned(pr_node_id, expected_head_oid, method)
+                .await
         })
     }
 
@@ -1652,6 +1728,14 @@ impl ScmClient for GitHubScmClient {
                 )
                 .await?;
             Ok(PrState {
+                base: pr.base.and_then(|base| {
+                    base.repo.map(|repo| PrBase {
+                        repo_slug: repo.full_name,
+                        branch: base.r#ref,
+                        sha: base.sha,
+                    })
+                }),
+                merge_commit_sha: pr.merge_commit_sha,
                 number: pr.number,
                 node_id: pr.node_id,
                 state: pr.state,
@@ -1970,7 +2054,21 @@ struct CreatePullPayload<'a> {
 }
 
 #[derive(Deserialize)]
+struct GitHubPullBase {
+    r#ref: String,
+    sha: String,
+    repo: Option<GitHubPullRepo>,
+}
+
+#[derive(Deserialize)]
+struct GitHubPullRepo {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
 struct GitHubPull {
+    base: Option<GitHubPullBase>,
+    merge_commit_sha: Option<String>,
     number: u64,
     node_id: String,
     state: String,
@@ -2467,6 +2565,17 @@ mod tests {
                             );
                         }
                         let query = body["query"].as_str().unwrap_or_default().to_owned();
+                        if query.contains("mergePullRequest(") {
+                            let vars = &body["variables"];
+                            guard.auto_merge_calls.push(("merge".into(), vars.clone()));
+                            return (StatusCode::OK, Json(serde_json::json!({"data":{
+                                "mergePullRequest":{"pullRequest":{
+                                    "id":vars["pullRequestId"],"headRefOid":vars["expectedHeadOid"],"merged":true,
+                                    "number":1,"baseRefName":"main","repository":{"nameWithOwner":"owner/repo"},
+                                    "mergeCommit":{"oid":"f".repeat(40)}
+                                }}
+                            }})));
+                        }
                         let op_name = if query.contains("enablePullRequestAutoMerge") {
                             for pr in &mut guard.prs {
                                 if pr["node_id"] == body["variables"]["pullRequestId"] {

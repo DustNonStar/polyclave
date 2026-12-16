@@ -2425,6 +2425,8 @@ mod tests {
         ) -> BoxFuture<'a, Result<PrState, ScmError>> {
             Box::pin(async {
                 Ok(PrState {
+                    base: Some(crate::scm::PrBase::fixture()),
+                    merge_commit_sha: Some("f".repeat(40)),
                     number: 7,
                     node_id: "PR_7".into(),
                     state: if self.merged.load(Ordering::SeqCst) {
@@ -2462,17 +2464,17 @@ mod tests {
             &'a self,
             pr_node_id: &'a str,
             _expected_head_oid: &'a str,
-        ) -> BoxFuture<'a, Result<(), ScmError>> {
+        ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
             self.merge_calls.lock().unwrap().push(pr_node_id.to_owned());
             self.merged.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(crate::scm::MergeReceipt::fixture(7)) })
         }
         fn merge_single_account<'a>(
             &'a self,
             _repo_slug: &'a str,
             pr_node_id: &'a str,
             _expected_head_oid: &'a str,
-        ) -> BoxFuture<'a, Result<(), ScmError>> {
+        ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
             if self
                 .merge_calls
                 .lock()
@@ -2490,7 +2492,7 @@ mod tests {
             }
             self.merge_calls.lock().unwrap().push(pr_node_id.to_owned());
             self.merged.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(crate::scm::MergeReceipt::fixture(7)) })
         }
     }
 
@@ -2770,6 +2772,8 @@ mod tests {
                 let head = self.0.get(&pr_number).cloned().unwrap();
                 Box::pin(async move {
                     Ok(PrState {
+                        base: Some(crate::scm::PrBase::fixture()),
+                        merge_commit_sha: Some("f".repeat(40)),
                         number: pr_number,
                         node_id: format!("PR_{pr_number}"),
                         state: "closed".into(),
@@ -2803,7 +2807,7 @@ mod tests {
                 &'a self,
                 _: &'a str,
                 _: &'a str,
-            ) -> BoxFuture<'a, Result<(), ScmError>> {
+            ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
                 unreachable!()
             }
             fn merge_single_account<'a>(
@@ -2811,7 +2815,7 @@ mod tests {
                 _: &'a str,
                 _: &'a str,
                 _: &'a str,
-            ) -> BoxFuture<'a, Result<(), ScmError>> {
+            ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
                 unreachable!()
             }
         }

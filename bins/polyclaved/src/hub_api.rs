@@ -1210,7 +1210,7 @@ impl ScmClient for LocalOnlyScm {
         &'a self,
         _pr_node_id: &'a str,
         _expected_head_oid: &'a str,
-    ) -> BoxFuture<'a, Result<(), ScmError>> {
+    ) -> BoxFuture<'a, Result<polyclave_hub::scm::MergeReceipt, ScmError>> {
         Box::pin(async { Err(ScmError::EmptyToken("bot")) })
     }
     fn get_pr_state<'a>(
@@ -1891,7 +1891,7 @@ impl Hub {
     }
 
     /// Records a person's approval of exactly `expected_sha` and only then arms
-    /// auto-merge for that same SHA, or merges locally for `local_only` gates.
+    /// auto-merge for that same SHA. Local gates publish a result ref or integrate a job branch.
     pub async fn approve_pr_gate(
         &self,
         gate_id: &str,
@@ -1974,22 +1974,22 @@ impl Hub {
                         })
                 })
                 .await?;
-                let merged = self
+                let published = self
                     .store
-                    .set_pr_gate_status(gate_id, PrGateStatus::Merged)
+                    .record_local_result_publication(gate_id, expected_sha)
                     .map_err(|_| Error::Store)?;
-                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
+                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &published)?;
                 if let Some(hub) = hub_session_id.as_deref() {
                     let _ = self.store.hub_enqueue_external(
                         hub,
                         &format!("pr_gate:{gate_id}:local_approved"),
                         &format!(
                             "PR gate {gate_id} approved locally: branch polyclave/{} now points at {}; it is ready to merge by hand",
-                            merged.run_id, merged.head_sha
+                            published.run_id, published.head_sha
                         ),
                     );
                 }
-                Ok(merged)
+                Ok(published)
             }
             PrGateKind::JobBranch => {
                 if gate.review_mode == Some(ReviewMode::Off) {

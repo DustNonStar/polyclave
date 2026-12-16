@@ -2429,13 +2429,18 @@ impl ScmClient for MockScmClient {
         &'a self,
         pr_node_id: &'a str,
         expected_head_oid: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+    ) -> BoxFuture<'a, std::result::Result<polyclave_hub::scm::MergeReceipt, ScmError>> {
         let state = self.state.clone();
         let node = pr_node_id.to_owned();
         let sha = expected_head_oid.to_owned();
         Box::pin(async move {
             state.merged_nodes.lock().unwrap().push((node, sha));
-            Ok(())
+            Ok(polyclave_hub::scm::MergeReceipt {
+                number: 42,
+                repo_slug: "org/repo".into(),
+                base_branch: "main".into(),
+                merged_sha: "f".repeat(40),
+            })
         })
     }
 
@@ -2450,6 +2455,8 @@ impl ScmClient for MockScmClient {
                 notify.notify_waiters();
             }
             Ok(PrState {
+                base: None,
+                merge_commit_sha: None,
                 number: pr_number,
                 node_id: format!("PR_node_{pr_number}"),
                 state: "open".into(),

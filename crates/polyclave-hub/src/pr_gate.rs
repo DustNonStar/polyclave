@@ -2294,7 +2294,7 @@ impl GitMirrorPusher {
     }
 }
 
-fn is_full_oid(sha: &str) -> bool {
+pub(crate) fn is_full_oid(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -2714,9 +2714,13 @@ pub fn close_settled_ticket(store: &Store, gate: &PrGateDto) -> Result<()> {
         .is_some()
     {
         let owner = gate_owner(store, &gate.run_id);
-        let reason = gate
-            .pr_number
-            .map_or_else(|| "gate merged".to_owned(), |n| format!("PR #{n} merged"));
+        let reason = match (gate.scm_policy, gate.kind, gate.pr_number) {
+            (Some(ScmPolicy::LocalOnly), PrGateKind::PerRun, _) => {
+                "result branch published; target integration not recorded".to_owned()
+            }
+            (_, _, Some(n)) => format!("PR #{n} merged"),
+            _ => "gate merged".to_owned(),
+        };
         enqueue_hub_notice(
             store,
             owner.as_deref(),
@@ -5849,6 +5853,45 @@ pub fn is_immediately_mergeable(merge_state_status: Option<&str>) -> bool {
     })
 }
 
+/// A terminal observation must still name the reviewed destination. Its
+/// branch tip is expected to advance, so it is not compared with base_sha.
+fn terminal_target(store: &Store, gate: &PrGateDto, number: u64, repo: &str, branch: &str) -> bool {
+    if number == 0
+        || gate.pr_number.map(u64::from) != Some(number)
+        || gate.scm_policy == Some(ScmPolicy::LocalOnly)
+        || !repo.eq_ignore_ascii_case(&gate.repo_slug)
+        || branch.is_empty()
+    {
+        return false;
+    }
+    match (&gate.base_branch, gate.kind) {
+        (Some(target), _) => branch == target,
+        // Older per-run gates carry the destination on their run.
+        (None, PrGateKind::PerRun) => store
+            .run_cleanup_info(&gate.run_id)
+            .is_ok_and(|run| run.is_some_and(|r| r.base_branch == branch)),
+        _ => false,
+    }
+}
+
+pub(crate) fn observed_merge_sha<'a>(
+    store: &Store,
+    gate: &PrGateDto,
+    state: &'a crate::scm::PrState,
+) -> Option<&'a str> {
+    let target = state.base.as_ref()?;
+    if !state.merged
+        || state.state != "closed"
+        || state.node_id.trim().is_empty()
+        || state.head_sha != gate.head_sha
+        || target.sha.is_empty()
+        || !terminal_target(store, gate, state.number, &target.repo_slug, &target.branch)
+    {
+        return None;
+    }
+    state.merge_commit_sha.as_deref().filter(|s| is_full_oid(s))
+}
+
 async fn merge_immediately(
     deps: &MergeDeps<'_>,
     guard: tokio::sync::OwnedMutexGuard<()>,
@@ -5857,10 +5900,17 @@ async fn merge_immediately(
     pr_node_id: String,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
-    if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+    let number = gate.pr_number.ok_or(Error::Policy)?;
+    if matches!(
+        gate.scm_policy,
+        Some(ScmPolicy::DesignatedMerger | ScmPolicy::LocalOnly)
+    ) || expected_head_sha != gate.head_sha
+        || number == 0
+        || pr_node_id.trim().is_empty()
+    {
         return Err(Error::Policy);
     }
-    match if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
+    let response = if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
         deps.scm
             .merge_single_account(&gate.repo_slug, &pr_node_id, &expected_head_sha)
             .await
@@ -5868,11 +5918,41 @@ async fn merge_immediately(
         deps.scm
             .merge_pull_request(&pr_node_id, &expected_head_sha)
             .await
-    } {
-        Ok(()) => {
+    };
+    let proof = response.and_then(|receipt| {
+        if terminal_target(
+            deps.store,
+            &gate,
+            receipt.number,
+            &receipt.repo_slug,
+            &receipt.base_branch,
+        ) && is_full_oid(&receipt.merged_sha)
+        {
+            Ok(receipt.merged_sha)
+        } else {
+            Err(ScmError::InvalidResponse {
+                op: "merge_pull_request",
+            })
+        }
+    });
+    // A lost or malformed reply is not permission to issue another mutation.
+    // One exact read can recover the proof; an explicit rejection does not need one.
+    let proof = match proof {
+        Err(err) if !remote_answer_is_definite(&err) => deps
+            .scm
+            .get_pr_state(&gate.repo_slug, u64::from(number))
+            .await
+            .ok()
+            .filter(|state| state.node_id == pr_node_id)
+            .and_then(|state| observed_merge_sha(deps.store, &gate, &state).map(str::to_owned))
+            .ok_or(err),
+        other => other,
+    };
+    match proof {
+        Ok(merged_sha) => {
             let merged = deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+                .record_remote_merge(&gate, &merged_sha)
                 .map_err(map_store_err)?;
             close_settled_ticket(deps.store, &merged)?;
             let cleanup_store = deps.store.clone();
@@ -5887,38 +5967,34 @@ async fn merge_immediately(
             drop(guard);
             Ok(merged)
         }
-        Err(err) if remote_answer_is_definite(&err) => {
-            crate::branch_cleanup::record_unconfirmed_github_merge(
-                deps.store,
-                &gate,
-                "kept: PR not merged".into(),
-            )
-            .await;
-            let _ = deps
-                .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
-            drop(guard);
-            Err(map_scm_err(err))
-        }
         Err(err) => {
+            let definite = remote_answer_is_definite(&err);
+            let detail = if definite {
+                "PR not merged"
+            } else {
+                "PR merge not confirmed"
+            };
             crate::branch_cleanup::record_unconfirmed_github_merge(
                 deps.store,
                 &gate,
-                "kept: PR merge not confirmed".into(),
+                format!("kept: {detail}"),
             )
             .await;
-            let _ = deps
-                .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
-            enqueue_hub_notice(
-                deps.store,
-                hub_session_id,
-                &format!("pr_gate:{}:merge_unknown", gate.id),
-                &format!(
-                    "merge for PR {:?} on {} could not be confirmed: {err}",
-                    gate.pr_number, gate.repo_slug
-                ),
-            );
+            deps.store
+                .await_human_approval_with_detail(&gate.id, &expected_head_sha, Some(detail))
+                .map_err(map_store_err)?;
+            if !definite {
+                enqueue_hub_notice(
+                    deps.store,
+                    hub_session_id,
+                    &format!("pr_gate:{}:merge_unknown", gate.id),
+                    &format!(
+                        "merge for PR #{number} on {} could not be confirmed ({})",
+                        gate.repo_slug,
+                        scm_error_kind(&err)
+                    ),
+                );
+            }
             drop(guard);
             Err(map_scm_err(err))
         }
