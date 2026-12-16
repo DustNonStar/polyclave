@@ -52,6 +52,7 @@ impl Hub {
         name: &str,
         mut args: Value,
     ) -> HubResult<Value> {
+        self.lifecycle.shutdown.check()?;
         if !tool_list(caller.role == "hub")
             .iter()
             .any(|t| t["name"] == name)
@@ -137,7 +138,11 @@ impl Hub {
                     })
                 })
                 .await?;
-                let council = run_start_council(&self.store, req).await?;
+                let council = tokio::select! {
+                    biased;
+                    _ = self.shutdown_requested() => return Err(Error::Cancelled),
+                    result = run_start_council(&self.store, req) => result?,
+                };
                 serde_json::to_value(council).map_err(|_| Error::Store)
             }
             "run_pr_gate" => {
@@ -326,6 +331,7 @@ impl Hub {
                 })
                 .await?;
                 let client = polyclave_mesh::MeshClient::new().map_err(|_| Error::Transport)?;
+                self.lifecycle.shutdown.check()?;
                 let sent = client.dispatch(&endpoint, &req).await;
                 if !worker_run {
                     return sent.map_err(|_| Error::Policy);

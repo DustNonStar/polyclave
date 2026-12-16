@@ -18,7 +18,6 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Notify;
 
 #[derive(Serialize, Deserialize)]
 struct Metadata {
@@ -54,16 +53,18 @@ async fn health() -> Json<Value> {
     Json(json!({"pid": std::process::id()}))
 }
 async fn shutdown(
-    State(stop): State<Arc<Notify>>,
+    State(stop): State<Arc<dyn Fn() + Send + Sync>>,
     device: Option<Extension<auth::AuthenticatedDeviceId>>,
 ) -> (StatusCode, Json<Value>) {
     if device.is_some() {
         return (StatusCode::FORBIDDEN, Json(json!({"error":"forbidden"})));
     }
-    stop.notify_one();
+    // Fence admission before acknowledging the owner, not on a later poll.
+    stop();
     (StatusCode::OK, Json(json!({"ok":true})))
 }
-pub(crate) fn router(auth: auth::LocalAuth, stop: Arc<Notify>) -> Router {
+pub(crate) fn router(auth: auth::LocalAuth, stop: impl Fn() + Send + Sync + 'static) -> Router {
+    let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(stop);
     Router::new()
         .route("/api/health", get(health))
         .route("/api/shutdown", post(shutdown))
@@ -289,7 +290,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = polyclave_store::Store::open(dir.path().join("db.sqlite")).unwrap();
         let (_, token) = store.issue_local_cli_device_token("test").unwrap();
-        let stop = Arc::new(Notify::new());
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let signal = stop.clone();
         let app = Router::new()
             .nest(
                 "/api",
@@ -297,7 +299,7 @@ mod tests {
             )
             .merge(router(
                 auth::LocalAuth::with_store("local-test".into(), 4310, Some(store)),
-                stop.clone(),
+                move || signal.notify_one(),
             ));
         let response = app
             .oneshot(

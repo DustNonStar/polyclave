@@ -1394,9 +1394,11 @@ async fn start_council(State(hub): State<Hub>, Json(body): Json<StartCouncilBody
         })
     })
     .await?;
-    let council = run_start_council(&hub.store, req)
-        .await
-        .map_err(map_hub_err)?;
+    let council = tokio::select! {
+        biased;
+        _ = hub.shutdown_requested() => return Err(crate::routes::shutdown_error()),
+        result = run_start_council(&hub.store, req) => result.map_err(map_hub_err)?,
+    };
     Ok(Json(json!(council)))
 }
 
@@ -1703,7 +1705,10 @@ async fn run_pr_gate(
     let gate = hub
         .start_pr_gate_with_resume_async(resume_gate_id.as_deref(), deps, req)
         .await
-        .map_err(map_hub_err)?;
+        .map_err(|err| match err {
+            Error::Cancelled if hub.is_closed() => crate::routes::shutdown_error(),
+            other => map_hub_err(other),
+        })?;
     Ok(Json(json!(gate)))
 }
 

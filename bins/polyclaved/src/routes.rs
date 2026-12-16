@@ -61,6 +61,10 @@ pub fn router(app: App, auth: LocalAuth) -> Router {
     };
     let api = api
         .layer(middleware::map_response_with_state(store, storage_status))
+        .layer(middleware::from_fn_with_state(
+            mesh_hub.clone(),
+            during_shutdown,
+        ))
         .layer(middleware::from_fn_with_state(auth, auth::require))
         .merge(public_api);
     let directory = resolve_ui_dir();
@@ -91,6 +95,30 @@ fn with_static_ui(root: Router, directory: Option<PathBuf>) -> Router {
             message,
         )
     })
+}
+
+// Auth runs first. Keep status reads and explicit cancellation available
+// while the daemon drains; do not queue any more mutating client work.
+async fn during_shutdown(
+    State(hub): State<Option<crate::hub_api::Hub>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if hub.as_ref().is_some_and(crate::hub_api::Hub::is_closed)
+        && !request.method().is_safe()
+        && !request.uri().path().ends_with("/cancel")
+    {
+        return shutdown_error().into_response();
+    }
+    next.run(request).await
+}
+
+pub(crate) fn shutdown_error() -> HttpError {
+    HttpError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "daemon_shutdown",
+        polyclave_core::runs::DAEMON_SHUTDOWN,
+    )
 }
 
 fn static_ui_service(
@@ -221,6 +249,9 @@ impl From<Error> for HttpError {
                 "local_concurrency_limit",
                 err.to_string(),
             ),
+            Error::Refused(detail) if detail == polyclave_core::runs::DAEMON_SHUTDOWN => {
+                shutdown_error()
+            }
             Error::Refused(detail) => HttpError(StatusCode::CONFLICT, "conflict", detail),
             Error::BusyError => HttpError(StatusCode::CONFLICT, "busy", "The run is busy"),
             Error::BudgetExceededError => HttpError(
@@ -353,6 +384,17 @@ async fn runs_wait(State(app): State<App>, Query(query): Query<RunsWaitQuery>) -
             .ok_or_else(invalid)?,
         None => 15,
     };
+    let Some(hub) = app.hub.clone() else {
+        return wait_for_runs(app, ids, timeout).await;
+    };
+    tokio::select! {
+        biased;
+        _ = hub.shutdown_requested() => Err(shutdown_error()),
+        result = wait_for_runs(app, ids, timeout) => result,
+    }
+}
+
+async fn wait_for_runs(app: App, ids: Vec<String>, timeout: u64) -> Reply {
     let mut changes = app.stream.subscribe();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
     let mut ticks = tokio::time::interval_at(
@@ -389,8 +431,10 @@ async fn runs_wait(State(app): State<App>, Query(query): Query<RunsWaitQuery>) -
             _ = tokio::time::sleep_until(deadline) => {},
             _ = ticks.tick() => {},
             res = changes.recv(), if stream_open => {
-                if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
-                    stream_open = false;
+                match res {
+                    Ok((_, crate::hub_api::StreamEvent::Shutdown)) => return Err(shutdown_error()),
+                    Err(broadcast::error::RecvError::Closed) => stream_open = false,
+                    _ => {}
                 }
             },
         }
@@ -705,6 +749,11 @@ async fn events(
             )?),
         };
     let mut streaming = app.stream.subscribe();
+    // Subscribe first so a concurrent stop either fails this check or
+    // reaches this receiver. A late connection cannot miss both.
+    if app.hub.as_ref().is_some_and(crate::hub_api::Hub::is_closed) {
+        return Err(shutdown_error());
+    }
     let changes = app.store.clone();
     let guard = if let Some(Extension(device)) = device {
         let store = app.store.clone();

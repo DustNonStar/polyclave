@@ -331,6 +331,29 @@ impl TurnRunner {
         self
     }
 
+    /// Snapshot the registry, not Run statuses: an in-flight revision may
+    /// still be preparing. No new registration can pass the fence after this
+    /// lock is taken. Reuse normal cancellation, including MCP revocation.
+    pub fn cancel_for_shutdown(&self) -> Result<()> {
+        self.runs.close_admission();
+        let ids: Vec<_> = self
+            .active
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            // A Worker may already have settled between the snapshot and Stop.
+            if let Err(err) = self.cancel(&id) {
+                if !matches!(err, Error::ConflictError) {
+                    eprintln!("Worker cancellation requires recovery: {id}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn cancel(&self, id: &str) -> Result<()> {
         let jobs = self.active.lock().map_err(|_| Error::Closed)?;
         let cancel = jobs.get(id).ok_or(Error::ConflictError)?;
@@ -365,6 +388,7 @@ impl TurnRunner {
     /// tracking must see the reservation throughout that work.
     fn reserve(&self, id: &str) -> Result<Arc<Slot>> {
         let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
+        self.runs.ensure_accepting()?;
         if jobs.contains_key(id) {
             return Err(Error::BusyError);
         }
@@ -506,7 +530,10 @@ impl TurnRunner {
                     let verdict = self.runs.verdict(&work, writer, Some(turn))?;
                     let retryable =
                         verdict.detail.as_deref() == Some(crate::classify::RETRYABLE_DETAIL);
-                    if retryable && work.attempt.corrections < 2 && !cancel.load(Ordering::Acquire)
+                    if retryable
+                        && work.attempt.corrections < 2
+                        && !cancel.load(Ordering::Acquire)
+                        && self.runs.ensure_accepting().is_ok()
                     {
                         let id = work.attempt.id;
                         let exit = outcome.code;
@@ -637,7 +664,7 @@ impl TurnRunner {
         prompt: String,
         cancel: &AtomicBool,
     ) -> Exit {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || self.runs.ensure_accepting().is_err() {
             return Exit::cancelled();
         }
         let command = match self.command(work, turn, token) {
@@ -716,7 +743,7 @@ impl TurnRunner {
             wrapper.kill_and_wait();
             return Exit::error("could not authorize supervisor");
         }
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || self.runs.ensure_accepting().is_err() {
             let _ = wrapper.cancel();
             if wrapper.wait().is_err() {
                 wrapper.kill_and_wait();
