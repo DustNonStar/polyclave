@@ -4,6 +4,7 @@ mod agy;
 mod claude;
 mod codex;
 mod dsh;
+mod managed_login;
 mod mcode;
 pub mod mcp;
 pub mod minimax;
@@ -126,6 +127,10 @@ pub enum Error {
     PrivateHome,
     #[error("Claude session recovery incomplete: verify the previous Attempt and its private transcript")]
     ResumeIncomplete,
+    #[error("isolated login changed or is unverified; preserve it and relink the account before automatic use")]
+    LoginNeedsRelink,
+    #[error("configured login source unavailable; retry when its directory is readable")]
+    LoginUnavailable,
     #[error("worker setup failed")]
     Io(#[from] std::io::Error),
 }
@@ -406,22 +411,18 @@ fn prepare_home_under_with_migration(
     root.verify()?;
     group.verify()?;
     home.verify()?;
+    if source_dir == Some(isolated.as_path()) {
+        // An explicitly selected native isolated login is not an import.
+        return Ok(isolated);
+    }
+    managed_login::sync(
+        state_dir,
+        &isolated,
+        &format!("{bucket}-{vendor_name}"),
+        source_dir,
+        entries,
+    )?;
     if let Some(src_root) = source_dir {
-        if canonical_real_path(src_root).ok().as_deref() == Some(isolated.as_path()) {
-            return Ok(isolated);
-        }
-        for name in entries {
-            let src_entry = src_root.join(name);
-            let dst_entry = isolated.join(name);
-            // A nested credential (`agy`'s `antigravity-cli/antigravity-oauth-token`)
-            // needs its private parent inside the isolated home before it is linked.
-            if src_entry.exists() {
-                if let Some(parent) = dst_entry.parent().filter(|p| *p != isolated.as_path()) {
-                    Dir::ensure(parent)?;
-                }
-            }
-            sync_isolated_entry(&src_entry, &dst_entry)?;
-        }
         if vendor != Vendor::Mcode {
             sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
         }

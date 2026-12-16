@@ -94,6 +94,21 @@ impl Dir {
         Ok(file)
     }
 
+    /// Move between two checked directories for publication or quarantine.
+    /// A conflicting name is never removed, even on the recovery path.
+    pub fn move_new(&self, name: &OsStr, into: &Self, dest: &OsStr) -> io::Result<()> {
+        leaf(name)?;
+        leaf(dest)?;
+        if !self.private || !into.private {
+            return Err(unsafe_entry());
+        }
+        self.verify()?;
+        into.verify()?;
+        self.handle.publish(name, &into.handle, dest)?;
+        self.verify()?;
+        into.verify()
+    }
+
     /// Create privately and publish only a complete file. Never replace the
     /// destination, including if another writer got there during the copy.
     pub fn write_new(
@@ -120,7 +135,7 @@ impl Dir {
         };
         if let Err(e) = result
             .and_then(|_| check_temp())
-            .and_then(|_| self.handle.publish(temp, name))
+            .and_then(|_| self.handle.publish(temp, &self.handle, name))
         {
             // Never remove a replacement, even while unwinding a failed write.
             if check_temp().is_ok() {

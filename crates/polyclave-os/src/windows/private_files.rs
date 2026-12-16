@@ -76,12 +76,12 @@ impl Handle {
         })
         .map(File::from)
     }
-    pub fn publish(&self, temp: &OsStr, name: &OsStr) -> io::Result<()> {
+    pub fn publish(&self, temp: &OsStr, into: &Self, name: &OsStr) -> io::Result<()> {
         // MoveFileW fails if the destination already exists.
         ok(unsafe {
             MoveFileW(
                 w(self.path.join(temp).as_os_str()).as_ptr(),
-                w(self.path.join(name).as_os_str()).as_ptr(),
+                w(into.path.join(name).as_os_str()).as_ptr(),
             )
         })
     }

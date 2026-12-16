@@ -1,0 +1,369 @@
+//! Provenance belongs to the host, not to the writable vendor home. Missing
+//! evidence stops automatic use; a regular file is never assumed to be ours.
+use super::{private_copy, Error};
+use polyclave_os::private_fs::{file_identity, Dir};
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Record {
+    configured: PathBuf,
+    source: PathBuf,
+    source_root: String,
+    source_parent: String,
+    destination_parent: String,
+    version: Version,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Version {
+    identity: String,
+    digest: Option<String>,
+}
+
+fn temporary() -> String {
+    format!("{}.tmp", Uuid::new_v4())
+}
+
+fn exists(path: &Path) -> Result<bool, Error> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn lock(registry: &Dir, key: &str) -> Result<File, Error> {
+    let name = format!("{key}.lock");
+    let file = match registry.read(name.as_ref(), true) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match registry.write_new(name.as_ref(), temporary().as_ref(), |_| Ok(())) {
+                Ok(()) => (),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+            registry.read(name.as_ref(), true)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    file.lock()?;
+    Ok(file)
+}
+
+fn read_record(registry: &Dir, key: &OsStr) -> Result<Option<Record>, Error> {
+    match registry.read(key, true) {
+        Ok(file) => serde_json::from_reader(file.take(64 * 1024))
+            .map(Some)
+            .map_err(|_| Error::LoginNeedsRelink),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn version(path: &Path, source: &Path, copy: bool) -> Result<Version, Error> {
+    if copy {
+        let dir = Dir::private(path.parent().ok_or(Error::Invalid)?)?;
+        let file = dir.read(path.file_name().ok_or(Error::Invalid)?, true)?;
+        return Ok(Version {
+            identity: file_identity(&file)?,
+            digest: Some(polyclave_store::private_copy_digest(&file)?),
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.symlink_metadata()?;
+        if !m.is_symlink()
+            || !polyclave_os::is_owned_by_current_user(&m)
+            || m.nlink() != 1
+            || fs::read_link(path)? != source
+        {
+            return Err(Error::LoginNeedsRelink);
+        }
+        Ok(Version {
+            identity: format!("{}:{}:{:?}", m.dev(), m.ino(), m.created().ok()),
+            digest: None,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let _ = source;
+        Err(Error::LoginNeedsRelink)
+    }
+}
+
+struct Ledger {
+    dir: Dir,
+    path: PathBuf,
+    copy: bool,
+}
+
+impl Ledger {
+    /// Withdraw from use without unlinking a path a worker could swap. Check
+    /// the actual moved object again before any deletion. A failed restore
+    /// leaves the original in the host-only directory, never overwrites a file.
+    fn withdraw(&self, parent: &Dir, dst: &Path, old: &Record) -> Result<String, Error> {
+        let name = dst.file_name().ok_or(Error::Invalid)?;
+        if parent.identity() != old.destination_parent
+            || version(dst, &old.source, self.copy).ok().as_ref() != Some(&old.version)
+        {
+            return Err(Error::LoginNeedsRelink);
+        }
+        let held = temporary();
+        parent.move_new(name, &self.dir, held.as_ref())?;
+        let moved = self.path.join(&held);
+        if version(&moved, &old.source, self.copy).ok().as_ref() != Some(&old.version) {
+            let _ = self.dir.move_new(held.as_ref(), parent, name);
+            return Err(Error::LoginNeedsRelink);
+        }
+        Ok(held)
+    }
+
+    // Local disassociation only. Removing a copy does not revoke any
+    // vendor-side grant. A vanished source root is not a logout signal.
+    fn revoke_local(&self, parent: &Dir, dst: &Path, key: &str, old: &Record) -> Result<(), Error> {
+        let held = self.withdraw(parent, dst, old)?;
+        fs::remove_file(self.path.join(key))?;
+        fs::remove_file(self.path.join(held))?;
+        Ok(())
+    }
+
+    fn sync_entry(
+        &self,
+        key: &str,
+        home: &Path,
+        source: Option<&Path>,
+        entry: &str,
+    ) -> Result<(), Error> {
+        let old = read_record(&self.dir, key.as_ref())?;
+        let dst = home.join(entry);
+        let name = dst.file_name().ok_or(Error::Invalid)?;
+        let parent_path = dst.parent().ok_or(Error::Invalid)?;
+        // Do not even open an unowned credential for reading.
+        if exists(&dst)? != old.is_some() {
+            return Err(Error::LoginNeedsRelink);
+        }
+        let prior_parent = if let Some(record) = &old {
+            let parent = Dir::private(parent_path)?;
+            if record.destination_parent != parent.identity()
+                || version(&dst, &record.source, self.copy).ok().as_ref() != Some(&record.version)
+            {
+                return Err(Error::LoginNeedsRelink);
+            }
+            Some(parent)
+        } else {
+            None
+        };
+        let Some(source) = source else {
+            return if old.is_none() {
+                Ok(())
+            } else {
+                Err(Error::LoginUnavailable)
+            };
+        };
+        let src = source.join(entry);
+        // A vanished source directory (including an agy login's nested
+        // parent) is not a positive observation that its file was removed.
+        let source_dirs = Dir::source(source).and_then(|root| {
+            let parent = Dir::source(src.parent().expect("credential has a parent"))?;
+            Ok((root, parent))
+        });
+        let (root, src_parent) = match source_dirs {
+            Ok(dirs) => dirs,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if let (Some(record), Some(parent)) = (&old, &prior_parent) {
+                    if record.configured == source {
+                        return Err(Error::LoginUnavailable);
+                    }
+                    // The configured location changed: detach only the
+                    // matching local copy, never the previous source.
+                    return self.revoke_local(parent, &dst, key, record);
+                }
+                return Ok(());
+            }
+            Err(_) => return Err(Error::LoginUnavailable),
+        };
+        if old.as_ref().is_some_and(|r| {
+            r.configured == source
+                && (r.source_root != root.identity() || r.source_parent != src_parent.identity())
+        }) {
+            return Err(Error::LoginNeedsRelink);
+        }
+        let file = match src_parent.read(name, false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                root.verify()?;
+                src_parent.verify()?;
+                if let (Some(record), Some(parent)) = (&old, &prior_parent) {
+                    self.revoke_local(parent, &dst, key, record)?;
+                }
+                return Ok(());
+            }
+            Err(_) => return Err(Error::LoginUnavailable),
+        };
+        let canonical = polyclave_os::canonical_real_path(source)?.join(entry);
+        if file_identity(&file)? != file_identity(&private_copy::open_source(&canonical)?)? {
+            return Err(Error::LoginUnavailable);
+        }
+        let digest = self
+            .copy
+            .then(|| polyclave_store::private_copy_digest(&file))
+            .transpose()?;
+        if old
+            .as_ref()
+            .is_some_and(|r| r.source == canonical && r.version.digest == digest)
+        {
+            root.verify()?;
+            return Ok(());
+        }
+
+        let parent = match prior_parent {
+            Some(parent) => parent,
+            None => Dir::ensure(parent_path)?,
+        };
+        let pending = temporary();
+        let staged = self.path.join(&pending);
+        if self.copy {
+            private_copy::copy_open(&src_parent, name, &self.dir, pending.as_ref())?;
+        } else {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&canonical, &staged)?;
+            #[cfg(windows)]
+            return Err(Error::LoginNeedsRelink);
+        }
+        let staged_version = version(&staged, &canonical, self.copy)?;
+        if staged_version.digest != digest
+            || file_identity(&file)? != file_identity(&private_copy::open_source(&src)?)?
+        {
+            return Err(Error::LoginUnavailable);
+        }
+        root.verify()?;
+        let record = Record {
+            configured: source.to_owned(),
+            source: canonical,
+            source_root: root.identity().to_owned(),
+            source_parent: src_parent.identity().to_owned(),
+            destination_parent: parent.identity().to_owned(),
+            version: staged_version,
+        };
+        let bytes = serde_json::to_vec(&record).map_err(|_| Error::LoginNeedsRelink)?;
+        let next = temporary();
+        self.dir
+            .write_new(next.as_ref(), temporary().as_ref(), |out| {
+                out.write_all(&bytes)
+            })?;
+        let held = old
+            .as_ref()
+            .map(|r| self.withdraw(&parent, &dst, r))
+            .transpose()?;
+        if let Err(e) = self.dir.move_new(pending.as_ref(), &parent, name) {
+            if let Some(held) = held {
+                let _ = self.dir.move_new(held.as_ref(), &parent, name);
+            }
+            return Err(e.into());
+        }
+        if version(&dst, &record.source, self.copy)? != record.version {
+            return Err(Error::LoginNeedsRelink);
+        }
+        self.dir.verify()?;
+        fs::rename(self.path.join(next), self.path.join(key))?;
+        if let Some(held) = held {
+            fs::remove_file(self.path.join(held))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn sync(
+    state: &Path,
+    home: &Path,
+    key: &str,
+    source: Option<&Path>,
+    entries: &[&str],
+) -> Result<(), Error> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let path = state.join("private-copies");
+    let ledger = Ledger {
+        dir: Dir::private(&path)?,
+        path,
+        copy: cfg!(windows),
+    };
+    let _lock = lock(&ledger.dir, key)?;
+    for entry in entries {
+        let slot = format!("{key}-{}.json", entry.replace('/', "_"));
+        ledger.sync_entry(&slot, home, source, entry)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exercise the Windows copy policy on Unix too, without changing the
+    // platform's production link policy or calling any vendor.
+    #[test]
+    fn copied_login_requires_identity_and_content_and_only_revokes_the_copy() {
+        for edit in ["unchanged", "edited", "replaced"] {
+            let state = tempfile::tempdir().unwrap();
+            let source = state.path().join("user");
+            let home = state.path().join("worker");
+            let path = state.path().join("registry");
+            let ledger = Ledger {
+                dir: Dir::ensure(&path).unwrap(),
+                path,
+                copy: true,
+            };
+            let parent = Dir::ensure(&home).unwrap();
+            fs::create_dir(&source).unwrap();
+            let src = source.join("login");
+            let dst = home.join("login");
+            let prepare = || ledger.sync_entry("slot", &home, Some(&source), "login");
+            fs::write(&src, b"fixture1").unwrap();
+            prepare().unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), b"fixture1");
+            fs::write(&src, b"fixture2").unwrap();
+            prepare().unwrap();
+            prepare().unwrap();
+            assert_eq!(fs::read(&dst).unwrap(), b"fixture2");
+            let record = read_record(&ledger.dir, "slot".as_ref()).unwrap().unwrap();
+            let data = fs::read_to_string(ledger.path.join("slot")).unwrap();
+            assert!(!data.contains("fixture1") && !data.contains("fixture2"));
+            match edit {
+                "edited" => fs::write(&dst, b"manually").unwrap(),
+                "replaced" => {
+                    fs::rename(&dst, home.join("saved")).unwrap();
+                    polyclave_os::write_private_file(&dst, b"fixture2").unwrap();
+                }
+                _ => (),
+            }
+            let result = ledger.revoke_local(&parent, &dst, "slot", &record);
+            if edit == "unchanged" {
+                result.unwrap();
+                assert!(!dst.exists());
+            } else {
+                assert!(result.is_err());
+                assert_eq!(
+                    fs::read(&dst).unwrap(),
+                    if edit == "edited" {
+                        b"manually"
+                    } else {
+                        b"fixture2"
+                    }
+                );
+                fs::remove_file(&src).unwrap();
+                assert!(prepare().is_err());
+                assert!(dst.exists());
+                continue;
+            }
+            assert_eq!(fs::read(src).unwrap(), b"fixture2");
+        }
+    }
+}

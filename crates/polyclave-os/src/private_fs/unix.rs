@@ -48,22 +48,35 @@ impl Handle {
     pub fn create(&self, name: &OsStr) -> io::Result<File> {
         self.at(name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
     }
-    pub fn publish(&self, temp: &OsStr, name: &OsStr) -> io::Result<()> {
+    pub fn publish(&self, temp: &OsStr, into: &Self, name: &OsStr) -> io::Result<()> {
         let fd = self.0.as_raw_fd();
+        let target = into.0.as_raw_fd();
         let (src, dst) = (c(temp)?, c(name)?);
         #[cfg(target_os = "macos")]
-        let rc =
-            unsafe { libc::renameatx_np(fd, src.as_ptr(), fd, dst.as_ptr(), libc::RENAME_EXCL) };
+        let rc = unsafe {
+            libc::renameatx_np(fd, src.as_ptr(), target, dst.as_ptr(), libc::RENAME_EXCL)
+        };
         #[cfg(target_os = "linux")]
-        let rc =
-            unsafe { libc::renameat2(fd, src.as_ptr(), fd, dst.as_ptr(), libc::RENAME_NOREPLACE) };
+        let rc = unsafe {
+            libc::renameat2(
+                fd,
+                src.as_ptr(),
+                target,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let rc = {
-            ok(unsafe { libc::linkat(fd, src.as_ptr(), fd, dst.as_ptr(), 0) })?;
+            ok(unsafe { libc::linkat(fd, src.as_ptr(), target, dst.as_ptr(), 0) })?;
             unsafe { libc::unlinkat(fd, src.as_ptr(), 0) }
         };
         ok(rc)?;
-        self.0.sync_all()
+        into.0.sync_all()?;
+        if fd != target {
+            self.0.sync_all()?;
+        }
+        Ok(())
     }
     pub fn unlink(&self, name: &OsStr) -> io::Result<()> {
         ok(unsafe { libc::unlinkat(self.0.as_raw_fd(), c(name)?.as_ptr(), 0) })
@@ -101,6 +114,7 @@ pub(super) fn check(file: &File, dir: bool, private: bool) -> io::Result<String>
         } else {
             !m.is_file() || m.nlink() != 1
         })
+        || m.mode() & 0o400 == 0
         || m.mode() & 0o022 != 0
         || (private && m.mode() & 0o777 != if dir { 0o700 } else { 0o600 })
     {

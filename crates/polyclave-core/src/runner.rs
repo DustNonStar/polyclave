@@ -608,7 +608,9 @@ impl TurnRunner {
             Err(
                 err @ (polyclave_adapters::Error::IsolationUnavailable(_)
                 | polyclave_adapters::Error::ResumeIncomplete
-                | polyclave_adapters::Error::PrivateHome),
+                | polyclave_adapters::Error::PrivateHome
+                | polyclave_adapters::Error::LoginNeedsRelink
+                | polyclave_adapters::Error::LoginUnavailable),
             ) => {
                 return Exit::error(err.to_string());
             }
