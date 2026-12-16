@@ -435,12 +435,96 @@ async fn run_mcode_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     run_acp_one_shot(req).await
 }
 
+/// Runs an agy or mcode council seat against a detached snapshot of `repo` at
+/// its current HEAD instead of the live checkout.
+///
+/// The snapshot is the disposable worktree a PR Gate reviewer gets
+/// (`WorktreeManager`), which the one-shot's reviewer profile keeps read-only.
+/// It is removed when the seat finishes and when the call is cancelled: the
+/// guard lives in this future, which the council drops on cancellation.
+async fn run_seat_one_shot_in_snapshot(
+    req: AcpOneShotRequest,
+    repo: PathBuf,
+) -> HubResult<HubReply> {
+    let head_repo = repo.clone();
+    let head = spawn_blocking(move || repo_head_commit(&head_repo))
+        .await
+        .map_err(|_| Error::Transport)?
+        .map_err(Error::Refused)?;
+    let outcome = polyclave_core::worktree::WorktreeManager::with_disposable_review_worktree_async(
+        &repo,
+        &head,
+        move |snapshot| async move {
+            Ok::<_, polyclave_core::GitError>(
+                run_acp_one_shot(AcpOneShotRequest {
+                    workdir: snapshot,
+                    ..req
+                })
+                .await,
+            )
+        },
+    )
+    .await;
+    match outcome {
+        Ok(reply) => reply,
+        Err(err) => Err(Error::Refused(format!(
+            "council seat refused: no detached snapshot of `{}` at HEAD {head}: {err}",
+            repo.display()
+        ))),
+    }
+}
+
+/// The commit `repo` has checked out: the commit a council seat snapshot is
+/// detached at. `Err` names why there is none, so the seat is refused instead
+/// of falling back to the live checkout.
+fn repo_head_commit(repo: &FsPath) -> Result<String, String> {
+    let git = polyclave_os::resolve_cli_binary(FsPath::new("git"))
+        .map_err(|_| "git was not found on PATH".to_owned())?;
+    let mut cmd = std::process::Command::new(git);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    let out = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+        .map_err(|err| format!("could not run git in `{}`: {err}", repo.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`{}` has no commit at HEAD: {}",
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if head.is_empty() {
+        return Err(format!("`{}` reported an empty HEAD", repo.display()));
+    }
+    Ok(head)
+}
+
 struct OneShotCliModelProvider {
     vendor: Vendor,
     executable: PathBuf,
     state: PathBuf,
     isolated_home: PathBuf,
     workdir: PathBuf,
+    /// Set for an agy or mcode council seat: every call reviews a detached
+    /// snapshot of this repository at its current HEAD, never the live checkout.
+    seat_repo: Option<PathBuf>,
 }
 
 /// Stops a one-shot review CLI when the provider future is dropped.
@@ -508,7 +592,44 @@ impl OneShotCliModelProvider {
             state: state.to_path_buf(),
             isolated_home,
             workdir: workdir.to_path_buf(),
+            seat_repo: None,
         })
+    }
+
+    /// A council seat for `repo_cwd`. An agy or mcode seat never runs in the
+    /// live checkout: each call gets its own detached snapshot of the repository
+    /// at its current HEAD, removed when the call ends or is cancelled. The
+    /// other one-shot vendors keep reviewing `repo_cwd` as before.
+    fn for_council_seat(vendor: Vendor, state: &FsPath, repo_cwd: &FsPath) -> HubResult<Self> {
+        Self::council_seat(vendor, None, state, repo_cwd)
+    }
+
+    #[cfg(test)]
+    fn for_council_seat_with_bin(
+        vendor: Vendor,
+        executable: &FsPath,
+        state: &FsPath,
+        repo_cwd: &FsPath,
+    ) -> HubResult<Self> {
+        Self::council_seat(vendor, Some(executable), state, repo_cwd)
+    }
+
+    fn council_seat(
+        vendor: Vendor,
+        override_executable: Option<&FsPath>,
+        state: &FsPath,
+        repo_cwd: &FsPath,
+    ) -> HubResult<Self> {
+        let mut provider = match override_executable {
+            Some(executable) => {
+                Self::from_vendor_with_executable(vendor, Some(executable), state, repo_cwd)?
+            }
+            None => Self::from_vendor(vendor, state, repo_cwd)?,
+        };
+        if matches!(vendor, Vendor::Agy | Vendor::Mcode) {
+            provider.seat_repo = Some(repo_cwd.to_path_buf());
+        }
+        Ok(provider)
     }
 }
 
@@ -523,6 +644,7 @@ impl HubModelProvider for OneShotCliModelProvider {
         let state = self.state.clone();
         let isolated_home = self.isolated_home.clone();
         let workdir = self.workdir.clone();
+        let seat_repo = self.seat_repo.clone();
         Box::pin(async move {
             let mut prompt = String::new();
             for msg in &request.messages {
@@ -542,7 +664,7 @@ impl HubModelProvider for OneShotCliModelProvider {
             let model = request.model.clone();
             let reasoning_effort = request.reasoning_effort;
             if vendor == Vendor::Agy {
-                return run_agy_one_shot(AcpOneShotRequest {
+                let req = AcpOneShotRequest {
                     agent: polyclave_adapters::acp::AcpAgent::Agy,
                     executable,
                     state_dir: state,
@@ -553,11 +675,14 @@ impl HubModelProvider for OneShotCliModelProvider {
                     prompt,
                     events,
                     timeout: AGY_REVIEW_TIMEOUT,
-                })
-                .await;
+                };
+                return match seat_repo {
+                    Some(repo) => run_seat_one_shot_in_snapshot(req, repo).await,
+                    None => run_agy_one_shot(req).await,
+                };
             }
             if vendor == Vendor::Mcode {
-                return run_mcode_one_shot(AcpOneShotRequest {
+                let req = AcpOneShotRequest {
                     agent: polyclave_adapters::acp::AcpAgent::Mcode,
                     executable,
                     state_dir: state,
@@ -568,8 +693,11 @@ impl HubModelProvider for OneShotCliModelProvider {
                     prompt,
                     events,
                     timeout: AGY_REVIEW_TIMEOUT,
-                })
-                .await;
+                };
+                return match seat_repo {
+                    Some(repo) => run_seat_one_shot_in_snapshot(req, repo).await,
+                    None => run_mcode_one_shot(req).await,
+                };
             }
             // The overlay and the child slot belong to this side of the call, so
             // cancelling the future can take both of them down.
@@ -1834,27 +1962,27 @@ impl Hub {
                 "openai_compat" => {
                     Arc::new(ApiHubProvider::from_registered(&self.store, &profile_id)?)
                 }
-                "codex_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "codex_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Codex,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "claude_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "claude_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Claude,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "agy_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "agy_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Agy,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "dsh_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "dsh_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Dsh,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "mcode_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "mcode_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Mcode,
                     &self.state,
                     FsPath::new(repo_cwd),
@@ -1885,7 +2013,7 @@ impl Hub {
                 let provider = if let Some(p) = available.iter().find(|p| p.vendor == seat.vendor) {
                     p.provider.clone()
                 } else if reviewer_cli_name(seat.vendor).is_some() {
-                    Arc::new(OneShotCliModelProvider::from_vendor(
+                    Arc::new(OneShotCliModelProvider::for_council_seat(
                         seat.vendor,
                         &self.state,
                         FsPath::new(repo),
@@ -2294,6 +2422,25 @@ impl Hub {
             .await
     }
 
+    /// The id of the per_run gate already opened for `run_id`, when it is escalated.
+    fn escalated_per_run_gate(&self, run_id: &str) -> HubResult<Option<String>> {
+        let run_id = run_id.to_owned();
+        self.store
+            .read(move |db| {
+                let mut stmt = db.prepare(
+                    "SELECT id FROM pr_gates
+                     WHERE run_id = ?1 AND kind = 'per_run' AND status = 'escalated'
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                )?;
+                let mut rows = stmt.query([&run_id])?;
+                Ok(rows
+                    .next()?
+                    .map(|row| row.get::<_, String>(0))
+                    .transpose()?)
+            })
+            .map_err(|_| Error::Store)
+    }
+
     pub(crate) async fn start_pr_gate_with_resume_async(
         &self,
         resume_gate_id: Option<&str>,
@@ -2360,6 +2507,18 @@ impl Hub {
         deps: PrGateDeps,
         req: RunPrGateRequest,
     ) -> HubResult<PrGateDto> {
+        // A per_run gate is opened once for its Run. A second run request on a
+        // Run whose gate already exists and is escalated is a rerun, not a new
+        // gate: it is refused with a message naming the gate, instead of
+        // reaching the store and failing there.
+        if resume_gate_id.is_none() && req.kind == polyclave_proto::PrGateKind::PerRun {
+            if let Some(gate_id) = self.escalated_per_run_gate(&req.run_id)? {
+                return Err(Error::Refused(format!(
+                    "per_run gates cannot be rerun: gate `{gate_id}` for run `{}` already exists and is escalated",
+                    req.run_id
+                )));
+            }
+        }
         if let Some(gid) = resume_gate_id {
             let existing = match self.store.pr_gate(gid) {
                 Ok(gate) => gate,
@@ -4597,6 +4756,7 @@ mod stage2_host_executors_tests {
             state: state.clone(),
             isolated_home: state.clone(),
             workdir: work.clone(),
+            seat_repo: None,
         };
         let (tx, _) = broadcast::channel(16);
         let reply = provider
