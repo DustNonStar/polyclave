@@ -100,6 +100,7 @@ fn all_project_tables_are_classified_and_deleted() {
     let kept = [
         "provider_profiles",
         "change_log",
+        "project_deletions",
         "sqlite_sequence",
         "memory_items_fts",
         "memory_items_fts_data",
@@ -394,4 +395,229 @@ fn deletes_a_registered_project_and_keeps_the_other() {
         store.delete_project("/first"),
         Err(Error::NotFound)
     ));
+}
+
+#[test]
+fn a_claimed_manager_blocks_deletion_until_the_turn_finishes() {
+    let (_dir, store) = setup();
+    let (hub, _) = store.project_hub("/a", "Hub").unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[\"default\"]' WHERE id='builtin-hub'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let manager = store
+        .register_manager(&hub, "builtin-hub", "default", "Advisor")
+        .unwrap();
+    store
+        .hub_enqueue(&manager, "question", "Check the proposal")
+        .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let driver = scope.spawn(|| {
+            let claim = store.hub_claim(&manager, "test", "boot").unwrap().unwrap();
+            barrier.wait();
+            barrier.wait();
+            claim
+        });
+        barrier.wait();
+        let blocked = store.delete_project("/a");
+        barrier.wait();
+        let claim = driver.join().unwrap();
+        assert!(
+            matches!(blocked, Err(Error::ProjectLiveWork(_))),
+            "{blocked:?}"
+        );
+        store.hub_authorize(claim.id, None).unwrap();
+        assert!(matches!(
+            store.delete_project("/a"),
+            Err(Error::ProjectLiveWork(_))
+        ));
+        store
+            .hub_finish(claim, polyclave_store::HubCompletion::default())
+            .unwrap();
+    });
+    store.delete_project("/a").unwrap();
+    assert!(matches!(
+        store.hub_claim(&manager, "test", "boot"),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        store.hub_enqueue(&manager, "late", "stale"),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
+fn non_hub_owners_are_also_checked_by_delete() {
+    for sql in [
+        "UPDATE turns SET status='running' WHERE id=1",
+        "UPDATE turns SET status='running',mode='consult',parent_turn_id=2 WHERE id=1",
+        "UPDATE attempts SET status='running' WHERE id=1",
+        "UPDATE remote_dispatches SET outcome='reserved' WHERE ticket_id='ticket-a'",
+    ] {
+        let (_dir, store) = setup();
+        store
+            .write(move |db| {
+                db.execute(sql, [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.project_live_work("/a").unwrap().is_some(), "{sql}");
+        assert!(
+            matches!(store.delete_project("/a"), Err(Error::ProjectLiveWork(_))),
+            "{sql}"
+        );
+        assert!(store.project_live_work("/b").unwrap().is_none());
+    }
+}
+
+#[test]
+fn historical_fk_damage_is_not_a_new_cross_project_reference() {
+    let (_dir, store) = setup();
+    // Simulate a pre-existing unrelated violation from an old FK-off migration.
+    let legacy = Connection::open(store.db_path()).unwrap();
+    legacy.pragma_update(None, "foreign_keys", false).unwrap();
+    legacy
+        .execute("UPDATE messages SET turn_id=9999 WHERE id=2", [])
+        .unwrap();
+    drop(legacy);
+    store
+        .write(|db| {
+            db.execute("UPDATE turns SET parent_turn_id=1 WHERE id=2", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        store.delete_project("/a"),
+        Err(Error::ProjectReferenced)
+    ));
+    store
+        .write(|db| {
+            db.execute("UPDATE turns SET parent_turn_id=NULL WHERE id=2", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store.delete_project("/a").unwrap();
+    store
+        .read(|db| {
+            let bad: (String, i64) = db.query_row(
+                "SELECT \"table\", rowid FROM pragma_foreign_key_check",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(bad, ("messages".into(), 2));
+            assert_eq!(count(db, "turns"), 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn cleanup_fence_survives_restart_and_only_explicit_registration_reopens_the_project() {
+    let (dir, store) = setup();
+    let (hub, _) = store.project_hub("/a", "Hub").unwrap();
+    let (other, _) = store.project_hub("/b", "Hub").unwrap();
+    store.write(|db| {
+        db.execute_batch(
+            "INSERT INTO scm_observer_cursors VALUES('org/repo',7,'etag','sha',12,'now');
+             INSERT INTO scm_review_cursors VALUES('org/repo',7,99,'now');
+             INSERT INTO repo_scm_settings(repo_slug,updated_at) VALUES('org/repo','now');
+             INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,status,created_by,source_run_id,created_at,updated_at)
+             VALUES('shared','global','/b','decision','title','shared content','verified','user','run-a','now','now');"
+        )?;
+        Ok(())
+    }).unwrap();
+    let (generation, inventory) = store
+        .begin_project_cleanup("/a", vec![other.clone()])
+        .unwrap();
+    assert!(inventory.session_ids.contains(&hub));
+    assert!(matches!(
+        store.project_hub("/a", "too early"),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.set_project_hidden("/a", true),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.register_manager(&hub, "builtin-hub", "default", "late"),
+        Err(Error::NotFound)
+    ));
+    drop(store);
+
+    let store = Store::open(dir.path().join("db.sqlite")).unwrap();
+    assert!(matches!(
+        store.mesh_project_hub("/a"),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.project_hub("/a", "too early"),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.write(|db| {
+            db.execute(
+                "UPDATE project_settings SET repo_cwd='/a' WHERE repo_cwd='/b'",
+                [],
+            )?;
+            Ok(())
+        }),
+        Err(Error::ConflictError)
+    ));
+    let pending = store.begin_project_cleanup("/a", vec![]).unwrap();
+    assert_eq!(pending, (generation, inventory));
+    store.finish_project_cleanup(generation).unwrap();
+    assert!(matches!(
+        store.set_project_hidden("/a", true),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.mesh_project_hub("/a"),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.begin_project_cleanup("/a", vec![]),
+        Err(Error::NotFound)
+    ));
+    let (new_hub, created) = store.project_hub("/a", "fresh").unwrap();
+    assert!(created);
+    assert_ne!(new_hub, hub);
+    assert!(matches!(
+        store.hub_claim(&hub, "test", "boot"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(store.project_hub("/b", "other").unwrap(), (other, false));
+    assert!(store.hub_messages(&new_hub).unwrap().is_empty());
+    assert_eq!(store.scm_review_cursor("org/repo", 7).unwrap(), Some(99));
+    assert!(store.scm_cursor("org/repo", 7).unwrap().is_some());
+    assert!(store.get_repo_scm_setting("org/repo").unwrap().is_some());
+    store
+        .read(|db| {
+            let shared: String = db.query_row(
+                "SELECT content FROM memory_items WHERE id='shared' AND source_run_id IS NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(shared, "shared content");
+            assert_eq!(count(db, "pr_gates"), 1);
+            assert_eq!(count(db, "project_settings"), 1);
+            Ok(())
+        })
+        .unwrap();
+    let (next, _) = store.begin_project_cleanup("/a", vec![]).unwrap();
+    assert_ne!(next, generation);
+    assert!(matches!(
+        store.finish_project_cleanup(generation),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.project_hub("/a", "still fenced"),
+        Err(Error::ConflictError)
+    ));
+    store.finish_project_cleanup(next).unwrap();
 }

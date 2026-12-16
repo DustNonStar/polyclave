@@ -163,6 +163,10 @@ impl Store {
         upgrade_council_proposals_vendor(&mut db)?;
         upgrade_pr_reviews_vendor(&mut db)?;
         upgrade_ticket_budget(&mut db)?;
+        // Rebuilds above can replace tables and their project write fences.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::project_delete::upgrade(&tx)?;
+        tx.commit()?;
         let (tx, rx) = mpsc::sync_channel::<Job>(128);
         let thread = std::thread::Builder::new()
             .name("polyclave-sqlite-writer".into())

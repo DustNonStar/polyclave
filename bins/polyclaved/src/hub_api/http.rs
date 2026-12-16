@@ -346,23 +346,23 @@ async fn delete_project(
     let failures = run_blocking(move || {
         hub.runs
             .with_project_delete(|| {
-                let deleted = hub.store.delete_project(&repo)?;
-                {
-                    let mut sessions = hub
+                // A driver can be between kick and claim, or draining after
+                // its last Turn. Refuse; never cancel it after erasing its rows.
+                let (id, deleted) = {
+                    let sessions = hub
                         .lifecycle
                         .sessions
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    for session in &deleted.session_ids {
-                        if let Some(dispatch) = sessions.remove(session) {
-                            dispatch.stop.cancel();
-                        }
-                    }
-                }
+                        .map_err(|_| polyclave_store::Error::Closed)?;
+                    hub.store
+                        .begin_project_cleanup(&repo, sessions.keys().cloned().collect())?
+                };
                 let mirror = hub.runs.git.mirror_path(std::path::Path::new(&repo));
-                Ok(super::project_cleanup::cleanup(
-                    &hub.state, &mirror, &deleted,
-                ))
+                let errors = super::project_cleanup::cleanup(&hub.state, &mirror, &deleted);
+                if errors.is_empty() {
+                    hub.store.finish_project_cleanup(id)?;
+                }
+                Ok(errors)
             })
             .map_err(|err| match err {
                 err @ (polyclave_store::Error::ProjectLiveWork(_)
@@ -2102,7 +2102,7 @@ fn remote_worker_result(node_id: String, run: polyclave_proto::RunDto) -> Respon
 /// Finds or creates the mesh Hub session for one canonical repository in a single
 /// write, so concurrent admissions agree on the same idempotency scope.
 fn mesh_hub_session(store: &Store, repo_text: String) -> polyclave_store::Result<String> {
-    store.project_hub(&repo_text, "Hub").map(|(id, _)| id)
+    store.mesh_project_hub(&repo_text).map(|(id, _)| id)
 }
 
 async fn mesh_worker_run(
