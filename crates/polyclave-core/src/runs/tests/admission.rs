@@ -229,3 +229,322 @@ fn reactivation_cap_mesh_uses_only_its_node_limit() {
     assert_eq!(runs.active_local_runs().unwrap(), 1);
     assert_eq!(runs.store.mesh_node_limit("node").unwrap().active_runs, 1);
 }
+
+#[test]
+fn post_admission_disk_failure_is_idempotent_and_retry_must_reacquire_budget() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (dir, runs, request) = fixture(1);
+    runs.set_local_run_cap(1).unwrap();
+    runs.set_min_free_bytes(100).unwrap();
+    let full = Arc::new(AtomicBool::new(false));
+    let probe = full.clone();
+    let host = runner(&dir, &runs)
+        .with_free_space_probe(move |_| Ok(if probe.load(Ordering::SeqCst) { 0 } else { 101 }));
+    host.check_new_dispatch(&request).unwrap();
+    let run = accept(&runs, &request, "original");
+    full.store(true, Ordering::SeqCst);
+    let fail_start = |id: &str| {
+        let err = host
+            .schedule(id, TurnMode::Start, request.instructions.clone())
+            .unwrap_err();
+        assert!(err.to_string().contains("free bytes"));
+    };
+    fail_start(&run.id);
+    let interrupted = runs.get(&run.id).unwrap();
+    assert_eq!(interrupted.status, RunStatus::Interrupted);
+    assert_eq!(interrupted.current_attempt, 0);
+    assert_eq!(interrupted.instructions, request.instructions);
+    assert_eq!(runs.active_local_runs().unwrap(), 0);
+    assert_eq!(used(&runs), 0);
+    host.check_new_dispatch(&request).unwrap();
+    assert_eq!(
+        runs.accept_local_worker(request.clone()).unwrap(),
+        (interrupted.clone(), false)
+    );
+    // Another request can use the returned reservation. Repeating the failed
+    // schedule must not credit it a second time or consume a new Attempt.
+    runs.set_local_run_cap(2).unwrap();
+    let other = accept(&runs, &request, "other");
+    fail_start(&run.id);
+    assert_eq!(used(&runs), 1);
+    for mode in [TurnMode::Start, TurnMode::Retry] {
+        assert!(matches!(
+            runs.begin(&run.id, mode),
+            Err(Error::BudgetExceededError)
+        ));
+    }
+    assert_eq!(runs.get(&run.id).unwrap(), interrupted);
+    fail_start(&other.id);
+    let work = runs.begin(&run.id, TurnMode::Retry).unwrap();
+    // A delayed Start error cannot unwind a newly claimed generation.
+    fail_start(&run.id);
+    assert_eq!(runs.get(&run.id).unwrap(), work.run);
+    assert_eq!(used(&runs), 1);
+    assert_eq!(runs.active_local_runs().unwrap(), 1);
+}
+
+#[test]
+fn post_admission_turn_insert_fault_interrupts_the_same_attempt_once() {
+    let (dir, runs, request) = fixture(1);
+    let run = accept(&runs, &request, "original");
+    runs.store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER inject_turn_failure BEFORE INSERT ON turns
+            BEGIN SELECT RAISE(ABORT, 'injected turn failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let host = runner(&dir, &runs);
+    let thread = host
+        .schedule(&run.id, TurnMode::Start, run.instructions.clone())
+        .unwrap();
+    assert!(thread.join().unwrap().is_err());
+    let stopped = runs.get(&run.id).unwrap();
+    assert_eq!(stopped.status, RunStatus::Interrupted);
+    assert_eq!(stopped.current_attempt, 1);
+    assert_eq!(runs.active_local_runs().unwrap(), 0);
+    let old = runs
+        .store
+        .read(|db| current_attempt(db, &stopped))
+        .unwrap()
+        .unwrap();
+    assert!(!runs.attempt_has_turn(old.id).unwrap());
+    assert_eq!(old.status, polyclave_proto::AttemptStatus::Superseded);
+    assert_eq!(used(&runs), 0);
+    assert_eq!(runs.accept_local_worker(request).unwrap(), (stopped, false));
+    assert_eq!(host.recover().unwrap(), 0);
+    let fresh = runs.begin(&run.id, TurnMode::Retry).unwrap();
+    assert_eq!(fresh.attempt.attempt_no, 2);
+    assert_eq!(used(&runs), 1);
+}
+
+#[test]
+fn post_admission_rollback_leaves_recoverable_evidence_when_compensation_write_fails() {
+    let (dir, runs, request) = fixture(1);
+    let run = accept(&runs, &request, "original");
+    runs.store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER inject_credit_failure BEFORE UPDATE OF runs_used ON tickets
+            BEGIN SELECT RAISE(ABORT, 'injected reservation failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let low = runner(&dir, &runs).with_free_space_probe(|_| Ok(0));
+    assert!(low
+        .schedule(&run.id, TurnMode::Start, String::new())
+        .is_err());
+    assert_eq!(runs.get(&run.id).unwrap(), run);
+    assert_eq!(used(&runs), 1);
+    runs.store
+        .write(|db| {
+            db.execute_batch("DROP TRIGGER inject_credit_failure;")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(low);
+    drop(runs);
+    let store = Store::open(dir.path().join("db")).unwrap();
+    let reopened = RunManager::new(store, Arc::new(MirrorManager::new(dir.path()).unwrap()));
+    let host = runner(&dir, &reopened);
+    for _ in 0..2 {
+        assert_eq!(host.recover().unwrap(), 0);
+        assert_eq!(reopened.active_local_runs().unwrap(), 0);
+        assert_eq!(used(&reopened), 0);
+    }
+    let (same, new) = reopened.accept_local_worker(request).unwrap();
+    assert!(!new);
+    assert_eq!(same.id, run.id);
+    assert_eq!(same.current_attempt, 0);
+    assert_eq!(same.status, RunStatus::Interrupted);
+    reopened.begin(&same.id, TurnMode::Retry).unwrap();
+    assert_eq!(used(&reopened), 1);
+}
+
+fn crashed_turn(runs: &RunManager, work: RunWork) -> i64 {
+    runs.store.write(move |db| {
+        db.execute("INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+            VALUES(?1,?2,?3,'start','running','authorized','old','prior-boot',?4,'now')",
+            params![work.run.worker_session_id,work.run.id,work.attempt.id,format!("fixture-{}",work.attempt.id)])?;
+        Ok(db.last_insert_rowid())
+    }).unwrap()
+}
+
+#[test]
+fn post_admission_recovery_distinguishes_never_started_from_released_and_prior_execution() {
+    let (dir, runs, request) = fixture(1);
+    let run = accept(&runs, &request, "original");
+    let host = runner(&dir, &runs);
+    crashed_turn(&runs, runs.begin(&run.id, TurnMode::Start).unwrap());
+    assert_eq!(host.recover().unwrap(), 1);
+    assert_eq!(used(&runs), 0);
+    let second = runs.begin(&run.id, TurnMode::Retry).unwrap();
+    assert_eq!(used(&runs), 1);
+    let turn = crashed_turn(&runs, second);
+    std::fs::write(host.marker(turn), b"fixture").unwrap();
+    assert_eq!(host.recover().unwrap(), 1);
+    let evidence = runs
+        .store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT end_reason FROM turns WHERE id=?1", [turn], |r| {
+                    r.get::<_, String>(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(evidence, "host_lost");
+    assert_eq!(used(&runs), 1);
+    // Failure of a later attempt does not undo a released earlier turn.
+    let third = runs.begin(&run.id, TurnMode::Retry).unwrap();
+    runs.interrupt_unstarted_attempt(third.attempt).unwrap();
+    assert_eq!(used(&runs), 1);
+    assert_eq!(runs.active_local_runs().unwrap(), 0);
+    let (same, new) = runs.accept_local_worker(request).unwrap();
+    assert!(!new);
+    assert_eq!(same.current_attempt, 3);
+}
+
+#[test]
+fn post_admission_workspace_failure_releases_without_reusing_attempt_files() {
+    let (dir, runs, request) = fixture(1);
+    let run = accept(&runs, &request, "original");
+    let reserved = dir
+        .path()
+        .join("staging")
+        .join(format!("{}-a1.git", run.id));
+    std::fs::create_dir_all(&reserved).unwrap();
+    let err = runner(&dir, &runs)
+        .schedule(&run.id, TurnMode::Start, String::new())
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Invalid("cannot prepare isolated Attempt")
+    ));
+    assert_eq!(runs.active_local_runs().unwrap(), 0);
+    assert_eq!(used(&runs), 0);
+    let retry = runs.begin(&run.id, TurnMode::Retry).unwrap();
+    assert_eq!(retry.attempt.attempt_no, 2);
+    assert_ne!(retry.workspace.staging, reserved);
+    assert_eq!(used(&runs), 1);
+}
+
+#[test]
+fn post_admission_launch_refusal_releases_but_lost_settlement_keeps_release_proof() {
+    // Missing isolation fails closed before any executable is invoked.
+    for lost_write in [false, true] {
+        let (dir, runs, mut request) = fixture(1);
+        request.vendor = Vendor::Claude;
+        let run = accept(&runs, &request, "original");
+        let host = runner(&dir, &runs);
+        if lost_write {
+            // Simulate evidence of a release followed by a storage outage.
+            std::fs::write(host.marker(1), b"fixture").unwrap();
+            runs.store
+                .write(|db| {
+                    db.execute_batch(
+                        "CREATE TRIGGER inject_settle_failure BEFORE UPDATE OF status ON turns
+                    BEGIN SELECT RAISE(ABORT, 'injected settlement failure'); END;",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let result = host
+            .schedule(&run.id, TurnMode::Start, run.instructions)
+            .unwrap()
+            .join()
+            .unwrap();
+        if !lost_write {
+            assert_eq!(result.unwrap().status, RunStatus::Interrupted);
+            assert_eq!(used(&runs), 0);
+        } else {
+            assert!(result.is_err());
+            assert!(host.marker(1).exists());
+            assert_eq!(used(&runs), 1);
+            runs.store
+                .write(|db| {
+                    db.execute_batch(
+                        "DROP TRIGGER inject_settle_failure;
+                    UPDATE turns SET host_instance_id='old',boot_epoch='prior-boot';",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(host.recover().unwrap(), 1);
+            assert!(!host.marker(1).exists());
+            assert_eq!(used(&runs), 1);
+        }
+        assert_eq!(runs.active_local_runs().unwrap(), 0);
+    }
+}
+
+#[test]
+fn post_admission_failed_credit_during_never_started_settlement_is_recoverable() {
+    let (dir, runs, mut request) = fixture(1);
+    request.vendor = Vendor::Claude;
+    let run = accept(&runs, &request, "original");
+    let host = runner(&dir, &runs);
+    runs.store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER inject_return_failure BEFORE UPDATE OF runs_used ON tickets
+            BEGIN SELECT RAISE(ABORT, 'injected return failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let result = host
+        .schedule(&run.id, TurnMode::Start, run.instructions)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(used(&runs), 1);
+    runs.store
+        .write(|db| {
+            db.execute_batch(
+                "DROP TRIGGER inject_return_failure;
+            UPDATE turns SET host_instance_id='old',boot_epoch='prior-boot';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(host.recover().unwrap(), 1);
+    assert_eq!(host.recover().unwrap(), 0);
+    assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Interrupted);
+    assert_eq!(runs.active_local_runs().unwrap(), 0);
+    assert_eq!(used(&runs), 0);
+}
+
+#[test]
+fn post_admission_correction_insert_failure_releases_slot_not_previous_execution() {
+    let (dir, runs, request) = fixture(1);
+    let run = accept(&runs, &request, "original");
+    let work = runs.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed_turn(&runs, work.clone());
+    runs.store.write(move |db| {
+        db.execute("UPDATE turns SET status='completed',end_reason='exit',writer_check='excluded' WHERE id=?1",[turn])?;
+        db.execute("UPDATE attempts SET status='running',corrections=1 WHERE id=?1",[work.attempt.id])?;
+        db.execute_batch("CREATE TRIGGER deny_correction BEFORE INSERT ON turns
+            BEGIN SELECT RAISE(ABORT, 'injected correction failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    let result = runner(&dir, &runs)
+        .schedule(&run.id, TurnMode::Correction, String::new())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(result.is_err());
+    assert_eq!(runs.active_local_runs().unwrap(), 0);
+    let saved = runs
+        .store
+        .read(|db| load_attempt(db, work.attempt.id))
+        .unwrap();
+    assert_eq!(saved.status, polyclave_proto::AttemptStatus::Interrupted);
+    assert_eq!(saved.corrections, 1);
+    assert_eq!(used(&runs), 1);
+}
