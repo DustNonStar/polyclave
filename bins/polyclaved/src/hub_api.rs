@@ -1273,6 +1273,10 @@ pub struct Hub {
     stream: broadcast::Sender<(String, StreamEvent)>,
     stage2: Arc<Stage2Deps>,
     mesh_policy: Arc<Mutex<Arc<polyclave_mesh::MeshPolicy>>>,
+    /// Node id → endpoint attested by the transport, never by an editable
+    /// node row, device pairing, shared capability key, or health reply.
+    /// Empty in production until M16 supplies verified peer transport.
+    verified_mesh_peers: Arc<HashMap<String, String>>,
     /// The `https://<host>` origin a phone reaches this daemon on (Tailscale
     /// Serve). A pairing link is only useful if it names that origin, so the QR
     /// points at it instead of at loopback.
@@ -1383,6 +1387,7 @@ impl Hub {
             stream,
             stage2,
             mesh_policy: Arc::new(Mutex::new(Arc::new(mesh_policy))),
+            verified_mesh_peers: Default::default(),
             pairing_origin: Arc::new(Mutex::new(pairing_origin_from_env(
                 std::env::var("POLYCLAVE_TAILSCALE_ORIGIN").ok(),
             ))),
@@ -1600,23 +1605,42 @@ impl Hub {
         let policy = polyclave_mesh::MeshPolicy::new(key).expect("valid mesh key");
         *self.mesh_policy.lock().unwrap() = Arc::new(policy);
     }
+    fn mesh_peer_is_bound(&self, node: &polyclave_proto::MeshNodeDto) -> bool {
+        self.verified_mesh_peers.get(&node.id) == Some(&node.endpoint)
+    }
+
     pub async fn probe_mesh_nodes_once(&self) -> usize {
-        let Ok(nodes) = self.store.list_mesh_nodes() else {
+        if self.verified_mesh_peers.is_empty() {
+            return 0;
+        }
+        let store = self.store.clone();
+        let Ok(targets) =
+            blocking(move || store.mesh_probe_targets().map_err(|_| Error::Store)).await
+        else {
             return 0;
         };
         let Ok(client) = polyclave_mesh::MeshClient::new() else {
             return 0;
         };
         let mut probed = 0usize;
-        for node in nodes {
-            if node.status == polyclave_proto::MeshNodeStatus::Revoked {
+        for target in targets {
+            let node = target.node();
+            if !self.mesh_peer_is_bound(node) {
                 continue;
             }
-            let next_status = match client.health(&node.endpoint).await {
-                Ok(h) if h.ok => polyclave_proto::MeshNodeStatus::Online,
-                _ => polyclave_proto::MeshNodeStatus::Offline,
-            };
-            let _ = self.store.update_mesh_node_status(&node.id, next_status);
+            // The reported id is an additional consistency check, not
+            // authentication. A stale response cannot change a new row.
+            let alive = matches!(
+                client.health(&node.endpoint).await,
+                Ok(h) if h.ok && h.node_id == node.id
+            );
+            let store = self.store.clone();
+            let _ = blocking(move || {
+                store
+                    .update_mesh_node_status(target, alive)
+                    .map_err(|_| Error::Store)
+            })
+            .await;
             probed += 1;
         }
         probed
@@ -1627,7 +1651,7 @@ impl Hub {
             let _ = prev_tx.send(true);
             let _ = prev_handle.await;
         }
-        if self.is_closed() {
+        if self.is_closed() || self.verified_mesh_peers.is_empty() {
             return;
         }
         let hub = self.clone();
