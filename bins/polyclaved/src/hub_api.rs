@@ -60,6 +60,9 @@ use tokio::{
 const EVOLUTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 
 mod http;
+mod one_shot;
+#[cfg(all(test, unix))]
+mod one_shot_tests;
 mod project_cleanup;
 mod tools;
 pub use http::{mesh_router, router};
@@ -352,6 +355,19 @@ async fn run_mcode_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     run_acp_one_shot(req).await
 }
 
+// The Rust unit-test harness replaces main; use Cargo's sibling daemon binary
+// (built by `cargo test -p polyclaved` along with the integration tests).
+#[cfg(all(test, unix))]
+fn test_supervisor() -> PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .find(|p| p.ends_with("deps") || p.ends_with("build"))
+        .and_then(FsPath::parent)
+        .unwrap()
+        .join(format!("polyclaved{}", std::env::consts::EXE_SUFFIX))
+}
+
 struct OneShotCliModelProvider {
     vendor: Vendor,
     executable: PathBuf,
@@ -481,6 +497,8 @@ impl HubModelProvider for OneShotCliModelProvider {
                 })
                 .await;
             }
+            let scratch = one_shot::Scratch::create(&isolated_home)?;
+            let scratch_path = scratch.0.clone();
             // The overlay and the child slot belong to this side of the call, so
             // cancelling the future can take both of them down.
             let patch_path = if vendor == Vendor::Dsh {
@@ -530,23 +548,11 @@ impl HubModelProvider for OneShotCliModelProvider {
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null());
-                match vendor {
-                    Vendor::Codex => {
-                        cmd.env("CODEX_HOME", &isolated_home);
-                    }
-                    Vendor::Claude => {
-                        cmd.env("CLAUDE_CONFIG_DIR", &isolated_home).env(
-                            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                            polyclave_adapters::claude_secure_storage_dir(),
-                        );
-                    }
-                    Vendor::Dsh => {
-                        cmd.env("DSH_HOME", &isolated_home)
-                            .env("DSH_PERMISSION_MODE", "read-only")
-                            .env_remove("POLYCLAVE_MCP_TOKEN");
-                    }
-                    _ => return Err(Error::Profile),
-                }
+                cmd.env_clear().envs(one_shot::environment(
+                    vendor,
+                    &isolated_home,
+                    &scratch_path,
+                )?);
                 cmd.args(args);
                 let mut child = cmd.spawn().map_err(|_| Error::NotStarted)?;
                 let stdout = child.stdout.take().ok_or(Error::NotStarted)?;
