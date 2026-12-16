@@ -204,14 +204,14 @@ fn startup_line(port: u16, token_path: &Path) -> String {
     format!("http://127.0.0.1:{port}/ (token: {})", token_path.display())
 }
 
-fn startup_lines(port: u16, token_path: &Path, print_token: Option<&str>) -> Vec<String> {
-    match print_token {
-        Some(token) => vec![
-            format!("http://127.0.0.1:{port}/#token={token}"),
-            "Warning: POLYCLAVE_PRINT_TOKEN=1 printed the auth token to the log; this switch is for development only.".to_string(),
-        ],
-        None => vec![startup_line(port, token_path)],
+fn startup_lines(port: u16, token_path: &Path, print_requested: bool) -> Vec<String> {
+    let mut lines = vec![startup_line(port, token_path)];
+    if print_requested {
+        lines.push(
+            "POLYCLAVE_PRINT_TOKEN=1 ignored (formerly development only). Use the private file shown above; the auth token is not logged.".into(),
+        );
     }
+    lines
 }
 
 async fn serve_startup_tail(
@@ -230,9 +230,9 @@ async fn serve_startup_tail(
         let _ = remove_if_present(&token_file);
         return Err(err);
     }
-    let app = make_app(token.clone(), port);
-    let print_token = std::env::var("POLYCLAVE_PRINT_TOKEN").as_deref() == Ok("1");
-    for line in startup_lines(port, &token_file, print_token.then_some(token.as_str())) {
+    let app = make_app(token, port);
+    let print_requested = std::env::var("POLYCLAVE_PRINT_TOKEN").as_deref() == Ok("1");
+    for line in startup_lines(port, &token_file, print_requested) {
         println!("{line}");
     }
     tokio::spawn(observer_start);
@@ -368,20 +368,19 @@ mod tests {
             "expected token path in {line:?}"
         );
         assert!(!has_32_hex_run(&line), "unexpected 32-hex run in {line:?}");
-        assert_eq!(startup_lines(4310, token_path, None), vec![line]);
+        assert_eq!(startup_lines(4310, token_path, false), vec![line]);
     }
 
     #[test]
-    fn startup_line_prints_the_token_only_on_request() {
+    fn startup_line_never_prints_the_token_even_on_request() {
         let token_path = Path::new("/tmp/polyclave-test/local-auth.token");
-        let token = "0123456789abcdef0123456789abcdef";
-        let lines = startup_lines(4310, token_path, Some(token));
-        assert_eq!(lines.len(), 2, "expected URL line + one warning: {lines:?}");
-        assert!(
-            lines[0].contains(&format!("#token={token}")),
-            "expected #token= in {:?}",
-            lines[0]
-        );
+        let lines = startup_lines(4310, token_path, true);
+        assert_eq!(lines.len(), 2, "expected URL line + one warning");
+        assert_eq!(lines[0], startup_line(4310, token_path));
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains("#token=") && !has_32_hex_run(line)));
+        assert!(lines[1].contains("POLYCLAVE_PRINT_TOKEN=1 ignored"));
         assert!(
             lines[1].contains("log") && lines[1].contains("development only"),
             "expected development-only log warning in {:?}",
