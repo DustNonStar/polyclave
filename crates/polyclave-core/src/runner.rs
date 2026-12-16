@@ -1,4 +1,5 @@
 use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
+use polyclave_adapters::output::{contains_secret, diagnostic, launch_secrets, Redactor};
 use polyclave_adapters::{
     agy_acp_worker, claude_worker, codex_worker, dsh_worker, mcode_acp_reviewer, mcode_acp_worker,
     parse_agy, parse_claude, parse_codex, parse_dsh, tmp_config_path, tmp_dsh_patch_path,
@@ -610,18 +611,17 @@ impl TurnRunner {
             }
             Err(_) => return Exit::error("worker configuration unavailable"),
         };
-        let mut secrets = vec![token.to_owned()];
-        if matches!(work.run.vendor, Vendor::Claude) {
-            for (key, value) in &command.env {
-                if (key == "ANTHROPIC_API_KEY" || key == "CLAUDE_CODE_OAUTH_TOKEN")
-                    && !value.is_empty()
-                {
-                    if let Some(value) = value.to_str() {
-                        secrets.push(value.to_owned());
-                    }
-                }
-            }
-        }
+        let Some(secrets) = launch_secrets(token, &command.env) else {
+            return Exit::error("worker output protection unavailable");
+        };
+        let material = secrets.clone();
+        let Ok(_guard) = self
+            .runs
+            .store
+            .guard_turn_output(turn, move |v| !contains_secret(v, &material))
+        else {
+            return Exit::error("worker output protection unavailable");
+        };
         #[cfg(unix)]
         let env = {
             let mut env = command.env;
@@ -690,10 +690,19 @@ impl TurnRunner {
         let reader_thread = if let Some(mut stdout) = stdout {
             Some(std::thread::spawn(move || {
                 let mut text = String::new();
+                let mut answer = Redactor::default();
+                let mut reasoning = Redactor::default();
+                let mut pending_end = false;
                 loop {
                     text.clear();
                     let read = (&mut stdout).take(1024 * 1024 + 1).read_line(&mut text);
                     match read {
+                        Ok(0) if pending_end => {
+                            return Some((
+                                answer.finish(&stdout_secrets),
+                                reasoning.finish(&stdout_secrets),
+                            ));
+                        }
                         Ok(0) | Err(_) => break,
                         Ok(n) if n > 1024 * 1024 && !text.ends_with('\n') => {
                             let mut byte = [0_u8; 1];
@@ -707,7 +716,7 @@ impl TurnRunner {
                     }
                     if let Some(message) = reported_worker_error(&text) {
                         if let Ok(mut slot) = reader_error.lock() {
-                            *slot = Some(message);
+                            *slot = redact_stderr_tail(&message, &stdout_secrets);
                         }
                     }
                     let ev = match vendor {
@@ -716,34 +725,50 @@ impl TurnRunner {
                         Vendor::Agy | Vendor::Mcode => parse_agy(&text),
                         Vendor::Dsh => parse_dsh(&text),
                     };
-                    if let Some(ev) = ev {
-                        if events.send(ev).is_err() {
-                            break;
+                    let Some(mut ev) = ev else { continue };
+                    match &mut ev {
+                        AgentEvent::Session { id } => {
+                            if stdout_secrets.iter().any(|s| id.contains(s)) {
+                                continue;
+                            }
                         }
+                        AgentEvent::TextDelta { text } => {
+                            pending_end = false;
+                            *text = answer.push(text, &stdout_secrets);
+                            if text.is_empty() {
+                                continue;
+                            }
+                        }
+                        AgentEvent::ReasoningDelta { text } => {
+                            pending_end = false;
+                            *text = reasoning.push(text, &stdout_secrets);
+                            if text.is_empty() {
+                                continue;
+                            }
+                        }
+                        // A native success frame can precede a failing
+                        // process exit. Release a possible prefix only once
+                        // EOF and the actual process result agree.
+                        AgentEvent::Finished { success: true }
+                            if answer.has_pending() || reasoning.has_pending() =>
+                        {
+                            pending_end = true;
+                            continue;
+                        }
+                        AgentEvent::Finished { .. } => pending_end = false,
+                    }
+                    if events.send(ev).is_err() {
+                        break;
                     }
                 }
+                None
             }))
         } else {
             drop(events);
             None
         };
-        let stderr_thread = stderr.map(|mut stderr| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let mut chunk = [0_u8; 4096];
-                while let Ok(n) = stderr.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > 64 * 1024 {
-                        let excess = buf.len() - 16 * 1024;
-                        buf.drain(..excess);
-                    }
-                }
-                String::from_utf8_lossy(&buf).into_owned()
-            })
-        });
+        let stderr_thread =
+            stderr.map(|stderr| std::thread::spawn(move || read_stderr_tail(stderr, &secrets)));
         loop {
             if cancel.load(Ordering::Acquire) {
                 let _ = wrapper.cancel();
@@ -753,7 +778,7 @@ impl TurnRunner {
                 return Exit::cancelled();
             }
             match receiver.recv_timeout(Duration::from_millis(15)) {
-                Ok(ev) => self.emit(work, &secretless(ev, token)),
+                Ok(ev) => self.emit(work, ev),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     std::thread::park_timeout(Duration::from_millis(10))
                 }
@@ -767,10 +792,24 @@ impl TurnRunner {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
                         match receiver.recv_timeout(remaining) {
-                            Ok(ev) => self.emit(work, &secretless(ev, token)),
+                            Ok(ev) => self.emit(work, ev),
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                if let Some(handle) = reader_thread {
-                                    let _ = handle.join();
+                                if let Some((answer, thought)) =
+                                    reader_thread.and_then(|h| h.join().ok()).flatten()
+                                {
+                                    let success = code == 0 && !cancel.load(Ordering::Acquire);
+                                    if success {
+                                        if !answer.is_empty() {
+                                            self.emit(work, AgentEvent::TextDelta { text: answer })
+                                        }
+                                        if !thought.is_empty() {
+                                            self.emit(
+                                                work,
+                                                AgentEvent::ReasoningDelta { text: thought },
+                                            )
+                                        }
+                                    }
+                                    self.emit(work, AgentEvent::Finished { success });
                                 }
                                 break;
                             }
@@ -780,14 +819,8 @@ impl TurnRunner {
                     let detail = if code != 0 {
                         stderr_thread
                             .and_then(|handle| handle.join().ok())
-                            .and_then(|raw| redact_stderr_tail(&raw, &secrets))
-                            .or_else(|| {
-                                reported_error
-                                    .lock()
-                                    .ok()
-                                    .and_then(|slot| slot.clone())
-                                    .and_then(|raw| redact_stderr_tail(&raw, &secrets))
-                            })
+                            .flatten()
+                            .or_else(|| reported_error.lock().ok().and_then(|slot| slot.clone()))
                             .map(|tail| format!("worker exited with status {code}: {tail}"))
                     } else {
                         None
@@ -807,11 +840,8 @@ impl TurnRunner {
         }
     }
 
-    fn emit(&self, work: &RunWork, event: &Option<AgentEvent>) {
-        let Some(event) = event else {
-            return;
-        };
-        if let AgentEvent::Session { id } = event {
+    fn emit(&self, work: &RunWork, event: AgentEvent) {
+        if let AgentEvent::Session { id } = &event {
             let (aid, id) = (work.attempt.id, id.clone());
             let _ = self.runs.store.write(move |db| {
                 db.execute(
@@ -826,7 +856,7 @@ impl TurnRunner {
                 )
             });
         }
-        (self.events)(&work.run.id, event.clone());
+        (self.events)(&work.run.id, event);
     }
 
     fn command(
@@ -1065,27 +1095,31 @@ pub(crate) fn reported_worker_error(line: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-pub(crate) fn redact_stderr_tail(raw: &str, secrets: &[String]) -> Option<String> {
-    let mut sanitized = raw.to_owned();
-    for secret in secrets {
-        if !secret.is_empty() {
-            sanitized = sanitized.replace(secret, "[redacted]");
+fn read_stderr_tail(mut stderr: impl Read, secrets: &[String]) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut filter = Redactor::for_diagnostics();
+    while let Ok(n) = stderr.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        buf.extend(filter.push_bytes(&chunk[..n], secrets));
+        if buf.len() > 64 * 1024 {
+            let excess = buf.len() - 16 * 1024;
+            buf.drain(..excess);
         }
     }
-    // Redact any "Bearer <token>" authorization header fragment.
-    let mut out = String::with_capacity(sanitized.len());
-    let mut rest = sanitized.as_str();
-    while let Some(idx) = rest.to_ascii_lowercase().find("bearer ") {
-        out.push_str(&rest[..idx]);
-        out.push_str("Bearer [redacted]");
-        let after = &rest[idx + "bearer ".len()..];
-        let token_len = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
-            .unwrap_or(after.len());
-        rest = &after[token_len..];
+    if filter.has_pending() {
+        buf.extend_from_slice(b"[redacted]");
     }
-    out.push_str(rest);
+    format_diagnostic(&String::from_utf8_lossy(&buf))
+}
 
+pub(crate) fn redact_stderr_tail(raw: &str, secrets: &[String]) -> Option<String> {
+    format_diagnostic(&diagnostic(raw, secrets))
+}
+
+fn format_diagnostic(out: &str) -> Option<String> {
     let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
@@ -1096,20 +1130,6 @@ pub(crate) fn redact_stderr_tail(raw: &str, secrets: &[String]) -> Option<String
     } else {
         let start = collapsed.ceil_char_boundary(collapsed.len() - (MAX_BYTES - 3));
         Some(format!("...{}", &collapsed[start..]))
-    }
-}
-fn secretless(e: AgentEvent, secret: &str) -> Option<AgentEvent> {
-    let contains = match &e {
-        AgentEvent::Session { id } => id.contains(secret),
-        AgentEvent::TextDelta { text } | AgentEvent::ReasoningDelta { text } => {
-            text.contains(secret)
-        }
-        AgentEvent::Finished { .. } => false,
-    };
-    if contains {
-        None
-    } else {
-        Some(e)
     }
 }
 
@@ -1339,6 +1359,15 @@ mod tests {
         let review_text = worker_instructions(&review_work, "review the diff");
         assert!(review_text.contains("review-only Run"));
         assert!(review_text.contains("VERDICT: APPROVE"));
+    }
+
+    #[test]
+    fn r31_stderr_is_sanitized_before_rolling_the_capture_buffer() {
+        let raw = format!("warning Bearer {}; diagnostic", "x".repeat(75_000));
+        assert_eq!(
+            super::read_stderr_tail(raw.as_bytes(), &[]).as_deref(),
+            Some("warning Bearer [redacted]; diagnostic")
+        );
     }
 
     #[test]

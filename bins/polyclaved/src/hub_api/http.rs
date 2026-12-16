@@ -75,8 +75,18 @@ pub(super) async fn mcp(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let (store, host) = (hub.store.clone(), hub.host.clone());
-    let Ok(Ok(Some((turn, session, role, repo)))) =
-        spawn_blocking(move || store.hub_tool_scope(&secret, &host)).await
+    let Ok(Ok(Some(((turn, session, role, repo), input)))) = spawn_blocking(move || {
+        let scope = store.hub_tool_scope(&secret, &host)?;
+        Ok::<_, polyclave_store::Error>(
+            scope
+                .filter(|(turn, ..)| {
+                    !polyclave_adapters::output::contains_secret(&input, &[&secret])
+                        && store.turn_output_allowed(*turn, &input).unwrap_or(false)
+                })
+                .map(|scope| (scope, input)),
+        )
+    })
+    .await
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -117,6 +127,53 @@ pub(super) async fn mcp(
         }
     };
     Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn r31_hub_mcp_uses_its_own_launch_filter_before_tool_calls() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let (_dir, hub, _rx) = super::tests::test_hub().await;
+    hub.store
+        .hub_enqueue("hub", "redaction", "fixture")
+        .unwrap();
+    let turn = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let guard = hub
+        .store
+        .guard_turn_output(turn.id, |v| {
+            !polyclave_adapters::output::contains_secret(v, &["fixture-credential"])
+        })
+        .unwrap();
+    hub.store
+        .hub_authorize(turn.id, Some((42, "fake".into())))
+        .unwrap();
+    let app = Router::new()
+        .route("/mcp", post(mcp))
+        .with_state(hub.clone());
+    for (text, status) in [
+        ("fixture-credential", StatusCode::UNAUTHORIZED),
+        (turn.turn_credential(), StatusCode::UNAUTHORIZED),
+        ("hello.txt", StatusCode::OK),
+    ] {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_repo_file","arguments":{"rel_path":text}}});
+        let req = Request::post("/mcp")
+            .header(
+                "authorization",
+                format!("Bearer {}", turn.turn_credential()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), status);
+    }
+    drop(guard);
+    hub.close().await;
 }
 
 pub fn router(hub: Hub) -> Router {

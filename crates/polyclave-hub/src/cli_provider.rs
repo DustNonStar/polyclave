@@ -6,6 +6,7 @@ use crate::{
     },
     Error, Result,
 };
+use polyclave_adapters::output::{contains_secret, diagnostic, launch_secrets, Redactor};
 use polyclave_adapters::{claude_effort_args, codex_effort_args};
 use polyclave_proto::{AgentEvent, MemoryItemDto, ReasoningEffort, Vendor};
 use polyclave_store::{HubCompletion, HubTurn, Store, ThreadDelta};
@@ -476,7 +477,7 @@ pub struct SupervisedCli {
 }
 struct PreparedLaunch {
     spec: polyclave_os::SpawnSpec,
-    secrets: Vec<String>,
+    secrets: Arc<[String]>,
     cleanup: Cleanup,
     prompt_text: String,
     turn_scope: Option<String>,
@@ -559,7 +560,6 @@ impl SupervisedCli {
             env.push((polyclave_os::TURN_SCOPE_ENV.into(), scope.clone().into()));
             Some(scope)
         };
-        let mut secrets = vec![claim.turn_credential().to_owned()];
         match self.vendor {
             Vendor::Codex => {
                 env.push(("CODEX_HOME".into(), self.home.clone().into_os_string()));
@@ -574,12 +574,7 @@ impl SupervisedCli {
                     "CLAUDE_SECURESTORAGE_CONFIG_DIR".into(),
                     polyclave_adapters::claude_secure_storage_dir(),
                 ));
-                for (key, value) in polyclave_adapters::claude_auth_environment() {
-                    if let Some(secret) = value.to_str() {
-                        secrets.push(secret.to_owned());
-                    }
-                    env.push((key, value));
-                }
+                env.extend(polyclave_adapters::claude_auth_environment());
             }
             Vendor::Agy => {
                 env.push(("GEMINI_HOME".into(), self.home.clone().into_os_string()));
@@ -671,6 +666,7 @@ impl SupervisedCli {
                 ),
             ),
         };
+        let secrets = launch_secrets(claim.turn_credential(), &env).ok_or(Error::Credential)?;
         Ok(PreparedLaunch {
             spec: polyclave_os::SpawnSpec {
                 supervisor: self.supervisor.clone(),
@@ -720,6 +716,11 @@ impl SupervisedCli {
             prompt_text,
             turn_scope,
         } = self.prepare_launch(claim, conversation)?;
+        let material = secrets.clone();
+        let _guard = self
+            .store
+            .guard_turn_output(claim.id, move |value| !contains_secret(value, &material))
+            .map_err(|_| Error::Store)?;
         let child = polyclave_os::spawn_supervised(&spec).map_err(|_| Error::NotStarted)?;
         let mut child = ChildGuard(Some(child));
         let identity = child.get_mut()?.identity().clone();
@@ -1141,6 +1142,8 @@ where
 struct CliOutputCollector {
     vendor: Vendor,
     result: HubReply,
+    text: Redactor,
+    reasoning: Redactor,
     done: bool,
     refused_thread: bool,
     saw_activity: bool,
@@ -1153,11 +1156,31 @@ impl CliOutputCollector {
         Self {
             vendor,
             result: HubReply::default(),
+            text: Redactor::default(),
+            reasoning: Redactor::default(),
             done: false,
             refused_thread: false,
             saw_activity: false,
             saw_stream_delta: false,
             size: 0,
+        }
+    }
+
+    fn publish(
+        &mut self,
+        safe: String,
+        reasoning: bool,
+        events: &broadcast::Sender<ProviderEvent>,
+    ) {
+        if safe.is_empty() {
+            return;
+        }
+        if reasoning {
+            self.result.reasoning.push_str(&safe);
+            let _ = events.send(ProviderEvent::Reasoning(safe));
+        } else {
+            self.result.text.push_str(&safe);
+            let _ = events.send(ProviderEvent::Text(safe));
         }
     }
 
@@ -1172,9 +1195,6 @@ impl CliOutputCollector {
         self.size += line.len();
         if self.size > 4 * 1024 * 1024 {
             return Err(Error::Limit);
-        }
-        if secrets.iter().any(|secret| line.contains(secret)) {
-            return Ok(());
         }
         let mut is_assistant_line = false;
         let mut dsh_final_session: Option<String> = None;
@@ -1243,10 +1263,11 @@ impl CliOutputCollector {
             if v["type"] == "result"
                 && !v["is_error"].as_bool().unwrap_or(false)
                 && self.result.text.is_empty()
+                && !self.text.has_pending()
             {
                 if let Some(text) = v["result"].as_str().filter(|s| !s.is_empty()) {
-                    self.result.text.push_str(text);
-                    let _ = events.send(ProviderEvent::Text(text.to_owned()));
+                    let safe = self.text.push(text, secrets);
+                    self.publish(safe, false, events);
                 }
             }
             if matches!(
@@ -1266,7 +1287,7 @@ impl CliOutputCollector {
         };
         match event {
             Some(AgentEvent::Session { id }) => {
-                if id.is_empty() || id.len() > 128 {
+                if id.is_empty() || id.len() > 128 || secrets.iter().any(|v| id.contains(v)) {
                     return Err(Error::Protocol);
                 }
                 store
@@ -1277,21 +1298,21 @@ impl CliOutputCollector {
             Some(AgentEvent::TextDelta { text }) => {
                 self.saw_activity = true;
                 if !(is_assistant_line && self.saw_stream_delta) {
-                    self.result.text.push_str(&text);
-                    let _ = events.send(ProviderEvent::Text(text));
+                    let safe = self.text.push(&text, secrets);
+                    self.publish(safe, false, events);
                 }
             }
             Some(AgentEvent::ReasoningDelta { text }) => {
                 self.saw_activity = true;
-                self.result.reasoning.push_str(&text);
-                let _ = events.send(ProviderEvent::Reasoning(text));
+                let safe = self.reasoning.push(&text, secrets);
+                self.publish(safe, true, events);
             }
             Some(AgentEvent::Finished { success }) => {
                 self.done = success;
                 if success {
                     if self.result.native_thread.is_none() {
                         if let Some(id) = dsh_final_session {
-                            if id.len() > 128 {
+                            if id.len() > 128 || secrets.iter().any(|v| id.contains(v)) {
                                 return Err(Error::Protocol);
                             }
                             store
@@ -1300,10 +1321,10 @@ impl CliOutputCollector {
                             self.result.native_thread = Some(id);
                         }
                     }
-                    if self.result.text.is_empty() {
+                    if self.result.text.is_empty() && !self.text.has_pending() {
                         if let Some(text) = dsh_final_text {
-                            self.result.text.push_str(&text);
-                            let _ = events.send(ProviderEvent::Text(text));
+                            let safe = self.text.push(&text, secrets);
+                            self.publish(safe, false, events);
                         }
                     }
                 }
@@ -1332,10 +1353,7 @@ impl CliOutputCollector {
                 return Err(Error::MissingThread);
             }
             if !stderr_text.trim().is_empty() {
-                let mut sanitized = stderr_text.to_owned();
-                for secret in secrets {
-                    sanitized = sanitized.replace(secret, "[redacted]");
-                }
+                let sanitized = diagnostic(stderr_text, secrets);
                 let end = sanitized.floor_char_boundary(sanitized.len().min(512));
                 eprintln!(
                     "CLI Hub turn {} failed (status {status}): {}",
@@ -1348,6 +1366,10 @@ impl CliOutputCollector {
         if self.result.native_thread.is_none() {
             self.result.native_thread = fallback_thread;
         }
+        let text = self.text.finish(secrets);
+        let thought = self.reasoning.finish(secrets);
+        self.publish(text, false, events);
+        self.publish(thought, true, events);
         let _ = events.send(ProviderEvent::Finished);
         Ok(self.result)
     }
@@ -1874,6 +1896,42 @@ mod ledger_tests {
     fn execute(p: &CliHubProvider, t: HubTurn) {
         let (tx, _) = broadcast::channel(8);
         p.reply(t, "system", &[], tx).unwrap();
+    }
+
+    #[test]
+    fn r31_cli_decoded_frames_never_reassemble_a_credential_in_events_or_reply() {
+        let (_dir, store, _) = fixture();
+        store.hub_enqueue("s", "once", "question").unwrap();
+        let turn = claim(&store);
+        store.hub_authorize(turn.id, None).unwrap();
+        let secrets = vec!["marker-redaction".to_owned()];
+        let mut collector = CliOutputCollector::new(Vendor::Claude);
+        let (tx, mut rx) = broadcast::channel(16);
+        for line in [
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok mark"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"why marker-"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"er-\u0072edaction."}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"redaction!"}}}"#,
+            r#"{"type":"result","result":"ignored"}"#,
+        ] {
+            collector
+                .push_line(line, &secrets, &store, &turn, &tx)
+                .unwrap();
+        }
+        let reply = collector.finish(0, "", &secrets, &turn, None, &tx).unwrap();
+        assert_eq!(reply.text, "ok [redacted].");
+        assert_eq!(reply.reasoning, "why [redacted]!");
+        let mut text = String::new();
+        let mut thought = String::new();
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                ProviderEvent::Text(s) => text.push_str(&s),
+                ProviderEvent::Reasoning(s) => thought.push_str(&s),
+                _ => {}
+            }
+        }
+        assert_eq!(text, reply.text);
+        assert_eq!(thought, reply.reasoning);
     }
 
     #[test]

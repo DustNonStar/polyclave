@@ -94,6 +94,13 @@ impl Mcp {
             Ok(None) => return StatusCode::UNAUTHORIZED.into_response(),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
+        if !self
+            .store
+            .turn_output_allowed(turn.id, &request)
+            .unwrap_or(false)
+        {
+            return rpc_error(Value::Null, -32602, "Invalid arguments");
+        }
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         if !(id.is_null()
             || id.is_i64()

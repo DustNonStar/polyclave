@@ -475,3 +475,62 @@ async fn submit_result_refuses_a_claim_it_cannot_understand() {
     assert_eq!(accepted(&store), 1, "{body}");
     assert!(claim_rows(&store, &sha).is_empty());
 }
+
+#[tokio::test]
+async fn r31_launch_material_is_scoped_and_rejected_before_worker_tool_writes() {
+    use polyclave_adapters::output::{contains_secret, launch_secrets};
+    let (_dir, store, app) = fixture(None);
+    store
+        .write(|db| {
+            db.execute("UPDATE turns SET os_proc_id=42 WHERE id=1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let marker = "synthetic-launch-value";
+    let material =
+        launch_secrets(WORKER, &[("CLAUDE_CODE_OAUTH_TOKEN".into(), marker.into())]).unwrap();
+    let guard = store
+        .guard_turn_output(1, move |value| !contains_secret(value, &material))
+        .unwrap();
+    assert!(store.guard_turn_output(1, |_| true).is_err());
+    let mut report = submit("a");
+    report["report"] = json!(marker);
+    for (tool, args) in [
+        ("submit_result", report),
+        ("report_progress", json!({"text":marker})),
+        ("report_blocked", json!({"reason":marker})),
+        ("commit_and_stage", json!({"message":marker})),
+        (
+            "memory_propose",
+            json!({"kind":"decision","title":"t","content":marker}),
+        ),
+    ] {
+        let (_, reply) = call(app.clone(), WORKER, tool, args).await;
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(!reply.to_string().contains(marker));
+    }
+    assert_eq!(accepted(&store), 0);
+    let (_, ok) = call(
+        app.clone(),
+        WORKER,
+        "report_progress",
+        json!({"text":"normal step"}),
+    )
+    .await;
+    assert_eq!(ok["result"]["isError"], false);
+    assert!(store.turn_output_allowed(5, &json!(marker)).unwrap());
+    drop(guard);
+    // A late call while the DB has not yet recorded settlement is denied.
+    let (_, late) = call(app, WORKER, "submit_result", submit("a")).await;
+    assert!(late.get("error").is_some());
+    assert_eq!(accepted(&store), 0);
+    store
+        .read(move |db| {
+            for table in ["events", "change_log", "results"] {
+                let sql = format!("SELECT count(*) FROM {table} WHERE instr(payload_json,?1)>0");
+                assert_eq!(db.query_row(&sql, [marker], |r| r.get::<_, i64>(0))?, 0);
+            }
+            Ok(())
+        })
+        .unwrap();
+}

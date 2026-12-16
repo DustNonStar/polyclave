@@ -22,6 +22,21 @@ pub struct Store(Arc<Inner>);
 #[cfg(test)]
 type ReadGate = Box<dyn FnOnce() + Send>;
 
+// Only a scoped predicate is shared with the local MCP handler. It is
+// never serialized, attached to a database job, or shared across stores.
+type TurnFilter = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
+struct TurnGuard(Arc<Inner>, i64);
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        self.0
+            .turn_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
+
 struct Inner {
     path: PathBuf,
     sender: Option<mpsc::SyncSender<Job>>,
@@ -33,6 +48,7 @@ struct Inner {
     read_gate: Mutex<Option<ReadGate>>,
     mcp_activity: Mutex<HashMap<i64, Instant>>,
     turn_activity: Mutex<HashMap<i64, Instant>>,
+    turn_filters: Mutex<HashMap<i64, TurnFilter>>,
 }
 
 impl Drop for Inner {
@@ -183,7 +199,44 @@ impl Store {
             read_gate: Mutex::new(None),
             mcp_activity: Mutex::new(HashMap::new()),
             turn_activity: Mutex::new(HashMap::new()),
+            turn_filters: Mutex::new(HashMap::new()),
         })))
+    }
+
+    pub fn guard_turn_output(
+        &self,
+        turn: i64,
+        allow: impl Fn(&Value) -> bool + Send + Sync + 'static,
+    ) -> Result<impl Drop> {
+        let mut filters = self.0.turn_filters.lock().map_err(|_| Error::Closed)?;
+        if filters.contains_key(&turn) {
+            return Err(Error::ConflictError);
+        }
+        filters.insert(turn, Arc::new(allow));
+        Ok(TurnGuard(self.0.clone(), turn))
+    }
+
+    pub fn turn_output_allowed(&self, turn: i64, value: &Value) -> Result<bool> {
+        let filter = self
+            .0
+            .turn_filters
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .get(&turn)
+            .cloned();
+        if let Some(allow) = filter {
+            return Ok(allow(value));
+        }
+        // A late RPC from a released process must fail closed between
+        // process teardown and the terminal ledger transaction. In-process
+        // turns (e.g. consult) never received a CLI environment.
+        self.read(|db| {
+            Ok(db.query_row(
+                "SELECT os_proc_id IS NULL FROM turns WHERE id=?1",
+                [turn],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     /// Returns the filesystem path to the SQLite database file.
