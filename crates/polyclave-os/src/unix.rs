@@ -175,20 +175,23 @@ fn wait_for_group_gone(pgid: i32, deadline: Instant) -> io::Result<()> {
     loop {
         // Read only after reaping. Reuse can cause a conservative failure but
         // never a signal to another group. EPERM is not evidence of absence.
+        // Darwin answers EPERM while only zombies remain in the group; they
+        // are reaped shortly, so keep asking until ESRCH or the deadline.
+        let mut last = None;
         if unsafe { libc::kill(-pgid, 0) } != 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::ESRCH) => return Ok(()),
                 Some(libc::EINTR) => {}
+                Some(libc::EPERM) => last = Some(err),
                 _ => return Err(err),
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "process group still present",
-            ));
+            return Err(last.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "process group still present")
+            }));
         }
         std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
     }
@@ -211,9 +214,18 @@ fn drain_owned_group(mut child: Child) -> io::Result<std::process::ExitStatus> {
         // Covers ordinary exit and helpers forked during cancellation. Darwin
         // may refuse a zombie-only group; require kernel-confirmed absence below.
         let _ = signal_group(pgid, libc::SIGKILL);
-        child
-            .try_wait()?
-            .ok_or_else(|| io::Error::other("missing child exit status"))
+        // waitid(WNOWAIT) can report the exit a moment before waitpid can
+        // collect it; poll within the same deadline.
+        loop {
+            if let Some(status) = child.try_wait()? {
+                break Ok(status);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(io::Error::other("missing child exit status"));
+            }
+            std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
+        }
     })();
     let status = match result {
         Ok(status) => status,

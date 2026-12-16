@@ -64,7 +64,8 @@ fn broker_interruption_and_deadline_also_drain_the_group() {
             assert!(Instant::now() < deadline, "no live helper observed");
             Ok(())
         });
-        assert_eq!(result.unwrap_err().kind(), cause);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), cause, "{cause:?} round returned {error}");
         assert!(process_identity(observed.get().unwrap()).unwrap().is_none());
     }
 }
