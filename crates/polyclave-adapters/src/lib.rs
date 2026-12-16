@@ -116,6 +116,8 @@ const fn isolation_vendor_label(vendor: Vendor) -> &'static str {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("{} credential source is ambiguous or unavailable; check its configured directory", isolation_vendor_label(*.0))]
+    VendorSource(Vendor),
     #[error("invalid worker configuration")]
     Invalid,
     #[error("{} worker not started: no verified external filesystem and network sandbox is available", isolation_vendor_label(*.0))]
@@ -220,24 +222,71 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn default_vendor_source(vendor: Vendor) -> Option<PathBuf> {
-    match vendor {
-        Vendor::Codex => std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| user_home_dir().map(|h| h.join(".codex"))),
-        Vendor::Claude => std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(|| user_home_dir().map(|h| h.join(".claude"))),
-        Vendor::Agy => std::env::var_os("AGY_HOME")
-            .or_else(|| std::env::var_os("GEMINI_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| user_home_dir().map(|h| h.join(".gemini"))),
-        Vendor::Dsh => std::env::var_os("DSH_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| user_home_dir().map(|h| h.join(".dsh"))),
-        Vendor::Mcode => None,
+fn resolved_root(path: &Path, vendor: Vendor) -> Result<PathBuf, Error> {
+    // Resolve again for each launch. A conventional directory may not
+    // exist yet. Only synthesize missing suffixes below a verified parent;
+    // a dangling link, an unreadable target or a relative root is ambiguous.
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|p| p == std::path::Component::ParentDir)
+    {
+        return Err(Error::VendorSource(vendor));
     }
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                let real =
+                    canonical_real_path(ancestor).map_err(|_| Error::VendorSource(vendor))?;
+                if !real.is_dir() {
+                    return Err(Error::VendorSource(vendor));
+                }
+                let suffix = path.strip_prefix(ancestor).map_err(|_| Error::Invalid)?;
+                let result = if suffix.as_os_str().is_empty() {
+                    real
+                } else {
+                    real.join(suffix)
+                };
+                if result.parent().is_none() {
+                    return Err(Error::VendorSource(vendor));
+                }
+                return Ok(result);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(Error::VendorSource(vendor)),
+        }
+    }
+    Err(Error::VendorSource(vendor))
+}
+
+/// The first entry is used for provisioning. Sandbox policy must also
+/// protect *inactive* overrides and the conventional path.
+fn vendor_sources(
+    vendor: Vendor,
+    home: Option<&Path>,
+    getenv: impl Fn(&str) -> Option<OsString>,
+) -> Vec<PathBuf> {
+    let (keys, default): (&[&str], _) = match vendor {
+        Vendor::Codex => (&["CODEX_HOME"], ".codex"),
+        Vendor::Claude => (&["CLAUDE_CONFIG_DIR"], ".claude"),
+        Vendor::Agy => (&["AGY_HOME", "GEMINI_HOME"], ".gemini"),
+        Vendor::Dsh => (&["DSH_HOME"], ".dsh"),
+        Vendor::Mcode => return Vec::new(), // own native isolated login
+    };
+    keys.iter()
+        .filter_map(|key| getenv(key))
+        .filter(|path| vendor != Vendor::Dsh || !path.is_empty())
+        .map(PathBuf::from)
+        .chain(home.map(|dir| dir.join(default)))
+        .collect()
+}
+
+fn default_vendor_source(vendor: Vendor) -> Option<PathBuf> {
+    vendor_sources(vendor, user_home_dir().as_deref(), |key| {
+        std::env::var_os(key)
+    })
+    .into_iter()
+    .next()
 }
 
 /// Returns the user's `dsh` home directory (`DSH_HOME` if set and non-empty, else `~/.dsh`).
@@ -283,7 +332,8 @@ pub fn prepare_isolated_home_from(
     vendor: Vendor,
     source_dir: Option<&Path>,
 ) -> Result<PathBuf, Error> {
-    prepare_home_under(state_dir, "isolated-homes", vendor, source_dir)
+    let source = source_dir.map(|p| resolved_root(p, vendor)).transpose()?;
+    prepare_home_under(state_dir, "isolated-homes", vendor, source.as_deref())
 }
 
 /// Prepares `<state_dir>/hub-homes/<vendor>` for the Hub and one-shot reviewer
@@ -362,16 +412,8 @@ fn prepare_home_under(
     )
 }
 
-fn prepare_home_under_with_migration(
-    state_dir: &Path,
-    bucket: &str,
-    vendor: Vendor,
-    source_dir: Option<&Path>,
-    migrate_hub_state: bool,
-    hub_thread_ids: &[String],
-) -> Result<PathBuf, Error> {
-    let vendor_name = vendor_capabilities(vendor).cli_name;
-    let entries: &[&str] = match vendor {
+fn credential_entries(vendor: Vendor) -> &'static [&'static str] {
+    match vendor {
         Vendor::Codex => &["auth.json"],
         Vendor::Claude => &[".credentials.json"],
         Vendor::Agy => &[
@@ -381,7 +423,19 @@ fn prepare_home_under_with_migration(
         ],
         Vendor::Dsh => &[".credentials.yaml", "auth.json", "credentials.json"],
         Vendor::Mcode => &[],
-    };
+    }
+}
+
+fn prepare_home_under_with_migration(
+    state_dir: &Path,
+    bucket: &str,
+    vendor: Vendor,
+    source_dir: Option<&Path>,
+    migrate_hub_state: bool,
+    hub_thread_ids: &[String],
+) -> Result<PathBuf, Error> {
+    let vendor_name = vendor_capabilities(vendor).cli_name;
+    let entries = credential_entries(vendor);
     let parent = state_dir.join(bucket);
     let isolated = parent.join(vendor_name);
     for p in [&parent, &isolated] {

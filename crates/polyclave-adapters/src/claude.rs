@@ -13,50 +13,16 @@ use std::{os::unix::fs::MetadataExt, path::PathBuf};
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
-struct VendorSensitivePaths {
-    vendor: Vendor,
-    home_subpaths: &'static [&'static str],
-    home_literals: &'static [&'static str],
-}
-
-#[cfg(target_os = "macos")]
-const VENDOR_CREDENTIAL_PATHS: &[VendorSensitivePaths] = &[
-    VendorSensitivePaths {
-        vendor: Vendor::Codex,
-        home_subpaths: &[".codex"],
-        home_literals: &[],
-    },
-    VendorSensitivePaths {
-        vendor: Vendor::Claude,
-        home_subpaths: &[".claude"],
-        home_literals: &[".claude.json"],
-    },
-    VendorSensitivePaths {
-        vendor: Vendor::Agy,
-        // agy keeps its login in ~/.gemini and the user's login keychain.
-        home_subpaths: &[".gemini", "Library/Keychains"],
-        home_literals: &[],
-    },
-    VendorSensitivePaths {
-        vendor: Vendor::Dsh,
-        home_subpaths: &[".dsh"],
-        home_literals: &[],
-    },
-    VendorSensitivePaths {
-        vendor: Vendor::Mcode,
-        home_subpaths: &[".minimax"],
-        home_literals: &[],
-    },
-];
-
-#[cfg(target_os = "macos")]
 const ALWAYS_DENIED_HOME_SUBPATHS: &[&str] = &[
+    ".minimax",
     ".ssh",
     ".config/gh",
     ".aws",
     ".gnupg",
     ".kube",
     ".config/gcloud",
+    ".config/op",
+    "Library/Group Containers",
     ".zsh_sessions",
     "Library/Safari",
     "Library/Application Support/Google/Chrome",
@@ -72,7 +38,11 @@ const ALWAYS_DENIED_HOME_SUBPATHS: &[&str] = &[
 
 #[cfg(target_os = "macos")]
 const ALWAYS_DENIED_HOME_LITERALS: &[&str] = &[
+    ".claude.json",
     ".netrc",
+    ".docker/config.json",
+    ".config/git/credentials",
+    ".pypirc",
     ".git-credentials",
     ".zsh_history",
     ".bash_history",
@@ -124,7 +94,8 @@ fn canonical_or_parent_join(path: &Path) -> Result<PathBuf, Error> {
 pub struct MacosSeatbeltIsolation {
     sandbox_exec: PathBuf,
     state_dir: PathBuf,
-    home_dir: Option<PathBuf>,
+    home_dir: PathBuf,
+    explicit_home: bool,
     dsh_home: Option<PathBuf>,
     proxy_urls: Vec<String>,
 }
@@ -137,10 +108,14 @@ impl MacosSeatbeltIsolation {
             return None;
         }
         let state_dir = polyclave_os::canonical_real_path(state_dir).ok()?;
-        let home_dir =
-            crate::user_home_dir().and_then(|home| polyclave_os::canonical_real_path(&home).ok());
-        let dsh_home = crate::default_vendor_source(Vendor::Dsh)
-            .map(|dir| polyclave_os::canonical_real_path(&dir).unwrap_or(dir));
+        let home = crate::user_home_dir()?;
+        if !home.is_absolute() {
+            return None;
+        }
+        let home_dir = canonical_real_path(&home).ok()?;
+        if home_dir.parent().is_none() || !home_dir.is_dir() {
+            return None;
+        }
         let proxy_urls = [
             "HTTPS_PROXY",
             "https_proxy",
@@ -157,24 +132,139 @@ impl MacosSeatbeltIsolation {
             sandbox_exec,
             state_dir,
             home_dir,
-            dsh_home,
+            explicit_home: false,
+            dsh_home: None,
             proxy_urls,
         })
     }
 
+    /// Supply a synthetic home for Worker policy fixtures. Host checks
+    /// still deny configured real sources outside the supplied home.
     pub fn with_home_dir(mut self, home_dir: PathBuf) -> Self {
-        self.home_dir = Some(polyclave_os::canonical_real_path(&home_dir).unwrap_or(home_dir));
+        self.home_dir = home_dir;
+        self.explicit_home = true;
         self
     }
 
     pub fn with_dsh_home(mut self, dsh_home: PathBuf) -> Self {
-        self.dsh_home = Some(polyclave_os::canonical_real_path(&dsh_home).unwrap_or(dsh_home));
+        self.dsh_home = Some(dsh_home);
         self
     }
 
     pub fn with_proxy_urls(mut self, proxy_urls: Vec<String>) -> Self {
         self.proxy_urls = proxy_urls;
         self
+    }
+
+    fn sources(&self, vendor: Vendor, host_check: bool) -> Vec<PathBuf> {
+        crate::vendor_sources(vendor, Some(&self.home_dir), |key| {
+            if key == "DSH_HOME" && self.dsh_home.is_some() {
+                return self.dsh_home.clone().map(PathBuf::into_os_string);
+            }
+            if self.explicit_home && !host_check {
+                return None;
+            }
+            std::env::var_os(key)
+        })
+    }
+
+    fn vendor_read_rules(
+        &self,
+        spec: &SeatbeltProfileSpec<'_>,
+        denied: &mut String,
+    ) -> Result<String, Error> {
+        let active = spec.exempt_vendor_credentials;
+        let mut other = Vec::new();
+        let mut own = None;
+        let mut own_parents = Vec::new();
+        for vendor in crate::ALL_VENDORS {
+            let mut seen = Vec::new();
+            for source in self.sources(vendor, !spec.allow_home_by_default) {
+                let root = crate::resolved_root(&source, vendor)?;
+                if seen.contains(&root) {
+                    continue;
+                }
+                if Some(vendor) == active && seen.is_empty() {
+                    own = Some((vendor, root.clone()));
+                } else if Some(vendor) == active && seen[0].starts_with(&root) {
+                    // A dedicated profile inside the conventional directory
+                    // can keep its own login without exposing its siblings.
+                    own_parents.push(root.clone());
+                } else {
+                    denied.push_str(&format!(
+                        " (subpath \"{}\")",
+                        Self::escape_sbpl_path(&root)?
+                    ));
+                    for name in crate::credential_entries(vendor) {
+                        let entry = root.join(name);
+                        if entry.try_exists()? {
+                            let target = canonical_real_path(&entry)?;
+                            if !target.starts_with(&root) {
+                                denied.push_str(&format!(
+                                    " (literal \"{}\")",
+                                    Self::escape_sbpl_path(&target)?
+                                ));
+                            }
+                        }
+                    }
+                    other.push(root.clone());
+                }
+                seen.push(root);
+            }
+        }
+        // AGY uses its native login keychain. Do not infer authorization to
+        // any other service from this file permission.
+        if active != Some(Vendor::Agy) {
+            let keychain = Self::escape_sbpl_path(&self.home_dir.join("Library/Keychains"))?;
+            denied.push_str(&format!(" (subpath \"{keychain}\")"));
+        }
+        let Some((vendor, root)) = own else {
+            return Ok(String::new());
+        };
+        if other
+            .iter()
+            .any(|p| root.starts_with(p) || p.starts_with(&root))
+        {
+            return Err(Error::VendorSource(vendor));
+        }
+
+        // No blanket same-vendor exemption. Keep only provisioning targets,
+        // not user history, settings or other MCP registrations.
+        let mut files: Vec<_> = crate::credential_entries(vendor)
+            .iter()
+            .map(|name| root.join(name))
+            .collect();
+        if vendor == Vendor::Dsh {
+            files.push(root.join("profiles/headless/cordis.patch.yml"));
+        }
+        let mut exceptions = Vec::new();
+        for path in &files {
+            if path.try_exists()? && (canonical_real_path(path)? != *path || !path.is_file()) {
+                return Err(Error::VendorSource(vendor));
+            }
+            exceptions.push(format!("(literal \"{}\")", Self::escape_sbpl_path(path)?));
+        }
+        exceptions.push(format!(
+            "(subpath \"{}\")",
+            Self::escape_sbpl_path(&root.join("skills"))?
+        ));
+        let metadata = Self::ancestor_literals(&root, &files)?;
+        let mut rules = String::new();
+        for parent in own_parents {
+            rules.push_str(&format!(
+                "(deny file-read* (require-all (subpath \"{}\") (require-not (subpath \"{}\"))))\n\
+                 (allow file-read-metadata {})\n",
+                Self::escape_sbpl_path(&parent)?,
+                Self::escape_sbpl_path(&root)?,
+                Self::ancestor_literals(&parent, std::slice::from_ref(&root))?
+            ));
+        }
+        Ok(format!(
+            "{rules}(deny file-read* (require-all (subpath \"{}\") (require-not (require-any {}))))\n\
+             (allow file-read-metadata {metadata})\n",
+            Self::escape_sbpl_path(&root)?,
+            exceptions.join(" ")
+        ))
     }
 
     fn isolated_home_for(&self, vendor: Vendor) -> PathBuf {
@@ -275,10 +365,7 @@ impl MacosSeatbeltIsolation {
         trimmed.split('#').next().unwrap_or("").trim()
     }
 
-    fn dsh_loopback_ports(&self) -> Vec<u16> {
-        let Some(dsh_home) = &self.dsh_home else {
-            return Vec::new();
-        };
+    fn dsh_loopback_ports(dsh_home: &Path) -> Vec<u16> {
         let patch_path = dsh_home
             .join("profiles")
             .join("headless")
@@ -416,7 +503,8 @@ impl MacosSeatbeltIsolation {
             loopback_rules.push(format!("(remote tcp \"localhost:{port}\")"));
         }
         if vendor == Vendor::Dsh {
-            for port in self.dsh_loopback_ports() {
+            let source = self.sources(Vendor::Dsh, false);
+            for port in Self::dsh_loopback_ports(&crate::resolved_root(&source[0], vendor)?) {
                 let rule = format!("(remote tcp \"localhost:{port}\")");
                 if !loopback_rules.contains(&rule) {
                     loopback_rules.push(rule);
@@ -513,52 +601,52 @@ impl MacosSeatbeltIsolation {
             )
         };
 
+        let home = &canonical_real_path(&self.home_dir)?;
+        if !self.home_dir.is_absolute() || home.parent().is_none() || !home.is_dir() {
+            return Err(Error::Invalid);
+        }
         let home_read_rule = if !spec.allow_home_by_default {
-            if let Some(home) = &self.home_dir {
-                let home_escaped = Self::escape_sbpl_path(home)?;
-                let mut home_exception_clauses = Vec::new();
-                let mut home_allowed_paths = Vec::new();
-                for path in spec
-                    .write_roots
-                    .iter()
-                    .chain(spec.read_only_subpaths.iter())
-                {
-                    if path != home && path.strip_prefix(home).is_ok() {
-                        let escaped = Self::escape_sbpl_path(path)?;
-                        let clause = format!("(subpath \"{escaped}\")");
-                        if !home_exception_clauses.contains(&clause) {
-                            home_exception_clauses.push(clause);
-                        }
-                        if !home_allowed_paths.contains(path) {
-                            home_allowed_paths.push(path.clone());
-                        }
+            let home_escaped = Self::escape_sbpl_path(home)?;
+            let mut home_exception_clauses = Vec::new();
+            let mut home_allowed_paths = Vec::new();
+            for path in spec
+                .write_roots
+                .iter()
+                .chain(spec.read_only_subpaths.iter())
+            {
+                if path != home && path.strip_prefix(home).is_ok() {
+                    let escaped = Self::escape_sbpl_path(path)?;
+                    let clause = format!("(subpath \"{escaped}\")");
+                    if !home_exception_clauses.contains(&clause) {
+                        home_exception_clauses.push(clause);
+                    }
+                    if !home_allowed_paths.contains(path) {
+                        home_allowed_paths.push(path.clone());
                     }
                 }
-                for path in spec.read_only_literals {
-                    if path != home && path.strip_prefix(home).is_ok() {
-                        let escaped = Self::escape_sbpl_path(path)?;
-                        let clause = format!("(literal \"{escaped}\")");
-                        if !home_exception_clauses.contains(&clause) {
-                            home_exception_clauses.push(clause);
-                        }
-                        if !home_allowed_paths.contains(path) {
-                            home_allowed_paths.push(path.clone());
-                        }
+            }
+            for path in spec.read_only_literals {
+                if path != home && path.strip_prefix(home).is_ok() {
+                    let escaped = Self::escape_sbpl_path(path)?;
+                    let clause = format!("(literal \"{escaped}\")");
+                    if !home_exception_clauses.contains(&clause) {
+                        home_exception_clauses.push(clause);
+                    }
+                    if !home_allowed_paths.contains(path) {
+                        home_allowed_paths.push(path.clone());
                     }
                 }
-                if home_exception_clauses.is_empty() {
-                    format!("(deny file-read* (subpath \"{home_escaped}\"))\n")
-                } else {
-                    let home_metadata = Self::ancestor_literals(home, &home_allowed_paths)?;
-                    let home_exceptions = home_exception_clauses.join(" ");
-                    format!(
-                        "(deny file-read* (require-all (subpath \"{home_escaped}\")\n\
+            }
+            if home_exception_clauses.is_empty() {
+                format!("(deny file-read* (subpath \"{home_escaped}\"))\n")
+            } else {
+                let home_metadata = Self::ancestor_literals(home, &home_allowed_paths)?;
+                let home_exceptions = home_exception_clauses.join(" ");
+                format!(
+                    "(deny file-read* (require-all (subpath \"{home_escaped}\")\n\
                               (require-not (require-any {home_exceptions}))))\n\
                          (allow file-read-metadata {home_metadata})\n"
-                    )
-                }
-            } else {
-                String::new()
+                )
             }
         } else {
             String::new()
@@ -567,38 +655,17 @@ impl MacosSeatbeltIsolation {
         let mut sensitive_reads = String::from(
             "(subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\")",
         );
-        if let Some(home) = &self.home_dir {
-            for entry in VENDOR_CREDENTIAL_PATHS {
-                if Some(entry.vendor) == spec.exempt_vendor_credentials {
-                    continue;
-                }
-                for rel in entry.home_subpaths {
-                    let path = Self::escape_sbpl_path(&home.join(rel))?;
-                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
-                }
-                for rel in entry.home_literals {
-                    let path = Self::escape_sbpl_path(&home.join(rel))?;
-                    sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
-                }
-            }
-            for rel in ALWAYS_DENIED_HOME_SUBPATHS {
-                let path = Self::escape_sbpl_path(&home.join(rel))?;
-                sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
-            }
-            for rel in ALWAYS_DENIED_HOME_LITERALS {
-                let path = Self::escape_sbpl_path(&home.join(rel))?;
-                sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
-            }
+        let own_read_rule = self.vendor_read_rules(spec, &mut sensitive_reads)?;
+        for rel in ALWAYS_DENIED_HOME_SUBPATHS {
+            let path = Self::escape_sbpl_path(&home.join(rel))?;
+            sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
         }
-        if spec.exempt_vendor_credentials != Some(Vendor::Dsh) {
-            if let Some(dsh_home) = &self.dsh_home {
-                let default_dsh = self.home_dir.as_ref().map(|h| h.join(".dsh"));
-                if default_dsh.as_ref() != Some(dsh_home) {
-                    let path = Self::escape_sbpl_path(dsh_home)?;
-                    sensitive_reads.push_str(&format!(" (subpath \"{path}\")"));
-                }
-            }
+        for rel in ALWAYS_DENIED_HOME_LITERALS {
+            let path = Self::escape_sbpl_path(&home.join(rel))?;
+            sensitive_reads.push_str(&format!(" (literal \"{path}\")"));
         }
+        // Keep Cargo's registry cache and package manager settings readable.
+        let cargo = Self::escape_sbpl_path(&home.join(".cargo"))?;
         for path in spec.extra_denied_reads {
             let escaped = Self::escape_sbpl_path(path)?;
             sensitive_reads.push_str(&format!(" (subpath \"{escaped}\")"));
@@ -655,11 +722,14 @@ impl MacosSeatbeltIsolation {
              (allow process*)\n\
              (allow sysctl-read)\n\
              (allow mach-lookup)\n\
+             (deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n\
              (allow ipc-posix*)\n\
              (allow signal (target same-sandbox))\n\
              (allow file-read*)\n\
              {state_read_rule}\
              {home_read_rule}\
+             {own_read_rule}\
+             (deny file-read* (literal \"{cargo}/credentials\") (literal \"{cargo}/credentials.toml\"))\n\
              (deny file-read* {sensitive_reads})\n\
              {network_bind_and_inbound}\
              (deny file-read* (regex #\"^/dev/ttys[0-9]+$\"))\n\
