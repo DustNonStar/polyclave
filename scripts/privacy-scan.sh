@@ -13,12 +13,19 @@ import subprocess
 import sys
 
 PRIVATE = re.compile(
-    rb"/Users/[A-Za-z]|/home/[a-z]|C:\\Users\\|BEGIN [A-Z ]*PRIVATE KEY|"
-    rb"sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github[_]pat[_]|"
+    rb"/(?:Users|home)/[A-Za-z]|C:\\Users\\|(?i:[a-z]:[\\/]+users[\\/]+[a-z0-9_.-])|"
+    rb"BEGIN [A-Z ]*PRIVATE KEY|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+    rb"github[_]pat[_]|AIza[0-9A-Za-z_-]{35}|"
     rb"AKIA[0-9A-Z]{16}|xox[abp]-"
 )
 EMAIL = re.compile(rb"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 PLACEHOLDER = (b"@example.com", b"@example.invalid", b"@example.org")
+# Narrow exception for known AI attribution lines, not for ordinary content.
+AI_TRAILER = re.compile(
+    rb"(?im)^Co-authored-by:[ \t]+(?:"
+    rb"(?:OpenAI )?(?:Codex|ChatGPT)\b[A-Za-z0-9 .()_-]*<noreply@openai\.com>|"
+    rb"Claude\b[A-Za-z0-9 .()_-]*<noreply@anthropic\.com>)[ \t]*\r?$"
+)
 
 
 def git(*args):
@@ -46,8 +53,29 @@ def inspect(data, location):
                 findings.add((location, "email address"))
 
 
+def prohibited(path):
+    parts = path.split(b"/")
+    return (b".sqlite" in path or b"/.impeccable/critique/" in b"/" + path
+            or any(part.startswith((b".env", b".state-"))
+                   or part in (b".handcheck", b"node_modules", b"local-auth.token",
+                               b"mesh-root.key", b"daemon.log") for part in parts))
+
+
+def binary(data):
+    if b"\0" in data:
+        return True
+    try:
+        data.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        return True
+
+
 def scan_commit(commit, parents):
-    header = git("cat-file", "commit", commit).partition(b"\n\n")[0]
+    header, message = git("cat-file", "commit", commit).split(b"\n\n", 1)
+    inspect(header, commit[:12])
+    # Only exempt the address; an attribution name still has to be safe.
+    inspect(AI_TRAILER.sub(lambda m: m[0].split(b"<", 1)[0], message), commit[:12])
     for role in (b"author", b"committer"):
         match = re.search(rb"^" + role + rb" .*? <([^>]*)> ", header, re.M)
         if not match:
@@ -66,8 +94,8 @@ def scan_commit(commit, parents):
     for raw, path in zip(records[::2], records[1::2]):
         old_mode, mode, old, new, status = raw.decode("ascii").split()
         location = commit[:12] + ":" + new[:12]
-        if path.startswith((b".handcheck/", b".impeccable/critique/", b".state-",
-                            b"node_modules/", b".env")) or b".sqlite" in path:
+        inspect(path, location)
+        if prohibited(path):
             findings.add((location, "prohibited path"))
         if mode == "160000":  # A gitlink records an object ID, not a file.
             continue
@@ -75,10 +103,14 @@ def scan_commit(commit, parents):
         if path != b"Cargo.lock" and size > 400000:
             findings.add((location, "file over 400 KB"))
             continue
-        if path == b"scripts/privacy-scan.sh":
-            continue
-        if status == "A" or old_mode == ":160000":
-            inspect(git("cat-file", "blob", new), location)
+        # New blobs and changed non-text blobs are scanned as raw bytes in full
+        # (including embedded text, not decoded images or archive contents).
+        # For existing UTF-8 text only additions are in scope, including this file.
+        blob = git("cat-file", "blob", new)
+        if len(blob) != size:
+            raise ValueError
+        if status == "A" or old_mode == ":160000" or binary(blob):
+            inspect(blob, location)
         elif old != new:
             patch = git("diff", "--no-ext-diff", "--no-textconv", "--no-color",
                         "--text", "-U0", old, new, "--")
@@ -93,9 +125,11 @@ def scan():
     base = resolve(sys.argv[1] if len(sys.argv) == 2 else "origin/main")
     head = resolve("HEAD")
     if git("rev-parse", "--is-shallow-repository").strip() != b"false":
-        raise ValueError
+        print("privacy-scan: incomplete: full Git history required", file=sys.stderr)
+        return 2
     # Pin both endpoints once; neither a changing ref nor the worktree is input.
-    for line in git("rev-list", "--parents", base + ".." + head, "--").splitlines():
+    commits = git("rev-list", "--parents", base + ".." + head, "--")
+    for line in commits.splitlines():
         commit, *parents = line.decode("ascii").split()
         scan_commit(commit, parents)
     for location, rule in sorted(findings):

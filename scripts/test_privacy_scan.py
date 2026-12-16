@@ -119,6 +119,104 @@ class PrivacyScan(unittest.TestCase):
                 self.env[field] = old
                 self.scan(1, "HEAD^")
 
+    def test_special_names_and_committed_size_not_checkout_size(self):
+        filename = "nested/a b\t\n雪 [*]\"\\-.txt"
+        self.add(filename, b"x" * 400000)
+        self.commit()
+        self.scan(0, self.base)
+        self.add(filename, b"x" * 400001)
+        self.commit()
+        self.add(filename, b"small")
+        self.assertIn("over 400 KB", self.scan(1, "HEAD^"))
+        self.commit()
+        self.scan(0, "HEAD^")
+        self.scan(1, self.base)  # Transient oversized blob was still published.
+
+    def test_lock_size_exception_still_inspects_contents(self):
+        self.add("Cargo.lock", b"x" * 400001)
+        self.commit()
+        self.scan(0, self.base)
+        self.add("Cargo.lock", b"x" * 400001 + b"\n" + CONTACT.encode())
+        self.commit()
+        self.scan(1, self.base)
+
+    def test_nested_rename_and_filename_rules(self):
+        self.add("nested/original")
+        self.commit()
+        self.git("mv", "--", "nested/original", "nested/.env with\nspace")
+        self.commit()
+        self.assertIn("prohibited path", self.scan(1, "HEAD^"))
+        for name in ("dir/node_modules/file", "temp/.state-app/data",
+                     "sub/local-auth.token", "nested/" + CONTACT):
+            with self.subTest(name=name):
+                self.add(name)
+                self.commit()
+                self.scan(1, "HEAD^")
+
+    def test_commit_body_and_attribution(self):
+        self.commit(
+            "Allowed attribution\n\n"
+            "Co-authored-by: Codex <noreply" + "@openai.com>\n"
+            "Co-Authored-By: Claude Opus 5.5 <noreply" + "@anthropic.com>\n"
+            "Co-authored-by: test[bot] <100+test[bot]@users.noreply.github.com>"
+        )
+        self.scan(0, self.base)
+        for message in ("subject " + CONTACT, "subject\n\n" + CONTACT,
+                        "subject\n\nCo-authored-by: Test <" + CONTACT + ">",
+                        "subject\n\nordinary address: noreply" + "@openai.com"):
+            with self.subTest(message=message):
+                self.commit(message)
+                self.scan(1, "HEAD^")
+        self.env["GIT_AUTHOR_NAME"] = CONTACT
+        self.commit()
+        self.scan(1, "HEAD^")
+
+    def test_private_paths_and_synthetic_markers(self):
+        for body in (b"/" + b"home/Example", b"C:/" + b"Users/Example",
+                     b"sk-" + b"a" * 24, b"gh" + b"o_" + b"b" * 24):
+            with self.subTest(body=body):
+                self.add("sample", body)
+                self.commit()
+                output = self.scan(1, "HEAD^")
+                self.assertIn("private path or secret", output)
+                self.assertNotIn(body.decode(), output)
+
+    def test_binary_is_checked_in_full_and_not_echoed(self):
+        self.add("image.bin", b"\x00\xff\xfecommon metadata\n")
+        self.commit()
+        self.scan(0, self.base)
+        payload = b"\x00\xff" + CONTACT.encode() + b"\0\n"
+        self.add("image.bin", payload)
+        self.commit()
+        self.scan(1, "HEAD^")
+        self.add("image.bin", payload + b"extra bytes")
+        self.commit()
+        self.scan(1, "HEAD^")
+
+    def test_only_new_text_and_no_blanket_scanner_exemption(self):
+        self.add("old", CONTACT.encode() + b"\n")
+        self.commit()
+        self.add("old", CONTACT.encode() + b"\nextra line\n")
+        self.commit()
+        self.scan(0, "HEAD^")
+        self.add("scripts/privacy-scan.sh", b"++ " + CONTACT.encode())
+        self.commit()
+        self.scan(1, "HEAD^")
+
+    def test_merge_resolution_and_transient_added_lines(self):
+        # Construct a two-parent object in the isolated fixture. Neither parent
+        # contains the resolution text. Do not involve a real branch or checkout.
+        other = self.git("commit-tree", "HEAD^{tree}", "-p", self.base, "-m", "side")
+        self.commit("first")
+        self.add("resolution", CONTACT.encode())
+        merge = self.git("commit-tree", self.git("write-tree"), "-p", "HEAD",
+                         "-p", other, "-m", "resolution")
+        self.git("update-ref", "HEAD", merge)
+        self.add("resolution", b"fixed")
+        self.commit()
+        self.scan(0, "HEAD^")
+        self.scan(1, self.base)
+
 
 if __name__ == "__main__":
     unittest.main()
