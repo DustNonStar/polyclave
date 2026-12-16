@@ -1,8 +1,11 @@
 use crate::{
-    apply_staging_temp_env, base_environment, claude_secure_storage_dir, prepare_isolated_home,
-    push_option, roots, tmp_config_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
+    apply_staging_temp_env, base_environment, claude_secure_storage_dir, push_option, roots,
+    tmp_config_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
-use polyclave_os::{canonical_real_path, private_fs::Dir, resolve_cli_binary, write_private_file};
+use polyclave_os::{
+    canonical_real_path, create_private_dir, private_fs::Dir, resolve_cli_binary,
+    write_private_file,
+};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::{json, Value};
 #[cfg(target_os = "macos")]
