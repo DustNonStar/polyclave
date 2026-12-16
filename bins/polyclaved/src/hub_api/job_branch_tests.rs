@@ -839,6 +839,23 @@ async fn resume_hardening_refuses_mismatches_and_non_resumable_gates_via_http_an
         file_rel: "src/b.rs",
     });
 
+    // Seed the completed independent review, not just the checks status.
+    let reviewed = |gate: &polyclave_proto::PrGateDto| {
+        let plan =
+            polyclave_hub::pr_gate::review_plan(&repo_a, &gate.base_sha, &gate.head_sha).unwrap();
+        hub.store
+            .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Reviewing)
+            .unwrap();
+        hub.store.record_pr_review(&gate.id, polyclave_store::NewPrReview {
+            coverage: Some(polyclave_hub::pr_gate::coverage(&plan, &gate.base_sha, &gate.head_sha).unwrap()),
+            reviewer_vendor: Vendor::Claude,
+            reviewer_model: "claude-sonnet-4-6".into(),
+            reviewed_sha: gate.head_sha.clone(),
+            verdict: ReviewVerdict::Approve,
+            comments: "## Callers\nNone.\n## Safety constraints\nSafe.\n## Frequency claims\nOnce.\nVERDICT: APPROVE".into(),
+            github_review_id: None,
+        }).unwrap();
+    };
     // Create gates:
     // 1. `gate_a`: job_branch in AwaitingChecks on `t-b2` / `repo_a` / `lead/resume-a`.
     let gate_a = hub
@@ -859,6 +876,7 @@ async fn resume_hardening_refuses_mismatches_and_non_resumable_gates_via_http_an
             None,
         )
         .unwrap();
+    reviewed(&gate_a);
     hub.store
         .set_pr_gate_status(&gate_a.id, polyclave_proto::PrGateStatus::AwaitingChecks)
         .unwrap();
@@ -1240,6 +1258,7 @@ async fn resume_hardening_refuses_mismatches_and_non_resumable_gates_via_http_an
             None,
         )
         .unwrap();
+    reviewed(&gate_a2);
     hub.store
         .set_pr_gate_status(&gate_a2.id, polyclave_proto::PrGateStatus::AwaitingChecks)
         .unwrap();

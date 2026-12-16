@@ -1,3 +1,4 @@
+mod candidate;
 use super::*;
 use crate::scm::{
     GitHubConfig, GitHubScmClient, OpenPrRequest, PrChecksAndComments, PrState, PreflightReport,
@@ -615,38 +616,6 @@ fn setup_git_and_store() -> GitFixture {
 
 struct MockPusher {
     pushed: Mutex<Vec<(String, String)>>,
-}
-
-/// Succeeds once, then reports that the destination branch moved.
-struct FlakyPusher {
-    calls: AtomicUsize,
-}
-
-impl MirrorPusher for FlakyPusher {
-    fn confirm_review_base<'a>(
-        &'a self,
-        _target: &'a PublishTarget,
-        _mirror_path: &'a Path,
-        _base_branch: &'a str,
-        _base_sha: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn push_verified_sha<'a>(
-        &'a self,
-        _target: &'a PublishTarget,
-        _mirror_path: &'a Path,
-        _sha: &'a str,
-        _branch: &'a str,
-        _expected_remote_tip: Option<&'a str>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            match self.calls.fetch_add(1, Ordering::SeqCst) {
-                0 => Ok(()),
-                _ => Err(Error::Publish),
-            }
-        })
-    }
 }
 
 /// A pusher that refuses the way the real one does when the destination
@@ -1729,9 +1698,10 @@ async fn a_pause_between_approval_and_arming_never_reaches_github() {
     // Nothing for a Pause snapshot to miss: no gate is left armed.
     assert!(fix.store.armed_pr_gates().unwrap().is_empty());
     assert_eq!(fix.store.pr_gate_remote_intent(&gate.id).unwrap(), None);
-    // The PR was still opened before the pause, which is what the gate does;
-    // the point is that it was never armed.
-    assert_eq!(pusher.pushed.lock().unwrap().len(), 1);
+    // A pause inside review now prevents the first publication as well.
+    assert!(pusher.pushed.lock().unwrap().is_empty());
+    assert!(gate.pr_number.is_none());
+    assert!(scm.state.reviews.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2464,10 +2434,9 @@ async fn unverified_revise_result_escalates_instead_of_reaching_review() {
     assert_eq!(revise.revisions.load(Ordering::SeqCst), 1);
     // Reviewed once (the verified head), never the revise output.
     assert_eq!(reviewer.seen_worktrees.lock().unwrap().len(), 1);
-    assert_eq!(
-        *pusher.pushed.lock().unwrap(),
-        vec![(fix.good_head_sha.clone(), "feat/revise".to_owned())]
-    );
+    assert!(pusher.pushed.lock().unwrap().is_empty());
+    assert!(gate.pr_number.is_none());
+    assert!(gh.submitted_reviews.lock().unwrap().is_empty());
     assert!(gh.enable_auto_merge_calls.lock().unwrap().is_empty());
     server.abort();
 }
@@ -2504,16 +2473,14 @@ async fn a_branch_that_moved_under_a_revise_escalates_instead_of_being_forced() 
         store: fix.store.clone(),
         scm,
         reviewer: Arc::new(MockReviewer {
-            verdicts: Mutex::new(vec![ReviewVerdict::Revise]),
+            verdicts: Mutex::new(vec![ReviewVerdict::Revise, ReviewVerdict::Approve]),
             seen_worktrees: Mutex::new(Vec::new()),
         }),
         worker_revise: Some(Arc::new(MockRevise {
             next_sha: revised.clone(),
             bounces: AtomicUsize::new(0),
         })),
-        pusher: Arc::new(FlakyPusher {
-            calls: AtomicUsize::new(0),
-        }),
+        pusher: Arc::new(RefusingPusher),
         check_runner: None,
     };
     let mut request = range_request(&fix, &fix.good_head_sha, "feat/moved");
@@ -2521,8 +2488,14 @@ async fn a_branch_that_moved_under_a_revise_escalates_instead_of_being_forced() 
     let gate = run_pr_gate(&deps, request).await.unwrap();
 
     assert_eq!(gate.status, PrGateStatus::Escalated);
-    // The PR keeps the commit it already had; the revision was not forced on.
-    assert_eq!(gate.head_sha, fix.good_head_sha);
+    // Both local candidates are accounted for, but the first (and only)
+    // remote push must still refuse an occupied destination.
+    assert_eq!(gate.reviews.len(), 2);
+    assert_eq!(gate.reviews[0].reviewed_sha, fix.good_head_sha);
+    assert_eq!(gate.reviews[1].reviewed_sha, revised);
+    assert_eq!(gate.head_sha, revised);
+    assert!(gate.pr_number.is_none());
+    assert!(gh.submitted_reviews.lock().unwrap().is_empty());
     assert!(gh.enable_auto_merge_calls.lock().unwrap().is_empty());
     assert!(
         fix.store
@@ -2603,11 +2576,10 @@ async fn out_of_scope_revise_escalates_with_a_hub_notice_and_pushes_nothing() {
     .unwrap();
 
     assert_eq!(gate.status, PrGateStatus::Escalated);
-    // Only the verified head was ever published; the out-of-scope commit was not.
-    assert_eq!(
-        *pusher.pushed.lock().unwrap(),
-        vec![(fix.good_head_sha.clone(), "feat/scope".to_owned())]
-    );
+    // Neither the rejected original nor its out-of-scope revision may be published.
+    assert!(pusher.pushed.lock().unwrap().is_empty());
+    assert!(gate.pr_number.is_none());
+    assert!(gh.submitted_reviews.lock().unwrap().is_empty());
     assert_eq!(gate.head_sha, fix.good_head_sha);
     assert!(!gate.scope_violations.is_empty());
     assert!(gh.enable_auto_merge_calls.lock().unwrap().is_empty());
@@ -3274,8 +3246,14 @@ async fn repository_modes_route_reviewed_low_and_sensitive_paths() {
             req.scm_policy = ScmPolicy::SingleAccount;
             let scm = RacingScm::new(EnableAnswer::Armed);
             scm.set_head(&head);
-            let deps = arming_deps(&fix, scm).await;
+            req.reviewers.push(candidate::second_seat());
+            let mut deps = arming_deps(&fix, scm).await;
+            deps.reviewer = Arc::new(MockReviewer {
+                verdicts: Mutex::new(vec![ReviewVerdict::Approve; if sensitive { 2 } else { 1 }]),
+                seen_worktrees: Mutex::new(vec![]),
+            });
             let gate = run_pr_gate(&deps, req).await.unwrap();
+            assert_eq!(gate.reviews.len(), if sensitive { 2 } else { 1 });
             let human = mode == polyclave_proto::MergeMode::Human
                 || (mode == polyclave_proto::MergeMode::ByRisk && sensitive);
             assert_eq!(
@@ -4291,11 +4269,11 @@ async fn publish_token_never_reaches_argv_stderr_errors_events_or_the_database()
         // The token variable is set only on commands that talk to the remote.
         assert_eq!(token == "TOKEN:set", talks_to_remote, "{call} {token}");
     }
-    // The base-branch ls-remote that proves the reviewed base is still on the
-    // remote, then ls-remote, push, ls-remote; then the stale lease's
+    // Check the remote base before review and again after the last review;
+    // then ls-remote, push, ls-remote; then the stale lease's
     // ls-remote, and the missing repository's ls-remote. Every one of them
     // carries the one-shot credential helper and none carries the token.
-    assert_eq!(remote_commands, 6, "{argv}");
+    assert_eq!(remote_commands, 7, "{argv}");
     let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
     assert!(!stderr.contains(SENTINEL_TOKEN), "{stderr}");
 
@@ -6493,7 +6471,14 @@ async fn job_branch_gate_restart_during_awaiting_checks_reruns_unfinished_check_
         .record_pr_review(
             &admitted.id,
             NewPrReview {
-                coverage: None,
+                coverage: Some(
+                    coverage(
+                        &review_plan(&fix.mirror, &fix.base_sha, &fix.c2_sha).unwrap(),
+                        &fix.base_sha,
+                        &fix.c2_sha,
+                    )
+                    .unwrap(),
+                ),
                 reviewer_vendor: Vendor::Claude,
                 reviewer_model: "claude-sonnet-4-6".into(),
                 reviewed_sha: fix.c2_sha.clone(),
@@ -6598,7 +6583,14 @@ async fn job_branch_gate_awaiting_checks_resumes_without_reviewer_lookup() {
         .record_pr_review(
             &admitted.id,
             NewPrReview {
-                coverage: None,
+                coverage: Some(
+                    coverage(
+                        &review_plan(&fix.mirror, &fix.base_sha, &fix.c2_sha).unwrap(),
+                        &fix.base_sha,
+                        &fix.c2_sha,
+                    )
+                    .unwrap(),
+                ),
                 reviewer_vendor: Vendor::Claude,
                 reviewer_model: "claude-sonnet-4-6".into(),
                 reviewed_sha: fix.c2_sha.clone(),
