@@ -3828,6 +3828,102 @@ async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
 }
 
 #[tokio::test]
+async fn council_resume_through_mcp_and_http_never_crosses_projects() {
+    use polyclave_proto::{CouncilLevel, CouncilStatus, PlanningPreference};
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.set_council_participants(vec![CouncilParticipant {
+        reasoning_effort: None,
+        vendor: Vendor::Codex,
+        model: "test-model".into(),
+        provider: Arc::new(MockCouncilProvider {
+            summary: "Local plan".into(),
+            vendor_leak_check: "other project".into(),
+        }),
+    }]);
+    hub.store.hub_enqueue("hub", "req-council", "plan").unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let mcp = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let http = daemon_router(&hub);
+    let new_council = |repo: &str| {
+        hub.store
+            .create_council(polyclave_store::NewCouncil {
+                repo_cwd: repo.into(),
+                ticket_id: None,
+                level: CouncilLevel::Direction,
+                preference: PlanningPreference::Balanced,
+                prompt: "Private topic".into(),
+            })
+            .unwrap()
+    };
+    let foreign = new_council("other project");
+    let running = new_council("other project");
+    let own = new_council(&claim.repo);
+    for id in [&foreign.id, &own.id] {
+        hub.store
+            .update_council_status(id, CouncilStatus::Cancelled, None)
+            .unwrap();
+    }
+    let before = hub.store.list_councils().unwrap();
+    for (id, allowed) in [(&own.id, true), (&foreign.id, false), (&running.id, false)] {
+        let request = Request::post("/mcp")
+            .header(
+                "authorization",
+                format!("Bearer {}", claim.turn_credential()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                    "name":"start_council","arguments":{"council_id":id,"prompt":"Private topic"}
+                }})
+                .to_string(),
+            ))
+            .unwrap();
+        let response = mcp.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rpc["result"]["isError"], !allowed);
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).contains("Private topic"),
+            allowed
+        );
+
+        let response = http
+            .clone()
+            .oneshot(authed_post(
+                "/api/councils",
+                json!({
+                    "hub_session_id":"hub", "council_id":id, "prompt":"Private topic"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if allowed {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            }
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).contains("Private topic"),
+            allowed
+        );
+    }
+    assert_eq!(hub.store.list_councils().unwrap(), before);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
     let (_dir, hub, _rx) = test_hub().await;
     hub.set_council_participants(vec![

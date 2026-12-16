@@ -300,20 +300,30 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
 
     let level = req.level.unwrap_or(CouncilLevel::Direction);
     let council = if let Some(ref existing_id) = req.council_id {
-        let existing = store.council(existing_id).map_err(map_store_err)?;
+        let existing = store
+            .council_in_scope(
+                existing_id,
+                &req.repo_cwd,
+                req.hub_session_id.as_deref(),
+                req.ticket_id.as_deref(),
+            )
+            .map_err(map_store_err)?;
         if existing.status != CouncilStatus::Running {
             return Ok(existing);
         }
         existing
     } else {
         store
-            .create_council(NewCouncil {
-                ticket_id: req.ticket_id.clone(),
-                repo_cwd: req.repo_cwd.clone(),
-                level,
-                preference: req.preference,
-                prompt: req.prompt.clone(),
-            })
+            .create_council_for_hub(
+                NewCouncil {
+                    ticket_id: req.ticket_id.clone(),
+                    repo_cwd: req.repo_cwd.clone(),
+                    level,
+                    preference: req.preference,
+                    prompt: req.prompt.clone(),
+                },
+                req.hub_session_id.clone(),
+            )
             .map_err(map_store_err)?
     };
 
@@ -641,6 +651,116 @@ mod tests {
             "cons": []
         })
         .to_string()
+    }
+
+    fn scoped_request(provider: Arc<dyn HubModelProvider>) -> StartCouncilRequest {
+        StartCouncilRequest {
+            review_mode: None,
+            council_id: None,
+            hub_session_id: Some("hub".into()),
+            ticket_id: None,
+            repo_cwd: "/tmp/repo".into(),
+            level: None,
+            preference: PlanningPreference::Balanced,
+            prompt: "Original task".into(),
+            participants: vec![CouncilParticipant {
+                reasoning_effort: Some(ReasoningEffort::High),
+                vendor: Vendor::Codex,
+                model: "test-model".into(),
+                provider,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn council_scope_binds_ticket_including_absence_and_checks_live_hub() {
+        let (_dir, store) = setup_store();
+        store.write(|db| {
+            db.execute_batch(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                 VALUES('one','hub','/tmp/repo','a','{}','explicit_user','active','now','now'),
+                       ('two','hub','/tmp/repo','b','{}','explicit_user','active','now','now');
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('manager','other','manager','/tmp/repo','p','test','now');"
+            )?;
+            Ok(())
+        }).unwrap();
+        let provider = ScriptedProvider::new(vec![
+            &valid_payload_json("Bound", &["a"]),
+            &valid_payload_json("Unbound", &["b"]),
+        ]);
+        for ticket in [Some("one"), None] {
+            let mut req = scoped_request(provider.clone());
+            req.ticket_id = ticket.map(str::to_owned);
+            let current = start_council(&store, req.clone()).await.unwrap();
+            req.council_id = Some(current.id.clone());
+            assert_eq!(start_council(&store, req.clone()).await.unwrap(), current);
+            for wrong in [Some("two"), None, Some("one")] {
+                if wrong != ticket {
+                    let mut other = req.clone();
+                    other.ticket_id = wrong.map(str::to_owned);
+                    assert!(matches!(
+                        start_council(&store, other).await,
+                        Err(Error::Policy)
+                    ));
+                }
+            }
+            req.hub_session_id = Some("manager".into());
+            assert!(matches!(
+                start_council(&store, req).await,
+                Err(Error::Policy)
+            ));
+        }
+        assert_eq!(provider.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn council_scope_rejects_replaced_project_even_at_the_same_path() {
+        let (_dir, store) = setup_store();
+        let provider = ScriptedProvider::new(vec![&valid_payload_json("Archive", &[])]);
+        let mut req = scoped_request(provider.clone());
+        let old = start_council(&store, req.clone()).await.unwrap();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "UPDATE sessions SET repo_cwd='/tmp/moved' WHERE id='hub';
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('replacement','new','hub','/tmp/repo','p','test','now');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        req.council_id = Some(old.id.clone());
+        for session in [Some("hub"), Some("replacement"), None] {
+            req.hub_session_id = session.map(str::to_owned);
+            assert!(matches!(
+                start_council(&store, req.clone()).await,
+                Err(Error::Policy)
+            ));
+        }
+        assert_eq!(provider.call_count(), 1);
+        assert_eq!(store.council(&old.id).unwrap(), old);
+    }
+
+    #[tokio::test]
+    async fn council_scope_rejects_foreign_running_id_without_dispatch_or_writes() {
+        let (_dir, store) = setup_store();
+        let foreign = store
+            .create_council(NewCouncil {
+                ticket_id: None,
+                repo_cwd: "/tmp/elsewhere".into(),
+                level: CouncilLevel::Direction,
+                preference: PlanningPreference::Balanced,
+                prompt: "Original task".into(),
+            })
+            .unwrap();
+        let provider = ScriptedProvider::new(vec![&valid_payload_json("Wrong", &[])]);
+        let mut req = scoped_request(provider.clone());
+        req.council_id = Some(foreign.id.clone());
+        let result = start_council(&store, req).await;
+        assert_eq!(provider.call_count(), 0);
+        assert!(matches!(result, Err(Error::Policy)));
+        assert_eq!(store.council(&foreign.id).unwrap(), foreign);
     }
 
     #[tokio::test]
