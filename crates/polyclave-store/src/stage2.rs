@@ -79,6 +79,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "rejected_review_json",
         "approval_history_json",
         "merger_anomaly",
+        "result_published_sha",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -235,6 +236,7 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            scm_policy            TEXT,
            merger_login          TEXT,
            merger_comment_sha    TEXT,
+           result_published_sha  TEXT,
            status_detail         TEXT,
            escalation_report_json TEXT,
            escalation_route_json TEXT,
@@ -246,11 +248,11 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            merger_anomaly        TEXT);
          INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly
            FROM pr_gates_parked;
          DROP TABLE pr_gates_parked;
@@ -2054,6 +2056,31 @@ impl Store {
         })
     }
 
+    /// Called only after the host successfully publishes the explicitly approved
+    /// local result branch. The legacy terminal status is shared with a merge,
+    /// but the proof is separate: this did not move the integration target.
+    pub fn record_local_result_published(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+    ) -> Result<PrGateDto> {
+        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
+        self.write(move |db| {
+            let changed = db.execute(
+                "UPDATE pr_gates SET status='merged', approved_at=?3, result_published_sha=?2,
+                    status_detail='Published polyclave/' || run_id || ' at ' || ?2 || '; not integrated'
+                 WHERE id=?1 AND head_sha=?2 AND kind='per_run' AND scm_policy='local_only'
+                   AND status='awaiting_human_approval' AND auto_merge_armed=0
+                   AND remote_intent IS NULL AND pr_number IS NULL AND merged_sha IS NULL",
+                params![gate_id, expected, now(db)?],
+            )?;
+            if changed != 1 {
+                return Err(Error::ConflictError);
+            }
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
     /// Records human approval and local fast-forward merge result on a `local_only`
     /// job-branch gate. Idempotent when already `Merged` at the same `expected_head_sha`.
     pub fn record_local_job_branch_merged(
@@ -2177,13 +2204,15 @@ impl Store {
                 "scm_policy": gate.scm_policy, "review_mode": gate.review_mode,
                 "from_status": gate.status, "status": status, "action": action, "approved_at": at,
             });
+            let result_published_sha = (action == "result_published").then_some(expected.as_str());
             let changed = db.execute(
                 "UPDATE pr_gates SET status=?2, status_detail=?3, approved_at=?4,
-                     merged_sha=?5, approval_history_json=json_insert(
+                     merged_sha=?5, result_published_sha=COALESCE(?8, result_published_sha),
+                     approval_history_json=json_insert(
                          COALESCE(approval_history_json,'[]'),'$[#]',json(?6))
                  WHERE id=?1 AND (approval_history_json IS NULL OR json_type(approval_history_json)='array')
                    AND (?7=0 OR remote_intent IS NULL)",
-                params![id, enum_value(status)?, detail, at, merged_sha, serde_json::to_string(&receipt)?, local],
+                params![id, enum_value(status)?, detail, at, merged_sha, serde_json::to_string(&receipt)?, local, result_published_sha],
             )?;
             if changed != 1 {
                 return Err(Error::ConflictError);

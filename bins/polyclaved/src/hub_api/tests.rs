@@ -2589,6 +2589,137 @@ async fn api_turn_recovers_from_invalid_tool_json_forwards_tool_deltas_and_finis
 }
 
 #[tokio::test]
+async fn ticket_closure_after_local_publication_reports_delivery_not_integration() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base_sha, head_sha) = setup_git_run_fixture(dir.path(), &hub);
+    let gate = hub
+        .store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id: run_id.clone(),
+                repo_slug: "local/repo".into(),
+                branch: format!("polyclave/{run_id}"),
+                base_sha: base_sha.clone(),
+                head_sha: head_sha.clone(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(
+            &gate.id,
+            polyclave_proto::PrGateStatus::AwaitingHumanApproval,
+        )
+        .unwrap();
+    assert!(hub
+        .approve_pr_gate(&gate.id, &base_sha, None)
+        .await
+        .is_err());
+    assert_eq!(ticket_use(&hub.store, "t-gate").1, "active");
+    for _ in 0..2 {
+        let published = hub
+            .approve_pr_gate(&gate.id, &head_sha, None)
+            .await
+            .unwrap();
+        assert!(published.approved_at.is_some());
+        assert!(published.merged_sha.is_none());
+        assert_eq!(
+            published.status_detail,
+            Some(format!(
+                "Published polyclave/{run_id} at {head_sha}; not integrated"
+            ))
+        );
+    }
+    assert_eq!(ticket_use(&hub.store, "t-gate").1, "done");
+    let messages = hub.store.hub_messages("hub").unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].text.contains("not integrated"));
+    assert_eq!(
+        git_cmd(&dir.path().join("repo"), &["rev-parse", "main"]),
+        base_sha
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn ticket_tool_close_and_http_refuse_outstanding_work_without_mutating_it() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store.hub_enqueue("hub", "closure", "request").unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    insert_ticket(&hub.store, "busy", "hub", &claim.repo, 2, "active");
+    let app = daemon_router(&hub);
+    let update = |args| hub.tool(&scope, "create_or_update_ticket", args);
+    let repo = claim.repo.clone();
+    hub.store.write(move |db| {
+        db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES('worker-close','worker','worker',?1,'api','gpt-5','now')", [&repo])?;
+        db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES('busy-run','busy','hub','worker-close','close-request',?1,'codex','work','mirror','main','base','pending','now','now')", [&repo])?;
+        Ok(())
+    }).unwrap();
+    for state in ["pending", "running", "needs_review", "interrupted"] {
+        hub.store
+            .write(move |db| {
+                db.execute("UPDATE runs SET status=?1 WHERE id='busy-run'", [state])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(update(json!({"ticket_id":"busy","status":"done","title":"not saved"})).is_err());
+        let response = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/tickets/busy/close",
+                json!({"status":"done"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let unchanged = update(json!({"ticket_id":"busy"})).unwrap();
+        assert_eq!(unchanged["title"], "Remote work");
+        assert_eq!(unchanged["status"], "active");
+    }
+    hub.store
+        .charge_remote_dispatch("hub", "req", "node", "busy", &claim.repo)
+        .unwrap();
+    for status in ["done", "cancelled"] {
+        assert!(update(json!({"ticket_id":"busy","status":status})).is_err());
+    }
+    let renamed = update(json!({"ticket_id":"busy","title":"Waiting"})).unwrap();
+    assert_eq!(renamed["title"], "Waiting");
+    assert_eq!(ticket_use(&hub.store, "busy"), (1, "active".into()));
+    hub.store
+        .record_remote_dispatch_outcome(
+            "hub",
+            "req",
+            polyclave_store::remote_dispatch::RemoteOutcome::AtLimit,
+            None,
+            None,
+        )
+        .unwrap();
+    let cancelled = update(json!({"ticket_id":"busy","status":"cancelled"})).unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    let state: String = hub
+        .store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT status FROM runs WHERE id='busy-run'", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(state, "interrupted");
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn ticket_tool_creates_and_updates_and_schemas_include_expected_fields() {
     let (_dir, hub, _rx) = test_hub().await;
     let tools = tool_list(true);

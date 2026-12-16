@@ -2069,7 +2069,10 @@ impl Hub {
                 let published = self
                     .store
                     .record_local_result_published_by(gate_id, expected_sha, actor)
-                    .map_err(|_| Error::Store)?;
+                    .map_err(|err| match err {
+                        polyclave_store::Error::ConflictError => Error::Policy,
+                        _ => Error::Store,
+                    })?;
                 polyclave_hub::pr_gate::close_settled_ticket(&self.store, &published)?;
                 if let Some(hub) = hub_session_id.as_deref() {
                     let _ = self.store.hub_enqueue_external(

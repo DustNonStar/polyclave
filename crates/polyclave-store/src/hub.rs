@@ -112,6 +112,28 @@ fn publish(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+fn insert_hub_input(
+    db: &Connection,
+    session: &str,
+    intent: &str,
+    source: &str,
+    text: &str,
+    metadata: Option<String>,
+    queued_flag: i64,
+) -> Result<HubMessage> {
+    db.execute(
+        "INSERT INTO messages(session_id,source,text,metadata_json,queued,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![session, source, text, metadata, queued_flag, now(db)?],
+    )?;
+    let id = db.last_insert_rowid();
+    db.execute(
+        "INSERT INTO hub_input_requests(session_id,request_id,message_id) VALUES(?1,?2,?3)",
+        params![session, intent, id],
+    )?;
+    publish(db, id)?;
+    message(db, id)
+}
+
 /// The `metadata_json.kind` the host writes on a message it observed rather than
 /// received from the person: an external PR comment, a review, a CI result.
 pub const HOST_OBSERVATION_KIND: &str = "scm_observation";
@@ -151,23 +173,80 @@ impl Store {
             Ok((id, true))
         })
     }
-    /// Close an open ticket only when all work and gates have settled.
+    /// Automatic completion needs a recorded delivery, not merely a lack of active work.
     pub fn auto_close_ticket_if_settled(&self, ticket: &str) -> Result<Option<TicketIntent>> {
+        self.close_after_delivery(ticket, None)
+    }
+
+    pub fn auto_close_ticket_for_gate(&self, gate: &polyclave_proto::PrGateDto) -> Result<()> {
+        self.close_after_delivery(
+            &gate.ticket_id,
+            Some((gate.id.clone(), gate.head_sha.clone())),
+        )?;
+        Ok(())
+    }
+
+    fn close_after_delivery(
+        &self,
+        ticket: &str,
+        trigger: Option<(String, String)>,
+    ) -> Result<Option<TicketIntent>> {
         let ticket = ticket.to_owned();
         self.write(move |db| {
-            let eligible: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND status IN ('active','proposed','blocked_on_user'))
-                 AND NOT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running'))
-                 AND NOT EXISTS(SELECT 1 FROM remote_dispatches WHERE ticket_id=?1 AND outcome='reserved')
-                 AND NOT EXISTS(SELECT 1 FROM pr_gates WHERE ticket_id=?1 AND
-                    (merger_anomaly IS NOT NULL OR status NOT IN ('merged','failed','escalated','scope_violation')))",
-                [&ticket], |r| r.get(0),
+            let (id, head) = trigger.unzip();
+            // A stale callback, unconfirmed dispatch or a cancelled ticket cannot
+            // supply a completion. Use the persisted owner and PR, not callback text.
+            let delivery: Option<(Option<u32>, bool)> = db
+                .query_row(
+                    "SELECT g.pr_number, g.result_published_sha IS NOT NULL
+                     FROM pr_gates g JOIN tickets t ON t.id=g.ticket_id
+                     JOIN runs r ON r.id=g.run_id AND r.ticket_id=t.id
+                                 AND r.hub_session_id=t.hub_session_id AND r.repo_cwd=t.repo_cwd
+                     WHERE t.id=?1 AND t.status IN ('active','proposed','blocked_on_user')
+                       AND g.status='merged' AND g.merger_anomaly IS NULL
+                       AND (?2 IS NULL OR (g.id=?2 AND g.head_sha=?3))
+                       AND NOT EXISTS (SELECT 1 FROM pr_gates
+                                       WHERE ticket_id=t.id AND merger_anomaly IS NOT NULL)
+                       AND NOT EXISTS (SELECT 1 FROM remote_dispatches
+                                       WHERE ticket_id=t.id AND outcome IN ('reserved','admitted','unreachable'))
+                     ORDER BY g.rowid DESC LIMIT 1",
+                    params![ticket, id, head],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((number, published)) = delivery else {
+                return Ok(None);
+            };
+            match Self::ensure_ticket_close(db, &ticket, "done") {
+                Err(Error::Refused(_)) => return Ok(None),
+                result => result?,
+            }
+
+            db.execute(
+                "UPDATE tickets SET status='done',updated_at=?2 WHERE id=?1",
+                params![ticket, now(db)?],
             )?;
-            if !eligible { return Ok(None); }
-            db.execute("UPDATE tickets SET status='done',updated_at=?2 WHERE id=?1", params![ticket, now(db)?])?;
-            publish_ticket(db, &ticket).map(Some)
+            let closed = publish_ticket(db, &ticket)?;
+            let reason = if published {
+                "local result branch published; not integrated".to_owned()
+            } else {
+                number.map_or_else(|| "gate merged".to_owned(), |n| format!("PR #{n} merged"))
+            };
+            // This is the durable input queue, not a send: consumers only see it
+            // after commit. A failure rolls back both events and the status change.
+            insert_hub_input(
+                db,
+                &closed.hub,
+                &format!("ticket:{ticket}:closed"),
+                "host",
+                &format!("Ticket {ticket} closed: {reason}"),
+                Some(json!({"kind": HOST_OBSERVATION_KIND}).to_string()),
+                1,
+            )?;
+            Ok(Some(closed))
         })
     }
+
     pub fn hub_enqueue(&self, session: &str, intent: &str, text: &str) -> Result<HubMessage> {
         // The legacy Council producer uses this reserved observation key.
         // Only demote here; request names and displayed text never grant access.
@@ -336,12 +415,7 @@ impl Store {
             }
             let metadata = metadata.map(|m| m.to_string());
             let queued_flag = i64::from(queued);
-            db.execute("INSERT INTO messages(session_id,source,text,metadata_json,queued,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![session,source,text,metadata,queued_flag,now(db)?])?;
-            let id=db.last_insert_rowid();
-            db.execute("INSERT INTO hub_input_requests(session_id,request_id,message_id) VALUES(?1,?2,?3)",params![session,intent,id])?;
-            publish(db,id)?;
-            message(db,id)
+            insert_hub_input(db, &session, &intent, &source, &text, metadata, queued_flag)
         })
     }
 
@@ -908,6 +982,88 @@ pub struct TicketIntent {
     pub status: String,
 }
 impl Store {
+    /// Call in the transaction changing the ticket, including a tool's combined
+    /// title/status edit. Cancellation stops admissions; it never certifies delivery.
+    pub fn ensure_ticket_close(
+        db: &rusqlite::Transaction<'_>,
+        ticket: &str,
+        status: &str,
+    ) -> Result<()> {
+        let running: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running')
+                     UNION ALL SELECT 1 FROM remote_dispatches WHERE ticket_id=?1 AND outcome='reserved')",
+            [ticket], |r| r.get(0),
+        )?;
+        if running {
+            return Err(Error::Refused(
+                "this ticket still has a pending or running run".into(),
+            ));
+        }
+        if status == "cancelled" {
+            return Ok(());
+        }
+
+        // Runs are the current generation; superseded Attempts aren't extra work.
+        // An explicit administrative close with no code delivery is still valid.
+        // A manual acceptance, or a sibling's merge, cannot vouch for a candidate.
+        let unresolved: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs r WHERE r.ticket_id=?1 AND (
+                r.status!='done' OR r.result_source='user' OR r.resolution='accept'
+                OR (r.review_only=0 AND r.result_sha IS NOT NULL AND (
+                    r.result_source IS NOT 'agent' OR NOT EXISTS (
+                        SELECT 1 FROM pr_gates g WHERE g.ticket_id=r.ticket_id
+                        AND g.status='merged' AND g.head_sha=r.result_sha
+                        AND ((g.kind='per_run' AND g.run_id=r.id AND g.base_sha=r.base_sha)
+                          OR (g.kind='job_branch' AND g.base_branch=r.base_branch AND g.merged_sha=r.result_sha))
+                    )
+                ))))",
+            [ticket],
+            |r| r.get(0),
+        )?;
+        if unresolved {
+            return Err(Error::Refused(
+                "this ticket still has unresolved runs or deliveries".into(),
+            ));
+        }
+
+        // A local result branch is publication only; a local job merge records
+        // the fast-forwarded SHA. Only a later merge of the same candidate and
+        // target can retire a failed gate. Unknown lineage remains actionable.
+        let unsettled: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pr_gates g WHERE g.ticket_id=?1 AND (
+                g.auto_merge_armed=1 OR g.remote_intent IS NOT NULL
+                OR (g.status='merged' AND g.scm_policy='local_only' AND (
+                    g.approved_at IS NULL OR g.pr_number IS NOT NULL
+                    OR (g.kind='job_branch' AND g.merged_sha IS NOT g.head_sha)
+                    OR (g.kind='per_run' AND (g.result_published_sha IS NOT g.head_sha
+                        OR g.merged_sha IS NOT NULL))))
+                OR (g.result_published_sha IS NOT NULL AND (
+                    g.scm_policy IS NOT 'local_only' OR g.kind!='per_run' OR NOT EXISTS (
+                        SELECT 1 FROM runs r WHERE r.id=g.run_id AND r.ticket_id=g.ticket_id
+                        AND r.result_sha=g.result_published_sha AND r.base_sha=g.base_sha
+                        AND r.review_only=0 AND r.result_source='agent'
+                    )
+                ))
+                OR (g.status!='merged' AND NOT (
+                    g.status IN ('failed','escalated','scope_violation') AND EXISTS (
+                        SELECT 1 FROM pr_gates m WHERE m.ticket_id=g.ticket_id
+                        AND m.run_id=g.run_id AND m.kind=g.kind AND m.repo_slug=g.repo_slug
+                        AND m.branch=g.branch AND m.base_branch IS g.base_branch AND m.scm_policy IS g.scm_policy
+                        AND m.base_sha=g.base_sha AND m.head_sha=g.head_sha
+                        AND m.status='merged' AND m.rowid>g.rowid
+                    )
+                ))))",
+            [ticket],
+            |r| r.get(0),
+        )?;
+        if unsettled {
+            return Err(Error::Refused(
+                "this ticket still has unsettled gates".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn close_ticket(&self, ticket: &str, status: &str) -> Result<TicketIntent> {
         if !matches!(status, "done" | "cancelled") {
             return Err(Error::Invalid("status must be done or cancelled"));
@@ -919,13 +1075,16 @@ impl Store {
                 other => other,
             })?;
             if matches!(t.status.as_str(), "done" | "cancelled") {
-                return Err(Error::Refused(format!("this ticket is already {}", t.status)));
+                return Err(Error::Refused(format!(
+                    "this ticket is already {}",
+                    t.status
+                )));
             }
-            let running: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE ticket_id=?1 AND status IN ('pending','running') UNION ALL SELECT 1 FROM remote_dispatches WHERE ticket_id=?1 AND outcome='reserved')", [&ticket], |r| r.get(0))?;
-            if running {
-                return Err(Error::Refused("this ticket still has a pending or running run".into()));
-            }
-            db.execute("UPDATE tickets SET status=?2,updated_at=?3 WHERE id=?1", params![ticket, status, now(db)?])?;
+            Self::ensure_ticket_close(db, &ticket, &status)?;
+            db.execute(
+                "UPDATE tickets SET status=?2,updated_at=?3 WHERE id=?1",
+                params![ticket, status, now(db)?],
+            )?;
             publish_ticket(db, &ticket)
         })
     }
