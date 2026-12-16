@@ -3190,6 +3190,38 @@ fn builtin_mcode_profile_seeded_and_role_presets_accept_mcode_without_default() 
 }
 
 #[test]
+fn mcode_hub_can_switch_to_minimax_m4_even_after_a_worker_run_created_the_profile_row() {
+    // A Worker Run inserts `builtin-<vendor>` with an empty model list. On a
+    // database that ran an mcode Worker before the Hub profile existed, that
+    // row is already there when the Hub seeding runs.
+    for worker_row_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("mcode-hub-models.db")).unwrap();
+        if worker_row_first {
+            store
+                .write(|db| {
+                    db.execute(
+                        "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                         VALUES('builtin-mcode','mcode','mcode_cli','[]','now')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        store.builtin_profiles().unwrap();
+        let (hub, _) = store.project_hub("/tmp/mcode-hub-repo", "Hub").unwrap();
+        for model in ["default", "MiniMax-M4"] {
+            store
+                .hub_switch_profile(&hub, "builtin-mcode", model)
+                .unwrap_or_else(|e| {
+                    panic!("worker_row_first={worker_row_first} model={model}: {e}")
+                });
+        }
+    }
+}
+
+#[test]
 fn pre_mcode_council_proposals_and_pr_reviews_migrate_keeping_rows_and_allowing_mcode() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pre-mcode-stage2.sqlite");

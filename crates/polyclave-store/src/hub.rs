@@ -873,7 +873,7 @@ impl Store {
                 ("claude-cli","Claude CLI","claude_cli",None,None,"[\"default\",\"claude-opus-5-5\"]"),
                 ("agy-cli","Antigravity CLI","agy_cli",None,None,"[\"default\"]"),
                 ("dsh-cli","DeepSeek Harness CLI","dsh_cli",None,None,"[\"default\"]"),
-                ("builtin-mcode","MiniMax Code CLI","mcode_cli",None,None,"[\"default\"]"),
+                ("builtin-mcode","MiniMax Code CLI","mcode_cli",None,None,"[\"default\",\"MiniMax-M4\"]"),
                 ("deepseek-api","DeepSeek API","openai_compat",Some("https://api.deepseek.com"),Some("deepseek"),"[\"deepseek-flash\",\"deepseek-v4-pro\"]"),
             ] {
                 db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
@@ -881,6 +881,10 @@ impl Store {
             }
             db.execute("UPDATE provider_profiles SET models_json=?1 WHERE id='claude-cli' AND kind='claude_cli' AND base_url IS NULL AND keyring_account IS NULL AND models_json=?2",
                 ["[\"default\",\"claude-opus-5-5\"]", "[\"default\"]"])?;
+            // A Worker Run creates `builtin-<vendor>` with no models; the mcode Hub
+            // shares that id, so give an empty row the Hub's model list.
+            db.execute("UPDATE provider_profiles SET models_json=?1, display_name='MiniMax Code CLI' WHERE id='builtin-mcode' AND kind='mcode_cli' AND models_json='[]'",
+                ["[\"default\",\"MiniMax-M4\"]"])?;
             let upgraded=db.execute("UPDATE provider_profiles SET models_json=?1
                 WHERE id='deepseek-api' AND kind='openai_compat' AND base_url='https://api.deepseek.com'
                 AND keyring_account='deepseek' AND models_json=?2",
