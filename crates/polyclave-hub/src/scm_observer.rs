@@ -279,6 +279,33 @@ impl ScmObserver {
                 .await
                 .map_err(map_scm_err)?;
 
+            if (pr_state.merged || gate.auto_merge_armed)
+                && !crate::pr_gate::same_pr(&gate, &pr_state)
+            {
+                // An unknown identity is not a merge or revocation receipt.
+                // Keep the existing ledger (including any armed bit) intact.
+                let ev = ObservedEvent {
+                    gate_id: gate.id.clone(),
+                    run_id: gate.run_id.clone(),
+                    repo_slug: gate.repo_slug.clone(),
+                    pr_number,
+                    kind: ObservedEventKind::HumanReview,
+                    summary: format!("Could not confirm PR #{pr_number} identity for {}; check the remote before proceeding", gate.repo_slug),
+                };
+                if self.emit_event(policy.as_ref(), &ev, "identity_unknown", None) {
+                    events.push(ev);
+                }
+                continue;
+            }
+            if gate.auto_merge_armed
+                && !pr_state.merged
+                && crate::pr_gate::check_open_candidate(&gate, &pr_state).is_err()
+            {
+                // Re-read under the per-gate lock before revoking the old arm.
+                crate::pr_gate::reconcile_arms(&self.store, self.scm.as_ref(), vec![gate]).await?;
+                continue;
+            }
+
             // Check runs are read even when the PR is already merged: a PR that
             // was merged before the first poll still has evidence for its final
             // SHA, and without it the card would show "no result recorded".
@@ -304,7 +331,8 @@ impl ScmObserver {
             }
 
             if pr_state.merged {
-                if pr_state.head_sha != gate.head_sha {
+                let target_matches = crate::pr_gate::matches_pr_target(&gate, &pr_state);
+                if pr_state.head_sha != gate.head_sha || !target_matches {
                     let result_sha = self
                         .store
                         .run_cleanup_info(&gate.run_id)
@@ -314,10 +342,14 @@ impl ScmObserver {
                     crate::branch_cleanup::record_unconfirmed_github_merge(
                         &self.store,
                         &gate,
-                        format!(
-                            "kept: PR head {} != approved head {}; run result {}",
-                            pr_state.head_sha, gate.head_sha, result_sha
-                        ),
+                        if target_matches {
+                            format!(
+                                "kept: PR head {} != approved head {}; run result {}",
+                                pr_state.head_sha, gate.head_sha, result_sha
+                            )
+                        } else {
+                            "kept: merged PR target does not match the reviewed destination".into()
+                        },
                     )
                     .await;
                     let _ = if gate.auto_merge_armed {
@@ -333,10 +365,11 @@ impl ScmObserver {
                         repo_slug: gate.repo_slug.clone(),
                         pr_number,
                         kind: ObservedEventKind::HumanReview,
-                        summary: format!(
-                            "PR #{pr_number} ({}) merged at {} instead of approved head {}; escalating",
-                            gate.repo_slug, pr_state.head_sha, gate.head_sha
-                        ),
+                        summary: if target_matches {
+                            format!("PR #{pr_number} ({}) merged at {} instead of approved head {}; escalating", gate.repo_slug, pr_state.head_sha, gate.head_sha)
+                        } else {
+                            format!("PR #{pr_number} ({}) merged without a matching reviewed target; escalating", gate.repo_slug)
+                        },
                     };
                     if self.emit_event(policy.as_ref(), &ev, "merged_mismatch", None) {
                         events.push(ev);
@@ -853,6 +886,14 @@ mod tests {
             .unwrap();
     }
 
+    fn fixture_base() -> crate::scm::PrBase {
+        crate::scm::PrBase {
+            repo_slug: "org/repo".into(),
+            branch: "main".into(),
+            sha: "base".into(),
+        }
+    }
+
     #[tokio::test]
     async fn observer_merges_only_after_pending_check_passes_or_no_checks() {
         for pending in [false, true] {
@@ -886,6 +927,7 @@ mod tests {
             };
             let scm = Arc::new(AutoScm {
                 state: PrState {
+                    base: Some(fixture_base()),
                     number: 42,
                     node_id: "node".into(),
                     state: "open".into(),
@@ -930,6 +972,7 @@ mod tests {
             .unwrap();
         let gate = store.pr_gate(&id).unwrap();
         let scm = ScriptedScm(PrState {
+            base: Some(fixture_base()),
             number: 42,
             node_id: "node".into(),
             state: "open".into(),
@@ -979,6 +1022,7 @@ mod tests {
         store.write({ let id = id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='single_account' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
         let scm = Arc::new(AutoScm {
             state: PrState {
+                base: Some(fixture_base()),
                 number: 42,
                 node_id: "node".into(),
                 state: "open".into(),
@@ -1045,6 +1089,7 @@ mod tests {
         store.write({ let id = first.id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='local_only' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
         let scm = Arc::new(AutoScm {
             state: PrState {
+                base: Some(fixture_base()),
                 number: 42,
                 node_id: "node".into(),
                 state: "open".into(),
@@ -1101,6 +1146,7 @@ mod tests {
             .unwrap();
         let gate = store.pr_gate(&id).unwrap();
         let scm = ScriptedScm(PrState {
+            base: Some(fixture_base()),
             number: 42,
             node_id: "node".into(),
             state: "open".into(),
@@ -1231,6 +1277,7 @@ mod tests {
             })
             .unwrap();
         let scm = ScriptedScm(PrState {
+            base: Some(fixture_base()),
             number: 42,
             node_id: "node".into(),
             state: "closed".into(),
@@ -1256,6 +1303,7 @@ mod tests {
         let store = Store::open(dir.path().join("ledger")).unwrap();
         let gate = create_gate(&store);
         let scm = ScriptedScm(PrState {
+            base: Some(fixture_base()),
             number: 42,
             node_id: "node".into(),
             state: "closed".into(),
@@ -1397,6 +1445,7 @@ mod tests {
 
     struct ObserverGhState {
         merged: AtomicBool,
+        retargeted: AtomicBool,
     }
 
     const OBSERVER_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -1404,6 +1453,7 @@ mod tests {
     async fn spawn_observer_gh() -> (String, Arc<ObserverGhState>, tokio::task::JoinHandle<()>) {
         let state = Arc::new(ObserverGhState {
             merged: AtomicBool::new(false),
+            retargeted: AtomicBool::new(false),
         });
         let router = Router::new()
             .route(
@@ -1418,6 +1468,7 @@ mod tests {
                         "mergeable": true,
                         "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
+                        "base": {"repo":{"full_name":"org/repo"},"ref":if st.retargeted.load(Ordering::SeqCst) { "release" } else { "main" },"sha":"post-merge"},
                         "head": { "sha": OBSERVER_SHA },
                         "auto_merge": null
                     }))
@@ -1568,6 +1619,7 @@ mod tests {
                         "state": if merged { "closed" } else { "open" },
                         "merged": merged, "mergeable": true, "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
+                        "base": {"repo":{"full_name":"org/repo"},"ref":"main","sha":"post-merge"},
                         "head": { "sha": PAGED_SHA }, "auto_merge": null
                     }))
                 }),
@@ -1741,6 +1793,26 @@ mod tests {
             2,
             "clearing the marker is published too"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn observer_rejects_same_head_merged_to_another_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let id = create_gate(&store);
+        let (url, state, server) = spawn_observer_gh().await;
+        state.merged.store(true, Ordering::SeqCst);
+        state.retargeted.store(true, Ordering::SeqCst);
+        let events = observer_for(&store, &url).poll_once().await.unwrap();
+        assert!(!events.iter().any(|e| e.kind == ObservedEventKind::Merged));
+        assert_eq!(store.pr_gate(&id).unwrap().status, PrGateStatus::Escalated);
+        let status: String = store
+            .read(|db| {
+                Ok(db.query_row("SELECT status FROM tickets WHERE id='t1'", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(status, "active");
         server.abort();
     }
 

@@ -2107,6 +2107,7 @@ mod tests {
         let observer = ScmObserver::new(
             store.clone(),
             Arc::new(FakeMergeScm {
+                base_sha: base.clone(),
                 head_sha: base.clone(),
                 merged: AtomicBool::new(false),
                 merge_calls: Mutex::new(Vec::new()),
@@ -2131,6 +2132,7 @@ mod tests {
         let changed_observer = ScmObserver::new(
             store.clone(),
             Arc::new(FakeMergeScm {
+                base_sha: base.clone(),
                 head_sha: "different-head".into(),
                 merged: AtomicBool::new(true),
                 merge_calls: Mutex::new(Vec::new()),
@@ -2382,6 +2384,7 @@ mod tests {
     }
 
     struct FakeMergeScm {
+        base_sha: String,
         head_sha: String,
         merged: AtomicBool,
         merge_calls: Mutex<Vec<String>>,
@@ -2482,6 +2485,11 @@ mod tests {
         ) -> BoxFuture<'a, Result<PrState, ScmError>> {
             Box::pin(async {
                 Ok(PrState {
+                    base: Some(crate::scm::PrBase {
+                        repo_slug: _repo_slug.into(),
+                        branch: "main".into(),
+                        sha: self.base_sha.clone(),
+                    }),
                     number: 7,
                     node_id: "PR_7".into(),
                     state: if self.merged.load(Ordering::SeqCst) {
@@ -2612,6 +2620,7 @@ mod tests {
             .unwrap();
 
         let scm = Arc::new(FakeMergeScm {
+            base_sha: base_sha.clone(),
             head_sha: sha_a2.clone(),
             merged: AtomicBool::new(false),
             merge_calls: Mutex::new(Vec::new()),
@@ -2827,6 +2836,11 @@ mod tests {
                 let head = self.0.get(&pr_number).cloned().unwrap();
                 Box::pin(async move {
                     Ok(PrState {
+                        base: Some(crate::scm::PrBase {
+                            repo_slug: "org/repo".into(),
+                            branch: "main".into(),
+                            sha: "post-merge".into(),
+                        }),
                         number: pr_number,
                         node_id: format!("PR_{pr_number}"),
                         state: "closed".into(),
@@ -4375,6 +4389,7 @@ mod tests {
                 })
                 .unwrap();
             let scm = Arc::new(FakeMergeScm {
+                base_sha: base.clone(),
                 head_sha: head.clone(),
                 merged: AtomicBool::new(false),
                 merge_calls: Mutex::new(if rejected {
@@ -4499,6 +4514,7 @@ mod tests {
                 .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
                 .unwrap();
             let scm = FakeMergeScm {
+                base_sha: base.clone(),
                 head_sha: head,
                 merged: AtomicBool::new(merged),
                 merge_calls: Mutex::new(Vec::new()),

@@ -197,7 +197,17 @@ pub struct SubmittedReview {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PrBase {
+    pub repo_slug: String,
+    pub branch: String,
+    pub sha: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PrState {
+    /// Absent on incomplete/legacy reads, never a match for a reviewed target.
+    #[serde(default)]
+    pub base: Option<PrBase>,
     pub number: u64,
     pub node_id: String,
     pub state: String,
@@ -1744,6 +1754,11 @@ impl ScmClient for GitHubScmClient {
                 )
                 .await?;
             Ok(PrState {
+                base: pr.base.map(|b| PrBase {
+                    repo_slug: b.repo.full_name,
+                    branch: b.branch,
+                    sha: b.sha,
+                }),
                 number: pr.number,
                 node_id: pr.node_id,
                 state: pr.state,
@@ -2037,7 +2052,21 @@ struct CreatePullPayload<'a> {
 }
 
 #[derive(Deserialize)]
+struct GitHubPullBase {
+    repo: GitHubPullRepo,
+    #[serde(rename = "ref")]
+    branch: String,
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubPullRepo {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
 struct GitHubPull {
+    base: Option<GitHubPullBase>,
     number: u64,
     node_id: String,
     state: String,
