@@ -15,6 +15,10 @@ The [audit review](docs/superpowers/audits/batch8-9/closeout.md) and [design upd
 
 Task workflows and native agent capabilities are designed in [D32](docs/superpowers/specs/v5/32-task-workflows.md) and [D33](docs/superpowers/specs/v5/33-native-capabilities.md); the roadmap section on their rollout assigns them to existing modules. Use the [module dependencies](docs/superpowers/plans/v5/58-roadmap.md) and [tracking keys](docs/superpowers/plans/v5/57-tracks.csv). M01 includes stable cross-agent project identity. M10 imports authorized history. Export remains optional. No UI overhaul or automatic merge is enabled here.
 
+## Active job · `m00-oneshot-sandbox` (user, 2026-12-16: "Send to the lead")
+
+mcode in `default` permission mode still runs many commands without asking (`cat`, `git`, `gh`, `bash` and more), and agy and mcode one-shot reviewers and council seats run outside Seatbelt, council seats in the user's own checkout. Put those one-shots under Seatbelt, fail closed without isolation, give council seats a read-only snapshot, and return 409 for a per_run gate rerun. Until it merges, mcode is not a PR Gate reviewer or council seat. Work list: [m00-oneshot-sandbox](docs/superpowers/plans/2026-12-16-polyclave-v5-m00-oneshot-sandbox.md).
+
 ## Done job · `m00-mcode-perm` (user, 2026-12-16: "Send to the lead"; merged 2026-12-16, Task 3 real check by the merge reviewer)
 
 The m00-mcode-hub real check found that mcode starts in its own `auto` permission mode and decides every tool itself, so Polyclave's permission policy is never applied to it in any role, and the PR Gate one-shot reviewer has no sandbox. It also found that a sound mcode review fails to parse because the reply has text before the JSON. Fix both. Work list: [m00-mcode-perm](docs/superpowers/plans/2026-12-16-polyclave-v5-m00-mcode-perm.md).
