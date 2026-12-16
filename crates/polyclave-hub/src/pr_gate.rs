@@ -241,7 +241,9 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
         Error::Limit => "provider response exceeded the configured bound".into(),
         Error::Store => "the local conversation ledger could not be accessed".into(),
         Error::Policy => "requested action is outside the registered scope".into(),
-        Error::ReviewMandateUnreadable | Error::ReviewMandateMissing => error.to_string(),
+        Error::ReviewMandateUnreadable | Error::ReviewMandateMissing | Error::StaleCandidate => {
+            error.to_string()
+        }
         Error::ReviewCoverage => "review coverage could not be verified".into(),
         Error::ReviewerVendor(_) => {
             "reviewer model vendor must differ from the author model vendor".into()
@@ -5565,14 +5567,16 @@ pub(crate) async fn merge_or_arm_approved_gate(
             return Err(Error::Policy);
         }
     }
+    if waiting_gate.head_sha != expected_head_sha {
+        // Automatic approval already failed closed above. A human must
+        // reload the candidate, never silently retry against a different SHA.
+        return Err(Error::StaleCandidate);
+    }
     if waiting_gate.status == PrGateStatus::Merged && waiting_gate.head_sha == expected_head_sha {
         return Ok(waiting_gate);
     }
     if waiting_gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
         if allowed_status != PrGateStatus::AwaitingHumanApproval {
-            return Err(Error::Policy);
-        }
-        if waiting_gate.head_sha != expected_head_sha {
             return Err(Error::Policy);
         }
         if matches!(
@@ -5591,7 +5595,10 @@ pub(crate) async fn merge_or_arm_approved_gate(
             .get_pr_state(&waiting_gate.repo_slug, number)
             .await
             .map_err(map_scm_err)?;
-        if state.head_sha != expected_head_sha || state.state != "open" || state.merged {
+        if state.head_sha != expected_head_sha {
+            return Err(Error::StaleCandidate);
+        }
+        if state.state != "open" || state.merged {
             return Err(Error::Policy);
         }
         if deps
@@ -5639,7 +5646,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
             .await
             .map_err(map_scm_err)?;
         if pr_state.head_sha != expected_head_sha {
-            return Err(Error::Policy);
+            return Err(Error::StaleCandidate);
         }
         let merge_state = match pr_state.merge_state_status.clone() {
             Some(status) => Some(status),
@@ -5743,7 +5750,11 @@ pub(crate) async fn merge_or_arm_approved_gate(
                 .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
         }
         drop(guard);
-        return Err(Error::Policy);
+        return Err(if actor == "user" {
+            Error::StaleCandidate
+        } else {
+            Error::Policy
+        });
     }
     let merge_state = match pr_state.merge_state_status.clone() {
         Some(status) => Some(status),

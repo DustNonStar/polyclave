@@ -7506,6 +7506,107 @@ fn reviewer_system_prompt_enforces_untrusted_data_boundary() {
 }
 
 #[tokio::test]
+async fn approval_http_stale_candidate_requires_reload_and_fresh_approval() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+
+    for policy in [ScmPolicy::LocalOnly, ScmPolicy::Strict] {
+        let (dir, hub, _rx) = test_hub().await;
+        let (run_id, base, head) = setup_git_run_fixture(dir.path(), &hub);
+        let state = Arc::new(MockScmState::default());
+        *state.head_sha.lock().unwrap() = Some(base.clone());
+        hub.set_scm(Arc::new(MockScmClient {
+            state: state.clone(),
+            polled: None,
+        }));
+        let gate = hub
+            .store
+            .create_pr_gate_with_policy(
+                polyclave_store::NewPrGate {
+                    run_id,
+                    repo_slug: "org/repo".into(),
+                    branch: "feat/stale".into(),
+                    base_sha: base.clone(),
+                    head_sha: head.clone(),
+                    touched_paths: vec![],
+                },
+                Some("off".into()),
+                Some(policy),
+                None,
+            )
+            .unwrap();
+        if policy == ScmPolicy::Strict {
+            hub.store
+                .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+                .unwrap();
+        }
+        hub.store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+            .unwrap();
+        hub.store.await_human_approval(&gate.id, &head).unwrap();
+        let app = daemon_router(&hub);
+        let url = format!("/api/pr-gates/{}/approve", gate.id);
+        let mut no_auth = authed_post(&url, json!({"expected_sha":base}));
+        no_auth.headers_mut().remove("authorization");
+        let denied = app.clone().oneshot(no_auth).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(denied
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+        let send = |path: String, body: Value| {
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(authed_post(&path, body)).await.unwrap();
+                let status = res.status();
+                let body: Value =
+                    serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                (status, body)
+            }
+        };
+        let stale = send(url.clone(), json!({"expected_sha":base})).await;
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        assert_eq!(stale.1["code"], "stale_candidate");
+        let message = stale.1["message"].as_str().unwrap();
+        assert!(
+            message.contains("candidate changed") && message.contains("reload"),
+            "{message}"
+        );
+        assert!(!message.contains(&head) && !message.contains(&gate.id));
+        let foreign = json!({"expected_sha":base, "hub_session_id":"unrelated"});
+        let wrong_session = send(url.clone(), foreign.clone()).await;
+        assert_eq!(
+            wrong_session,
+            send("/api/pr-gates/missing/approve".into(), foreign).await
+        );
+        assert_eq!(wrong_session.1["code"], "policy");
+        assert_eq!(
+            send(url.clone(), json!({"expected_sha":"123"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        if policy == ScmPolicy::Strict {
+            // The submitted SHA matches the stored gate but the remote has moved.
+            assert_eq!(send(url.clone(), json!({"expected_sha":head})).await, stale);
+        }
+        let after = hub.store.pr_gate(&gate.id).unwrap();
+        assert_eq!(after.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(after.head_sha, head);
+        assert!(!after.auto_merge_armed);
+        assert!(after.approved_at.is_none());
+        assert!(state.enabled_nodes.lock().unwrap().is_empty());
+        if policy == ScmPolicy::LocalOnly {
+            let fresh = send(url, json!({"expected_sha":head, "hub_session_id":"hub"})).await;
+            assert_eq!(fresh.0, StatusCode::OK);
+            assert_eq!(fresh.1["status"], "merged");
+        }
+        hub.close().await;
+    }
+}
+
+#[tokio::test]
 async fn approve_off_blocked_and_unknown_gate_http_status() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, base, head) = setup_git_run_fixture(dir.path(), &hub);

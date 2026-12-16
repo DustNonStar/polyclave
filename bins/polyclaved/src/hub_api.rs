@@ -1905,15 +1905,25 @@ impl Hub {
         expected_sha: &str,
         hub_session_id: Option<String>,
     ) -> HubResult<polyclave_proto::PrGateDto> {
-        let gate = self.store.pr_gate(gate_id).ok();
-        let local = gate
-            .as_ref()
-            .is_some_and(|g| g.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly));
-        if gate
-            .as_ref()
-            .is_some_and(|g| g.kind == polyclave_proto::PrGateKind::JobBranch)
-            && !local
-        {
+        let gate = self.store.pr_gate(gate_id).map_err(|err| match err {
+            polyclave_store::Error::NotFound => Error::Policy,
+            _ => Error::Store,
+        })?;
+        // Authentication is enforced by the route. An optional notification
+        // session can narrow this operation, never grant access to another Hub.
+        if let Some(session) = hub_session_id.as_deref() {
+            if self
+                .store
+                .run_hub_session(&gate.run_id)
+                .map_err(|_| Error::Store)?
+                .as_deref()
+                != Some(session)
+            {
+                return Err(Error::Policy);
+            }
+        }
+        let local = gate.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly);
+        if gate.kind == polyclave_proto::PrGateKind::JobBranch && !local {
             return Err(Error::Http {
                 status: 409,
                 detail: "GitHub push for job-branch gates is a later job".into(),
@@ -1952,7 +1962,7 @@ impl Hub {
             .await;
         let gate = self.store.pr_gate(gate_id).map_err(|_| Error::Store)?;
         if gate.head_sha != expected_sha {
-            return Err(Error::Policy);
+            return Err(Error::StaleCandidate);
         }
         match gate.status {
             PrGateStatus::Merged => {
