@@ -1698,3 +1698,34 @@ Scratch Hub session `sd4cea50f` on `/tmp/polyclave-hc/mcode-hub/real-repo`, daem
 ### m00-mcode-perm Task 2 follow-up note
 
 - One-shot reviewers (`agy` and `mcode` via `run_acp_one_shot` in `bins/polyclaved/src/hub_api.rs`) still have no Seatbelt sandbox. With Task 1 (`permissionMode=default`), `mcode` can no longer run tools without asking and `DenyAll` refuses them, but adding a Seatbelt sandbox for one-shot reviewers remains a follow-up.
+
+## m00-mcode-perm — mcode default permission mode and final-JSON review parsing
+
+Commits (result branch polyclave/r45f29d3e @ 1a364a3, based on main 02fe92b):
+a10cdf4 fix(adapters): put mcode in default permission mode so Polyclave decides every tool (Task 1, Run r72bf6b39)
+1a364a3 fix(hub): take the final JSON of a one-shot review and record parse failures (Task 2, Run r45f29d3e)
+
+Changes:
+- Task 1: AcpAgent::Mcode now sets permissionMode=default through session/set_config_option right after session/new and session/load/resume, before any session/prompt, reading the option from configOptions when present; missing option, call error, or returned value not default fails closed with an error naming mcode permission mode, and no prompt is ever sent in auto/bypassPermissions. Other agents unchanged. Fake mcode now starts in auto and auto-executes tools without session/request_permission unless permissionMode was set to default; bridge tests prove DenyAll/HostToolsOnly refuse non-host tools and fail if the enforcement is removed, and that missing/rejected/stay-auto options get no prompt. Existing mcode Worker supervisor behavior stays under Worker policy.
+- Task 2: pr_gate.rs extract_last_json_object accepts the last top-level JSON object (or fenced json block) with a verdict field after narration/tool output/prose braces; parse_review_outcome and execute_review_chunk_with_mandate use it, and council parse_proposal_payload shares the extractor. A reviewer reply that still cannot be parsed after retry escalates with status_detail naming reviewer vendor and model and stores no review row, in both per-run and job-branch gates (escalate now calls set_pr_gate_escalated_detail). New hub_api tests cover narration + tool call + JSON storing the verdict, and no-JSON escalating with vendor+model detail and zero reviews. HANDOFF notes that one-shot reviewers still have no Seatbelt sandbox (DenyAll now refuses their tools after Task 1).
+
+Tests: Review sandbox: cargo fmt --check clean; clippy --workspace --all-targets -- -D warnings clean; cargo test -p polyclave-adapters --test acp_bridge mcode: 8 passed/0 failed; cargo test -p polyclave-adapters --test worker mcode: 3 passed/4 failed (the 4 failures are nested sandbox-exec/tmp PermissionDenied, host-only); cargo test -p polyclave-hub council: 7/0; cargo test -p polyclave-hub: 179/64 (failures are loopback/sandbox Transport/PermissionDenied, host-only); cargo test -p polyclaved takes_last_json: 1/0; cargo test -p polyclaved mcode_one_shot: 4/0; full polyclaved suite did not finish in the sandbox. scripts/privacy-scan.sh 02fe92b: clean (reviewer; origin/main absent so pass the base explicitly). hub_api tests.rs is ~276 KB, under 400 KB. Host-only pending: 4 sandbox-exec mcode worker tests, loopback pr_gate/scm hub tests, full polyclaved suite and workspace tests, CI, and Task 3 real mcode check.
+
+Review: r7f13a6e0 (claude / claude-sonnet-5-5 / medium, review_only, valid_review true) over 02fe92b..1a364a3: APPROVE WITH NITS, no blockers. Follow-ups: the no-readable-value fail-closed branch has no dedicated test; execute_review_chunk_with_mandate maps any Error::Protocol (including provider failure) to the "could not be parsed" wording (cosmetic); parse_review_outcome is cfg(test)-only while production uses the same extractor plus parse_review_outcome_value.
+
+Issues: none blocking. Task 3 (real mcode check) belongs to the merge reviewer; until merge do not choose mcode as PR Gate reviewer or council seat.
+
+Cleanup: lead started no processes; Workers ran in sandboxes and never ran real mcode; merge reviewer must build lead/m00-mcode-perm from polyclave/r45f29d3e @ 1a364a3 because the lead shell is read-only.
+
+Privacy scan: clean (scripts/privacy-scan.sh 02fe92b, reviewer).
+
+Not done: full host gate/workspace tests, 4 nested sandbox-exec mcode worker tests, loopback hub tests, full polyclaved suite, CI, and Task 3 real mcode check.
+
+### Merge review (Claude, 2026-12-16): merged
+
+- Rebased onto main a2e1205 (docs only since 02fe92b) by cherry-pick; code identical to polyclave/r45f29d3e @ 1a364a3. Both commits carry the Gemini co-author trailer and their Run-Id.
+- Host: cargo fmt --check clean; clippy -D warnings clean; workspace --no-fail-fast 849 passed, 0 failed; generated proto.ts unchanged; privacy scan clean.
+- Early check of Task 1 (a10cdf4): 8/8 mcode acp_bridge tests pass; skipping `enforce_mcode_default_permission_mode` at runtime fails 5 of them. Real mcode 0.8.8 probe (no model call): `session/set_config_option permissionMode=default` returns `configOptions` with currentValue `default`, the shape the fail-closed check reads.
+- Task 2 mutation: making `extract_last_json_object` accept only a whole-reply JSON object fails `mcode_one_shot_review_with_narration_and_tool_call_stores_verdict`. The no-JSON test checks the new status_detail and stays green under that mutation, as expected.
+- Review Run r7f13a6e0 (claude-sonnet-5-5, medium): APPROVE WITH NITS, no blockers. Its note that the sandbox-exec mcode Worker tests could not run in its sandbox is covered by the host run above, where they pass.
+- Follow-up kept: Seatbelt for one-shot reviewers (agy and mcode). Task 3 (real M4 Hub turn and PR Gate review) follows.
