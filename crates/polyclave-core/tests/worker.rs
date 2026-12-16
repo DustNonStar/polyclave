@@ -592,6 +592,85 @@ async fn released_worker_cancels_without_correction_and_removes_only_turn_files(
     assert_cleanup(&f);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn r31_worker_deltas_are_filtered_before_the_event_sink_and_error_ledger() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture().await;
+    let fake = f._temp.path().join("diagnostic-fixture");
+    // This launch has its own disposable, host-generated turn credential.
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+exec python3 -c '
+import json, os, sys
+sys.stdin.read()
+marker = os.environ["POLYCLAVE_MCP_TOKEN"]
+for piece in ["normal " + marker[:12], marker[12:] + " diagnostic " + marker[:12]]:
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":piece}}))
+# A success frame alone must not release an undecided tail.
+print(json.dumps({"type":"turn.completed"}))
+sys.stderr.write("diagnostic " + marker[:12])
+sys.exit(3)
+'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let events = f.events.clone();
+    let runner = TurnRunner::new(
+        f.manager.clone(),
+        &f._temp.path().join("state"),
+        "worker-suite".into(),
+        RunnerConfig {
+            supervisor: env!("CARGO_BIN_EXE_polyclave-fake-agent").into(),
+            codex: fake,
+            claude: "unavailable".into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            worker_isolation: None,
+        },
+        move |_, ev| events.lock().unwrap().push(ev),
+    )
+    .unwrap();
+    let (admitted, _) = f.manager.accept(f.request.clone()).unwrap();
+    let result = finished(
+        runner
+            .schedule(&admitted.id, TurnMode::Start, "fixture".into())
+            .unwrap(),
+    )
+    .await;
+    let text = f
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(text.contains("normal [redacted] diagnostic"));
+    assert!(result
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains("diagnostic [redacted]")));
+    f.manager
+        .store
+        .read(|db| {
+            let leaks: i64 = db.query_row(
+                "SELECT count(*) FROM turns t JOIN change_log c
+               ON instr(c.payload_json,substr(t.mcp_token,1,12))>0
+                  OR instr(?2,substr(t.mcp_token,1,12))>0
+             WHERE t.run_id=?1",
+                [&admitted.id, &text],
+                |r| r.get(0),
+            )?;
+            assert_eq!(leaks, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn burst_at_worker_exit_drains_stdout_and_releases_turn() {
     let (tmp, manager, request) = repository();

@@ -6,6 +6,7 @@ use crate::{
     Error, Result,
 };
 use futures_util::StreamExt;
+use polyclave_adapters::output::{contains_secret, Redactor, MAX_SECRET_BYTES};
 use polyclave_store::Store;
 use reqwest::{header, redirect::Policy, Client, Url};
 use serde_json::{json, Value};
@@ -154,7 +155,7 @@ impl ApiHubProvider {
         let secret = tokio::task::spawn_blocking(move || credentials.read(&binding))
             .await
             .map_err(|_| Error::Credential)??;
-        if secret.is_empty() {
+        if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
             return Err(Error::Credential);
         }
         let mut body = json!({
@@ -177,11 +178,7 @@ impl ApiHubProvider {
             .map_err(|_| Error::Transport)?;
         let status = response.status();
         if !status.is_success() {
-            let detail = read_error_summary(response, &secret).await;
-            return Err(Error::Http {
-                status: status.as_u16(),
-                detail,
-            });
+            return Err(provider_error(status.as_u16()));
         }
         let event_stream = response
             .headers()
@@ -197,12 +194,15 @@ impl ApiHubProvider {
         }
         let mut bytes = response.bytes_stream();
         let mut parser = Decoder::default();
-        let mut result = Accumulated::default();
+        let mut result = Accumulated {
+            secret: &secret,
+            ..Default::default()
+        };
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk.map_err(|_| Error::Transport)?;
             for frame in parser.accept(&chunk)? {
                 if frame == "[DONE]" {
-                    let reply = result.finish()?;
+                    let reply = result.finish(&events)?;
                     let _ = events.send(ProviderEvent::Finished);
                     return Ok(reply);
                 }
@@ -225,47 +225,23 @@ impl HubModelProvider for ApiHubProvider {
 const FRAME_LIMIT: usize = 256 * 1024;
 const RESULT_LIMIT: usize = 2 * 1024 * 1024;
 
-fn sanitize_summary(raw: &str, secret: Option<&str>) -> String {
-    let mut text = raw.trim().replace(['\r', '\n'], " ");
-    if let Some(secret) = secret.filter(|s| !s.is_empty()) {
-        text = text.replace(secret, "[redacted]");
+// The public Error is also the daemon's durable history and change event.
+// Keep the status, never arbitrary upstream body text, even on HTTP 200/SSE.
+fn provider_error(status: u16) -> Error {
+    let detail = match status {
+        400 | 422 => "provider rejected the request",
+        401 | 403 => "provider authorization failed",
+        402 => "provider quota or billing limit",
+        404 => "provider endpoint or model not found",
+        408 | 504 => "provider timeout",
+        429 => "rate limit hit",
+        500..=599 => "provider service error",
+        _ => "provider request failed",
+    };
+    Error::Http {
+        status,
+        detail: detail.into(),
     }
-    let end = text.floor_char_boundary(text.len().min(256));
-    text.truncate(end);
-    text
-}
-
-fn summarize_error_value(err: &Value) -> String {
-    let raw = err["message"]
-        .as_str()
-        .or_else(|| err.as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| err.to_string());
-    sanitize_summary(&raw, None)
-}
-
-async fn read_error_summary(response: reqwest::Response, secret: &str) -> String {
-    let mut stream = response.bytes_stream();
-    let mut buf = Vec::new();
-    while let Some(Ok(chunk)) = stream.next().await {
-        let take = (4096 - buf.len()).min(chunk.len());
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= 4096 {
-            break;
-        }
-    }
-    if buf.is_empty() {
-        return String::new();
-    }
-    if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-        if let Some(msg) = v["error"]["message"]
-            .as_str()
-            .or_else(|| v["message"].as_str())
-        {
-            return sanitize_summary(msg, Some(secret));
-        }
-    }
-    sanitize_summary(&String::from_utf8_lossy(&buf), Some(secret))
 }
 
 #[derive(Default)]
@@ -320,13 +296,16 @@ enum Finish {
 }
 
 #[derive(Default)]
-struct Accumulated {
+struct Accumulated<'a> {
+    secret: &'a str,
+    text: Redactor,
+    reasoning: Redactor,
     reply: HubReply,
     calls: BTreeMap<u32, CallParts>,
     size: usize,
     finish_reason: Option<Finish>,
 }
-impl Accumulated {
+impl Accumulated<'_> {
     fn event(&mut self, frame: &str, events: &broadcast::Sender<ProviderEvent>) -> Result<()> {
         self.size = self
             .size
@@ -338,9 +317,9 @@ impl Accumulated {
             let status = err["code"]
                 .as_u64()
                 .and_then(|c| u16::try_from(c).ok())
+                .filter(|code| (400..600).contains(code))
                 .unwrap_or(502);
-            let detail = summarize_error_value(err);
-            return Err(Error::Http { status, detail });
+            return Err(provider_error(status));
         }
         if let Some(usage) = v.get("usage").filter(|u| u.is_object()) {
             self.reply.usage = Some(json!({
@@ -363,12 +342,18 @@ impl Accumulated {
         let c = &choices[0];
         let d = &c["delta"];
         if let Some(text) = d["content"].as_str() {
-            self.reply.text.push_str(text);
-            let _ = events.send(ProviderEvent::Text(text.into()));
+            let safe = self.text.push(text, &[self.secret]);
+            if !safe.is_empty() {
+                self.reply.text.push_str(&safe);
+                let _ = events.send(ProviderEvent::Text(safe));
+            }
         }
         if let Some(thought) = d["reasoning_content"].as_str() {
-            self.reply.reasoning.push_str(thought);
-            let _ = events.send(ProviderEvent::Reasoning(thought.into()));
+            let safe = self.reasoning.push(thought, &[self.secret]);
+            if !safe.is_empty() {
+                self.reply.reasoning.push_str(&safe);
+                let _ = events.send(ProviderEvent::Reasoning(safe));
+            }
         }
         // Partial text has already been streamed. Fail the request before the
         // host can persist a normal reply or execute even valid-looking tools.
@@ -430,48 +415,72 @@ impl Accumulated {
                 if let Some(arguments) = p["function"].get("arguments") {
                     let arguments = arguments.as_str().ok_or(Error::Protocol)?;
                     call.arguments.get_or_insert_default().push_str(arguments);
-                    let _ = events.send(ProviderEvent::ToolDelta {
-                        index,
-                        arguments: arguments.into(),
-                    });
                 }
             }
         }
         Ok(())
     }
-    fn finish(mut self) -> Result<HubReply> {
+    fn finish(mut self, events: &broadcast::Sender<ProviderEvent>) -> Result<HubReply> {
         // [DONE] ends transport, not necessarily a complete response.
+        // Validate finish_reason before flushing any buffered tail text.
         match self.finish_reason {
-            Some(Finish::Stop) if self.calls.is_empty() && !self.reply.text.trim().is_empty() => {
-                return Ok(self.reply);
-            }
+            Some(Finish::Stop) if self.calls.is_empty() => {}
             Some(Finish::ToolCalls) if !self.calls.is_empty() => {}
             _ => return Err(Error::Protocol),
         }
         let mut ids = HashSet::new();
+        let mut tool_deltas = Vec::new();
         for (index, parts) in self.calls {
             // Some providers send an explicit empty string for no arguments;
             // a missing argument stream is not equivalent to a no-arg call.
-            let mut arguments = parts.arguments.ok_or(Error::Protocol)?;
-            if arguments.trim().is_empty() {
-                arguments = "{}".into();
+            let mut raw_arguments = parts.arguments.ok_or(Error::Protocol)?;
+            if raw_arguments.trim().is_empty() {
+                raw_arguments = "{}".into();
             }
+            // A tool call is an action, not display text. Never rewrite a
+            // credential-bearing action or emit partial (still escaped) JSON.
+            let parsed_arguments: Value =
+                serde_json::from_str(&raw_arguments).map_err(|_| Error::Protocol)?;
             if index as usize != self.reply.calls.len()
                 || parts.id.trim().is_empty()
                 || parts.name.trim().is_empty()
                 || !ids.insert(parts.id.clone())
-                || !serde_json::from_str::<Value>(&arguments).is_ok_and(|v| v.is_object())
+                || !parsed_arguments.is_object()
+                || parts.id.contains(self.secret)
+                || parts.name.contains(self.secret)
+                || raw_arguments.contains(self.secret)
+                || contains_secret(&parsed_arguments, &[self.secret])
             {
                 return Err(Error::Protocol);
             }
+            tool_deltas.push((index, raw_arguments.clone()));
             self.reply.calls.push(ToolCall {
                 id: parts.id,
                 kind: "function".into(),
                 function: FunctionCall {
                     name: parts.name,
-                    arguments,
+                    arguments: raw_arguments,
                 },
             });
+        }
+        let text = self.text.finish(&[self.secret]);
+        if self.finish_reason == Some(Finish::Stop)
+            && self.reply.text.trim().is_empty()
+            && text.trim().is_empty()
+        {
+            return Err(Error::Protocol);
+        }
+        for (index, arguments) in tool_deltas {
+            let _ = events.send(ProviderEvent::ToolDelta { index, arguments });
+        }
+        if !text.is_empty() {
+            self.reply.text.push_str(&text);
+            let _ = events.send(ProviderEvent::Text(text));
+        }
+        let thought = self.reasoning.finish(&[self.secret]);
+        if !thought.is_empty() {
+            self.reply.reasoning.push_str(&thought);
+            let _ = events.send(ProviderEvent::Reasoning(thought));
         }
         Ok(self.reply)
     }
@@ -494,6 +503,182 @@ mod tests {
     impl Credentials for FakeCredential {
         fn read(&self, _: &CredentialBinding) -> Result<Zeroizing<String>> {
             Ok(Zeroizing::new("fixture-bearer-value".into()))
+        }
+    }
+
+    // Drive the public provider with real HTTP framing, UTF-8 byte splits and
+    // decoded logical deltas. Nothing contacts an actual vendor or keyring.
+    async fn redaction_reply(
+        status: StatusCode,
+        body: String,
+    ) -> (Result<HubReply>, Vec<ProviderEvent>) {
+        let (url, server) = fake_server(Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                let chunks = body
+                    .as_bytes()
+                    .chunks(3)
+                    .map(|s| Ok::<_, Infallible>(s.to_vec()))
+                    .collect::<Vec<_>>();
+                (
+                    status,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(futures_util::stream::iter(chunks)),
+                )
+            }),
+        ))
+        .await;
+        let provider = ApiHubProvider::new(
+            "test",
+            &url,
+            "fixture",
+            vec!["model".into()],
+            Arc::new(FakeCredential),
+            true,
+        )
+        .unwrap();
+        let (tx, mut rx) = broadcast::channel(32);
+        let reply = provider.complete(request("model"), tx).await;
+        server.abort();
+        let mut events = vec![];
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        (reply, events)
+    }
+
+    #[tokio::test]
+    async fn r31_stream_and_http_errors_are_bounded_host_diagnostics() {
+        for (status,body) in [
+            (StatusCode::OK, "data: {\"error\":{\"code\":429,\"message\":\"fixture-\\u0062earer-value should never appear\"}}\n\n".into()),
+            (StatusCode::TOO_MANY_REQUESTS, format!("{}fixture-bearer-value", "x".repeat(247))),
+            (StatusCode::TOO_MANY_REQUESTS, format!("{{\"unknown\":\"fixture-bearer-value{}\"}}", "x".repeat(4096))),
+        ] {
+            let (result, events) = redaction_reply(status,body).await;
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::Http {status:429,..}));
+            assert!(!error.to_string().contains("fixture-"));
+            assert!(error.to_string().contains("rate limit hit"));
+            assert!(events.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn r31_decoded_streams_are_filtered_before_events_and_replay() {
+        let frame = |d: Value, reason: Value| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"index":0,"delta":d,"finish_reason":reason}]})
+            )
+        };
+        let packet = frame(
+            json!({"content":"前 fixture-be","reasoning_content":"why fixture-"}),
+            Value::Null,
+        ) + &frame(
+            json!({"content":"arer-value 后","reasoning_content":"bearer-value ok"}),
+            json!("stop"),
+        ) + "data: [DONE]\n\n";
+        let interrupted = frame(
+            json!({"content":"other fixture-bear","reasoning_content":"fixture-"}),
+            Value::Null,
+        );
+        let ((result, events), (broken, interrupted_events)) = tokio::join!(
+            redaction_reply(StatusCode::OK, packet),
+            redaction_reply(StatusCode::OK, interrupted)
+        );
+        let reply = result.unwrap();
+        assert_eq!(reply.text, "前 [redacted] 后");
+        assert_eq!(reply.reasoning, "why [redacted] ok");
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    ProviderEvent::Text(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<String>(),
+            reply.text
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    ProviderEvent::Reasoning(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect::<String>(),
+            reply.reasoning
+        );
+        assert!(matches!(broken, Err(Error::Protocol)));
+        assert_eq!(
+            interrupted_events,
+            vec![ProviderEvent::Text("other ".into())]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.db");
+        let store = Store::open(&path).unwrap();
+        let (session, _) = store.project_hub("repo", "hub").unwrap();
+        store
+            .hub_enqueue(&session, "first", "fixture input")
+            .unwrap();
+        let turn = store.hub_claim(&session, "host", "boot").unwrap().unwrap();
+        store.hub_authorize(turn.id, None).unwrap();
+        let mut replay = ChatMessage::text(Role::Assistant, &reply.text);
+        replay.reasoning_content = Some(reply.reasoning.clone());
+        store
+            .hub_finish_api(
+                turn,
+                polyclave_store::HubCompletion {
+                    text: reply.text,
+                    reasoning: Some(reply.reasoning),
+                    ..Default::default()
+                },
+                json!([replay]),
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(path).unwrap();
+        let messages = store.hub_messages(&session).unwrap();
+        assert_eq!(messages.last().unwrap().text, "前 [redacted] 后");
+        store
+            .read(|db| {
+                let transcript: String =
+                    db.query_row("SELECT transcript_json FROM hub_api_replay", [], |r| {
+                        r.get(0)
+                    })?;
+                let events: String = db.query_row(
+                    "SELECT group_concat(payload_json) FROM change_log",
+                    [],
+                    |r| r.get(0),
+                )?;
+                for output in [events, transcript] {
+                    assert!(output.contains("why [redacted] ok"));
+                    assert!(!output.contains("fixture-bearer"));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn r31_tool_input_is_decoded_and_checked_before_any_tool_delta() {
+        for argument in [
+            r#"{"dir":"fixture-bearer-value"}"#,
+            r#"{"dir":"fixture-\u0062earer-value"}"#,
+            r#"{"fixture-bearer-value":1}"#,
+        ] {
+            let (left, right) = argument.split_at(13);
+            let mut packet = String::new();
+            for (part, finish) in [(left, Value::Null), (right, json!("tool_calls"))] {
+                let call = json!({"index":0,"id":"call","function":{"name":"list_repo_files","arguments":part}});
+                let frame = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":finish}]});
+                packet.push_str(&format!("data: {frame}\n\n"));
+            }
+            packet.push_str("data: [DONE]\n\n");
+            let (reply, events) = redaction_reply(StatusCode::OK, packet).await;
+            assert!(reply.is_err());
+            assert!(events.is_empty());
         }
     }
 

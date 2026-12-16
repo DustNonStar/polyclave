@@ -36,6 +36,9 @@ use polyclave_proto::{ReasoningEffort, Vendor};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+/// Scoped handling of private CLI and provider output.
+pub mod output;
+
 pub const ALL_VENDORS: [Vendor; 4] = [Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
