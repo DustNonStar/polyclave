@@ -118,3 +118,7 @@ Follow-ups (not blocking): mesh dispatch is shipped off (no code fills verified 
 
 After the daemon restarted on 96f9c11, every agy Run failed before start with `worker configuration unavailable` (review Run r8a3b83a4 for windows-ci). The previous release left `isolated-homes/agy/antigravity-cli` at mode 0755; adopting the legacy link opened that folder with `Dir::private`, which requires 0700. (`hub-homes/agy/antigravity-cli` was already 0700, and the dsh links adopted fine.) `Dir::tighten` now sets 0700 through the already-opened, owner-checked handle and re-checks that the folder is the same one. It only does this for nested login entries, and only when the folder is owned by the user and nobody else can write to it. A group- or world-writable folder is still refused and left untouched.
 Test: `a_legacy_agy_login_in_an_open_nested_folder_is_adopted_and_the_folder_closed` (isolated and Hub homes; 0755 adopted and closed, rotation followed; 0775 refused and unchanged). It failed before the fix with the same PermissionDenied. Host: fmt, clippy -D warnings, workspace tests clean.
+
+### Merge review verdict — agy-legacy-login (merge reviewer, 2026-12-16): MERGED
+
+main fast-forwarded to 15bf7a1. CI at 15bf7a1 (check run 49796633275): macOS success, privacy-scan success, Windows failure with only the same 12 test-code compile errors as 96f9c11 (fixed separately by windows-ci, Run rbabec205 @ 6afec91, review pending). Merged without waiting because every agy Run fails on the live daemon until this lands.
