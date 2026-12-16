@@ -307,6 +307,101 @@ fn run_reasoning_effort_is_shared_by_cloned_managers_and_rejects_conflicting_rep
 }
 
 #[tokio::test]
+async fn incomplete_receipt_allows_discussion_but_redelivery_needs_authorized_fresh_attempt() {
+    use polyclave_core::runs::Resolution;
+    let f = fixture().await;
+    let first = run(&f, "Fixture complete: false").await;
+    assert_eq!(first.status, RunStatus::NeedsReview);
+    assert!(matches!(
+        f.manager.begin(&first.id, TurnMode::Retry),
+        Err(Error::ConflictError)
+    ));
+    let chat = finished(
+        f.runner
+            .schedule(
+                &first.id,
+                TurnMode::WorkerChat,
+                "Fixture: discuss receipt".into(),
+            )
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(facts(&f, &first.id), (0, 1, 0));
+    assert_eq!(chat.status, RunStatus::NeedsReview);
+    assert_eq!(chat.current_attempt, 1);
+    assert_eq!(chat.observed_sha, first.observed_sha);
+    assert!(f.manager.r1_verified_sha(&chat).unwrap().is_none());
+    assert_eq!(
+        f.manager
+            .evidence_for_run(&chat)
+            .unwrap()
+            .worker_claim
+            .as_deref(),
+        Some("Discussing docs")
+    );
+
+    f.manager
+        .resolve(&first.id, Resolution::AllowRetry, "finish docs")
+        .unwrap();
+    let done = finished(
+        f.runner
+            .schedule(
+                &first.id,
+                TurnMode::Retry,
+                "Fixture: redeliver receipt".into(),
+            )
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(done.status, RunStatus::Done);
+    assert_eq!(done.worker_session_id, first.worker_session_id);
+    assert_eq!(done.current_attempt, 2);
+    assert_eq!(facts(&f, &first.id), (0, 2, 0));
+    assert!(done.result_sha.is_some());
+    assert_eq!(f.manager.r1_verified_sha(&done).unwrap(), done.result_sha);
+    let original: (String, String, bool) = f.manager.store.read(|db| Ok(db.query_row(
+        "SELECT a.status,json_extract(res.payload_json,'$.sha'),json_extract(res.payload_json,'$.complete')
+         FROM attempts a JOIN results res ON res.attempt_id=a.id
+         WHERE a.run_id=?1 AND a.attempt_no=1 AND res.accepted=1",
+        [&first.id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+    )?)).unwrap();
+    assert_eq!(
+        original,
+        ("superseded".into(), first.observed_sha.unwrap(), false)
+    );
+    assert!(matches!(
+        f.manager.begin(&done.id, TurnMode::WorkerChat),
+        Err(Error::ConflictError)
+    ));
+}
+
+#[tokio::test]
+async fn incomplete_receipt_does_not_grant_an_extra_attempt() {
+    use polyclave_core::runs::Resolution;
+    let f = fixture().await;
+    let run = run(&f, "Fixture complete: false").await;
+    let id = run.id.clone();
+    f.manager
+        .store
+        .write(move |db| {
+            db.execute("UPDATE runs SET max_attempts=1 WHERE id=?1", [id])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        f.manager
+            .resolve(&run.id, Resolution::AllowRetry, "finish work"),
+        Err(Error::BudgetExceededError)
+    ));
+    assert!(matches!(
+        f.manager.begin(&run.id, TurnMode::Retry),
+        Err(Error::ConflictError)
+    ));
+    assert_eq!(f.manager.get(&run.id).unwrap().current_attempt, 1);
+    assert_eq!(facts(&f, &run.id), (0, 1, 0));
+}
+
+#[tokio::test]
 async fn live_settle_respects_worker_completion_receipt() {
     for (prompt, complete) in [
         ("Fixture complete: false", false),

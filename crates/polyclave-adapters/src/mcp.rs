@@ -257,11 +257,7 @@ impl Mcp {
                     if self.auth(token)? != Some(turn) {
                         return Err(CallError::Expired);
                     }
-                    return Ok(if accepted.same_receipt(&data) {
-                        tool_text("Already accepted.", false)
-                    } else {
-                        different_receipt()
-                    });
+                    return Ok(accepted.replay_response(&data));
                 }
                 if let Some(ref sha_val) = sha {
                     let valid = self.tools.verified_tip(attempt, sha_val);
@@ -297,13 +293,8 @@ impl Mcp {
                         return Ok(None);
                     }
                     if let Some(previous) = receipt(db, id)? {
-                        return Ok(Some(if previous.same_receipt(&data) {
-                            // A resend that only rewords its notes does not replace the
-                            // first receipt, so the same claim is kept once.
-                            return Ok(Some(1));
-                        } else {
-                            2
-                        }));
+                        // A concurrent verifier may have won since the first read.
+                        return Ok(Some(previous.replay_response(&data)));
                     }
                     db.execute(
                         "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES(?1,?2,?3,1,?4,?5)",
@@ -329,14 +320,9 @@ impl Mcp {
                             },
                         )?;
                     }
-                    Ok(Some(0))
+                    Ok(Some(tool_text("Accepted and stored by the host.", false)))
                 })?;
-                match outcome {
-                    Some(0) => Ok(tool_text("Accepted and stored by the host.", false)),
-                    Some(1) => Ok(tool_text("Already accepted.", false)),
-                    Some(_) => Ok(different_receipt()),
-                    None => Err(CallError::Expired),
-                }
+                outcome.ok_or(CallError::Expired)
             }
             "report_blocked" => {
                 let Blocked { reason } = decode(args)?;
@@ -365,7 +351,7 @@ impl Mcp {
                         "Rejected: blocked report already recorded for this turn",
                         true,
                     )),
-                    Some(_) => Ok(tool_text("Rejected: a result was already accepted", true)),
+                    Some(_) => Ok(tool_text("Rejected: a result was already accepted. Completion status was not updated.", true)),
                     None => Err(CallError::Expired),
                 }
             }
@@ -619,10 +605,9 @@ struct Submit {
 }
 
 impl Submit {
-    /// The identity of a submission. `tests`, `tests_status` and `not_done` are
-    /// the Worker's notes: a resend that words them differently is still the same
-    /// receipt, so the first accepted receipt stays authoritative.
-    fn same_receipt(&self, other: &Self) -> bool {
+    // A commit resend may omit its existing report. A review-only submission
+    // is identified by the report itself and cannot change or omit it.
+    fn same_delivery(&self, other: &Self) -> bool {
         fn norm_sha(s: Option<&str>) -> Option<&str> {
             s.map(str::trim).filter(|v| !v.is_empty())
         }
@@ -641,6 +626,57 @@ impl Submit {
             } else {
                 a_report == b_report
             }
+    }
+
+    /// Both the optimistic read and the serialized writer use this comparison.
+    /// A receipt is final for its Attempt, including a declaration of partial work.
+    fn replay_response(&self, next: &Self) -> Value {
+        let complete = self.complete.unwrap_or(true);
+        let (outcome, text, rejected) = if !self.same_delivery(next) {
+            (
+                "different_result",
+                "Rejected: a different result was already accepted for this Attempt.",
+                true,
+            )
+        } else if complete != next.complete.unwrap_or(true) {
+            (
+                "completion_changed",
+                "Rejected: the first receipt has a different completion status.",
+                true,
+            )
+        } else if self.tests != next.tests
+            || self.tests_status != next.tests_status
+            || self.not_done != next.not_done
+        {
+            (
+                "notes_changed",
+                "Already accepted. Changed notes were not saved.",
+                false,
+            )
+        } else if self.report != next.report
+            || self.complete != next.complete
+            || self.sha != next.sha
+        {
+            // Optional fields normalized or omitted on a compatible resend.
+            ("unchanged", "Already accepted.", false)
+        } else {
+            ("duplicate", "Already accepted.", false)
+        };
+        let hint = if rejected {
+            " You may continue discussing the work. A new delivery requires a separately authorized Attempt within budget."
+        } else {
+            ""
+        };
+        json!({
+            "isError":rejected,
+            "content":[
+                {"type":"text", "text":text},
+                {"type":"text", "text":format!("Completion status was not updated. The first receipt remains complete={complete}.{hint}")}
+            ],
+            "structuredContent":{
+                "outcome":outcome, "completion_updated":false, "accepted_complete":complete
+            }
+        })
     }
 }
 /// The Worker's optional notes, validated. `None` means "not sent".
@@ -777,13 +813,6 @@ fn definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value
     }
     result
 }
-fn different_receipt() -> Value {
-    tool_text(
-        "Rejected: a different result was already accepted for this task",
-        true,
-    )
-}
-
 fn tool_text(text: &str, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":text}],"isError":is_error})
 }
