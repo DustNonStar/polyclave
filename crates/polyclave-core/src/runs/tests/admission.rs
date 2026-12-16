@@ -77,7 +77,7 @@ fn reactivation_cap_preserves_chat_progress_and_existing_slots() {
             db.execute(
                 "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,end_reason,writer_check,started_at,ended_at)
                  VALUES(?1,?2,?3,'start','completed','authorized','h1','b1','tok-1','exit','excluded','now','now')",
-                polyclave_store::rusqlite::params![sid, rid, aid],
+                rusqlite::params![sid, rid, aid],
             )?;
             Ok(())
         })
