@@ -360,14 +360,31 @@ impl TurnRunner {
         Ok(())
     }
 
-    /// Claims the local slot before returning. The database also enforces the
-    /// running-turn lock; this registration covers the scheduling gap.
+    /// Reserve only the Run ID under the activity lock. Disk checks, Git,
+    /// and the admission/deletion gate can all block. Cancellation and idle
+    /// tracking must see the reservation throughout that work.
+    fn reserve(&self, id: &str) -> Result<Arc<Slot>> {
+        let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
+        if jobs.contains_key(id) {
+            return Err(Error::BusyError);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        jobs.insert(id.into(), cancel.clone());
+        Ok(Arc::new(Slot {
+            active: self.active.clone(),
+            idle: self.idle.clone(),
+            id: id.into(),
+            cancel,
+        }))
+    }
+
     pub fn schedule(
         &self,
         id: &str,
         mode: TurnMode,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+<<<<<<< HEAD
         let result = self.try_schedule(id, mode, text);
         if mode == TurnMode::Start && result.is_err() {
             let id = id.to_owned();
@@ -388,19 +405,16 @@ impl TurnRunner {
         mode: TurnMode,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+=======
+        let slot = self.reserve(id)?;
+>>>>>>> origin/cloud/b3-run-isolation
         self.check_free_space()?;
-        let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
-        if jobs.contains_key(id) {
-            return Err(Error::BusyError);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
         let work = self.runs.begin(id, mode)?;
-        jobs.insert(id.into(), cancel.clone());
         let allow_correction = matches!(
             mode,
             TurnMode::Start | TurnMode::Retry | TurnMode::Correction
         );
-        self.spawn_turn(&mut jobs, work, mode, text, cancel, allow_correction)
+        self.spawn_turn(slot, work, mode, text, allow_correction)
     }
 
     /// A PR-gate revision: the new Attempt is created from the previous
@@ -410,45 +424,56 @@ impl TurnRunner {
         id: &str,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+        let slot = self.reserve(id)?;
         self.check_free_space()?;
-        let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
-        if jobs.contains_key(id) {
-            return Err(Error::BusyError);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
         let work = self.runs.begin_revision(id)?;
-        jobs.insert(id.into(), cancel.clone());
-        self.spawn_turn(&mut jobs, work, TurnMode::WorkerChat, text, cancel, true)
+        self.spawn_turn(slot, work, TurnMode::WorkerChat, text, true)
     }
 
     fn spawn_turn(
         &self,
-        jobs: &mut Active,
+        slot: Arc<Slot>,
         work: RunWork,
         mode: TurnMode,
         text: String,
-        cancel: Arc<AtomicBool>,
         allow_correction: bool,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
         let runner = self.clone();
+<<<<<<< HEAD
         let run_id = work.run.id.clone();
         let owned = run_id.clone();
         let attempt = work.attempt.clone();
+=======
+        let rid = work.run.id.clone();
+        let number = work.attempt.attempt_no;
+        // Retain our reference through spawn-error compensation. The last
+        // owner releases the reservation exactly once on every exit path.
+        let worker = slot.clone();
+>>>>>>> origin/cloud/b3-run-isolation
         match std::thread::Builder::new()
             .name("polyclave-turn".into())
-            .spawn(move || {
-                let _slot = Slot {
-                    active: runner.active.clone(),
-                    idle: runner.idle.clone(),
-                    id: owned.clone(),
-                };
-                runner.execute(work, mode, text, &cancel, allow_correction)
-            }) {
+            .spawn(move || runner.execute(work, mode, text, &worker.cancel, allow_correction))
+        {
             Ok(thread) => Ok(thread),
             Err(_) => {
+<<<<<<< HEAD
                 jobs.remove(&run_id);
                 self.idle.notify_all();
                 self.runs.interrupt_unstarted_attempt(attempt)?;
+=======
+                let _ = self.runs.store.write(move |db| {
+                    let changed = db.execute(
+                        "UPDATE runs SET status='interrupted',detail='failed to spawn worker thread',updated_at=?2
+                         WHERE id=?1 AND status='running' AND current_attempt=?3
+                         AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",
+                        params![rid, now(db)?, number],
+                    )?;
+                    if changed > 0 {
+                        change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)?;
+                    }
+                    Ok(())
+                });
+>>>>>>> origin/cloud/b3-run-isolation
                 Err(Error::Closed)
             }
         }
@@ -469,6 +494,7 @@ impl TurnRunner {
         loop {
             let token = Uuid::new_v4().simple().to_string();
             let input = worker_instructions(&work, &prompt);
+<<<<<<< HEAD
             let turn = self
                 .runs
                 .guard_prelaunch(&work.attempt, self.prepare(&work, mode, &token))?;
@@ -485,6 +511,13 @@ impl TurnRunner {
                     input
                 };
                 let outcome = self.run_process(&work, turn, &token, input, cancel);
+=======
+            let turn = self.prepare(&work, mode, &token)?;
+            let outcome = self.run_process(&work, turn, &token, input, cancel);
+            let release = self.release_present(turn);
+            let never_started = !outcome.unconfirmed && matches!(release, Ok(false));
+            let step = (|| -> Result<Option<RunDto>> {
+>>>>>>> origin/cloud/b3-run-isolation
                 if let Some(detail) = &outcome.detail {
                     let rid = work.run.id.clone();
                     let detail = detail.clone();
@@ -497,22 +530,7 @@ impl TurnRunner {
                         )
                     })?;
                 }
-                let released = self.release_present(turn)?;
-                let end = if !released {
-                    EndReason::NeverStarted
-                } else if outcome.cancelled {
-                    EndReason::Cancel
-                } else if outcome.code.is_some_and(|code| code >= 0) {
-                    EndReason::Exit
-                } else {
-                    EndReason::HostLost
-                };
-                let writer = if released && end != EndReason::Exit && !hard_stop_excludes_writers()
-                {
-                    WriterCheck::Possible
-                } else {
-                    WriterCheck::Excluded
-                };
+                let (end, writer) = outcome.evidence(release?);
                 if end == EndReason::Exit && allow_correction {
                     self.revoke(turn)?;
                     let verdict = self.runs.verdict(&work, writer, Some(turn))?;
@@ -568,30 +586,59 @@ impl TurnRunner {
                 }
                 Err(err) => {
                     let _ = self.revoke(turn);
+<<<<<<< HEAD
                     // Strip temporary configuration now, but never erase release
                     // evidence before a terminal record is durable. Otherwise a
                     // failed write would look like a non-start at recovery.
                     let _ = self.remove_turn_overlays(turn);
                     let never_started = matches!(self.release_present(turn), Ok(false));
+=======
+                    // Strip credentials even if the store is down. A failed
+                    // terminal transaction must leave release proof for restart.
+                    let _ = self.remove_turn_overlays(turn);
+>>>>>>> origin/cloud/b3-run-isolation
                     let rid = work.run.id.clone();
                     let aid = work.attempt.id;
                     let number = work.attempt.attempt_no;
                     let settled = self.runs.store.write(move |db| {
                         let stamp = now(db)?;
+<<<<<<< HEAD
                         let ended = db.execute(
                             "UPDATE turns SET status='interrupted',end_reason=?3,writer_check='excluded',mcp_revoked=1,ended_at=?2
                              WHERE id=?1 AND status='running'",
                             params![turn, stamp, if never_started { "never_started" } else { "host_lost" }],
+=======
+                        let (end, writer, attempt_status, run_status) = if never_started {
+                            ("never_started", "excluded", "interrupted", "interrupted")
+                        } else {
+                            ("host_lost", "possible", "cancelled", "needs_review")
+                        };
+                        let changed = db.execute(
+                            "UPDATE turns SET status='interrupted',end_reason=?3,writer_check=?4,mcp_revoked=1,ended_at=?2
+                             WHERE id=?1 AND status='running'",
+                            params![turn, stamp, end, writer],
+>>>>>>> origin/cloud/b3-run-isolation
                         )?;
+                        // Cleanup or sync can also fail *after* settlement.
+                        if changed == 0 {
+                            return Ok(());
+                        }
                         change(db, ChangeTopic::Turn, &turn.to_string(), &load_turn(db, turn)?)?;
                         db.execute(
-                            "UPDATE attempts SET status='interrupted',ended_at=COALESCE(ended_at,?2) WHERE id=?1 AND status='running'",
-                            params![aid, stamp],
+                            "UPDATE attempts SET status=?3,ended_at=COALESCE(ended_at,?2) WHERE id=?1 AND status='running'",
+                            params![aid, stamp, attempt_status],
                         )?;
+                        change(db, ChangeTopic::Attempt, &aid.to_string(), &load_attempt(db, aid)?)?;
                         db.execute(
+<<<<<<< HEAD
                             "UPDATE runs SET status='interrupted',detail='host error during turn finalization',updated_at=?2
                              WHERE id=?1 AND status='running' AND current_attempt=?3",
                             params![rid, stamp, number],
+=======
+                            "UPDATE runs SET status=?4,detail='host error during turn finalization',updated_at=?2
+                             WHERE id=?1 AND status='running' AND current_attempt=?3",
+                            params![rid, stamp, number, run_status],
+>>>>>>> origin/cloud/b3-run-isolation
                         )?;
                         let run = load_run(db, &rid)?;
                         if ended == 1 && never_started && run.current_attempt == number {
@@ -617,11 +664,19 @@ impl TurnRunner {
         self.runs.store.write(move|db|{
             let r=load_run(db,&id)?;
             if r.status!=RunStatus::Running || r.current_attempt!=number{return Err(Error::ConflictError);}
+<<<<<<< HEAD
+=======
+            let claimed = db.execute(
+                "UPDATE attempts SET status='running',ended_at=NULL
+                 WHERE id=?1 AND run_id=?2 AND attempt_no=?3 AND status IN ('prepared','running','interrupted')",
+                params![aid,id,number],
+            )?;
+            if claimed != 1 {return Err(Error::ConflictError);}
+>>>>>>> origin/cloud/b3-run-isolation
             db.execute("INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
                 VALUES(?1,?2,?3,?4,'running','prepared',?5,?6,?7,?8)",
                 params![session,id,aid,enum_value(mode)?,instance,boot,token,now(db)?])?;
             let turn=db.last_insert_rowid();
-            db.execute("UPDATE attempts SET status='running',ended_at=NULL WHERE id=?1",[aid])?;
             change(db,ChangeTopic::Attempt,&aid.to_string(),&load_attempt(db,aid)?)?;
             change(db,ChangeTopic::Turn,&turn.to_string(),&load_turn(db,turn)?)?;
             Ok(turn)
@@ -683,6 +738,10 @@ impl TurnRunner {
             env,
             released: self.marker(turn),
         };
+        // Configuration (including the isolation adapter) can also block.
+        if cancel.load(Ordering::Acquire) {
+            return Exit::cancelled();
+        }
         let mut wrapper = match spawn_supervised(&spec) {
             Ok(s) => s,
             Err(_) => return Exit::error("worker supervisor did not become ready"),
@@ -691,7 +750,10 @@ impl TurnRunner {
         let authorized = self.runs.store.write(move |db| {
             let changed = db.execute(
                 "UPDATE turns SET phase='authorized',os_proc_id=?2,proc_started_at=?3
-                WHERE id=?1 AND phase='prepared' AND status='running'",
+                WHERE id=?1 AND phase='prepared' AND status='running' AND mcp_revoked=0
+                  AND EXISTS(SELECT 1 FROM attempts a JOIN runs r ON r.id=a.run_id
+                     WHERE a.id=turns.attempt_id AND r.id=turns.run_id AND a.attempt_no=r.current_attempt
+                       AND a.status='running' AND r.status='running')",
                 params![turn, identity.pid.to_string(), identity.started_at],
             )?;
             if changed != 1 {
@@ -718,7 +780,7 @@ impl TurnRunner {
         let stdin_input = prompt.as_bytes();
         if wrapper.go(stdin_input).is_err() {
             wrapper.kill_and_wait();
-            return Exit::error("could not release worker");
+            return Exit::unconfirmed("could not confirm worker release or stop");
         }
         let stdout = wrapper.take_stdout();
         let stderr = wrapper.take_stderr();
@@ -788,9 +850,10 @@ impl TurnRunner {
         });
         loop {
             if cancel.load(Ordering::Acquire) {
-                let _ = wrapper.cancel();
-                if wrapper.wait().is_err() {
+                let cancelled = wrapper.cancel();
+                if wrapper.wait().is_err() || cancelled.is_err() {
                     wrapper.kill_and_wait();
+                    return Exit::unconfirmed("worker stop unconfirmed after cancellation");
                 }
                 return Exit::cancelled();
             }
@@ -836,6 +899,7 @@ impl TurnRunner {
                     };
                     return Exit {
                         code: Some(code),
+                        unconfirmed: false,
                         cancelled: false,
                         detail,
                     };
@@ -843,7 +907,7 @@ impl TurnRunner {
                 Ok(None) => (),
                 Err(_) => {
                     wrapper.kill_and_wait();
-                    return Exit::error("worker exit status unavailable");
+                    return Exit::unconfirmed("worker exit status unavailable");
                 }
             }
         }
@@ -1075,6 +1139,7 @@ struct Slot {
     active: Arc<Mutex<Active>>,
     idle: Arc<Condvar>,
     id: String,
+    cancel: Arc<AtomicBool>,
 }
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -1086,13 +1151,46 @@ impl Drop for Slot {
 }
 struct Exit {
     code: Option<i32>,
+    // GO may have reached the supervisor and no successful wait followed.
+    unconfirmed: bool,
     cancelled: bool,
     detail: Option<String>,
 }
 impl Exit {
+    fn evidence(&self, released: bool) -> (EndReason, WriterCheck) {
+        // A failed GO or wait may race a late marker. Even a platform
+        // guaranteeing hard stops cannot vouch for an unconfirmed stop.
+        if self.unconfirmed {
+            return (EndReason::HostLost, WriterCheck::Possible);
+        }
+        if !released {
+            return (EndReason::NeverStarted, WriterCheck::Excluded);
+        }
+        let end = if self.cancelled {
+            EndReason::Cancel
+        } else if self.code.is_some_and(|code| code >= 0) {
+            return (EndReason::Exit, WriterCheck::Excluded);
+        } else {
+            EndReason::HostLost
+        };
+        let writer = if hard_stop_excludes_writers() {
+            WriterCheck::Excluded
+        } else {
+            WriterCheck::Possible
+        };
+        (end, writer)
+    }
+
+    fn unconfirmed(detail: &str) -> Self {
+        Self {
+            unconfirmed: true,
+            ..Self::error(detail)
+        }
+    }
     fn cancelled() -> Self {
         Self {
             code: None,
+            unconfirmed: false,
             cancelled: true,
             detail: None,
         }
@@ -1100,6 +1198,7 @@ impl Exit {
     fn error(detail: impl Into<String>) -> Self {
         Self {
             code: None,
+            unconfirmed: false,
             cancelled: false,
             detail: Some(detail.into()),
         }
@@ -1252,6 +1351,21 @@ fn usable_codex_service_tier(result: polyclave_store::Result<Option<String>>) ->
 #[cfg(test)]
 mod tests {
     use super::{redact_stderr_tail, reported_worker_error};
+
+    #[test]
+    fn unconfirmed_stop_does_not_depend_on_marker_timing() {
+        use super::{EndReason, Exit, WriterCheck};
+        for released in [false, true] {
+            assert_eq!(
+                Exit::unconfirmed("wait failed").evidence(released),
+                (EndReason::HostLost, WriterCheck::Possible)
+            );
+        }
+        assert_eq!(
+            Exit::cancelled().evidence(false),
+            (EndReason::NeverStarted, WriterCheck::Excluded)
+        );
+    }
 
     #[test]
     fn unavailable_codex_tier_is_ignored() {
