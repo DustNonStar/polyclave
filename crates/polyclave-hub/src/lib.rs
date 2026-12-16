@@ -50,6 +50,8 @@ pub enum Error {
     Policy,
     #[error("{0}")]
     Refused(String),
+    #[error("review verdict could not be verified")]
+    InvalidReview(Box<pr_gate::RejectedReview>),
     #[error("review coverage could not be verified")]
     ReviewCoverage,
     #[error("{0}")]

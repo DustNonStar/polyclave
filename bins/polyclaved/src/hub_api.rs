@@ -949,7 +949,10 @@ async fn execute_review_chunk(
     provider: &dyn HubModelProvider,
     req: ReviewWorktreeRequest,
 ) -> HubResult<ReviewOutcome> {
-    execute_review_chunk_with_mandate(provider, req, None).await
+    // Match the gate's post-verdict section enforcement for this single chunk.
+    execute_review_chunk_with_mandate(provider, req, None)
+        .await
+        .and_then(polyclave_hub::pr_gate::check_review_chunk)
 }
 
 async fn execute_review_chunk_with_mandate(
@@ -990,13 +993,16 @@ async fn execute_review_chunk_with_mandate(
             last_err = Error::Protocol;
             continue;
         };
+        // Reject a contradictory report even if coverage is also incomplete:
+        // a coverage retry must not replace the original verdict evidence.
+        polyclave_hub::pr_gate::check_review_verdict(&outcome, Some(&reply.text))?;
         if let Some(files) = value.get("files").and_then(Value::as_array) {
             let actual: Option<std::collections::HashSet<_>> = files
                 .iter()
                 .map(|f| f.as_str().map(review_file_path))
                 .collect();
             if actual.as_ref() == Some(&expected) {
-                return Ok(polyclave_hub::pr_gate::enforce_review_sections(outcome));
+                return Ok(outcome);
             }
         }
         last_err = Error::ReviewCoverage;
@@ -4288,6 +4294,47 @@ mod stage2_host_executors_tests {
     }
 
     #[tokio::test]
+    async fn conflicting_review_reply_is_not_an_implicit_revise_or_an_extra_model_call() {
+        for (verdict, comments) in [
+            ("approve", "private fixture\nVERDICT: REQUEST CHANGES"),
+            ("approve", "private fixture\n> VERDICT: APPROVE"),
+            (
+                "approve",
+                "private fixture\nVERDICT: APPROVE\nVERDICT: APPROVE",
+            ),
+            ("revise", "private fixture\nVERDICT: APPROVE WITH NITS"),
+        ] {
+            let provider = ReplySequence(std::sync::Mutex::new(vec![
+                json!({"verdict": verdict, "comments": comments, "files":["src/a", "src/b"]})
+                    .to_string(),
+            ]));
+            let error = execute_review_chunk(&provider, chunk_request())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidReview(_)));
+            assert!(!format!("{error:?}").contains("private fixture"));
+            assert!(provider.0.lock().unwrap().is_empty());
+        }
+        let incomplete = ReplySequence(std::sync::Mutex::new(vec![
+            json!({"verdict":"approve","comments":"VERDICT: REQUEST CHANGES","files":[]})
+                .to_string(),
+        ]));
+        assert!(matches!(
+            execute_review_chunk(&incomplete, chunk_request()).await,
+            Err(Error::InvalidReview(_))
+        ));
+        for verdict in ["revise", "request_changes"] {
+            let provider = ReplySequence(std::sync::Mutex::new(vec![
+                json!({"verdict": verdict, "comments": "Fix this.\nVERDICT: REQUEST CHANGES", "files":["src/a", "src/b"]}).to_string(),
+            ]));
+            let outcome = execute_review_chunk(&provider, chunk_request())
+                .await
+                .unwrap();
+            assert_eq!(outcome.verdict, ReviewVerdict::Revise);
+        }
+    }
+
+    #[tokio::test]
     async fn execute_review_chunk_rejects_approval_missing_callers_section() {
         let incomplete = "## Safety constraints\nok\n\n## Frequency claims\nok\n\nVERDICT: APPROVE";
         let provider = ReplySequence(std::sync::Mutex::new(vec![
@@ -4440,7 +4487,8 @@ mod stage2_host_executors_tests {
     async fn reviewer_rejects_two_incomplete_replies() {
         let provider = ReplySequence(std::sync::Mutex::new(vec![
             "not json".into(),
-            r#"{"verdict":"approve","comments":"ok","files":["src/a"]}"#.into(),
+            json!({"verdict":"approve","comments":COMPLETE_REVIEW_COMMENTS,"files":["src/a"]})
+                .to_string(),
         ]));
         assert!(matches!(
             execute_review_chunk(&provider, chunk_request()).await,

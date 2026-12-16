@@ -155,6 +155,83 @@ fn is_verdict_line(line: &str) -> bool {
     })
 }
 
+/// A failed verdict is evidence, not an approving review or a request for code
+/// changes. Never print the provider reply or include it in the public notice.
+pub struct RejectedReview {
+    reason: &'static str,
+    reply: serde_json::Value,
+}
+
+impl std::fmt::Debug for RejectedReview {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(self.reason)
+    }
+}
+
+fn report_verdict(report: &str) -> std::result::Result<ReviewVerdict, &'static str> {
+    let mut fence = None;
+    let mut verdict = None;
+    let mut last = false;
+    for line in report.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        last = false;
+        if line.starts_with("    ")
+            || line.trim_start_matches(' ').starts_with('\t')
+            || !step_markdown_fence(&mut fence, line)
+        {
+            continue;
+        }
+        let Some((label, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        // Only a top-level label counts. Quoted examples, inline code, list
+        // items and ordinary sentences discussing the verdict are not labels.
+        if !label.trim_end().eq_ignore_ascii_case("VERDICT") {
+            continue;
+        }
+        if verdict.is_some() {
+            return Err("multiple formal VERDICT lines");
+        }
+        let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        verdict = Some(match normalized.to_ascii_uppercase().as_str() {
+            "APPROVE" | "APPROVE WITH NITS" => ReviewVerdict::Approve,
+            "REQUEST CHANGES" => ReviewVerdict::Revise,
+            _ => return Err("unrecognized formal VERDICT"),
+        });
+        last = true;
+    }
+    match verdict {
+        None => Err("missing final VERDICT line"),
+        Some(_) if !last => Err("VERDICT must be the final line"),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Check each seat and chunk before the host can rewrite a missing-section
+/// approval to a revision or combine several valid, independent parts.
+pub fn check_review_verdict(outcome: &ReviewOutcome, raw: Option<&str>) -> Result<()> {
+    let reason = match report_verdict(&outcome.comments) {
+        Ok(verdict) if verdict == outcome.verdict => return Ok(()),
+        Ok(_) => "structured verdict disagrees with the final VERDICT line",
+        Err(reason) => reason,
+    };
+    let reply = match raw {
+        Some(text) => serde_json::Value::String(text.to_owned()),
+        None => serde_json::json!({"verdict": outcome.verdict, "comments": outcome.comments}),
+    };
+    Err(Error::InvalidReview(Box::new(RejectedReview {
+        reason,
+        reply,
+    })))
+}
+
+pub fn check_review_chunk(outcome: ReviewOutcome) -> Result<ReviewOutcome> {
+    check_review_verdict(&outcome, None)?;
+    Ok(enforce_review_sections(outcome))
+}
+
 /// Returns the required markdown headings missing from a review report.
 ///
 /// Headings are matched after stripping leading `#`s, surrounding whitespace,
@@ -241,6 +318,7 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
         Error::Limit => "provider response exceeded the configured bound".into(),
         Error::Store => "the local conversation ledger could not be accessed".into(),
         Error::Policy => "requested action is outside the registered scope".into(),
+        Error::InvalidReview(_) => "review verdict could not be verified".into(),
         Error::ReviewCoverage => "review coverage could not be verified".into(),
         Error::ReviewerVendor(_) => {
             "reviewer model vendor must differ from the author model vendor".into()
@@ -2758,6 +2836,37 @@ where
     last_match
 }
 
+fn reject_review(
+    deps: &PrGateDeps,
+    gate: &PrGateDto,
+    hub: Option<&str>,
+    spec: &ReviewerSpec,
+    index: usize,
+    rejection: RejectedReview,
+) -> Result<PrGateDto> {
+    let detail = format!(
+        "Reviewer report rejected (chunk {index}): {}",
+        rejection.reason
+    );
+    let evidence = serde_json::json!({
+        "head_sha": gate.head_sha, "vendor": spec.vendor, "model": spec.model,
+        "chunk": index, "reply": rejection.reply,
+    });
+    let escalated = deps
+        .store
+        .reject_pr_review(&gate.id, &gate.head_sha, &detail, evidence)
+        .map_err(map_store_err)?;
+    if escalated.status == PrGateStatus::Escalated {
+        enqueue_hub_notice(
+            &deps.store,
+            hub,
+            &format!("pr_gate:{}:review_verdict", gate.id),
+            &format!("PR gate {} escalated: {detail}", gate.id),
+        );
+    }
+    Ok(escalated)
+}
+
 fn escalate(
     deps: &PrGateDeps,
     gate_id: &str,
@@ -3610,7 +3719,8 @@ async fn execute_per_run_pr_gate(
                                     model: spec_clone.model.clone(),
                                     work_list: work_list.clone(),
                                 })
-                                .await;
+                                .await
+                                .and_then(check_review_chunk);
                             match result {
                                 Ok(outcome) => outcomes.push((chunk.index, chunk.files, outcome)),
                                 Err(e) => return Ok(Err((chunk.index, e))),
@@ -3621,8 +3731,18 @@ async fn execute_per_run_pr_gate(
                 )
                 .await
                 .map_err(map_git_err)?;
-                let mut outcome = enforce_review_sections(match outcome {
+                let mut outcome = match outcome {
                     Ok(outcome) => outcome,
+                    Err((index, Error::InvalidReview(rejection))) => {
+                        return reject_review(
+                            deps,
+                            &gate,
+                            req.hub_session_id.as_deref(),
+                            spec,
+                            index,
+                            *rejection,
+                        )
+                    }
                     Err((index, Error::ReviewCoverage)) => {
                         return escalate(
                             deps,
@@ -3650,7 +3770,7 @@ async fn execute_per_run_pr_gate(
                         )
                     }
                     Err((_, error)) => return Err(error),
-                });
+                };
 
                 if round == 0 && rounds == 2 {
                     first_round.push(outcome);
@@ -4664,7 +4784,8 @@ async fn execute_job_branch_gate(
                                             model: spec_clone.model.clone(),
                                             work_list: work_list.clone(),
                                         })
-                                        .await;
+                                        .await
+                                        .and_then(check_review_chunk);
                                     match result {
                                         Ok(outcome) => {
                                             outcomes.push((chunk.index, chunk.files, outcome))
@@ -4678,8 +4799,18 @@ async fn execute_job_branch_gate(
                         )
                         .await
                         .map_err(map_git_err)?;
-                        let mut outcome = enforce_review_sections(match outcome {
+                        let mut outcome = match outcome {
                             Ok(outcome) => outcome,
+                            Err((index, Error::InvalidReview(rejection))) => {
+                                return reject_review(
+                                    deps,
+                                    &gate,
+                                    notice_hub.as_deref(),
+                                    spec,
+                                    index,
+                                    *rejection,
+                                )
+                            }
                             Err((index, Error::ReviewCoverage)) => {
                                 return escalate_job_branch_with_detail(
                                     deps,
@@ -4707,7 +4838,7 @@ async fn execute_job_branch_gate(
                                 );
                             }
                             Err((_, error)) => return Err(error),
-                        });
+                        };
 
                         if round == 0 && rounds == 2 {
                             first_round.push(outcome);

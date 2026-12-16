@@ -76,6 +76,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "base_branch",
         "approved_at",
         "merged_sha",
+        "rejected_review_json",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -230,15 +231,16 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            escalation_route_json TEXT,
            base_branch           TEXT,
            approved_at           TEXT,
-           merged_sha            TEXT);
+           merged_sha            TEXT,
+           rejected_review_json  TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha)
+                  base_branch,approved_at,merged_sha,rejected_review_json)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha
+                  base_branch,approved_at,merged_sha,rejected_review_json
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -1636,6 +1638,38 @@ impl Store {
                 "UPDATE pr_gates SET head_sha=?2 WHERE id=?1",
                 params![gate_id, head_sha],
             )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// Keep untrusted evidence local, outside approved/revise rows and SSE.
+    /// The same write pins it to the reviewing head and stops this gate.
+    pub fn reject_pr_review(
+        &self,
+        gate_id: &str,
+        expected_head: &str,
+        detail: &str,
+        evidence: Value,
+    ) -> Result<PrGateDto> {
+        let (gate_id, expected_head, detail) = (
+            gate_id.to_owned(),
+            expected_head.to_owned(),
+            detail.to_owned(),
+        );
+        self.write(move |db| {
+            let changed = db.execute(
+                "UPDATE pr_gates SET status='escalated',status_detail=?3,rejected_review_json=?4
+                 WHERE id=?1 AND head_sha=?2 AND status='reviewing' AND auto_merge_armed=0",
+                params![
+                    gate_id,
+                    expected_head,
+                    detail,
+                    serde_json::to_string(&evidence)?
+                ],
+            )?;
+            if changed == 0 {
+                return load_pr_gate(db, &gate_id);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }
