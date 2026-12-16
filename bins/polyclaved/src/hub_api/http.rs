@@ -1,7 +1,7 @@
 use super::*;
 use crate::routes::{HttpError, Reply};
 use polyclave_hub::{
-    council::{start_council as run_start_council, StartCouncilRequest},
+    council::{start_council as run_start_council, CouncilOptions},
     evolution::{
         build_redacted_community_draft, distill_local_suggestions, sync_skill_to_isolated_homes,
     },
@@ -1284,34 +1284,30 @@ async fn start_council(State(hub): State<Hub>, Json(body): Json<StartCouncilBody
                 ));
             }
         };
-        let policy = hub_for_prep
-            .store
-            .get_review_policy()
-            .map_err(HttpError::from)?;
-        let participants = hub_for_prep
-            .resolve_policy_council_participants(
-                &repo_cwd,
-                body.seats.unwrap_or(policy.blind_seats),
-            )
-            .map_err(map_hub_err)?;
-        if participants.is_empty() {
+        let req = CouncilOptions {
+            council_id: body.council_id,
+            ticket_id: body.ticket_id,
+            level: body.level,
+            preference: body.preference,
+            prompt: body.prompt,
+            seats: body.seats,
+            review_mode: body.review_mode,
+        }
+        .prepare(
+            &hub_for_prep.store,
+            repo_cwd,
+            body.hub_session_id,
+            |repo, seats| hub_for_prep.resolve_policy_council_participants(repo, seats),
+        )
+        .map_err(map_hub_err)?;
+        if req.council_id.is_none() && req.participants.is_empty() {
             return Err(HttpError(
                 StatusCode::CONFLICT,
                 "no_participants",
                 "No council participants are configured",
             ));
         }
-        Ok(StartCouncilRequest {
-            review_mode: Some(body.review_mode.unwrap_or(policy.mode)),
-            council_id: body.council_id,
-            hub_session_id: body.hub_session_id,
-            ticket_id: body.ticket_id,
-            repo_cwd,
-            level: body.level,
-            preference: body.preference.unwrap_or(PlanningPreference::Balanced),
-            prompt: body.prompt,
-            participants,
-        })
+        Ok(req)
     })
     .await?;
     let council = run_start_council(&hub.store, req)

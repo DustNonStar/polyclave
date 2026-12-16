@@ -1,9 +1,9 @@
 use super::*;
 use polyclave_hub::{
-    council::{start_council as run_start_council, StartCouncilRequest},
+    council::{start_council as run_start_council, CouncilOptions},
     pr_gate::ReviewerSpec,
 };
-use polyclave_proto::{CouncilLevel, PlanningPreference, ReasoningEffort};
+use polyclave_proto::ReasoningEffort;
 use polyclave_store::{new_id, remote_dispatch::RemoteOutcome, Error as StoreError};
 use rusqlite::OptionalExtension;
 
@@ -90,51 +90,17 @@ impl Hub {
                 let caller_clone = caller.clone();
                 let req = blocking(move || {
                     validate_caller_repo_scope(&caller_clone.repo, &mut args)?;
-                    let req_input: StartCouncilTool =
+                    let req_input: CouncilOptions =
                         serde_json::from_value(args).map_err(|_| Error::Policy)?;
-                    if req_input.seats.as_ref().is_some_and(Vec::is_empty) {
+                    if hub.store.pause_state().map_err(|_| Error::Store)?.paused {
                         return Err(Error::Policy);
                     }
-                    if hub
-                        .store
-                        .pause_state()
-                        .map_err(|_| Error::Store)?
-                        .paused
-                    {
-                        return Err(Error::Policy);
-                    }
-                    if let Some(ref ticket_id) = req_input.ticket_id {
-                        let valid_ticket: bool = hub
-                            .store
-                            .read(|db| {
-                                db.query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND hub_session_id=?2 AND repo_cwd=?3)",
-                                    params![ticket_id, caller_clone.session, caller_clone.repo],
-                                    |r| r.get(0),
-                                )
-                                .map_err(Into::into)
-                            })
-                            .map_err(|_| Error::Store)?;
-                        if !valid_ticket {
-                            return Err(Error::Policy);
-                        }
-                    }
-                    let policy = hub.store.get_review_policy().map_err(|_| Error::Store)?;
-                    let participants = hub.resolve_policy_council_participants(&caller_clone.repo, req_input.seats.unwrap_or(policy.blind_seats))?;
-                    if participants.is_empty() {
-                        return Err(Error::Profile);
-                    }
-                    Ok(StartCouncilRequest {
-                        review_mode: Some(req_input.review_mode.unwrap_or(policy.mode)),
-                        council_id: req_input.council_id,
-                        hub_session_id: Some(caller_clone.session),
-                        ticket_id: req_input.ticket_id,
-                        repo_cwd: caller_clone.repo,
-                        level: req_input.level,
-                        preference: req_input.preference.unwrap_or(PlanningPreference::Balanced),
-                        prompt: req_input.prompt,
-                        participants,
-                    })
+                    req_input.prepare(
+                        &hub.store,
+                        caller_clone.repo,
+                        Some(caller_clone.session),
+                        |repo, seats| hub.resolve_policy_council_participants(repo, seats),
+                    )
                 })
                 .await?;
                 let council = run_start_council(&self.store, req).await?;
@@ -735,18 +701,6 @@ fn validate_caller_repo_scope(repo: &str, args: &mut Value) -> HubResult<RepoSco
         scope.matches_requested(FsPath::new(path.as_str().ok_or(Error::Policy)?))?;
     }
     Ok(scope)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StartCouncilTool {
-    council_id: Option<String>,
-    ticket_id: Option<String>,
-    level: Option<CouncilLevel>,
-    preference: Option<PlanningPreference>,
-    prompt: String,
-    seats: Option<Vec<RolePresetDto>>,
-    review_mode: Option<ReviewMode>,
 }
 
 #[derive(Deserialize)]

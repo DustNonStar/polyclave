@@ -3924,6 +3924,124 @@ async fn council_resume_through_mcp_and_http_never_crosses_projects() {
 }
 
 #[tokio::test]
+async fn council_resume_restores_http_seats_and_phase_through_hub_tool_after_policy_change() {
+    #[derive(Default)]
+    struct RecordingSeat {
+        entered: Notify,
+        seen: Mutex<Vec<(String, Option<ReasoningEffort>)>>,
+    }
+    impl HubModelProvider for RecordingSeat {
+        fn complete(
+            &self,
+            request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                let first = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((request.model, request.reasoning_effort));
+                    seen.len() == 1
+                };
+                if first {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(HubReply {
+                    text: json!({
+                        "summary":"Plan","approach":"Small steps","touched_paths":["a"],
+                        "public_interface_changes":false,"new_dependencies":[],
+                        "security_sensitive":false,"beyond_request":false,
+                        "open_questions":[],"pros":[],"cons":[]
+                    })
+                    .to_string(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    let (_dir, hub, _rx) = test_hub().await;
+    let probe = Arc::new(RecordingSeat::default());
+    hub.set_council_participants(vec![CouncilParticipant {
+        vendor: Vendor::Codex,
+        model: "current-default".into(),
+        reasoning_effort: None,
+        provider: probe.clone(),
+    }]);
+    let app = daemon_router(&hub);
+    let mut args = json!({
+        "hub_session_id":"hub", "prompt":"Original topic", "level":"detail",
+        "preference":"thorough","review_mode":"milestone_cross_review",
+        "seats":[{"role":"council_seat","vendor":"codex","model":"pinned",
+            "reasoning_effort":"max","updated_at":"initial"}]
+    });
+    {
+        let request = app
+            .clone()
+            .oneshot(authed_post("/api/councils", args.clone()));
+        tokio::pin!(request);
+        tokio::select! {
+            response = &mut request => panic!("expected a pending council, got {:?}", response.unwrap().status()),
+            _ = probe.entered.notified() => {}
+        }
+        let meeting = hub.store.list_councils().unwrap().remove(0);
+        args["council_id"] = json!(meeting.id);
+        let busy = app
+            .clone()
+            .oneshot(authed_post("/api/councils", args.clone()))
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+    }
+    args["seats"][0]["reasoning_effort"] = json!("low");
+    let refused = app
+        .oneshot(authed_post("/api/councils", args.clone()))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(probe.seen.lock().unwrap().len(), 1);
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::Strict,
+        )
+        .unwrap();
+    hub.store
+        .hub_enqueue("hub", "resume-council", "resume")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let result = hub
+        .call_tool(
+            &scope,
+            "start_council",
+            json!({
+                "council_id":args["council_id"],"prompt":"Original topic"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "decided");
+    assert_eq!(result["level"], "detail");
+    assert_eq!(
+        result["decision_note"],
+        "auto-selected via Thorough preference"
+    );
+    assert_eq!(
+        *probe.seen.lock().unwrap(),
+        vec![("pinned".into(), Some(ReasoningEffort::Max)); 3]
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
     let (_dir, hub, _rx) = test_hub().await;
     hub.set_council_participants(vec![
