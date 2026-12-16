@@ -7,9 +7,13 @@ use polyclave_os::{
 };
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::{json, Value};
-use std::{ffi::OsString, path::Path, sync::Arc};
 #[cfg(target_os = "macos")]
-use std::{os::unix::fs::MetadataExt, path::PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 #[cfg(target_os = "macos")]
@@ -248,6 +252,22 @@ impl MacosSeatbeltIsolation {
             "(subpath \"{}\")",
             Self::escape_sbpl_path(&root.join("skills"))?
         ));
+        // An explicitly selected isolated login shares its *path* with
+        // the host transcript store. Keep only this launch's project.
+        if vendor == Vendor::Claude && root == self.isolated_home_for(vendor) {
+            let projects = root.join("projects");
+            for project in spec
+                .write_roots
+                .iter()
+                .filter(|p| p.parent() == Some(projects.as_path()))
+            {
+                exceptions.push(format!(
+                    "(subpath \"{}\")",
+                    Self::escape_sbpl_path(project)?
+                ));
+                files.push(project.clone());
+            }
+        }
         let metadata = Self::ancestor_literals(&root, &files)?;
         let mut rules = String::new();
         for parent in own_parents {
@@ -473,10 +493,14 @@ impl MacosSeatbeltIsolation {
             return Err(Error::Invalid);
         }
         let mut write_roots = Vec::with_capacity(roots.len() + 1);
-        write_roots.push(self.isolated_home_for(vendor));
+        let mut read_only_subpaths = Vec::new();
+        if vendor == Vendor::Claude {
+            read_only_subpaths.push(self.isolated_home_for(vendor).join("skills"));
+        } else {
+            write_roots.push(self.isolated_home_for(vendor));
+        }
         write_roots.extend(roots.iter().cloned());
 
-        let mut read_only_subpaths = Vec::new();
         if vendor == Vendor::Mcode && !mcode_worker_writable {
             // For the mcode Reviewer, the first root passed to `profile_for_vendor`
             // is the worktree (readable, never writable); remaining roots are
@@ -492,6 +516,13 @@ impl MacosSeatbeltIsolation {
         }
 
         let mut read_only_literals = Vec::new();
+        if vendor == Vendor::Claude {
+            // The native login can be provisioned in the isolated home itself.
+            let home = self.isolated_home_for(vendor);
+            if crate::resolved_root(&self.sources(vendor, false)[0], vendor)? == home {
+                read_only_literals.push(home.join(".credentials.json"));
+            }
+        }
         if let Some(config) = config {
             let config_path =
                 canonical_or_parent_join(config).unwrap_or_else(|_| config.to_path_buf());
@@ -801,22 +832,37 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
             .filter(|port| *port != 0)
             .ok_or(Error::Invalid)?;
         let write_roots = if vendor == Vendor::Claude {
-            let [worktree, staging] = roots else {
-                return Err(Error::Invalid);
-            };
-            let isolated_home = self.isolated_home_for(vendor);
-            let uid = std::fs::metadata(&isolated_home)
-                .or_else(|_| std::fs::metadata(&self.state_dir))
-                .map_err(|_| Error::Invalid)?
-                .uid();
-            // Claude Code's Bash tool writes shell state under /private/tmp/claude-<uid>/
-            // regardless of TMPDIR; allow only that per-UID directory so Bash works inside Seatbelt.
-            let claude_uid_tmp = PathBuf::from(format!("/private/tmp/claude-{uid}"));
-            vec![
-                worktree.clone(),
-                staging.join("polyclave-tmp"),
-                claude_uid_tmp,
-            ]
+            match roots {
+                [worktree, staging] => vec![worktree.clone(), staging.join("polyclave-tmp")],
+                [worktree, staging, home] => {
+                    let scratch = home.parent().ok_or(Error::Invalid)?;
+                    let turn = scratch
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .and_then(|s| s.strip_prefix("worker-"))
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .ok_or(Error::Invalid)?;
+                    let name = home
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .ok_or(Error::Invalid)?;
+                    if Uuid::parse_str(name).is_err()
+                        || scratch != crate::tmp_worker_scratch_dir(&self.state_dir, turn)
+                        || canonical_real_path(home)? != *home
+                        || config.and_then(|p| canonical_or_parent_join(p).ok())
+                            != Some(tmp_config_path(&self.state_dir, turn))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    vec![
+                        worktree.clone(),
+                        staging.join("polyclave-tmp").join(name),
+                        home.clone(),
+                        claude_project(&self.isolated_home_for(vendor), worktree)?,
+                    ]
+                }
+                _ => return Err(Error::Invalid),
+            }
         } else if vendor == Vendor::Mcode {
             let (worktree, staging, scratch, active) = match roots {
                 [worktree, staging, scratch] => (worktree, staging, scratch, None),
@@ -856,6 +902,12 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
             Some(dev_ports),
             mcode_worker_writable,
         )?;
+        // This path is also used by unrelated interactive sessions. Claude's
+        // shell gets the private CLAUDE_CODE_TMPDIR instead of a UID-wide grant.
+        let uid = std::fs::metadata(&self.state_dir)?.uid();
+        profile.push_str(&format!(
+            "\n(deny file-read* file-write* (subpath \"/private/tmp/claude-{uid}\"))"
+        ));
         let git = Self::escape_sbpl_path(&roots[0].join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
         Ok(self.wrap(worker, args, profile))
@@ -947,6 +999,58 @@ pub fn sync_claude_session_for_worktree(state_dir: &Path, new_cwd: &Path, sessio
     }
 }
 
+fn claude_project(shared: &Path, worktree: &Path) -> Result<PathBuf, Error> {
+    // Match Claude's native cwd key and the host's session migration layout.
+    let key: String = worktree
+        .to_str()
+        .ok_or(Error::Invalid)?
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    Ok(shared.join("projects").join(key))
+}
+
+/// A fresh writable config per invocation. Only the current worktree's
+/// transcript directory must outlive turn cleanup; skills are read-only in
+/// Seatbelt. Never seed from old settings, MCP registrations or login copies.
+fn claude_turn_home(
+    ctx: &WorkerContext<'_>,
+    worktree: &Path,
+    call_id: Uuid,
+) -> Result<PathBuf, Error> {
+    let source = crate::default_vendor_source(Vendor::Claude);
+    let shared =
+        crate::prepare_isolated_home_from(ctx.state_dir, Vendor::Claude, source.as_deref())?;
+    let scratch = crate::prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
+    let home = scratch.join(call_id.to_string());
+    create_private_dir(&home)?;
+    let project = claude_project(&shared, worktree)?;
+    crate::private_dir(&shared.join("projects"))?;
+    crate::private_dir(&project)?;
+    let local_projects = home.join("projects");
+    create_private_dir(&local_projects)?;
+    polyclave_os::prepare_isolated_link(
+        &project,
+        &local_projects.join(project.file_name().ok_or(Error::Invalid)?),
+    )?;
+    polyclave_os::prepare_isolated_link(&shared.join("skills"), &home.join("skills"))?;
+
+    if let Some(root) = source {
+        let login = crate::resolved_root(&root, Vendor::Claude)?.join(".credentials.json");
+        if login.try_exists()? {
+            if !login.symlink_metadata()?.is_file() {
+                return Err(Error::VendorSource(Vendor::Claude));
+            }
+            #[cfg(unix)]
+            if canonical_real_path(&shared.join(".credentials.json"))? != login {
+                return Err(Error::VendorSource(Vendor::Claude));
+            }
+            polyclave_os::prepare_isolated_link(&login, &home.join(".credentials.json"))?;
+        }
+    }
+    Ok(home)
+}
+
 pub fn claude_worker(
     ctx: &WorkerContext<'_>,
     new_id: Uuid,
@@ -967,21 +1071,21 @@ pub fn claude_worker(
             .into_iter()
             .flat_map(claude_effort_args),
     );
+    let executable = resolve_cli_binary(ctx.executable)?;
+    let call_id = Uuid::new_v4();
+    let home = claude_turn_home(ctx, &paths[0], call_id)?;
+    let mut env = base_environment();
+    apply_staging_temp_env(&paths[1], call_id, &mut env, &["CLAUDE_CODE_TMPDIR"])?;
     let (executable, args) = isolation.verified_worker_command_for(
         Vendor::Claude,
-        &resolve_cli_binary(ctx.executable)?,
+        &executable,
         &args,
-        &paths,
+        &[paths[0].clone(), paths[1].clone(), home.clone()],
         Some(&config),
         ctx.mcp_url,
     )?;
-    let mut env = base_environment();
-    apply_staging_temp_env(&paths[1], &mut env, &["CLAUDE_CODE_TMPDIR"])?;
     crate::apply_dev_ports_env(&paths[0], &mut env);
-    env.push((
-        "CLAUDE_CONFIG_DIR".into(),
-        prepare_isolated_home(ctx.state_dir, Vendor::Claude)?.into_os_string(),
-    ));
+    env.push(("CLAUDE_CONFIG_DIR".into(), home.into_os_string()));
     env.push((
         "CLAUDE_SECURESTORAGE_CONFIG_DIR".into(),
         claude_secure_storage_dir(),

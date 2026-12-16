@@ -120,7 +120,10 @@ fn custom_sources_match_launch_and_deny_non_login_material() {
             .cloned()
             .chain(other_logins)
             .collect::<Vec<_>>();
-        check_reads(&sandbox, &args, &own.join(login), var, &denied);
+        // Check the resolved login target here. The Claude launcher fixture
+        // separately reads it through its fresh turn-specific projection.
+        let target = polyclave_os::canonical_real_path(&own.join(login)).unwrap();
+        check_reads(&sandbox, &args, &target, var, &denied);
     }
     // A non-resolving source must not silently drop its denials.
     fs::remove_file(root.join("AGY_HOME")).unwrap();

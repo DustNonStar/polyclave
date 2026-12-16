@@ -326,12 +326,36 @@ pub fn prepare_isolated_home(state_dir: &Path, vendor: Vendor) -> Result<PathBuf
     prepare_isolated_home_from(state_dir, vendor, default_vendor_source(vendor).as_deref())
 }
 
+// Concurrent turns share only the host-side refresh of login/skill links.
+// Serialize that operation per destination, never CLI execution or Hub migration.
+fn refresh_gate(path: PathBuf) -> Result<std::sync::Arc<std::sync::Mutex<()>>, Error> {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, LazyLock, Mutex, Weak},
+    };
+    static GATES: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut gates = GATES.lock().map_err(|_| Error::Invalid)?;
+    gates.retain(|_, weak| weak.strong_count() != 0);
+    if let Some(gate) = gates.get(&path).and_then(Weak::upgrade) {
+        return Ok(gate);
+    }
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(path, Arc::downgrade(&gate));
+    Ok(gate)
+}
+
 /// Variant of `prepare_isolated_home` with an explicit source directory for deterministic tests.
 pub fn prepare_isolated_home_from(
     state_dir: &Path,
     vendor: Vendor,
     source_dir: Option<&Path>,
 ) -> Result<PathBuf, Error> {
+    let target = canonical_real_path(state_dir)?
+        .join("isolated-homes")
+        .join(vendor_capabilities(vendor).cli_name);
+    let gate = refresh_gate(target)?;
+    let _guard = gate.lock().map_err(|_| Error::Invalid)?;
     let source = source_dir.map(|p| resolved_root(p, vendor)).transpose()?;
     prepare_home_under(state_dir, "isolated-homes", vendor, source.as_deref())
 }
@@ -1033,14 +1057,15 @@ fn push_option(args: &mut Vec<OsString>, flag: &str, value: impl AsRef<OsStr>) {
     args.push(value.as_ref().to_owned());
 }
 
-/// Creates `<staging>/polyclave-tmp` and sets `TMPDIR`, `TMP`, `TEMP` (plus any
-/// extra vendor temp vars) in `env` so worker temp files stay inside staging.
+/// Keep the CLI and its shell tool in the same fresh staging subdirectory.
 pub(crate) fn apply_staging_temp_env(
     staging: &Path,
+    call_id: uuid::Uuid,
     env: &mut Vec<(OsString, OsString)>,
     extra_keys: &[&str],
 ) -> Result<(), Error> {
-    let dir = prepare_staging_tmp_dir(staging)?;
+    let dir = prepare_staging_tmp_dir(staging)?.join(call_id.to_string());
+    create_private_dir(&dir)?;
     apply_temp_dir_env(&dir, env, extra_keys)
 }
 
