@@ -366,7 +366,7 @@ async fn human_approval_cannot_bypass_pending_or_partial_status_evidence() {
             observer.scm.as_ref(),
             &gate.id,
             PAGED_SHA,
-            (PrGateStatus::AwaitingHumanApproval, "user"),
+            polyclave_store::ApprovalActor::LocalClient,
             None,
         )
     };

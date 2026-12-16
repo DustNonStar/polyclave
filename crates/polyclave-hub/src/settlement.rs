@@ -6,22 +6,6 @@ use polyclave_proto::{PrGateDto, PrGateStatus};
 use polyclave_store::{Delivery, GateSettlement, SettlementStep, Store};
 use std::{path::Path, sync::Arc};
 
-pub(crate) fn checkpoint_hosted(
-    store: &Store,
-    gate: &PrGateDto,
-    observed: bool,
-) -> Result<PrGateDto> {
-    let delivery = Delivery::Hosted {
-        repo_slug: gate.repo_slug.clone(),
-        pr: gate.pr_number.ok_or(Error::Policy)?,
-        merger: gate.merger_login.clone(),
-        observed,
-    };
-    store
-        .checkpoint_delivery(gate, GateSettlement::new(gate, delivery, None))
-        .map_err(|_| Error::Store)
-}
-
 pub(crate) fn attach_hosted(
     store: &Store,
     gate: &PrGateDto,

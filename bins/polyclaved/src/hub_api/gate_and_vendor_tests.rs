@@ -4540,6 +4540,7 @@ async fn gate_approval_records_the_authenticated_http_or_lead_principal() {
         assert!(settled.approved_at.is_some() && settled.merged_sha.is_none());
         hub.close().await;
     }
+}
 
 #[tokio::test]
 async fn r54_local_pause_rejects_new_and_waiting_approvals_without_moving_refs() {

@@ -656,6 +656,38 @@ struct MockPusher {
     pushed: Mutex<Vec<(String, String)>>,
 }
 
+/// Succeeds once, then reports that the destination branch moved.
+struct FlakyPusher {
+    calls: AtomicUsize,
+}
+
+impl MirrorPusher for FlakyPusher {
+    fn confirm_review_base<'a>(
+        &'a self,
+        _target: &'a PublishTarget,
+        _mirror_path: &'a Path,
+        _base_branch: &'a str,
+        _base_sha: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn push_verified_sha<'a>(
+        &'a self,
+        _target: &'a PublishTarget,
+        _mirror_path: &'a Path,
+        _sha: &'a str,
+        _branch: &'a str,
+        _expected_remote_tip: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err(Error::Publish),
+            }
+        })
+    }
+}
+
 /// A pusher that refuses the way the real one does when the destination
 /// branch is not the gate's to overwrite.
 struct RefusingPusher;
@@ -9888,6 +9920,7 @@ async fn immediate_merge_requires_a_pinned_receipt_or_a_single_matching_readback
         let guard = auto_merge_locks().lock(&id).await;
         let merged = merge_immediately(
             &MergeDeps {
+                window: fix.store.gate_action_window().unwrap(),
                 store: &fix.store,
                 scm: &scm,
             },
