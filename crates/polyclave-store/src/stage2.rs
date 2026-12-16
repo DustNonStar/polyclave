@@ -182,25 +182,32 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
 
 /// Rebuilds `pr_gates` with the new status CHECK, keeping every row.
 ///
-/// `pr_reviews` references `pr_gates`, and foreign keys are enforced, so its rows
-/// are parked in a temporary table while the parent is replaced and restored
-/// afterwards: the child never points at a missing parent, and nothing is lost.
+/// Leave the reviews, checks and fix commits in place. Defer their NO ACTION
+/// references until the migration commits, inserting the parents under their
+/// final name (renaming a populated replacement does not settle deferred FKs).
 // Any later rebuild must carry every column (review_mode, scm_policy, merger_login):
 // losing review_mode silently returns review-off gates to arming.
 fn rebuild_pr_gates(db: &Connection) -> Result<()> {
-    let has_checks: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_gate_checks')",
+    if db.is_autocommit() {
+        return Err(Error::Invalid("gate rebuild needs a migration transaction"));
+    }
+    // A mixed-version restore must not turn a rebuild into a cascading
+    // deletion: SQLite executes FK actions even when checks are deferred.
+    let destructive_action: bool = db.query_row(
+        r#"SELECT EXISTS(SELECT 1 FROM sqlite_master m, pragma_foreign_key_list(m.name) fk
+            WHERE m.type='table' AND fk."table"='pr_gates' COLLATE NOCASE
+              AND fk.on_delete NOT IN ('NO ACTION','RESTRICT'))"#,
         [],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
-    if has_checks {
-        db.execute_batch(
-            "CREATE TEMP TABLE pr_gate_checks_parked AS SELECT * FROM pr_gate_checks;
-             DELETE FROM pr_gate_checks;",
-        )?;
+    if destructive_action {
+        return Err(Error::Invalid("unsafe PR gate evidence migration"));
     }
     db.execute_batch(
-        "CREATE TABLE pr_gates_rebuilt (
+        "PRAGMA defer_foreign_keys = ON;
+         CREATE TEMP TABLE pr_gates_parked AS SELECT * FROM pr_gates;
+         DROP TABLE pr_gates;
+         CREATE TABLE pr_gates (
            id                    TEXT PRIMARY KEY,
            run_id                TEXT NOT NULL REFERENCES runs(id),
            ticket_id             TEXT NOT NULL REFERENCES tickets(id),
@@ -231,7 +238,7 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            base_branch           TEXT,
            approved_at           TEXT,
            merged_sha            TEXT);
-         INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
+         INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha)
@@ -239,20 +246,22 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha
-           FROM pr_gates;
-         CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
-         DELETE FROM pr_reviews;
-         DROP TABLE pr_gates;
-         ALTER TABLE pr_gates_rebuilt RENAME TO pr_gates;
-         INSERT INTO pr_reviews SELECT * FROM pr_reviews_parked;
-         DROP TABLE pr_reviews_parked;
+           FROM pr_gates_parked;
+         DROP TABLE pr_gates_parked;
          CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;",
     )?;
-    if has_checks {
-        db.execute_batch(
-            "INSERT INTO pr_gate_checks SELECT * FROM pr_gate_checks_parked;
-             DROP TABLE pr_gate_checks_parked;",
-        )?;
+    // Commit checks new violations only. Reject an incomplete restored ledger
+    // without discarding orphaned evidence or committing a partial upgrade.
+    let broken: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master m, pragma_foreign_key_check(m.name)
+            WHERE m.type='table' AND m.name IN ('pr_gates','pr_reviews','pr_gate_checks','pr_gate_fix_commits'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if broken {
+        return Err(Error::Invalid(
+            "incomplete PR gate evidence during migration",
+        ));
     }
     Ok(())
 }
