@@ -15,6 +15,7 @@ use polyclave_proto::{
     ClientKind, CouncilLevel, EvolutionStatus, MeshNodeStatus, NotificationChannelKind,
     PlanningPreference, ReasoningEffort, ReviewMode, RolePresetDto, Vendor,
 };
+use polyclave_store::mesh_limits::MeshAdmissionSnapshot;
 use polyclave_store::stage3::{NewMeshNode, NewNotificationChannel};
 use polyclave_store::stage4::{NewLocalSkill, SkillChange};
 
@@ -2263,17 +2264,18 @@ async fn mesh_dispatch(
     let Some(first_scope) = req.token.chain.first() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    let Ok(node) = hub.store.get_mesh_node(&first_scope.node_id) else {
+    let Ok(snapshot) = hub.store.mesh_admission_snapshot(&first_scope.node_id) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if !hub.mesh_peer_is_bound(&node) {
+    let node = snapshot.node();
+    if !hub.mesh_peer_is_bound(node) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let policy = hub.mesh_policy();
     if policy
         .authorize(
             &req.token,
-            &node,
+            node,
             &req.repo_cwd,
             &req.action,
             polyclave_mesh::current_epoch_secs(),
@@ -2301,8 +2303,8 @@ async fn mesh_dispatch(
             Ok(hits) => Json(json!({ "ok": true, "matches": hits })).into_response(),
             Err(_) => StatusCode::FORBIDDEN.into_response(),
         },
-        "worker_run" => mesh_worker_run(hub, node.id, req).await,
-        "run_status" => mesh_run_status(hub, node.id, req).await,
+        "worker_run" => mesh_worker_run(hub, snapshot, req).await,
+        "run_status" => mesh_run_status(hub, snapshot, req).await,
         _ => StatusCode::FORBIDDEN.into_response(),
     }
 }
@@ -2327,15 +2329,76 @@ fn remote_worker_result(node_id: String, run: polyclave_proto::RunDto) -> Respon
     .into_response()
 }
 
-/// Finds or creates the mesh Hub session for one canonical repository in a single
-/// write, so concurrent admissions agree on the same idempotency scope.
-fn mesh_hub_session(store: &Store, repo_text: String) -> polyclave_store::Result<String> {
-    store.mesh_project_hub(&repo_text).map(|(id, _)| id)
+/// Receiver-owned evidence only. The wire envelope, including a mandate
+/// printed in its instructions, is not a local Ticket or a source of paths.
+pub(super) struct MeshWriteGrant {
+    pub(super) snapshot: MeshAdmissionSnapshot,
+    pub(super) session: String,
+    pub(super) ticket: String,
+    pub(super) mandate: Value,
+    pub(super) request_id: String,
+    pub(super) repo: String,
+    pub(super) vendor: String,
+    pub(super) model: Option<String>,
+    pub(super) base_branch: String,
+    pub(super) instructions: String,
+}
+
+impl MeshWriteGrant {
+    fn matches(&self, node_id: &str, req: &polyclave_mesh::RemoteDispatchRequest) -> bool {
+        req.action == "worker_run"
+            && self.snapshot.node().id == node_id
+            && req.request_id.as_ref() == Some(&self.request_id)
+            && self.repo == req.repo_cwd
+            && self.vendor == req.vendor_or_default()
+            && self.model.as_deref() == req.model.as_deref().filter(|m| !m.trim().is_empty())
+            && self.base_branch == req.base_branch_or_default()
+            && self.instructions == req.instructions
+    }
+
+    /// Confirm the exact local source before Git and again in the debit
+    /// transaction. Restrict this seam to concrete repository-relative roots;
+    /// a broader path language needs an explicit host approval protocol.
+    fn check(&self, db: &rusqlite::Connection, reserved: bool) -> polyclave_store::Result<()> {
+        use polyclave_store::Error::ConflictError;
+        self.snapshot.check(db, &self.repo, "worker_run")?;
+        let current: String = db
+            .query_row(
+                "SELECT t.mandate_json FROM tickets t JOIN sessions s ON s.id=t.hub_session_id
+             WHERE t.id=?1 AND t.hub_session_id=?2 AND t.repo_cwd=?3 AND s.repo_cwd=?3
+               AND s.role='hub' AND t.source_kind='explicit_user' AND t.status='active'
+               AND (?4 OR t.runs_used < t.max_runs)",
+                params![self.ticket, self.session, self.repo, reserved],
+                |r| r.get(0),
+            )
+            .map_err(|_| ConflictError)?;
+        let value: Value = serde_json::from_str(&current).map_err(|_| ConflictError)?;
+        if value != self.mandate {
+            return Err(ConflictError);
+        }
+        let mandate: Mandate = serde_json::from_value(value).map_err(|_| ConflictError)?;
+        if mandate.goal.trim().is_empty()
+            || mandate.allowed_paths.is_empty()
+            || mandate.allowed_paths.iter().any(|rule| {
+                let root = rule.strip_suffix('/').unwrap_or(rule);
+                root.contains(['\\', ':', '*', '?', '[', ']', '\0'])
+                    || root.split('/').any(|part| {
+                        part.trim().is_empty()
+                            || matches!(part, "." | "..")
+                            || part.eq_ignore_ascii_case(".git")
+                    })
+            })
+        {
+            return Err(ConflictError);
+        }
+        Ok(())
+    }
+
 }
 
 async fn mesh_worker_run(
     hub: Hub,
-    node_id: String,
+    snapshot: MeshAdmissionSnapshot,
     req: polyclave_mesh::RemoteDispatchRequest,
 ) -> Response {
     if hub.is_closed() || hub.store.ensure_writable().is_err() {
@@ -2358,11 +2421,17 @@ async fn mesh_worker_run(
     };
     let model = req.model.clone().filter(|m| !m.trim().is_empty());
     let base_branch = req.base_branch_or_default().to_owned();
-    let node = node_id.clone();
+    if repo_text != req.repo_cwd {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let node_id = snapshot.node().id.clone();
+    let guard = Arc::new(MeshNodeCapacity::new(&hub, snapshot, &req));
     let admitted = run_blocking(move || {
         Ok((move || {
-            let session = mesh_hub_session(&hub.store, repo_text)
-                .map_err(|e| MeshAdmission::Refused(HttpError::from(e)))?;
+            let (session, ticket) = guard
+                .receiver_ticket(&hub.store, &request_id)
+                .map_err(|e| MeshAdmission::Refused(HttpError::from(e)))?
+                .ok_or(MeshAdmission::Forbidden)?;
             let request = RunRequest {
                 hub_session_id: session,
                 request_id,
@@ -2372,17 +2441,15 @@ async fn mesh_worker_run(
                 repo_cwd: repo,
                 instructions: req.instructions,
                 base_branch,
-                ticket_id: None,
+                ticket_id: Some(ticket),
                 review_only: false,
             };
             // At most N Runs from this node may be pending or running here; a resend
             // of an admitted request_id still returns its Run, even at the limit.
-            let guard: Arc<dyn polyclave_core::runs::AdmissionGuard> =
-                Arc::new(MeshNodeCapacity(node));
             hub.runner
                 .check_new_dispatch(&request)
                 .map_err(|e| MeshAdmission::Refused(HttpError::from(e)))?;
-            let (run, new) = match hub.runs.accept_guarded(request, Some(guard)) {
+            let (run, new) = match hub.runs.accept_guarded(request, Some(guard.clone())) {
                 Ok(admitted) => admitted,
                 Err(polyclave_store::Error::ConcurrencyLimit(limit)) => {
                     return Err(MeshAdmission::AtLimit(limit))
@@ -2390,6 +2457,11 @@ async fn mesh_worker_run(
                 Err(err) => return Err(MeshAdmission::Refused(HttpError::from(err))),
             };
             if !new {
+                // accept_guarded compares the full payload but intentionally
+                // skips capacity on replay. Recheck authority and ownership.
+                if !guard.may_read(&hub.store, &run.id) {
+                    return Err(MeshAdmission::Forbidden);
+                }
                 return Ok(run);
             }
             let worker = hub
@@ -2409,12 +2481,14 @@ async fn mesh_worker_run(
     match admitted {
         Ok(Ok(run)) => remote_worker_result(node_id, run),
         Ok(Err(MeshAdmission::AtLimit(limit))) => mesh_at_limit(limit),
+        Ok(Err(MeshAdmission::Forbidden)) => StatusCode::FORBIDDEN.into_response(),
         Ok(Err(MeshAdmission::Refused(err))) | Err(err) => err.into_response(),
     }
 }
 
 /// Why a mesh admission was not made.
 enum MeshAdmission {
+    Forbidden,
     AtLimit(u32),
     Refused(HttpError),
 }
@@ -2435,21 +2509,114 @@ fn mesh_at_limit(limit: u32) -> Response {
         .into_response()
 }
 
-/// Per-node concurrency cap, checked and recorded inside the admission.
-struct MeshNodeCapacity(String);
+/// Keep the authenticated row and the capability together until the writer
+/// commits. Never hold a transaction across Git, Worker or network activity.
+pub(super) struct MeshNodeCapacity {
+    snapshot: MeshAdmissionSnapshot,
+    grant: Option<Arc<MeshWriteGrant>>,
+    policy: Arc<polyclave_mesh::MeshPolicy>,
+    token: polyclave_mesh::AttenuatedToken,
+    repo: String,
+    action: String,
+}
+
+impl MeshNodeCapacity {
+    pub(super) fn new(
+        hub: &Hub,
+        snapshot: MeshAdmissionSnapshot,
+        req: &polyclave_mesh::RemoteDispatchRequest,
+    ) -> Self {
+        let grant = hub.mesh_write_grants.lock().ok().and_then(|grants| {
+            grants
+                .iter()
+                .find(|g| g.matches(&snapshot.node().id, req))
+                .cloned()
+        });
+        Self {
+            snapshot,
+            grant,
+            policy: hub.mesh_policy(),
+            token: req.token.clone(),
+            repo: req.repo_cwd.clone(),
+            action: req.action.clone(),
+        }
+    }
+
+    fn receiver_ticket(
+        &self,
+        store: &Store,
+        request_id: &str,
+    ) -> polyclave_store::Result<Option<(String, String)>> {
+        use rusqlite::OptionalExtension;
+        if let Some(grant) = &self.grant {
+            return Ok(Some((grant.session.clone(), grant.ticket.clone())));
+        }
+        // An old admission can be replayed but cannot authorize a new one:
+        // accept_guarded checks the original request before skipping check().
+        store.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT r.hub_session_id,r.ticket_id FROM runs r
+                 JOIN mesh_admissions a ON a.run_id=r.id
+                 WHERE a.node_id=?1 AND r.repo_cwd=?2 AND r.request_id=?3",
+                    params![self.snapshot.node().id, self.repo, request_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
+    fn check_write(
+        &self,
+        db: &rusqlite::Connection,
+        reserved: bool,
+    ) -> polyclave_store::Result<()> {
+        self.authorize(db)?;
+        self.grant
+            .as_ref()
+            .ok_or(polyclave_store::Error::ConflictError)?
+            .check(db, reserved)
+    }
+
+    fn authorize(&self, db: &rusqlite::Connection) -> polyclave_store::Result<()> {
+        self.snapshot.check(db, &self.repo, &self.action)?;
+        self.policy
+            .authorize(
+                &self.token,
+                self.snapshot.node(),
+                &self.repo,
+                &self.action,
+                polyclave_mesh::current_epoch_secs(),
+            )
+            .map_err(|_| polyclave_store::Error::ConflictError)
+    }
+
+    fn may_read(&self, store: &Store, run_id: &str) -> bool {
+        store
+            .read(|db| {
+                let tx = db.unchecked_transaction()?;
+                self.authorize(&tx)?;
+                self.snapshot.owns(&tx, run_id)
+            })
+            .unwrap_or(false)
+    }
+}
 
 impl polyclave_core::runs::AdmissionGuard for MeshNodeCapacity {
     fn check(&self, db: &rusqlite::Connection) -> polyclave_store::Result<()> {
-        polyclave_store::mesh_limits::check_mesh_capacity(db, &self.0)
+        self.check_write(db, false)?;
+        polyclave_store::mesh_limits::check_mesh_capacity(db, &self.snapshot.node().id)
     }
     fn admitted(&self, db: &rusqlite::Connection, run_id: &str) -> polyclave_store::Result<()> {
-        polyclave_store::mesh_limits::record_mesh_admission(db, &self.0, run_id)
+        // reserve_ticket has already consumed the slot in this transaction.
+        self.check_write(db, true)?;
+        polyclave_store::mesh_limits::record_mesh_admission(db, &self.snapshot.node().id, run_id)
     }
 }
 
 async fn mesh_run_status(
     hub: Hub,
-    node_id: String,
+    snapshot: MeshAdmissionSnapshot,
     req: polyclave_mesh::RemoteDispatchRequest,
 ) -> Response {
     let Some(run_id) = req.run_id.clone().filter(|id| !id.trim().is_empty()) else {
@@ -2458,8 +2625,14 @@ async fn mesh_run_status(
     let Ok(repo) = polyclave_os::canonical_real_path(FsPath::new(&req.repo_cwd)) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    if repo != FsPath::new(&req.repo_cwd) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let node_id = snapshot.node().id.clone();
+    let guard = MeshNodeCapacity::new(&hub, snapshot, &req);
     let found = run_blocking(move || match hub.runs.get(&run_id) {
-        Ok(run) => Ok(Some(run)),
+        Ok(run) if guard.may_read(&hub.store, &run_id) => Ok(Some(run)),
+        Ok(_) => Ok(None),
         Err(polyclave_store::Error::NotFound) => Ok(None),
         Err(err) => Err(HttpError::from(err)),
     })

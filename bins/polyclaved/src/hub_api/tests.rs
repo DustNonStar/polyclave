@@ -1698,6 +1698,13 @@ async fn ticket_tool_accepts_original_budget_after_extension() {
 #[tokio::test]
 async fn extended_ticket_can_dispatch_a_previously_budget_refused_run() {
     let p = mesh_pair().await;
+    mesh_admission::approve(
+        &p.remote,
+        &p.repo,
+        &["hub/req-first", "hub/req-second", "hub/req-third"],
+        true,
+        None,
+    );
     insert_ticket(&p.primary.store, "t-extend", "hub", &p.repo, 1, "active");
     let scope = ToolScope::new(1, "hub", "hub", &p.repo);
     p.primary
@@ -6028,7 +6035,9 @@ async fn mesh_worker_hub(dir: &FsPath) -> Hub {
         },
         |_, _| {},
     )
-    .unwrap();
+    .unwrap()
+    // This loopback fixture exercises mesh policy, not the host disk size.
+    .with_free_space_probe(|_| Ok(polyclave_core::runner::DEFAULT_MIN_FREE_BYTES));
     let (stream, _) = broadcast::channel(64);
     Hub::new(
         store,
@@ -6194,6 +6203,7 @@ async fn mesh_worker_run_and_run_status_work_end_to_end_through_dispatch_remote(
 
     let scope = ToolScope::new(1, "hub", "hub", &repo);
     insert_ticket(&primary.store, "t-mesh", "hub", &repo, 1, "active");
+    mesh_admission::approve(&remote, &repo, &["hub/req-mesh-1"], true, Some("gpt-5"));
     let worker_run = json!({
         "node_id": "node-win",
         "action": "worker_run",
@@ -6349,6 +6359,7 @@ async fn mesh_worker_run_requires_request_id_and_admits_one_run_per_id() {
     let (code, _) = post_mesh_dispatch(&remote, request(Some("   "))).await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
     assert!(remote.runs.list().unwrap().is_empty());
+    mesh_admission::approve(&remote, &repo, &["req-retry-1"], false, None);
 
     // The same request_id sent twice, as a retry after a lost reply would be,
     // yields one Run.
@@ -6508,6 +6519,19 @@ async fn admit_running(f: &MeshCapFixture, request_id: &str) -> String {
 #[tokio::test]
 async fn mesh_worker_run_refuses_a_fourth_concurrent_run_and_admits_after_a_slot_frees() {
     let f = mesh_cap_fixture().await;
+    mesh_admission::approve(
+        &f.remote,
+        &f.repo,
+        &[
+            "req-cap-1",
+            "req-cap-2",
+            "req-cap-3",
+            "req-cap-4",
+            "req-cap-5",
+        ],
+        false,
+        None,
+    );
     let limit = f.remote.store.mesh_node_limit("node-win").unwrap();
     assert_eq!((limit.max_concurrent_runs, limit.active_runs), (3, 0));
 
@@ -6568,6 +6592,13 @@ async fn mesh_worker_run_refuses_a_fourth_concurrent_run_and_admits_after_a_slot
 #[tokio::test]
 async fn mesh_worker_run_concurrent_admissions_cannot_both_take_the_last_slot() {
     let f = mesh_cap_fixture().await;
+    mesh_admission::approve(
+        &f.remote,
+        &f.repo,
+        &["req-race-1", "req-race-2", "req-race-a", "req-race-b"],
+        false,
+        None,
+    );
     admit_running(&f, "req-race-1").await;
     admit_running(&f, "req-race-2").await;
 
@@ -6699,6 +6730,8 @@ async fn mesh_concurrency_setting_persists_through_the_local_api_and_is_enforced
         1
     );
 
+    // Approval is bound to the current registration, not its predecessor.
+    mesh_admission::approve(&f.remote, &f.repo, &["req-set-1", "req-set-2"], false, None);
     // It is enforced: with 1 Run active, the next one is refused.
     admit_running(&f, "req-set-1").await;
     let (code, body) = post_mesh_dispatch(&f.remote, (f.request)("req-set-2")).await;
@@ -6799,6 +6832,7 @@ async fn mesh_pair() -> MeshPair {
 async fn mesh_dispatch_uses_the_project_hub() {
     let p = mesh_pair().await;
     let (hub, _) = p.remote.store.project_hub(&p.repo, "Existing").unwrap();
+    mesh_admission::approve(&p.remote, &p.repo, &["hub/project-request"], true, None);
     insert_ticket(&p.primary.store, "t-project", "hub", &p.repo, 1, "active");
     let result = p
         .primary
@@ -6838,6 +6872,7 @@ fn remote_worker_run(ticket: &str, request_id: &str) -> Value {
 #[tokio::test]
 async fn dispatch_remote_charges_the_primary_ticket_once_per_request_id() {
     let p = mesh_pair().await;
+    mesh_admission::approve(&p.remote, &p.repo, &["hub/req-a"], true, None);
     insert_ticket(&p.primary.store, "t-remote", "hub", &p.repo, 2, "active");
     let scope = ToolScope::new(1, "hub", "hub", &p.repo);
 
@@ -6921,16 +6956,45 @@ async fn dispatch_remote_charges_the_primary_ticket_once_per_request_id() {
 #[tokio::test]
 async fn dispatch_remote_resend_after_a_crash_is_not_charged_twice_and_exhaustion_blocks() {
     let p = mesh_pair().await;
+    mesh_admission::approve(
+        &p.remote,
+        &p.repo,
+        &["hub/req-crash", "hub/req-lost"],
+        true,
+        None,
+    );
     insert_ticket(&p.primary.store, "t-crash", "hub", &p.repo, 2, "active");
     let scope = ToolScope::new(1, "hub", "hub", &p.repo);
 
+    // Model the exact reservation a real sender persisted before the interruption.
+    let reserve = |key: &str| {
+        let snapshot = p.primary.store.mesh_admission_snapshot("node-win").unwrap();
+        let (_, instructions) = p
+            .primary
+            .triage
+            .remote_ticket("hub", "t-crash", &p.repo, "Add a CHANGELOG entry.", false)
+            .unwrap();
+        p.primary
+            .store
+            .charge_bound_remote_dispatch(
+                "hub",
+                key,
+                "t-crash",
+                &p.repo,
+                polyclave_store::remote_dispatch::RemoteWork {
+                    snapshot: &snapshot,
+                    vendor: "codex",
+                    model: None,
+                    base_branch: "main",
+                    instructions: &instructions,
+                },
+            )
+            .unwrap()
+    };
+
     // Crash after the reservation, before anything was sent: the row exists,
     // is still `reserved`, and the receiver has no Run.
-    let charged = p
-        .primary
-        .store
-        .charge_remote_dispatch("hub", "req-crash", "node-win", "t-crash", &p.repo)
-        .unwrap();
+    let charged = reserve("req-crash");
     assert!(matches!(
         charged,
         polyclave_store::remote_dispatch::RemoteCharge::Charged(_)
@@ -6970,10 +7034,7 @@ async fn dispatch_remote_resend_after_a_crash_is_not_charged_twice_and_exhaustio
 
     // Crash after the receiver admitted the Run but before the answer was
     // recorded: the row stays `reserved`; the resend returns the same Run.
-    p.primary
-        .store
-        .charge_remote_dispatch("hub", "req-lost", "node-win", "t-crash", &p.repo)
-        .unwrap();
+    reserve("req-lost");
     assert_eq!(
         ticket_use(&p.primary.store, "t-crash"),
         (2, "active".into())
@@ -7167,6 +7228,13 @@ async fn dispatch_remote_refuses_a_foreign_wrong_repo_or_closed_ticket_before_se
 #[tokio::test]
 async fn dispatch_remote_at_the_receiver_limit_is_retryable_and_charged_once() {
     let p = mesh_pair().await;
+    mesh_admission::approve(
+        &p.remote,
+        &p.repo,
+        &["hub/req-l1", "hub/req-l2"],
+        true,
+        None,
+    );
     insert_ticket(&p.primary.store, "t-limit", "hub", &p.repo, 3, "active");
     let scope = ToolScope::new(1, "hub", "hub", &p.repo);
     p.remote
@@ -7632,6 +7700,7 @@ async fn pairing_never_trusts_a_peer_identity_from_the_request_body() {
 #[tokio::test]
 async fn two_hub_sessions_with_the_same_request_id_get_two_remote_runs() {
     let p = mesh_pair().await;
+    mesh_admission::approve(&p.remote, &p.repo, &["hub/fix-1", "hub2/fix-1"], true, None);
     p.primary
         .store
         .write(|db| {
@@ -8727,3 +8796,4 @@ impl polyclave_hub::pr_gate::ReviewerExecutor for ApprovingB2Reviewer {
 mod job_branch_tests;
 
 mod device_access;
+mod mesh_admission;

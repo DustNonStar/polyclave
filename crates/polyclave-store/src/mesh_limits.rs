@@ -6,8 +6,8 @@
 //! drift apart. A Run occupies a slot while it is `pending` or `running`, the
 //! states in which a Worker is queued or spends vendor quota. `needs_review`,
 //! `interrupted`, `done` and `failed` hold no Worker process and free the slot.
-use crate::{now, Error, Result, Store};
-use polyclave_proto::MeshNodeLimitDto;
+use crate::{now, stage3::read_mesh_node, Error, Result, Store};
+use polyclave_proto::{MeshNodeDto, MeshNodeLimitDto, MeshNodeStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// Default number of concurrent mesh Runs one node may have on this host.
@@ -37,6 +37,57 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS mesh_admissions_node ON mesh_admissions(node_id);",
     )?;
     Ok(())
+}
+
+/// Snapshot to which the caller's peer and capability checks must be bound.
+/// The event watermark also detects an intervening edit followed by a revert.
+/// This is not itself authentication or a capability.
+#[derive(Clone)]
+pub struct MeshAdmissionSnapshot {
+    node: MeshNodeDto,
+    watermark: i64,
+}
+
+impl MeshAdmissionSnapshot {
+    pub fn node(&self) -> &MeshNodeDto {
+        &self.node
+    }
+
+    /// Call again in the reservation transaction. An expired change window
+    /// cannot prove continuity. Unrelated retained changes are harmless.
+    pub fn check(&self, db: &Connection, repo: &str, action: &str) -> Result<()> {
+        let current = read_mesh_node(db, &self.node.id)?;
+        let valid: bool = db
+            .query_row(
+                "SELECT NOT paused
+               AND (SELECT MIN(seq) FROM change_log) <= ?1 + 1
+               AND (SELECT MAX(seq) FROM change_log) >= ?1
+               AND NOT EXISTS(SELECT 1 FROM change_log
+                              WHERE seq>?1 AND topic='mesh_node' AND entity_id=?2)
+             FROM host_pause_state WHERE singleton=1",
+                params![self.watermark, self.node.id],
+                |row| row.get::<_, Option<bool>>(0),
+            )?
+            .unwrap_or(false);
+        if !valid
+            || current != self.node
+            || current.status != MeshNodeStatus::Online
+            || !current.allowed_repos.iter().any(|r| r == repo)
+            || !current.allowed_actions.iter().any(|a| a == action)
+        {
+            return Err(Error::ConflictError);
+        }
+        Ok(())
+    }
+
+    /// A same-project local Run or another node's Run is not a replay target.
+    pub fn owns(&self, db: &Connection, run_id: &str) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mesh_admissions WHERE run_id=?1 AND node_id=?2)",
+            params![run_id, self.node.id],
+            |r| r.get(0),
+        )?)
+    }
 }
 
 /// Run states that hold a concurrency slot.
@@ -85,6 +136,19 @@ pub fn record_mesh_admission(db: &Connection, node_id: &str, run_id: &str) -> Re
 }
 
 impl Store {
+    pub fn mesh_admission_snapshot(&self, node_id: &str) -> Result<MeshAdmissionSnapshot> {
+        self.read(|db| {
+            let tx = db.unchecked_transaction()?;
+            let node = read_mesh_node(&tx, node_id)?;
+            let watermark =
+                tx.query_row("SELECT COALESCE(MAX(seq),0) FROM change_log", [], |row| {
+                    row.get(0)
+                })?;
+            tx.commit()?;
+            Ok(MeshAdmissionSnapshot { node, watermark })
+        })
+    }
+
     /// The concurrency setting and current active count of every mesh node.
     pub fn mesh_node_limits(&self) -> Result<Vec<MeshNodeLimitDto>> {
         self.read(|db| {

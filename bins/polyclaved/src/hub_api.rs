@@ -1287,6 +1287,9 @@ pub struct Hub {
     /// node row, device pairing, shared capability key, or health reply.
     /// Empty in production until M16 supplies verified peer transport.
     verified_mesh_peers: Arc<HashMap<String, String>>,
+    // Only a verified receiver-side host approval may populate this set.
+    // There is no such registration protocol yet; production starts empty.
+    mesh_write_grants: Arc<Mutex<Vec<Arc<http::MeshWriteGrant>>>>,
     /// The `https://<host>` origin a phone reaches this daemon on (Tailscale
     /// Serve). A pairing link is only useful if it names that origin, so the QR
     /// points at it instead of at loopback.
@@ -1398,6 +1401,7 @@ impl Hub {
             stage2,
             mesh_policy: Arc::new(Mutex::new(Arc::new(mesh_policy))),
             verified_mesh_peers: Default::default(),
+            mesh_write_grants: Arc::default(),
             pairing_origin: Arc::new(Mutex::new(pairing_origin_from_env(
                 std::env::var("POLYCLAVE_TAILSCALE_ORIGIN").ok(),
             ))),
