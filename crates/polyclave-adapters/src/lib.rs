@@ -423,6 +423,53 @@ fn prepare_home_under_with_migration(
 
 const HUB_MIGRATION_MARKER: &str = ".migrated-from-isolated";
 
+// NotFound is the only successful absence. A malformed or inaccessible
+// marker/source must not turn a retryable migration into a permanent no-op.
+fn migration_dir(path: &Path) -> Result<bool, Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(Error::Invalid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn migration_record(path: &Path) -> Result<bool, Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.is_file()
+                && meta.len() == 0
+                && polyclave_os::is_owned_by_current_user(&meta) =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(Error::Invalid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Hold the same inode across launches: removing the lock on exit would split
+// waiters across two locks. The OS releases it even if the migrator exits.
+fn lock_hub_migration(dst_home: &Path) -> Result<std::fs::File, Error> {
+    let path = dst_home.join(".migration.lock");
+    migration_record(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 fn migrate_hub_session_state(
     state_dir: &Path,
     vendor: Vendor,
@@ -433,17 +480,19 @@ fn migrate_hub_session_state(
     // sandboxed Worker's reach, so writing it does not make the Hub home
     // writable by a Worker.
     let marker = dst_home.join(HUB_MIGRATION_MARKER);
-    if std::fs::symlink_metadata(&marker).is_ok() {
+    let _lock = lock_hub_migration(dst_home)?;
+    if migration_record(&marker)? {
         return Ok(());
     }
     let vendor_name = vendor_capabilities(vendor).cli_name;
-    let src_home = state_dir.join("isolated-homes").join(vendor_name);
+    let bucket = state_dir.join("isolated-homes");
+    let src_home = bucket.join(vendor_name);
     let ids: Vec<&str> = hub_thread_ids
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let copied_bytes = if src_home.is_dir() {
+    let copied_bytes = if migration_dir(&bucket)? && migration_dir(&src_home)? {
         match vendor {
             Vendor::Claude => migrate_claude_hub_projects(state_dir, &src_home, dst_home)?,
             Vendor::Dsh => migrate_dsh_hub_state(state_dir, &src_home, dst_home, &ids)?,
@@ -459,6 +508,13 @@ fn migrate_hub_session_state(
     } else {
         0
     };
+    // Publish the legacy empty marker only after all copies and the marker
+    // sync succeed. Link rather than replace an unexpected competing entry.
+    let pending = dst_home.join(format!(".migration-{}.tmp", uuid::Uuid::new_v4()));
+    write_private_file(&pending, b"")?;
+    let published = std::fs::hard_link(&pending, &marker);
+    let _ = std::fs::remove_file(pending);
+    published?;
     if copied_bytes > 0 {
         use std::io::Write;
         let _ = writeln!(
@@ -466,7 +522,6 @@ fn migrate_hub_session_state(
             "migrated {vendor_name} hub session state: {copied_bytes} bytes"
         );
     }
-    write_private_file(&marker, b"")?;
     Ok(())
 }
 
@@ -492,7 +547,7 @@ fn migrate_claude_hub_projects(
     dst_home: &Path,
 ) -> Result<u64, Error> {
     let src_projects = src_home.join("projects");
-    if !src_projects.is_dir() {
+    if !migration_dir(&src_projects)? {
         return Ok(0);
     }
     let mut encoded_names = Vec::new();
@@ -580,7 +635,7 @@ fn migrate_dsh_hub_state(
 ) -> Result<u64, Error> {
     let mut copied = 0u64;
     let src_sessions = src_home.join("sessions");
-    if src_sessions.is_dir() {
+    if migration_dir(&src_sessions)? {
         let hub_cwds = hub_cwd_candidates(state_dir);
         let dst_sessions = dst_home.join("sessions");
         for entry in std::fs::read_dir(&src_sessions)? {
@@ -608,7 +663,7 @@ fn migrate_dsh_hub_state(
     }
     for dir_name in ["llm-deepseek", "attachments"] {
         let src_dir = src_home.join(dir_name);
-        if src_dir.is_dir() {
+        if migration_dir(&src_dir)? {
             copied += copy_dir_missing(&src_dir, &dst_home.join(dir_name))?;
         }
     }
@@ -652,7 +707,7 @@ fn migrate_thread_subdirs(
     let mut copied = 0u64;
     for dir_name in subdirs {
         let src_dir = src_home.join(dir_name);
-        if !src_dir.is_dir() {
+        if !migration_dir(&src_dir)? {
             continue;
         }
         copied += copy_matching_thread_entries(&src_dir, &dst_home.join(dir_name), thread_ids)?;
