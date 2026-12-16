@@ -200,9 +200,6 @@ impl ApiHubProvider {
             let chunk = chunk.map_err(|_| Error::Transport)?;
             for frame in parser.accept(&chunk)? {
                 if frame == "[DONE]" {
-                    if !result.finished {
-                        return Err(Error::Protocol);
-                    }
                     let reply = result.finish()?;
                     let _ = events.send(ProviderEvent::Finished);
                     return Ok(reply);
@@ -312,14 +309,20 @@ impl Decoder {
 struct CallParts {
     id: String,
     name: String,
-    arguments: String,
+    arguments: Option<String>,
 }
+
+enum Finish {
+    Stop,
+    ToolCalls,
+}
+
 #[derive(Default)]
 struct Accumulated {
     reply: HubReply,
     calls: BTreeMap<u32, CallParts>,
     size: usize,
-    finished: bool,
+    finish_reason: Option<Finish>,
 }
 impl Accumulated {
     fn event(&mut self, frame: &str, events: &broadcast::Sender<ProviderEvent>) -> Result<()> {
@@ -352,7 +355,7 @@ impl Accumulated {
         if choices.is_empty() {
             return Ok(());
         }
-        if choices.len() != 1 || choices[0]["index"] != 0 || self.finished {
+        if choices.len() != 1 || choices[0]["index"] != 0 || self.finish_reason.is_some() {
             return Err(Error::Protocol);
         }
         let c = &choices[0];
@@ -365,7 +368,32 @@ impl Accumulated {
             self.reply.reasoning.push_str(thought);
             let _ = events.send(ProviderEvent::Reasoning(thought.into()));
         }
-        if let Some(parts) = d["tool_calls"].as_array() {
+        // Partial text has already been streamed. Fail the request before the
+        // host can persist a normal reply or execute even valid-looking tools.
+        self.finish_reason = match c["finish_reason"].as_str() {
+            None if c["finish_reason"].is_null() => None,
+            Some("") => None,
+            Some("stop") => Some(Finish::Stop),
+            Some("tool_calls") => Some(Finish::ToolCalls),
+            Some("length") => {
+                return Err(Error::Refused(
+                    "provider truncated the response (finish_reason: length)".into(),
+                ))
+            }
+            Some("content_filter") => {
+                return Err(Error::Refused(
+                    "provider filtered the response (finish_reason: content_filter)".into(),
+                ))
+            }
+            _ => return Err(Error::Protocol),
+        };
+        // Only the native tool_calls wire format is assembled below. A legacy
+        // function_call delta must never disappear into an ordinary answer.
+        if !d["function_call"].is_null() {
+            return Err(Error::Protocol);
+        }
+        if !d["tool_calls"].is_null() {
+            let parts = d["tool_calls"].as_array().ok_or(Error::Protocol)?;
             for p in parts {
                 let index = p["index"]
                     .as_u64()
@@ -397,8 +425,9 @@ impl Accumulated {
                         }
                     }
                 }
-                if let Some(arguments) = p["function"]["arguments"].as_str() {
-                    call.arguments.push_str(arguments);
+                if let Some(arguments) = p["function"].get("arguments") {
+                    let arguments = arguments.as_str().ok_or(Error::Protocol)?;
+                    call.arguments.get_or_insert_default().push_str(arguments);
                     let _ = events.send(ProviderEvent::ToolDelta {
                         index,
                         arguments: arguments.into(),
@@ -406,29 +435,30 @@ impl Accumulated {
                 }
             }
         }
-        if let Some(reason) = c["finish_reason"].as_str() {
-            if !reason.is_empty() {
-                if !matches!(
-                    reason,
-                    "stop" | "tool_calls" | "length" | "content_filter" | "function_call"
-                ) {
-                    return Err(Error::Protocol);
-                }
-                self.finished = true;
-            }
-        }
         Ok(())
     }
     fn finish(mut self) -> Result<HubReply> {
-        let mut ids = HashSet::new();
-        for mut parts in self.calls.into_values() {
-            if parts.arguments.trim().is_empty() {
-                parts.arguments = "{}".into();
+        // [DONE] ends transport, not necessarily a complete response.
+        match self.finish_reason {
+            Some(Finish::Stop) if self.calls.is_empty() && !self.reply.text.trim().is_empty() => {
+                return Ok(self.reply);
             }
-            if parts.id.is_empty()
-                || parts.name.is_empty()
+            Some(Finish::ToolCalls) if !self.calls.is_empty() => {}
+            _ => return Err(Error::Protocol),
+        }
+        let mut ids = HashSet::new();
+        for (index, parts) in self.calls {
+            // Some providers send an explicit empty string for no arguments;
+            // a missing argument stream is not equivalent to a no-arg call.
+            let mut arguments = parts.arguments.ok_or(Error::Protocol)?;
+            if arguments.trim().is_empty() {
+                arguments = "{}".into();
+            }
+            if index as usize != self.reply.calls.len()
+                || parts.id.trim().is_empty()
+                || parts.name.trim().is_empty()
                 || !ids.insert(parts.id.clone())
-                || !serde_json::from_str::<Value>(&parts.arguments).is_ok_and(|v| v.is_object())
+                || !serde_json::from_str::<Value>(&arguments).is_ok_and(|v| v.is_object())
             {
                 return Err(Error::Protocol);
             }
@@ -437,7 +467,7 @@ impl Accumulated {
                 kind: "function".into(),
                 function: FunctionCall {
                     name: parts.name,
-                    arguments: parts.arguments,
+                    arguments,
                 },
             });
         }
@@ -509,6 +539,119 @@ mod tests {
             format!("http://{addr}/v1/"),
             tokio::spawn(async move { axum::serve(listener, router).await }),
         )
+    }
+
+    async fn stream_result(body: Body) -> (Result<HubReply>, Vec<ProviderEvent>) {
+        let response = Arc::new(std::sync::Mutex::new(Some(body)));
+        let (url, task) = fake_server(Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                let body = response.lock().unwrap().take().expect("no automatic retry");
+                ([(header::CONTENT_TYPE, "text/event-stream")], body)
+            }),
+        ))
+        .await;
+        let provider = ApiHubProvider::new(
+            "fake",
+            &url,
+            "test",
+            vec!["model".into()],
+            Arc::new(FakeCredential),
+            true,
+        )
+        .unwrap();
+        let (tx, mut rx) = broadcast::channel(16);
+        let result = provider.complete(request("model"), tx).await;
+        task.abort();
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        (result, events)
+    }
+
+    fn frame(delta: Value, reason: Value) -> String {
+        let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+        format!("data: {data}\n\n")
+    }
+
+    #[tokio::test]
+    async fn incomplete_finishes_keep_streamed_text_but_never_release_a_reply_or_tools() {
+        let call = json!({"tool_calls":[{"index":0,"id":"call_1","type":"function",
+            "function":{"name":"memory_brief","arguments":""}}]});
+        for reason in ["length", "content_filter"] {
+            for delta in [json!({"content":"partial"}), call.clone()] {
+                let packet = frame(delta.clone(), json!(""))
+                    + &frame(delta.clone(), json!(reason))
+                    + "data: {\"usage\":{\"total_tokens\":10}}\n\ndata: [DONE]\n\n";
+                let (result, events) = stream_result(packet.into()).await;
+                assert!(
+                    matches!(result, Err(Error::Refused(ref msg)) if msg.contains(reason)),
+                    "{reason}: {result:?}"
+                );
+                assert!(!events.contains(&ProviderEvent::Finished));
+                if delta.get("content").is_some() {
+                    assert_eq!(events, vec![ProviderEvent::Text("partial".into()); 2]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_requires_matching_finish_and_complete_tool_calls_before_done() {
+        let partial = frame(json!({"content":"partial"}), Value::Null);
+        let stop = frame(json!({}), json!("stop"));
+        let done = "data: [DONE]\n\n";
+        let (result, events) = stream_result((partial.clone() + &stop + done).into()).await;
+        assert_eq!(result.unwrap().text, "partial");
+        assert_eq!(
+            events,
+            [
+                ProviderEvent::Text("partial".into()),
+                ProviderEvent::Finished
+            ]
+        );
+        let tool = |args: Value| {
+            json!({"tool_calls":[{"index":0,"id":"c1",
+            "function":{"name":"list_repo_files","arguments":args}}]})
+        };
+        let mut sparse = tool(json!("{}"));
+        sparse["tool_calls"][0]["index"] = json!(1);
+        let incomplete =
+            json!({"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_repo_files"}}]});
+        for ending in [
+            done.to_owned(),
+            stop.clone(),
+            stop.clone() + &stop + done,
+            frame(json!({}), json!("unknown")) + done,
+            frame(json!({}), json!("function_call")) + done,
+            frame(json!({}), json!("tool_calls")) + done,
+            frame(tool(json!("{}")), json!("stop")) + done,
+            frame(tool(json!("{")), json!("tool_calls")) + done,
+            frame(tool(Value::Null), json!("tool_calls")) + done,
+            frame(incomplete, json!("tool_calls")) + done,
+            frame(sparse, json!("tool_calls")) + done,
+            frame(
+                json!({"function_call":{"name":"list_repo_files"}}),
+                json!("stop"),
+            ) + done,
+        ] {
+            let (result, events) = stream_result((partial.clone() + &ending).into()).await;
+            assert!(result.is_err(), "{ending}: {result:?}");
+            assert_eq!(events.first(), Some(&ProviderEvent::Text("partial".into())));
+            assert!(!events.contains(&ProviderEvent::Finished));
+        }
+        let (result, events) = stream_result((stop + done).into()).await;
+        assert!(matches!(result, Err(Error::Protocol)));
+        assert!(events.is_empty());
+
+        let interrupted = Body::from_stream(futures_util::stream::iter([
+            Ok(partial),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]));
+        let (result, events) = stream_result(interrupted).await;
+        assert!(matches!(result, Err(Error::Transport)), "{result:?}");
+        assert!(!events.contains(&ProviderEvent::Finished));
     }
 
     #[tokio::test]
@@ -765,7 +908,7 @@ mod tests {
             assert_eq!(body["stream_options"]["include_usage"], true);
             let frames = [
                 json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"memory_brief","arguments":""}}]},"finish_reason":""}]}),
-                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"memory_brief","arguments":""}}]},"finish_reason":"length"}]}),
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"memory_brief","arguments":""}}]},"finish_reason":"tool_calls"}]}),
                 json!({"usage":{"total_tokens":10,"prompt_tokens":6,"completion_tokens":4}}),
             ];
             let mut packet = String::new();
