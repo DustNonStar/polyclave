@@ -14,6 +14,7 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
+pub mod private_fs;
 
 #[cfg(unix)]
 pub mod unix {

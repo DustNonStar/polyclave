@@ -1,0 +1,155 @@
+use polyclave_adapters::{prepare_hub_home_from, prepare_isolated_home_from};
+use polyclave_proto::Vendor;
+use std::fs;
+
+#[test]
+fn unknown_and_manually_changed_copies_stop_automatic_use_without_removal() {
+    for provision in [prepare_isolated_home_from, prepare_hub_home_from] {
+        for registered in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("source");
+            fs::create_dir(&source).unwrap();
+            let original = source.join("auth.json");
+            let prepare = || provision(root.path(), Vendor::Codex, Some(&source));
+            if registered {
+                fs::write(&original, b"fixture").unwrap();
+            }
+            let home = prepare().unwrap();
+            let dst = home.join("auth.json");
+            if registered {
+                fs::remove_file(&dst).unwrap();
+            }
+            polyclave_os::write_private_file(&dst, b"manual").unwrap();
+            fs::write(&original, b"rotated").unwrap();
+            assert!(prepare().is_err());
+            assert_eq!(fs::read(&dst).unwrap(), b"manual");
+            assert_eq!(fs::read(&original).unwrap(), b"rotated");
+            fs::remove_file(&original).unwrap();
+            assert!(prepare().is_err());
+            assert_eq!(fs::read(&dst).unwrap(), b"manual");
+        }
+    }
+}
+
+#[test]
+fn unavailable_root_is_not_deletion_and_matching_removal_preserves_other_state() {
+    let state = tempfile::tempdir().unwrap();
+    let source = state.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let login = source.join("auth.json");
+    fs::write(&login, b"fixture-v1").unwrap();
+    let prepare = || prepare_isolated_home_from(state.path(), Vendor::Codex, Some(&source));
+    let home = prepare().unwrap();
+    let dst = home.join("auth.json");
+    let history = home.join("history");
+    fs::write(&history, b"history").unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"fixture-v1");
+    let offline = state.path().join("offline");
+    fs::rename(&source, &offline).unwrap();
+    assert!(prepare().is_err());
+    assert!(dst.symlink_metadata().is_ok());
+    fs::rename(&offline, &source).unwrap();
+    fs::write(&login, b"fixture-v2").unwrap();
+    assert_eq!(prepare().unwrap(), home);
+    assert_eq!(fs::read(&dst).unwrap(), b"fixture-v2");
+    fs::remove_file(&login).unwrap();
+    assert_eq!(prepare().unwrap(), home);
+    assert!(dst.symlink_metadata().is_err());
+    assert_eq!(fs::read(history).unwrap(), b"history");
+    fs::write(&login, b"fixture-v3").unwrap();
+    assert_eq!(prepare().unwrap(), home);
+    assert_eq!(fs::read(dst).unwrap(), b"fixture-v3");
+}
+
+#[test]
+fn a_source_directory_swap_is_not_a_logout() {
+    let state = tempfile::tempdir().unwrap();
+    let source = state.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("auth.json"), b"fixture").unwrap();
+    let prepare = || prepare_isolated_home_from(state.path(), Vendor::Codex, Some(&source));
+    let dst = prepare().unwrap().join("auth.json");
+    let original = state.path().join("original");
+    fs::rename(&source, &original).unwrap();
+    fs::create_dir(&source).unwrap();
+    assert!(prepare().is_err());
+    assert!(dst.symlink_metadata().is_ok());
+    fs::rename(&source, state.path().join("other")).unwrap();
+    fs::rename(&original, &source).unwrap();
+    prepare().unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"fixture");
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_file_and_wrong_link_do_not_clear_an_original() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let state = tempfile::tempdir().unwrap();
+    let source = state.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let login = source.join("auth.json");
+    fs::write(&login, b"fixture").unwrap();
+    let prepare = || prepare_hub_home_from(state.path(), Vendor::Codex, Some(&source));
+    let dst = prepare().unwrap().join("auth.json");
+    let link = fs::read_link(&dst).unwrap();
+    fs::set_permissions(&login, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(prepare().is_err());
+    assert_eq!(fs::read_link(&dst).unwrap(), link);
+    fs::set_permissions(&login, fs::Permissions::from_mode(0o600)).unwrap();
+    let sentinel = state.path().join("sentinel");
+    fs::write(&sentinel, b"manual").unwrap();
+    fs::rename(&dst, state.path().join("prior-link")).unwrap();
+    symlink(&sentinel, &dst).unwrap();
+    assert!(prepare().is_err());
+    assert_eq!(fs::read_link(&dst).unwrap(), sentinel);
+    assert_eq!(fs::read(login).unwrap(), b"fixture");
+    assert_eq!(fs::read(sentinel).unwrap(), b"manual");
+}
+
+#[test]
+fn concurrent_provisioning_publishes_one_reusable_login_record() {
+    let state = tempfile::tempdir().unwrap();
+    let source = state.path().join("user");
+    fs::create_dir(&source).unwrap();
+    let src = source.join("auth.json");
+    fs::write(&src, b"fixture").unwrap();
+    let gate = std::sync::Barrier::new(4);
+    let prepare = || prepare_isolated_home_from(state.path(), Vendor::Codex, Some(&source));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                gate.wait();
+                let home = prepare().unwrap();
+                assert_eq!(fs::read(home.join("auth.json")).unwrap(), b"fixture");
+            });
+        }
+    });
+    fs::remove_file(&src).unwrap();
+    let home = prepare().unwrap();
+    assert!(home.join("auth.json").symlink_metadata().is_err());
+}
+
+#[test]
+fn nested_login_parent_disappearing_differs_from_detaching_the_source() {
+    let state = tempfile::tempdir().unwrap();
+    let source = state.path().join("user");
+    let other = state.path().join("new-source");
+    let nested = source.join("antigravity-cli");
+    let backup = source.join("offline");
+    let key = "antigravity-cli/antigravity-oauth-token";
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(source.join(key), b"fixture").unwrap();
+    let prepare =
+        |root: &std::path::Path| prepare_isolated_home_from(state.path(), Vendor::Agy, Some(root));
+    let dst = prepare(&source).unwrap().join(key);
+    fs::rename(&nested, &backup).unwrap();
+    assert!(prepare(&source).is_err());
+    assert!(dst.symlink_metadata().is_ok());
+    fs::rename(&backup, &nested).unwrap();
+    prepare(&source).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"fixture");
+    prepare(&other).unwrap();
+    assert!(dst.symlink_metadata().is_err());
+    assert_eq!(fs::read(source.join(key)).unwrap(), b"fixture");
+}

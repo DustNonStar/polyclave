@@ -2,9 +2,7 @@ use crate::{
     apply_staging_temp_env, base_environment, claude_secure_storage_dir, prepare_isolated_home,
     push_option, roots, tmp_config_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
-use polyclave_os::{
-    canonical_real_path, create_private_dir, resolve_cli_binary, write_private_file,
-};
+use polyclave_os::{canonical_real_path, private_fs::Dir, resolve_cli_binary, write_private_file};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::{json, Value};
 use std::{ffi::OsString, path::Path, sync::Arc};
@@ -835,46 +833,102 @@ pub fn claude_effort_args(effort: ReasoningEffort) -> [OsString; 2] {
     ["--effort".into(), crate::effort_level(effort).into()]
 }
 
-/// Copies `<session_id>.jsonl` into `<isolated-claude>/projects/<encoded_new_cwd>/`
-/// when a revision Attempt inherits a session from an earlier worktree so
-/// `claude --resume <session_id>` can find it and hit the prompt cache.
-pub fn sync_claude_session_for_worktree(state_dir: &Path, new_cwd: &Path, session_id: &str) {
-    if session_id.trim().is_empty() || session_id.contains(['/', '\\', '\0']) {
-        return;
-    }
-    let Ok(isolated) = prepare_isolated_home(state_dir, Vendor::Claude) else {
-        return;
-    };
-    let projects = isolated.join("projects");
-    let canonical_cwd = canonical_real_path(new_cwd).unwrap_or_else(|_| new_cwd.to_path_buf());
-    let encoded: String = canonical_cwd
-        .to_string_lossy()
+/// Resolve only the current or historical encoding of the *recorded* cwd.
+/// A matching basename in another project's directory is not provenance.
+fn project_keys(cwd: &Path) -> Result<Vec<String>, Error> {
+    let path = cwd.to_str().ok_or(Error::Invalid)?;
+    let current = path
         .chars()
-        .map(|c| {
-            if matches!(c, '/' | '\\' | '.') {
-                '-'
-            } else {
-                c
-            }
-        })
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
         .collect();
-    let dst_dir = projects.join(encoded);
-    let file_name = format!("{session_id}.jsonl");
-    let dst_file = dst_dir.join(&file_name);
-    if dst_file.is_file() {
-        return;
+    let legacy = path.replace(['/', '\\', '.'], "-");
+    let mut keys = vec![current];
+    if keys[0] != legacy && !legacy.contains(':') {
+        keys.push(legacy);
     }
-    let Ok(entries) = std::fs::read_dir(&projects) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let candidate = entry.path().join(&file_name);
-        if candidate.is_file() {
-            let _ = create_private_dir(&dst_dir);
-            let _ = std::fs::copy(&candidate, &dst_file);
-            break;
+    Ok(keys)
+}
+
+fn transcript(
+    state: &Path,
+    projects: &Path,
+    attempt: &polyclave_proto::AttemptDto,
+    name: &str,
+) -> Result<Option<Dir>, Error> {
+    let mut found = None;
+    let expected = state
+        .join("worktrees")
+        .join(format!("{}-a{}", attempt.run_id, attempt.attempt_no));
+    if expected != Path::new(&attempt.worktree_path)
+        || expected.parent() != Some(state.join("worktrees").as_path())
+    {
+        return Err(Error::Invalid);
+    }
+    for key in project_keys(&expected)? {
+        let candidate = Dir::source(&projects.join(key)).and_then(|dir| {
+            dir.read(name.as_ref(), false)?;
+            Ok(dir)
+        });
+        match candidate {
+            Ok(dir) => {
+                if found.replace(dir).is_some() {
+                    return Err(Error::ResumeIncomplete);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
     }
+    if let Some(dir) = &found {
+        crate::private_copy::bind(state, &format!("claude-project-{}", attempt.id), dir)?;
+    }
+    Ok(found)
+}
+
+/// Resume only from the host-selected preceding Attempt, never from a scan
+/// of a writable vendor home. Fresh sessions do not depend on this operation.
+pub fn sync_claude_session_for_worktree(
+    state: &Path,
+    current: &polyclave_proto::AttemptDto,
+    previous: Option<&polyclave_proto::AttemptDto>,
+) -> Result<(), Error> {
+    let thread = current.agent_thread_id.as_deref().ok_or(Error::Invalid)?;
+    let name = format!(
+        "{}.jsonl",
+        Uuid::parse_str(thread).map_err(|_| Error::Invalid)?
+    );
+    let home = state.join("isolated-homes/claude");
+    let projects = home.join("projects");
+    let vendor = Dir::private(&home)?;
+    crate::private_copy::bind(state, "isolated-homes-claude", &vendor)?;
+    let root = Dir::source(&projects)?;
+    crate::private_copy::bind(state, "claude-projects", &root)?;
+    let target = Path::new(&current.worktree_path);
+    if canonical_real_path(target)? != target {
+        return Err(Error::ResumeIncomplete);
+    }
+    if transcript(state, &projects, current, &name)?.is_some() {
+        return Ok(());
+    }
+    let previous = previous
+        .filter(|p| {
+            p.run_id == current.run_id
+                && p.attempt_no.checked_add(1) == Some(current.attempt_no)
+                && p.agent_thread_id == current.agent_thread_id
+        })
+        .ok_or(Error::ResumeIncomplete)?;
+    let src = transcript(state, &projects, previous, &name)?.ok_or(Error::ResumeIncomplete)?;
+    let dst = projects.join(&project_keys(target)?[0]);
+    root.verify()?;
+    let dir = Dir::ensure(&dst)?;
+    crate::private_copy::bind(state, &format!("claude-project-{}", current.id), &dir)?;
+    if crate::private_copy::copy_open(&src, name.as_ref(), &dir, name.as_ref())? == 0 {
+        return Err(Error::ResumeIncomplete);
+    }
+    dir.verify()?;
+    root.verify()?;
+    vendor.verify()?;
+    Ok(())
 }
 
 pub fn claude_worker(

@@ -4,9 +4,11 @@ mod agy;
 mod claude;
 mod codex;
 mod dsh;
+mod managed_login;
 mod mcode;
 pub mod mcp;
 pub mod minimax;
+mod private_copy;
 
 pub use agy::{agy_acp_worker, parse_agy};
 pub use claude::{
@@ -27,7 +29,8 @@ pub use mcode::{
 pub use minimax::{run_text, MmxError, MmxMessage, MmxReply, MmxTextRequest, MmxUsage};
 
 use polyclave_os::{
-    canonical_real_path, create_private_dir, prepare_isolated_link, write_private_file,
+    canonical_real_path, create_private_dir, prepare_isolated_link, private_fs::Dir,
+    write_private_file,
 };
 use polyclave_proto::{ReasoningEffort, Vendor};
 use std::ffi::{OsStr, OsString};
@@ -120,6 +123,14 @@ pub enum Error {
     Invalid,
     #[error("{} worker not started: no verified external filesystem and network sandbox is available", isolation_vendor_label(*.0))]
     IsolationUnavailable(Vendor),
+    #[error("private home changed or has unsafe permissions; verify its owner and restore the original directory")]
+    PrivateHome,
+    #[error("Claude session recovery incomplete: verify the previous Attempt and its private transcript")]
+    ResumeIncomplete,
+    #[error("isolated login changed or is unverified; preserve it and relink the account before automatic use")]
+    LoginNeedsRelink,
+    #[error("configured login source unavailable; retry when its directory is readable")]
+    LoginUnavailable,
     #[error("worker setup failed")]
     Io(#[from] std::io::Error),
 }
@@ -384,40 +395,44 @@ fn prepare_home_under_with_migration(
     };
     let parent = state_dir.join(bucket);
     let isolated = parent.join(vendor_name);
-    for p in [&parent, &isolated] {
-        private_dir(p)?;
-    }
+    let root = Dir::source(state_dir)?;
+    let group = Dir::ensure(&parent)?;
+    private_copy::bind(state_dir, bucket, &group)?;
+    let home = Dir::ensure(&isolated).map_err(|_| Error::PrivateHome)?;
+    private_copy::bind(state_dir, &format!("{bucket}-{vendor_name}"), &home)?;
     let isolated = canonical_real_path(&isolated)?;
     let dst_skills = isolated.join("skills");
-    if let Ok(meta) = std::fs::symlink_metadata(&dst_skills) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            remove_isolated_entry(&dst_skills, &meta)?;
-        }
+    let skills = Dir::ensure(&dst_skills)?;
+    private_copy::bind(
+        state_dir,
+        &format!("{bucket}-{vendor_name}-skills"),
+        &skills,
+    )?;
+    root.verify()?;
+    group.verify()?;
+    home.verify()?;
+    if source_dir == Some(isolated.as_path()) {
+        // An explicitly selected native isolated login is not an import.
+        return Ok(isolated);
     }
-    private_dir(&dst_skills)?;
+    managed_login::sync(
+        state_dir,
+        &isolated,
+        &format!("{bucket}-{vendor_name}"),
+        source_dir,
+        entries,
+    )?;
     if let Some(src_root) = source_dir {
-        if canonical_real_path(src_root).ok().as_deref() == Some(isolated.as_path()) {
-            return Ok(isolated);
-        }
-        for name in entries {
-            let src_entry = src_root.join(name);
-            let dst_entry = isolated.join(name);
-            // A nested credential (`agy`'s `antigravity-cli/antigravity-oauth-token`)
-            // needs its private parent inside the isolated home before it is linked.
-            if src_entry.exists() {
-                if let Some(parent) = dst_entry.parent().filter(|p| *p != isolated.as_path()) {
-                    private_dir(parent)?;
-                }
-            }
-            sync_isolated_entry(&src_entry, &dst_entry)?;
-        }
         if vendor != Vendor::Mcode {
             sync_isolated_skills_dir(&src_root.join("skills"), &dst_skills)?;
         }
     }
+    skills.verify()?;
+    home.verify()?;
     if migrate_hub_state {
         migrate_hub_session_state(state_dir, vendor, &isolated, hub_thread_ids)?;
     }
+    home.verify()?;
     Ok(isolated)
 }
 
@@ -581,10 +596,12 @@ fn migrate_dsh_hub_state(
     let mut copied = 0u64;
     let src_sessions = src_home.join("sessions");
     if src_sessions.is_dir() {
+        let source = Dir::source(&src_sessions)?;
         let hub_cwds = hub_cwd_candidates(state_dir);
         let dst_sessions = dst_home.join("sessions");
         for entry in std::fs::read_dir(&src_sessions)? {
             let entry = entry?;
+            source.verify()?;
             let file_type = entry.file_type()?;
             if file_type.is_symlink() {
                 continue;
@@ -595,13 +612,13 @@ fn migrate_dsh_hub_state(
             let dst_path = dst_sessions.join(&file_name);
             if file_type.is_dir() {
                 if matches_any_thread_id(&name, thread_ids) {
-                    private_dir(&dst_sessions)?;
+                    Dir::ensure(&dst_sessions)?;
                     copied += copy_dir_missing(&src_path, &dst_path)?;
                 }
             } else if file_type.is_file()
                 && dsh_session_belongs_to_hub(&src_path, &name, &hub_cwds, thread_ids)
             {
-                private_dir(&dst_sessions)?;
+                Dir::ensure(&dst_sessions)?;
                 copied += copy_file_missing(&src_path, &dst_path)?;
             }
         }
@@ -624,8 +641,10 @@ fn dsh_session_belongs_to_hub(
     if matches_any_thread_id(file_name, thread_ids) {
         return true;
     }
-    if let Ok(bytes) = std::fs::read(path) {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+    if let Ok(file) = private_copy::open_source(path) {
+        if let Ok(val) =
+            serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file))
+        {
             for key in ["cwd", "workingDirectory", "repo_cwd", "workspace"] {
                 if let Some(raw_cwd) = val.get(key).and_then(|v| v.as_str()) {
                     let p = PathBuf::from(raw_cwd);
@@ -661,11 +680,16 @@ fn migrate_thread_subdirs(
 }
 
 fn copy_matching_thread_entries(src: &Path, dst: &Path, thread_ids: &[&str]) -> Result<u64, Error> {
+    let source = Dir::source(src)?;
     let mut copied = 0u64;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        source.verify()?;
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
+            if matches_any_thread_id(&entry.file_name().to_string_lossy(), thread_ids) {
+                return Err(Error::PrivateHome);
+            }
             continue;
         }
         let src_path = entry.path();
@@ -712,49 +736,41 @@ fn matches_thread_id(name: &str, thread_id: &str) -> bool {
 }
 
 fn ensure_private_dir_tree(path: &Path) -> Result<(), Error> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
-            return Ok(());
-        }
+    match Dir::private(path) {
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            ensure_private_dir_tree(parent)?;
-        }
-    }
-    private_dir(path)
+    ensure_private_dir_tree(path.parent().ok_or(Error::Invalid)?)?;
+    Dir::ensure(path)?;
+    Ok(())
 }
 
 fn copy_file_missing(src: &Path, dst: &Path) -> Result<u64, Error> {
-    if std::fs::symlink_metadata(dst).is_ok() {
-        return Ok(0);
-    }
-    Ok(std::fs::copy(src, dst)?)
+    private_copy::copy_missing(src, dst)
 }
 
 fn copy_dir_missing(src: &Path, dst: &Path) -> Result<u64, Error> {
-    if let Ok(meta) = std::fs::symlink_metadata(dst) {
-        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
-            return Ok(0);
-        }
-    } else {
-        private_dir(dst)?;
-    }
+    let source = Dir::source(src)?;
+    let target = Dir::ensure(dst)?;
     let mut copied = 0u64;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        source.verify()?;
+        target.verify()?;
         let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
         if file_type.is_dir() {
             copied += copy_dir_missing(&src_path, &dst_path)?;
         } else if file_type.is_file() {
             copied += copy_file_missing(&src_path, &dst_path)?;
+        } else {
+            return Err(Error::PrivateHome);
         }
     }
+    source.verify()?;
+    target.verify()?;
     Ok(copied)
 }
 

@@ -4001,19 +4001,25 @@ fn record_usage(store: &Store, turn: i64, usage: Value) -> HubResult<()> {
     }).map_err(|_|Error::Store)
 }
 fn ensure_private(path: &FsPath) -> HubResult<()> {
-    match polyclave_os::create_private_dir(path) {
-        Ok(()) => Ok(()),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::AlreadyExists
-                && path
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_dir()) =>
-        {
-            Ok(())
-        }
-        _ => Err(Error::NotStarted),
+    polyclave_os::private_fs::Dir::ensure(path).map_err(|_| Error::NotStarted)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn hub_private_directory_rechecks_reuse() {
+    let root = tempfile::tempdir().unwrap();
+    let tmp = root.path().join("tmp");
+    ensure_private(&tmp).unwrap();
+    ensure_private(&tmp).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ensure_private(&tmp).is_err());
     }
 }
+
 /// Everything a caller may still choose about a PR gate. The reviewed base
 /// (`base_sha`, `base_branch`) and the authorized path scope are read from the
 /// persisted Run and Ticket mandate inside `prepare_pr_gate_run`; they are not
@@ -5034,8 +5040,10 @@ for line in sys.stdin:
         let work = dir.path().join("work");
         let iso = state.join("hub-homes/dsh");
         let tmp = state.join("tmp");
-        std::fs::create_dir_all(&iso).unwrap();
-        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        ensure_private(&state.join("hub-homes")).unwrap();
+        ensure_private(&iso).unwrap();
+        ensure_private(&tmp).unwrap();
         std::fs::create_dir_all(&work).unwrap();
 
         let args_log = dir.path().join("dsh-args.log");
@@ -5226,8 +5234,10 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"
 
     fn review_state(dir: &FsPath) -> (PathBuf, PathBuf) {
         let state = dir.join("state");
-        std::fs::create_dir_all(state.join("hub-homes/dsh")).unwrap();
-        std::fs::create_dir_all(state.join("tmp")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        ensure_private(&state.join("hub-homes")).unwrap();
+        ensure_private(&state.join("hub-homes/dsh")).unwrap();
+        ensure_private(&state.join("tmp")).unwrap();
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
         (state, work)
@@ -5501,9 +5511,10 @@ os.open({gate:?}, os.O_RDONLY)
         let state = dir.path().join("state");
         let work = dir.path().join("work");
         let user_src = dir.path().join("user-dsh");
-        for d in [&state.join("tmp"), &work, &user_src] {
+        for d in [&state, &work, &user_src] {
             std::fs::create_dir_all(d).unwrap();
         }
+        ensure_private(&state.join("tmp")).unwrap();
         std::fs::write(user_src.join(".credentials.yaml"), "token: hub-login\n").unwrap();
 
         let worker_home =

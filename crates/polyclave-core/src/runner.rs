@@ -641,7 +641,13 @@ impl TurnRunner {
         }
         let command = match self.command(work, turn, token) {
             Ok(c) => c,
-            Err(err @ polyclave_adapters::Error::IsolationUnavailable(_)) => {
+            Err(
+                err @ (polyclave_adapters::Error::IsolationUnavailable(_)
+                | polyclave_adapters::Error::ResumeIncomplete
+                | polyclave_adapters::Error::PrivateHome
+                | polyclave_adapters::Error::LoginNeedsRelink
+                | polyclave_adapters::Error::LoginUnavailable),
+            ) => {
                 return Exit::error(err.to_string());
             }
             Err(_) => return Exit::error("worker configuration unavailable"),
@@ -906,11 +912,23 @@ impl TurnRunner {
             Vendor::Codex => codex_worker(&ctx),
             Vendor::Claude => {
                 if let Some(thread_id) = work.attempt.agent_thread_id.as_deref() {
+                    let previous = self.runs.store.read(|db| {
+                        let id = db.query_row(
+                            "SELECT id FROM attempts WHERE run_id=?1 AND attempt_no=?2-1 AND agent_thread_id=?3",
+                            params![work.run.id, work.attempt.attempt_no, thread_id],
+                            |row| row.get(0),
+                        ).optional()?;
+                        id.map(|id| load_attempt(db, id)).transpose()
+                    }).map_err(|_| polyclave_adapters::Error::ResumeIncomplete)?;
+                    if Path::new(&work.attempt.worktree_path) != work.workspace.cwd {
+                        return Err(polyclave_adapters::Error::ResumeIncomplete);
+                    }
                     polyclave_adapters::sync_claude_session_for_worktree(
                         &self.state,
-                        &work.workspace.cwd,
-                        thread_id,
-                    );
+                        &work.attempt,
+                        previous.as_ref(),
+                    )
+                    .map_err(|_| polyclave_adapters::Error::ResumeIncomplete)?;
                 }
                 claude_worker(&ctx, Uuid::new_v4(), isolation)
             }

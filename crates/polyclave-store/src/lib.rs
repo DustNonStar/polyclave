@@ -182,3 +182,20 @@ pub fn new_id(prefix: char) -> String {
     let id = uuid::Uuid::new_v4().simple().to_string();
     format!("{prefix}{}", &id[..8])
 }
+
+/// Version of an already-open, managed copy for the host's private ledger.
+/// Stream the file and persist only this digest, never a second plaintext copy.
+#[doc(hidden)]
+pub fn private_copy_digest(mut file: &std::fs::File) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        hash.update(&buf[..n]);
+    }
+}
