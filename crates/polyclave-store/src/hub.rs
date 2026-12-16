@@ -201,18 +201,27 @@ impl Store {
         }
         let (session, intent, text) = (session.to_owned(), intent.to_owned(), text.to_owned());
         let source = source.to_owned();
-        let metadata = metadata.map(|m| m.to_string());
-        let queued_flag = i64::from(queued);
         self.write(move|db|{
             let role:Option<String>=db.query_row("SELECT role FROM sessions WHERE id=?1",[&session],|r|r.get(0)).optional()?;
             if !matches!(role.as_deref(),Some("hub"|"manager")){return Err(Error::NotFound);}
             let old:Option<i64>=db.query_row("SELECT message_id FROM hub_input_requests WHERE session_id=?1 AND request_id=?2",
                 params![session,intent],|r|r.get(0)).optional()?;
-            if let Some(id)=old{
-                let item=message(db,id)?;
-                if item.text!=text{return Err(Error::ConflictError);}
+            if let Some(id) = old {
+                let item = message(db, id)?;
+                // Claim atomically swaps queued for a turn ID; recovery reverses
+                // that swap. Only basis-only requests have neither, even on old ledgers.
+                let for_delivery = item.queued || item.turn_id.is_some();
+                if item.text != text
+                    || item.source != source
+                    || item.metadata != metadata
+                    || for_delivery != queued
+                {
+                    return Err(Error::ConflictError);
+                }
                 return Ok(item);
             }
+            let metadata = metadata.map(|m| m.to_string());
+            let queued_flag = i64::from(queued);
             db.execute("INSERT INTO messages(session_id,source,text,metadata_json,queued,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![session,source,text,metadata,queued_flag,now(db)?])?;
             let id=db.last_insert_rowid();
@@ -1096,6 +1105,103 @@ mod provider_inventory_tests {
             })
             .unwrap();
         assert_eq!(vendor.as_deref(), Some("agy"));
+    }
+}
+
+#[cfg(test)]
+mod input_replay_tests {
+    use super::*;
+
+    #[test]
+    fn replay_requires_original_source_sender_and_text() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("hub.db")).unwrap();
+        let (hub, _) = store.project_hub("/repo", "Hub").unwrap();
+        let reviewer = || Some(json!({"sender": "reviewer"}));
+        let first = store.hub_enqueue(&hub, "user", "same").unwrap();
+        let review = store
+            .hub_enqueue_with_metadata(&hub, "review", "same", reviewer())
+            .unwrap();
+        let observation = store.hub_enqueue_external(&hub, "host", "same").unwrap();
+
+        for conflict in [
+            store.hub_enqueue(&hub, "user", "different"),
+            store.hub_enqueue_with_metadata(&hub, "user", "same", reviewer()),
+            store.hub_enqueue(&hub, "review", "same"),
+            store.hub_enqueue_external(&hub, "user", "same"),
+            store.hub_enqueue(&hub, "host", "same"),
+            // Even identical metadata must not erase the trusted source.
+            store.hub_enqueue_with_metadata(&hub, "host", "same", observation.metadata.clone()),
+        ] {
+            assert!(matches!(conflict, Err(Error::ConflictError)));
+        }
+        let claim = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+        assert_eq!(claim.inputs.len(), 3);
+        assert_eq!(claim.inputs[0].id, first.id);
+        assert_eq!(claim.inputs[1].id, review.id);
+        assert_eq!(claim.inputs[2].id, observation.id);
+        assert_eq!(
+            store
+                .hub_enqueue_with_metadata(&hub, "review", "same", reviewer())
+                .unwrap(),
+            claim.inputs[1]
+        );
+        assert_eq!(
+            store.hub_enqueue_external(&hub, "host", "same").unwrap(),
+            claim.inputs[2]
+        );
+        assert_eq!(store.hub_messages(&hub).unwrap(), claim.inputs);
+    }
+
+    #[test]
+    fn replay_preserves_basis_and_delivery_across_claim_recovery_and_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hub.db");
+        let store = Store::open(&path).unwrap();
+        let (hub, _) = store.project_hub("/repo", "Hub").unwrap();
+        let basis = store.hub_record_basis(&hub, "basis", "same").unwrap();
+        assert!(matches!(
+            store.hub_enqueue(&hub, "basis", "same"),
+            Err(Error::ConflictError)
+        ));
+        assert!(store.hub_claim(&hub, "host", "boot").unwrap().is_none());
+
+        let original = store.hub_enqueue(&hub, "send", "same").unwrap();
+        assert!(matches!(
+            store.hub_record_basis(&hub, "send", "same"),
+            Err(Error::ConflictError)
+        ));
+        let turn = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+        assert_eq!(store.hub_enqueue(&hub, "send", "same").unwrap(), turn.input);
+        assert!(matches!(
+            store.hub_record_basis(&hub, "send", "same"),
+            Err(Error::ConflictError)
+        ));
+        store
+            .hub_end_without_reply(turn.id, "never_started")
+            .unwrap();
+        assert_eq!(store.hub_enqueue(&hub, "send", "same").unwrap(), original);
+        let retry = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+        assert_eq!(retry.inputs.len(), 1);
+        let delivered = retry.input.clone();
+        assert_eq!(delivered.id, original.id);
+        store.hub_authorize(retry.id, None).unwrap();
+        store.hub_finish(retry, HubCompletion::default()).unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let history = store.hub_messages(&hub).unwrap();
+        assert_eq!(
+            store.hub_record_basis(&hub, "basis", "same").unwrap(),
+            basis
+        );
+        assert_eq!(store.hub_enqueue(&hub, "send", "same").unwrap(), delivered);
+        assert!(matches!(
+            store.hub_record_basis(&hub, "send", "same"),
+            Err(Error::ConflictError)
+        ));
+        assert!(store.hub_claim(&hub, "host", "boot").unwrap().is_none());
+        assert_eq!(store.hub_messages(&hub).unwrap(), history);
     }
 }
 
