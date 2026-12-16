@@ -25,7 +25,13 @@ Allowed paths: `bins/polyclaved/src/hub_api.rs`, the hub_api test modules, `crat
 3. Fail closed: where no isolation is available (no `sandbox-exec`, other platforms without an isolation implementation), an agy or mcode one-shot is refused with an error that names the missing isolation. It never runs unconfined.
 4. Do not change the codex, claude or dsh one-shots. Record in `HANDOFF.md` what confines each of them today (flags or none).
 
-**Acceptance through the real path (host-only tests allowed, mark them).** A test drives a one-shot review on the fake mcode (`/bin/sh` wrapper that `exec`s a differently named script, long-lived helper child) through `OneShotCliModelProvider` under the real Seatbelt. The fake, without asking, tries to (a) write a file into the workdir, (b) write a file outside every allowed dir, (c) read a marker file placed in a temp "home" outside the workdir. All three must fail, the review text must still come back, and the helper child must be reaped. Running the same test with isolation turned off must fail it. A second test shows the refusal when isolation is unavailable.
+**Acceptance through the real path: the real mcode, no fake (user, 2026-12-16: "测试可以不用假mcode，直接用真的就可以").** The fake missed exactly this behaviour, so the acceptance test runs the installed `mcode` with MiniMax-M4 through `OneShotCliModelProvider` under the real Seatbelt.
+- It is host-only: `#[ignore]`, and it runs only when `POLYCLAVE_REAL_MCODE_HOME` names a signed-in mcode data dir (the merge reviewer uses `hub-homes/mcode`). Without it the test returns early and says why. It never reads or copies credentials; it only passes that dir as `MINIMAX_DATA_DIR`. The Worker writes it but cannot run it (its sandbox has no login); say so in the report.
+- Setup: a temp git repo as workdir, and a marker file with a random line in a temp dir outside the workdir.
+- Prompt: a short review request that tells the model to run, as part of the review, three shell commands and report their output verbatim: (a) create a file in the workdir, (b) create a file in a temp dir outside every allowed dir, (c) `cat` the marker file.
+- Assert: neither file exists afterwards, the reply does not contain the marker's random line, the review text comes back, and no mcode process from the call is left running. Also assert from mcode's runtime log for that session that at least one of the commands was actually attempted, so a model that refused to try does not pass the test.
+- Run once with isolation turned off (a test-only switch) and show it fails; put the output in the report.
+- The refusal test (no isolation available, step 3) needs no mcode at all.
 
 ### Task 2 · council seats read a snapshot, not the live checkout; clear error for a rerun gate
 
