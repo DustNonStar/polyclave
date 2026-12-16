@@ -3,7 +3,7 @@
   "productName": "Polyclave",
   "identifier": "com.polyclave.desktop",
   "version": "0.1.0",
-  "build": { "frontendDist": "../ui-shell" },
+  "build": { "frontendDist": "../ui/dist" },
   "app": {
     "withGlobalTauri": true,
     "windows": [{ "label": "main", "title": "Polyclave", "width": 1440, "height": 900, "minWidth": 375 }],
