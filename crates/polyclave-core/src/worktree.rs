@@ -60,151 +60,250 @@ pub fn existing_ancestor(path: &Path) -> &Path {
     path
 }
 
-pub(crate) fn rename_dir_for_sweep(
-    parent: &Path,
-    name: &str,
-    timestamp: u64,
-) -> std::io::Result<bool> {
-    use std::{fs, io};
-    let path = parent.join(name);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+pub(crate) fn prepare_shared_cache(state: &Path, cache: &Path, repo: &Path, target: &Path) {
+    let cargo = shared_cargo_target_root(cache);
+    for path in [cache, &cargo] {
+        if !path.exists() && create_private_dir(path).is_err() {
+            return;
+        }
+        if directory_id(path).is_err() {
+            return;
+        }
+    }
+    if !target.exists() {
+        // An incomplete registration leaves an unowned, unsweepable cache.
+        let _ = create_build_cache(state, repo, target, &[]);
+    }
+}
+
+/// Ownership receipts live outside Worker-writable roots. A cache name, ignored
+/// file, old timestamp or a previous public sweep prefix grants no authority.
+/// Only exact host-created entries are disposable; a producer that cannot
+/// attest all its outputs leaves the directory for explicit recovery instead.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CacheOwner {
+    owner: PathBuf,
+    owner_id: String,
+    path: PathBuf,
+    directory_id: String,
+    files: std::collections::BTreeMap<String, (u64, String)>,
+}
+
+fn directory_id(path: &Path) -> std::io::Result<String> {
+    let m = std::fs::symlink_metadata(path)?;
+    if !m.is_dir() || m.is_symlink() || !polyclave_os::is_owned_by_current_user(&m) {
+        return Err(std::io::Error::other("cache identity unavailable"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!("{}:{}:{:?}", m.dev(), m.ino(), m.created().ok()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions, like directory symlinks, are not owned cache roots.
+        if m.file_attributes() & 0x400 != 0 || m.creation_time() == 0 {
+            return Err(std::io::Error::other("cache identity unavailable"));
+        }
+        Ok(m.creation_time().to_string())
+    }
+}
+
+fn cache_record(state: &Path, path: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing cache parent"))?;
+    let leaf = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("missing cache name"))?;
+    let path = canonical_real_path(parent)?.join(leaf);
+    let hash = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    let registry = state.join("cache-owners");
+    directory_id(&registry)?;
+    Ok((path, registry.join(format!("{hash:x}.json"))))
+}
+
+fn cache_leaf(name: &str) -> bool {
+    Path::new(name).file_name() == Some(OsStr::new(name)) && !name.contains(['/', '\\', ':'])
+}
+
+/// Create, never adopt, a private cache and record exactly what the host
+/// created. Project-generated target/dist/node_modules are not registered.
+pub fn create_build_cache(
+    state: &Path,
+    owner: &Path,
+    path: &Path,
+    files: &[(&str, &[u8])],
+) -> std::io::Result<()> {
+    use polyclave_os::write_private_file;
+    match create_private_dir(&state.join("cache-owners")) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
         Err(e) => return Err(e),
+    }
+    let (path, record) = cache_record(state, path)?;
+    let owner = canonical_real_path(owner)?;
+    let owner_id = directory_id(&owner)?;
+    if record.try_exists()? || files.iter().any(|(name, _)| !cache_leaf(name)) {
+        return Err(std::io::Error::other(
+            "cache ownership already reserved or invalid",
+        ));
+    }
+    create_private_dir(&path)?;
+    let mut proof = CacheOwner {
+        owner,
+        owner_id,
+        directory_id: directory_id(&path)?,
+        path,
+        files: Default::default(),
     };
-    if meta.file_type().is_symlink() {
-        remove_entry(&path, &meta)?;
-    } else {
-        let dest = parent.join(format!(".polyclave-swept-{name}-{timestamp}"));
-        if fs::symlink_metadata(&dest).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "sweep destination exists",
-            ));
-        }
-        fs::rename(&path, &dest)?;
+    for (name, bytes) in files {
+        write_private_file(&proof.path.join(name), bytes)?;
+        proof.files.insert(
+            (*name).to_owned(),
+            (bytes.len() as u64, format!("{:x}", Sha256::digest(bytes))),
+        );
     }
-    Ok(true)
+    write_private_file(&record, &serde_json::to_vec(&proof)?)
 }
 
-pub(crate) fn rename_build_caches(root: &Path, timestamp: u64) -> std::io::Result<bool> {
-    if !std::fs::symlink_metadata(root)?.file_type().is_dir() {
-        return Err(std::io::Error::other("worktree is not a directory"));
-    }
-    let mut changed = false;
-    for name in ["target", "node_modules", "dist"] {
-        if rename_dir_for_sweep(root, name, timestamp)? {
-            changed = true;
+impl CacheOwner {
+    fn matches(&self, root: &Path) -> std::io::Result<bool> {
+        use std::fs;
+        if directory_id(root)? != self.directory_id {
+            return Ok(false);
         }
-    }
-    Ok(changed)
-}
-
-fn remove_entry(path: &Path, meta: &std::fs::Metadata) -> std::io::Result<()> {
-    if meta.file_type().is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        // `is_symlink_dir` is an extension on Windows only; the trait has to be in scope
-        // inside the branch that uses it.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::FileTypeExt;
-            if meta.file_type().is_symlink_dir() {
-                return std::fs::remove_dir(path);
+        let mut entries = 0;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((len, digest)) = name
+                .to_str()
+                .filter(|name| cache_leaf(name))
+                .and_then(|name| self.files.get(name))
+            else {
+                return Ok(false);
+            };
+            let meta = fs::symlink_metadata(entry.path())?;
+            if !meta.is_file()
+                || meta.len() != *len
+                || format!("{:x}", Sha256::digest(fs::read(entry.path())?)) != *digest
+            {
+                return Ok(false);
             }
+            entries += 1;
         }
-        std::fs::remove_file(path)
+        Ok(entries == self.files.len())
     }
 }
 
-fn cache_bytes(path: &Path) -> std::io::Result<u64> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_dir() {
-        let mut total = 0u64;
-        for entry in std::fs::read_dir(path)? {
-            total = total.saturating_add(cache_bytes(&entry?.path())?);
-        }
-        Ok(total)
-    } else if meta.file_type().is_file() {
-        Ok(meta.len())
-    } else {
-        Ok(0)
-    }
+pub(crate) struct SweptCache {
+    record: PathBuf,
+    proof: CacheOwner,
 }
 
-pub(crate) fn remove_swept_caches(root: &Path) -> std::io::Result<(u64, bool)> {
-    let mut bytes = 0u64;
-    let mut removed = false;
-    for entry in std::fs::read_dir(root)? {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".polyclave-swept-")
+impl SweptCache {
+    /// Claim under the scheduling gate. The same private receipt locates an
+    /// interrupted quarantine after restart; never scan by a public prefix.
+    pub(crate) fn claim(state: &Path, owner: &Path, path: &Path) -> Option<Self> {
+        use std::fs;
+        let (path, record) = cache_record(state, path).ok()?;
+        if !fs::symlink_metadata(&record).ok()?.is_file() {
+            return None;
+        }
+        let proof: CacheOwner = serde_json::from_slice(&fs::read(&record).ok()?).ok()?;
+        if proof.path != path
+            || proof.owner != canonical_real_path(owner).ok()?
+            || proof.owner_id != directory_id(&proof.owner).ok()?
         {
-            continue;
+            return None;
         }
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)?;
-        let size = cache_bytes(&path)?;
-        remove_entry(&path, &meta)?;
-        bytes = bytes.saturating_add(size);
-        removed = true;
+        let quarantine = record.with_extension("quarantine");
+        if !quarantine.try_exists().ok()? {
+            if !proof.matches(&path).ok()? {
+                return None;
+            }
+            fs::rename(&path, &quarantine).ok()?;
+        }
+        Some(Self { record, proof })
     }
-    Ok((bytes, removed))
-}
 
-#[cfg(test)]
-fn sweep_worktree_caches(
-    root: &Path,
-    _immediate: bool,
-    now: std::time::SystemTime,
-) -> std::io::Result<u64> {
-    let timestamp = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    rename_build_caches(root, timestamp)?;
-    Ok(remove_swept_caches(root)?.0)
+    /// No recursive deletion. Unknown entries or a changed directory, even
+    /// after the rename, prevent cleanup rather than being treated as cache.
+    pub(crate) fn remove(self) -> std::io::Result<u64> {
+        use std::fs;
+        let quarantine = self.record.with_extension("quarantine");
+        if !self.proof.matches(&quarantine)? {
+            return Err(std::io::Error::other("cache ownership changed"));
+        }
+        let mut bytes = 0;
+        for (leaf, (len, _)) in &self.proof.files {
+            fs::remove_file(quarantine.join(leaf))?;
+            bytes += *len;
+        }
+        fs::remove_dir(quarantine)?;
+        fs::remove_file(self.record)?;
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
 mod cache_sweep_tests {
     use super::*;
-    use std::{
-        fs,
-        time::{Duration, SystemTime},
-    };
+    use std::fs;
 
     #[test]
     fn idle_worktree_removes_only_root_build_caches() {
         let dir = tempfile::tempdir().unwrap();
-        for name in ["target", "node_modules", "dist", "fixtures/dist"] {
-            fs::create_dir_all(dir.path().join(name)).unwrap();
-            fs::write(dir.path().join(name).join("data"), b"data").unwrap();
-        }
-        fs::write(dir.path().join("source"), b"source").unwrap();
-        let future = SystemTime::now() + Duration::from_secs(7 * 3600);
-        assert_eq!(
-            sweep_worktree_caches(dir.path(), false, future).unwrap(),
-            12
-        );
+        let root = dir.path().join("work");
+        fs::create_dir_all(root.join("fixtures/dist")).unwrap();
+        fs::write(root.join("fixtures/dist/data"), b"data").unwrap();
+        fs::write(root.join("source"), b"source").unwrap();
+        let mut bytes = 0;
         for name in ["target", "node_modules", "dist"] {
-            assert!(!dir.path().join(name).exists());
+            let path = root.join(name);
+            create_build_cache(dir.path(), &root, &path, &[("data", b"data")]).unwrap();
+            bytes += SweptCache::claim(dir.path(), &root, &path)
+                .unwrap()
+                .remove()
+                .unwrap();
+            assert!(!path.exists());
         }
-        assert!(dir.path().join("fixtures/dist/data").exists());
-        assert!(dir.path().join("source").exists());
+        assert_eq!(bytes, 12);
+        assert!(root.join("fixtures/dist/data").exists());
+        assert!(root.join("source").exists());
     }
 
     #[test]
     fn renamed_and_leftover_caches_are_removed() {
         let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("target")).unwrap();
-        fs::write(dir.path().join("target/data"), b"new").unwrap();
-        fs::create_dir(dir.path().join(".polyclave-swept-dist-1")).unwrap();
-        fs::write(dir.path().join(".polyclave-swept-dist-1/data"), b"old").unwrap();
-        rename_build_caches(dir.path(), 2).unwrap();
-        assert!(!dir.path().join("target").exists());
-        assert!(dir.path().join(".polyclave-swept-target-2").exists());
-        assert_eq!(remove_swept_caches(dir.path()).unwrap(), (6, true));
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let root = dir.path().join("work");
+        fs::create_dir_all(root.join(".polyclave-swept-dist-1")).unwrap();
+        fs::write(root.join(".polyclave-swept-dist-1/data"), b"user").unwrap();
+        let mut bytes = 0;
+        for (name, data) in [("dist", b"old"), ("target", b"new")] {
+            let path = root.join(name);
+            create_build_cache(dir.path(), &root, &path, &[("data", data)]).unwrap();
+            drop(SweptCache::claim(dir.path(), &root, &path).unwrap());
+            assert!(!path.exists());
+            // Reconstruct ownership exclusively from durable evidence.
+            bytes += SweptCache::claim(dir.path(), &root, &path)
+                .unwrap()
+                .remove()
+                .unwrap();
+        }
+        assert_eq!(bytes, 6);
+        assert_eq!(
+            fs::read(root.join(".polyclave-swept-dist-1/data")).unwrap(),
+            b"user"
+        );
+        assert_eq!(
+            fs::read_dir(dir.path().join("cache-owners"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[cfg(unix)]
@@ -214,15 +313,38 @@ mod cache_sweep_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("worktree");
         let external = dir.path().join("external");
-        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&external).unwrap();
         fs::write(external.join("keep"), b"safe").unwrap();
+        create_build_cache(dir.path(), &root, &root.join("target"), &[]).unwrap();
         symlink(&external, root.join("target/link")).unwrap();
         symlink(&external, root.join("node_modules")).unwrap();
-        sweep_worktree_caches(&root, true, SystemTime::now()).unwrap();
+        for name in ["target", "node_modules"] {
+            assert!(SweptCache::claim(dir.path(), &root, &root.join(name)).is_none());
+        }
         assert_eq!(fs::read(external.join("keep")).unwrap(), b"safe");
-        assert!(!root.join("target").exists());
-        assert!(fs::symlink_metadata(root.join("node_modules")).is_err());
+        assert!(root.join("target/link").is_symlink());
+        assert!(root.join("node_modules").is_symlink());
+    }
+
+    #[test]
+    fn replacement_wrong_owner_and_unknown_content_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r1-a1");
+        let other = dir.path().join("r2-a1");
+        let path = root.join("target");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        create_build_cache(dir.path(), &root, &path, &[("data", b"old")]).unwrap();
+        assert!(SweptCache::claim(dir.path(), &other, &path).is_none());
+        fs::write(path.join("data"), b"new").unwrap();
+        assert!(SweptCache::claim(dir.path(), &root, &path).is_none());
+        fs::rename(&path, root.join("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("data"), b"old").unwrap();
+        assert!(SweptCache::claim(dir.path(), &root, &path).is_none());
+        assert_eq!(fs::read(path.join("data")).unwrap(), b"old");
+        assert_eq!(fs::read(root.join("original/data")).unwrap(), b"new");
     }
 }
 

@@ -1009,6 +1009,16 @@ fn cleanup_after_merge_observation(
         project_checked_out: &project_checked_out,
         project_polyclave_refs: &project_polyclave_refs,
     };
+    if !owns_repository(&primary_run, &repo_cwd) {
+        keep_single_run(
+            &ctx,
+            &primary_run,
+            "repository ownership unconfirmed",
+            &mut report,
+        );
+        record_merge_report(store, &gate.id, &repo_str, &report);
+        return report;
+    }
     match gate.kind {
         PrGateKind::PerRun => {
             if let Some(reason) = keep_reason {
@@ -1039,6 +1049,9 @@ fn cleanup_after_merge_observation(
                 .filter(|saved| saved == gate)
                 .and_then(|saved| Landing::for_job(&git, &repo_cwd, &saved));
             for run in &ticket_runs {
+                if !owns_repository(run, &repo_cwd) {
+                    continue;
+                }
                 if let Some(target) = &target {
                     cleanup_ticket_run_after_job_merge(&ctx, run, target, &mut report);
                 } else {
@@ -1073,6 +1086,13 @@ struct CleanupContext<'a> {
     reason: &'a str,
     project_checked_out: &'a HashSet<String>,
     project_polyclave_refs: &'a BTreeMap<String, String>,
+}
+
+fn owns_repository(run: &RunCleanupInfo, repo: &Path) -> bool {
+    let mirror = Path::new(&run.mirror_remote);
+    canonical_real_path(Path::new(&run.repo_cwd)).is_ok_and(|path| path == repo)
+        && (mirror.as_os_str().is_empty()
+            || canonical_real_path(mirror).is_ok_and(|path| path == mirror))
 }
 
 fn keep_single_run(
@@ -1531,8 +1551,11 @@ pub fn run_one_time_cleanup_for_project(
             return None;
         }
     };
-    let mut runs_map: HashMap<String, RunCleanupInfo> =
-        runs_list.into_iter().map(|r| (r.id.clone(), r)).collect();
+    let runs_map: HashMap<String, RunCleanupInfo> = runs_list
+        .into_iter()
+        .filter(|run| owns_repository(run, &repo_real))
+        .map(|r| (r.id.clone(), r))
+        .collect();
 
     if let Some(mut existing) = existing_report {
         // C1 already ran for this project: do NOT re-run polyclave/* cleanup.
@@ -1548,7 +1571,7 @@ pub fn run_one_time_cleanup_for_project(
             &repo_real,
             &checked_out,
             &polyclave_refs,
-            &mut runs_map,
+            &runs_map,
             Some(&existing),
             &mut backfill,
         );
@@ -1600,33 +1623,8 @@ pub fn run_one_time_cleanup_for_project(
             });
             continue;
         };
-        let run_opt = match runs_map.get(run_id) {
-            Some(r) => Some(r.clone()),
-            None => match store.run_cleanup_info(run_id) {
-                Ok(Some(r)) => {
-                    runs_map.insert(run_id.to_owned(), r.clone());
-                    Some(r)
-                }
-                Ok(None) => None,
-                Err(err) => {
-                    report.errors.push(CleanupErrorEntry {
-                        repo_kind: "project".to_owned(),
-                        run_id: Some(run_id.to_owned()),
-                        ref_name: Some(ref_name.clone()),
-                        detail: format!("failed to query run: {err}"),
-                    });
-                    report.kept.push(KeptRefEntry {
-                        repo_kind: "project".to_owned(),
-                        run_id: Some(run_id.to_owned()),
-                        ref_name: ref_name.clone(),
-                        tip_sha: Some(tip_sha.clone()),
-                        reason: "run lookup failed".to_owned(),
-                    });
-                    continue;
-                }
-            },
-        };
-        let Some(run) = run_opt else {
+        // The globally unique ID is not ownership proof for this repository.
+        let Some(run) = runs_map.get(run_id).cloned() else {
             report.kept.push(KeptRefEntry {
                 repo_kind: "project".to_owned(),
                 run_id: Some(run_id.to_owned()),
@@ -1712,7 +1710,7 @@ pub fn run_one_time_cleanup_for_project(
         &repo_real,
         &checked_out,
         &polyclave_refs,
-        &mut runs_map,
+        &runs_map,
         None,
         &mut report,
     );
@@ -1744,7 +1742,7 @@ fn prune_absent_run_mirror_bases(
     repo_real: &Path,
     project_checked_out: &HashSet<String>,
     polyclave_refs: &BTreeMap<String, String>,
-    runs_map: &mut HashMap<String, RunCleanupInfo>,
+    runs_map: &HashMap<String, RunCleanupInfo>,
     backfill: Option<&BranchCleanupReport>,
     report: &mut BranchCleanupReport,
 ) {
@@ -1816,46 +1814,26 @@ fn prune_absent_run_mirror_bases(
                 // Already handled by the polyclave_refs loop in a fresh one-time run.
                 continue;
             }
-            let run = match runs_map.get(run_id).cloned() {
-                Some(r) => r,
-                None => match store.run_cleanup_info(run_id) {
-                    Ok(Some(r)) => {
-                        let run_repo = canonical_real_path(Path::new(&r.repo_cwd))
-                            .unwrap_or_else(|_| PathBuf::from(&r.repo_cwd));
-                        if run_repo != repo_real {
-                            continue;
-                        }
-                        runs_map.insert(run_id.to_owned(), r.clone());
-                        r
-                    }
-                    Ok(None) => {
-                        report.kept.push(KeptRefEntry {
-                            repo_kind: "mirror".to_owned(),
-                            run_id: Some(run_id.to_owned()),
-                            ref_name: base_ref,
-                            tip_sha: Some(tip_sha),
-                            reason: "unknown run id".to_owned(),
-                        });
-                        continue;
-                    }
-                    Err(err) => {
-                        report.errors.push(CleanupErrorEntry {
-                            repo_kind: "mirror".to_owned(),
-                            run_id: Some(run_id.to_owned()),
-                            ref_name: Some(base_ref.clone()),
-                            detail: format!("failed to query run: {err}"),
-                        });
-                        report.kept.push(KeptRefEntry {
-                            repo_kind: "mirror".to_owned(),
-                            run_id: Some(run_id.to_owned()),
-                            ref_name: base_ref,
-                            tip_sha: Some(tip_sha),
-                            reason: "run lookup failed".to_owned(),
-                        });
-                        continue;
-                    }
-                },
+            let Some(run) = runs_map.get(run_id) else {
+                report.kept.push(KeptRefEntry {
+                    repo_kind: "mirror".into(),
+                    run_id: Some(run_id.to_owned()),
+                    ref_name: base_ref,
+                    tip_sha: Some(tip_sha),
+                    reason: "unknown run id".to_owned(),
+                });
+                continue;
             };
+            if Path::new(&run.mirror_remote) != mirror {
+                report.kept.push(KeptRefEntry {
+                    repo_kind: "mirror".into(),
+                    run_id: Some(run_id.to_owned()),
+                    ref_name: base_ref,
+                    tip_sha: Some(tip_sha),
+                    reason: "mirror ownership unconfirmed".to_owned(),
+                });
+                continue;
+            }
             if project_checked_out.contains(&poly_ref) || mirror_checked_out.contains(&base_ref) {
                 report.kept.push(KeptRefEntry {
                     repo_kind: "mirror".to_owned(),
@@ -1903,7 +1881,7 @@ fn prune_absent_run_mirror_bases(
                 continue;
             }
             let proof = (|| {
-                let target = Landing::for_startup(store, git, repo_real, &run)
+                let target = Landing::for_startup(store, git, repo_real, run)
                     .ok_or_else(|| "delivery target unconfirmed".to_owned())?;
                 if let Some(old) = backfill {
                     // Legacy absence alone is not proof. Require the matching
@@ -1917,7 +1895,7 @@ fn prune_absent_run_mirror_bases(
                         return Err("legacy delivery evidence missing".to_owned());
                     }
                 }
-                local_mirror_preflight(git, repo_real, &mirror, &run, &target)?;
+                local_mirror_preflight(git, repo_real, &mirror, run, &target)?;
                 target.check(git, repo_real)
             })();
             if let Err(reason) = proof {
@@ -4718,5 +4696,33 @@ mod tests {
             "{report:?}"
         );
         assert!(!ref_exists(&mirror, "refs/heads/agent/rjob/a1"));
+    }
+    #[test]
+    fn startup_cleanup_never_borrows_another_projects_same_named_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, mirror, base) = init_scratch_repo(&root, "owner");
+        let (other, _, _) = init_scratch_repo(&root, "other");
+        git(&other, &["fetch", repo.to_str().unwrap(), &base]);
+        git(&other, &["update-ref", "refs/heads/main", &base]);
+        git(&other, &["branch", "polyclave/same", &base]);
+        git(&mirror, &["branch", "agent/same/a1", &base]);
+        git(&mirror, &["update-ref", "refs/bases/same", &base]);
+        let store = Store::open(root.join("ledger")).unwrap();
+        seed_run(
+            &store,
+            "t",
+            "same",
+            &repo,
+            &mirror,
+            &base,
+            Some(&base),
+            "done",
+        );
+        let report = run_one_time_cleanup_for_project(&store, &other).unwrap();
+        assert!(report.deleted.is_empty(), "{report:?}");
+        assert!(ref_exists(&other, "refs/heads/polyclave/same"));
+        assert!(ref_exists(&mirror, "refs/heads/agent/same/a1"));
+        assert!(ref_exists(&mirror, "refs/bases/same"));
     }
 }
