@@ -458,6 +458,9 @@ fn credential_entries(vendor: Vendor) -> &'static [&'static str] {
             "credentials.json",
             "oauth_creds.json",
             "antigravity-cli/antigravity-oauth-token",
+            // The unified login (seen with agy 1.5.32) needs its marker and token.
+            "antigravity-unified-session",
+            "antigravity-cli/antigravity-oauth-token-unified",
         ],
         Vendor::Dsh => &[".credentials.yaml", "auth.json", "credentials.json"],
         Vendor::Mcode => &[],

@@ -3160,6 +3160,97 @@ for path in spec['deny']:
 
 #[cfg(target_os = "macos")]
 #[test]
+fn agy_reads_its_unified_login_and_other_vendors_do_not() {
+    use polyclave_adapters::{MacosSeatbeltIsolation, WorkerIsolation};
+    use polyclave_proto::Vendor;
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("worktrees").join("r13-a1");
+    let stage = root.join("staging").join("r13-a1.git");
+    let scratch = state.join("tmp/turn-1");
+    let fake_home = root.join("fake-home");
+    for d in [&state, &work, &stage, &scratch, &fake_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    // agy's unified login needs this marker and token besides the old token.
+    let unified = [
+        fake_home.join(".gemini/antigravity-unified-session"),
+        fake_home.join(".gemini/antigravity-cli/antigravity-oauth-token-unified"),
+    ];
+    let history = fake_home.join(".gemini/antigravity-cli/conversation_summaries.db");
+    for file in unified.iter().chain([&history]) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, b"fixture-data").unwrap();
+    }
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .unwrap()
+        .with_home_dir(fake_home.clone())
+        .with_dsh_home(fake_home.join(".dsh"));
+    let check_py = "\
+import errno, json, sys
+spec = json.loads(sys.argv[1])
+for path in spec['allow']:
+    with open(path, 'rb') as f:
+        assert f.read() == b'fixture-data', path
+for path in spec['deny']:
+    try:
+        open(path, 'rb').read()
+        raise SystemExit(f'sandbox unexpectedly allowed reading {path}')
+    except PermissionError as e:
+        assert e.errno == errno.EPERM, path
+";
+    let paths = |list: &[&PathBuf]| {
+        list.iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    for (vendor, allow, deny) in [
+        (
+            Vendor::Agy,
+            paths(&[&unified[0], &unified[1]]),
+            paths(&[&history]),
+        ),
+        (
+            Vendor::Codex,
+            vec![],
+            paths(&[&unified[0], &unified[1], &history]),
+        ),
+    ] {
+        let (exe, args) = iso
+            .verified_worker_command_for(
+                vendor,
+                Path::new("/usr/bin/python3"),
+                &[],
+                &[work.clone(), stage.clone(), scratch.clone()],
+                None,
+                "http://127.0.0.1:4310/mcp",
+            )
+            .unwrap();
+        let spec = serde_json::json!({ "allow": allow, "deny": deny }).to_string();
+        let out = Command::new(&exe)
+            .args([
+                "-p",
+                args[1].to_str().unwrap(),
+                "/usr/bin/python3",
+                "-c",
+                check_py,
+                &spec,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{vendor:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn seatbelt_profiles_derive_vendor_credential_denials_from_one_table() {
     use polyclave_adapters::{MacosSeatbeltIsolation, WorkerIsolation};
     use polyclave_proto::Vendor;
