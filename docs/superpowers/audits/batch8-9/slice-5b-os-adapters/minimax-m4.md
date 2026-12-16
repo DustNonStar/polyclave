@@ -91,7 +91,7 @@
 
 - **Trigger & Intervention Evidence**:
   - The Windows `os error 32` class has fired at least twice in recorded history: once at 8.4a (`HANDOFF.md:1429`, fixed at the `daemon.log` call site only) and again at `b33f4cd` on the identical code tree (fact pack §1). The primitive itself was never changed, which is why the second occurrence was possible.
-  - `desktop_idle_secs` has been dead across at least two recorded cleanups (`docs/handoff-2026-11.md:1917`, `docs/superpowers/reviews/2026-11-30-p0-batch2/task5-claude-sonnet-5-5.md:17`) and is still exported.
+  - `desktop_idle_secs` has been dead across at least two recorded cleanups (`docs/handoff/phase1-batch7-2026-11-25_12-02.md:1917`, `docs/superpowers/reviews/2026-11-30-p0-batch2/task5-claude-sonnet-5-5.md:17`) and is still exported.
   - The 25 ms `recv_timeout` poll in `Session::call_with` (`acp.rs:1123-1153`) wakes ~40×/s for the whole duration of an agy turn; it is cheap but it is the only busy-poll in the supervision path.
 
 ## Findings
@@ -178,7 +178,7 @@
 ### F12 [Cut] [static-inference] [known] `desktop_idle_secs` has had no production caller since the CUA removal
 
 - **Location**: `crates/polyclave-os/src/unix.rs:1261-1289`, `windows.rs:1272-1296`, re-export `lib.rs:31`, inline test `unix.rs:1291-1301`.
-- **Problem / Drift / Redundancy**: a repo-wide search finds the symbol only at its definitions, its re-export and its own test. Two earlier records already noted it (`docs/handoff-2026-11.md:1917`, `docs/superpowers/reviews/2026-11-30-p0-batch2/task5-claude-sonnet-5-5.md:17`); it survives because `pub` suppresses the dead-code warning. The macOS implementation also spawns `/usr/sbin/ioreg` on every call, which is exactly the kind of side-effecting helper that should not linger unreferenced.
+- **Problem / Drift / Redundancy**: a repo-wide search finds the symbol only at its definitions, its re-export and its own test. Two earlier records already noted it (`docs/handoff/phase1-batch7-2026-11-25_12-02.md:1917`, `docs/superpowers/reviews/2026-11-30-p0-batch2/task5-claude-sonnet-5-5.md:17`); it survives because `pub` suppresses the dead-code warning. The macOS implementation also spawns `/usr/sbin/ioreg` on every call, which is exactly the kind of side-effecting helper that should not linger unreferenced.
 - **Action & Blast Radius**: delete ≈60 LOC across three files plus the inline test. Reachability: none. Blast radius: none (no caller in any crate, app or bin).
 
 ### F13 [Cut] [static-inference] [novel] Test-only public wrappers and over-wide visibility

@@ -20,7 +20,8 @@ Several agents build this project. The user relays messages between them by hand
 | `NEXT.md` | reviewer (saved by the implementer) | the one job to do now |
 | `docs/superpowers/plans/*.md` | reviewer (saved by the implementer) | work lists: items, commit messages, tests |
 | `docs/superpowers/specs/*.md` | reviewer, from user decisions | the design. Direction changes need the user. |
-| `HANDOFF.md` | implementer, append only | progress lines, implementer reports, and the reviewer's verdicts (newest at the end) |
+| `HANDOFF.md` | implementer, append only; the merge reviewer rotates it | an archive index, the current state, and the current and last merged jobs in full: progress lines, implementer reports and the reviewer's verdicts (newest at the end) |
+| `docs/handoff/<phase>-<dates>.md` | merge reviewer | older HANDOFF sections, moved verbatim, one file per phase (user, 2026-12-16) |
 | `PLAN-ISSUES.md` | implementer; resolved by the reviewer or the user | conflicts and questions |
 | `DESIGN.md` | implementer, in the same commit as the UI change | the page's design system |
 | `handcheck/<job>/` | implementer | hand-check screenshots and measurements, committed with the report |
@@ -32,7 +33,7 @@ Several agents build this project. The user relays messages between them by hand
 1. The lead writes the job (work list and `NEXT.md` if useful) and has it done on a new branch `lead/<job>` from the latest `main`, one commit per item, with the commit messages from the work list. The lead never pushes to `main`, never force-pushes, and never edits another agent's branch. To rebuild a branch on a newer `main`, port the diff (cherry-pick); never copy whole files.
 2. For v5, native macOS and Windows Rust CI checks format, Clippy with warnings denied, workspace tests, and generated protocol check; a separate Ubuntu workflow runs the privacy scan on every push. The merge rule is: the branch head is green, or every commit after the last green commit touches only ignored paths, and the privacy scan passes on every push. For a project without GitHub, the host-run checks take the place of CI. Fix red checks on the same branch before reporting success.
 3. The lead appends its report to `HANDOFF.md` on the branch (the report format below; "Hand check" says what the merge reviewer must look at in the browser, item by item), switches the shared checkout back to `main`, and posts the ready line.
-4. The merge reviewer reads the diff, checks CI, runs the page in a browser at 1440 and 375 px for every UI item, and either merges into `main` (fast-forward or rebase, keeping the lead's commits) and appends a short verdict to `HANDOFF.md`, or reports what must change, which the lead fixes on the same branch.
+4. The merge reviewer reads the diff, checks CI, runs the page in a browser at 1440 and 375 px for every UI item, and either merges into `main` (fast-forward or rebase, keeping the lead's commits) and appends a short verdict to `HANDOFF.md`, or reports what must change, which the lead fixes on the same branch. On each merge the merge reviewer also rotates `HANDOFF.md`: job sections older than the last merged job move verbatim into `docs/handoff/<phase>-<dates>.md` (one file per phase, named by phase, then dates), and the archive index and current-state block at the top of `HANDOFF.md` are updated. Nothing else in a moved section changes.
 5. **Branches are deleted once the merge is confirmed** (user, 2026-12-07): the job branch on the remote and locally, superseded branches of the same job, and the Run result branches (`polyclave/<runId>`) whose work is in `main`.
 6. The rules below for tests, dependencies, privacy and conflicts apply to the lead exactly as to any implementer. The lead never claims a visual result it has not seen.
 
@@ -69,7 +70,7 @@ Several agents build this project. The user relays messages between them by hand
 
 1. **Before you start, read:**
    - `NEXT.md` and the work list it names;
-   - the end of `HANDOFF.md`, which holds the latest verdict;
+   - the top of `HANDOFF.md` (current state and archive index) and its end, which holds the latest verdict; older reports are in `docs/handoff/`;
    - any open item in `PLAN-ISSUES.md`.
 
    For v5, apply the Rust spec, current work list and recorded owner decisions. Preserve R1 and R3 through the authoritative mirror. v5 replaces whole-session freeze with Attempt isolation. The legacy Node archive was removed in `01c8645` (recoverable from `01c8645^`); all active runtime and test gates are Rust + Tauri v2.

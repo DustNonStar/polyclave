@@ -78,7 +78,7 @@
 | `api_provider.rs` | 447 / 829 | 3 | 6 (`Profile`, `Credential`, `Transport`, `Http`, `Protocol`, `Limit`) | 0 | 5 | no — fake axum server only |
 | `evolution.rs` | 417 / 660 | 8 | 4 (`Policy`, `Store`, `Transport`, `Http`) | 1 env (`POLYCLAVE_COMMUNITY_API_BASE`) | 6 | unknown — settings UI is wired, no real submission recorded |
 | `repo_tools.rs` | 390 / 703 | 8 | 4 (`Policy`, `Limit`, `Refused`, `Store`) | 0 | 3 | yes — `get_run`/`get_run_diff` in the lead + review loop |
-| `usage.rs` | 282 / 423 | 1 | 0 (fail-soft everywhere) | 0 | 8 | partial — `agy usage --json` probed (`docs/handoff-2026-11.md:2575`); claude/codex unverified (F11) |
+| `usage.rs` | 282 / 423 | 1 | 0 (fail-soft everywhere) | 0 | 8 | partial — `agy usage --json` probed (`docs/handoff/phase1-batch7-2026-11-25_12-02.md:2575`); claude/codex unverified (F11) |
 | `local_git.rs` | 268 / 393 | 2 | 0 (`String` errors, mapped to `Refused`) | 0 (env scrubbed, not read) | 2 | yes — lead branch reads (8.2/8.3) |
 | `notify.rs` | 244 / 475 | 5 | 4 (`Policy`, `Transport`, `Http`, `Store`) | 0 | 5 | no — loopback fake only |
 | `provider.rs` | 220 / 333 | 5 | 1 (`Protocol`) | 0 | 3 | yes |
@@ -155,7 +155,7 @@
 
 ### F11 [P2] [needs-host-verification] [novel] `claude`/`codex` are probed with a `usage --json` subcommand this repo never verified
 - **Location**: `crates/polyclave-hub/src/usage.rs:188-219` (`probe_cli`), called for `"agy"`, `"codex"`, `"claude"` at `:150-166`.
-- **Problem / Drift / Redundancy**: the repo's own record (`docs/handoff-2026-11.md:2575,2606`) documents only `agy usage --json` as probed (shape `command.data.groups[].buckets`, which `parse_quotas`' recursive visitor does handle); `claude` and `codex` are listed as "probe" — i.e. work to be done. `probe_cli` treats a non-zero exit as "no data", so if those subcommands do not exist the code silently spawns two vendor CLIs per cache refresh (60 s TTL, 5 s timeout each, `usage.rs:146-148,213`) forever, and the UI simply shows no numbers. That is a per-minute subprocess cost with no possible output, invisible to tests (all eight tests bypass `probe_cli`).
+- **Problem / Drift / Redundancy**: the repo's own record (`docs/handoff/phase1-batch7-2026-11-25_12-02.md:2575,2606`) documents only `agy usage --json` as probed (shape `command.data.groups[].buckets`, which `parse_quotas`' recursive visitor does handle); `claude` and `codex` are listed as "probe" — i.e. work to be done. `probe_cli` treats a non-zero exit as "no data", so if those subcommands do not exist the code silently spawns two vendor CLIs per cache refresh (60 s TTL, 5 s timeout each, `usage.rs:146-148,213`) forever, and the UI simply shows no numbers. That is a per-minute subprocess cost with no possible output, invisible to tests (all eight tests bypass `probe_cli`).
 - **Action & Blast Radius**: verify on a host; if the subcommands are absent, drop the two calls (~4 LOC) or gate them behind a capability table beside `vendor_capabilities`. No user-visible behaviour change beyond the (currently absent) quota numbers.
 - **Host Verification Command**: `claude usage --json; echo "exit=$?"` and `codex usage --json; echo "exit=$?"` on the host with the real CLIs; a zero exit plus JSON is the only case where keeping the probe is justified.
 

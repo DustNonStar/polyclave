@@ -154,7 +154,7 @@
 | `repo_tools.rs` | 390 / 313 | 10 | 3 (Policy x27) | fixed caps 500 / 100 / 10,000 / 32 KiB | 3 | Indirect; caps never hit on this 446-file repo |
 | `routing.rs` | 18 / 23 | 1 | 0 | none (4 ignored params) | 1 | Stub |
 | `triage.rs` | 219 / 202 | 7 | 3 (Policy x16) | `admission_policies` (no writer) | 4 | Rare (Lead bypasses, routes.rs:363) |
-| `usage.rs` | 282 / 141 | 1 | 0 | 60 s cache; hard-coded `deepseek-api` | 8 | agy probe only (docs/handoff-2026-11.md:2575, 2606) |
+| `usage.rs` | 282 / 141 | 1 | 0 | 60 s cache; hard-coded `deepseek-api` | 8 | agy probe only (docs/handoff/phase1-batch7-2026-11-25_12-02.md:2575, 2606) |
 | **Total** | **4,780 / 3,847** | **65** | **64 `Policy` returns** | **3 env** | **70** | |
 
   - **Policy text:** all 64 `Policy` returns render "requested action is outside the registered scope" (lib.rs:49-50).
@@ -356,7 +356,7 @@
 
 ### F21 [Cut] [needs-host-verification] [novel] Unverified claude/codex usage probes
 - **Location**: `crates/polyclave-hub/src/usage.rs:188-219` (`<cli> usage --json` with the full user env), `:31-106` (heuristic `parse_quotas`), `:220-239` (hard-coded `deepseek-api`)
-- **Problem**: only the agy probe was ever recorded (docs/handoff-2026-11.md:2575, 2606). The claude/codex subcommands are unverified and may fail, or run a positional prompt until the 5-6 s timeout.
+- **Problem**: only the agy probe was ever recorded (docs/handoff/phase1-batch7-2026-11-25_12-02.md:2575, 2606). The claude/codex subcommands are unverified and may fail, or run a positional prompt until the 5-6 s timeout.
 - **Action & Blast Radius**: keep only verified probes (about −40 lines).
 - **Host Verification Command**: `for c in claude codex agy; do perl -e 'alarm 10; exec @ARGV' "$c" usage --json >/dev/null 2>&1; echo "$c exit=$?"; done`. A non-zero exit means that probe is dead.
 
