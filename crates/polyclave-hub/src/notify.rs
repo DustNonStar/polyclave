@@ -79,6 +79,28 @@ pub fn validate_private_endpoint(raw: &str) -> Result<reqwest::Url> {
     Err(Error::Policy)
 }
 
+// A stored ntfy topic is a name, not a URL reference. Reject invalid names
+// rather than normalizing them into a different subscription.
+fn ntfy_target(mut base: reqwest::Url, topic: &str) -> Result<reqwest::Url> {
+    if !(1..=64).contains(&topic.len())
+        || !topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(Error::Policy);
+    }
+    let origin = base.origin(); // HTTP(S) scheme, host and effective port.
+    base.path_segments_mut()
+        .map_err(|_| Error::Policy)?
+        .pop_if_empty()
+        .push(topic);
+    let target = validate_private_endpoint(base.as_str())?;
+    if target.origin() != origin {
+        return Err(Error::Policy);
+    }
+    Ok(target)
+}
+
 pub type NotifyFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
 pub trait PrivateNotifier: Send + Sync {
@@ -122,9 +144,7 @@ impl PrivateNotifier for HttpPrivateNotifier {
                 meta.attention_count,
             );
             let target = match channel.kind {
-                NotificationChannelKind::Ntfy => base
-                    .join(channel.topic.trim_start_matches('/'))
-                    .map_err(|_| Error::Policy)?,
+                NotificationChannelKind::Ntfy => ntfy_target(base, &channel.topic)?,
                 NotificationChannelKind::UnifiedPush => base,
             };
             let resp = self
@@ -359,6 +379,100 @@ mod tests {
         assert_eq!(guard.len(), 2);
         assert_eq!(guard[0].1.entity_id, "r123");
         assert_eq!(guard[1].1.attention_count, 2);
+    }
+
+    #[test]
+    fn ntfy_accepts_only_one_topic_name_and_rechecks_the_private_target() {
+        let prefix = "https://host.tailnet.ts.net:8443/team%20one/ntfy";
+        let base = validate_private_endpoint(prefix).unwrap();
+        let topic = "A".repeat(64);
+        let target = ntfy_target(base.clone(), &topic).unwrap();
+        assert_eq!(target.as_str(), format!("{prefix}/{topic}"));
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "two/topics",
+            "two topics",
+            "topic?",
+            "topic#",
+            &"a".repeat(65),
+        ] {
+            assert!(matches!(
+                ntfy_target(base.clone(), invalid),
+                Err(Error::Policy)
+            ));
+        }
+        let public = reqwest::Url::parse("https://example.org/ntfy").unwrap();
+        assert!(matches!(ntfy_target(public, "ops"), Err(Error::Policy)));
+    }
+
+    #[tokio::test]
+    async fn ntfy_dispatch_keeps_the_prefix_and_skips_only_the_invalid_channel() {
+        use axum::response::{IntoResponse, Redirect};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("notify.sqlite")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(uri.path().to_owned());
+                if uri.path() == "/service/ntfy/redirect" {
+                    Redirect::temporary("/not-followed").into_response()
+                } else {
+                    "ok".into_response()
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (base, topic) in [
+            ("/service/ntfy", "ops_1-A"),
+            ("/service/ntfy/", "alerts"),
+            ("/service/ntfy/", "redirect"),
+            // Stored channels can predate the single-segment check.
+            ("/service/ntfy", "two/topics"),
+        ] {
+            store
+                .upsert_notification_channel(polyclave_store::stage3::NewNotificationChannel {
+                    id: None,
+                    kind: NotificationChannelKind::Ntfy,
+                    label: "Local".into(),
+                    endpoint: format!("http://{addr}{base}"),
+                    topic: topic.into(),
+                    enabled: true,
+                })
+                .unwrap();
+        }
+        store
+            .write(|db| {
+                Store::append_change(
+                    db,
+                    polyclave_proto::ChangeTopic::Run,
+                    "r100",
+                    &serde_json::json!({"status": "needs_review"}),
+                )
+            })
+            .unwrap();
+        let notifier = HttpPrivateNotifier::new().unwrap();
+        let (_, delivered) = dispatch_pending_notifications(&store, &notifier, 0)
+            .await
+            .unwrap();
+        server.abort();
+        let mut seen = paths.lock().unwrap();
+        seen.sort();
+        assert_eq!(
+            *seen,
+            [
+                "/service/ntfy/alerts",
+                "/service/ntfy/ops_1-A",
+                "/service/ntfy/redirect",
+            ]
+        );
+        assert_eq!(delivered, 2);
     }
 
     #[test]
