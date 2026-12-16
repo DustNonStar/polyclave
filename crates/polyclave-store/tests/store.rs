@@ -350,6 +350,232 @@ fn manual_close_refuses_running_and_closes_after_settle() {
     }
 }
 
+fn closure_gate(store: &Store, run: &str, head: &str) -> String {
+    store
+        .create_pr_gate(NewPrGate {
+            run_id: run.into(),
+            repo_slug: "org/repo".into(),
+            branch: format!("feature/{run}"),
+            base_sha: "base".into(),
+            head_sha: head.into(),
+            touched_paths: vec![],
+        })
+        .unwrap()
+        .id
+}
+
+fn assert_completion_blocked(store: &Store) {
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        store.close_ticket("ticket", "done"),
+        Err(Error::Refused(_))
+    ));
+    assert!(store.hub_messages("hub").unwrap().is_empty());
+}
+
+#[test]
+fn ticket_closure_keeps_unresolved_siblings_actionable() {
+    let (_dir, store) = fixture();
+    store.write(|db| {
+        db.execute_batch("
+            UPDATE runs SET status='done',result_sha='first',result_source='agent' WHERE id='run';
+            INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                VALUES('w2','w2','worker','repo','profile','test','now');
+            INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+                VALUES('other','ticket','hub','w2','req2','repo','codex','task','mirror','main','base','needs_review','now','now');
+        ")?;
+        Ok(())
+    }).unwrap();
+    let first = closure_gate(&store, "run", "first");
+    store
+        .set_pr_gate_status(&first, PrGateStatus::Merged)
+        .unwrap();
+    for state in ["needs_review", "interrupted", "failed"] {
+        store
+            .write(move |db| {
+                db.execute("UPDATE runs SET status=?1 WHERE id='other'", [state])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_completion_blocked(&store);
+    }
+    // Legacy manual acceptance isn't a verified delivery.
+    store.write(|db| {
+        db.execute("UPDATE runs SET status='done',result_sha='second',result_source='user',resolution='accept' WHERE id='other'", [])?;
+        Ok(())
+    }).unwrap();
+    assert_completion_blocked(&store);
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runs SET result_source='agent',resolution=NULL WHERE id='other'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_completion_blocked(&store);
+    // The second candidate can still enter review. A failed gate is not a delivery.
+    let second = closure_gate(&store, "other", "second");
+    for status in [
+        PrGateStatus::Failed,
+        PrGateStatus::Escalated,
+        PrGateStatus::ScopeViolation,
+    ] {
+        store.set_pr_gate_status(&second, status).unwrap();
+        assert_completion_blocked(&store);
+    }
+    // A different target on the same Run cannot retire the old gate.
+    let old = second.clone();
+    store
+        .write(move |db| {
+            db.execute("UPDATE pr_gates SET branch='unrelated' WHERE id=?1", [old])?;
+            Ok(())
+        })
+        .unwrap();
+    let replacement = closure_gate(&store, "other", "second");
+    store
+        .set_pr_gate_status(&replacement, PrGateStatus::Merged)
+        .unwrap();
+    assert_completion_blocked(&store);
+    store.write(move |db| {
+        db.execute("UPDATE pr_gates SET branch='feature/other' WHERE id=?1", [second])?;
+        db.execute_batch("
+            UPDATE attempts SET status='superseded' WHERE run_id='run';
+            INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at)
+                VALUES('run',2,'agent/run/a2','worktree2','completed','now');
+            UPDATE runs SET current_attempt=2,accepted_attempt_id=last_insert_rowid() WHERE id='run';
+        ")?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        store
+            .auto_close_ticket_if_settled("ticket")
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+}
+
+#[test]
+fn ticket_closure_requires_evidence_not_legacy_publication_or_admission() {
+    let (_dir, store) = fixture();
+    store.write(|db| {
+        db.execute("UPDATE runs SET status='done',result_sha='head',result_source='agent' WHERE id='run'", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    let gate = closure_gate(&store, "run", "head");
+    store
+        .set_pr_gate_status(&gate, PrGateStatus::Merged)
+        .unwrap();
+    store
+        .write(|db| {
+            db.execute("UPDATE pr_gates SET scm_policy='local_only',approved_at='now',status_detail='Published polyclave/run at head; not integrated'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_completion_blocked(&store);
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE pr_gates SET scm_policy='single_account',head_sha='different'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_completion_blocked(&store);
+    store
+        .write(|db| {
+            db.execute("UPDATE pr_gates SET head_sha='head'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .charge_remote_dispatch("hub", "other", "node", "ticket", "repo")
+        .unwrap();
+    assert_completion_blocked(&store);
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE remote_dispatches SET outcome='admitted',remote_run_id='remote'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn ticket_closure_and_host_notice_commit_together_and_replay_once() {
+    let (dir, store) = fixture();
+    let gate = closure_gate(&store, "run", "first");
+    store
+        .set_pr_gate_status(&gate, PrGateStatus::Merged)
+        .unwrap();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "
+            UPDATE runs SET status='done',result_sha='first',result_source='agent' WHERE id='run';
+            UPDATE pr_gates SET pr_number=17;
+            CREATE TEMP TRIGGER stop_notice BEFORE INSERT ON messages WHEN NEW.source='host'
+              BEGIN SELECT RAISE(ABORT,'interrupted notification'); END;
+        ",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.auto_close_ticket_if_settled("ticket").is_err());
+    drop(store);
+    let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+    let mut stale = store.pr_gate(&gate).unwrap();
+    stale.head_sha = "older".into();
+    store.auto_close_ticket_for_gate(&stale).unwrap();
+    assert!(store.hub_messages("hub").unwrap().is_empty());
+    assert_eq!(
+        store
+            .auto_close_ticket_if_settled("ticket")
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+    assert!(store
+        .auto_close_ticket_if_settled("ticket")
+        .unwrap()
+        .is_none());
+    let messages = store.hub_messages("hub").unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "Ticket ticket closed: PR #17 merged");
+    assert_eq!(messages[0].source, "host");
+    assert!(messages[0].queued);
+    assert_eq!(store.hub_idle_sessions().unwrap(), ["hub"]);
+    let Changes::Events(events) = store.changes(Some(0)).unwrap() else {
+        panic!("missing durable events")
+    };
+    let topics: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| {
+            matches!(e.topic, ChangeTopic::Ticket | ChangeTopic::Message).then_some(e.topic)
+        })
+        .collect();
+    assert_eq!(topics, [ChangeTopic::Ticket, ChangeTopic::Message]);
+}
+
 #[test]
 fn auto_close_waits_for_runs_and_open_gates_and_refuses_new_gates() {
     let (_dir, store) = fixture();

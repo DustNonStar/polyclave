@@ -76,6 +76,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "base_branch",
         "approved_at",
         "merged_sha",
+        "result_published_sha",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -225,6 +226,7 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            scm_policy            TEXT,
            merger_login          TEXT,
            merger_comment_sha    TEXT,
+           result_published_sha  TEXT,
            status_detail         TEXT,
            escalation_report_json TEXT,
            escalation_route_json TEXT,
@@ -233,11 +235,11 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            merged_sha            TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
-                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
+                  created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
                   base_branch,approved_at,merged_sha
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
@@ -1769,6 +1771,31 @@ impl Store {
                 "UPDATE pr_gates SET status='approved',status_detail=NULL,approved_at=COALESCE(approved_at,?2) WHERE id=?1",
                 params![gate_id, at],
             )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// Called only after the host successfully publishes the explicitly approved
+    /// local result branch. The legacy terminal status is shared with a merge,
+    /// but the proof is separate: this did not move the integration target.
+    pub fn record_local_result_published(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+    ) -> Result<PrGateDto> {
+        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
+        self.write(move |db| {
+            let changed = db.execute(
+                "UPDATE pr_gates SET status='merged', approved_at=?3, result_published_sha=?2,
+                    status_detail='Published polyclave/' || run_id || ' at ' || ?2 || '; not integrated'
+                 WHERE id=?1 AND head_sha=?2 AND kind='per_run' AND scm_policy='local_only'
+                   AND status='awaiting_human_approval' AND auto_merge_armed=0
+                   AND remote_intent IS NULL AND pr_number IS NULL AND merged_sha IS NULL",
+                params![gate_id, expected, now(db)?],
+            )?;
+            if changed != 1 {
+                return Err(Error::ConflictError);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }

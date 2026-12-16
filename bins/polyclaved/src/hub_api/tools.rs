@@ -673,6 +673,9 @@ impl Hub {
                 if status!=next && (status!="active" || !matches!(next.as_str(),"done"|"cancelled"|"blocked_on_user")) {
                     return Err(StoreError::Refused(format!("cannot change ticket status from {status} to {next}")));
                 }
+                if status != next && matches!(next.as_str(), "done" | "cancelled") {
+                    Store::ensure_ticket_close(db, &id, &next)?;
+                }
                 db.execute("UPDATE tickets SET title=?2,status=?3,updated_at=?4 WHERE id=?1",
                     params![id,title,next,now(db)?])?;
                 let value=json!({"id":id,"hub":caller.session,"repo":caller.repo,"title":title,"mandate":saved_mandate,
