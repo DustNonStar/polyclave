@@ -1009,6 +1009,8 @@ pub(crate) async fn record_unconfirmed_github_merge(
     }
 }
 
+const MERGER_HOLD: &str = "kept: designated merger verification required";
+
 fn cleanup_after_merge_observation(
     store: &Store,
     gate: &PrGateDto,
@@ -1129,6 +1131,8 @@ fn cleanup_after_merge_observation(
         PrGateKind::PerRun => {
             if let Some(reason) = keep_reason {
                 keep_single_run(&ctx, &primary_run, reason, &mut report);
+            } else if primary_run.merger_verification_pending {
+                keep_single_run(&ctx, &primary_run, MERGER_HOLD, &mut report);
             } else if gate.pr_number.is_none() {
                 keep_single_run(&ctx, &primary_run, "kept: PR number missing", &mut report);
             } else {
@@ -1156,6 +1160,10 @@ fn cleanup_after_merge_observation(
                 .and_then(|saved| Landing::for_job(&git, &repo_cwd, &saved));
             for run in &ticket_runs {
                 if !owns_repository(run, &repo_cwd) {
+                    continue;
+                }
+                if run.merger_verification_pending {
+                    keep_single_run(&ctx, run, MERGER_HOLD, &mut report);
                     continue;
                 }
                 if let Some(target) = &target {
@@ -1729,8 +1737,12 @@ pub fn run_one_time_cleanup_for_project(
             });
             continue;
         };
-        if checked_out.contains(ref_name) {
-            let reason = "checked out in a worktree";
+        if run.merger_verification_pending || checked_out.contains(ref_name) {
+            let reason = if run.merger_verification_pending {
+                MERGER_HOLD
+            } else {
+                "checked out in a worktree"
+            };
             report.kept.push(KeptRefEntry {
                 repo_kind: "project".to_owned(),
                 run_id: Some(run_id.to_owned()),
@@ -1924,13 +1936,21 @@ fn prune_absent_run_mirror_bases(
                 });
                 continue;
             }
-            if project_checked_out.contains(&poly_ref) || mirror_checked_out.contains(&base_ref) {
+            if run.merger_verification_pending
+                || project_checked_out.contains(&poly_ref)
+                || mirror_checked_out.contains(&base_ref)
+            {
                 report.kept.push(KeptRefEntry {
                     repo_kind: "mirror".to_owned(),
                     run_id: Some(run_id.to_owned()),
                     ref_name: base_ref,
                     tip_sha: Some(tip_sha),
-                    reason: "checked out in a worktree".to_owned(),
+                    reason: if run.merger_verification_pending {
+                        MERGER_HOLD
+                    } else {
+                        "checked out in a worktree"
+                    }
+                    .to_owned(),
                 });
                 continue;
             }
@@ -2490,6 +2510,7 @@ mod tests {
                         branch: "main".into(),
                         sha: self.base_sha.clone(),
                     }),
+                    merge_commit_sha: Some("f".repeat(40)),
                     number: 7,
                     node_id: "PR_7".into(),
                     state: if self.merged.load(Ordering::SeqCst) {
@@ -2527,17 +2548,17 @@ mod tests {
             &'a self,
             pr_node_id: &'a str,
             _expected_head_oid: &'a str,
-        ) -> BoxFuture<'a, Result<(), ScmError>> {
+        ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
             self.merge_calls.lock().unwrap().push(pr_node_id.to_owned());
             self.merged.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(crate::scm::MergeReceipt::fixture(7)) })
         }
         fn merge_single_account<'a>(
             &'a self,
             _repo_slug: &'a str,
             pr_node_id: &'a str,
             _expected_head_oid: &'a str,
-        ) -> BoxFuture<'a, Result<(), ScmError>> {
+        ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
             if self
                 .merge_calls
                 .lock()
@@ -2555,7 +2576,7 @@ mod tests {
             }
             self.merge_calls.lock().unwrap().push(pr_node_id.to_owned());
             self.merged.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
+            Box::pin(async { Ok(crate::scm::MergeReceipt::fixture(7)) })
         }
     }
 
@@ -2728,6 +2749,7 @@ mod tests {
         store
             .record_pr_opened(&gate_b.id, 7, "https://example.invalid/pr/7")
             .unwrap();
+        store.record_merger_comment(&gate_b.id, &sha_b).unwrap();
         store
             .set_pr_gate_status(&gate_b.id, PrGateStatus::AwaitingMerger)
             .unwrap();
@@ -2784,6 +2806,7 @@ mod tests {
         store
             .record_pr_opened(&gate_c.id, 8, "https://example.invalid/pr/8")
             .unwrap();
+        store.record_merger_comment(&gate_c.id, &sha_c).unwrap();
         store
             .set_pr_gate_status(&gate_c.id, PrGateStatus::AwaitingMerger)
             .unwrap();
@@ -2841,6 +2864,7 @@ mod tests {
                             branch: "main".into(),
                             sha: "post-merge".into(),
                         }),
+                        merge_commit_sha: Some("f".repeat(40)),
                         number: pr_number,
                         node_id: format!("PR_{pr_number}"),
                         state: "closed".into(),
@@ -2874,7 +2898,7 @@ mod tests {
                 &'a self,
                 _: &'a str,
                 _: &'a str,
-            ) -> BoxFuture<'a, Result<(), ScmError>> {
+            ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
                 unreachable!()
             }
             fn merge_single_account<'a>(
@@ -2882,7 +2906,7 @@ mod tests {
                 _: &'a str,
                 _: &'a str,
                 _: &'a str,
-            ) -> BoxFuture<'a, Result<(), ScmError>> {
+            ) -> BoxFuture<'a, Result<crate::scm::MergeReceipt, ScmError>> {
                 unreachable!()
             }
         }
@@ -4513,6 +4537,7 @@ mod tests {
             store
                 .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
                 .unwrap();
+            store.record_merger_comment(&gate.id, &head).unwrap();
             let scm = FakeMergeScm {
                 base_sha: base.clone(),
                 head_sha: head,
@@ -4545,6 +4570,20 @@ mod tests {
                 );
             }
             assert!(report.deleted.is_empty());
+            if wrong_merger {
+                let merged = store.pr_gate(&gate.id).unwrap();
+                assert_eq!(merged.status, PrGateStatus::Merged);
+                assert!(store.auto_close_ticket_if_settled("t-a").unwrap().is_none());
+                // Even a later automatic cleanup that sees a reachable result
+                // may not erase the evidence before this anomaly is resolved.
+                git(&repo, &["update-ref", "refs/heads/main", &merged.head_sha]);
+                let replay = cleanup_after_confirmed_merge(&store, &merged);
+                assert!(replay.deleted.is_empty());
+                run_one_time_cleanup_for_project(&store, &repo);
+                assert!(ref_exists(&repo, &format!("refs/heads/polyclave/{id}")));
+                assert!(ref_exists(&mirror, &format!("refs/heads/agent/{id}/a1")));
+                assert!(ref_exists(&mirror, &format!("refs/bases/{id}")));
+            }
         }
     }
 

@@ -1430,14 +1430,14 @@ impl ScmClient for RacingScm {
         &'a self,
         _pr_node_id: &'a str,
         _expected_head_oid: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+    ) -> BoxFuture<'a, std::result::Result<crate::scm::MergeReceipt, ScmError>> {
         self.state.ops.lock().unwrap().push("merge");
         Box::pin(async move {
             if self.state.hold_merge.load(Ordering::SeqCst) {
                 self.started.add_permits(1);
                 self.release.acquire().await.unwrap().forget();
             }
-            Ok(())
+            Ok(crate::scm::MergeReceipt::fixture(42))
         })
     }
     fn get_pr_merge_state_status<'a>(
@@ -1491,6 +1491,7 @@ impl ScmClient for RacingScm {
                     branch: "main".into(),
                     sha: self.state.base_sha.lock().unwrap().clone(),
                 }),
+                merge_commit_sha: Some("f".repeat(40)),
                 number: pr_number,
                 node_id: format!("PR_node_{pr_number}"),
                 state: if closed { "closed" } else { "open" }.into(),
@@ -1892,7 +1893,7 @@ impl ScmClient for UnreadableStateScm {
         &'a self,
         node: &'a str,
         head: &'a str,
-    ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+    ) -> BoxFuture<'a, std::result::Result<crate::scm::MergeReceipt, ScmError>> {
         self.inner.merge_pull_request(node, head)
     }
     fn get_pr_state<'a>(
@@ -4722,7 +4723,7 @@ async fn uncertain_clean_merge_failure_returns_gate_to_awaiting_human_approval()
             &'a self,
             _pr_node_id: &'a str,
             expected_head_oid: &'a str,
-        ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+        ) -> BoxFuture<'a, std::result::Result<crate::scm::MergeReceipt, ScmError>> {
             let attempt = self.merge_calls.fetch_add(1, Ordering::SeqCst);
             let expected = self.head_sha.clone();
             let got = expected_head_oid.to_owned();
@@ -4735,7 +4736,7 @@ async fn uncertain_clean_merge_failure_returns_gate_to_awaiting_human_approval()
                         message: "upstream timeout".into(),
                     })
                 } else {
-                    Ok(())
+                    Ok(crate::scm::MergeReceipt::fixture(42))
                 }
             })
         }
@@ -4752,6 +4753,7 @@ async fn uncertain_clean_merge_failure_returns_gate_to_awaiting_human_approval()
                         branch: "main".into(),
                         sha: self.base_sha.clone(),
                     }),
+                    merge_commit_sha: None,
                     number: pr_number,
                     node_id: format!("PR_node_{pr_number}"),
                     state: "open".into(),
@@ -9662,5 +9664,146 @@ async fn r54_pause_interrupts_designated_comment_and_review_off_merge_preflight(
         assert_eq!(fix.store.pr_gate(&gate.id).unwrap(), gate);
         assert_eq!(*scm.state.comments.lock().unwrap(), comments_before);
         assert!(scm.ops().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn immediate_merge_requires_a_pinned_receipt_or_a_single_matching_readback() {
+    let receipt = json!({"id":"node", "headRefOid":"head", "merged":true,
+        "number":42,"baseRefName":"main","repository":{"nameWithOwner":"org/repo"},
+        "mergeCommit":{"oid":"f".repeat(40)}});
+    let observed = json!({
+        "number":42, "node_id":"node", "state":"closed", "merged":true,
+        "merge_commit_sha":"f".repeat(40),
+        "head":{"sha":"head"}, "html_url":"https://github.com/org/repo/pull/42",
+        "base":{"ref":"main","sha":"advanced","repo":{"full_name":"org/repo"}}
+    });
+    let altered = |obj: &Value, key: &str, value: Value| {
+        let mut other = obj.clone();
+        *other.pointer_mut(key).unwrap() = value;
+        other
+    };
+    let refused = altered(&receipt, "/merged", json!(false));
+    let mut cases = vec![
+        ("no object", Value::Null, Value::Null, false, 1),
+        ("refusal", refused, observed.clone(), false, 0),
+        ("confirmed", receipt.clone(), Value::Null, true, 0),
+        ("lost reply", Value::Null, observed.clone(), true, 1),
+    ];
+    for (key, value) in [
+        ("/id", json!("other")),
+        ("/number", json!(41)),
+        ("/headRefOid", json!("other")),
+        ("/baseRefName", json!("other")),
+        ("/repository/nameWithOwner", json!("other/repo")),
+        ("/mergeCommit", Value::Null),
+        ("/merged", Value::Null),
+    ] {
+        cases.push((key, altered(&receipt, key, value), Value::Null, false, 1));
+    }
+    for (key, value) in [
+        ("/node_id", json!("other")),
+        ("/number", json!(41)),
+        ("/head/sha", json!("other")),
+        ("/base/ref", json!("other")),
+        ("/base/repo/full_name", json!("other/repo")),
+        ("/state", json!("open")),
+        ("/merged", json!(false)),
+        ("/merge_commit_sha", json!("short")),
+    ] {
+        cases.push((key, Value::Null, altered(&observed, key, value), false, 1));
+    }
+    for (case, payload, read, confirmed, reads) in cases {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let (posts, gets) = (calls.clone(), read_calls.clone());
+        let server = Router::new()
+            .route(
+                "/graphql",
+                post(move |Json(body): Json<Value>| async move {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(body["variables"]["pullRequestId"], "node");
+                    assert_eq!(body["variables"]["expectedHeadOid"], "head");
+                    Json(json!({"data":{"mergePullRequest":{"pullRequest":payload}}}))
+                }),
+            )
+            .route(
+                "/repos/org/repo/pulls/42",
+                get(move || async move {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    Json(read)
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let scm = GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot"), Some(SecretToken::new("rev")))
+                .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        let fix = setup_git_and_store();
+        let gate = fix
+            .store
+            .create_pr_gate(NewPrGate {
+                run_id: "run1".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/x".into(),
+                base_sha: fix.base_sha.clone(),
+                head_sha: "head".into(),
+                touched_paths: vec![],
+            })
+            .unwrap();
+        fix.store
+            .record_pr_opened(&gate.id, 42, "https://github.com/org/repo/pull/42")
+            .unwrap();
+        let gate = fix
+            .store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+            .unwrap();
+        let id = gate.id.clone();
+        let guard = auto_merge_locks().lock(&id).await;
+        let merged = merge_immediately(
+            &MergeDeps {
+                store: &fix.store,
+                scm: &scm,
+            },
+            guard,
+            gate,
+            "head".into(),
+            "node".into(),
+            Some("hub"),
+        )
+        .await;
+        task.abort();
+        assert_eq!(merged.is_ok(), confirmed, "{case}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{case}");
+        assert_eq!(read_calls.load(Ordering::SeqCst), reads, "{case}");
+        let gate = fix.store.pr_gate(&id).unwrap();
+        assert_eq!(
+            gate.status,
+            if confirmed {
+                PrGateStatus::Merged
+            } else {
+                PrGateStatus::AwaitingHumanApproval
+            },
+            "{case}"
+        );
+        assert_eq!(gate.merged_sha, confirmed.then(|| "f".repeat(40)), "{case}");
+        let ticket: String = fix
+            .store
+            .read(|db| {
+                Ok(db.query_row("SELECT status FROM tickets WHERE id='t1'", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(ticket, if confirmed { "done" } else { "active" }, "{case}");
+        if !confirmed && reads == 1 {
+            assert!(
+                gate.status_detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("not confirmed")),
+                "{case}"
+            );
+        }
     }
 }

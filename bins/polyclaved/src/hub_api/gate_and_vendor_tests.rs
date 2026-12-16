@@ -146,6 +146,18 @@ async fn local_gate_approval_moves_only_the_result_branch_and_is_idempotent() {
         .await
         .unwrap();
     assert_eq!(again.status, polyclave_proto::PrGateStatus::Merged);
+    assert!(again.approved_at.is_some());
+    assert_eq!(again.merged_sha, None);
+    let detail = again.status_detail.as_deref().unwrap();
+    assert!(detail.contains(&format!("polyclave/{run_id}")) && detail.contains(&head_sha));
+    assert!(detail.contains("not integrated"));
+    let notices = hub.store.hub_messages("hub").unwrap();
+    assert!(notices
+        .iter()
+        .any(|m| m.text.contains("closed: result branch published")));
+    assert!(!notices
+        .iter()
+        .any(|m| m.text.contains("closed: gate merged")));
 
     assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), main_before);
     assert_eq!(git_cmd(&repo, &["symbolic-ref", "HEAD"]), head_before);
