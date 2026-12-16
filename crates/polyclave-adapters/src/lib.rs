@@ -541,6 +541,77 @@ fn hub_cwd_candidates(state_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn claude_hub_key(cwd: &str) -> String {
+    cwd.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+}
+
+// Some keys can have two dashes for an astral character, one per UTF-16
+// code unit. Preserve this spelling only when observed in the source.
+fn claude_hub_utf16_key(cwd: &str) -> String {
+    cwd.encode_utf16()
+        .map(|unit| {
+            char::from_u32(u32::from(unit))
+                .filter(char::is_ascii_alphanumeric)
+                .unwrap_or('-')
+        })
+        .collect()
+}
+
+fn claude_hub_spellings(cwd: &str) -> Vec<String> {
+    // Only a Windows drive/UNC prefix can account for extra leading dashes.
+    // Folding arbitrary names or stripping every dash also matches other projects.
+    let mut names = vec![cwd.to_owned()];
+    if let [drive @ (b'a'..=b'z' | b'A'..=b'Z'), b':', b'\\' | b'/', ..] = cwd.as_bytes() {
+        for letter in [drive.to_ascii_lowercase(), drive.to_ascii_uppercase()] {
+            let path = format!("{}{}", char::from(letter), &cwd[1..]);
+            names.push(format!(r"\\?\{path}"));
+            if path != cwd {
+                names.push(path);
+            }
+        }
+    } else if let Some(unc) = cwd.strip_prefix(r"\\") {
+        names.push(format!(r"\\?\UNC\{unc}"));
+    }
+    names
+}
+
+#[test]
+fn claude_windows_keys_treat_drive_case_and_verbatim_prefix_as_aliases() {
+    let variants = claude_hub_spellings(r"Q:\Application Support\P.1\hub-read-only");
+    let keys: Vec<_> = variants.iter().map(|cwd| claude_hub_key(cwd)).collect();
+    assert_eq!(keys.len(), 4);
+    for prefix in ["Q", "q", "----Q", "----q"] {
+        assert!(keys.contains(&format!("{prefix}--Application-Support-P-1-hub-read-only")));
+    }
+}
+
+fn check_claude_hub_history(project: &Path, cwds: &[String]) -> Result<(), Error> {
+    // Two different paths can encode to a single directory. Older records
+    // omit cwd; any *contradictory* record vetoes the entire copy. Read only
+    // the top-level location, never resolve paths supplied by a transcript.
+    #[derive(serde::Deserialize)]
+    struct Location {
+        cwd: Option<String>,
+    }
+    for entry in std::fs::read_dir(project)? {
+        let entry = entry?;
+        if entry.path().extension() != Some(OsStr::new("jsonl")) {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            return Err(Error::Invalid);
+        }
+        let file = std::io::BufReader::new(std::fs::File::open(entry.path())?);
+        for record in serde_json::Deserializer::from_reader(file).into_iter::<Location>() {
+            let location = record.map_err(|_| Error::Invalid)?;
+            if location.cwd.is_some_and(|cwd| !cwds.contains(&cwd)) {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn migrate_claude_hub_projects(
     state_dir: &Path,
     src_home: &Path,
@@ -550,81 +621,46 @@ fn migrate_claude_hub_projects(
     if !migration_dir(&src_projects)? {
         return Ok(0);
     }
-    let mut encoded_names = Vec::new();
-    for cwd in hub_cwd_candidates(state_dir) {
-        let s = cwd.to_string_lossy();
-        let slash_dot: String = s
-            .chars()
-            .map(|c| {
-                if matches!(c, '/' | '\\' | '.') {
-                    '-'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let non_alnum: String = s
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        for name in [slash_dot, non_alnum] {
-            if !encoded_names.contains(&name) {
-                encoded_names.push(name);
+    let candidates = hub_cwd_candidates(state_dir);
+    let mut cwds = Vec::new();
+    for path in &candidates {
+        let cwd = normalize_link_target(path);
+        cwds.extend(claude_hub_spellings(cwd.to_str().ok_or(Error::Invalid)?));
+    }
+    let mut keys = Vec::new();
+    for cwd in &cwds {
+        keys.push((claude_hub_key(cwd), false));
+        keys.push((claude_hub_utf16_key(cwd), true));
+        keys.push((cwd.replace(['/', '\\', '.'], "-"), false));
+    }
+
+    // Finish selection before writing anything. A second candidate is not
+    // evidence that the two histories belong to the same project.
+    let mut source = None;
+    for entry in std::fs::read_dir(&src_projects)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some((_, utf16)) = keys.iter().find(|(key, _)| name == OsStr::new(key)) {
+            if !entry.file_type()?.is_dir() || source.is_some() {
+                return Err(Error::Invalid);
             }
+            source = Some((entry.path(), *utf16));
         }
     }
-    // Windows reports the state directory with a `\\?\` prefix and the CLI may encode the
-    // drive letter in either case, so the encoded name on disk can differ from any candidate
-    // string. Match the directory names that exist case-insensitively instead of guessing
-    // the exact spelling.
-    let existing: Vec<String> = std::fs::read_dir(&src_projects)
-        .map(|it| {
-            it.flatten()
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut to_copy: Vec<String> = Vec::new();
-    for name in &existing {
-        if encoded_names
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(name))
-            && !to_copy.contains(name)
-        {
-            to_copy.push(name.clone());
-            continue;
-        }
-        // A `\\?\` prefix survives into the encoded name as extra dashes; compare the tail
-        // after them so a verbatim path still matches.
-        let stripped = name.trim_start_matches('-');
-        if encoded_names.iter().any(|candidate| {
-            let c = candidate.trim_start_matches('-');
-            c.eq_ignore_ascii_case(stripped)
-        }) {
-            to_copy.push(name.clone());
-        }
-    }
-    let mut copied = 0u64;
+    let Some((source, utf16)) = source else {
+        return Ok(0);
+    };
+    check_claude_hub_history(&source, &cwds)?;
+    let canonical = normalize_link_target(candidates.last().ok_or(Error::Invalid)?);
+    let cwd = canonical.to_str().ok_or(Error::Invalid)?;
+    let key = if utf16 {
+        claude_hub_utf16_key(cwd)
+    } else {
+        claude_hub_key(cwd)
+    };
     let dst_projects = dst_home.join("projects");
-    for name in to_copy {
-        let src_dir = src_projects.join(&name);
-        if std::fs::symlink_metadata(&src_dir)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        private_dir(&dst_projects)?;
-        copied += copy_dir_missing(&src_dir, &dst_projects.join(&name))?;
-    }
-    Ok(copied)
+    private_dir(&dst_projects)?;
+    copy_dir_missing(&source, &dst_projects.join(key))
 }
 
 fn migrate_dsh_hub_state(
