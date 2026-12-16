@@ -11,7 +11,7 @@ Probe of the real CLI (initialize and session/new only, no model call): `session
 
 ## Tasks
 
-New Ticket, budget 4 Runs (two Workers, one review, one fix). Workers `agy` / `gemini-4-hydrogen-medium`; review `claude` / `claude-sonnet-5-5` (`medium`, `review_only`). Branch `lead/m00-mcode-perm` from the latest `main`. Every commit carries its AI co-author trailer.
+New Ticket, budget 4 Runs (two Workers, one review, one fix). Workers `agy` / `gemini-4-hydrogen-medium`; review `claude` / `claude-sonnet-5-5` (`medium`, `review_only`). **Change (user, 2026-12-16 ~01:08 UTC):** from now on Workers are `mcode` / `MiniMax-M4`, reasoning effort `max`, and reviews are `agy` / `gemini-4-hydrogen-medium` (`review_only`). Runs already dispatched keep their models. In this job the Workers so far are agy, so its review stays `claude` / `claude-sonnet-5-5` to keep the reviewer's vendor different from the authors'; any fix Run uses mcode M4 max. Branch `lead/m00-mcode-perm` from the latest `main`. Every commit carries its AI co-author trailer.
 
 ### Task 1 · set mcode's permission mode and fail closed
 
