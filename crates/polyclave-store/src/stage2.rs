@@ -1,7 +1,9 @@
 //! Stage 2 durable state: blind councils, PR gates, SCM observer cursors and
 //! the global Pause flag. Every mutation runs on the single writer and appends
 //! its public projection to `change_log` in the same transaction.
+mod settlement;
 use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
+pub use settlement::{Delivery, GateSettlement, SettlementStep};
 
 /// Adds `pr_gates.remote_intent` to a ledger written before it existed.
 ///
@@ -80,6 +82,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "approval_history_json",
         "merger_anomaly",
         "result_published_sha",
+        "settlement_json",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -245,15 +248,16 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            merged_sha            TEXT,
            rejected_review_json  TEXT,
            approval_history_json TEXT,
-           merger_anomaly        TEXT);
+           merger_anomaly        TEXT,
+           settlement_json       TEXT);
          INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly)
+                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,result_published_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly
+                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json,merger_anomaly,settlement_json
            FROM pr_gates_parked;
          DROP TABLE pr_gates_parked;
          CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;",
@@ -2150,6 +2154,7 @@ impl Store {
             if local && (auto || gate.pr_number.is_some()) {
                 return Err(Error::ConflictError);
             }
+            let is_local_job_merge = matches!(effect, ApprovalEffect::Merge { .. });
             let (status, action, detail, merged_sha) = match effect {
                 ApprovalEffect::Remote if !local && gate.kind == PrGateKind::PerRun => {
                     if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
@@ -2179,6 +2184,16 @@ impl Store {
             }
             if gate.status != actor.required_status() || gate.merged_sha.is_some() {
                 return Err(Error::ConflictError);
+            }
+            if is_local_job_merge {
+                if let Some(row) = settlement::journal(db, &id)? {
+                    row.check(db, &gate)?;
+                    if !matches!(row.delivery, Delivery::LocalJob { .. })
+                        || merged_sha.as_deref() != Some(expected.as_str())
+                    {
+                        return Err(Error::ConflictError);
+                    }
+                }
             }
             let (principal, source, client_kind) = match actor {
                 ApprovalActor::HostAuto => ("host:auto".to_owned(), "merge_policy", None),

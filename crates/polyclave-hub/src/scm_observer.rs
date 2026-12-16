@@ -91,6 +91,15 @@ fn map_scm_err(err: ScmError) -> Error {
     }
 }
 
+fn designated_merger_matches(gate: &PrGateDto, merged_by: Option<&str>) -> bool {
+    gate.scm_policy != Some(ScmPolicy::DesignatedMerger)
+        || gate
+            .merger_login
+            .as_deref()
+            .zip(merged_by)
+            .is_some_and(|(expected, actual)| expected.eq_ignore_ascii_case(actual))
+}
+
 impl ScmObserver {
     /// The owning Hub of each event is looked up per gate from the Run's own
     /// `hub_session_id`; nothing is pinned at startup, so a project registered
@@ -131,6 +140,17 @@ impl ScmObserver {
         dedupe_key: &str,
         actor: Option<&str>,
     ) -> bool {
+        self.try_emit_event(policy, event, dedupe_key, actor)
+            .unwrap_or(false)
+    }
+
+    fn try_emit_event(
+        &self,
+        policy: Option<&(String, Vec<String>, Vec<String>)>,
+        event: &ObservedEvent,
+        dedupe_key: &str,
+        actor: Option<&str>,
+    ) -> Result<bool> {
         // The policy is the Run's admission policy: `off` silences everything,
         // and a GitHub bot account or a configured bot actor is never the person
         // speaking. An ignored actor reaches neither the Hub inbox nor the change
@@ -144,30 +164,30 @@ impl ScmObserver {
             (None, actor) => actor.is_none(),
         };
         if !admitted {
-            return false;
+            return Ok(false);
         }
         // The owning Hub is the Run's own session. An event is never delivered to
         // another project's Hub, and a queued event wakes that Hub so it is read
         // without waiting for the person to say something.
-        let owner = self.store.run_hub_session(&event.run_id).ok().flatten();
+        let owner = self
+            .store
+            .run_hub_session(&event.run_id)
+            .map_err(map_store_err)?;
         if let Some(ref hub_id) = owner {
             let intent = format!("scm:{}:{}:{}", event.repo_slug, event.pr_number, dedupe_key);
-            if self
-                .store
+            self.store
                 .hub_enqueue_external(hub_id, &intent, &event.summary)
-                .is_ok()
-            {
-                if let Some(wake) = &self.wake {
-                    wake(hub_id);
-                }
+                .map_err(map_store_err)?;
+            if let Some(wake) = &self.wake {
+                wake(hub_id);
             }
         }
         let payload = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
         let gate_id = event.gate_id.clone();
-        let _ = self
-            .store
-            .write(move |db| Store::append_change(db, ChangeTopic::PrGate, &gate_id, &payload));
-        true
+        self.store
+            .write(move |db| Store::append_change(db, ChangeTopic::PrGate, &gate_id, &payload))
+            .map_err(map_store_err)?;
+        Ok(true)
     }
 
     /// Records the check runs for exactly the SHA this Run's evidence is about
@@ -249,13 +269,97 @@ impl ScmObserver {
         Ok((changes, true, removed > 0))
     }
 
+    fn merge_notice(
+        &self,
+        gate: &PrGateDto,
+        state: &PrState,
+        events: &mut Vec<ObservedEvent>,
+    ) -> Result<()> {
+        let pr_number = gate.pr_number.ok_or(Error::Policy)?;
+        let event = ObservedEvent {
+            gate_id: gate.id.clone(),
+            run_id: gate.run_id.clone(),
+            repo_slug: gate.repo_slug.clone(),
+            pr_number,
+            kind: ObservedEventKind::Merged,
+            summary: if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+                format!(
+                    "PR #{pr_number} ({}) merged by {}",
+                    gate.repo_slug,
+                    state
+                        .merged_by
+                        .as_deref()
+                        .unwrap_or("the designated merger")
+                )
+            } else {
+                format!("PR #{pr_number} ({}) merged", gate.repo_slug)
+            },
+        };
+        if self.try_emit_event(
+            self.policy_for(&gate.run_id).as_ref(),
+            &event,
+            "merged",
+            None,
+        )? {
+            events.push(event);
+        }
+        Ok(())
+    }
+
+    async fn resume_hosted(&self, id: &str, events: &mut Vec<ObservedEvent>) -> Result<()> {
+        let _guard = crate::pr_gate::auto_merge_locks().lock(id).await;
+        let gate = self.store.pr_gate(id).map_err(map_store_err)?;
+        let progress = self
+            .store
+            .gate_settlement(id)
+            .map_err(map_store_err)?
+            .ok_or(Error::Policy)?;
+        let polyclave_store::Delivery::Hosted { pr, .. } = progress.delivery else {
+            return Ok(());
+        };
+        if gate.status != PrGateStatus::Merged
+            || progress.next == polyclave_store::SettlementStep::Complete
+        {
+            return Ok(());
+        }
+        // Fresh evidence is mandatory, even for the tail of an earlier merge.
+        let state = self
+            .scm
+            .get_pr_state(&gate.repo_slug, u64::from(pr))
+            .await
+            .map_err(map_scm_err)?;
+        if state.number == u64::from(pr)
+            && state.merged
+            && state.head_sha == gate.head_sha
+            && designated_merger_matches(&gate, state.merged_by.as_deref())
+        {
+            crate::settlement::settle(&self.store, &gate, None, || {
+                self.merge_notice(&gate, &state, events)
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Polls all active `pr_gates` once and returns newly observed events.
     pub async fn poll_once(&self) -> Result<Vec<ObservedEvent>> {
         let gates = self.store.list_pr_gates().map_err(map_store_err)?;
+        let pending = self
+            .store
+            .pending_gate_settlements()
+            .map_err(map_store_err)?;
         let mut events = Vec::new();
 
         for gate in gates {
-            if matches!(gate.status, PrGateStatus::Merged | PrGateStatus::Failed)
+            if gate.status == PrGateStatus::Merged {
+                if gate.pr_number.is_some() && pending.contains(&gate.id) {
+                    if let Err(err) = self.resume_hosted(&gate.id, &mut events).await {
+                        eprintln!("hosted settlement pending for {}: {err}", gate.id);
+                    }
+                }
+                continue;
+            }
+            if gate.status == PrGateStatus::Failed
                 || (gate.status == PrGateStatus::Escalated && gate.merged_sha.is_some())
             {
                 continue;
@@ -442,50 +546,24 @@ impl ScmObserver {
                         format!("kept: {issue}"),
                     )
                     .await;
-                } else {
-                    crate::pr_gate::close_settled_ticket(&self.store, &merged)?;
-                    let cleanup_store = self.store.clone();
-                    let cleanup_gate = merged.clone();
-                    if let Err(err) = tokio::task::spawn_blocking(move || {
-                        crate::branch_cleanup::cleanup_after_confirmed_merge(
-                            &cleanup_store,
-                            &cleanup_gate,
-                        );
-                    })
-                    .await
-                    {
-                        eprintln!("branch cleanup task failed for gate {}: {err}", merged.id);
-                    }
-                }
-                let label = format!("PR #{pr_number} ({})", gate.repo_slug);
-                let (kind, summary, key) =
-                    match (hold, gate.scm_policy, pr_state.merged_by.as_deref()) {
-                        (Some(issue), _, _) => (
-                            ObservedEventKind::HumanReview,
-                            format!("{label} merged on GitHub; {issue}; verification required"),
-                            "merged_unverified",
-                        ),
-                        (None, Some(ScmPolicy::DesignatedMerger), Some(login)) => (
-                            ObservedEventKind::Merged,
-                            format!("{label} merged by {login}"),
-                            "merged",
-                        ),
-                        _ => (
-                            ObservedEventKind::Merged,
-                            format!("{label} merged"),
-                            "merged",
-                        ),
+                    let label = format!("PR #{pr_number} ({})", gate.repo_slug);
+                    let ev = ObservedEvent {
+                        gate_id: gate.id.clone(),
+                        run_id: gate.run_id.clone(),
+                        repo_slug: gate.repo_slug.clone(),
+                        pr_number,
+                        kind: ObservedEventKind::HumanReview,
+                        summary: format!("{label} merged on GitHub; {issue}; verification required"),
                     };
-                let ev = ObservedEvent {
-                    gate_id: gate.id.clone(),
-                    run_id: gate.run_id.clone(),
-                    repo_slug: gate.repo_slug.clone(),
-                    pr_number,
-                    kind,
-                    summary,
-                };
-                if self.emit_event(policy.as_ref(), &ev, key, None) {
-                    events.push(ev);
+                    if self.emit_event(policy.as_ref(), &ev, "merged_unverified", None) {
+                        events.push(ev);
+                    }
+                } else {
+                    let merged = crate::settlement::attach_hosted(&self.store, &merged, true)?;
+                    crate::settlement::settle(&self.store, &merged, None, || {
+                        self.merge_notice(&merged, &pr_state, &mut events)
+                    })
+                    .await?;
                 }
                 self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
                 continue;
@@ -1349,6 +1427,74 @@ mod tests {
             })
             .unwrap();
         assert_eq!(status, "done");
+    }
+
+    #[tokio::test]
+    async fn settlement_reopens_hosted_tail_only_after_matching_fresh_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger");
+        let store = Store::open(&path).unwrap();
+        let gate = create_gate(&store);
+        let observed = |head: &str| {
+            Arc::new(ScriptedScm(PrState {
+                number: 42,
+                node_id: "node".into(),
+                state: "closed".into(),
+                merged: true,
+                merged_by: None,
+                mergeable: Some(true),
+                mergeable_state: None,
+                merge_state_status: None,
+                head_sha: head.into(),
+                auto_merge_enabled: false,
+                html_url: "url".into(),
+            }))
+        };
+        // The only merge mutation method on ScriptedScm is unreachable.
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "CREATE TRIGGER gap BEFORE UPDATE ON tickets
+                BEGIN SELECT RAISE(ABORT, 'ticket'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(ScmObserver::new(store.clone(), observed("sha_abc"))
+            .poll_once()
+            .await
+            .is_err());
+        assert_eq!(store.pr_gate(&gate).unwrap().status, PrGateStatus::Merged);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        store
+            .write(|db| {
+                db.execute_batch("DROP TRIGGER gap")?;
+                Ok(())
+            })
+            .unwrap();
+        let status = || {
+            store
+                .read(|db| {
+                    Ok(
+                        db.query_row("SELECT status FROM tickets WHERE id='t1'", [], |r| {
+                            r.get::<_, String>(0)
+                        })?,
+                    )
+                })
+                .unwrap()
+        };
+        ScmObserver::new(store.clone(), observed("other"))
+            .poll_once()
+            .await
+            .unwrap();
+        assert_eq!(status(), "active");
+        let observer = ScmObserver::new(store.clone(), observed("sha_abc"));
+        let events = observer.poll_once().await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ObservedEventKind::Merged);
+        assert!(observer.poll_once().await.unwrap().is_empty());
+        assert_eq!(status(), "done");
     }
 
     #[test]

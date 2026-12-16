@@ -6208,16 +6208,8 @@ async fn merge_immediately(
             if hold.is_some() {
                 return Err(Error::Policy);
             }
-            close_settled_ticket(deps.store, &merged)?;
-            let cleanup_store = deps.store.clone();
-            let cleanup_gate = merged.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                crate::branch_cleanup::cleanup_after_confirmed_merge(&cleanup_store, &cleanup_gate);
-            })
-            .await
-            {
-                eprintln!("branch cleanup task failed for gate {}: {err}", merged.id);
-            }
+            let merged = crate::settlement::attach_hosted(deps.store, &merged, false)?;
+            crate::settlement::settle(deps.store, &merged, None, || Err(Error::Policy)).await?;
             drop(guard);
             Ok(merged)
         }

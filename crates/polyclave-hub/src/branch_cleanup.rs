@@ -13,6 +13,7 @@
 //! - Failures are logged and recorded in the report and never fail a merge.
 
 use crate::pr_gate::clean_git;
+use polyclave_core::mirror::MirrorManager;
 use polyclave_os::{canonical_real_path, resolve_cli_binary};
 use polyclave_proto::{PrGateDto, PrGateKind, PrGateStatus, RunStatus};
 use polyclave_store::{RunCleanupInfo, Store};
@@ -1059,6 +1060,32 @@ fn cleanup_after_merge_observation(
     }
     let repo_cwd = canonical_real_path(&repo_raw).unwrap_or(repo_raw);
     let repo_str = repo_cwd.to_string_lossy().into_owned();
+    // Serialize with local publishers, including ones using linked worktrees.
+    // A moved target while we waited invalidates the previous delivery check.
+    let lock = MirrorManager::reference_lock(&repo_cwd);
+    let guard = lock.as_ref().ok().and_then(|lock| lock.lock().ok());
+    let intact = match store.gate_settlement(&gate.id) {
+        Ok(Some(row)) => match row.delivery {
+            polyclave_store::Delivery::LocalJob { job, target, .. } =>
+                [&job, &target].iter().all(|name| {
+                    matches!(MirrorManager::branch_tip_oid(&repo_cwd, name), Ok(Some(tip)) if tip == gate.head_sha)
+                }),
+            polyclave_store::Delivery::LocalResult { .. } => false,
+            polyclave_store::Delivery::Hosted { .. } => true,
+        },
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    if guard.is_none() || !intact {
+        report.errors.push(CleanupErrorEntry {
+            repo_kind: "project".into(),
+            run_id: Some(gate.run_id.clone()),
+            ref_name: None,
+            detail: "could not confirm repository lock or local delivery refs".into(),
+        });
+        record_merge_report(store, &gate.id, &repo_str, &report);
+        return report;
+    }
     let git = match resolve_cli_binary(Path::new("git")) {
         Ok(git) => git,
         Err(err) => {
@@ -1605,6 +1632,8 @@ pub fn run_one_time_cleanup_for_project(
 ) -> Option<BranchCleanupReport> {
     let repo_real = canonical_real_path(repo_cwd).unwrap_or_else(|_| repo_cwd.to_path_buf());
     let repo_str = repo_real.to_string_lossy().into_owned();
+    let lock = MirrorManager::reference_lock(&repo_real).ok()?;
+    let _guard = lock.lock().ok()?;
     let existing_report = match store.project_branch_cleanup_report(&repo_str) {
         Ok(Some(record)) => match serde_json::from_value::<BranchCleanupReport>(record.report) {
             Ok(report) if report.mirror_bases_pruned => return None,

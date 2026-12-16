@@ -28,10 +28,10 @@ pub use memory::{CandidateMemory, Curator, MemoryAction, MemoryFilter};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 pub use stage2::{
-    host_check_sandbox_available, ApprovalActor, CouncilCheckpoint, GateActionWindow,
-    MergeBranchCleanupRecord,
-    NewCouncil, NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, NewProposal,
-    ProjectBranchCleanupRecord, RunCleanupInfo, ScmCursor,
+    host_check_sandbox_available, ApprovalActor, CouncilCheckpoint, Delivery, GateActionWindow,
+    GateSettlement, MergeBranchCleanupRecord, NewCouncil, NewJobBranchPrGate, NewPrGate,
+    NewPrGateCheck, NewPrReview, NewProposal, ProjectBranchCleanupRecord, RunCleanupInfo,
+    ScmCursor, SettlementStep,
 };
 pub use stage4::local_embedding;
 pub use test_results::{record_test_result, test_results_for_sha, NewTestResult, TestResultChange};

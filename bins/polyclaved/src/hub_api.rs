@@ -2029,7 +2029,20 @@ impl Hub {
         }
         match gate.status {
             PrGateStatus::Merged => {
-                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &gate)?;
+                if self
+                    .store
+                    .gate_settlement(gate_id)
+                    .map_err(|_| Error::Store)?
+                    .is_some()
+                {
+                    return polyclave_hub::settlement::reconcile_local(
+                        &self.store,
+                        self.runs.git.clone(),
+                        &gate,
+                    )
+                    .await;
+                }
+                // A legacy status alone is not evidence to resume destructive steps.
                 return Ok(gate);
             }
             PrGateStatus::AwaitingHumanApproval => {}
@@ -2049,6 +2062,9 @@ impl Hub {
             PrGateKind::PerRun => {
                 let run = self.runs.get(&gate.run_id).map_err(|_| Error::Store)?;
                 let runs = self.runs.clone();
+                let delivery = polyclave_store::Delivery::LocalResult {
+                    repo: run.repo_cwd.clone(),
+                };
                 let head = gate.head_sha.clone();
                 blocking(move || {
                     runs.store.ensure_writable().map_err(|_| Error::Store)?;
@@ -2073,18 +2089,18 @@ impl Hub {
                         polyclave_store::Error::ConflictError => Error::Policy,
                         _ => Error::Store,
                     })?;
-                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &published)?;
-                if let Some(hub) = hub_session_id.as_deref() {
-                    let _ = self.store.hub_enqueue_external(
-                        hub,
-                        &format!("pr_gate:{gate_id}:local_approved"),
-                        &format!(
-                            "PR gate {gate_id} approved locally: branch polyclave/{} now points at {}; it is ready to merge by hand",
-                            published.run_id, published.head_sha
-                        ),
-                    );
-                }
-                Ok(published)
+                let progress =
+                    polyclave_store::GateSettlement::new(&published, delivery, hub_session_id);
+                let merged = self
+                    .store
+                    .attach_settlement(&published, progress)
+                    .map_err(|_| Error::Store)?;
+                polyclave_hub::settlement::reconcile_local(
+                    &self.store,
+                    self.runs.git.clone(),
+                    &merged,
+                )
+                .await
             }
             PrGateKind::JobBranch => {
                 if gate.review_mode == Some(ReviewMode::Off) {
@@ -2156,7 +2172,7 @@ impl Hub {
                 let jb_for_verify = job_branch.clone();
                 let head_for_verify = head.clone();
                 let base_for_verify = expected_base_sha.clone();
-                blocking(move || {
+                let verified_job = blocking(move || {
                     let live_head = polyclave_core::mirror::MirrorManager::branch_tip_oid(
                         FsPath::new(&repo_cwd_owned),
                         &jb_for_verify,
@@ -2196,30 +2212,46 @@ impl Hub {
                         status: 409,
                         detail,
                     })?;
-                    Ok(())
+                    Ok(live_head)
                 })
                 .await?;
                 let runs = self.runs.clone();
-                let jb_for_git = job_branch.clone();
-                let bb_for_git = base_branch.clone();
+                let store = self.store.clone();
+                let snapshot = gate.clone();
                 blocking(move || {
                     runs.store.ensure_writable().map_err(|_| Error::Store)?;
                     admit()?;
                     runs.git
-                        .merge_local_job_branch(
+                        .merge_local_job_branch_guarded(
                             FsPath::new(&run.repo_cwd),
                             FsPath::new(&mirror),
-                            &bb_for_git,
-                            &jb_for_git,
-                            &expected_base_sha,
-                            &head,
+                            polyclave_core::mirror::LocalMerge {
+                                base_branch: &base_branch,
+                                job_branch: &job_branch,
+                                expected_base_sha: &expected_base_sha,
+                                head_sha: &head,
+                            },
+                            |old| {
+                                if old != Some(verified_job.as_str()) {
+                                    return Err(polyclave_core::GitError::Invalid("job branch moved after ownership check"));
+                                }
+                                let delivery = polyclave_store::Delivery::LocalJob {
+                                    repo: run.repo_cwd.clone(),
+                                    job: job_branch.clone(),
+                                    target: base_branch.clone(),
+                                    old_job: verified_job,
+                                };
+                                let progress = polyclave_store::GateSettlement::new(&snapshot, delivery, hub_session_id);
+                                store.begin_local_job_merge(&snapshot, progress)
+                                    .map_err(|_| polyclave_core::GitError::Invalid("could not persist matching local merge intent"))
+                            },
                         )
                         .map_err(|err| match err {
                             polyclave_core::GitError::Invalid(reason)
                             | polyclave_core::GitError::Command(reason) => Error::Http {
                                 status: 409,
                                 detail: format!(
-                                    "cannot fast-forward {bb_for_git} to {jb_for_git}: {reason}; nothing was changed"
+                                    "cannot fast-forward {base_branch} to {job_branch}: {reason}; inspect the current refs before retrying"
                                 ),
                             },
                             polyclave_core::GitError::Io(_) => Error::Store,
@@ -2254,31 +2286,12 @@ impl Hub {
                         polyclave_store::Error::ConflictError => Error::Policy,
                         _ => Error::Store,
                     })?;
-                polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
-                let cleanup_store = self.store.clone();
-                let cleanup_gate = merged.clone();
-                if let Err(err) = blocking(move || {
-                    polyclave_hub::branch_cleanup::cleanup_after_confirmed_merge(
-                        &cleanup_store,
-                        &cleanup_gate,
-                    );
-                    Ok(())
-                })
+                polyclave_hub::settlement::reconcile_local(
+                    &self.store,
+                    self.runs.git.clone(),
+                    &merged,
+                )
                 .await
-                {
-                    eprintln!("branch cleanup failed for local gate {gate_id}: {err:?}");
-                }
-                if let Some(hub) = hub_session_id.as_deref() {
-                    let _ = self.store.hub_enqueue_external(
-                        hub,
-                        &format!("pr_gate:{gate_id}:local_approved"),
-                        &format!(
-                            "PR gate {gate_id} approved locally: {job_branch} merged into {base_branch} at {}",
-                            merged.head_sha
-                        ),
-                    );
-                }
-                Ok(merged)
             }
         }
     }
@@ -2561,7 +2574,28 @@ impl Hub {
             return;
         }
         let gates = self.store.list_pr_gates().unwrap_or_default();
+        let pending = self.store.pending_gate_settlements().unwrap_or_default();
         for gate in gates {
+            if pending.contains(&gate.id)
+                && gate.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly)
+            {
+                let _guard = polyclave_hub::pr_gate::auto_merge_locks()
+                    .lock(&gate.id)
+                    .await;
+                let Ok(current) = self.store.pr_gate(&gate.id) else {
+                    continue;
+                };
+                if let Err(err) = polyclave_hub::settlement::reconcile_local(
+                    &self.store,
+                    self.runs.git.clone(),
+                    &current,
+                )
+                .await
+                {
+                    eprintln!("local settlement pending for {}: {err}", gate.id);
+                }
+                continue;
+            }
             if gate.kind != polyclave_proto::PrGateKind::JobBranch
                 || !matches!(
                     gate.status,
