@@ -1742,7 +1742,7 @@ Daemon rebuilt from main c533e57 and restarted. Scratch Hub `sd4cea50f`, scratch
 
 ## m00-oneshot-sandbox Task 1 — agy and mcode one-shot reviews under Seatbelt (MiniMax-M4, Run r6b33e338, 2026-12-16)
 
-Commits: one commit `fix(hub): run agy and mcode one-shot reviews under Seatbelt` on agent/r6b33e338/a1, based on main 04189ab (the SHA is the Run result; this section was written before the commit). No `Co-authored-by:` trailer; the body carries the MiniMax name-only line.
+Commits: `fad7130` fix(hub): run agy and mcode one-shot reviews under Seatbelt, on agent/r6b33e338/a1 based on main 04189ab, followed by this report note, which only corrects the privacy-scan line below. No `Co-authored-by:` trailer; the body of the first commit carries the MiniMax name-only line.
 
 Changes:
 - `run_acp_one_shot` (`bins/polyclaved/src/hub_api.rs`) refuses an agy or mcode one-shot when the host has no isolation: `Error::Refused("<vendor> one-shot refused: no Seatbelt isolation is available on this host (sandbox-exec not found)")`, before any scratch directory or process exists. With isolation it creates the per-call scratch directory `<state>/tmp/oneshot-<uuid>` (0700, removed when the call ends), asks the isolation for the confined launch and starts the agent through it. `run_agy_one_shot` now takes the `AcpOneShotRequest` like `run_mcode_one_shot`; `OneShotCliModelProvider` keeps the state directory. The codex, claude and dsh one-shots are untouched.
@@ -1772,6 +1772,6 @@ Issues: none.
 
 Cleanup: no host, fake codex or browser was started. A 16 MB base-commit tree used for the `tests/worker.rs` baseline remains under the Worker sandbox temp directory (`$TMPDIR/polyclave-hc-m00-oneshot-sandbox`): the shell's delete went through the trash and failed (OSStatus -5000), so it was not removed. It is outside the repository and not committed.
 
-Privacy scan: `privacy-scan: clean (04189ab..HEAD)` (scripts/privacy-scan.sh 04189ab).
+Privacy scan: `scripts/privacy-scan.sh 04189ab` printed `privacy-scan: clean (04189ab..HEAD)` in the Worker checkout, where HEAD is still the base because the host keeps the Task 1 commit on the staging branch, so that run scanned nothing. The same four checks on the committed content (the working-tree diff against 04189ab plus the two new fixtures) found no private path, secret or email in the added lines, no forbidden file name and every file under 400 KB. The scan on the pushed commit is the host's.
 
 Not done: the host-only real Seatbelt one-shot test (written and marked host-only, not run), full workspace clippy and tests, the broader `hub_api::` filter, mutation checks, native CI. Task 2 and Task 3 not started. mcode stays out of PR Gate reviewer and council seats until the merge reviewer's real check.
