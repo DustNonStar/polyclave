@@ -461,6 +461,17 @@ impl TurnRunner {
             let input = worker_instructions(&work, &prompt);
             let turn = self.prepare(&work, mode, &token)?;
             let step = (|| -> Result<Option<RunDto>> {
+                // PR revisions also use worker_chat, but have their own fresh Attempt.
+                let input = if mode == TurnMode::WorkerChat
+                    && self.runs.attempt_has_receipt(work.attempt.id)?
+                {
+                    format!(
+                        "Run: {}\nAttempt branch: {}\nDiscussion only: this Attempt already has an accepted receipt. Do not edit, commit, stage or submit another result. Completion status cannot change here. A new delivery requires a separately authorized Attempt within budget.\n\n{prompt}",
+                        work.run.id, work.attempt.branch
+                    )
+                } else {
+                    input
+                };
                 let outcome = self.run_process(&work, turn, &token, input, cancel);
                 if let Some(detail) = &outcome.detail {
                     let rid = work.run.id.clone();

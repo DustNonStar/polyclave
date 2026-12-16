@@ -93,6 +93,36 @@ fn worker(args: &[OsString]) -> i32 {
         .find_map(|s| s.strip_prefix("mcp_servers.host.url="))
         .unwrap();
     let url: String = serde_json::from_str(raw).unwrap();
+    if input.contains("Fixture: discuss receipt") {
+        assert!(input.contains("Discussion only"));
+        assert!(!input.contains("Use the host commit_and_stage"));
+        let progress = rpc(
+            &url,
+            &key,
+            "report_progress",
+            json!({"text":"Discussing docs"}),
+        );
+        assert_eq!(progress["result"]["isError"], false);
+        let replay = rpc(
+            &url,
+            &key,
+            "submit_result",
+            json!({
+                "run_id":run, "branch":branch, "sha":git(&["rev-parse", "HEAD"]), "complete":true
+            }),
+        );
+        assert_eq!(replay["result"]["isError"], true);
+        assert_eq!(
+            replay["result"]["structuredContent"]["outcome"],
+            "completion_changed"
+        );
+        return 0;
+    }
+    if input.contains("Fixture: redeliver receipt") {
+        assert_eq!(n, 1, "a fresh worktree must start at the Run baseline");
+        assert!(args.iter().any(|a| a == "resume"));
+        assert!(args.iter().any(|a| a == "fixture-thread"));
+    }
     if input.contains("Fixture: review only report") {
         let report = field(&input, "Fixture report: ")
             .map(|s| s.replace("\\n", "\n"))

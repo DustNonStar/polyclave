@@ -902,7 +902,22 @@ impl RunManager {
                 review_only,
             });
         }
-        let (attempt, git) = self.create_attempt(&run, previous, None, false, None)?;
+        // An authorized redelivery may reuse the conversation, never an old
+        // worktree, result SHA or receipt. The normal eligibility checks above
+        // and the attempt budget in create_attempt still apply.
+        let redelivery = match &previous {
+            Some(prior) => self.attempt_has_receipt(prior.id)?,
+            None => false,
+        };
+        let thread = previous
+            .as_ref()
+            .filter(|_| {
+                redelivery
+                    && (mode == TurnMode::Retry || run.resolution.as_deref() == Some("allow_retry"))
+            })
+            .and_then(|a| a.agent_thread_id.clone());
+        let (attempt, git) =
+            self.create_attempt(&run, previous, None, redelivery, thread.as_deref())?;
         let workspace = match self.git.prepare_attempt(&git) {
             Ok(workspace) => workspace,
             Err(_) => {
@@ -1034,6 +1049,16 @@ impl RunManager {
             workspace,
             reasoning_effort,
             review_only,
+        })
+    }
+
+    pub(crate) fn attempt_has_receipt(&self, attempt_id: i64) -> Result<bool> {
+        self.store.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM results WHERE attempt_id=?1 AND accepted=1)",
+                [attempt_id],
+                |row| row.get(0),
+            )?)
         })
     }
 

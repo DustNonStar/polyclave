@@ -277,6 +277,90 @@ async fn idempotent_receipt_and_conflicting_sha_have_one_accepted_result() {
 }
 
 #[tokio::test]
+async fn receipt_replay_distinguishes_notes_completion_and_delivery_without_rewriting_claims() {
+    let (_dir, store, app) = fixture(None);
+    let (_, invalid) = call(app.clone(), WORKER, "submit_result", submit("c")).await;
+    assert_eq!(invalid["result"]["isError"], true);
+    assert_eq!(accepted(&store), 0);
+
+    let first = json!({
+        "run_id":"run","branch":"agent/run/a1","sha":"a".repeat(40),
+        "complete":false, "tests":"suite", "tests_status":"passed", "not_done":"docs"
+    });
+    let (_, ok) = call(app.clone(), WORKER, "submit_result", first.clone()).await;
+    assert_eq!(ok["result"]["isError"], false);
+    for (field, value, outcome, rejected) in [
+        ("complete", json!(false), "duplicate", false),
+        ("tests", json!("another suite"), "notes_changed", false),
+        ("tests_status", json!("failed"), "notes_changed", false),
+        ("not_done", json!("none"), "notes_changed", false),
+        ("complete", json!(true), "completion_changed", true),
+        // Omission means complete, NOT an idempotent replay of complete:false.
+        ("complete", Value::Null, "completion_changed", true),
+        ("sha", json!("c".repeat(40)), "different_result", true),
+    ] {
+        let mut next = first.clone();
+        next[field] = value;
+        let (_, body) = call(app.clone(), WORKER, "submit_result", next).await;
+        let result = &body["result"];
+        assert_eq!(result["isError"], rejected, "{body}");
+        let info = &result["structuredContent"];
+        assert_eq!(info["outcome"], outcome, "{body}");
+        assert_eq!(info["completion_updated"], false);
+        assert_eq!(info["accepted_complete"], false);
+        assert!(result["content"]
+            .to_string()
+            .contains("Completion status was not updated"));
+    }
+    assert_eq!(accepted(&store), 1);
+    let stored: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT payload_json FROM results WHERE accepted=1",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), first);
+    assert_eq!(
+        claim_rows(&store, &"a".repeat(40)),
+        vec![("worker_claim".into(), "passed".into(), "suite".into())]
+    );
+}
+
+#[tokio::test]
+async fn racing_receipt_completion_changes_are_rechecked_in_the_writer() {
+    // Both verifiers see no receipt before either can enter the writer.
+    let (_dir, store, app) = fixture(Some(Arc::new(Barrier::new(2))));
+    let mut partial = submit("a");
+    partial["complete"] = json!(false);
+    let (a, b) = tokio::join!(
+        call(app.clone(), WORKER, "submit_result", partial),
+        call(app, WORKER, "submit_result", submit("a"))
+    );
+    let results = [&a.1["result"], &b.1["result"]];
+    assert_eq!(results.iter().filter(|r| r["isError"] == false).count(), 1);
+    let loser = results.into_iter().find(|r| r["isError"] == true).unwrap();
+    assert_eq!(loser["structuredContent"]["outcome"], "completion_changed");
+    assert_eq!(loser["structuredContent"]["completion_updated"], false);
+    assert_eq!(accepted(&store), 1);
+    let stored_complete: bool = store
+        .read(|db| {
+            Ok(db.query_row(
+        "SELECT COALESCE(json_extract(payload_json,'$.complete'),1) FROM results WHERE accepted=1",
+        [], |r| r.get(0)
+    )?)
+        })
+        .unwrap();
+    assert_eq!(stored_complete, b.1["result"]["isError"] == false);
+    assert_eq!(
+        loser["structuredContent"]["accepted_complete"],
+        stored_complete
+    );
+}
+
+#[tokio::test]
 async fn cancellation_during_host_verification_prevents_a_receipt() {
     let gate = Arc::new(Barrier::new(2));
     let (_dir, store, app) = fixture(Some(gate.clone()));
