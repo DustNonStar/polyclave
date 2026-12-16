@@ -1729,3 +1729,13 @@ Not done: full host gate/workspace tests, 4 nested sandbox-exec mcode worker tes
 - Task 2 mutation: making `extract_last_json_object` accept only a whole-reply JSON object fails `mcode_one_shot_review_with_narration_and_tool_call_stores_verdict`. The no-JSON test checks the new status_detail and stays green under that mutation, as expected.
 - Review Run r7f13a6e0 (claude-sonnet-5-5, medium): APPROVE WITH NITS, no blockers. Its note that the sandbox-exec mcode Worker tests could not run in its sandbox is covered by the host run above, where they pass.
 - Follow-up kept: Seatbelt for one-shot reviewers (agy and mcode). Task 3 (real M4 Hub turn and PR Gate review) follows.
+
+### m00-mcode-perm Task 3 real check (Claude, 2026-12-16): parsing fixed; the permission premise was wrong
+
+Daemon rebuilt from main c533e57 and restarted. Scratch Hub `sd4cea50f`, scratch repo `/tmp/polyclave-hc/mcode-hub/real-repo`.
+
+- **Hub turn: passed.** 22 s, correct answer, same native thread `mvs_73b6…`. mcode's log shows `permission_mode default`; the turn used only host MCP tools.
+- **PR Gate: review stored.** dsh Worker r1be93c6f added NOTES.md; gate gc885aea5 with reviewer mcode MiniMax-M4 stored an `approve` review with full sections in 38 s and moved to `awaiting_human_approval` (left unapproved; scratch ticket t157799f3 closed). The Task 2 parse fix works on the real reply.
+- **Permission mode `default` is not enough (my error in the m00-mcode-perm premise).** In that review the first `bash` call was sent to Polyclave as `session/request_permission` and denied (`blocked`, DenyAll), but the following `bash` calls (`git diff`, `git grep`, `echo`) were allowed by mcode itself (`core.decision allow`, "Default fast-allow: first word … is non-deletion", category `pureReadFastAllow`). mcode 0.8.8's fast-allow set (`Pes` in chunk-4MUSMSAM.js) includes `cat`, `sed`, `find`, `grep`, `git`, `gh`, `bash`, `sh`, `npm`, `npx`, `cargo`, `make`, `kill`, `mkdir`, `touch`, `tar`, `sqlite3`, `printenv` and more. So in `default` mode Polyclave decides only what mcode's own checks send to it. Hub, Worker and Reviewer stay inside Seatbelt. The PR Gate one-shot reviewer (and anything else on `run_acp_one_shot`) has no sandbox, so an mcode reviewer can still read any file the user can (`cat`, `printenv`) and run `git`/`gh` as the user.
+- Small defect: a second `POST /api/pr-gates/<run>/run` on a run whose per_run gate is escalated returns 500 `internal`; it should be a 409 that says per_run gates cannot be rerun.
+- Until the one-shot reviewer runs under Seatbelt (or mcode can be told to ask for every tool), mcode must not be a PR Gate reviewer or council seat. The Seatbelt follow-up is now blocking for those roles.
