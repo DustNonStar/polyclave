@@ -423,6 +423,59 @@ async fn candidate_proposal_cannot_escalate_or_be_read_as_verified() {
 }
 
 #[tokio::test]
+async fn blind_review_only_has_reporting_tools_not_project_memory_or_advisors() {
+    let (_dir, store, app) = fixture(None);
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,tags_json,status,created_by,created_at,updated_at)
+                 VALUES('m','project','repo','decision','old judgment','priorassessment','[]','verified','user','now','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // The same project memory is legitimately visible to an ordinary Worker.
+    let (_, ordinary) = call(app.clone(), WORKER, "memory_brief", json!({})).await;
+    assert!(ordinary.to_string().contains("priorassessment"));
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET review_only=1 WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    for (name, args) in [
+        ("memory_brief", json!({})),
+        ("memory_search", json!({"query":"priorassessment"})),
+        (
+            "memory_propose",
+            json!({"kind":"decision","title":"new","content":"new"}),
+        ),
+        ("consult", json!({"question":"Prior result?"})),
+        ("commit_and_stage", json!({"message":"not allowed"})),
+    ] {
+        let (status, response) = call(app.clone(), WORKER, name, args).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["error"]["code"], -32601, "{name}: {response}");
+    }
+    let (_, listed) = rpc(app.clone(), WORKER, "tools/list", json!({})).await;
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["submit_result", "report_blocked", "report_progress"]
+    );
+    // A stale nested consult grant must not provide a second route to memory.
+    let (_, nested) = rpc(app, CONSULT, "tools/list", json!({})).await;
+    assert_eq!(nested["result"]["tools"], json!([]));
+}
+
+#[tokio::test]
 async fn memory_brief_respects_serialized_json_byte_budget_and_search_requires_query() {
     let (_dir, store, app) = fixture(None);
     let (_, bad_search) = call(app.clone(), WORKER, "memory_search", json!({})).await;

@@ -753,20 +753,24 @@ fn definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value
     let mut tool = |name, description, p: Value, required: Value| {
         result.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":p,"required":required,"additionalProperties":false}}));
     };
-    tool(
-        "memory_brief",
-        "Read verified project memory",
-        json!({}),
-        json!([]),
-    );
-    tool(
-        "memory_search",
-        "Search verified project memory",
-        json!({"query":str_type}),
-        json!(["query"]),
-    );
+    // Both tools/list and tools/call use this grant. Project memory is not
+    // scoped to the candidate and may include previous reviews.
+    if !review_only {
+        tool(
+            "memory_brief",
+            "Read verified project memory",
+            json!({}),
+            json!([]),
+        );
+        tool(
+            "memory_search",
+            "Search verified project memory",
+            json!({"query":str_type}),
+            json!(["query"]),
+        );
+    }
     if !read_only {
-        if can_stage {
+        if can_stage && !review_only {
             tool(
                 "commit_and_stage",
                 "Commit changes within this Attempt's Ticket scope and publish to its staging branch. Returns the SHA for submit_result.",
@@ -805,6 +809,9 @@ fn definitions(read_only: bool, can_stage: bool, review_only: bool) -> Vec<Value
             json!({"text":str_type}),
             json!(["text"]),
         );
+        if review_only {
+            return result;
+        }
         tool(
             "consult",
             "Ask a depth-one read-only advisor",

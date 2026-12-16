@@ -4409,6 +4409,20 @@ pub fn verify_job_branch_ticket_ownership(
     base_sha: &str,
     head_sha: &str,
 ) -> std::result::Result<(), String> {
+    verified_job_branch_commits(store, ticket_id, git_dir, mirror_dir, base_sha, head_sha)
+        .map(|_| ())
+}
+
+/// Return the exact range checked above so the automatic work list can be
+/// scoped without resolving moving refs again or trusting commit messages.
+pub fn verified_job_branch_commits(
+    store: &Store,
+    ticket_id: &str,
+    git_dir: &Path,
+    mirror_dir: Option<&Path>,
+    base_sha: &str,
+    head_sha: &str,
+) -> std::result::Result<Vec<String>, String> {
     let commits = polyclave_core::mirror::MirrorManager::commit_range_hashes_in_dir(
         git_dir, base_sha, head_sha,
     )
@@ -4420,14 +4434,37 @@ pub fn verify_job_branch_ticket_ownership(
         return Err("job_branch has no commits belonging to this ticket".to_owned());
     }
     let trusted = load_ticket_trusted_commits(store, ticket_id, git_dir, mirror_dir)?;
-    for sha in commits {
-        if !trusted.contains(&sha) {
+    for sha in &commits {
+        if !trusted.contains(sha) {
             return Err(format!(
                 "job_branch commit {sha} does not belong to ticket {ticket_id}"
             ));
         }
     }
-    Ok(())
+    Ok(commits)
+}
+
+/// A referenced plan belongs to the candidate, not the developer's checkout.
+/// Read the blob directly (no checkout filters, path traversal or symlink following).
+pub fn candidate_work_list_plan(repo: &Path, head: &str, path: &str) -> Option<String> {
+    if !is_full_oid(head)
+        || !path.starts_with("docs/superpowers/plans/")
+        || !path.ends_with(".md")
+        || path.contains("..")
+    {
+        return None;
+    }
+    let git = resolve_cli_binary(Path::new("git")).ok()?;
+    let out = clean_git(&git, repo)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args(["cat-file", "blob", "--", &format!("{head}:{path}")])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
 }
 
 fn verify_and_record_job_branch_fix_round(

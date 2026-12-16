@@ -1,6 +1,100 @@
 use super::*;
 
 #[tokio::test]
+async fn blind_job_review_uses_candidate_material_not_review_history_or_live_plan() {
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<String>>);
+    impl ReviewerExecutor for Capture {
+        fn check_available(&self, _spec: &ReviewerSpec) -> HubResult<()> {
+            Ok(())
+        }
+
+        fn run_review<'a>(
+            &'a self,
+            req: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, HubResult<ReviewOutcome>> {
+            assert!(req.cross_review_summary.is_none());
+            self.0
+                .lock()
+                .unwrap()
+                .push(polyclave_hub::pr_gate::build_reviewer_prompt(&req, None));
+            ApprovingB2Reviewer.run_review(req)
+        }
+    }
+
+    let (dir, hub, _rx) = test_hub().await;
+    let plan = dir.path().join("repo/docs/superpowers/plans/current.md");
+    std::fs::create_dir_all(plan.parent().unwrap()).unwrap();
+    std::fs::write(&plan, "candidate-plan-constraint").unwrap();
+    let (_, _, run2, _, _, head) = setup_two_run_job_branch_fixture(dir.path(), &hub, "lead/blind");
+    std::fs::write(&plan, "unpublished-draft").unwrap();
+    hub.store.write(|db| {
+        // Gate-generated revision instructions contain the previous seat's feedback.
+        db.execute_batch(
+            "UPDATE runs SET instructions='task 1 see docs/superpowers/plans/current.md' WHERE id='rb0000001';
+             UPDATE runs SET request_id='gate-revise-g1-1', instructions='Address the following PR review comments on job branch lead/blind: prior-seat-verdict' WHERE id='rb0000002';
+             INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+             SELECT 'w-prior','Prior','worker',vendor,repo_cwd,profile_id,provider_model,'now'
+             FROM sessions WHERE id='w-b2-2';
+             INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                               mirror_remote,base_branch,base_sha,status,review_only,created_at,updated_at)
+             SELECT 'r-prior',ticket_id,hub_session_id,'w-prior','old-review',repo_cwd,vendor,'prior-blind-instructions',
+                    mirror_remote,base_branch,base_sha,'done',1,'now','now' FROM runs WHERE id='rb0000002';"
+        )?;
+        Ok(())
+    }).unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    let capture = Arc::new(Capture::default());
+    hub.set_reviewer(capture.clone());
+    let response = daemon_router(&hub)
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run2}/run"),
+            json!({"branch":"lead/blind"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let gate: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(gate_id).await;
+    let gate = hub.store.pr_gate(gate_id).unwrap();
+    assert_eq!(gate.head_sha, head);
+    let prompt = capture
+        .0
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("blind prompt");
+    assert!(prompt.contains("pub fn one()") && prompt.contains("pub fn two()"));
+    let Ok((resumed, _)) = hub.prepare_job_branch_resume(&gate) else {
+        panic!("expected the same candidate on recovery");
+    };
+    for material in [&prompt[..], resumed.work_list.as_deref().unwrap()] {
+        assert!(material.contains("deliver local_only job") && material.contains("task 1"));
+        let unexpected: Vec<_> = [
+            "prior-seat-verdict",
+            "prior-blind-instructions",
+            "unpublished-draft",
+        ]
+        .into_iter()
+        .filter(|marker| material.contains(marker))
+        .collect();
+        assert!(unexpected.is_empty(), "unexpected material: {unexpected:?}");
+        assert!(material.contains("candidate-plan-constraint"));
+    }
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn codex_tier_host_route_validates_and_clears() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);
