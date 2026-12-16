@@ -151,8 +151,10 @@ fn fake_codex(root: &FsPath, script: &str) -> OneShotCliModelProvider {
     OneShotCliModelProvider {
         vendor: Vendor::Codex,
         executable: cli,
+        state: root.to_path_buf(),
         isolated_home: home,
         workdir: work,
+        seat_repo: None,
     }
 }
 

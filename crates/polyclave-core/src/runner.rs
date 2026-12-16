@@ -497,8 +497,7 @@ impl TurnRunner {
                 && self.runs.guard_prelaunch(
                     &work.attempt,
                     self.runs.attempt_has_receipt(work.attempt.id),
-                )?
-            {
+                )? {
                 format!(
                     "Run: {}\nAttempt branch: {}\nDiscussion only: this Attempt already has an accepted receipt. Do not edit, commit, stage or submit another result. Completion status cannot change here. A new delivery requires a separately authorized Attempt within budget.\n\n{prompt}",
                     work.run.id, work.attempt.branch

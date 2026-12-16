@@ -4,8 +4,7 @@ use crate::{
     publish_origin::{resolve_publish_target, PublishTarget},
     scm::{
         publication, BoxFuture, OpenPrRequest, PrState, ReviewEvent, ScmClient, ScmError,
-        SecretToken,
-        SubmitReviewRequest,
+        SecretToken, SubmitReviewRequest,
     },
     Error, Result,
 };
@@ -28,8 +27,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-mod ci;
 mod candidate;
+mod ci;
 use candidate::{CandidateReview, ReviewAnchor};
 
 const MAX_REVISE_ROUNDS: u32 = 2;
@@ -3532,7 +3531,9 @@ async fn execute_per_run_pr_gate(
         );
         }
     }
-    if !local && publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &req.head_sha).is_none() {
+    if !local
+        && publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &req.head_sha).is_none()
+    {
         return escalate(
             deps,
             &gate.id,

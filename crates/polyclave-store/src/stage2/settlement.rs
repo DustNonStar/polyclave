@@ -189,7 +189,11 @@ impl Store {
                 "UPDATE pr_gates SET status='merged', status_detail=NULL, auto_merge_armed=0,
                         result_published_sha=COALESCE(?3, result_published_sha),
                         settlement_json=?2 WHERE id=?1",
-                params![snapshot.id, serde_json::to_string(&progress)?, result_published],
+                params![
+                    snapshot.id,
+                    serde_json::to_string(&progress)?,
+                    result_published
+                ],
             )?;
             publish_pr_gate(db, &snapshot.id)
         })

@@ -2407,7 +2407,6 @@ impl MeshWriteGrant {
         }
         Ok(())
     }
-
 }
 
 async fn mesh_worker_run(

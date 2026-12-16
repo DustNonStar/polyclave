@@ -398,7 +398,8 @@ impl ScmObserver {
                 && crate::pr_gate::check_open_candidate(&gate, &pr_state).is_err()
             {
                 // Re-read under the per-gate lock before revoking the old arm.
-                crate::pr_gate::reconcile_arms(&self.store, self.scm.as_ref(), vec![gate], false).await?;
+                crate::pr_gate::reconcile_arms(&self.store, self.scm.as_ref(), vec![gate], false)
+                    .await?;
                 continue;
             }
 
@@ -553,7 +554,9 @@ impl ScmObserver {
                         repo_slug: gate.repo_slug.clone(),
                         pr_number,
                         kind: ObservedEventKind::HumanReview,
-                        summary: format!("{label} merged on GitHub; {issue}; verification required"),
+                        summary: format!(
+                            "{label} merged on GitHub; {issue}; verification required"
+                        ),
                     };
                     if self.emit_event(policy.as_ref(), &ev, "merged_unverified", None) {
                         events.push(ev);

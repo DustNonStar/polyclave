@@ -17,7 +17,9 @@
 //! The bridge runs as `polyclaved __agy-acp-bridge ...` (or in-process via
 //! [`run_bridge`] for one-shot reviews). The prompt arrives on stdin and any
 //! host token in `POLYCLAVE_MCP_TOKEN`; neither is ever put on a command line.
+use crate::{apply_temp_dir_env, base_environment, private_dir, Error as AdapterError};
 use polyclave_os::{canonical_real_path, ManagedChild};
+use polyclave_proto::Vendor;
 use serde_json::{json, Value};
 use std::{
     ffi::OsString,
@@ -61,6 +63,14 @@ impl AcpAgent {
             "agy" => Some(Self::Agy),
             "mcode" => Some(Self::Mcode),
             _ => None,
+        }
+    }
+
+    /// The vendor this agent belongs to.
+    pub fn vendor(self) -> Vendor {
+        match self {
+            Self::Agy => Vendor::Agy,
+            Self::Mcode => Vendor::Mcode,
         }
     }
 }
@@ -239,6 +249,74 @@ pub fn acp_bridge_args(opts: &AcpBridgeOptions) -> Vec<OsString> {
         args.push("--strict-resume".into());
     }
     args
+}
+
+/// The confined launch of a one-shot ACP agent, as verified by the host's
+/// isolation.
+///
+/// The bridge stays in the Hub and starts the agent through `program` with
+/// `args` in front of the agent's own arguments, so the agent and everything it
+/// starts inherit the confinement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OneShotLaunch {
+    /// Program the bridge starts instead of the agent binary.
+    pub program: PathBuf,
+    /// Arguments in front of the agent's own arguments. They end with the agent
+    /// executable, as the host's isolation returns it.
+    pub args: Vec<OsString>,
+    /// Per-call scratch directory used as the agent's `TMPDIR`/`TMP`/`TEMP`.
+    pub scratch: PathBuf,
+}
+
+/// Host confinement for a one-shot ACP reviewer or council seat (`agy`,
+/// `mcode`).
+///
+/// Implemented by the host's `WorkerIsolation` Seatbelt isolation, which builds
+/// the same reviewer profile a `review_only` Run gets. A host without an
+/// implementation has none, and a one-shot must then be refused: it never runs
+/// unconfined.
+pub trait OneShotIsolation: Send + Sync {
+    /// Returns the program to start and the arguments in front of `agent`'s own
+    /// arguments, ending with `agent` itself.
+    ///
+    /// `workdir` is the directory the agent reviews: readable, never writable.
+    /// `home` is the agent's Hub home and `writable` the further writable roots
+    /// (the per-call scratch directory, the mcode launcher's marker directory).
+    fn verified_one_shot_command(
+        &self,
+        vendor: Vendor,
+        agent: &Path,
+        workdir: &Path,
+        home: &Path,
+        writable: &[PathBuf],
+    ) -> Result<(PathBuf, Vec<OsString>), AdapterError>;
+}
+
+/// The host's one-shot isolation: the `WorkerIsolation` Seatbelt isolation on
+/// macOS, `None` where the platform has no isolation implementation.
+pub fn one_shot_isolation(state_dir: &Path) -> Option<Arc<dyn OneShotIsolation>> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::MacosSeatbeltIsolation::detect(state_dir)
+            .map(|isolation| Arc::new(isolation) as Arc<dyn OneShotIsolation>)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state_dir;
+        None
+    }
+}
+
+/// Creates the per-call scratch directory of a one-shot under `<state>/tmp`
+/// (`0700`) and returns its canonical path. The caller removes it when the
+/// one-shot ends.
+pub fn one_shot_scratch_dir(state_dir: &Path) -> Result<PathBuf, AdapterError> {
+    private_dir(&state_dir.join("tmp"))?;
+    let scratch = state_dir
+        .join("tmp")
+        .join(format!("oneshot-{}", uuid::Uuid::new_v4()));
+    private_dir(&scratch)?;
+    Ok(canonical_real_path(&scratch)?)
 }
 
 /// Parses the bridge arguments that follow [`AGY_ACP_BRIDGE_ARG`].
@@ -1456,6 +1534,7 @@ fn spawn_with_control(
     cancel: BridgeCancel,
     deadline: Option<Instant>,
     mode: ProcessTreeMode,
+    launch: Option<&OneShotLaunch>,
 ) -> Result<Session, BridgeError> {
     let label = opts.agent.as_str();
     if cancel.is_cancelled() {
@@ -1466,15 +1545,31 @@ fn spawn_with_control(
             "{label} acp timed out before start"
         )));
     }
-    let mut command = Command::new(&opts.executable);
+    let mut command = match launch {
+        Some(launch) => {
+            let mut command = Command::new(&launch.program);
+            command.args(&launch.args);
+            // A confined one-shot gets the minimal Worker/Reviewer environment,
+            // never the Hub's own, with its temp dir inside the per-call scratch.
+            let mut env = base_environment();
+            apply_temp_dir_env(&launch.scratch, &mut env, &[]).map_err(|_| {
+                BridgeError::Other(format!("could not prepare the {label} acp temp dir"))
+            })?;
+            command.env_clear();
+            command.envs(env);
+            command
+        }
+        None => Command::new(&opts.executable),
+    };
     match opts.agent {
         AcpAgent::Agy => {
             command.arg("acp").arg("--gemini-dir").arg(&opts.data_dir);
             // A Worker (the `worker` policy) always runs under the host Seatbelt
             // profile (decision 19). agy's own `--sandbox` cannot nest inside it and
             // writes profiles into the user's real home, which the host profile
-            // denies, so its shell tool would fail. Hub and reviewer launches keep it.
-            if opts.permission_policy != PermissionPolicy::Worker {
+            // denies, so its shell tool would fail. Hub and reviewer launches keep it;
+            // a confined one-shot is under the host profile too, so it drops it.
+            if opts.permission_policy != PermissionPolicy::Worker && launch.is_none() {
                 command.arg("--sandbox");
             }
             for dir in &opts.add_dirs {
@@ -1690,6 +1785,7 @@ fn drive_with_control(
     out: &mut impl Write,
     control: BridgeControl,
     mode: ProcessTreeMode,
+    launch: Option<&OneShotLaunch>,
 ) -> Result<(), BridgeError> {
     let mcp = match (opts.mcp_url.as_deref(), token.filter(|t| !t.is_empty())) {
         (Some(url), Some(tok)) => host_mcp_servers(url, tok),
@@ -1706,7 +1802,7 @@ fn drive_with_control(
             .checked_add(duration)
             .unwrap_or_else(Instant::now)
     });
-    let mut session = spawn_with_control(opts, token, cancel, deadline, mode)?;
+    let mut session = spawn_with_control(opts, token, cancel, deadline, mode, launch)?;
     session.call(
         "initialize",
         json!({"protocolVersion": 1, "clientCapabilities": {}}),
@@ -1890,6 +1986,31 @@ pub fn run_acp_bridge_with_control(
     run_acp_bridge_with_mode(opts, prompt, token, out, control, ProcessTreeMode::Isolated)
 }
 
+/// Runs one turn through `agy acp` or `mcode acp` for a one-shot review or
+/// council seat, starting the agent through `launch`, the host's confined
+/// launch; prints `parse_agy` lines to `out`, ending with a `result` line;
+/// returns the exit code.
+///
+/// The caller must have obtained `launch` from the host's
+/// [`OneShotIsolation`]; without one the agent must not be started.
+pub fn run_acp_one_shot_bridge(
+    opts: &AcpBridgeOptions,
+    prompt: &str,
+    out: &mut impl Write,
+    control: BridgeControl,
+    launch: &OneShotLaunch,
+) -> i32 {
+    run_acp_bridge_with_launch(
+        opts,
+        prompt,
+        None,
+        out,
+        control,
+        ProcessTreeMode::Isolated,
+        Some(launch),
+    )
+}
+
 fn run_acp_bridge_with_mode(
     opts: &AcpBridgeOptions,
     prompt: &str,
@@ -1898,7 +2019,19 @@ fn run_acp_bridge_with_mode(
     control: BridgeControl,
     mode: ProcessTreeMode,
 ) -> i32 {
-    match drive_with_control(opts, prompt, token, out, control, mode) {
+    run_acp_bridge_with_launch(opts, prompt, token, out, control, mode, None)
+}
+
+fn run_acp_bridge_with_launch(
+    opts: &AcpBridgeOptions,
+    prompt: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    control: BridgeControl,
+    mode: ProcessTreeMode,
+    launch: Option<&OneShotLaunch>,
+) -> i32 {
+    match drive_with_control(opts, prompt, token, out, control, mode, launch) {
         Ok(()) => finish(out, None, None, token),
         Err(BridgeError::MissingSession(message)) => {
             finish(out, Some(&message), Some(SESSION_NOT_FOUND_CODE), token)

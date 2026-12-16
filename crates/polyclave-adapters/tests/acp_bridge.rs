@@ -3045,3 +3045,119 @@ fn mcode_acp_bridge_fails_closed_when_permission_mode_missing_rejected_or_stays_
         );
     }
 }
+
+/// The one-shot reviewer launch reuses the reviewer profile: the workdir is
+/// readable only, and only the agent's Hub home, the per-call scratch
+/// directory and the mcode launcher's marker directory are writable. No host
+/// MCP port and no dev port is opened on loopback, because a one-shot has
+/// neither.
+#[cfg(target_os = "macos")]
+#[test]
+fn one_shot_reviewer_profile_keeps_the_workdir_read_only_and_only_named_roots_writable() {
+    use polyclave_adapters::acp::OneShotIsolation;
+    use polyclave_adapters::MacosSeatbeltIsolation;
+    use polyclave_proto::Vendor;
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let workdir = root.join("workdir");
+    let home = state.join("hub-homes/mcode");
+    let scratch = state.join("tmp/oneshot-1");
+    let active = root.join("install/.mcode-active");
+    let fake_home = root.join("fake-home");
+    for d in [&state, &workdir, &home, &scratch, &active, &fake_home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let agent = root.join("agent");
+    std::fs::write(&agent, b"").unwrap();
+
+    let isolation = MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home.clone())
+        .with_proxy_urls(Vec::new());
+
+    for (vendor, tag) in [(Vendor::Mcode, "mcode"), (Vendor::Agy, "agy")] {
+        let (program, args) = isolation
+            .verified_one_shot_command(
+                vendor,
+                &agent,
+                &workdir,
+                &home,
+                &[scratch.clone(), active.clone()],
+            )
+            .unwrap();
+        assert_eq!(program, Path::new("/usr/bin/sandbox-exec"), "{tag}");
+        assert_eq!(args[0], "-p", "{tag}");
+        assert_eq!(args[2], agent.as_os_str(), "{tag}");
+        let profile = args[1].to_str().unwrap();
+
+        let write_line = profile
+            .lines()
+            .find(|line| line.starts_with("(allow file-write*"))
+            .unwrap_or_else(|| panic!("{tag}: allow file-write* rule"));
+        for root in [&home, &scratch, &active] {
+            assert!(
+                write_line.contains(&format!("(subpath \"{}\")", root.display())),
+                "{tag}: {} must be writable: {write_line}",
+                root.display()
+            );
+        }
+        assert!(
+            !write_line.contains(&format!("(subpath \"{}\")", workdir.display())),
+            "{tag}: the workdir must not be writable: {write_line}"
+        );
+        // Reads under the state dir are denied except for the allowed roots.
+        assert!(
+            profile.contains(&format!(
+                "(deny file-read* (require-all (subpath \"{}\")",
+                state.display()
+            )),
+            "{tag}: {profile}"
+        );
+        // The vendor API network is allowed, with no loopback port.
+        assert!(profile.contains("(allow network-outbound"), "{tag}");
+        assert!(
+            !profile.contains("(remote tcp \"localhost:"),
+            "{tag}: {profile}"
+        );
+        if vendor == Vendor::Mcode {
+            assert!(
+                profile.contains(&format!(
+                    "(subpath \"{}\")",
+                    fake_home.join(".minimax").display()
+                )),
+                "{tag}: the real ~/.minimax must stay unreadable: {profile}"
+            );
+            assert!(!profile.contains("(allow pseudo-tty)"), "{tag}");
+        } else {
+            // The agy path narrows ~/.gemini to its login files and skills
+            // (no blanket same-vendor exemption) and denies every other
+            // vendor's directory, as it does for a Worker or Reviewer Run.
+            let gemini_root = fake_home.join(".gemini");
+            assert!(
+                profile.contains(&format!(
+                    "(deny file-read* (require-all (subpath \"{}\") (require-not (require-any ",
+                    gemini_root.display()
+                )),
+                "{tag}: {profile}"
+            );
+            assert!(
+                profile.contains(&format!(
+                    "(subpath \"{}\")",
+                    gemini_root.join("skills").display()
+                )),
+                "{tag}: {profile}"
+            );
+            assert!(
+                profile.contains(&format!(
+                    "(subpath \"{}\")",
+                    fake_home.join(".minimax").display()
+                )),
+                "{tag}: the real ~/.minimax must stay unreadable: {profile}"
+            );
+            assert!(profile.contains("(allow pseudo-tty)"), "{tag}");
+        }
+    }
+}

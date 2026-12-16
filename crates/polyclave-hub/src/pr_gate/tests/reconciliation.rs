@@ -90,25 +90,29 @@ async fn remote(gate: &PrGateDto) -> (GitHubScmClient, Arc<Remote>) {
         )
         .route(
             "/repos/org/repo/commits/{sha}/check-runs",
-            get(|axum::extract::Path(sha): axum::extract::Path<String>| async move {
-                Json(json!({
-                    "total_count": 1,
-                    "check_runs": [{
-                        "id": 1,
-                        "name": "build",
-                        "app": {"id": 45},
-                        "head_sha": sha,
-                        "status": "completed",
-                        "conclusion": "success"
-                    }]
-                }))
-            }),
+            get(
+                |axum::extract::Path(sha): axum::extract::Path<String>| async move {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "id": 1,
+                            "name": "build",
+                            "app": {"id": 45},
+                            "head_sha": sha,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                },
+            ),
         )
         .route(
             "/repos/org/repo/commits/{sha}/status",
-            get(|axum::extract::Path(sha): axum::extract::Path<String>| async move {
-                Json(json!({"sha": sha, "total_count": 0, "statuses": [], "state": "pending"}))
-            }),
+            get(
+                |axum::extract::Path(sha): axum::extract::Path<String>| async move {
+                    Json(json!({"sha": sha, "total_count": 0, "statuses": [], "state": "pending"}))
+                },
+            ),
         )
         .with_state(remote.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

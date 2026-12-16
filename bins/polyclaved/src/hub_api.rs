@@ -252,6 +252,7 @@ impl Drop for CancelBridgeOnDrop {
 struct AcpOneShotRequest {
     agent: polyclave_adapters::acp::AcpAgent,
     executable: PathBuf,
+    state_dir: PathBuf,
     isolated_home: PathBuf,
     workdir: PathBuf,
     model: String,
@@ -261,10 +262,80 @@ struct AcpOneShotRequest {
     timeout: Duration,
 }
 
+/// Removes a one-shot's per-call scratch directory when the call ends.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+type OneShotIsolationOverrides =
+    HashMap<PathBuf, Option<Arc<dyn polyclave_adapters::acp::OneShotIsolation>>>;
+
+/// Test-only: the confinement one-shot ACP reviews use for a state directory.
+/// Production always resolves the host's isolation; a Worker sandbox cannot
+/// nest `sandbox-exec`, so its tests register a pass-through or none.
+#[cfg(test)]
+static ONE_SHOT_ISOLATION_OVERRIDES: Mutex<Option<OneShotIsolationOverrides>> = Mutex::new(None);
+
+#[cfg(test)]
+fn set_one_shot_isolation_for_tests(
+    state: &FsPath,
+    isolation: Option<Arc<dyn polyclave_adapters::acp::OneShotIsolation>>,
+) {
+    let key = polyclave_os::canonical_real_path(state).unwrap_or_else(|_| state.to_path_buf());
+    ONE_SHOT_ISOLATION_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, isolation);
+}
+
+/// Test-only confinement that starts the agent directly, as the one-shot did
+/// before it ran under the host's isolation.
+#[cfg(test)]
+struct PassThroughOneShotIsolation;
+
+#[cfg(test)]
+impl polyclave_adapters::acp::OneShotIsolation for PassThroughOneShotIsolation {
+    fn verified_one_shot_command(
+        &self,
+        _vendor: Vendor,
+        agent: &FsPath,
+        _workdir: &FsPath,
+        _home: &FsPath,
+        _writable: &[PathBuf],
+    ) -> Result<(PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error> {
+        Ok((agent.to_path_buf(), Vec::new()))
+    }
+}
+
+/// The host's confinement for an agy or mcode one-shot; `None` refuses it.
+fn one_shot_isolation_for(
+    state_dir: &FsPath,
+) -> Option<Arc<dyn polyclave_adapters::acp::OneShotIsolation>> {
+    #[cfg(test)]
+    {
+        let key = polyclave_os::canonical_real_path(state_dir)
+            .unwrap_or_else(|_| state_dir.to_path_buf());
+        let overrides = ONE_SHOT_ISOLATION_OVERRIDES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(isolation) = overrides.as_ref().and_then(|map| map.get(&key)) {
+            return isolation.clone();
+        }
+    }
+    polyclave_adapters::acp::one_shot_isolation(state_dir)
+}
+
 async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     let AcpOneShotRequest {
         agent,
         executable,
+        state_dir,
         isolated_home,
         workdir,
         model,
@@ -277,11 +348,42 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     let _cancel_guard = CancelBridgeOnDrop(cancel.clone());
     let cancel_for_task = cancel.clone();
     let (text, reasoning, code) = spawn_blocking(move || {
+        let label = agent.as_str();
+        // Fail closed: an agy or mcode one-shot never runs without the host's
+        // confinement.
+        let Some(isolation) = one_shot_isolation_for(&state_dir) else {
+            return Err(Error::Refused(format!(
+                "{label} one-shot refused: no Seatbelt isolation is available on this host (sandbox-exec not found)"
+            )));
+        };
         let resolved =
             polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
         if agent == polyclave_adapters::acp::AcpAgent::Agy {
             let _ = std::fs::remove_file(isolated_home.join("mcp_config.json"));
         }
+        let scratch = polyclave_adapters::acp::one_shot_scratch_dir(&state_dir)
+            .map_err(|_| Error::NotStarted)?;
+        let _scratch_guard = RemoveDirOnDrop(scratch.clone());
+        let mut writable = vec![scratch.clone()];
+        if agent == polyclave_adapters::acp::AcpAgent::Mcode {
+            // The real launcher writes its process marker before anything else;
+            // only that marker directory of the install is writable.
+            writable.extend(polyclave_adapters::mcode_active_dir(&resolved));
+        }
+        let (program, args) = isolation
+            .verified_one_shot_command(
+                agent.vendor(),
+                &resolved,
+                &workdir,
+                &isolated_home,
+                &writable,
+            )
+            .map_err(|_| Error::NotStarted)?;
+        let launch = polyclave_adapters::acp::OneShotLaunch {
+            program,
+            args,
+            scratch,
+        };
         let opts = polyclave_adapters::acp::AcpBridgeOptions {
             agent,
             executable: resolved,
@@ -303,15 +405,15 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
             strict_resume: false,
         };
         let mut sink = AgyBridgeSink::new(events.clone());
-        let code = polyclave_adapters::acp::run_acp_bridge_with_control(
+        let code = polyclave_adapters::acp::run_acp_one_shot_bridge(
             &opts,
             &prompt,
-            None,
             &mut sink,
             polyclave_adapters::acp::BridgeControl {
                 timeout: Some(timeout),
                 cancel: Some(cancel_for_task),
             },
+            &launch,
         );
         sink.finish();
         let _ = events.send(ProviderEvent::Finished);
@@ -331,38 +433,114 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     })
 }
 
-async fn run_agy_one_shot(
-    executable: PathBuf,
-    isolated_home: PathBuf,
-    workdir: PathBuf,
-    model: String,
-    prompt: String,
-    events: broadcast::Sender<ProviderEvent>,
-    timeout: Duration,
-) -> HubResult<HubReply> {
-    run_acp_one_shot(AcpOneShotRequest {
-        agent: polyclave_adapters::acp::AcpAgent::Agy,
-        executable,
-        isolated_home,
-        workdir,
-        model,
-        reasoning_effort: None,
-        prompt,
-        events,
-        timeout,
-    })
-    .await
+async fn run_agy_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
+    run_acp_one_shot(req).await
 }
 
 async fn run_mcode_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     run_acp_one_shot(req).await
 }
 
+/// Runs an agy or mcode council seat against a detached snapshot of `repo` at
+/// its current HEAD instead of the live checkout.
+///
+/// The snapshot is the disposable worktree a PR Gate reviewer gets
+/// (`WorktreeManager`), which the one-shot's reviewer profile keeps read-only.
+/// It is removed when the seat finishes and when the call is cancelled: the
+/// guard lives in this future, which the council drops on cancellation.
+async fn run_seat_one_shot_in_snapshot(
+    req: AcpOneShotRequest,
+    repo: PathBuf,
+) -> HubResult<HubReply> {
+    // The snapshot code accepts only a canonical repository path, and a
+    // repo_cwd may reach it through a symlink (/tmp, /var on macOS).
+    let (repo, head) = spawn_blocking(move || {
+        let repo = polyclave_os::canonical_real_path(&repo).map_err(|err| {
+            format!(
+                "council seat refused: `{}` cannot be resolved: {err}",
+                repo.display()
+            )
+        })?;
+        let head = repo_head_commit(&repo)?;
+        Ok::<_, String>((repo, head))
+    })
+    .await
+    .map_err(|_| Error::Transport)?
+    .map_err(Error::Refused)?;
+    let outcome = polyclave_core::worktree::WorktreeManager::with_disposable_review_worktree_async(
+        &repo,
+        &head,
+        move |snapshot| async move {
+            Ok::<_, polyclave_core::GitError>(
+                run_acp_one_shot(AcpOneShotRequest {
+                    workdir: snapshot,
+                    ..req
+                })
+                .await,
+            )
+        },
+    )
+    .await;
+    match outcome {
+        Ok(reply) => reply,
+        Err(err) => Err(Error::Refused(format!(
+            "council seat refused: no detached snapshot of `{}` at HEAD {head}: {err}",
+            repo.display()
+        ))),
+    }
+}
+
+/// The commit `repo` has checked out: the commit a council seat snapshot is
+/// detached at. `Err` names why there is none, so the seat is refused instead
+/// of falling back to the live checkout.
+fn repo_head_commit(repo: &FsPath) -> Result<String, String> {
+    let git = polyclave_os::resolve_cli_binary(FsPath::new("git"))
+        .map_err(|_| "git was not found on PATH".to_owned())?;
+    let mut cmd = std::process::Command::new(git);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    let out = cmd
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .output()
+        .map_err(|err| format!("could not run git in `{}`: {err}", repo.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`{}` has no commit at HEAD: {}",
+            repo.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let head = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if head.is_empty() {
+        return Err(format!("`{}` reported an empty HEAD", repo.display()));
+    }
+    Ok(head)
+}
+
 struct OneShotCliModelProvider {
     vendor: Vendor,
     executable: PathBuf,
+    state: PathBuf,
     isolated_home: PathBuf,
     workdir: PathBuf,
+    /// Set for an agy or mcode council seat: every call reviews a detached
+    /// snapshot of this repository at its current HEAD, never the live checkout.
+    seat_repo: Option<PathBuf>,
 }
 
 impl OneShotCliModelProvider {
@@ -395,9 +573,47 @@ impl OneShotCliModelProvider {
         Ok(Self {
             vendor,
             executable,
+            state: state.to_path_buf(),
             isolated_home,
             workdir: workdir.to_path_buf(),
+            seat_repo: None,
         })
+    }
+
+    /// A council seat for `repo_cwd`. An agy or mcode seat never runs in the
+    /// live checkout: each call gets its own detached snapshot of the repository
+    /// at its current HEAD, removed when the call ends or is cancelled. The
+    /// other one-shot vendors keep reviewing `repo_cwd` as before.
+    fn for_council_seat(vendor: Vendor, state: &FsPath, repo_cwd: &FsPath) -> HubResult<Self> {
+        Self::council_seat(vendor, None, state, repo_cwd)
+    }
+
+    #[cfg(test)]
+    fn for_council_seat_with_bin(
+        vendor: Vendor,
+        executable: &FsPath,
+        state: &FsPath,
+        repo_cwd: &FsPath,
+    ) -> HubResult<Self> {
+        Self::council_seat(vendor, Some(executable), state, repo_cwd)
+    }
+
+    fn council_seat(
+        vendor: Vendor,
+        override_executable: Option<&FsPath>,
+        state: &FsPath,
+        repo_cwd: &FsPath,
+    ) -> HubResult<Self> {
+        let mut provider = match override_executable {
+            Some(executable) => {
+                Self::from_vendor_with_executable(vendor, Some(executable), state, repo_cwd)?
+            }
+            None => Self::from_vendor(vendor, state, repo_cwd)?,
+        };
+        if matches!(vendor, Vendor::Agy | Vendor::Mcode) {
+            provider.seat_repo = Some(repo_cwd.to_path_buf());
+        }
+        Ok(provider)
     }
 }
 
@@ -420,8 +636,10 @@ impl OneShotCliModelProvider {
     ) -> ProviderFuture<'_> {
         let vendor = self.vendor;
         let executable = self.executable.clone();
+        let state = self.state.clone();
         let isolated_home = self.isolated_home.clone();
         let workdir = self.workdir.clone();
+        let seat_repo = self.seat_repo.clone();
         Box::pin(async move {
             let mut prompt = String::new();
             for msg in &request.messages {
@@ -441,30 +659,40 @@ impl OneShotCliModelProvider {
             let model = request.model.clone();
             let reasoning_effort = request.reasoning_effort;
             if vendor == Vendor::Agy {
-                return run_agy_one_shot(
+                let req = AcpOneShotRequest {
+                    agent: polyclave_adapters::acp::AcpAgent::Agy,
                     executable,
+                    state_dir: state,
                     isolated_home,
                     workdir,
                     model,
+                    reasoning_effort: None,
                     prompt,
                     events,
-                    AGY_REVIEW_TIMEOUT,
-                )
-                .await;
+                    timeout,
+                };
+                return match seat_repo {
+                    Some(repo) => run_seat_one_shot_in_snapshot(req, repo).await,
+                    None => run_agy_one_shot(req).await,
+                };
             }
             if vendor == Vendor::Mcode {
-                return run_mcode_one_shot(AcpOneShotRequest {
+                let req = AcpOneShotRequest {
                     agent: polyclave_adapters::acp::AcpAgent::Mcode,
                     executable,
+                    state_dir: state,
                     isolated_home,
                     workdir,
                     model,
                     reasoning_effort,
                     prompt,
                     events,
-                    timeout: AGY_REVIEW_TIMEOUT,
-                })
-                .await;
+                    timeout,
+                };
+                return match seat_repo {
+                    Some(repo) => run_seat_one_shot_in_snapshot(req, repo).await,
+                    None => run_mcode_one_shot(req).await,
+                };
             }
             let scratch = one_shot::Scratch::create(&isolated_home)?;
             let patch_path = if vendor == Vendor::Dsh {
@@ -1674,27 +1902,27 @@ impl Hub {
                 "openai_compat" => {
                     Arc::new(ApiHubProvider::from_registered(&self.store, &profile_id)?)
                 }
-                "codex_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "codex_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Codex,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "claude_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "claude_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Claude,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "agy_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "agy_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Agy,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "dsh_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "dsh_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Dsh,
                     &self.state,
                     FsPath::new(repo_cwd),
                 )?),
-                "mcode_cli" => Arc::new(OneShotCliModelProvider::from_vendor(
+                "mcode_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
                     Vendor::Mcode,
                     &self.state,
                     FsPath::new(repo_cwd),
@@ -1725,7 +1953,7 @@ impl Hub {
                 let provider = if let Some(p) = available.iter().find(|p| p.vendor == seat.vendor) {
                     p.provider.clone()
                 } else if reviewer_cli_name(seat.vendor).is_some() {
-                    Arc::new(OneShotCliModelProvider::from_vendor(
+                    Arc::new(OneShotCliModelProvider::for_council_seat(
                         seat.vendor,
                         &self.state,
                         FsPath::new(repo),
@@ -2222,6 +2450,25 @@ impl Hub {
         format!("job:{repo}:{branch}")
     }
 
+    /// The id of the per_run gate already opened for `run_id`, when it is escalated.
+    fn escalated_per_run_gate(&self, run_id: &str) -> HubResult<Option<String>> {
+        let run_id = run_id.to_owned();
+        self.store
+            .read(move |db| {
+                let mut stmt = db.prepare(
+                    "SELECT id FROM pr_gates
+                     WHERE run_id = ?1 AND kind = 'per_run' AND status = 'escalated'
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                )?;
+                let mut rows = stmt.query([&run_id])?;
+                Ok(rows
+                    .next()?
+                    .map(|row| row.get::<_, String>(0))
+                    .transpose()?)
+            })
+            .map_err(|_| Error::Store)
+    }
+
     pub(crate) async fn start_pr_gate_with_resume_async(
         &self,
         resume_gate_id: Option<&str>,
@@ -2305,6 +2552,18 @@ impl Hub {
         req: RunPrGateRequest,
     ) -> HubResult<PrGateDto> {
         self.lifecycle.shutdown.check()?;
+        // A per_run gate is opened once for its Run. A second run request on a
+        // Run whose gate already exists and is escalated is a rerun, not a new
+        // gate: it is refused with a message naming the gate, instead of
+        // reaching the store and failing there.
+        if resume_gate_id.is_none() && req.kind == polyclave_proto::PrGateKind::PerRun {
+            if let Some(gate_id) = self.escalated_per_run_gate(&req.run_id)? {
+                return Err(Error::Refused(format!(
+                    "per_run gates cannot be rerun: gate `{gate_id}` for run `{}` already exists and is escalated",
+                    req.run_id
+                )));
+            }
+        }
         if let Some(gid) = resume_gate_id {
             let existing = match self.store.pr_gate(gid) {
                 Ok(gate) => gate,
@@ -2518,7 +2777,6 @@ impl Hub {
             }
             let Ok(run) = self.runs.get(&gate.run_id) else {
                 continue;
-
             };
             let key = Self::job_gate_key(
                 &run.repo_cwd,
@@ -4763,8 +5021,10 @@ mod stage2_host_executors_tests {
         let provider = OneShotCliModelProvider {
             vendor: Vendor::Codex,
             executable: fake_cli,
+            state: state.clone(),
             isolated_home: state.clone(),
             workdir: work.clone(),
+            seat_repo: None,
         };
         let (tx, _) = broadcast::channel(16);
         let reply = provider
@@ -4899,6 +5159,10 @@ mod stage2_host_executors_tests {
         std::fs::create_dir_all(&work).unwrap();
         let stale_mcp = isolated_home.join("mcp_config.json");
         std::fs::write(&stale_mcp, "{}").unwrap();
+        // The Worker sandbox cannot nest sandbox-exec, so this protocol test
+        // runs its fake through a pass-through confinement; the real Seatbelt
+        // confinement is covered by the host-only one-shot test.
+        set_one_shot_isolation_for_tests(&state, Some(Arc::new(PassThroughOneShotIsolation)));
 
         let log = dir.path().join("agy-review.jsonl");
         let fake_agy = dir.path().join("fake-agy");
@@ -5026,7 +5290,9 @@ for line in sys.stdin:
             .collect();
         let argv: Vec<String> = serde_json::from_value(records[0]["argv"].clone()).unwrap();
         assert_eq!(&argv[..2], ["acp", "--gemini-dir"]);
-        assert!(argv.contains(&"--sandbox".to_owned()));
+        // A confined one-shot is under the host Seatbelt profile, where agy's
+        // own --sandbox cannot nest, so the bridge does not pass it.
+        assert!(!argv.contains(&"--sandbox".to_owned()));
         assert!(!argv.contains(&"--agent".to_owned()));
         assert_eq!(records[0]["token_in_env"], false);
         let canonical_work = polyclave_os::canonical_real_path(&work).unwrap();
@@ -5123,6 +5389,7 @@ for line in sys.stdin:
         let pid_file = dir.path().join("stalled.pid");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir_all(&work).unwrap();
+        set_one_shot_isolation_for_tests(&state, Some(Arc::new(PassThroughOneShotIsolation)));
 
         let fake_agy = dir.path().join("fake-stalled-agy");
         let script = format!("#!/usr/bin/env python3\nimport json, os, signal, sys, threading\nPID_FILE = {pid_file:?}\n")
@@ -5151,15 +5418,18 @@ for line in sys.stdin:
         let isolated_home = polyclave_adapters::prepare_hub_home(&state, Vendor::Agy).unwrap();
         let (tx, _) = broadcast::channel(16);
         let started = std::time::Instant::now();
-        let timed_out = run_agy_one_shot(
-            fake_agy.clone(),
+        let timed_out = run_agy_one_shot(AcpOneShotRequest {
+            agent: polyclave_adapters::acp::AcpAgent::Agy,
+            executable: fake_agy.clone(),
+            state_dir: state.clone(),
             isolated_home,
-            work.clone(),
-            "default".into(),
-            "review".into(),
-            tx,
-            Duration::from_millis(250),
-        )
+            workdir: work.clone(),
+            model: "default".into(),
+            reasoning_effort: None,
+            prompt: "review".into(),
+            events: tx,
+            timeout: Duration::from_millis(250),
+        })
         .await;
         assert!(matches!(timed_out, Err(Error::Transport)), "{timed_out:?}");
         assert!(started.elapsed() < Duration::from_secs(5));

@@ -6,11 +6,7 @@ use polyclave_proto::{PrGateDto, PrGateStatus};
 use polyclave_store::{Delivery, GateSettlement, SettlementStep, Store};
 use std::{path::Path, sync::Arc};
 
-pub(crate) fn attach_hosted(
-    store: &Store,
-    gate: &PrGateDto,
-    observed: bool,
-) -> Result<PrGateDto> {
+pub(crate) fn attach_hosted(store: &Store, gate: &PrGateDto, observed: bool) -> Result<PrGateDto> {
     let delivery = Delivery::Hosted {
         repo_slug: gate.repo_slug.clone(),
         pr: gate.pr_number.ok_or(Error::Policy)?,
