@@ -197,6 +197,26 @@ pub enum MemoryAction {
     Archive,
 }
 
+// Provenance also protects older user corrections and host facts without an explicit flag.
+fn requires_user_confirmation(item: &MemoryItemDto) -> bool {
+    matches!(item.created_by.as_str(), "user" | "host")
+        || item
+            .evidence
+            .as_ref()
+            .and_then(|e| e.get("requires_user_confirmation"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn authorize_curation(item: &MemoryItemDto, repo: &str, actor: Curator) -> Result<()> {
+    let in_scope = item.repo_cwd.as_deref() == Some(repo)
+        || (item.scope == MemoryScope::Global && actor == Curator::User);
+    if !in_scope || (actor != Curator::User && requires_user_confirmation(item)) {
+        return Err(Error::ConflictError);
+    }
+    Ok(())
+}
+
 impl Store {
     /// Draft a correction only from a persisted user message in the selected project.
     pub fn draft_correction(
@@ -245,12 +265,7 @@ impl Store {
             use rusqlite::OptionalExtension;
             let existing=db.query_row(&format!("SELECT {COLUMNS} FROM memory_items m WHERE m.id=?1"),[&id],read_memory)
                 .optional()?.ok_or(Error::NotFound)?;
-            let in_scope=existing.repo_cwd.as_deref()==Some(repo.as_str()) ||
-                (existing.scope==MemoryScope::Global && actor==Curator::User);
-            if !in_scope{return Err(Error::ConflictError);}
-            if actor!=Curator::User && existing.evidence.as_ref().and_then(|e|e.get("requires_user_confirmation")).and_then(Value::as_bool)==Some(true) {
-                return Err(Error::ConflictError);
-            }
+            authorize_curation(&existing, &repo, actor)?;
             let stamp=now(db)?;
             let blob = memory_embedding_blob(&existing.title, &existing.content, &existing.tags);
             match action {
@@ -262,13 +277,25 @@ impl Store {
                     if id==prior || existing.status!=polyclave_proto::MemoryStatus::Candidate {return Err(Error::ConflictError);}
                     let old=db.query_row(&format!("SELECT {COLUMNS} FROM memory_items m WHERE m.id=?1"),[&prior],read_memory)
                         .optional()?.ok_or(Error::NotFound)?;
+                    authorize_curation(&old, &repo, actor)?;
                     if old.scope!=existing.scope || old.repo_cwd!=existing.repo_cwd || old.kind!=existing.kind ||
                         old.status!=polyclave_proto::MemoryStatus::Verified{
                         return Err(Error::ConflictError);
                     }
+                    // Confirming this version does not grant permission to downgrade future versions.
+                    // Carry the guard forward, never the old item's evidence or provenance.
+                    let inherited = if requires_user_confirmation(&old) {
+                        let mut evidence = existing.evidence.unwrap_or_else(|| json!({}));
+                        let fields = evidence.as_object_mut().ok_or(Error::ConflictError)?;
+                        fields.insert("requires_user_confirmation".into(), Value::Bool(true));
+                        Some(serde_json::to_string(&evidence)?)
+                    } else {
+                        None
+                    };
                     db.execute("UPDATE memory_items SET status='superseded',updated_at=?2 WHERE id=?1",params![prior,stamp])?;
                     publish_memory(db,&prior)?;
-                    db.execute("UPDATE memory_items SET status='verified',supersedes_id=?2,embedding_blob=COALESCE(embedding_blob,?4),updated_at=?3 WHERE id=?1",params![id,prior,stamp,blob])?;
+                    db.execute("UPDATE memory_items SET status='verified',supersedes_id=?2,embedding_blob=COALESCE(embedding_blob,?4),
+                        evidence_json=COALESCE(?5,evidence_json),updated_at=?3 WHERE id=?1",params![id,prior,stamp,blob,inherited])?;
                 },
                 MemoryAction::Archive=>{
                     if matches!(existing.status,polyclave_proto::MemoryStatus::Archived|polyclave_proto::MemoryStatus::Superseded){
