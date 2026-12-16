@@ -160,6 +160,8 @@ impl Store {
         migration.commit()?;
         upgrade_provider_profiles(&mut db)?;
         upgrade_runs_vendor(&mut db)?;
+        upgrade_council_proposals_vendor(&mut db)?;
+        upgrade_pr_reviews_vendor(&mut db)?;
         upgrade_ticket_budget(&mut db)?;
         let (tx, rx) = mpsc::sync_channel::<Job>(128);
         let thread = std::thread::Builder::new()
@@ -595,6 +597,91 @@ fn upgrade_runs_vendor(db: &mut Connection) -> Result<()> {
              DROP TABLE runs;
              ALTER TABLE runs_rebuilt RENAME TO runs;
              CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotent_req ON runs(hub_session_id, request_id);",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = db.pragma_update(None, "foreign_keys", true);
+    res
+}
+
+fn upgrade_council_proposals_vendor(db: &mut Connection) -> Result<()> {
+    let sql: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='council_proposals'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("'mcode'") {
+        return Ok(());
+    }
+    db.pragma_update(None, "foreign_keys", false)?;
+    let res = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE council_proposals_rebuilt (
+                id            TEXT PRIMARY KEY,
+                council_id    TEXT NOT NULL REFERENCES councils(id),
+                label         TEXT NOT NULL,
+                vendor        TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh', 'mcode')),
+                model         TEXT NOT NULL,
+                payload_json  TEXT NOT NULL,
+                input_hash    TEXT NOT NULL,
+                created_at    TEXT NOT NULL,
+                UNIQUE (council_id, label)
+             );
+             INSERT INTO council_proposals_rebuilt(id,council_id,label,vendor,model,payload_json,input_hash,created_at)
+               SELECT id,council_id,label,vendor,model,payload_json,input_hash,created_at
+               FROM council_proposals;
+             DROP TABLE council_proposals;
+             ALTER TABLE council_proposals_rebuilt RENAME TO council_proposals;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = db.pragma_update(None, "foreign_keys", true);
+    res
+}
+
+fn upgrade_pr_reviews_vendor(db: &mut Connection) -> Result<()> {
+    let sql: Option<String> = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='pr_reviews'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = sql else {
+        return Ok(());
+    };
+    if sql.contains("'mcode'") {
+        return Ok(());
+    }
+    db.pragma_update(None, "foreign_keys", false)?;
+    let res = (|| -> Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE pr_reviews_rebuilt (
+                id                TEXT PRIMARY KEY,
+                pr_gate_id        TEXT NOT NULL REFERENCES pr_gates(id),
+                reviewer_vendor   TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh', 'mcode')),
+                reviewer_model    TEXT NOT NULL,
+                reviewed_sha      TEXT NOT NULL,
+                verdict           TEXT NOT NULL CHECK (verdict IN ('approve', 'revise')),
+                comments          TEXT NOT NULL,
+                github_review_id  INTEGER,
+                created_at        TEXT NOT NULL,
+                coverage_json     TEXT
+             );
+             INSERT INTO pr_reviews_rebuilt(id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,comments,github_review_id,created_at,coverage_json)
+               SELECT id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,comments,github_review_id,created_at,coverage_json
+               FROM pr_reviews;
+             DROP TABLE pr_reviews;
+             ALTER TABLE pr_reviews_rebuilt RENAME TO pr_reviews;",
         )?;
         tx.commit()?;
         Ok(())

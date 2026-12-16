@@ -1504,7 +1504,7 @@ Resolved (merge reviewer, 2026-12-08): GitHub-confirmed per-Run paths use option
 
 agy 1.5.26 host MCP permission payload: fixture is derived; confirm with a real capture on the host.
 
-## [detail] 2026-12-16 m00-mcode-hub Task 2 — `council_proposals` and `pr_gate_reviews` SQLite CHECK constraints reject `'mcode'` outside allowed paths
+## [detail, resolved] 2026-12-16 m00-mcode-hub Task 2 — `council_proposals` and `pr_gate_reviews` SQLite CHECK constraints reject `'mcode'` outside allowed paths
 
 1. **What happened.** Running `cargo test --locked --offline -p polyclave-hub -- council` failed `council::tests::mcode_can_hold_council_seat_and_remains_blind_until_resolved` at `crates/polyclave-hub/src/council.rs:979` with `Err(Store)` (`SQLite CHECK constraint failed`). Inspection of `crates/polyclave-store/src/stage2.rs` shows:
    - `council_proposals` (`stage2.rs:359`): `vendor TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh'))`
@@ -1515,3 +1515,4 @@ agy 1.5.26 host MCP permission payload: fixture is derived; confirm with a real 
    - **Option A (recommended):** Authorize `crates/polyclave-store/src/stage2.rs` (and `crates/polyclave-store/tests/store.rs` if a migration test is added) in the Ticket `allowed_paths`, add `'mcode'` to the `CHECK` constraints in `council_proposals` and `pr_gate_reviews`, and add idempotent table-rebuild migrations for existing SQLite databases (following the pattern in `crates/polyclave-store/src/writer.rs:517-585`).
    - **Option B:** Defer council and PR Gate persistence for `mcode` to a follow-up ticket. Cons: Task 2 acceptance ("A council test seats mcode") cannot pass without persisting `council_proposals`.
 4. **Recommendation.** Option A: add `crates/polyclave-store/src/stage2.rs` (and `crates/polyclave-store/tests/store.rs`) to `allowed_paths` so `council_proposals` and `pr_gate_reviews` accept `'mcode'` in both fresh and migrated databases.
+5. **Resolved (main `1b8b092`, 2026-12-16).** Allowed paths were extended on main `1b8b092` to include `crates/polyclave-store/src/stage2.rs`, `crates/polyclave-store/src/writer.rs`, and `crates/polyclave-store/tests/store.rs`. `'mcode'` was added to `council_proposals.vendor` and `pr_reviews.reviewer_vendor` CHECK constraints in `stage2.rs`, idempotent table-rebuild migrations (`upgrade_council_proposals_vendor`, `upgrade_pr_reviews_vendor`) were added in `writer.rs`, and `pre_mcode_council_proposals_and_pr_reviews_migrate_keeping_rows_and_allowing_mcode` was added in `store.rs`.

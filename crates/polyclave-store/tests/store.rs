@@ -3188,3 +3188,129 @@ fn builtin_mcode_profile_seeded_and_role_presets_accept_mcode_without_default() 
     assert_eq!(all.len(), 4);
     assert!(all.iter().all(|p| p.vendor == Vendor::Mcode));
 }
+
+#[test]
+fn pre_mcode_council_proposals_and_pr_reviews_migrate_keeping_rows_and_allowing_mcode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pre-mcode-stage2.sqlite");
+    drop(Store::open(&path).unwrap());
+
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    db.execute_batch(
+        "CREATE TABLE council_proposals_old (
+            id            TEXT PRIMARY KEY,
+            council_id    TEXT NOT NULL REFERENCES councils(id),
+            label         TEXT NOT NULL,
+            vendor        TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh')),
+            model         TEXT NOT NULL,
+            payload_json  TEXT NOT NULL,
+            input_hash    TEXT NOT NULL,
+            created_at    TEXT NOT NULL,
+            UNIQUE (council_id, label)
+         );
+         DROP TABLE council_proposals;
+         ALTER TABLE council_proposals_old RENAME TO council_proposals;
+         CREATE TABLE pr_reviews_old (
+            id                TEXT PRIMARY KEY,
+            pr_gate_id        TEXT NOT NULL REFERENCES pr_gates(id),
+            reviewer_vendor   TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh')),
+            reviewer_model    TEXT NOT NULL,
+            reviewed_sha      TEXT NOT NULL,
+            verdict           TEXT NOT NULL CHECK (verdict IN ('approve', 'revise')),
+            comments          TEXT NOT NULL,
+            github_review_id  INTEGER,
+            created_at        TEXT NOT NULL,
+            coverage_json     TEXT
+         );
+         DROP TABLE pr_reviews;
+         ALTER TABLE pr_reviews_old RENAME TO pr_reviews;
+         INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+           VALUES('builtin-hub','Hub','codex_cli','[]','now');
+         INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+           VALUES('s1','Hub','hub',NULL,'/tmp/repo','builtin-hub','default','now'),
+                 ('w1','Worker','worker','codex','/tmp/repo','builtin-hub','default','now');
+         INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+           VALUES('t1','s1','/tmp/repo','Existing ticket','{}','explicit_user',4,'active','now','now');
+         INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,mirror_remote,base_branch,base_sha,review_only,status,created_at,updated_at)
+           VALUES('r1','t1','s1','w1','req-1','/tmp/repo','codex','gpt-5.3-codex','do work','/tmp/m','main','abc',0,'done','now','now');
+         INSERT INTO councils(id,ticket_id,repo_cwd,level,status,prompt,preference,created_at)
+           VALUES('c1','t1','/tmp/repo','detail','awaiting_user','Design','balanced','now');
+         INSERT INTO council_proposals(id,council_id,label,vendor,model,payload_json,input_hash,created_at)
+           VALUES('cp-old','c1','Proposal A','codex','gpt-5.3-codex','{\"summary\":\"keep\"}','h1','now');
+         INSERT INTO pr_gates(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,status,created_at,updated_at)
+           VALUES('g1','r1','t1','org/repo','feat/1','base1','head1','reviewing','now','now');
+         INSERT INTO pr_reviews(id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,comments,github_review_id,created_at,coverage_json)
+           VALUES('pr-old','g1','claude','claude-sonnet-4-6','head1','approve','LGTM',42,'now','{\"total_files\":1}');",
+    )
+    .unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    drop(db);
+
+    let reopened = Store::open(&path).unwrap();
+    reopened
+        .write(|db| {
+            let fk_issues: i64 =
+                db.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(fk_issues, 0);
+
+            let cp: (String, String, String, String) = db.query_row(
+                "SELECT label, vendor, model, payload_json FROM council_proposals WHERE id='cp-old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(
+                cp,
+                (
+                    "Proposal A".to_owned(),
+                    "codex".to_owned(),
+                    "gpt-5.3-codex".to_owned(),
+                    "{\"summary\":\"keep\"}".to_owned()
+                )
+            );
+
+            let pr: (String, String, String, Option<i64>, Option<String>) = db.query_row(
+                "SELECT reviewer_vendor, reviewer_model, verdict, github_review_id, coverage_json FROM pr_reviews WHERE id='pr-old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            assert_eq!(
+                pr,
+                (
+                    "claude".to_owned(),
+                    "claude-sonnet-4-6".to_owned(),
+                    "approve".to_owned(),
+                    Some(42),
+                    Some("{\"total_files\":1}".to_owned())
+                )
+            );
+
+            db.execute(
+                "INSERT INTO council_proposals(id,council_id,label,vendor,model,payload_json,input_hash,created_at)
+                 VALUES('cp-mcode','c1','Proposal B','mcode','MiniMax-M4','{\"summary\":\"new\"}','h2','now')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO pr_reviews(id,pr_gate_id,reviewer_vendor,reviewer_model,reviewed_sha,verdict,comments,github_review_id,created_at,coverage_json)
+                 VALUES('pr-mcode','g1','mcode','MiniMax-M4','head1','approve','VERDICT: APPROVE',NULL,'now',NULL)",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(reopened);
+
+    // Reopen is idempotent and keeps both old and mcode rows.
+    let reopened_again = Store::open(&path).unwrap();
+    let count: (i64, i64) = reopened_again
+        .read(|db| {
+            Ok((
+                db.query_row("SELECT COUNT(*) FROM council_proposals", [], |r| r.get(0))?,
+                db.query_row("SELECT COUNT(*) FROM pr_reviews", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(count, (2, 2));
+}

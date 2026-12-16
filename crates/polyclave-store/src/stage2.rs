@@ -356,7 +356,7 @@ CREATE TABLE IF NOT EXISTS council_proposals (
   id            TEXT PRIMARY KEY,
   council_id    TEXT NOT NULL REFERENCES councils(id),
   label         TEXT NOT NULL,
-  vendor        TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh')),
+  vendor        TEXT NOT NULL CHECK (vendor IN ('codex', 'claude', 'agy', 'dsh', 'mcode')),
   model         TEXT NOT NULL,
   payload_json  TEXT NOT NULL,
   input_hash    TEXT NOT NULL,
@@ -398,7 +398,7 @@ CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE au
 CREATE TABLE IF NOT EXISTS pr_reviews (
   id                TEXT PRIMARY KEY,
   pr_gate_id        TEXT NOT NULL REFERENCES pr_gates(id),
-  reviewer_vendor   TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh')),
+  reviewer_vendor   TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh', 'mcode')),
   reviewer_model    TEXT NOT NULL,
   reviewed_sha      TEXT NOT NULL,
   verdict           TEXT NOT NULL CHECK (verdict IN ('approve', 'revise')),
@@ -2531,7 +2531,7 @@ mod tests {
              CREATE TABLE pr_reviews (
                id                TEXT PRIMARY KEY,
                pr_gate_id        TEXT NOT NULL REFERENCES pr_gates(id),
-               reviewer_vendor   TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh')),
+               reviewer_vendor   TEXT NOT NULL CHECK (reviewer_vendor IN ('codex', 'claude', 'agy', 'dsh', 'mcode')),
                reviewer_model    TEXT NOT NULL,
                reviewed_sha      TEXT NOT NULL,
                verdict           TEXT NOT NULL CHECK (verdict IN ('approve', 'revise')),
