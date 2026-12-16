@@ -151,7 +151,7 @@ async fn mesh_policy_change_before_commit_rolls_back_the_whole_reservation() {
                 .mesh_probe_targets()
                 .unwrap()
                 .into_iter()
-                .find(|p| p.node.id == "node-win")
+                .find(|p| p.node().id == "node-win")
                 .unwrap();
             store.update_mesh_node_status(probe, false).unwrap();
         },

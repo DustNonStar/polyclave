@@ -2147,7 +2147,7 @@ impl Hub {
                             | polyclave_core::GitError::Command(reason) => Error::Http {
                                 status: 409,
                                 detail: format!(
-                                    "cannot fast-forward {base_branch} to {job_branch}: {reason}; inspect the current refs before retrying"
+                                    "cannot fast-forward {base_branch_for_merge} to {job_branch_for_merge}: {reason}; inspect the current refs before retrying"
                                 ),
                             },
                             polyclave_core::GitError::Io(_) => Error::Store,
