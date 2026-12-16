@@ -1369,6 +1369,13 @@ impl Hub {
             state.clone(),
             runner.clone(),
         ));
+        // Recover only recorded Teach-Once intents, before exposing the host.
+        // A conflicted skill stays pending and must not prevent daemon startup.
+        let (skills, homes) = (store.clone(), state.clone());
+        let _ = spawn_blocking(move || {
+            polyclave_hub::evolution::resume_pending_skills(&skills, &homes)
+        })
+        .await;
         let hub = Self {
             usage_collector: Default::default(),
             triage: Triage::new(store.clone(), runs.clone()),

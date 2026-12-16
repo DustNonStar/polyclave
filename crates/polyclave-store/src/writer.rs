@@ -145,6 +145,7 @@ impl Store {
         migration.execute_batch("DROP TABLE IF EXISTS cua_lock_state;")?;
         crate::attempts::upgrade(&migration)?;
         crate::stage2::upgrade(&migration)?;
+        crate::stage4::upgrade(&migration)?;
         crate::mesh_limits::upgrade(&migration)?;
         crate::remote_dispatch::upgrade(&migration)?;
         crate::role_presets::upgrade(&migration)?;
