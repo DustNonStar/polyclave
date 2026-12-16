@@ -5487,7 +5487,19 @@ pub async fn approve_pr_gate(
     .await
 }
 
+/// Shared by remote and local approval before they enter the gate queue.
+pub fn begin_gate_approval(store: &Store) -> Result<polyclave_store::GateActionWindow> {
+    store.gate_action_window().map_err(|err| match err {
+        polyclave_store::Error::ConflictError => Error::Http {
+            status: 409,
+            detail: "Approval is paused. Resume first, then approve the current head again.".into(),
+        },
+        other => map_store_err(other),
+    })
+}
+
 struct MergeDeps<'a> {
+    window: polyclave_store::GateActionWindow,
     store: &'a Store,
     scm: &'a dyn ScmClient,
 }
@@ -5508,7 +5520,11 @@ pub(crate) async fn merge_or_arm_approved_gate(
     ) {
         return Err(Error::Policy);
     }
-    let deps = MergeDeps { store, scm };
+    let deps = MergeDeps {
+        store,
+        scm,
+        window: begin_gate_approval(store)?,
+    };
     let waiting = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
     if waiting.kind == PrGateKind::JobBranch {
         return Err(Error::Http {
@@ -5527,9 +5543,6 @@ pub(crate) async fn merge_or_arm_approved_gate(
                 "a local gate is approved by the host daemon, which fast-forwards its result branch"
                     .into(),
         });
-    }
-    if deps.store.pause_state().map_err(map_store_err)?.paused {
-        return Err(Error::Policy);
     }
     let guard = auto_merge_locks().lock(gate_id).await;
     let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
@@ -5593,13 +5606,16 @@ pub(crate) async fn merge_or_arm_approved_gate(
         if state.head_sha != expected_head_sha || state.state != "open" || state.merged {
             return Err(Error::Policy);
         }
-        if deps
+        let needs_comment = deps
             .store
             .merger_comment_sha(gate_id)
             .map_err(map_store_err)?
             .as_deref()
-            != Some(expected_head_sha)
-        {
+            != Some(expected_head_sha);
+        deps.store
+            .authorize_gate_effect(deps.window, gate_id, expected_head_sha, allowed_status)
+            .map_err(map_store_err)?;
+        if needs_comment {
             deps.scm.comment_on_pr(&waiting_gate.repo_slug, number, &format!("Approved in Polyclave for merge at {expected_head_sha}. @{login} please review and merge.")).await.map_err(map_scm_err)?;
             deps.store
                 .record_merger_comment(gate_id, expected_head_sha)
@@ -5607,7 +5623,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
         }
         let gate = deps
             .store
-            .set_pr_gate_status(gate_id, PrGateStatus::AwaitingMerger)
+            .transition_current_gate(&waiting_gate, PrGateStatus::AwaitingMerger)
             .map_err(map_store_err)?;
         enqueue_hub_notice(
             deps.store,
@@ -5669,7 +5685,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
         }
         let gate = deps
             .store
-            .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
+            .approve_pr_gate_in_window(gate_id, expected_head_sha, allowed_status, deps.window)
             .map_err(map_store_err)?;
         return merge_immediately(
             &deps,
@@ -5684,7 +5700,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
     // Atomic against the ledger: the gate must still be waiting for this SHA.
     let gate = deps
         .store
-        .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
+        .approve_pr_gate_in_window(gate_id, expected_head_sha, allowed_status, deps.window)
         .map_err(map_store_err)?;
     if allowed_status == PrGateStatus::AwaitingChecks {
         let audit_gate = gate_id.to_owned();
@@ -5860,6 +5876,18 @@ async fn merge_immediately(
     if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
         return Err(Error::Policy);
     }
+    if let Err(err) = deps.store.authorize_gate_effect(
+        deps.window,
+        &gate.id,
+        &expected_head_sha,
+        PrGateStatus::Approved,
+    ) {
+        // No mutation was dispatched, so a person may explicitly retry.
+        let _ = deps
+            .store
+            .await_human_approval(&gate.id, &expected_head_sha);
+        return Err(map_store_err(err));
+    }
     match if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
         deps.scm
             .merge_single_account(&gate.repo_slug, &pr_node_id, &expected_head_sha)
@@ -5872,7 +5900,7 @@ async fn merge_immediately(
         Ok(()) => {
             let merged = deps
                 .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+                .transition_current_gate(&gate, PrGateStatus::Merged)
                 .map_err(map_store_err)?;
             close_settled_ticket(deps.store, &merged)?;
             let cleanup_store = deps.store.clone();
@@ -5946,14 +5974,13 @@ async fn arm_and_enable(
     // remote intent in SQLite BEFORE calling GitHub enableAutoMerge.
     let Some(armed) = deps
         .store
-        .arm_auto_merge(&current.id, &current_head)
+        .arm_auto_merge_in_window(&current.id, &current_head, deps.window)
         .map_err(map_store_err)?
     else {
         // The host is paused: nothing was armed, so GitHub is never called.
-        drop(guard);
         return deps
             .store
-            .set_pr_gate_status(&current.id, PrGateStatus::Paused)
+            .transition_current_gate(&gate, PrGateStatus::Paused)
             .map_err(map_store_err);
     };
 
@@ -6019,7 +6046,12 @@ pub async fn pause_all(
         let _guard = auto_merge_locks().lock(&gate.id).await;
         // Another task may have disarmed this gate while Pause waited.
         let current = store.pr_gate(&gate.id).map_err(map_store_err)?;
-        if !current.auto_merge_armed {
+        if !current.auto_merge_armed
+            || current.status != PrGateStatus::AutoMergeArmed
+            || current.head_sha != gate.head_sha
+            || current.pr_number != gate.pr_number
+            || current.repo_slug != gate.repo_slug
+        {
             continue;
         }
         // Persist the intent first: a crash after this line still records that
@@ -6072,7 +6104,6 @@ pub async fn pause_all(
 /// Called at startup (after a crash or a lost response) and safe to call at any
 /// time: the remote state decides, and only a confirmed answer changes the ledger.
 pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<usize> {
-    let paused = store.pause_state().map_err(map_store_err)?.paused;
     let mut settled = 0;
     for gate in store.armed_pr_gates().map_err(map_store_err)? {
         if gate.scm_policy == Some(ScmPolicy::LocalOnly) {
@@ -6083,7 +6114,12 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
         };
         let _guard = auto_merge_locks().lock(&gate.id).await;
         let current = store.pr_gate(&gate.id).map_err(map_store_err)?;
-        if !current.auto_merge_armed {
+        if !current.auto_merge_armed
+            || current.status != PrGateStatus::AutoMergeArmed
+            || current.head_sha != gate.head_sha
+            || current.pr_number != gate.pr_number
+            || current.repo_slug != gate.repo_slug
+        {
             continue;
         }
         let intent = store
@@ -6091,7 +6127,8 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
             .map_err(map_store_err)?;
         // A pause, or a disable that never got an answer, means the remote must
         // end up disarmed; otherwise GitHub decides and the ledger follows.
-        let must_disable = paused || intent.as_deref() == Some("disable");
+        let must_disable = store.pause_state().map_err(map_store_err)?.paused
+            || intent.as_deref() == Some("disable");
         let pr_state = match scm.get_pr_state(&current.repo_slug, pr_number as u64).await {
             Ok(state) => state,
             // One gate GitHub cannot answer for must not stop the others from

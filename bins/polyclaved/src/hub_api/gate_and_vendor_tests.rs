@@ -4327,3 +4327,183 @@ async fn mcode_one_shot_review_with_no_json_escalates_with_vendor_and_model_deta
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn r54_local_pause_rejects_new_and_waiting_approvals_without_moving_refs() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base_sha, head_sha) = setup_git_run_fixture(dir.path(), &hub);
+    let repo = dir.path().join("repo");
+    let branch = format!("polyclave/{run_id}");
+    // Model a reviewed head ahead of the result ref (the fixture already
+    // synced the original delivery). Only a fresh approval may advance it.
+    git_cmd(
+        &repo,
+        &[
+            "update-ref",
+            &format!("refs/heads/{branch}"),
+            &base_sha,
+            &head_sha,
+        ],
+    );
+    let gate = hub
+        .store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id,
+                repo_slug: "local/repo".into(),
+                branch: branch.clone(),
+                base_sha: base_sha.clone(),
+                head_sha: head_sha.clone(),
+                touched_paths: vec![],
+            },
+            Some("off".into()),
+            Some(ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    let gate = hub
+        .store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    let guard = polyclave_hub::pr_gate::auto_merge_locks()
+        .lock(&gate.id)
+        .await;
+    let mut queued = std::pin::pin!(hub.approve_pr_gate(&gate.id, &head_sha, None));
+    tokio::select! {
+        biased;
+        _ = &mut queued => panic!("did not wait for gate"),
+        _ = std::future::ready(()) => {}
+    }
+    hub.store.set_pause(true, None).unwrap();
+    tokio::select! {
+        biased;
+        result = hub.approve_pr_gate(&gate.id, &head_sha, None) => {
+            assert!(matches!(result, Err(Error::Http { status: 409, detail }) if detail.contains("Resume first")));
+        },
+        _ = std::future::ready(()) => panic!("paused approval was queued")
+    }
+    polyclave_hub::pr_gate::resume_all(&hub.store).unwrap();
+    drop(guard);
+    assert!(queued.await.is_err());
+    assert_eq!(hub.store.pr_gate(&gate.id).unwrap(), gate);
+    assert_eq!(
+        MirrorManager::branch_tip_oid(&repo, &branch).unwrap(),
+        Some(base_sha)
+    );
+    hub.approve_pr_gate(&gate.id, &head_sha, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        MirrorManager::branch_tip_oid(&repo, &branch).unwrap(),
+        Some(head_sha.clone())
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn r54_job_auto_manual_and_recovery_share_one_admission_and_executor() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+    let (dir, hub, _rx) = test_hub().await;
+    let branch = "lead/shared-start";
+    let (repo, _, run_id, base, _, head) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, branch);
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            ScmPolicy::LocalOnly,
+            true,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run_id.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: branch.into(),
+                base_branch: "main".into(),
+                base_sha: base.clone(),
+                head_sha: head.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Reviewing)
+        .unwrap();
+    hub.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "fixture".into(),
+                reviewed_sha: head.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: "Checked fixture".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    let gate = hub
+        .store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+    let (req, deps) = hub.prepare_job_branch_resume(&gate).ok().unwrap();
+    let key = format!("job:{}:{branch}", repo.display());
+    let lock = hub.lifecycle.gate_lock(&key);
+    let guard = lock.lock().await;
+    let mut manual = std::pin::pin!(hub.start_pr_gate_with_resume_async(Some(&gate.id), deps, req));
+    let mut recover = std::pin::pin!(hub.recover_job_branch_gates());
+    let mut automatic = std::pin::pin!(hub.offer_pr_gate_for_done(&run_id));
+    tokio::select! {
+        biased;
+        _ = &mut manual => panic!("manual did not wait"),
+        _ = &mut recover => panic!("recovery did not wait"),
+        _ = &mut automatic => panic!("offer did not wait"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(
+        Arc::strong_count(&lock),
+        5,
+        "three callers, map and test guard"
+    );
+    drop(guard);
+    let (resumed, (), ()) = tokio::join!(manual, recover, automatic);
+    resumed.unwrap();
+    hub.wait_pr_gate(&gate.id).await;
+    let settled = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(
+        settled.status,
+        PrGateStatus::AwaitingHumanApproval,
+        "{settled:?}"
+    );
+    assert_eq!(settled.reviews.len(), 1);
+    let completed: i64 = hub
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM change_log WHERE topic='pr_gate' AND entity_id=?1
+            AND json_extract(payload_json,'$.status')='awaiting_human_approval'",
+                [&gate.id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(completed, 1, "only one checks executor may finish the gate");
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), 1);
+    hub.store.set_pause(true, None).unwrap();
+    assert!(hub.approve_pr_gate(&gate.id, &head, None).await.is_err());
+    polyclave_hub::pr_gate::resume_all(&hub.store).unwrap();
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), base);
+    assert_eq!(hub.store.pr_gate(&gate.id).unwrap(), settled);
+    hub.close().await;
+}

@@ -1940,6 +1940,11 @@ impl Hub {
         hub_session_id: Option<String>,
     ) -> HubResult<polyclave_proto::PrGateDto> {
         use polyclave_proto::{PrGateKind, PrGateStatus, ReviewMode, ReviewVerdict};
+        let admission_error = |err| match err {
+            polyclave_store::Error::ConflictError => Error::Policy,
+            _ => Error::Store,
+        };
+        let window = polyclave_hub::pr_gate::begin_gate_approval(&self.store)?;
         let _guard = polyclave_hub::pr_gate::auto_merge_locks()
             .lock(gate_id)
             .await;
@@ -1955,12 +1960,23 @@ impl Hub {
             PrGateStatus::AwaitingHumanApproval => {}
             _ => return Err(Error::Policy),
         }
+        // Capture before waiting; recheck on the blocking thread after all
+        // preflight work, not before queueing the Git operation.
+        let store = self.store.clone();
+        let id = gate.id.clone();
+        let expected = expected_sha.to_owned();
+        let admit = move || {
+            store
+                .authorize_gate_effect(window, &id, &expected, PrGateStatus::AwaitingHumanApproval)
+                .map_err(admission_error)
+        };
         match gate.kind {
             PrGateKind::PerRun => {
                 let run = self.runs.get(&gate.run_id).map_err(|_| Error::Store)?;
                 let runs = self.runs.clone();
                 let head = gate.head_sha.clone();
                 blocking(move || {
+                    admit()?;
                     runs.publish_result_branch(&run, &head)
                         .map(|_| ())
                         .map_err(|err| match err {
@@ -1976,7 +1992,7 @@ impl Hub {
                 .await?;
                 let merged = self
                     .store
-                    .set_pr_gate_status(gate_id, PrGateStatus::Merged)
+                    .transition_current_gate(&gate, PrGateStatus::Merged)
                     .map_err(|_| Error::Store)?;
                 polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
                 if let Some(hub) = hub_session_id.as_deref() {
@@ -2108,6 +2124,7 @@ impl Hub {
                 let jb_for_git = job_branch.clone();
                 let bb_for_git = base_branch.clone();
                 blocking(move || {
+                    admit()?;
                     runs.git
                         .merge_local_job_branch(
                             FsPath::new(&run.repo_cwd),
@@ -2204,6 +2221,12 @@ impl Hub {
             .await
     }
 
+    // The durable uniqueness key is the project and job branch, not the
+    // originating run (several runs may advance one job) or branch alone.
+    fn job_gate_key(repo: &str, branch: &str) -> String {
+        format!("job:{repo}:{branch}")
+    }
+
     pub(crate) async fn start_pr_gate_with_resume_async(
         &self,
         resume_gate_id: Option<&str>,
@@ -2211,7 +2234,13 @@ impl Hub {
         req: RunPrGateRequest,
     ) -> HubResult<PrGateDto> {
         let id = if req.kind == polyclave_proto::PrGateKind::JobBranch {
-            format!("job:{}", req.branch)
+            let run = self.runs.get(&req.run_id).map_err(|err| match err {
+                polyclave_store::Error::NotFound => {
+                    Error::Refused(format!("request run `{}` not found", req.run_id))
+                }
+                _ => Error::Store,
+            })?;
+            Self::job_gate_key(&run.repo_cwd, &req.branch)
         } else {
             req.run_id.clone()
         };
@@ -2229,7 +2258,15 @@ impl Hub {
         hub_session_id: Option<String>,
         deps: PrGateDeps,
         fut: impl std::future::Future<Output = Result<PrGateDto, polyclave_hub::Error>> + Send + 'static,
-    ) {
+    ) -> HubResult<()> {
+        // No cancellation point between spawning and registering a task.
+        let mut tasks = self.lifecycle.pr_gate_tasks.lock().await;
+        tasks.retain(|_, existing| !existing.is_finished());
+        if self.is_closed() || tasks.contains_key(&gate_id) {
+            return Err(Error::Refused(
+                "PR gate cannot start during shutdown or while already running".into(),
+            ));
+        }
         let gate_id_key = gate_id.clone();
         let handle = tokio::spawn(async move {
             if let Err(err) = fut.await {
@@ -2259,9 +2296,8 @@ impl Hub {
                 }
             }
         });
-        let mut tasks = self.lifecycle.pr_gate_tasks.lock().await;
-        tasks.retain(|_, existing| !existing.is_finished());
         tasks.insert(gate_id_key, handle);
+        Ok(())
     }
 
     async fn start_pr_gate_locked(
@@ -2378,15 +2414,17 @@ impl Hub {
                 })
                 .await?;
             }
-            let gate_id = existing.id.clone();
             let store_for_clear = self.store.clone();
             let refreshed = blocking(move || {
                 store_for_clear
-                    .set_pr_gate_status_unless_terminal(
-                        &gate_id,
+                    .transition_current_gate(
+                        &existing,
                         polyclave_proto::PrGateStatus::AwaitingChecks,
                     )
-                    .map_err(|_| Error::Store)
+                    .map_err(|err| match err {
+                        polyclave_store::Error::ConflictError => Error::Policy,
+                        _ => Error::Store,
+                    })
             })
             .await?;
             let gate_id = refreshed.id.clone();
@@ -2401,7 +2439,7 @@ impl Hub {
                 )
                 .await
             })
-            .await;
+            .await?;
             return Ok(refreshed);
         }
         let store = deps.store.clone();
@@ -2415,7 +2453,7 @@ impl Hub {
         self.spawn_pr_gate_task(gate_id, hub_session_id, deps, async move {
             execute_admitted_pr_gate(&task_deps, gate_for_task, req, selected_reviewers).await
         })
-        .await;
+        .await?;
         Ok(gate)
     }
 
@@ -2436,50 +2474,73 @@ impl Hub {
             {
                 continue;
             }
-            let already_running = {
-                let tasks = self.lifecycle.pr_gate_tasks.lock().await;
-                tasks
-                    .get(&gate.id)
-                    .is_some_and(|handle| !handle.is_finished())
-            };
-            if already_running {
+            let Ok(run) = self.runs.get(&gate.run_id) else {
                 continue;
-            }
-            let (req, deps) = match self.prepare_job_branch_resume(&gate) {
-                Ok(ok) => ok,
-                Err(PrGatePrepError::Invalid(detail)) => {
-                    let _ = self.store.set_pr_gate_escalated_detail(&gate.id, detail);
-                    if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
-                        let _ = self.store.hub_enqueue_external(
-                            &hub_id,
-                            &format!("pr_gate:{}:resume_refused", gate.id),
-                            &format!("PR gate {} escalated on resume: {detail}", gate.id),
-                        );
-                    }
-                    continue;
-                }
-                Err(PrGatePrepError::InvalidDetail(detail)) => {
-                    let _ = self.store.set_pr_gate_escalated_detail(&gate.id, &detail);
-                    if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
-                        let _ = self.store.hub_enqueue_external(
-                            &hub_id,
-                            &format!("pr_gate:{}:resume_refused", gate.id),
-                            &format!("PR gate {} escalated on resume: {detail}", gate.id),
-                        );
-                    }
-                    continue;
-                }
-                Err(_) => continue,
             };
-            let gate_id = gate.id.clone();
-            let hub_session_id = req.hub_session_id.clone();
-            let task_deps = deps.clone();
-            self.spawn_pr_gate_task(gate_id, hub_session_id, deps, async move {
+            let key = Self::job_gate_key(
+                &run.repo_cwd,
+                gate.job_branch.as_deref().unwrap_or(&gate.branch),
+            );
+            let lock = self.lifecycle.gate_lock(&key);
+            let guard = lock.lock().await;
+            self.recover_job_branch_gate_locked(&gate).await;
+            drop(guard);
+            self.lifecycle.release_gate_lock(&key, &lock);
+        }
+    }
+
+    async fn recover_job_branch_gate_locked(&self, snapshot: &PrGateDto) {
+        let Ok(gate) = self.store.pr_gate(&snapshot.id) else {
+            return;
+        };
+        if self.is_closed() || gate.status != snapshot.status || gate.head_sha != snapshot.head_sha
+        {
+            return;
+        }
+        let already_running = {
+            let tasks = self.lifecycle.pr_gate_tasks.lock().await;
+            tasks
+                .get(&gate.id)
+                .is_some_and(|handle| !handle.is_finished())
+        };
+        if already_running {
+            return;
+        }
+        let (req, deps) = match self.prepare_job_branch_resume(&gate) {
+            Ok(ok) => ok,
+            Err(PrGatePrepError::Invalid(detail)) => {
+                let _ = self.store.set_pr_gate_escalated_detail(&gate.id, detail);
+                if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
+                    let _ = self.store.hub_enqueue_external(
+                        &hub_id,
+                        &format!("pr_gate:{}:resume_refused", gate.id),
+                        &format!("PR gate {} escalated on resume: {detail}", gate.id),
+                    );
+                }
+                return;
+            }
+            Err(PrGatePrepError::InvalidDetail(detail)) => {
+                let _ = self.store.set_pr_gate_escalated_detail(&gate.id, &detail);
+                if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
+                    let _ = self.store.hub_enqueue_external(
+                        &hub_id,
+                        &format!("pr_gate:{}:resume_refused", gate.id),
+                        &format!("PR gate {} escalated on resume: {detail}", gate.id),
+                    );
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+        let gate_id = gate.id.clone();
+        let hub_session_id = req.hub_session_id.clone();
+        let task_deps = deps.clone();
+        let _ = self
+            .spawn_pr_gate_task(gate_id, hub_session_id, deps, async move {
                 polyclave_hub::pr_gate::recover_and_resume_job_branch_gate(&task_deps, gate, req)
                     .await
             })
             .await;
-        }
     }
 
     fn prepare_job_branch_resume(
@@ -2675,11 +2736,17 @@ impl Hub {
     }
 
     async fn offer_pr_gate_for_done(&self, id: &str) {
-        let lock = self.lifecycle.gate_lock(id);
+        let Ok(run) = self.runs.get(id) else { return };
+        let key = if run.base_branch.starts_with("lead/") {
+            Self::job_gate_key(&run.repo_cwd, &run.base_branch)
+        } else {
+            id.to_owned()
+        };
+        let lock = self.lifecycle.gate_lock(&key);
         let guard = lock.lock().await;
         self.offer_pr_gate_for_done_locked(id).await;
         drop(guard);
-        self.lifecycle.release_gate_lock(id, &lock);
+        self.lifecycle.release_gate_lock(&key, &lock);
     }
 
     async fn offer_pr_gate_for_done_locked(&self, id: &str) {

@@ -713,6 +713,26 @@ fn gate_state(db: &Connection, id: &str) -> Result<(PrGateStatus, bool, String)>
     Ok((decode_enum(&status)?, armed, head))
 }
 
+/// Snapshot taken before waiting for a gate. A Pause followed by Resume
+/// invalidates outstanding requests even if both occur within one clock tick.
+#[derive(Clone, Copy)]
+pub struct GateActionWindow(i64);
+
+impl GateActionWindow {
+    fn open(self, db: &Connection) -> Result<bool> {
+        // Pruning may remove a Pause from the public log. If the interval no
+        // longer fits, require a fresh approval rather than infer continuity.
+        Ok(db.query_row(
+            "SELECT paused=0
+                AND COALESCE((SELECT MIN(seq) FROM change_log), 1) <= ?1+1
+                AND NOT EXISTS(SELECT 1 FROM change_log WHERE seq>?1 AND topic='pause')
+             FROM host_pause_state WHERE singleton=1",
+            [self.0],
+            |r| r.get(0),
+        )?)
+    }
+}
+
 fn load_pause(db: &Connection) -> Result<PauseStateDto> {
     Ok(db.query_row(
         "SELECT paused,reason,updated_at FROM host_pause_state WHERE singleton=1",
@@ -1269,6 +1289,44 @@ impl Store {
         })
     }
 
+    /// Commit a reply only against the same phase and head. Terminal facts
+    /// may settle a paused gate; an old observation must never roll one back.
+    pub fn transition_current_gate(
+        &self,
+        gate: &PrGateDto,
+        next: PrGateStatus,
+    ) -> Result<PrGateDto> {
+        ensure(
+            matches!(
+                (gate.status, next),
+                (_, PrGateStatus::Merged)
+                    | (PrGateStatus::AwaitingChecks, PrGateStatus::AwaitingChecks)
+                    | (PrGateStatus::Approved, PrGateStatus::Paused)
+                    | (
+                        PrGateStatus::AwaitingHumanApproval,
+                        PrGateStatus::AwaitingMerger
+                    )
+            ),
+            "unsupported guarded gate transition",
+        )?;
+        let (id, phase, expected) = (gate.id.clone(), gate.status, gate.head_sha.clone());
+        self.write(move |db| {
+            let (status, armed, head) = gate_state(db, &id)?;
+            if phase != status || head != expected || (armed && next != PrGateStatus::Merged)
+                || matches!(status, PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed)
+            {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "UPDATE pr_gates SET status=?2,status_detail=NULL,
+                   auto_merge_armed=CASE WHEN ?2='merged' THEN 0 ELSE auto_merge_armed END,
+                   remote_intent=CASE WHEN ?2='merged' THEN NULL ELSE remote_intent END WHERE id=?1",
+                params![id,enum_value(next)?],
+            )?;
+            publish_pr_gate(db, &id)
+        })
+    }
+
     /// Generic status transition. Arming goes through [`Store::arm_auto_merge`]
     /// and an armed gate must be disarmed through [`Store::disarm_auto_merge`].
     pub fn set_pr_gate_status(&self, gate_id: &str, status: PrGateStatus) -> Result<PrGateDto> {
@@ -1752,6 +1810,21 @@ impl Store {
         expected_head_sha: &str,
         allowed_status: PrGateStatus,
     ) -> Result<PrGateDto> {
+        self.approve_pr_gate_in_window(
+            gate_id,
+            expected_head_sha,
+            allowed_status,
+            self.gate_action_window()?,
+        )
+    }
+
+    pub fn approve_pr_gate_in_window(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        allowed_status: PrGateStatus,
+        window: GateActionWindow,
+    ) -> Result<PrGateDto> {
         if !matches!(
             allowed_status,
             PrGateStatus::AwaitingHumanApproval | PrGateStatus::AwaitingChecks
@@ -1761,7 +1834,7 @@ impl Store {
         let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
         self.write(move |db| {
             let (status, armed, head) = gate_state(db, &gate_id)?;
-            if armed || head != expected || status != allowed_status {
+            if armed || head != expected || status != allowed_status || !window.open(db)? {
                 return Err(Error::ConflictError);
             }
             let at = now(db)?;
@@ -1827,9 +1900,23 @@ impl Store {
         gate_id: &str,
         expected_head_sha: &str,
     ) -> Result<Option<PrGateDto>> {
+        let window = match self.gate_action_window() {
+            Ok(window) => window,
+            Err(Error::ConflictError) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        self.arm_auto_merge_in_window(gate_id, expected_head_sha, window)
+    }
+
+    pub fn arm_auto_merge_in_window(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        window: GateActionWindow,
+    ) -> Result<Option<PrGateDto>> {
         let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
         self.write(move |db| {
-            if load_pause(db)?.paused {
+            if !window.open(db)? {
                 return Ok(None);
             }
             let (status, armed, head) = gate_state(db, &gate_id)?;
@@ -2006,6 +2093,40 @@ impl Store {
     }
 
     // ---- Global pause -----------------------------------------------------
+
+    /// Must precede any wait on the action lock; paused callers never queue.
+    pub fn gate_action_window(&self) -> Result<GateActionWindow> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT COALESCE((SELECT MAX(seq) FROM change_log),0)
+                 FROM host_pause_state WHERE singleton=1 AND paused=0",
+                [],
+                |r| r.get(0).map(GateActionWindow),
+            )
+            .optional()?
+            .ok_or(Error::ConflictError)
+        })
+    }
+
+    /// The serialized dispatch point for non-arm effects. Call under the gate
+    /// lock after preflight, immediately before handing off to Git or SCM. A
+    /// later Pause blocks new work, not the result of this admitted operation.
+    pub fn authorize_gate_effect(
+        &self,
+        window: GateActionWindow,
+        gate_id: &str,
+        expected_head: &str,
+        phase: PrGateStatus,
+    ) -> Result<()> {
+        let (id, expected) = (gate_id.to_owned(), expected_head.to_owned());
+        self.write(move |db| {
+            let (status, armed, head) = gate_state(db, &id)?;
+            if armed || status != phase || head != expected || !window.open(db)? {
+                return Err(Error::ConflictError);
+            }
+            Ok(())
+        })
+    }
 
     pub fn pause_state(&self) -> Result<PauseStateDto> {
         self.read(load_pause)
