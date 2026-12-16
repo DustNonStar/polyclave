@@ -1437,6 +1437,8 @@ mod tests {
         let gate = create_gate(&store);
         let observed = |head: &str| {
             Arc::new(ScriptedScm(PrState {
+                base: Some(fixture_base()),
+                merge_commit_sha: Some("f".repeat(40)),
                 number: 42,
                 node_id: "node".into(),
                 state: "closed".into(),

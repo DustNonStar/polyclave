@@ -6074,7 +6074,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
     }
     // Re-read BOTH check sources and target requirements after obtaining
     // the gate lock. Previous CI, human approval and mergeability are not proof.
-    let Some((ci_policy, warnings)) = ci::check(store, scm, &waiting_gate).await? else {
+    let Some((ci_policy, warnings)) = ci::check(deps.store, deps.scm, &waiting_gate).await? else {
         if automatic {
             return Ok(waiting_gate);
         }
@@ -6083,7 +6083,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
             detail: "CI evidence is incomplete, pending or failed for this candidate".into(),
         });
     };
-    ci::record_warnings(store, &waiting_gate, &warnings)?;
+    ci::record_warnings(deps.store, &waiting_gate, &warnings)?;
     let can_merge = |status: Option<&str>| {
         is_immediately_mergeable(status) || (!warnings.is_empty() && status == Some("UNSTABLE"))
     };
