@@ -446,11 +446,21 @@ async fn run_seat_one_shot_in_snapshot(
     req: AcpOneShotRequest,
     repo: PathBuf,
 ) -> HubResult<HubReply> {
-    let head_repo = repo.clone();
-    let head = spawn_blocking(move || repo_head_commit(&head_repo))
-        .await
-        .map_err(|_| Error::Transport)?
-        .map_err(Error::Refused)?;
+    // The snapshot code accepts only a canonical repository path, and a
+    // repo_cwd may reach it through a symlink (/tmp, /var on macOS).
+    let (repo, head) = spawn_blocking(move || {
+        let repo = polyclave_os::canonical_real_path(&repo).map_err(|err| {
+            format!(
+                "council seat refused: `{}` cannot be resolved: {err}",
+                repo.display()
+            )
+        })?;
+        let head = repo_head_commit(&repo)?;
+        Ok::<_, String>((repo, head))
+    })
+    .await
+    .map_err(|_| Error::Transport)?
+    .map_err(Error::Refused)?;
     let outcome = polyclave_core::worktree::WorktreeManager::with_disposable_review_worktree_async(
         &repo,
         &head,
