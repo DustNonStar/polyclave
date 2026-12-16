@@ -5887,7 +5887,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
     // Re-read BOTH check sources and target requirements after obtaining
     // the gate lock. Previous CI, human approval and mergeability are not proof.
     let Some((ci_policy, warnings)) = ci::check(store, scm, &waiting_gate).await? else {
-        if actor == "host:auto" {
+        if automatic {
             return Ok(waiting_gate);
         }
         return Err(Error::Http {
@@ -6277,193 +6277,184 @@ pub async fn pause_all(
     reason: Option<String>,
 ) -> Result<PauseStateDto> {
     let state = store.set_pause(true, reason).map_err(map_store_err)?;
-    let armed_gates = store.armed_pr_gates().map_err(map_store_err)?;
-    let mut unconfirmed = Vec::new();
-    for gate in armed_gates {
-        if gate.scm_policy == Some(ScmPolicy::LocalOnly) {
-            continue;
-        }
-        let Some(pr_number) = gate.pr_number else {
-            continue;
-        };
-        let _guard = auto_merge_locks().lock(&gate.id).await;
-        // Another task may have disarmed this gate while Pause waited.
-        let current = store.pr_gate(&gate.id).map_err(map_store_err)?;
-        if !current.auto_merge_armed
-            || current.status != PrGateStatus::AutoMergeArmed
-            || current.head_sha != gate.head_sha
-            || current.pr_number != gate.pr_number
-            || current.repo_slug != gate.repo_slug
-        {
-            continue;
-        }
-        // Persist the intent first: a crash after this line still records that
-        // GitHub was asked to disarm.
-        store
-            .begin_auto_merge_disable(&current.id)
-            .map_err(map_store_err)?;
-        let pr_state = match scm.get_pr_state(&current.repo_slug, pr_number as u64).await {
-            Ok(state) => state,
-            Err(err) => {
-                unconfirmed.push((current.id.clone(), format!("{err}")));
-                continue;
-            }
-        };
-        match scm.disable_auto_merge(&pr_state.node_id).await {
-            Ok(()) => {
-                store
-                    .disarm_auto_merge(&current.id, &current.head_sha, PrGateStatus::Paused)
-                    .map_err(map_store_err)?;
-            }
-            Err(err) if remote_answer_is_definite(&err) => {
-                // GitHub answered: it is not armed whatever the ledger said.
-                store
-                    .disarm_auto_merge(&current.id, &current.head_sha, PrGateStatus::Paused)
-                    .map_err(map_store_err)?;
-            }
-            Err(err) => unconfirmed.push((current.id.clone(), format!("{err}"))),
-        }
-    }
-    for (gate_id, detail) in &unconfirmed {
-        let owner = store
-            .pr_gate(gate_id)
-            .ok()
-            .and_then(|gate| gate_owner(store, &gate.run_id));
-        enqueue_hub_notice(
-            store,
-            owner.as_deref(),
-            &format!("pr_gate:{gate_id}:pause_unknown"),
-            &format!(
-                "Pause could not confirm that auto-merge is off for gate {gate_id} ({detail}); the gate stays armed so reconciliation revokes it"
-            ),
-        );
-    }
+    reconcile_arms(
+        store,
+        scm,
+        store.armed_pr_gates().map_err(map_store_err)?,
+        true,
+    )
+    .await?;
     Ok(state)
 }
 
-/// Brings the ledger back in line with what GitHub really has, for every gate
-/// whose remote auto-merge outcome is unconfirmed or that is still armed.
-///
-/// Called at startup (after a crash or a lost response) and safe to call at any
-/// time: the remote state decides, and only a confirmed answer changes the ledger.
+/// Reconcile after a crash or a lost response. A new Pause takes precedence
+/// over any unresolved enable, even if it started while we waited for a lock.
 pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<usize> {
-    reconcile_arms(store, scm, store.armed_pr_gates().map_err(map_store_err)?).await
+    let approvals = store.unregistered_pr_approvals().map_err(map_store_err)?;
+    let mut settled = reconcile_arms(
+        store,
+        scm,
+        store.armed_pr_gates().map_err(map_store_err)?,
+        false,
+    )
+    .await?;
+
+    // An unregistered approval may precede a request, or follow a lost
+    // immediate merge response. Never replay either operation on startup.
+    for gate in approvals {
+        let _guard = auto_merge_locks().lock(&gate.id).await;
+        if store.pr_gate(&gate.id).map_err(map_store_err)? != gate {
+            continue;
+        }
+        let Some(state) = read_unmerged_pr(store, scm, &gate).await else {
+            continue;
+        };
+        let problem = if state.auto_merge_enabled {
+            Some("GitHub reports auto-merge without a registered request; verify ownership before proceeding")
+        } else if state.state != "open" {
+            Some("The PR is no longer open; verify delivery before proceeding")
+        } else if state.head_sha != gate.head_sha {
+            Some("The PR head changed; review the new candidate before proceeding")
+        } else {
+            None
+        };
+        if store
+            .recover_unregistered_pr_approval(&gate, problem)
+            .map_err(map_store_err)?
+        {
+            settled += 1;
+        }
+    }
+    Ok(settled)
+}
+
+fn reconciliation_notice(store: &Store, gate: &PrGateDto, detail: &str) {
+    let owner = gate_owner(store, &gate.run_id);
+    enqueue_hub_notice(
+        store,
+        owner.as_deref(),
+        &format!("pr_gate:{}:reconcile_unknown", gate.id),
+        &format!(
+            "auto-merge for gate {} {detail}; check the PR before proceeding",
+            gate.id
+        ),
+    );
+}
+
+/// Shared restart and Pause read. Merged is a separate fact for the SCM
+/// observer to verify, not permission to pause, reapprove, or mutate that PR.
+async fn read_unmerged_pr(
+    store: &Store,
+    scm: &dyn ScmClient,
+    gate: &PrGateDto,
+) -> Option<crate::scm::PrState> {
+    let Some(number) = gate.pr_number else {
+        reconciliation_notice(store, gate, "has no PR number");
+        return None;
+    };
+    match scm.get_pr_state(&gate.repo_slug, u64::from(number)).await {
+        Ok(state) if state.number != u64::from(number) || state.node_id.trim().is_empty() => {
+            reconciliation_notice(store, gate, "returned the wrong PR");
+            None
+        }
+        Ok(state) if state.merged => None,
+        Ok(state) => Some(state),
+        Err(err) => {
+            reconciliation_notice(
+                store,
+                gate,
+                &format!("could not be reconciled ({})", scm_error_kind(&err)),
+            );
+            None
+        }
+    }
 }
 
 pub(crate) async fn reconcile_arms(
     store: &Store,
     scm: &dyn ScmClient,
     gates: Vec<PrGateDto>,
+    pausing: bool,
 ) -> Result<usize> {
     let mut settled = 0;
     for gate in gates {
-        if gate.scm_policy == Some(ScmPolicy::LocalOnly) {
-            continue;
-        }
-        let Some(pr_number) = gate.pr_number else {
-            continue;
-        };
         let _guard = auto_merge_locks().lock(&gate.id).await;
-        let current = store.pr_gate(&gate.id).map_err(map_store_err)?;
-        if !current.auto_merge_armed
-            || current.status != PrGateStatus::AutoMergeArmed
-            || current.head_sha != gate.head_sha
-            || current.pr_number != gate.pr_number
-            || current.repo_slug != gate.repo_slug
-        {
+        let mut current = store.pr_gate(&gate.id).map_err(map_store_err)?;
+        if !current.auto_merge_armed || current.scm_policy == Some(ScmPolicy::LocalOnly) {
             continue;
         }
-        let intent = store
+        let mut intent = store
             .pr_gate_remote_intent(&current.id)
             .map_err(map_store_err)?;
-        // A pause, or a disable that never got an answer, means the remote must
-        // end up disarmed; otherwise GitHub decides and the ledger follows.
-        let must_disable = store.pause_state().map_err(map_store_err)?.paused
-            || intent.as_deref() == Some("disable");
-        let pr_state = match scm.get_pr_state(&current.repo_slug, pr_number as u64).await {
-            Ok(state) => state,
-            // One gate GitHub cannot answer for must not stop the others from
-            // being settled; it stays armed, which is the safe state, and a
-            // human is told which gate it was.
-            Err(err) => {
-                let owner = gate_owner(store, &current.run_id);
-                enqueue_hub_notice(
+        if (pausing || store.pause_state().map_err(map_store_err)?.paused)
+            && intent.as_deref() != Some("disable")
+        {
+            // Persist even before the read: a failed GET (or a restart after
+            // local resume) must not erase the outstanding revocation.
+            current = store
+                .begin_auto_merge_disable(&current.id)
+                .map_err(map_store_err)?;
+            if !current.auto_merge_armed {
+                continue;
+            }
+            intent = Some("disable".into());
+        }
+        let Some(state) = read_unmerged_pr(store, scm, &current).await else {
+            continue;
+        };
+        if !same_pr(&current, &state) {
+            reconciliation_notice(store, &current, "returned the wrong PR");
+            continue;
+        }
+        let mut enabled = state.auto_merge_enabled;
+        if enabled && intent.as_deref() == Some("disable") {
+            if let Err(err) = scm.disable_auto_merge(&state.node_id).await {
+                reconciliation_notice(
                     store,
-                    owner.as_deref(),
-                    &format!("pr_gate:{}:reconcile_unknown", current.id),
+                    &current,
                     &format!(
-                        "auto-merge for gate {} could not be reconciled ({err}); it stays armed and is retried on the next pause or restart",
-                        current.id
+                        "could not be revoked ({}); it stays armed",
+                        scm_error_kind(&err)
                     ),
                 );
                 continue;
             }
-        };
-        // Never confirm an old intent for a different candidate, and never
-        // address a disable to a PR of unverified identity. A merged fact
-        // belongs to the observer, not to an approval replay.
-        if !same_pr(&current, &pr_state) || pr_state.merged {
-            continue;
-        }
-        let stale =
-            current.approved_at.is_none() || check_open_candidate(&current, &pr_state).is_err();
-        let ci_blocked = !must_disable
-            && !stale
-            && pr_state.auto_merge_enabled
-            && ci::check(store, scm, &current).await?.is_none();
-        if must_disable || stale || ci_blocked {
-            if pr_state.auto_merge_enabled {
-                // Same ordering as Pause: the intent is durable before the call,
-                // so a crash during reconciliation is still recoverable.
-                store
+            enabled = false;
+        } else if enabled {
+            let stale =
+                current.approved_at.is_none() || check_open_candidate(&current, &state).is_err();
+            let ci_blocked = !stale && ci::check(store, scm, &current).await?.is_none();
+            if stale && intent.as_deref() == Some("enable") {
+                reconciliation_notice(store, &current, "does not match the approved candidate");
+                continue;
+            }
+            if stale || ci_blocked {
+                current = store
                     .begin_auto_merge_disable(&current.id)
                     .map_err(map_store_err)?;
-                match scm.disable_auto_merge(&pr_state.node_id).await {
-                    Ok(()) => (),
-                    Err(err) if !stale && !ci_blocked && remote_answer_is_definite(&err) => (),
-                    Err(err) => {
-                        // No usable answer: the remote may still be armed, so the
-                        // gate stays armed and the rest are still reconciled.
-                        let owner = gate_owner(store, &current.run_id);
-                        enqueue_hub_notice(
-                            store,
-                            owner.as_deref(),
-                            &format!("pr_gate:{}:reconcile_unknown", current.id),
-                            &format!(
-                                "auto-merge for gate {} could not be revoked ({err}); it stays armed and is retried on the next pause or restart",
-                                current.id
-                            ),
-                        );
-                        continue;
-                    }
+                if !current.auto_merge_armed {
+                    continue;
                 }
+                if let Err(err) = scm.disable_auto_merge(&state.node_id).await {
+                    reconciliation_notice(
+                        store,
+                        &current,
+                        &format!(
+                            "could not be revoked ({}); it stays armed",
+                            scm_error_kind(&err)
+                        ),
+                    );
+                    continue;
+                }
+                enabled = false;
+                // Disarm back to AwaitingHumanApproval rather than Paused.
+                intent = None;
             }
-            store
-                .disarm_auto_merge(
-                    &current.id,
-                    &current.head_sha,
-                    if must_disable {
-                        PrGateStatus::Paused
-                    } else {
-                        PrGateStatus::AwaitingHumanApproval
-                    },
-                )
-                .map_err(map_store_err)?;
-            settled += 1;
-        } else if pr_state.auto_merge_enabled {
-            // The enable did reach GitHub: the intent is resolved.
-            store
-                .confirm_auto_merge(&current.id)
-                .map_err(map_store_err)?;
-            settled += 1;
-        } else {
-            store
-                .disarm_auto_merge(
-                    &current.id,
-                    &current.head_sha,
-                    PrGateStatus::AwaitingHumanApproval,
-                )
-                .map_err(map_store_err)?;
+        }
+        if store
+            .settle_auto_merge_readback(&current, intent.as_deref(), enabled)
+            .map_err(map_store_err)?
+        {
             settled += 1;
         }
     }

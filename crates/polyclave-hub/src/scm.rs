@@ -364,6 +364,8 @@ pub trait ScmClient: Send + Sync {
         expected_head_oid: &'a str,
     ) -> BoxFuture<'a, Result<(), ScmError>>;
 
+    /// Success is evidence that this exact PR's auto-merge request is off.
+    /// A refusal, missing field or ambiguous response is never success.
     fn disable_auto_merge<'a>(&'a self, pr_node_id: &'a str)
         -> BoxFuture<'a, Result<(), ScmError>>;
 
@@ -1607,19 +1609,34 @@ impl ScmClient for GitHubScmClient {
                     }) {
                         pullRequest {
                             id
+                            merged
                             autoMergeRequest { enabledAt }
                         }
                     }
                 }
             "#;
-            self.graphql(
-                MUTATION,
-                serde_json::json!({
-                    "pullRequestId": pr_node_id,
-                }),
-                "disable_auto_merge",
-            )
-            .await?;
+            let data = self
+                .graphql(
+                    MUTATION,
+                    serde_json::json!({
+                        "pullRequestId": pr_node_id,
+                    }),
+                    "disable_auto_merge",
+                )
+                .await?;
+            let pr = &data["disablePullRequestAutoMerge"]["pullRequest"];
+            // Indexing a missing field would silently turn it into JSON null.
+            if pr_node_id.trim().is_empty()
+                || pr["id"].as_str() != Some(pr_node_id)
+                || pr
+                    .get("merged")
+                    .is_some_and(|value| value.as_bool() != Some(false))
+                || !matches!(pr.get("autoMergeRequest"), Some(serde_json::Value::Null))
+            {
+                return Err(ScmError::InvalidResponse {
+                    op: "disable_auto_merge",
+                });
+            }
             Ok(())
         })
     }
@@ -1753,6 +1770,19 @@ impl ScmClient for GitHubScmClient {
                     "get_pr_state",
                 )
                 .await?;
+            let invalid = || ScmError::InvalidResponse { op: "get_pr_state" };
+            if pr.number != pr_number || pr.node_id.trim().is_empty() {
+                return Err(invalid());
+            }
+            let merged = pr.merged.ok_or_else(invalid)?;
+            // A merged PR goes to merge verification even if GitHub omits
+            // auto_merge. For a live PR an absent field is not a disarm.
+            let auto_merge_enabled = match pr.auto_merge {
+                Some(serde_json::Value::Object(request)) if !request.is_empty() => true,
+                Some(serde_json::Value::Null) => false,
+                _ if merged => false,
+                _ => return Err(invalid()),
+            };
             Ok(PrState {
                 base: pr.base.map(|b| PrBase {
                     repo_slug: b.repo.full_name,
@@ -1762,13 +1792,13 @@ impl ScmClient for GitHubScmClient {
                 number: pr.number,
                 node_id: pr.node_id,
                 state: pr.state,
-                merged: pr.merged.unwrap_or(false),
+                merged,
                 merged_by: pr.merged_by.map(|user| user.login),
                 mergeable: pr.mergeable,
                 mergeable_state: pr.mergeable_state,
                 merge_state_status: None,
                 head_sha: pr.head.sha,
-                auto_merge_enabled: pr.auto_merge.is_some(),
+                auto_merge_enabled,
                 html_url: pr.html_url,
             })
         })
@@ -2076,7 +2106,15 @@ struct GitHubPull {
     merged_by: Option<GitHubUser>,
     mergeable: Option<bool>,
     mergeable_state: Option<String>,
+    #[serde(default, deserialize_with = "present_auto_merge")]
     auto_merge: Option<serde_json::Value>,
+}
+
+// The default (None) is for omission; an explicit null must survive serde.
+fn present_auto_merge<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(de).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -2595,6 +2633,14 @@ mod tests {
                         guard
                             .auto_merge_calls
                             .push((op_name.to_owned(), body["variables"].clone()));
+                        if op_name == "disable" {
+                            return (StatusCode::OK, Json(serde_json::json!({
+                                "data": {"disablePullRequestAutoMerge": {"pullRequest": {
+                                    "id": body["variables"]["pullRequestId"],
+                                    "merged": false, "autoMergeRequest": null
+                                }}}
+                            })));
+                        }
                         (
                             StatusCode::OK,
                             Json(serde_json::json!({

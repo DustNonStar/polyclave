@@ -2223,6 +2223,46 @@ impl Store {
         })
     }
 
+    /// Apply an unmerged PR readback only to the armed candidate and intent
+    /// observed before the network call. A late reply cannot reopen a merged
+    /// gate or acknowledge a newer disable as an enable.
+    pub fn settle_auto_merge_readback(
+        &self,
+        gate: &PrGateDto,
+        intent: Option<&str>,
+        enabled: bool,
+    ) -> Result<bool> {
+        let (gate, intent) = (gate.clone(), intent.map(str::to_owned));
+        self.write(move |db| {
+            let revoking = intent.as_deref() == Some("disable");
+            let status = if enabled {
+                if revoking || load_pause(db)?.paused {
+                    return Ok(false);
+                }
+                PrGateStatus::AutoMergeArmed
+            } else if revoking {
+                PrGateStatus::Paused
+            } else {
+                PrGateStatus::AwaitingHumanApproval
+            };
+            let changed = db.execute(
+                "UPDATE pr_gates SET auto_merge_armed=?1,remote_intent=NULL,status=?2,status_detail=NULL
+                 WHERE id=?3 AND auto_merge_armed=1 AND status='auto_merge_armed'
+                   AND remote_intent IS ?4 AND repo_slug=?5 AND pr_number=?6
+                   AND head_sha=?7 AND base_sha=?8 AND base_branch IS ?9
+                   AND approved_at IS ?10 AND updated_at=?11",
+                params![enabled, enum_value(status)?, gate.id, intent, gate.repo_slug,
+                        gate.pr_number, gate.head_sha, gate.base_sha, gate.base_branch,
+                        gate.approved_at, gate.updated_at],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            publish_pr_gate(db, &gate.id)?;
+            Ok(true)
+        })
+    }
+
     /// The remote auto-merge operation whose outcome is not confirmed yet.
     /// `Some("enable")` means GitHub may have armed the PR; `Some("disable")`
     /// means it was asked to disarm and the answer never arrived. Either way the
@@ -2283,6 +2323,74 @@ impl Store {
             .iter()
             .map(|id| load_pr_gate(db, id))
             .collect()
+        })
+    }
+
+    /// A crash can leave a hosted PR between the approval write and the
+    /// registration of a remote operation. These are not armed gates: a
+    /// local Pause must never try to revoke something we did not request.
+    pub fn unregistered_pr_approvals(&self) -> Result<Vec<PrGateDto>> {
+        self.read(|db| {
+            ids(
+                db,
+                "SELECT id FROM pr_gates
+                 WHERE kind='per_run' AND scm_policy IS NOT 'local_only' AND pr_number IS NOT NULL
+                   AND status='approved' AND auto_merge_armed=0 AND remote_intent IS NULL
+                 ORDER BY rowid",
+            )?
+            .iter()
+            .map(|id| load_pr_gate(db, id))
+            .collect()
+        })
+    }
+
+    /// A readback is not a new authorization. Clear the current grant (its
+    /// history remains in change_log) only for the exact unregistered approval.
+    /// Never undo an intent or merge which won the race while we were reading.
+    pub fn recover_unregistered_pr_approval(
+        &self,
+        gate: &PrGateDto,
+        problem: Option<&str>,
+    ) -> Result<bool> {
+        let (gate, problem) = (gate.clone(), problem.map(str::to_owned));
+        self.write(move |db| {
+            let (next, detail) = if let Some(problem) = problem.as_deref() {
+                (PrGateStatus::Escalated, problem)
+            } else if load_pause(db)?.paused {
+                (
+                    PrGateStatus::Paused,
+                    "Approval interrupted; resume and verify the PR before approving again",
+                )
+            } else {
+                (
+                    PrGateStatus::AwaitingHumanApproval,
+                    "Approval interrupted; verify the PR and approve again",
+                )
+            };
+            let changed = db.execute(
+                "UPDATE pr_gates SET status=?1,status_detail=?2,approved_at=NULL
+                 WHERE id=?3 AND kind='per_run' AND scm_policy IS NOT 'local_only'
+                   AND status='approved' AND auto_merge_armed=0 AND remote_intent IS NULL
+                   AND repo_slug=?4 AND pr_number=?5 AND head_sha=?6
+                   AND base_sha=?7 AND base_branch IS ?8 AND approved_at IS ?9 AND updated_at=?10",
+                params![
+                    enum_value(next)?,
+                    detail,
+                    gate.id,
+                    gate.repo_slug,
+                    gate.pr_number,
+                    gate.head_sha,
+                    gate.base_sha,
+                    gate.base_branch,
+                    gate.approved_at,
+                    gate.updated_at
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            publish_pr_gate(db, &gate.id)?;
+            Ok(true)
         })
     }
 
