@@ -1,3 +1,5 @@
+mod ci;
+pub use ci::{CandidateCi, CheckSource, RequiredCheck};
 use futures_util::StreamExt;
 use polyclave_proto::ScmPolicy;
 use reqwest::{header, Client, Method, StatusCode};
@@ -210,6 +212,7 @@ pub struct PrState {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CheckRunInfo {
+    pub source: CheckSource,
     pub id: u64,
     pub name: String,
     pub status: String,
@@ -239,7 +242,7 @@ pub struct PrReviewInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PrChecksAndComments {
     pub check_runs: Vec<CheckRunInfo>,
-    /// `true` only when every page of the check-run list was read. A partial
+    /// `true` only after reading all Check Run and commit status pages. A partial
     /// list may be missing the one failing check, so it is never treated as a
     /// complete set of evidence for a SHA.
     pub checks_complete: bool,
@@ -260,6 +263,17 @@ pub struct ProtectionOutcome {
 }
 
 pub trait ScmClient: Send + Sync {
+    /// The default cannot authorize a merge: supporting PR reads alone is not
+    /// evidence that every applicable check was loaded.
+    fn candidate_ci<'a>(
+        &'a self,
+        _repo: &'a str,
+        _base: &'a str,
+        _head: &'a str,
+    ) -> BoxFuture<'a, Result<CandidateCi, ScmError>> {
+        Box::pin(async { Err(ScmError::InvalidResponse { op: "candidate_ci" }) })
+    }
+
     fn read_branch_data<'a>(
         &'a self,
         _repo: &'a str,
@@ -682,6 +696,35 @@ impl GitHubScmClient {
 }
 
 impl ScmClient for GitHubScmClient {
+    fn candidate_ci<'a>(
+        &'a self,
+        repo: &'a str,
+        base: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, Result<CandidateCi, ScmError>> {
+        Box::pin(async move {
+            parse_repo_slug(repo)?;
+            if head.len() != 40 || !head.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(ScmError::InvalidResponse { op: "ci_sha" });
+            }
+            let required = self.required_ci(repo, base).await?;
+            let (checks, complete) = self.read_commit_checks(repo, head).await?;
+            if !complete
+                || checks.iter().any(|check| {
+                    matches!(
+                        check.source,
+                        CheckSource::Run {
+                            app_id: None | Some(0)
+                        }
+                    )
+                })
+            {
+                return Err(ScmError::InvalidResponse { op: "candidate_ci" });
+            }
+            Ok(CandidateCi { checks, required })
+        })
+    }
+
     fn read_branch_data<'a>(
         &'a self,
         repo: &'a str,
@@ -1675,52 +1718,11 @@ impl ScmClient for GitHubScmClient {
     ) -> BoxFuture<'a, Result<PrChecksAndComments, ScmError>> {
         Box::pin(async move {
             let (owner, repo) = parse_repo_slug(repo_slug)?;
-            let checks_path = format!("/repos/{owner}/{repo}/commits/{head_sha}/check-runs");
+            let (check_runs, checks_complete) =
+                self.read_commit_checks(repo_slug, head_sha).await?;
             let comments_path = format!("/repos/{owner}/{repo}/issues/{pr_number}/comments");
             let reviews_path = format!("/repos/{owner}/{repo}/pulls/{pr_number}/reviews");
 
-            // GitHub caps a page at 100 check runs. A failing check may sit on a
-            // later page, so every page is read before anything is recorded, and
-            // `checks_complete` records whether the list really was complete.
-            let mut check_runs = Vec::new();
-            let mut checks_complete = false;
-            let mut page = 1u32;
-            while page <= MAX_CHECK_RUN_PAGES {
-                let path = format!("{checks_path}?per_page=100&page={page}");
-                let checks_resp: GitHubCheckRunsResponse = match self
-                    .rest_json(
-                        Method::GET,
-                        &path,
-                        &self.config.bot_token,
-                        Option::<&()>::None,
-                        "list_check_runs",
-                    )
-                    .await
-                {
-                    Ok(resp) => resp,
-                    // A later page that cannot be read leaves the list partial.
-                    Err(_) if page > 1 => break,
-                    Err(err) => return Err(err),
-                };
-                let total = checks_resp.total_count;
-                let received = checks_resp.check_runs.len();
-                check_runs.extend(checks_resp.check_runs);
-                // `total_count` is authoritative when GitHub sends it; a short
-                // page only means "done" when it did not. An empty page before
-                // the total is reached leaves the list partial.
-                let complete = match total {
-                    Some(total) => check_runs.len() as u64 >= total,
-                    None => received < 100,
-                };
-                if complete {
-                    checks_complete = true;
-                    break;
-                }
-                if received == 0 {
-                    break;
-                }
-                page += 1;
-            }
             let comments_resp: Vec<GitHubIssueComment> = self
                 .rest_json(
                     Method::GET,
@@ -1742,16 +1744,7 @@ impl ScmClient for GitHubScmClient {
 
             Ok(PrChecksAndComments {
                 checks_complete,
-                check_runs: check_runs
-                    .into_iter()
-                    .map(|c| CheckRunInfo {
-                        id: c.id,
-                        name: c.name,
-                        status: c.status,
-                        conclusion: c.conclusion,
-                        html_url: c.html_url,
-                    })
-                    .collect(),
+                check_runs,
                 comments: comments_resp
                     .into_iter()
                     .map(|c| PrCommentInfo {
@@ -2018,7 +2011,14 @@ struct GitHubCheckRunsResponse {
 }
 
 #[derive(Deserialize)]
+struct GitHubApp {
+    id: u64,
+}
+
+#[derive(Deserialize)]
 struct GitHubCheckRun {
+    head_sha: Option<String>,
+    app: Option<GitHubApp>,
     id: u64,
     name: String,
     status: String,
@@ -2415,12 +2415,19 @@ mod tests {
                 ),
             )
             .route(
+                "/repos/{owner}/{repo}/commits/{sha}/status",
+                get(|AxumPath((_,_,sha)):AxumPath<(String,String,String)>|async move {
+                    Json(serde_json::json!({"sha":sha,"total_count":0,"statuses":[],"state":"pending"}))
+                }),
+            )
+            .route(
                 "/repos/{owner}/{repo}/commits/{sha}/check-runs",
                 get(|| async {
                     Json(serde_json::json!({
-                        "check_runs": [
+                        "total_count": 1, "check_runs": [
                             {
                                 "id": 10,
+                                "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "app":{"id":45},
                                 "name": "ci / rust-test",
                                 "status": "completed",
                                 "conclusion": "success",

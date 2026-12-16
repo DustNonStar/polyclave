@@ -434,6 +434,56 @@ async fn scm_accounts_reports_only_reviewer_presence() {
 }
 
 #[tokio::test]
+async fn repo_scm_ci_policy_is_authenticated_and_does_not_reset_protection() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = daemon_router(&hub);
+    let request = |method: &str, body: Value, auth: bool| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri("/api/settings/repo-scm")
+            .header("host", "127.0.0.1:4310")
+            .header("content-type", "application/json");
+        if auth {
+            req = req.header("authorization", "Bearer test-only");
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    };
+    let policy =
+        json!({"mode":"all","required":["linux"],"optional":["docs"],"no_remote_ci":false});
+    let patch = json!({"repo_slug":"org/repo","ci_policy":policy});
+    let res = app
+        .clone()
+        .oneshot(request("PUT", patch.clone(), false))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    for body in [
+        json!({"repo_slug":"org/repo","protected_mode":"designated_merger","merger_login":"human","merge_mode":"by_risk"}),
+        patch,
+    ] {
+        let res = app
+            .clone()
+            .oneshot(request("PUT", body, true))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    let res = app
+        .oneshot(request("GET", Value::Null, true))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let rows: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let row = &rows[0];
+    assert_eq!(row["ci_policy"], policy);
+    assert_eq!(row["protected_mode"], "designated_merger");
+    assert_eq!(row["merger_login"], "human");
+    assert_eq!(row["merge_mode"], "by_risk");
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn repo_scm_merge_fields_preserve_and_validate() {
     let (_dir, hub, _rx) = test_hub().await;
     let app = daemon_router(&hub);

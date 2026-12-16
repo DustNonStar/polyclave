@@ -2317,6 +2317,27 @@ pub(super) struct MockScmClient {
 }
 
 impl ScmClient for MockScmClient {
+    fn candidate_ci<'a>(
+        &'a self,
+        _repo: &'a str,
+        _base: &'a str,
+        _head: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<polyclave_hub::scm::CandidateCi, ScmError>> {
+        use polyclave_hub::scm::{CandidateCi, CheckRunInfo, CheckSource};
+        Box::pin(async {
+            Ok(CandidateCi {
+                required: vec![],
+                checks: vec![CheckRunInfo {
+                    source: CheckSource::Run { app_id: None },
+                    id: 1,
+                    name: "ci".into(),
+                    status: "completed".into(),
+                    conclusion: Some("success".into()),
+                    html_url: None,
+                }],
+            })
+        })
+    }
     fn apply_branch_protection<'a>(
         &'a self,
         _repo: &'a str,

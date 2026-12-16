@@ -395,10 +395,27 @@ async fn spawn_fake_github(
             "/repos/{owner}/{repo}/branches/{branch}/protection",
             get(|| async {
                 Json(json!({
+                    "required_status_checks":{"contexts":["build"]},
                     "required_pull_request_reviews": {
                         "required_approving_review_count": 1
                     }
                 }))
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/rules/branches/{branch}",
+            get(|| async {Json(json!([]))}),
+        )
+        .route(
+            "/repos/{owner}/{repo}/commits/{sha}/check-runs",
+            get(|axum::extract::Path((_,_,sha)):axum::extract::Path<(String,String,String)>| async move {
+                Json(json!({"total_count":1,"check_runs":[{"id":1,"head_sha":sha,"app":{"id":45},"status":"completed","name":"build","conclusion":"success"}]}))
+            }),
+        )
+        .route(
+            "/repos/{owner}/{repo}/commits/{sha}/status",
+            get(|axum::extract::Path((_,_,sha)):axum::extract::Path<(String,String,String)>| async move {
+                Json(json!({"total_count":0,"sha":sha,"state":"pending","statuses":[]}))
             }),
         )
         .route(
@@ -1068,7 +1085,32 @@ impl RacingScm {
     }
 }
 
+fn passing_ci<'a>() -> BoxFuture<'a, std::result::Result<crate::scm::CandidateCi, ScmError>> {
+    use crate::scm::{CandidateCi, CheckRunInfo, CheckSource};
+    Box::pin(async {
+        Ok(CandidateCi {
+            required: vec![],
+            checks: vec![CheckRunInfo {
+                source: CheckSource::Run { app_id: None },
+                id: 1,
+                name: "ci".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                html_url: None,
+            }],
+        })
+    })
+}
+
 impl ScmClient for RacingScm {
+    fn candidate_ci<'a>(
+        &'a self,
+        _repo: &'a str,
+        _base: &'a str,
+        _head: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<crate::scm::CandidateCi, ScmError>> {
+        passing_ci()
+    }
     fn request_reviewers<'a>(
         &'a self,
         _repo: &'a str,
@@ -1610,6 +1652,14 @@ struct UnreadableStateScm {
 }
 
 impl ScmClient for UnreadableStateScm {
+    fn candidate_ci<'a>(
+        &'a self,
+        repo: &'a str,
+        base: &'a str,
+        head: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<crate::scm::CandidateCi, ScmError>> {
+        self.inner.candidate_ci(repo, base, head)
+    }
     fn preflight_repo<'a>(
         &'a self,
         repo: &'a str,
@@ -4321,6 +4371,14 @@ async fn uncertain_clean_merge_failure_returns_gate_to_awaiting_human_approval()
         merge_calls: AtomicUsize,
     }
     impl ScmClient for FlakyCleanMergeScm {
+        fn candidate_ci<'a>(
+            &'a self,
+            _repo: &'a str,
+            _base: &'a str,
+            _head: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<crate::scm::CandidateCi, ScmError>> {
+            passing_ci()
+        }
         fn preflight_repo<'a>(
             &'a self,
             _repo_slug: &'a str,

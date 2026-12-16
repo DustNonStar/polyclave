@@ -17,6 +17,7 @@ pub use hub::{
 };
 pub use project_delete::{DeletedProject, LiveWork};
 pub use publish::{insert_run_origin_snapshot, OriginSnapshot};
+pub use repo_scm::{CiMode, RepoCiPolicy};
 mod stage2;
 pub mod stage3;
 pub mod stage4;
