@@ -144,6 +144,12 @@ pub struct RunManager {
     gate: Arc<Mutex<()>>,
 }
 
+enum AdmissionPath {
+    Standard,
+    LocalWorker,
+    HubTask,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
@@ -639,22 +645,29 @@ impl RunManager {
         request: RunRequest,
         guard: Option<Arc<dyn AdmissionGuard>>,
     ) -> Result<(RunDto, bool)> {
-        self.accept_inner(request, guard, false)
+        self.accept_inner(request, guard, AdmissionPath::Standard)
     }
 
     /// Admission for the local direct-dispatch endpoint.
     pub fn accept_local_worker(&self, request: RunRequest) -> Result<(RunDto, bool)> {
-        self.accept_inner(request, None, true)
+        self.accept_inner(request, None, AdmissionPath::LocalWorker)
+    }
+
+    /// A scoped Hub task, after Triage has applied the current mandate.
+    /// Keep the new-request budget preflight under the admission gate: a
+    /// concurrent retry must observe the first Run before testing the budget.
+    pub fn accept_hub_task(&self, request: RunRequest) -> Result<(RunDto, bool)> {
+        self.accept_inner(request, None, AdmissionPath::HubTask)
     }
 
     fn accept_inner(
         &self,
         request: RunRequest,
         guard: Option<Arc<dyn AdmissionGuard>>,
-        require_staging_scope: bool,
+        path: AdmissionPath,
     ) -> Result<(RunDto, bool)> {
         let hub_session_id = request.hub_session_id.clone();
-        let res = self.accept_inner_impl(request, guard, require_staging_scope);
+        let res = self.accept_inner_impl(request, guard, path);
         if let Err(ref err) = res {
             if is_local_run_cap_error(err) {
                 eprintln!("refusing local run dispatch for session {hub_session_id}: {err}");
@@ -667,7 +680,7 @@ impl RunManager {
         &self,
         request: RunRequest,
         guard: Option<Arc<dyn AdmissionGuard>>,
-        require_staging_scope: bool,
+        path: AdmissionPath,
     ) -> Result<(RunDto, bool)> {
         let _gate = self.gate.lock().map_err(|_| Error::Closed)?;
         if request.request_id.trim().is_empty()
@@ -717,12 +730,20 @@ impl RunManager {
         if !review_only && instructions_begin_with_review_only(&request.instructions) {
             return Err(Error::Refused(REVIEW_ONLY_FLAG_REQUIRED.into()));
         }
-        if require_staging_scope {
-            self.check_local_worker_scope(
+        match path {
+            AdmissionPath::Standard => {}
+            AdmissionPath::LocalWorker => self.check_local_worker_scope(
                 request.vendor,
                 &request.hub_session_id,
                 request.ticket_id.as_deref(),
-            )?;
+            )?,
+            AdmissionPath::HubTask => {
+                self.store.hub_ticket_for_dispatch(
+                    &request.hub_session_id,
+                    request.ticket_id.as_deref().ok_or(Error::ConflictError)?,
+                    &path_text(&request.repo_cwd)?,
+                )?;
+            }
         }
         if let Some(guard) = &guard {
             self.store.read(|db| guard.check(db))?;
