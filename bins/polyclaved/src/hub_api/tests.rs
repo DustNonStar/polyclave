@@ -1894,6 +1894,174 @@ async fn gate_preparation_uses_stored_policy_and_preserves_existing_snapshot() {
 }
 
 #[tokio::test]
+async fn gate_lookup_distinguishes_store_failure_missing_gate_and_unconfigured_scm() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base_sha, head_sha) = setup_git_run_fixture(dir.path(), &hub);
+    let gate = hub
+        .store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id,
+                repo_slug: "org/repo".into(),
+                branch: "feat/lookups".into(),
+                base_sha,
+                head_sha: head_sha.clone(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(polyclave_proto::ScmPolicy::Strict),
+            None,
+        )
+        .unwrap();
+    let app = daemon_router(&hub);
+    let approve = |id: &str| {
+        app.clone().oneshot(authed_post(
+            &format!("/api/pr-gates/{id}/approve"),
+            json!({"expected_sha": head_sha}),
+        ))
+    };
+    let unconfigured = approve(&gate.id).await.unwrap();
+    let missing = approve("missing").await.unwrap();
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE pr_gates SET scope_violations_json='unreadable'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let broken = approve(&gate.id).await.unwrap();
+    let diff = app
+        .clone()
+        .oneshot(authed_get(&format!("/api/pr-gates/{}/diff", gate.id)))
+        .await
+        .unwrap();
+    hub.close().await;
+    for (response, status, code) in [
+        (unconfigured, StatusCode::CONFLICT, "scm_unconfigured"),
+        (broken, StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        (missing, StatusCode::CONFLICT, "policy"),
+        (diff, StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    ] {
+        assert_eq!(response.status(), status);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["code"], code, "{status} {body}");
+        assert!(!body.to_string().contains("unreadable"));
+    }
+}
+
+#[tokio::test]
+async fn gate_lookup_broken_manager_is_not_an_unconfigured_reviewer() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.store
+        .write(|db| {
+            // Only the reviewer's model column is unreadable. Other gate reads still succeed.
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,vendor,profile_id,provider_model,created_at)
+                 SELECT 'mgr','Manager','manager',repo_cwd,'claude','api',X'FF','now' FROM runs",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let app = daemon_router(&hub);
+    let request = || authed_post(&format!("/api/pr-gates/{run_id}/run"), json!({}));
+    let response = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE sessions SET provider_model='claude-sonnet-4-6' WHERE id='mgr'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let response = app.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let gate = hub.store.list_pr_gates().unwrap().pop().unwrap();
+    hub.wait_pr_gate(&gate.id).await;
+    let gate = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(gate.reviews.len(), 1);
+    assert_eq!(gate.reviews[0].reviewer_model, "claude-sonnet-4-6");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn gate_lookup_failed_restart_prep_is_visible_and_failed_sibling_read_blocks_offer() {
+    let (dir, hub, _rx) = test_hub().await;
+    let branch = "lead/resume-read";
+    let (_, run1, run2, base_sha, _, head_sha) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, branch);
+    let local = polyclave_proto::ScmPolicy::LocalOnly;
+    hub.store
+        .set_review_policy(ReviewMode::DailyHeterogeneous, vec![], 2, local)
+        .unwrap();
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run1,
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: branch.into(),
+                base_branch: "main".into(),
+                base_sha,
+                head_sha,
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(local),
+            None,
+        )
+        .unwrap();
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE review_policy SET blind_seats_json='unreadable'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    hub.recover_job_branch_gates().await;
+    hub.recover_job_branch_gates().await;
+    assert_eq!(hub.store.pr_gate(&gate.id).unwrap().status, gate.status);
+    let key = format!("pr_gate:{}:resume_deferred", gate.id);
+    let notices: i64 = hub
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT COUNT(*) FROM hub_input_requests WHERE session_id='hub' AND request_id=?1",
+                [key],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(notices, 1);
+    hub.store
+        .set_review_policy(ReviewMode::DailyHeterogeneous, vec![], 2, local)
+        .unwrap();
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE pr_gates SET scope_violations_json='unreadable'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    hub.offer_pr_gate_for_done(&run2).await;
+    assert_eq!(gate_offer_counts(&hub, &run2), (0, 0));
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_council() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);

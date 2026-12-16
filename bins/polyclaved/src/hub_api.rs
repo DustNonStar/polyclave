@@ -1812,18 +1812,21 @@ impl Hub {
             })
             .collect()
     }
-    pub(crate) fn resolve_default_reviewers(&self, repo_cwd: &str) -> Vec<ReviewerSpec> {
+    pub(crate) fn resolve_default_reviewers(
+        &self,
+        repo_cwd: &str,
+    ) -> Result<Vec<ReviewerSpec>, PrGatePrepError> {
         if let Some(injected) = self.stage2.default_reviewers.lock().unwrap().clone() {
-            return injected;
+            return Ok(injected);
         }
         let repo = repo_cwd.to_owned();
         let rows = self
             .store
             .read(move |db| {
                 let mut stmt = db.prepare(
-                    "SELECT s.profile_id, s.provider_model, s.vendor, p.base_url
+                    "SELECT p.id, s.provider_model, s.vendor, p.base_url
                      FROM sessions s
-                     JOIN provider_profiles p ON p.id = s.profile_id
+                     LEFT JOIN provider_profiles p ON p.id = s.profile_id
                      WHERE s.role = 'manager' AND s.repo_cwd = ?1
                      ORDER BY s.created_at, s.id",
                 )?;
@@ -1839,8 +1842,9 @@ impl Hub {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(list)
             })
-            .unwrap_or_default();
-        rows.into_iter()
+            .map_err(|_| PrGatePrepError::Internal)?;
+        Ok(rows
+            .into_iter()
             .map(|(profile_id, model, vendor_col, base_url)| ReviewerSpec {
                 reasoning_effort: None,
                 vendor: infer_vendor(
@@ -1850,7 +1854,14 @@ impl Hub {
                 ),
                 model,
             })
-            .collect()
+            .collect())
+    }
+
+    fn lookup_gate(&self, gate_id: &str) -> HubResult<PrGateDto> {
+        self.store.pr_gate(gate_id).map_err(|err| match err {
+            polyclave_store::Error::NotFound => Error::Policy,
+            _ => Error::Store,
+        })
     }
     /// The mirror diff for a gate's exact `base_sha..head_sha`, bounded so a page
     /// can show it. `truncated` is reported, never hidden.
@@ -1859,7 +1870,7 @@ impl Hub {
         gate_id: &str,
         max_bytes: usize,
     ) -> HubResult<polyclave_proto::PrGateDiffDto> {
-        let gate = self.store.pr_gate(gate_id).map_err(|_| Error::Policy)?;
+        let gate = self.lookup_gate(gate_id)?;
         let mirror: String = self
             .store
             .read({
@@ -1898,15 +1909,9 @@ impl Hub {
         expected_sha: &str,
         hub_session_id: Option<String>,
     ) -> HubResult<polyclave_proto::PrGateDto> {
-        let gate = self.store.pr_gate(gate_id).ok();
-        let local = gate
-            .as_ref()
-            .is_some_and(|g| g.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly));
-        if gate
-            .as_ref()
-            .is_some_and(|g| g.kind == polyclave_proto::PrGateKind::JobBranch)
-            && !local
-        {
+        let gate = self.lookup_gate(gate_id)?;
+        let local = gate.scm_policy == Some(polyclave_proto::ScmPolicy::LocalOnly);
+        if gate.kind == polyclave_proto::PrGateKind::JobBranch && !local {
             return Err(Error::Http {
                 status: 409,
                 detail: "GitHub push for job-branch gates is a later job".into(),
@@ -1943,7 +1948,7 @@ impl Hub {
         let _guard = polyclave_hub::pr_gate::auto_merge_locks()
             .lock(gate_id)
             .await;
-        let gate = self.store.pr_gate(gate_id).map_err(|_| Error::Store)?;
+        let gate = self.lookup_gate(gate_id)?;
         if gate.head_sha != expected_sha {
             return Err(Error::Policy);
         }
@@ -2423,7 +2428,10 @@ impl Hub {
         if self.is_closed() {
             return;
         }
-        let gates = self.store.list_pr_gates().unwrap_or_default();
+        let Ok(gates) = self.store.list_pr_gates() else {
+            eprintln!("PR gate recovery deferred: could not read gates");
+            return;
+        };
         for gate in gates {
             if gate.kind != polyclave_proto::PrGateKind::JobBranch
                 || !matches!(
@@ -2447,29 +2455,37 @@ impl Hub {
             }
             let (req, deps) = match self.prepare_job_branch_resume(&gate) {
                 Ok(ok) => ok,
-                Err(PrGatePrepError::Invalid(detail)) => {
-                    let _ = self.store.set_pr_gate_escalated_detail(&gate.id, detail);
+                Err(err) => {
+                    // A failed read does not prove that the Run is gone. Keep
+                    // the gate retryable; never substitute a weaker policy.
+                    let refusal = match &err {
+                        PrGatePrepError::NotFound => Some("source Run not found"),
+                        PrGatePrepError::Invalid(detail) => Some(*detail),
+                        PrGatePrepError::InvalidDetail(detail) => Some(detail.as_str()),
+                        PrGatePrepError::Internal
+                        | PrGatePrepError::Paused
+                        | PrGatePrepError::ScmUnconfigured => None,
+                    };
+                    let (event, notice) = if let Some(detail) = refusal {
+                        let _ = self.store.set_pr_gate_escalated_detail(&gate.id, detail);
+                        ("resume_refused", format!("escalated on resume: {detail}"))
+                    } else {
+                        eprintln!("PR gate resume deferred: gate preparation unavailable");
+                        (
+                            "resume_deferred",
+                            "resume deferred: gate preparation unavailable; retry after recovery"
+                                .to_owned(),
+                        )
+                    };
                     if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
                         let _ = self.store.hub_enqueue_external(
                             &hub_id,
-                            &format!("pr_gate:{}:resume_refused", gate.id),
-                            &format!("PR gate {} escalated on resume: {detail}", gate.id),
+                            &format!("pr_gate:{}:{event}", gate.id),
+                            &format!("PR gate {} {notice}", gate.id),
                         );
                     }
                     continue;
                 }
-                Err(PrGatePrepError::InvalidDetail(detail)) => {
-                    let _ = self.store.set_pr_gate_escalated_detail(&gate.id, &detail);
-                    if let Ok(Some(hub_id)) = self.store.run_hub_session(&gate.run_id) {
-                        let _ = self.store.hub_enqueue_external(
-                            &hub_id,
-                            &format!("pr_gate:{}:resume_refused", gate.id),
-                            &format!("PR gate {} escalated on resume: {detail}", gate.id),
-                        );
-                    }
-                    continue;
-                }
-                Err(_) => continue,
             };
             let gate_id = gate.id.clone();
             let hub_session_id = req.hub_session_id.clone();
@@ -2486,10 +2502,10 @@ impl Hub {
         &self,
         gate: &PrGateDto,
     ) -> Result<(RunPrGateRequest, PrGateDeps), PrGatePrepError> {
-        let run = self
-            .runs
-            .get(&gate.run_id)
-            .map_err(|_| PrGatePrepError::NotFound)?;
+        let run = self.runs.get(&gate.run_id).map_err(|err| match err {
+            polyclave_store::Error::NotFound => PrGatePrepError::NotFound,
+            _ => PrGatePrepError::Internal,
+        })?;
         let run_id = run.id.clone();
         let (mirror_remote, mandate_json): (String, String) = self
             .store
@@ -2645,14 +2661,12 @@ impl Hub {
     /// a gate (a SQLite date modifier).
     const PR_GATE_OFFER_RECOVERY_WINDOW: &'static str = "-1 day";
     async fn recover_pr_gate_offers(&self) {
-        let ids = self
-            .store
-            .read(|db| {
-                // Only Runs that settled recently and were never offered: a first
-                // start after an upgrade, or turning auto_gate_on_done on later,
-                // must not back-fill notices or gates for old Runs.
-                let mut stmt = db.prepare(
-                    "SELECT r.id FROM runs r
+        let Ok(ids) = self.store.read(|db| {
+            // Only Runs that settled recently and were never offered: a first
+            // start after an upgrade, or turning auto_gate_on_done on later,
+            // must not back-fill notices or gates for old Runs.
+            let mut stmt = db.prepare(
+                "SELECT r.id FROM runs r
                      WHERE r.status='done'
                        AND r.result_sha IS NOT NULL
                        AND r.updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)
@@ -2660,15 +2674,17 @@ impl Hub {
                        AND NOT EXISTS (SELECT 1 FROM hub_input_requests h
                                        WHERE h.session_id=r.hub_session_id
                                          AND h.request_id='pr_gate_offer:'||r.id)",
-                )?;
-                let ids = stmt
-                    .query_map([Self::PR_GATE_OFFER_RECOVERY_WINDOW], |row| {
-                        row.get::<_, String>(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(ids)
-            })
-            .unwrap_or_default();
+            )?;
+            let ids = stmt
+                .query_map([Self::PR_GATE_OFFER_RECOVERY_WINDOW], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        }) else {
+            eprintln!("PR gate offers deferred: could not read pending offers");
+            return;
+        };
         for id in ids {
             self.offer_pr_gate_for_done(&id).await;
         }
@@ -2707,12 +2723,11 @@ impl Hub {
             return;
         }
         if run.base_branch.starts_with("lead/")
-            && self
-                .store
-                .active_job_branch_gate(&run.ticket_id, &run.base_branch)
-                .ok()
-                .flatten()
-                .is_some()
+            && !matches!(
+                self.store
+                    .active_job_branch_gate(&run.ticket_id, &run.base_branch),
+                Ok(None)
+            )
         {
             return;
         }
@@ -3397,30 +3412,26 @@ impl Hub {
                     .map_err(|_| PrGatePrepError::Internal)?
                     .into_iter()
                     .find(|p| p.role == AgentRole::Reviewer);
-                Ok(preset
-                    .map(|p| {
-                        vec![ReviewerSpec {
-                            vendor: p.vendor,
-                            model: p
-                                .model
-                                .filter(|m| !m.trim().is_empty())
-                                .unwrap_or_else(|| "default".to_owned()),
-                            reasoning_effort: p.reasoning_effort,
-                        }]
-                    })
-                    .unwrap_or_else(|| {
-                        let reviewers = self.resolve_default_reviewers(&run.repo_cwd);
-                        if reviewers.is_empty() {
-                            let suggestion = suggested_pr_gate_reviewer(run.vendor);
-                            vec![ReviewerSpec {
-                                vendor: suggestion.vendor,
-                                model: suggestion.model,
-                                reasoning_effort: suggestion.reasoning_effort,
-                            }]
-                        } else {
-                            reviewers
-                        }
-                    }))
+                if let Some(p) = preset {
+                    return Ok(vec![ReviewerSpec {
+                        vendor: p.vendor,
+                        model: p
+                            .model
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or_else(|| "default".to_owned()),
+                        reasoning_effort: p.reasoning_effort,
+                    }]);
+                }
+                let mut reviewers = self.resolve_default_reviewers(&run.repo_cwd)?;
+                if reviewers.is_empty() {
+                    let suggestion = suggested_pr_gate_reviewer(run.vendor);
+                    reviewers.push(ReviewerSpec {
+                        vendor: suggestion.vendor,
+                        model: suggestion.model,
+                        reasoning_effort: suggestion.reasoning_effort,
+                    });
+                }
+                Ok(reviewers)
             }
         }
     }
