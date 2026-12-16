@@ -2266,6 +2266,9 @@ async fn mesh_dispatch(
     let Ok(node) = hub.store.get_mesh_node(&first_scope.node_id) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    if !hub.mesh_peer_is_bound(&node) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let policy = hub.mesh_policy();
     if policy
         .authorize(

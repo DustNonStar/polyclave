@@ -5705,17 +5705,21 @@ async fn notification_dispatcher_delivers_metadata_only_for_attention_changes() 
     hub.close().await;
 }
 
+mod mesh_identity;
+use mesh_identity::bind_loopback_peer;
+
 #[tokio::test]
 async fn mesh_heartbeat_probe_and_attenuated_remote_dispatch_work_end_to_end() {
     use polyclave_proto::MeshNodeStatus;
     use polyclave_store::stage3::NewMeshNode;
 
     let shared_key = b"0123456789abcdef0123456789abcdef".to_vec();
-    let (_p_dir, primary, _rx1) = test_hub().await;
+    let (_p_dir, mut primary, _rx1) = test_hub().await;
     primary.set_mesh_key(shared_key.clone());
 
-    let (_r_dir, remote, _rx2) = test_hub().await;
+    let (_r_dir, mut remote, _rx2) = test_hub().await;
     remote.set_mesh_key(shared_key);
+    remote.host = "node-win".into(); // /health reports the fixture's instance id.
     remote
         .store
         .upsert_mesh_node(NewMeshNode {
@@ -5728,6 +5732,7 @@ async fn mesh_heartbeat_probe_and_attenuated_remote_dispatch_work_end_to_end() {
             status: MeshNodeStatus::Online,
         })
         .unwrap();
+    bind_loopback_peer(&mut remote);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -5749,6 +5754,7 @@ async fn mesh_heartbeat_probe_and_attenuated_remote_dispatch_work_end_to_end() {
             status: MeshNodeStatus::Offline,
         })
         .unwrap();
+    bind_loopback_peer(&mut primary);
     assert_eq!(primary.probe_mesh_nodes_once().await, 1);
     assert_eq!(
         primary.store.get_mesh_node("node-win").unwrap().status,
@@ -6082,7 +6088,7 @@ async fn post_mesh_dispatch(hub: &Hub, body: Value) -> (StatusCode, Value) {
 #[tokio::test]
 async fn mesh_worker_run_rejects_unauthorized_and_cross_repository_tokens() {
     let dir = tempfile::tempdir().unwrap();
-    let remote = mesh_worker_hub(dir.path()).await;
+    let mut remote = mesh_worker_hub(dir.path()).await;
     remote.set_mesh_key(b"0123456789abcdef0123456789abcdef".to_vec());
     let repo_a = mesh_git_repo(&dir.path().join("repo-a"));
     let repo_b = mesh_git_repo(&dir.path().join("repo-b"));
@@ -6094,6 +6100,7 @@ async fn mesh_worker_run_rejects_unauthorized_and_cross_repository_tokens() {
             &[&repo_a, &repo_b],
         ))
         .unwrap();
+    bind_loopback_peer(&mut remote);
     let policy = remote.mesh_policy();
     let scope = |repos: Vec<String>, actions: &[&str]| polyclave_mesh::MeshScope {
         node_id: "node-win".into(),
@@ -6155,11 +6162,11 @@ async fn mesh_worker_run_rejects_unauthorized_and_cross_repository_tokens() {
 #[tokio::test]
 async fn mesh_worker_run_and_run_status_work_end_to_end_through_dispatch_remote() {
     let shared_key = b"0123456789abcdef0123456789abcdef".to_vec();
-    let (_p_dir, primary, _rx) = test_hub().await;
+    let (_p_dir, mut primary, _rx) = test_hub().await;
     primary.set_mesh_key(shared_key.clone());
 
     let r_dir = tempfile::tempdir().unwrap();
-    let remote = mesh_worker_hub(r_dir.path()).await;
+    let mut remote = mesh_worker_hub(r_dir.path()).await;
     remote.set_mesh_key(shared_key);
     let repo = mesh_git_repo(&r_dir.path().join("repo"));
     let other = mesh_git_repo(&r_dir.path().join("other"));
@@ -6171,6 +6178,7 @@ async fn mesh_worker_run_and_run_status_work_end_to_end_through_dispatch_remote(
             &[&repo, &other],
         ))
         .unwrap();
+    bind_loopback_peer(&mut remote);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -6182,6 +6190,7 @@ async fn mesh_worker_run_and_run_status_work_end_to_end_through_dispatch_remote(
         .store
         .upsert_mesh_node(mesh_node("node-win", format!("http://{addr}"), &[&repo]))
         .unwrap();
+    bind_loopback_peer(&mut primary);
 
     let scope = ToolScope::new(1, "hub", "hub", &repo);
     insert_ticket(&primary.store, "t-mesh", "hub", &repo, 1, "active");
@@ -6306,13 +6315,14 @@ async fn mesh_worker_run_and_run_status_work_end_to_end_through_dispatch_remote(
 #[tokio::test]
 async fn mesh_worker_run_requires_request_id_and_admits_one_run_per_id() {
     let dir = tempfile::tempdir().unwrap();
-    let remote = mesh_worker_hub(dir.path()).await;
+    let mut remote = mesh_worker_hub(dir.path()).await;
     remote.set_mesh_key(b"0123456789abcdef0123456789abcdef".to_vec());
     let repo = mesh_git_repo(&dir.path().join("repo"));
     remote
         .store
         .upsert_mesh_node(mesh_node("node-win", "http://127.0.0.1:1".into(), &[&repo]))
         .unwrap();
+    bind_loopback_peer(&mut remote);
     let token = remote
         .mesh_policy()
         .issue(polyclave_mesh::MeshScope {
@@ -6356,7 +6366,7 @@ async fn mesh_worker_run_requires_request_id_and_admits_one_run_per_id() {
 
 #[tokio::test]
 async fn dispatch_remote_worker_run_without_request_id_is_refused_before_sending() {
-    let (_dir, primary, _rx) = test_hub().await;
+    let (_dir, mut primary, _rx) = test_hub().await;
     primary.set_mesh_key(b"0123456789abcdef0123456789abcdef".to_vec());
     // Accept connections but record whether anything was sent.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6378,6 +6388,7 @@ async fn dispatch_remote_worker_run_without_request_id_is_refused_before_sending
         .store
         .upsert_mesh_node(mesh_node("node-win", format!("http://{addr}"), &[repo]))
         .unwrap();
+    bind_loopback_peer(&mut primary);
     let scope = ToolScope::new(1, "hub", "hub", repo);
     for request_id in [None, Some(""), Some("  ")] {
         let mut args = json!({
@@ -6448,13 +6459,14 @@ struct MeshCapFixture {
 
 async fn mesh_cap_fixture() -> MeshCapFixture {
     let dir = tempfile::tempdir().unwrap();
-    let remote = mesh_worker_hub(dir.path()).await;
+    let mut remote = mesh_worker_hub(dir.path()).await;
     remote.set_mesh_key(b"0123456789abcdef0123456789abcdef".to_vec());
     let repo = mesh_git_repo(&dir.path().join("repo"));
     remote
         .store
         .upsert_mesh_node(mesh_node("node-win", "http://127.0.0.1:1".into(), &[&repo]))
         .unwrap();
+    bind_loopback_peer(&mut remote);
     let token = remote
         .mesh_policy()
         .issue(polyclave_mesh::MeshScope {
@@ -6751,16 +6763,17 @@ struct MeshPair {
 
 async fn mesh_pair() -> MeshPair {
     let shared_key = b"0123456789abcdef0123456789abcdef".to_vec();
-    let (p_dir, primary, _rx) = test_hub().await;
+    let (p_dir, mut primary, _rx) = test_hub().await;
     primary.set_mesh_key(shared_key.clone());
     let r_dir = tempfile::tempdir().unwrap();
-    let remote = mesh_worker_hub(r_dir.path()).await;
+    let mut remote = mesh_worker_hub(r_dir.path()).await;
     remote.set_mesh_key(shared_key);
     let repo = mesh_git_repo(&r_dir.path().join("repo"));
     remote
         .store
         .upsert_mesh_node(mesh_node("node-win", "http://127.0.0.1:1".into(), &[&repo]))
         .unwrap();
+    bind_loopback_peer(&mut remote);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().nest("/mesh", crate::hub_api::mesh_router(remote.clone()));
@@ -6771,6 +6784,7 @@ async fn mesh_pair() -> MeshPair {
         .store
         .upsert_mesh_node(mesh_node("node-win", format!("http://{addr}"), &[&repo]))
         .unwrap();
+    bind_loopback_peer(&mut primary);
     MeshPair {
         _p_dir: p_dir,
         _r_dir: r_dir,
@@ -7047,7 +7061,7 @@ async fn dispatch_remote_resend_after_a_crash_is_not_charged_twice_and_exhaustio
 
 #[tokio::test]
 async fn dispatch_remote_refuses_a_foreign_wrong_repo_or_closed_ticket_before_sending() {
-    let (_dir, primary, _rx) = test_hub().await;
+    let (_dir, mut primary, _rx) = test_hub().await;
     primary.set_mesh_key(b"0123456789abcdef0123456789abcdef".to_vec());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -7068,6 +7082,7 @@ async fn dispatch_remote_refuses_a_foreign_wrong_repo_or_closed_ticket_before_se
         .store
         .upsert_mesh_node(mesh_node("node-win", format!("http://{addr}"), &[repo]))
         .unwrap();
+    bind_loopback_peer(&mut primary);
     primary
         .store
         .write(|db| {

@@ -269,7 +269,8 @@ impl Hub {
                         .store
                         .get_mesh_node(&input.node_id)
                         .map_err(|_| Error::Policy)?;
-                    if node.status != polyclave_proto::MeshNodeStatus::Online
+                    if !hub.mesh_peer_is_bound(&node)
+                        || node.status != polyclave_proto::MeshNodeStatus::Online
                         || !node.allowed_repos.iter().any(|r| r == &caller_repo)
                         || !node.allowed_actions.iter().any(|a| a == &action)
                     {

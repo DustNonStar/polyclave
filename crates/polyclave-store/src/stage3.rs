@@ -170,6 +170,19 @@ pub struct NewMeshNode {
     pub status: MeshNodeStatus,
 }
 
+/// The node that was probed, not merely its reusable id. Its watermark is
+/// private so a response cannot be rebound to a newer configuration.
+pub struct MeshNodeProbe {
+    node: MeshNodeDto,
+    watermark: i64,
+}
+
+impl MeshNodeProbe {
+    pub fn node(&self) -> &MeshNodeDto {
+        &self.node
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NewNotificationChannel {
     pub id: Option<String>,
@@ -670,12 +683,52 @@ impl Store {
         self.read(move |db| read_mesh_node(db, &id))
     }
 
-    pub fn update_mesh_node_status(&self, id: &str, status: MeshNodeStatus) -> Result<MeshNodeDto> {
-        let id = id.to_owned();
+    pub fn mesh_probe_targets(&self) -> Result<Vec<MeshNodeProbe>> {
+        // Take the watermark first: any same-node write between the two
+        // reads invalidates this observation too, never the reverse.
+        let watermark = self.read(|db| {
+            Ok(db.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='change_log'), 0)",
+                [],
+                |r| r.get(0),
+            )?)
+        })?;
+        Ok(self
+            .list_mesh_nodes()?
+            .into_iter()
+            .filter(|node| node.status != MeshNodeStatus::Revoked)
+            .map(|node| MeshNodeProbe { node, watermark })
+            .collect())
+    }
+
+    pub fn update_mesh_node_status(
+        &self,
+        probe: MeshNodeProbe,
+        alive: bool,
+    ) -> Result<MeshNodeDto> {
+        let status = if alive {
+            MeshNodeStatus::Online
+        } else {
+            MeshNodeStatus::Offline
+        };
         let status_str = enum_value(status)?;
         self.write(move |db| {
-            let existing = read_mesh_node(db, &id)?;
-            if existing.status == MeshNodeStatus::Revoked {
+            let id = &probe.node.id;
+            let existing = read_mesh_node(db, id)?;
+            if existing.status == MeshNodeStatus::Revoked || existing != probe.node {
+                return Err(Error::ConflictError);
+            }
+            // Every configuration, revocation and health write emits a mesh
+            // change in the same transaction. Reject ABA even if timestamps
+            // coincide, and discard the observation if evidence rolled off.
+            let current: bool = db.query_row(
+                "SELECT COUNT(*) = (SELECT seq FROM sqlite_sequence WHERE name='change_log') - ?1
+                    AND COUNT(*) FILTER (WHERE topic='mesh_node' AND entity_id=?2) = 0
+                 FROM change_log WHERE seq > ?1",
+                params![probe.watermark, id],
+                |row| row.get(0),
+            )?;
+            if !current {
                 return Err(Error::ConflictError);
             }
             let ts = now(db)?;
@@ -690,7 +743,7 @@ impl Store {
                     params![status_str, id],
                 )?;
             }
-            let dto = read_mesh_node(db, &id)?;
+            let dto = read_mesh_node(db, id)?;
             Store::append_change(
                 db,
                 ChangeTopic::MeshNode,
