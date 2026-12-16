@@ -144,9 +144,11 @@ impl Hub {
                 let hub = self.clone();
                 let caller_clone = caller.clone();
                 let (resume_gate_id, req, deps) = blocking(move || {
-                    validate_caller_repo_scope(&caller_clone.repo, &mut args)?;
+                    let scope = validate_caller_repo_scope(&caller_clone.repo, &mut args)?;
                     let req_input: RunPrGateTool =
                         serde_json::from_value(args).map_err(|_| Error::Policy)?;
+                    let target_id =
+                        gate_tool_target(&hub.store, &caller_clone, &scope, &req_input)?;
                     let reviewers = req_input.reviewers.map(|list| {
                         list.into_iter()
                             .map(|r| ReviewerSpec {
@@ -158,7 +160,7 @@ impl Hub {
                     });
                     let (resume_gate_id, req, deps, run) = hub
                         .prepare_pr_gate_run_with_resume(PrGateRunInputs {
-                            target_id: req_input.run_id,
+                            target_id,
                             resume_gate_id: req_input.resume_gate_id,
                             ticket_id: req_input.ticket_id,
                             repo_cwd: Some(caller_clone.repo.clone()),
@@ -180,17 +182,12 @@ impl Hub {
                             PrGatePrepError::Invalid(msg) => Error::Refused(msg.to_owned()),
                             PrGatePrepError::InvalidDetail(msg) => Error::Refused(msg),
                             PrGatePrepError::Paused => Error::Policy,
-                            PrGatePrepError::NotFound => Error::Refused("run not found".into()),
+                            PrGatePrepError::NotFound => Error::Refused(UNKNOWN_GATE_TARGET.into()),
                         })?;
-                    let same_repo = match (
-                        polyclave_os::canonical_real_path(FsPath::new(&run.repo_cwd)),
-                        polyclave_os::canonical_real_path(FsPath::new(&caller_clone.repo)),
-                    ) {
-                        (Ok(a), Ok(b)) => a == b,
-                        _ => run.repo_cwd == caller_clone.repo,
-                    };
-                    if run.hub_session_id != caller_clone.session || !same_repo {
-                        return Err(Error::Policy);
+                    if run.hub_session_id != caller_clone.session
+                        || scope.matches_requested(FsPath::new(&run.repo_cwd)).is_err()
+                    {
+                        return Err(Error::Refused(UNKNOWN_GATE_TARGET.into()));
                     }
                     Ok((resume_gate_id, req, deps))
                 })
@@ -754,6 +751,83 @@ struct RunPrGateTool {
     reviewers: Option<Vec<super::http::ReviewerInput>>,
     review_mode: Option<ReviewMode>,
     work_list: Option<String>,
+}
+
+const UNKNOWN_GATE_TARGET: &str = "unknown run, ticket or gate for this session and repo_cwd";
+
+/// Resolve only ownership metadata before preparation can produce detailed
+/// project diagnostics. Match gate / run / ticket precedence, pinning a ticket
+/// alias to the exact run checked here rather than resolving the latest twice.
+fn gate_tool_target(
+    store: &Store,
+    caller: &ToolScope,
+    scope: &RepoScope,
+    input: &RunPrGateTool,
+) -> HubResult<String> {
+    let resolve = |id: &str, resume_only: bool| -> HubResult<(String, String)> {
+        let unknown = || {
+            Error::Refused(if resume_only {
+                "unknown resume_gate_id for this session and repo_cwd".into()
+            } else {
+                UNKNOWN_GATE_TARGET.into()
+            })
+        };
+        let (session_repo, ticket_repo, run_repo, ticket, target) = store
+            .read(|db| {
+                db.query_row(
+                    "WITH target(priority,gate_id,run_id,ticket_id) AS (
+                         SELECT 1 AS priority,id,run_id,ticket_id FROM pr_gates WHERE id=?1
+                         UNION ALL SELECT 2,NULL,id,ticket_id FROM runs WHERE id=?1 AND NOT ?2
+                         UNION ALL SELECT 3,NULL,(
+                             SELECT id FROM runs WHERE ticket_id=?1 AND status='done'
+                             AND result_sha IS NOT NULL ORDER BY created_at DESC,rowid DESC LIMIT 1
+                         ),id FROM tickets WHERE id=?1 AND NOT ?2
+                         ORDER BY priority LIMIT 1
+                     )
+                     SELECT s.repo_cwd,t.repo_cwd,r.repo_cwd,t.id,COALESCE(x.gate_id,r.id)
+                     FROM target x JOIN tickets t ON t.id=x.ticket_id
+                     JOIN sessions s ON s.id=t.hub_session_id AND s.role='hub'
+                     LEFT JOIN runs r ON r.id=x.run_id
+                     WHERE s.id=?3 AND (x.run_id IS NULL OR
+                         (r.hub_session_id=s.id AND r.ticket_id=t.id))",
+                    params![id, resume_only, caller.session],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .map_err(|_| Error::Store)?
+            .ok_or_else(unknown)?;
+        for repo in [Some(session_repo), Some(ticket_repo), run_repo]
+            .into_iter()
+            .flatten()
+        {
+            scope
+                .matches_requested(FsPath::new(&repo))
+                .map_err(|_| unknown())?;
+        }
+        let target = target
+            .ok_or_else(|| Error::Refused("ticket has no R1-verified done run to gate".into()))?;
+        Ok((target, ticket))
+    };
+    let (id, ticket) = resolve(&input.run_id, false)?;
+    if let Some(resume) = &input.resume_gate_id {
+        resolve(resume, true)?;
+    }
+    if input.ticket_id.as_ref().is_some_and(|v| v != &ticket) {
+        return Err(Error::Refused(
+            "ticket does not match this gate target".into(),
+        ));
+    }
+    Ok(id)
 }
 
 #[derive(Deserialize)]

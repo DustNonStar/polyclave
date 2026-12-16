@@ -1477,6 +1477,9 @@ const MAX_PAGE_DIFF_BYTES: usize = 65_536;
 /// rather than an opaque 500.
 fn map_page_err(err: super::Error) -> HttpError {
     match err {
+        super::Error::StaleCandidate => {
+            HttpError(StatusCode::CONFLICT, "stale_candidate", err.to_string())
+        }
         super::Error::Policy => HttpError(
             StatusCode::CONFLICT,
             "policy",

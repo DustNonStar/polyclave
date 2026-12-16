@@ -1013,6 +1013,16 @@ async fn resume_hardening_refuses_mismatches_and_non_resumable_gates_via_http_an
         .await
         .unwrap_err();
     assert!(err.to_string().contains("repo_cwd"), "{err}");
+    // Even with an authorized Run, the explicit resume target must stay opaque.
+    let missing = hub
+        .call_tool(
+            &scope_b,
+            "run_pr_gate",
+            json!({ "run_id": "rb0000b02", "resume_gate_id": "g-unknown" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), missing.to_string());
     let err = hub
         .call_tool(&scope_b, "run_pr_gate", json!({ "run_id": gate_a.id }))
         .await

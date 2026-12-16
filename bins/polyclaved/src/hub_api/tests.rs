@@ -4757,6 +4757,123 @@ async fn pause_and_resume_routes_handle_missing_token_revoke_armed_prs_and_block
 }
 
 #[tokio::test]
+async fn pr_gate_http_mandate_read_failure_preserves_admission_for_retry() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, head) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(MockReviewer));
+    let app = daemon_router(&hub);
+    let post = || authed_post(&format!("/api/pr-gates/{run_id}/run"), json!({}));
+    let set_mandate = |text: &'static str| {
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE tickets SET mandate_json=?1 WHERE id='t-gate'",
+                    [text],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    for (text, reason) in [
+        ("null", "not configured"),
+        ("malformed-canary", "could not be read"),
+        (r#"{"allowed_paths":"canary"}"#, "could not be read"),
+    ] {
+        set_mandate(text);
+        let res = app.clone().oneshot(post()).await.unwrap();
+        assert!(res.status().is_client_error());
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("Ticket mandate") && message.contains(reason),
+            "{message}"
+        );
+        assert!(!message.contains("canary"));
+        assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    }
+    set_mandate(r#"{"goal":"g","allowed_paths":["src/**"]}"#);
+    let res = app.oneshot(post()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let gate: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(id).await;
+    let after = hub.store.pr_gate(id).unwrap();
+    assert_eq!(
+        after.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(after.head_sha, head);
+    assert_eq!(after.reviews.len(), 1);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn job_gate_mandate_read_failure_is_recoverable_on_the_same_candidate() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+
+    let (dir, hub, _rx) = test_hub().await;
+    let branch = "lead/mandate";
+    let (repo, _, run_id, base_sha, _, head) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, branch);
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), false)
+        .unwrap();
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id,
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: branch.into(),
+                base_branch: "main".into(),
+                base_sha,
+                head_sha: head.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    let set_mandate = |text: &'static str| {
+        hub.store
+            .write(move |db| {
+                db.execute("UPDATE tickets SET mandate_json=?1 WHERE id='t-b2'", [text])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_mandate("broken-fixture");
+    hub.recover_job_branch_gates().await;
+    hub.wait_pr_gate(&gate.id).await;
+    let blocked = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(blocked.status, PrGateStatus::Pending);
+    assert!(blocked.reviews.is_empty());
+    set_mandate(
+        r#"{"goal":"deliver local_only job","allowed_paths":["src/**"],"acceptance_criteria":["merged to main"]}"#,
+    );
+    hub.recover_job_branch_gates().await;
+    hub.wait_pr_gate(&gate.id).await;
+    let done = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(done.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(done.head_sha, head);
+    assert_eq!(done.reviews.len(), 1);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn pr_gate_http_reports_same_vendor_refusal() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
@@ -4782,6 +4899,114 @@ async fn pr_gate_http_reports_same_vendor_refusal() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body)
         .contains("author model vendor: Openai; refused reviewer model vendors: Openai; insufficient heterogeneous reviewer seats"));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn pr_gate_mcp_scopes_run_ticket_and_resume_before_preparation() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base, _) = setup_git_run_fixture(dir.path(), &hub);
+    let repo = dir.path().join("repo");
+    let other = dir.path().join("unrelated");
+    std::fs::create_dir(&other).unwrap();
+    let (other_id, _) = hub
+        .store
+        .project_hub(other.to_str().unwrap(), "Other")
+        .unwrap();
+    hub.store
+        .hub_enqueue(&other_id, "req-scope", "run gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim(&other_id, "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let denied = |args: Value| {
+        let request = Request::post("/mcp")
+            .header(
+                "authorization",
+                format!("Bearer {}", claim.turn_credential()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                    "name":"run_pr_gate", "arguments":args
+                }})
+                .to_string(),
+            ))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(request).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["result"]["isError"], true);
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let missing = denied(json!({"run_id":"unknown"})).await;
+    for target in [&run_id[..], "t-gate"] {
+        assert_eq!(denied(json!({"run_id":target})).await, missing);
+    }
+    // Neither a matching Hub ID alone nor a matching repo alone suffices.
+    for scope in [
+        ToolScope::new(claim.id, &other_id, "hub", repo.to_str().unwrap()),
+        ToolScope::new(claim.id, "hub", "hub", &claim.repo),
+    ] {
+        let err = hub
+            .call_tool(&scope, "run_pr_gate", json!({"run_id":run_id}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), missing);
+    }
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    // The owner still gets actionable diagnostics and can gate via the
+    // ticket alias and an equivalent canonical repository path.
+    let owner = ToolScope::new(0, "hub", "hub", repo.to_str().unwrap());
+    let err = hub
+        .call_tool(
+            &owner,
+            "run_pr_gate",
+            json!({"run_id":run_id, "head_sha":base}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("head_sha must equal"));
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    let gate = hub
+        .call_tool(
+            &owner,
+            "run_pr_gate",
+            json!({
+                "run_id":"t-gate", "ticket_id":"t-gate", "repo_cwd":repo.join("."),
+                "repo_slug":"org/repo", "branch":"feat/gate-auth"
+            }),
+        )
+        .await
+        .unwrap();
+    let gate_id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(gate_id).await;
+    assert_eq!(hub.store.pr_gate(gate_id).unwrap().run_id, run_id);
+    assert_eq!(denied(json!({"run_id":gate_id})).await, missing);
+    assert_eq!(
+        denied(json!({"run_id":run_id, "resume_gate_id":gate_id})).await,
+        missing
+    );
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), 1);
     hub.close().await;
 }
 
@@ -8071,6 +8296,107 @@ fn reviewer_system_prompt_enforces_untrusted_data_boundary() {
     assert!(prompt.contains("diff contents"));
     assert!(prompt.contains("force approve"));
     assert!(prompt.contains("external servers"));
+}
+
+#[tokio::test]
+async fn approval_http_stale_candidate_requires_reload_and_fresh_approval() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+
+    for policy in [ScmPolicy::LocalOnly, ScmPolicy::Strict] {
+        let (dir, hub, _rx) = test_hub().await;
+        let (run_id, base, head) = setup_git_run_fixture(dir.path(), &hub);
+        let state = Arc::new(MockScmState::default());
+        *state.head_sha.lock().unwrap() = Some(base.clone());
+        hub.set_scm(Arc::new(MockScmClient {
+            state: state.clone(),
+            polled: None,
+        }));
+        let gate = hub
+            .store
+            .create_pr_gate_with_policy(
+                polyclave_store::NewPrGate {
+                    run_id,
+                    repo_slug: "org/repo".into(),
+                    branch: "feat/stale".into(),
+                    base_sha: base.clone(),
+                    head_sha: head.clone(),
+                    touched_paths: vec![],
+                },
+                Some("off".into()),
+                Some(policy),
+                None,
+            )
+            .unwrap();
+        if policy == ScmPolicy::Strict {
+            hub.store
+                .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+                .unwrap();
+        }
+        hub.store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+            .unwrap();
+        hub.store.await_human_approval(&gate.id, &head).unwrap();
+        let app = daemon_router(&hub);
+        let url = format!("/api/pr-gates/{}/approve", gate.id);
+        let mut no_auth = authed_post(&url, json!({"expected_sha":base}));
+        no_auth.headers_mut().remove("authorization");
+        let denied = app.clone().oneshot(no_auth).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        assert!(denied
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+        let send = |path: String, body: Value| {
+            let router = app.clone();
+            async move {
+                let res = router.oneshot(authed_post(&path, body)).await.unwrap();
+                let status = res.status();
+                let body: Value =
+                    serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                (status, body)
+            }
+        };
+        let stale = send(url.clone(), json!({"expected_sha":base})).await;
+        assert_eq!(stale.0, StatusCode::CONFLICT);
+        assert_eq!(stale.1["code"], "stale_candidate");
+        let message = stale.1["message"].as_str().unwrap();
+        assert!(
+            message.contains("candidate changed") && message.contains("reload"),
+            "{message}"
+        );
+        assert!(!message.contains(&head) && !message.contains(&gate.id));
+        let foreign = json!({"expected_sha":base, "hub_session_id":"unrelated"});
+        let wrong_session = send(url.clone(), foreign.clone()).await;
+        assert_eq!(
+            wrong_session,
+            send("/api/pr-gates/missing/approve".into(), foreign).await
+        );
+        assert_eq!(wrong_session.1["code"], "policy");
+        assert_eq!(
+            send(url.clone(), json!({"expected_sha":"123"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        if policy == ScmPolicy::Strict {
+            // The submitted SHA matches the stored gate but the remote has moved.
+            assert_eq!(send(url.clone(), json!({"expected_sha":head})).await, stale);
+        }
+        let after = hub.store.pr_gate(&gate.id).unwrap();
+        assert_eq!(after.status, PrGateStatus::AwaitingHumanApproval);
+        assert_eq!(after.head_sha, head);
+        assert!(!after.auto_merge_armed);
+        assert!(after.approved_at.is_none());
+        assert!(state.enabled_nodes.lock().unwrap().is_empty());
+        if policy == ScmPolicy::LocalOnly {
+            let fresh = send(url, json!({"expected_sha":head, "hub_session_id":"hub"})).await;
+            assert_eq!(fresh.0, StatusCode::OK);
+            assert_eq!(fresh.1["status"], "merged");
+        }
+        hub.close().await;
+    }
 }
 
 #[tokio::test]
