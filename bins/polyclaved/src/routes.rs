@@ -605,8 +605,14 @@ async fn events(
     State(app): State<App>,
     headers: HeaderMap,
     device: Option<Extension<auth::AuthenticatedDeviceId>>,
+    #[cfg(test)] before_subscribe: Option<Extension<std::sync::Arc<tokio::sync::Barrier>>>,
 ) -> Result<Response, HttpError> {
-    let device_id = device.map(|Extension(d)| d.0.device.id);
+    #[cfg(test)]
+    if let Some(Extension(gate)) = before_subscribe {
+        gate.wait().await;
+        gate.wait().await;
+    }
+    let device_id = device.as_ref().map(|Extension(d)| d.0.device.id.clone());
     let mut cursor =
         match headers.get("last-event-id") {
             None => None,
@@ -620,10 +626,26 @@ async fn events(
         };
     let mut streaming = app.stream.subscribe();
     let changes = app.store.clone();
+    let guard = if let Some(Extension(device)) = device {
+        let store = app.store.clone();
+        let lease = blocking(move || store.subscribe_device_stream(device.0)).await?;
+        Some(lease.ok_or_else(|| {
+            HttpError(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Device access changed",
+            )
+        })?)
+    } else {
+        None
+    };
     let stream = async_stream::stream! {
+        // Consult the per-device guard before every yield, including resumed
+        // replay batches. No per-frame SQL, no reliance on notification order.
+        let current = || guard.as_ref().is_none_or(|lease| lease.current());
         let mut ticks=tokio::time::interval(Duration::from_millis(200));
         let mut transient_open=true;
-        loop {
+        'feed: while current() {
             tokio::select! {
                 _=ticks.tick()=>{
                     let changes=changes.clone();
@@ -631,15 +653,18 @@ async fn events(
                         Ok(Ok(Changes::Events(events)))=>for item in events {
                             cursor=Some(item.seq);
                             let ev=Event::default().event("change").id(item.seq.to_string()).json_data(item);
+                            if !current() { break 'feed; }
                             if let Ok(ev)=ev {yield Ok::<Event,Infallible>(ev);}
                         },
                         _=>{
+                            if !current() { break; }
                             yield Ok(Event::default().event("resync_required").data("{}"));
                             break;
                         }
                     }
                 },
                 event=streaming.recv(), if transient_open=>match event{
+                    _ if !current() => break,
                     Ok((run, crate::hub_api::StreamEvent::Resync)) => {
                         let _ = run;
                         yield Ok(Event::default().event("resync_required").data("{}"));
@@ -653,6 +678,7 @@ async fn events(
                     }
                     Ok((run, message)) => {
                         if let Ok(ev)=Event::default().event("agent").json_data(json!({"run_id":run,"message":message})) {
+                            if !current() { break; }
                             yield Ok(ev);
                         }
                     },
@@ -660,6 +686,7 @@ async fn events(
                         yield Ok(Event::default().event("resync_required").data("{}"));
                         break;
                     }
+                    Err(broadcast::error::RecvError::Closed) if guard.is_some() => break,
                     Err(broadcast::error::RecvError::Closed)=>transient_open=false,
                 }
             }

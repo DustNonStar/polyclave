@@ -236,3 +236,105 @@ async fn read_only_invitation_limits_both_connections_to_selected_existing_hubs(
     assert_eq!(hub.store.list_pairing_tickets().unwrap().len(), 2);
     hub.close().await;
 }
+
+async fn stream_body(app: &Router, caller: &Caller) -> Body {
+    let response = app
+        .clone()
+        .oneshot(caller.request("/api/events", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body()
+}
+
+async fn has_frame(body: &mut Body) -> bool {
+    use http_body_util::BodyExt;
+    tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+        .await
+        .expect("bounded stream progress")
+        .transpose()
+        .unwrap()
+        .is_some()
+}
+
+#[tokio::test]
+async fn revocation_between_authentication_and_subscription_rejects_the_stream() {
+    use std::sync::Arc;
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = app(&hub);
+    let device = pair(&app, true, None).await;
+    let id = &hub.store.list_paired_devices().unwrap()[0].id;
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let pending = tokio::spawn(
+        app.clone()
+            .layer(axum::Extension(gate.clone()))
+            .oneshot(device.request("/api/events", None)),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait())
+        .await
+        .expect("request reached the subscription boundary");
+    let owner = Caller {
+        bearer: "owner".into(),
+        via_peer: false,
+    };
+    owner
+        .json(&app, &format!("/api/devices/{id}/revoke"), Some(json!({})))
+        .await;
+    gate.wait().await;
+    assert_eq!(
+        pending.await.unwrap().unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let fresh = app
+        .oneshot(device.request("/api/events", None))
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), StatusCode::UNAUTHORIZED);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn revoked_stream_discards_queued_frames_even_without_a_broadcast() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = app(&hub);
+    let device = pair(&app, false, None).await;
+    let id = &hub.store.list_paired_devices().unwrap()[0].id;
+    let mut body = stream_body(&app, &device).await;
+    hub.stream
+        .send((
+            "hub".into(),
+            polyclave_proto::AgentEvent::TextDelta {
+                text: "fixture".into(),
+            }
+            .into(),
+        ))
+        .unwrap();
+    hub.store.revoke_paired_device(id).unwrap();
+    assert!(!has_frame(&mut body).await);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn reducing_access_stops_buffered_replay_only_for_that_device() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = app(&hub);
+    let device = pair(&app, true, None).await;
+    let id = &hub.store.list_paired_devices().unwrap()[0].id;
+    let other = pair(&app, true, None).await;
+    let mut active = stream_body(&app, &device).await;
+    let mut pending = stream_body(&app, &device).await;
+    let mut unaffected = stream_body(&app, &other).await;
+    assert!(has_frame(&mut active).await);
+    hub.store
+        .restrict_paired_device(id, vec!["hub".into()])
+        .unwrap();
+    assert!(!has_frame(&mut active).await);
+    assert!(!has_frame(&mut pending).await);
+    assert!(has_frame(&mut unaffected).await);
+    device.denied(&app, "/api/events", None).await;
+    assert_eq!(
+        device.json(&app, "/api/sessions", None).await[0]["id"],
+        "hub"
+    );
+    hub.close().await;
+}

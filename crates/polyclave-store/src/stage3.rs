@@ -8,6 +8,13 @@ use polyclave_proto::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
+};
 
 /// Additive, idempotent Stage 3 schema.
 pub(crate) const SCHEMA: &str = "
@@ -67,6 +74,15 @@ pub(crate) fn upgrade_device_access(db: &Connection) -> Result<()> {
             ))?;
         }
     }
+    let versioned: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('paired_devices') WHERE name='access_version')",
+        [], |r| r.get(0),
+    )?;
+    if !versioned {
+        db.execute_batch(
+            "ALTER TABLE paired_devices ADD COLUMN access_version INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     Ok(())
 }
 
@@ -106,6 +122,41 @@ impl DeviceAccess {
 pub struct DeviceAuthorization {
     pub device: PairedDeviceDto,
     pub access: DeviceAccess,
+    version: i64,
+}
+
+/// A stream guard is shared by live subscriptions for one device only. The
+/// single SQLite writer registers guards and invalidates them before it commits
+/// a grant change. A failed commit can force a reconnect but never stale access.
+#[derive(Clone, Default)]
+pub(crate) struct DeviceStreams(Arc<Mutex<HashMap<String, Weak<AtomicBool>>>>);
+
+pub struct DeviceStream(Arc<AtomicBool>);
+
+impl DeviceStream {
+    pub fn current(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl DeviceStreams {
+    fn subscribe(&self, id: String) -> Result<DeviceStream> {
+        let mut streams = self.0.lock().map_err(|_| Error::Closed)?;
+        if let Some(active) = streams.get(&id).and_then(Weak::upgrade) {
+            return Ok(DeviceStream(active));
+        }
+        let active = Arc::new(AtomicBool::new(true));
+        streams.insert(id, Arc::downgrade(&active));
+        Ok(DeviceStream(active))
+    }
+
+    fn invalidate(&self, id: &str) -> Result<()> {
+        let mut streams = self.0.lock().map_err(|_| Error::Closed)?;
+        if let Some(active) = streams.remove(id).and_then(|weak| weak.upgrade()) {
+            active.store(false, Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -434,15 +485,67 @@ impl Store {
                 "UPDATE paired_devices SET last_seen_at=?1 WHERE id=?2",
                 params![ts, id],
             )?;
-            let access = db.query_row(
-                "SELECT access_json FROM paired_devices WHERE id=?1",
+            let (access, version) = db.query_row(
+                "SELECT access_json, access_version FROM paired_devices WHERE id=?1",
                 [&id],
-                |r| parse_json(r.get(0)?, 0),
+                |r| Ok((parse_json(r.get(0)?, 0)?, r.get(1)?)),
             )?;
             Ok(Some(DeviceAuthorization {
                 device: read_device(db, &id)?,
                 access,
+                version,
             }))
+        })
+    }
+
+    /// Register only after subscribing to the daemon broadcast. The durable
+    /// check and registration are serialized with all grant changes.
+    pub fn subscribe_device_stream(
+        &self,
+        auth: DeviceAuthorization,
+    ) -> Result<Option<DeviceStream>> {
+        let streams = self.device_streams();
+        self.write(move |db| {
+            let active: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE id=?1 AND peer_identity IS ?2
+                 AND revoked_at IS NULL AND access_version=?3 AND access_json=?4)",
+                params![
+                    auth.device.id,
+                    auth.device.peer_identity,
+                    auth.version,
+                    serde_json::to_string(&auth.access)?
+                ],
+                |r| r.get(0),
+            )?;
+            if !active || matches!(auth.access, DeviceAccess::ReadOnly { .. }) {
+                return Ok(None);
+            }
+            streams.subscribe(auth.device.id).map(Some)
+        })
+    }
+
+    /// Trusted host operation: reduce to read-only without ever widening a
+    /// previously scoped grant. No role change is accepted from a device.
+    pub fn restrict_paired_device(&self, id: &str, project_ids: Vec<String>) -> Result<()> {
+        let id = id.to_owned();
+        let streams = self.device_streams();
+        self.write(move |db| {
+            let old: DeviceAccess = db.query_row(
+                "SELECT access_json FROM paired_devices WHERE id=?1 AND revoked_at IS NULL",
+                [&id], |r| parse_json(r.get(0)?, 0)
+            ).optional()?.ok_or(Error::NotFound)?;
+            if let DeviceAccess::ReadOnly { project_ids: allowed } = old {
+                if !project_ids.iter().all(|project| allowed.contains(project)) {
+                    return Err(Error::ConflictError);
+                }
+            }
+            let access = DeviceAccess::ReadOnly { project_ids };
+            access.validate(db)?;
+            db.execute(
+                "UPDATE paired_devices SET access_json=?2, access_version=access_version+1 WHERE id=?1",
+                params![id, serde_json::to_string(&access)?],
+            )?;
+            streams.invalidate(&id)
         })
     }
 
@@ -471,10 +574,12 @@ impl Store {
 
     pub fn revoke_paired_device(&self, id: &str) -> Result<PairedDeviceDto> {
         let id = id.to_owned();
+        let streams = self.device_streams();
         self.write(move |db| {
             let ts = now(db)?;
             let changed = db.execute(
-                "UPDATE paired_devices SET revoked_at=COALESCE(revoked_at, ?1) WHERE id=?2",
+                "UPDATE paired_devices SET revoked_at=COALESCE(revoked_at, ?1),
+                 access_version=access_version+(revoked_at IS NULL) WHERE id=?2",
                 params![ts, id],
             )?;
             if changed == 0 {
@@ -487,6 +592,7 @@ impl Store {
                 &dto.id,
                 &serde_json::to_value(&dto)?,
             )?;
+            streams.invalidate(&id)?;
             Ok(dto)
         })
     }
@@ -699,6 +805,42 @@ impl Store {
 #[cfg(test)]
 mod device_access_tests {
     use super::*;
+
+    #[test]
+    fn device_grant_versions_stop_active_and_pending_subscriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let (hub, _) = store.project_hub("fixture", "fixture").unwrap();
+        let (other, _) = store.project_hub("other", "other").unwrap();
+        let (_, secret) = store
+            .create_device_invite(ClientKind::Web, "test".into(), 60, DeviceAccess::Owner)
+            .unwrap();
+        let (device, token) = store.exchange_pairing_ticket(&secret, None).unwrap();
+        let auth = store.authenticate_device(&token, None).unwrap().unwrap();
+        let live = store
+            .subscribe_device_stream(auth.clone())
+            .unwrap()
+            .unwrap();
+        assert!(live.current());
+        store
+            .restrict_paired_device(&device.id, vec![hub.clone()])
+            .unwrap();
+        assert!(!live.current());
+        assert!(store.subscribe_device_stream(auth).unwrap().is_none());
+        assert!(matches!(
+            store.restrict_paired_device(&device.id, vec![other]),
+            Err(Error::ConflictError)
+        ));
+        let restricted = store.authenticate_device(&token, None).unwrap().unwrap();
+        assert_eq!(restricted.version, 1);
+        assert_eq!(
+            restricted.access,
+            DeviceAccess::ReadOnly {
+                project_ids: vec![hub]
+            }
+        );
+        assert!(store.subscribe_device_stream(restricted).unwrap().is_none());
+    }
 
     #[test]
     fn legacy_grants_do_not_inherit_owner_and_scoped_invites_survive_restart() {

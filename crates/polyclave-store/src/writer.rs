@@ -33,6 +33,7 @@ struct Inner {
     read_gate: Mutex<Option<ReadGate>>,
     mcp_activity: Mutex<HashMap<i64, Instant>>,
     turn_activity: Mutex<HashMap<i64, Instant>>,
+    device_streams: crate::stage3::DeviceStreams,
 }
 
 impl Drop for Inner {
@@ -184,7 +185,12 @@ impl Store {
             read_gate: Mutex::new(None),
             mcp_activity: Mutex::new(HashMap::new()),
             turn_activity: Mutex::new(HashMap::new()),
+            device_streams: crate::stage3::DeviceStreams::default(),
         })))
+    }
+
+    pub(crate) fn device_streams(&self) -> crate::stage3::DeviceStreams {
+        self.0.device_streams.clone()
     }
 
     /// Returns the filesystem path to the SQLite database file.
