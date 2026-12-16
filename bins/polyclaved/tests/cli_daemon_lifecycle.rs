@@ -90,6 +90,70 @@ fn daemon_status_and_stop_real_path() {
     );
 }
 #[test]
+fn direct_startup_never_writes_credentials_to_service_logs() {
+    const SENTINEL: &str = "synthetic-startup-credential";
+    let assert_safe = |log: &str| {
+        assert!(!log.contains(SENTINEL));
+        assert!(!log.contains("#token="));
+        // The temporary daemon generates a fresh, 32-hex-character local credential.
+        // Do not read it or put captured log contents into assertion diagnostics.
+        assert!(!log
+            .as_bytes()
+            .windows(32)
+            .any(|w| w.iter().all(u8::is_ascii_hexdigit)));
+    };
+    for requested in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let mut cmd = command(dir.path());
+            cmd.env("HOME", dir.path())
+                .env("USERPROFILE", dir.path())
+                .env("POLYCLAVE_CACHE_DIR", dir.path().join("cache"))
+                .env("POLYCLAVE_TOKEN", SENTINEL)
+                .env_remove("POLYCLAVE_PRINT_TOKEN");
+            if requested {
+                cmd.env("POLYCLAVE_PRINT_TOKEN", "1");
+            }
+            cmd
+        };
+        let log = dir.path().join("daemon.log");
+        let file = std::fs::File::create(&log).unwrap();
+        let mut daemon = Daemon(
+            start()
+                .stdout(file.try_clone().unwrap())
+                .stderr(file)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dir.path().join("daemon.json").exists() {
+            assert!(daemon.0.try_wait().unwrap().is_none(), "startup failed");
+            assert!(Instant::now() < deadline, "daemon did not write metadata");
+            std::thread::yield_now();
+        }
+        assert!(command(dir.path())
+            .arg("stop")
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(daemon.0.wait().unwrap().success());
+        let log = std::fs::read_to_string(log).unwrap();
+        assert_safe(&log);
+        assert!(log.contains("http://127.0.0.1:"));
+        assert!(log.contains("local-auth.token"));
+        assert_eq!(log.contains("POLYCLAVE_PRINT_TOKEN=1 ignored"), requested);
+
+        let invalid = start().env("POLYCLAVE_PORT", "invalid").output().unwrap();
+        assert!(!invalid.status.success());
+        assert!(invalid.stdout.is_empty());
+        let error = String::from_utf8(invalid.stderr).unwrap();
+        assert!(error.contains("invalid loopback port"));
+        assert_safe(&error);
+    }
+}
+
+#[test]
 fn stale_metadata_never_signals_live_unrelated_process() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
