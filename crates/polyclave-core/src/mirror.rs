@@ -6,11 +6,11 @@ use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 type Result<T> = std::result::Result<T, GitError>;
-type RepoLocks = HashMap<PathBuf, Arc<Mutex<()>>>;
+type RepoLocks = HashMap<PathBuf, Weak<Mutex<()>>>;
 type GitOutput = dyn Fn(Command) -> Result<Output> + Send + Sync;
 
 /// A local delivery always refers to two named refs and one reviewed range.
@@ -26,7 +26,6 @@ pub struct MirrorManager {
     pub(crate) root: PathBuf,
     git: PathBuf,
     hooks: PathBuf,
-    locks: Arc<Mutex<RepoLocks>>,
     output: Option<Box<GitOutput>>,
 }
 
@@ -76,7 +75,6 @@ impl MirrorManager {
             git: resolve_cli_binary(Path::new("git"))?,
             hooks: root.join("empty-hooks"),
             root,
-            locks: Arc::default(),
             output: None,
         })
     }
@@ -89,9 +87,47 @@ impl MirrorManager {
             root: self.root.clone(),
             git: self.git.clone(),
             hooks: self.hooks.clone(),
-            locks: self.locks.clone(),
             output: Some(Box::new(output)),
         }
+    }
+
+    /// All host instances, standalone helpers and cleanup share this lock,
+    /// including different linked worktrees of the same repository. This is
+    /// *not* a lock on external Git clients; each mutation must check its refs.
+    pub fn reference_lock(repo: &Path) -> Result<Arc<Mutex<()>>> {
+        static LOCKS: OnceLock<Mutex<RepoLocks>> = OnceLock::new();
+        let common = if repo.join(".git").is_dir() {
+            canonical_real_path(&repo.join(".git"))?
+        } else {
+            let mgr = Self::standalone()?;
+            let path = mgr.require(
+                repo,
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                "resolve shared Git directory",
+            )?;
+            canonical_real_path(Path::new(&path))?
+        };
+        let mut locks = LOCKS
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| GitError::Invalid("repository locks unavailable"))?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(common).or_default();
+        if let Some(lock) = entry.upgrade() {
+            return Ok(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        Ok(lock)
+    }
+
+    fn standalone() -> Result<Self> {
+        Ok(Self {
+            root: PathBuf::new(),
+            git: resolve_cli_binary(Path::new("git"))?,
+            hooks: PathBuf::new(),
+            output: None,
+        })
     }
 
     pub(crate) fn with_repo<T>(
@@ -100,16 +136,15 @@ impl MirrorManager {
         job: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
         let repo = canonical_real_path(repo)?;
-        let lock = self
-            .locks
-            .lock()
-            .map_err(|_| GitError::Invalid("repository locks unavailable"))?
-            .entry(repo.clone())
-            .or_default()
-            .clone();
+        let lock = Self::reference_lock(&repo)?;
         let _guard = lock
             .lock()
             .map_err(|_| GitError::Invalid("repository lock unavailable"))?;
+        if !Arc::ptr_eq(&lock, &Self::reference_lock(&repo)?) {
+            return Err(GitError::Invalid(
+                "repository changed while waiting for reference lock",
+            ));
+        }
         job(&repo)
     }
 
@@ -706,13 +741,7 @@ impl MirrorManager {
     ) -> Result<Vec<String>> {
         validate_oid(base_sha)?;
         validate_oid(head_sha)?;
-        let mgr = MirrorManager {
-            root: PathBuf::new(),
-            git: resolve_cli_binary(Path::new("git"))?,
-            hooks: PathBuf::new(),
-            locks: Arc::default(),
-            output: None,
-        };
+        let mgr = Self::standalone()?;
         let dir = canonical_real_path(dir)?;
         ensure_real(&dir)?;
         mgr.verify_is_ancestor(
@@ -738,13 +767,7 @@ impl MirrorManager {
 
     /// Resolves the current commit OID of `refs/heads/<branch>` in `repo`, if present.
     pub fn branch_tip_oid(repo: &Path, branch: &str) -> Result<Option<String>> {
-        let mgr = MirrorManager {
-            root: PathBuf::new(),
-            git: resolve_cli_binary(Path::new("git"))?,
-            hooks: PathBuf::new(),
-            locks: Arc::default(),
-            output: None,
-        };
+        let mgr = Self::standalone()?;
         let repo = canonical_real_path(repo)?;
         ensure_real(&repo)?;
         let full_ref = format!("refs/heads/{branch}");
@@ -861,15 +884,8 @@ impl MirrorManager {
         expected_tip: &str,
         new_head: &str,
     ) -> Result<()> {
-        let mgr = MirrorManager {
-            root: PathBuf::new(),
-            git: resolve_cli_binary(Path::new("git"))?,
-            hooks: PathBuf::new(),
-            locks: Arc::default(),
-            output: None,
-        };
-        let repo = canonical_real_path(repo)?;
-        mgr.fast_forward_job_branch_inner(&repo, mirror, job_branch, expected_tip, new_head)
+        let mgr = Self::standalone()?;
+        mgr.fast_forward_job_branch(repo, mirror, job_branch, expected_tip, new_head)
     }
 
     fn verify_is_ancestor(
@@ -898,7 +914,12 @@ impl MirrorManager {
         dirty_msg: &'static str,
     ) -> Result<()> {
         let mut args = line_ending_args.to_vec();
-        args.extend(["status".to_owned(), "--porcelain".to_owned()]);
+        args.extend([
+            "status".to_owned(),
+            "--porcelain".to_owned(),
+            "--untracked-files=all".to_owned(),
+            "--ignore-submodules=none".to_owned(),
+        ]);
         let dirty = self.require(wt_path, args, "check worktree cleanliness")?;
         if !dirty.trim().is_empty() {
             return Err(GitError::Invalid(dirty_msg));
@@ -934,48 +955,115 @@ impl MirrorManager {
             "stage job branch head",
         )?;
         let fetched = self.fetch(repo, mirror, &format!("{staged}:{local_tmp}"));
-        let _ = self.git(mirror, ["update-ref", "-d", &staged]);
+        let _ = self.git(mirror, ["update-ref", "--no-deref", "-d", &staged, sha]);
         fetched
     }
 
-    fn apply_fast_forward_ref(&self, target: FastForwardTarget<'_>) -> Result<()> {
-        if let Some(wt_path) = target.checked_out_wt {
-            let line_ending_args = self.worktree_line_ending_args(wt_path);
-            self.check_worktree_clean(wt_path, &line_ending_args, target.msgs.dirty)?;
-            if self.ref_tip(target.repo, target.dest_ref)?.as_deref()
-                != Some(target.expected_old_sha)
+    fn check_ref_state(
+        &self,
+        repo: &Path,
+        name: &str,
+        expected: Option<&str>,
+        checkout: Option<&Path>,
+        msgs: FastForwardMessages,
+    ) -> Result<()> {
+        if self.checked_out_worktree_for_branch(repo, name)?.as_deref() != checkout {
+            return Err(GitError::Invalid(
+                "branch checkout changed during fast-forward",
+            ));
+        }
+        if self.ref_tip(repo, name)?.as_deref() != expected {
+            return Err(GitError::Invalid(msgs.moved));
+        }
+        // --no-deref CAS must not replace a symbolic alias.
+        if self
+            .git(repo, ["symbolic-ref", "--quiet", name])?
+            .status
+            .code()
+            != Some(1)
+        {
+            return Err(GitError::Invalid("target is not a direct branch ref"));
+        }
+        if let Some(path) = checkout {
+            self.check_worktree_clean(path, &self.worktree_line_ending_args(path), msgs.dirty)?;
+            if self.require(
+                path,
+                ["symbolic-ref", "--quiet", "HEAD"],
+                "verify checkout branch",
+            )? != name
+                || Some(self.oid(path, "HEAD")?.as_str()) != expected
             {
-                return Err(GitError::Invalid(target.msgs.moved));
+                return Err(GitError::Invalid("checked-out branch or HEAD changed"));
             }
-            let mut merge_args = line_ending_args;
+        }
+        Ok(())
+    }
+
+    fn apply_fast_forward_ref(&self, target: FastForwardTarget<'_>) -> Result<()> {
+        let old = (!target.expected_old_sha.bytes().all(|b| b == b'0'))
+            .then_some(target.expected_old_sha);
+        if self.ref_tip(target.repo, target.local_tmp)?.as_deref() != Some(target.new_head) {
+            return Err(GitError::Invalid(
+                "staged head differs from the reviewed commit",
+            ));
+        }
+        let mut merge_args = target
+            .checked_out_wt
+            .map(|path| self.worktree_line_ending_args(path))
+            .unwrap_or_default();
+        self.check_ref_state(
+            target.repo,
+            target.dest_ref,
+            old,
+            target.checked_out_wt,
+            target.msgs,
+        )?;
+        let (attempt, failure) = if let Some(wt_path) = target.checked_out_wt {
             merge_args.extend([
                 "merge".to_owned(),
                 "--ff-only".to_owned(),
-                target.local_tmp.to_owned(),
+                "--no-autostash".to_owned(),
+                target.new_head.to_owned(),
             ]);
-            let merged = self.git(wt_path, merge_args)?;
-            if !merged.status.success() {
-                return Err(GitError::Invalid(target.msgs.merge_failed));
-            }
+            (self.git(wt_path, merge_args), target.msgs.merge_failed)
         } else {
-            let updated = self.git(
+            (
+                self.git(
+                    target.repo,
+                    [
+                        "update-ref",
+                        "--no-deref",
+                        target.dest_ref,
+                        target.new_head,
+                        target.expected_old_sha,
+                    ],
+                ),
+                target.msgs.cas_failed,
+            )
+        };
+        if !attempt.as_ref().is_ok_and(|out| out.status.success()) {
+            // A failed command may still have changed HEAD, the index or a ref.
+            // Re-observe before reporting failure; never repair by resetting.
+            self.check_ref_state(
                 target.repo,
-                [
-                    "update-ref",
-                    "--no-deref",
-                    target.dest_ref,
-                    target.new_head,
-                    target.expected_old_sha,
-                ],
+                target.dest_ref,
+                old,
+                target.checked_out_wt,
+                target.msgs,
             )?;
-            if !updated.status.success() {
-                return Err(GitError::Invalid(target.msgs.cas_failed));
-            }
+            attempt?;
+            return Err(GitError::Invalid(failure));
         }
-        if self.ref_tip(target.repo, target.dest_ref)?.as_deref() != Some(target.new_head) {
-            return Err(GitError::Invalid(target.msgs.mismatch));
-        }
-        Ok(())
+        self.check_ref_state(
+            target.repo,
+            target.dest_ref,
+            Some(target.new_head),
+            target.checked_out_wt,
+            FastForwardMessages {
+                moved: target.msgs.mismatch,
+                ..target.msgs
+            },
+        )
     }
 
     /// Merges an approved `local_only` job branch into `base_branch` (typically `main`)
@@ -1027,12 +1115,14 @@ impl MirrorManager {
             }
             for branch in [range.job_branch, range.base_branch] {
                 let name = format!("refs/heads/{branch}");
-                if self.ref_tip(repo, &name)?.as_deref() != Some(range.head_sha) {
-                    return Err(GitError::Invalid(
-                        "local delivery is incomplete or refs have moved",
-                    ));
-                }
-                self.checked_out_clean_worktree(repo, &name, "delivery checkout is dirty")?;
+                let checkout = self.checked_out_worktree_for_branch(repo, &name)?;
+                self.check_ref_state(
+                    repo,
+                    &name,
+                    Some(range.head_sha),
+                    checkout.as_deref(),
+                    JOB_FF_MESSAGES,
+                )?;
             }
             Ok(())
         })
@@ -1102,30 +1192,24 @@ impl MirrorManager {
             "verify gate head ancestry",
         )?;
 
+        // Reject dirty worktrees before staging. No temporary ref is needed
+        // for such a refusal; after staging, preserve evidence on any drift.
+        let job_wt = self.checked_out_clean_worktree(repo, &job_ref, JOB_FF_MESSAGES.dirty)?;
+        let base_wt = self.checked_out_clean_worktree(repo, &base_ref, BASE_FF_MESSAGES.dirty)?;
         let local_tmp = format!("refs/polyclave-ff/{head_sha}");
         self.stage_commit_into_repo(repo, mirror, head_sha, &local_tmp)?;
         let outcome = (|| -> Result<()> {
             let job_tip = self.ref_tip(repo, &job_ref)?;
             let move_job = job_tip.as_deref() != Some(head_sha);
-            let job_wt = if move_job {
-                if let Some(ref tip) = job_tip {
-                    self.verify_is_ancestor(
-                        repo,
-                        tip,
-                        head_sha,
-                        "job branch has diverged from the approved gate head",
-                        "verify job branch ancestry",
-                    )?;
-                }
-                self.checked_out_clean_worktree(
+            if let Some(tip) = job_tip.as_deref().filter(|_| move_job) {
+                self.verify_is_ancestor(
                     repo,
-                    &job_ref,
-                    "job branch is checked out in a dirty worktree",
-                )?
-            } else {
-                None
-            };
-
+                    tip,
+                    head_sha,
+                    "job branch has diverged from the approved gate head",
+                    "verify job branch ancestry",
+                )?;
+            }
             let Some(base_tip) = self.ref_tip(repo, &base_ref)? else {
                 return Err(GitError::Invalid(
                     "base branch does not exist in repository",
@@ -1141,13 +1225,16 @@ impl MirrorManager {
             if base_tip != expected_base_sha {
                 return Err(GitError::Invalid("base branch moved since gate admission"));
             }
-            let base_wt = self.checked_out_clean_worktree(
+            before_apply(job_tip.as_deref())?;
+            // Precheck the *other* ref before touching the first; postcheck
+            // again before advancing the second. Never roll back a partial FF.
+            self.check_ref_state(
                 repo,
                 &base_ref,
-                "base branch is checked out in a dirty worktree",
+                Some(expected_base_sha),
+                base_wt.as_deref(),
+                BASE_FF_MESSAGES,
             )?;
-
-            before_apply(job_tip.as_deref())?;
             if move_job {
                 let old_job = job_tip
                     .as_deref()
@@ -1162,6 +1249,13 @@ impl MirrorManager {
                     msgs: JOB_FF_MESSAGES,
                 })?;
             }
+            self.check_ref_state(
+                repo,
+                &job_ref,
+                Some(head_sha),
+                job_wt.as_deref(),
+                JOB_FF_MESSAGES,
+            )?;
             self.apply_fast_forward_ref(FastForwardTarget {
                 repo,
                 dest_ref: &base_ref,
@@ -1171,9 +1265,20 @@ impl MirrorManager {
                 local_tmp: &local_tmp,
                 msgs: BASE_FF_MESSAGES,
             })?;
-            Ok(())
+            self.check_ref_state(
+                repo,
+                &job_ref,
+                Some(head_sha),
+                job_wt.as_deref(),
+                JOB_FF_MESSAGES,
+            )
         })();
-        let _ = self.git(repo, ["update-ref", "-d", &local_tmp]);
+        if outcome.is_ok() {
+            let _ = self.git(
+                repo,
+                ["update-ref", "--no-deref", "-d", &local_tmp, head_sha],
+            );
+        }
         outcome
     }
 
@@ -1236,7 +1341,12 @@ impl MirrorManager {
             local_tmp: &local_tmp,
             msgs: JOB_FF_MESSAGES,
         });
-        let _ = self.git(repo, ["update-ref", "-d", &local_tmp]);
+        if outcome.is_ok() {
+            let _ = self.git(
+                repo,
+                ["update-ref", "--no-deref", "-d", &local_tmp, new_head],
+            );
+        }
         outcome
     }
 
@@ -1245,24 +1355,30 @@ impl MirrorManager {
         repo: &Path,
         branch_ref: &str,
     ) -> Result<Option<PathBuf>> {
-        let out = self.require(
-            repo,
-            ["worktree", "list", "--porcelain"],
-            "list repository worktrees",
-        )?;
-        let mut current_path: Option<PathBuf> = None;
-        for line in out.lines() {
-            if let Some(path) = line.strip_prefix("worktree ") {
-                current_path = Some(PathBuf::from(path));
-            } else if let Some(branch) = line.strip_prefix("branch ") {
+        let output = self.git(repo, ["worktree", "list", "--porcelain", "-z"])?;
+        if !output.status.success() {
+            return Err(GitError::Command("list repository worktrees"));
+        }
+        let out = std::str::from_utf8(&output.stdout)
+            .map_err(|_| GitError::Invalid("unreadable checkout path"))?;
+        let mut current_path = None;
+        let mut found = None;
+        for field in out.split('\0') {
+            if let Some(path) = field.strip_prefix("worktree ") {
+                current_path = Some(Path::new(path));
+            } else if let Some(branch) = field.strip_prefix("branch ") {
                 if branch == branch_ref {
-                    return Ok(current_path.map(|p| canonical_real_path(&p).unwrap_or(p)));
+                    if found.is_some() {
+                        return Err(GitError::Invalid("branch checked out more than once"));
+                    }
+                    let path = current_path.ok_or(GitError::Invalid("checkout path missing"))?;
+                    found = Some(canonical_real_path(path)?);
                 }
-            } else if line.is_empty() {
+            } else if field.is_empty() {
                 current_path = None;
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     pub fn staging_path(&self, a: &AttemptGit) -> PathBuf {
@@ -1577,6 +1693,159 @@ exec git "$@"
                 .count(),
             0
         );
+    }
+
+    /// Only the temporary fixture's Git commands are intercepted. Inject an
+    /// external edit at an actual command boundary, not a timing window.
+    fn drift_fixture() -> (
+        tempfile::TempDir,
+        super::MirrorManager,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+        String,
+    ) {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let mgr = super::MirrorManager::new(temp.path()).unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+        let bare = temp.path().join("mirror.git");
+        let git = |args: &[&str]| mgr.require(&repo, args, "fixture").unwrap();
+        git(&["init", "-b", "main", "--template="]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.invalid"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["branch", "other"]);
+        git(&["checkout", "-b", "candidate"]);
+        fs::write(repo.join("file"), "reviewed\n").unwrap();
+        git(&["add", "file"]);
+        git(&["commit", "-m", "candidate"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-b", "lead/job", "main"]);
+        git(&["clone", "--bare", ".", bare.to_str().unwrap()]);
+        let bare = polyclave_os::canonical_real_path(&bare).unwrap();
+        (temp, mgr, repo, bare, base, head)
+    }
+
+    #[test]
+    fn checked_out_drift_never_fast_forwards_a_sibling_at_the_same_old_sha() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for linked in [false, true] {
+            let (tmp, mgr, repo, bare, base, head) = drift_fixture();
+            let external = super::MirrorManager::new(tmp.path()).unwrap();
+            let checkout = if linked {
+                mgr.require(&repo, ["checkout", "main"], "release job")
+                    .unwrap();
+                let path = tmp.path().join("linked wt");
+                mgr.require(
+                    &repo,
+                    ["worktree", "add", path.to_str().unwrap(), "lead/job"],
+                    "fixture link",
+                )
+                .unwrap();
+                path
+            } else {
+                repo.clone()
+            };
+            let path = checkout.clone();
+            let moved = AtomicBool::new(false);
+            let injecting = mgr.with_git_output(move |mut cmd| {
+                let status = cmd.get_args().any(|arg| arg == "status");
+                let output = cmd.output()?;
+                if status && !moved.swap(true, Ordering::SeqCst) {
+                    external.require(&path, ["checkout", "other"], "external checkout")?;
+                }
+                Ok(output)
+            });
+            assert!(injecting
+                .fast_forward_job_branch(&repo, &bare, "lead/job", &base, &head)
+                .is_err());
+            assert_eq!(
+                mgr.require(&checkout, ["symbolic-ref", "HEAD"], "head")
+                    .unwrap(),
+                "refs/heads/other"
+            );
+            assert_eq!(mgr.oid(&repo, "other").unwrap(), base);
+            assert_eq!(mgr.oid(&repo, "lead/job").unwrap(), base);
+            assert!(!checkout.join("file").exists());
+        }
+    }
+
+    #[test]
+    fn checked_out_drift_after_success_stops_before_the_second_ref_and_preserves_work() {
+        let (_tmp, mgr, repo, bare, base, head) = drift_fixture();
+        let path = repo.clone();
+        let injecting = mgr.with_git_output(move |mut cmd| {
+            let merge = cmd.get_args().any(|arg| arg == "merge");
+            let output = cmd.output()?;
+            if merge && output.status.success() {
+                std::fs::write(path.join("file"), "external edit\n")?;
+            }
+            Ok(output)
+        });
+        let result =
+            injecting.merge_local_job_branch(&repo, &bare, "main", "lead/job", &base, &head);
+        assert!(result.is_err(), "a successful Git exit is not sufficient");
+        assert_eq!(mgr.oid(&repo, "lead/job").unwrap(), head);
+        assert_eq!(mgr.oid(&repo, "main").unwrap(), base);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("file")).unwrap(),
+            "external edit\n"
+        );
+        assert_eq!(
+            mgr.oid(&repo, &format!("refs/polyclave-ff/{head}"))
+                .unwrap(),
+            head
+        );
+    }
+
+    #[test]
+    fn checked_out_drift_shares_host_lock_across_linked_worktrees_only() {
+        use super::MirrorManager;
+        use std::sync::TryLockError;
+        let (dir, mgr, repo, bare, base, head) = drift_fixture();
+        let linked = dir.path().join("linked checkout");
+        mgr.require(
+            &repo,
+            ["worktree", "add", linked.to_str().unwrap(), "other"],
+            "linked checkout",
+        )
+        .unwrap();
+        mgr.with_repo(&repo, |_| {
+            let same = MirrorManager::reference_lock(&linked)?;
+            assert!(matches!(same.try_lock(), Err(TryLockError::WouldBlock)));
+            let separate = MirrorManager::reference_lock(&bare)?;
+            assert!(separate.try_lock().is_ok());
+            Ok(())
+        })
+        .unwrap();
+        MirrorManager::fast_forward_job_branch_in_repo(&linked, &bare, "lead/job", &base, &head)
+            .unwrap();
+        assert_eq!(mgr.oid(&repo, "HEAD").unwrap(), head);
+        assert_eq!(mgr.oid(&linked, "HEAD").unwrap(), base);
+    }
+
+    #[test]
+    fn checked_out_drift_of_target_before_first_write_holds_both_branches() {
+        use super::LocalMerge;
+        let (_tmp, mgr, repo, bare, base, head) = drift_fixture();
+        let range = LocalMerge {
+            base_branch: "main",
+            job_branch: "lead/job",
+            expected_base_sha: &base,
+            head_sha: &head,
+        };
+        let result = mgr.merge_local_job_branch_guarded(&repo, &bare, range, |_| {
+            mgr.require(&repo, ["branch", "-m", "main", "moved"], "external rename")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(mgr.oid(&repo, "moved").unwrap(), base);
+        assert_eq!(mgr.oid(&repo, "lead/job").unwrap(), base);
+        assert_eq!(mgr.ref_tip(&repo, "refs/heads/main").unwrap(), None);
     }
 
     #[test]
