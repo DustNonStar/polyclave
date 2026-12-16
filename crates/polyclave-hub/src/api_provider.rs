@@ -140,7 +140,9 @@ impl ApiHubProvider {
         events: broadcast::Sender<ProviderEvent>,
     ) -> Result<HubReply> {
         let model = if req.model.trim().is_empty() || req.model.trim() == "default" {
-            self.models.iter().next().cloned().ok_or(Error::Profile)?
+            // Legacy sessions and model-less council seats need the same fallback
+            // regardless of profile load order or the HashSet's random seed.
+            self.models.iter().min().cloned().ok_or(Error::Profile)?
         } else {
             req.model
         };
@@ -750,6 +752,55 @@ mod tests {
             Err(Error::Protocol)
         ));
         assert!(rx.try_recv().is_err());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn api_default_is_stable_across_load_orders_and_explicit_models_still_win() {
+        async fn echo_model(Json(body): Json<Value>) -> impl IntoResponse {
+            let frame = json!({"choices":[{"index":0,"delta":{"content":body["model"]},"finish_reason":"stop"}]});
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {frame}\n\ndata: [DONE]\n\n"),
+            )
+        }
+        let (url, task) =
+            fake_server(Router::new().route("/v1/chat/completions", post(echo_model))).await;
+        let (tx, _) = broadcast::channel(16);
+        for models in [
+            ["beta", "alpha", "gamma"],
+            ["gamma", "beta", "alpha"],
+            ["alpha", "gamma", "beta"],
+        ] {
+            let provider = ApiHubProvider::new(
+                "fake",
+                &url,
+                "test",
+                models.into_iter().map(String::from).collect(),
+                Arc::new(FakeCredential),
+                true,
+            )
+            .unwrap();
+            for (requested, expected) in [
+                ("default", "alpha"),
+                ("gamma", "gamma"),
+                ("", "alpha"),
+                ("beta", "beta"),
+            ] {
+                let reply = provider
+                    .complete(request(requested), tx.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    reply.text, expected,
+                    "request: {requested:?}, models: {models:?}"
+                );
+            }
+            assert!(matches!(
+                provider.complete(request("unknown"), tx.clone()).await,
+                Err(Error::Profile)
+            ));
+        }
         task.abort();
     }
 
