@@ -5112,7 +5112,9 @@ async fn mesh_worker_hub(dir: &FsPath) -> Hub {
         },
         |_, _| {},
     )
-    .unwrap();
+    .unwrap()
+    // This loopback fixture exercises mesh policy, not the host disk size.
+    .with_free_space_probe(|_| Ok(polyclave_core::runner::DEFAULT_MIN_FREE_BYTES));
     let (stream, _) = broadcast::channel(64);
     Hub::new(
         store,
@@ -6000,13 +6002,35 @@ async fn dispatch_remote_resend_after_a_crash_is_not_charged_twice_and_exhaustio
     insert_ticket(&p.primary.store, "t-crash", "hub", &p.repo, 2, "active");
     let scope = ToolScope::new(1, "hub", "hub", &p.repo);
 
+    // Model the exact reservation a real sender persisted before the interruption.
+    let reserve = |key: &str| {
+        let snapshot = p.primary.store.mesh_admission_snapshot("node-win").unwrap();
+        let (_, instructions) = p
+            .primary
+            .triage
+            .remote_ticket("hub", "t-crash", &p.repo, "Add a CHANGELOG entry.", false)
+            .unwrap();
+        p.primary
+            .store
+            .charge_bound_remote_dispatch(
+                "hub",
+                key,
+                "t-crash",
+                &p.repo,
+                polyclave_store::remote_dispatch::RemoteWork {
+                    snapshot: &snapshot,
+                    vendor: "codex",
+                    model: None,
+                    base_branch: "main",
+                    instructions: &instructions,
+                },
+            )
+            .unwrap()
+    };
+
     // Crash after the reservation, before anything was sent: the row exists,
     // is still `reserved`, and the receiver has no Run.
-    let charged = p
-        .primary
-        .store
-        .charge_remote_dispatch("hub", "req-crash", "node-win", "t-crash", &p.repo)
-        .unwrap();
+    let charged = reserve("req-crash");
     assert!(matches!(
         charged,
         polyclave_store::remote_dispatch::RemoteCharge::Charged(_)
@@ -6046,10 +6070,7 @@ async fn dispatch_remote_resend_after_a_crash_is_not_charged_twice_and_exhaustio
 
     // Crash after the receiver admitted the Run but before the answer was
     // recorded: the row stays `reserved`; the resend returns the same Run.
-    p.primary
-        .store
-        .charge_remote_dispatch("hub", "req-lost", "node-win", "t-crash", &p.repo)
-        .unwrap();
+    reserve("req-lost");
     assert_eq!(
         ticket_use(&p.primary.store, "t-crash"),
         (2, "active".into())
@@ -7699,3 +7720,5 @@ impl polyclave_hub::pr_gate::ReviewerExecutor for ApprovingB2Reviewer {
 
 #[path = "job_branch_tests.rs"]
 mod job_branch_tests;
+
+mod mesh_admission;

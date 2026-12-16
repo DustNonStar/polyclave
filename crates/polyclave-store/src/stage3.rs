@@ -125,7 +125,7 @@ fn read_device(db: &Connection, id: &str) -> Result<PairedDeviceDto> {
     .ok_or(Error::NotFound)
 }
 
-fn read_mesh_node(db: &Connection, id: &str) -> Result<MeshNodeDto> {
+pub(crate) fn read_mesh_node(db: &Connection, id: &str) -> Result<MeshNodeDto> {
     db.query_row(
         "SELECT id, name, endpoint, os_family, allowed_repos_json, allowed_actions_json,
                 status, last_heartbeat_at, created_at
@@ -390,7 +390,7 @@ impl Store {
         let status_str = enum_value(input.status)?;
         self.write(move |db| {
             let ts = now(db)?;
-            db.execute(
+            let changed = db.execute(
                 "INSERT INTO mesh_nodes (id, name, endpoint, os_family, allowed_repos_json, allowed_actions_json, status, last_heartbeat_at, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
                  ON CONFLICT(id) DO UPDATE SET
@@ -400,7 +400,8 @@ impl Store {
                    allowed_repos_json=excluded.allowed_repos_json,
                    allowed_actions_json=excluded.allowed_actions_json,
                    status=excluded.status,
-                   last_heartbeat_at=excluded.last_heartbeat_at",
+                   last_heartbeat_at=excluded.last_heartbeat_at
+                 WHERE mesh_nodes.status!='revoked'",
                 params![
                     input.id,
                     input.name,
@@ -412,6 +413,11 @@ impl Store {
                     ts
                 ],
             )?;
+            // An ordinary save, including a stale background save, is not a
+            // trusted re-enrollment. Keep revoked identities tombstoned.
+            if changed == 0 {
+                return Err(Error::ConflictError);
+            }
             let dto = read_mesh_node(db, &input.id)?;
             Store::append_change(
                 db,

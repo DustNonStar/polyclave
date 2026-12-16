@@ -23,7 +23,7 @@ fn setup() -> (tempfile::TempDir, Store) {
                 INSERT INTO hub_input_recovery VALUES({id});
                 INSERT INTO hub_turn_profiles VALUES({id},'builtin-hub');
                 INSERT INTO hub_api_replay VALUES({id},'[]');
-                INSERT INTO remote_dispatches VALUES('{hub}','request','node','ticket-{name}',NULL,'admitted',NULL,'now','now');
+                INSERT INTO remote_dispatches(hub_session_id,request_id,node_id,ticket_id,remote_run_id,outcome,detail,created_at,updated_at) VALUES('{hub}','request','node','ticket-{name}',NULL,'admitted',NULL,'now','now');
                 INSERT INTO events(turn_id,event_kind,payload_json,created_at) VALUES({id},'event','{{}}','now');
                 INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES('run-{name}',{id},{id},0,'{{}}','now');
                 INSERT INTO hub_consumed_receipts VALUES('run-{name}','done');

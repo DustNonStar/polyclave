@@ -263,10 +263,11 @@ impl Hub {
                     if hub.store.pause_state().map_err(|_| Error::Store)?.paused {
                         return Err(Error::Policy);
                     }
-                    let node = hub
+                    let snapshot = hub
                         .store
-                        .get_mesh_node(&input.node_id)
+                        .mesh_admission_snapshot(&input.node_id)
                         .map_err(|_| Error::Policy)?;
+                    let node = snapshot.node();
                     if node.status != polyclave_proto::MeshNodeStatus::Online
                         || !node.allowed_repos.iter().any(|r| r == &caller_repo)
                         || !node.allowed_actions.iter().any(|a| a == &action)
@@ -279,30 +280,47 @@ impl Hub {
                         allowed_actions: vec![action.clone()],
                         expires_at_epoch: polyclave_mesh::current_epoch_secs() + 120,
                     };
-                    let mut instructions = input.instructions;
+                    let token = hub.mesh_policy().issue(scope).map_err(|_| Error::Policy)?;
+                    let mut req = polyclave_mesh::RemoteDispatchRequest::new(
+                        caller_repo.clone(),
+                        action,
+                        input.instructions,
+                        token,
+                    );
+                    req.vendor = input.vendor;
+                    req.model = input.model;
+                    req.base_branch = input.base_branch;
                     if worker_run {
                         let ticket = input.ticket_id.as_deref().ok_or(Error::Policy)?;
                         let request_id = input.request_id.as_deref().ok_or(Error::Policy)?;
-                        let first = hub
-                            .store
-                            .remote_dispatch(&caller_session, request_id)
-                            .map_err(|_| Error::Store)?
-                            .is_none();
+                        // Validate the mandate here, but decide first-vs-replay and
+                        // budget only inside the debit transaction. A concurrent
+                        // retry must not close a just-exhausted one-run Ticket.
                         let (ticket_repo, wrapped) = hub.triage.remote_ticket(
                             &caller_session,
                             ticket,
                             &caller_repo,
-                            &instructions,
-                            first,
+                            &req.instructions,
+                            false,
                         )?;
+                        if ticket_repo != caller_repo {
+                            return Err(Error::Policy);
+                        }
+                        req.instructions = wrapped;
                         // One BEGIN IMMEDIATE transaction reserves runs_used and
                         // records the (session, request_id) row; a resend is free.
-                        match hub.store.charge_remote_dispatch(
+                        match hub.store.charge_bound_remote_dispatch(
                             &caller_session,
                             request_id,
-                            &node.id,
                             ticket,
                             &ticket_repo,
+                            polyclave_store::remote_dispatch::RemoteWork {
+                                snapshot: &snapshot,
+                                vendor: req.vendor_or_default(),
+                                model: req.model.as_deref().filter(|s| !s.trim().is_empty()),
+                                base_branch: req.base_branch_or_default(),
+                                instructions: &req.instructions,
+                            },
                         ) {
                             Ok(_) => {}
                             Err(StoreError::BudgetExceededError) => {
@@ -311,21 +329,10 @@ impl Hub {
                             }
                             Err(_) => return Err(Error::Policy),
                         }
-                        instructions = wrapped;
                     }
-                    let token = hub.mesh_policy().issue(scope).map_err(|_| Error::Policy)?;
-                    let mut req = polyclave_mesh::RemoteDispatchRequest::new(
-                        caller_repo,
-                        action,
-                        instructions,
-                        token,
-                    );
-                    req.vendor = input.vendor;
-                    req.model = input.model;
-                    req.base_branch = input.base_branch;
                     req.request_id = input.request_id.map(|id| format!("{caller_session}/{id}"));
                     req.run_id = input.run_id;
-                    Ok((node.endpoint, req))
+                    Ok((node.endpoint.clone(), req))
                 })
                 .await?;
                 let client = polyclave_mesh::MeshClient::new().map_err(|_| Error::Transport)?;

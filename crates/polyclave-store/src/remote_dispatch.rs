@@ -11,9 +11,13 @@
 //! the receiver may already have admitted (the receiver is idempotent on
 //! `request_id`). A refund could not tell "never arrived" from "arrived, reply
 //! lost", so refunding would let a retry admit a Run the Ticket never paid for.
-use crate::{hub::publish_ticket, now, reserve_ticket, Error, Result, Store};
+use crate::{
+    hub::publish_ticket, mesh_limits::MeshAdmissionSnapshot, now, reserve_ticket, Error, Result,
+    Store,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 /// Additive schema step, safe to run on every open.
 pub(crate) fn upgrade(db: &Connection) -> Result<()> {
@@ -31,7 +35,26 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
            updated_at     TEXT NOT NULL,
            PRIMARY KEY(hub_session_id, request_id));",
     )?;
+    // NULL is deliberately retained on older rows: a reservation alone
+    // cannot prove the work that was originally authorized for a resend.
+    let bound: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('remote_dispatches') WHERE name='request_digest')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !bound {
+        db.execute_batch("ALTER TABLE remote_dispatches ADD COLUMN request_digest BLOB;")?;
+    }
     Ok(())
+}
+
+/// The immutable parts of a worker request, not transient capability bytes.
+pub struct RemoteWork<'a> {
+    pub snapshot: &'a MeshAdmissionSnapshot,
+    pub vendor: &'a str,
+    pub model: Option<&'a str>,
+    pub base_branch: &'a str,
+    pub instructions: &'a str,
 }
 
 /// What happened to a dispatch after its reservation.
@@ -113,7 +136,8 @@ impl Store {
         self.read(|db| load(db, hub, request_id))
     }
 
-    /// Charges a mesh `worker_run` to `ticket` once per (`hub`, `request_id`).
+    /// Ledger-only reservation, not authorization for network dispatch.
+    /// Senders must use [`Self::charge_bound_remote_dispatch`].
     ///
     /// In one write transaction: a row for the key means a resend, returned as
     /// [`RemoteCharge::Existing`] without a charge, provided it names the same
@@ -130,6 +154,49 @@ impl Store {
         ticket: &str,
         repo: &str,
     ) -> Result<RemoteCharge> {
+        self.charge_dispatch(hub, request_id, node_id, ticket, repo, None)
+    }
+
+    /// Recheck the active target and pause flag within the debit transaction.
+    /// An at-limit response or a lost reply can leave no receiver Run at all,
+    /// so even the *first* retry needs durable payload evidence on this side.
+    pub fn charge_bound_remote_dispatch(
+        &self,
+        hub: &str,
+        request_id: &str,
+        ticket: &str,
+        repo: &str,
+        work: RemoteWork<'_>,
+    ) -> Result<RemoteCharge> {
+        let node = work.snapshot.node();
+        let digest = Sha256::digest(serde_json::to_vec(&(
+            &node.endpoint,
+            repo,
+            work.vendor,
+            work.model,
+            work.base_branch,
+            work.instructions,
+        ))?)
+        .to_vec();
+        self.charge_dispatch(
+            hub,
+            request_id,
+            &node.id,
+            ticket,
+            repo,
+            Some((work.snapshot.clone(), digest)),
+        )
+    }
+
+    fn charge_dispatch(
+        &self,
+        hub: &str,
+        request_id: &str,
+        node_id: &str,
+        ticket: &str,
+        repo: &str,
+        binding: Option<(MeshAdmissionSnapshot, Vec<u8>)>,
+    ) -> Result<RemoteCharge> {
         if request_id.trim().is_empty() || request_id.len() > 256 {
             return Err(Error::Invalid("missing or oversized request_id"));
         }
@@ -141,13 +208,22 @@ impl Store {
             repo.to_owned(),
         );
         let charged = self.write(move |db| {
+            let digest = if let Some((snapshot, digest)) = binding {
+                snapshot.check(db, &repo, "worker_run")?;
+                Some(digest)
+            } else {
+                None
+            };
             if let Some(row) = load(db, &hub, &request_id)? {
-                let status: String = db.query_row(
-                    "SELECT status FROM tickets WHERE id=?1",
-                    [&row.ticket_id],
-                    |r| r.get(0),
-                )?;
-                if row.node_id != node_id
+                let (status, saved_digest): (String, Option<Vec<u8>>) = db.query_row(
+                    "SELECT t.status,d.request_digest FROM remote_dispatches d
+                       JOIN tickets t ON t.id=d.ticket_id AND t.hub_session_id=d.hub_session_id
+                     WHERE d.hub_session_id=?1 AND d.request_id=?2 AND t.repo_cwd=?3",
+                    params![hub,request_id,repo],
+                    |r| Ok((r.get(0)?,r.get(1)?)),
+                ).optional()?.ok_or(Error::ConflictError)?;
+                if saved_digest != digest
+                    || row.node_id != node_id
                     || row.ticket_id != ticket
                     || matches!(status.as_str(), "done" | "cancelled")
                 {
@@ -193,8 +269,8 @@ impl Store {
             let stamp = now(db)?;
             db.execute(
                 "INSERT INTO remote_dispatches(hub_session_id,request_id,node_id,ticket_id,outcome,
-                    created_at,updated_at) VALUES(?1,?2,?3,?4,'reserved',?5,?5)",
-                params![hub, request_id, node_id, ticket, stamp],
+                    created_at,updated_at,request_digest) VALUES(?1,?2,?3,?4,'reserved',?5,?5,?6)",
+                params![hub, request_id, node_id, ticket, stamp, digest],
             )?;
             db.execute(
                 "UPDATE tickets SET updated_at=?2 WHERE id=?1",
