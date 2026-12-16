@@ -355,56 +355,11 @@ async fn run_mcode_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
     run_acp_one_shot(req).await
 }
 
-// The Rust unit-test harness replaces main; use Cargo's sibling daemon binary
-// (built by `cargo test -p polyclaved` along with the integration tests).
-#[cfg(all(test, unix))]
-fn test_supervisor() -> PathBuf {
-    std::env::current_exe()
-        .unwrap()
-        .ancestors()
-        .find(|p| p.ends_with("deps") || p.ends_with("build"))
-        .and_then(FsPath::parent)
-        .unwrap()
-        .join(format!("polyclaved{}", std::env::consts::EXE_SUFFIX))
-}
-
 struct OneShotCliModelProvider {
     vendor: Vendor,
     executable: PathBuf,
     isolated_home: PathBuf,
     workdir: PathBuf,
-}
-
-/// Stops a one-shot review CLI when the provider future is dropped.
-///
-/// `spawn_blocking` keeps running after its future is dropped, so a cancelled
-/// review would otherwise leave a hung CLI (and, for `dsh`, its token-bearing
-/// overlay) alive. Dropping this guard kills the child, which closes stdout, so
-/// the blocking reader sees EOF and returns.
-struct KillReviewOnDrop {
-    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    overlay: Option<PathBuf>,
-}
-
-impl Drop for KillReviewOnDrop {
-    fn drop(&mut self) {
-        self.cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
-        take_and_kill(&self.child);
-        if let Some(path) = self.overlay.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-/// Kills and reaps whatever child the shared slot still holds.
-fn take_and_kill(slot: &std::sync::Mutex<Option<std::process::Child>>) {
-    let child = slot.lock().ok().and_then(|mut slot| slot.take());
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
 }
 
 impl OneShotCliModelProvider {
@@ -448,6 +403,17 @@ impl HubModelProvider for OneShotCliModelProvider {
         &self,
         request: HubRequest,
         events: broadcast::Sender<ProviderEvent>,
+    ) -> ProviderFuture<'_> {
+        self.complete_with_timeout(request, events, AGY_REVIEW_TIMEOUT)
+    }
+}
+
+impl OneShotCliModelProvider {
+    fn complete_with_timeout(
+        &self,
+        request: HubRequest,
+        events: broadcast::Sender<ProviderEvent>,
+        timeout: Duration,
     ) -> ProviderFuture<'_> {
         let vendor = self.vendor;
         let executable = self.executable.clone();
@@ -498,9 +464,6 @@ impl HubModelProvider for OneShotCliModelProvider {
                 .await;
             }
             let scratch = one_shot::Scratch::create(&isolated_home)?;
-            let scratch_path = scratch.0.clone();
-            // The overlay and the child slot belong to this side of the call, so
-            // cancelling the future can take both of them down.
             let patch_path = if vendor == Vendor::Dsh {
                 let yaml = polyclave_adapters::render_dsh_patch_yaml(
                     None,
@@ -523,18 +486,14 @@ impl HubModelProvider for OneShotCliModelProvider {
             } else {
                 None
             };
-            let child_slot: Arc<std::sync::Mutex<Option<std::process::Child>>> = Default::default();
-            let guard = KillReviewOnDrop {
-                child: child_slot.clone(),
-                cancelled: Default::default(),
+            let review = one_shot::Review {
+                vendor,
+                prompt,
+                events,
+                scratch,
                 overlay: patch_path.clone(),
             };
-            let slot = child_slot.clone();
-            let cancelled = guard.cancelled.clone();
-            let (text, reasoning, success) = spawn_blocking(move || {
-                use std::io::{BufRead, BufReader, Write};
-                use std::process::{Command, Stdio};
-
+            let prepare = move |scratch: &one_shot::Scratch| {
                 let resolved =
                     polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
                 let args = one_shot_cli_args_with_patch(
@@ -543,100 +502,21 @@ impl HubModelProvider for OneShotCliModelProvider {
                     reasoning_effort,
                     patch_path.as_deref(),
                 )?;
-                let mut cmd = Command::new(&resolved);
-                cmd.current_dir(&workdir)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null());
-                cmd.env_clear().envs(one_shot::environment(
-                    vendor,
-                    &isolated_home,
-                    &scratch_path,
-                )?);
-                cmd.args(args);
-                let mut child = cmd.spawn().map_err(|_| Error::NotStarted)?;
-                let stdout = child.stdout.take().ok_or(Error::NotStarted)?;
-                let stdin = child.stdin.take();
-                // Publish the child before writing the prompt, so a cancellation
-                // in either window still reaches it.
-                *slot.lock().map_err(|_| Error::NotStarted)? = Some(child);
-                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                    take_and_kill(&slot);
-                    return Err(Error::NotStarted);
-                }
-                if let Some(mut stdin) = stdin {
-                    let _ = stdin.write_all(prompt.as_bytes());
-                }
-                let mut text = String::new();
-                let mut reasoning = String::new();
-                let mut saw_error = false;
-                let mut saw_final_success = false;
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let dsh_final_text = (vendor == Vendor::Dsh)
-                        .then(|| serde_json::from_str::<Value>(&line).ok())
-                        .flatten()
-                        .filter(|v| v["type"] == "final")
-                        .and_then(|v| v["text"].as_str().map(str::to_owned));
-                    let ev = match vendor {
-                        Vendor::Codex => polyclave_adapters::parse_codex(&line),
-                        Vendor::Claude => polyclave_adapters::parse_claude(&line),
-                        Vendor::Dsh => polyclave_adapters::parse_dsh(&line),
-                        _ => None,
-                    };
-                    if let Some(ev) = ev {
-                        match ev {
-                            AgentEvent::TextDelta { text: t } => {
-                                text.push_str(&t);
-                                let _ = events.send(ProviderEvent::Text(t));
-                            }
-                            AgentEvent::ReasoningDelta { text: r } => {
-                                reasoning.push_str(&r);
-                                let _ = events.send(ProviderEvent::Reasoning(r));
-                            }
-                            AgentEvent::Finished { success: true } => {
-                                saw_final_success = true;
-                                if text.is_empty() {
-                                    if let Some(fallback) =
-                                        dsh_final_text.filter(|s| !s.trim().is_empty())
-                                    {
-                                        text.push_str(&fallback);
-                                        let _ = events.send(ProviderEvent::Text(fallback));
-                                    }
-                                }
-                            }
-                            AgentEvent::Finished { success: false } => {
-                                saw_error = true;
-                            }
-                            AgentEvent::Session { .. } => {}
-                        }
-                    }
-                }
-                let status = match slot.lock().map_err(|_| Error::NotStarted)?.take() {
-                    Some(mut child) => child.wait().map_err(|_| Error::NotStarted)?,
-                    // A cancellation reaped the child; the reply is discarded anyway.
-                    None => return Err(Error::NotStarted),
-                };
-                let _ = events.send(ProviderEvent::Finished);
-                // A `dsh` review needs a completed terminal event: exited-zero with
-                // streamed text can be a truncated or unrecognised stream.
-                let success =
-                    status.success() && !saw_error && (vendor != Vendor::Dsh || saw_final_success);
-                Ok((text, reasoning, success))
-            })
-            .await
-            .map_err(|_| Error::NotStarted)??;
-            // Also removes the overlay when the review fails.
-            drop(guard);
-            if !success && (vendor == Vendor::Dsh || text.trim().is_empty()) {
-                return Err(Error::NotStarted);
-            }
-            Ok(HubReply {
-                text,
-                reasoning,
-                calls: Vec::new(),
-                usage: None,
-                native_thread: None,
-            })
+                let mut env = one_shot::environment(vendor, &isolated_home, &scratch.0)?;
+                env.push((
+                    polyclave_os::TURN_SCOPE_ENV.into(),
+                    polyclave_adapters::new_turn_scope().into(),
+                ));
+                Ok(polyclave_os::SpawnSpec {
+                    supervisor: one_shot::supervisor()?,
+                    worker: resolved,
+                    args,
+                    cwd: workdir,
+                    env,
+                    released: scratch.0.join("released"),
+                })
+            };
+            review.run(timeout, prepare).await
         })
     }
 }

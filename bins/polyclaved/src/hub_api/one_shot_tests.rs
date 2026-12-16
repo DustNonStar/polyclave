@@ -53,12 +53,12 @@ async fn one_shot_environment_selects_only_the_requested_login() {
     let mirror = root.join("mirror");
     let staging = root.join("staging");
     for dir in [&state, &work, &repo, &mirror, &staging] {
-        fs::create_dir(dir).unwrap();
+        polyclave_os::create_private_dir(dir).unwrap();
     }
     for file in [".codex/auth.json", ".dsh/.credentials.yaml"] {
         let path = root.join(file);
-        fs::create_dir(path.parent().unwrap()).unwrap();
-        fs::write(path, "fixture-login").unwrap();
+        polyclave_os::create_private_dir(path.parent().unwrap()).unwrap();
+        polyclave_os::write_private_file(&path, b"fixture-login").unwrap();
     }
     let cli = root.join("cli");
     executable(
@@ -115,7 +115,7 @@ fi
     })
     .unwrap();
     let mut child = polyclave_os::spawn_supervised(&polyclave_os::SpawnSpec {
-        supervisor: test_supervisor(),
+        supervisor: one_shot::supervisor().unwrap(),
         worker: worker.executable,
         args: worker.args,
         cwd: worker.cwd,
@@ -138,4 +138,147 @@ fi
         );
     }
     fs::write(root.join("verified"), "ok").unwrap();
+}
+
+fn fake_codex(root: &FsPath, script: &str) -> OneShotCliModelProvider {
+    let work = root.join("work");
+    let home = root.join("home");
+    fs::create_dir(&work).unwrap();
+    polyclave_os::create_private_dir(&home).unwrap();
+    let cli = root.join("launcher");
+    executable(&cli, "#!/bin/sh\nexec python3 -u ./fake.py\n");
+    fs::write(work.join("fake.py"), script).unwrap();
+    OneShotCliModelProvider {
+        vendor: Vendor::Codex,
+        executable: cli,
+        isolated_home: home,
+        workdir: work,
+    }
+}
+
+#[tokio::test]
+async fn one_shot_drains_both_pipes_during_large_input() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = fake_codex(
+        root.path(),
+        r#"
+import json, sys
+sys.stderr.write('x' * (2 ** 21))
+sys.stdout.write(' ' * (2 ** 21) + '\n')
+data = sys.stdin.read()
+assert data == 'USER:\n' + 'p' * (2 ** 21) + '\n\n'
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'complete'}}))
+"#,
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        provider.complete(request(&"p".repeat(1 << 21)), broadcast::channel(8).0),
+    )
+    .await
+    .expect("writing a prompt cannot block draining output")
+    .unwrap();
+    assert_eq!(result.text, "complete");
+    assert_eq!(fs::read_dir(provider.isolated_home).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn one_shot_failed_exit_does_not_approve_or_redispatch() {
+    let root = tempfile::tempdir().unwrap();
+    let provider = fake_codex(
+        root.path(),
+        r#"
+import json, sys
+sys.stdin.read()
+with open('starts', 'a') as log: log.write('start\n')
+text = json.dumps({'verdict':'approve', 'comments':'ok'})
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':text}}))
+sys.exit(9)
+"#,
+    );
+    let reply = provider
+        .complete(request("review"), broadcast::channel(8).0)
+        .await;
+    assert!(reply.is_err(), "a failed reviewer cannot return approval");
+    assert_eq!(
+        fs::read_to_string(provider.workdir.join("starts")).unwrap(),
+        "start\n"
+    );
+}
+
+async fn stalled_after_stdout(cancel: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let provider = fake_codex(
+        root.path(),
+        r#"
+import json, os, signal, subprocess, sys
+sys.stdin.read()
+if len(sys.argv) == 1:
+    helper = subprocess.Popen([sys.executable, '-u', __file__, 'helper'], stdin=subprocess.PIPE)
+    os.close(1)
+    os.close(2)
+    helper.stdin.close()  # Release the helper only after the CLI closed its pipes.
+else:
+    pids = f'{os.getppid()} {os.getpid()}'
+    print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':pids}}))
+    os.close(1)
+    os.close(2)
+signal.pause()
+"#,
+    );
+    let (events, mut ready) = broadcast::channel(8);
+    let home = provider.isolated_home.clone();
+    let limit = if cancel {
+        AGY_REVIEW_TIMEOUT
+    } else {
+        Duration::from_secs(3)
+    };
+    let task = tokio::spawn(async move {
+        provider
+            .complete_with_timeout(request("review"), events, limit)
+            .await
+    });
+    let ProviderEvent::Text(pids) = tokio::time::timeout(Duration::from_secs(10), ready.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected a ready event from the helper");
+    };
+    let identities: Vec<_> = pids
+        .split_whitespace()
+        .map(|pid| {
+            polyclave_os::process_identity(pid.parse().unwrap())
+                .unwrap()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(identities.len(), 2);
+    if cancel {
+        task.abort();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .unwrap();
+    if cancel {
+        assert!(result.is_err_and(|e| e.is_cancelled()));
+    } else {
+        assert!(matches!(result, Ok(Err(Error::Transport))));
+    }
+    for identity in identities {
+        assert_ne!(
+            polyclave_os::process_identity(identity.pid).unwrap(),
+            Some(identity)
+        );
+    }
+    assert_eq!(fs::read_dir(home).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_drop_after_stdout_closes_reaps_wrapper_and_helper() {
+    stalled_after_stdout(true).await;
+}
+
+#[tokio::test]
+async fn one_shot_deadline_after_stdout_closes_reaps_wrapper_and_helper() {
+    stalled_after_stdout(false).await;
 }
