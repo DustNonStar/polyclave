@@ -60,10 +60,10 @@ async fn non_dsh_branch_fixture(with_github: bool) {
         let value = match uri.path() {
             "/repos/o/r/branches" => json!([{"name":"dot/test","commit":{"sha":sha}}]),
             "/repos/o/r" => json!({"default_branch":"main"}),
-            "/repos/o/r/compare/main...dot/test" => {
+            "/repos/o/r/compare/main...dot%2Ftest" => {
                 json!({"commits":[{"sha":sha,"commit":{"message":"branch change","author":{"name":"Fixture"}}}],"files":[]})
             }
-            "/repos/o/r/branches/dot/test" => {
+            "/repos/o/r/branches/dot%2Ftest" => {
                 json!({"commit":{"sha":sha,"commit":{"tree":{"sha":"def"}}}})
             }
             "/repos/o/r/git/trees/def" => {
@@ -477,14 +477,14 @@ async fn readonly_branch_tools_use_project_origin_and_scm_client() {
             json!([{"name":"dot/test","commit":{"sha":"abc"}}, {"name":"remote/only","commit":{"sha":"abc"}}])
         } else if path == "/repos/o/r" {
             json!({"default_branch":"main"})
-        } else if path == "/repos/o/r/compare/main...dot/test"
-            || path == "/repos/o/r/compare/main...remote/only"
+        } else if path == "/repos/o/r/compare/main...dot%2Ftest"
+            || path == "/repos/o/r/compare/main...remote%2Fonly"
         {
             json!({"commits":[{"sha":"abc","commit":{"message":"change","author":{"name":"test"}}}],"files":[]})
         } else if path == "/repos/o/r/contents/file" {
             json!({"type":"file","encoding":"base64","size":2,"content":"aGk="})
-        } else if path == "/repos/o/r/branches/dot/test"
-            || path == "/repos/o/r/branches/remote/only"
+        } else if path == "/repos/o/r/branches/dot%2Ftest"
+            || path == "/repos/o/r/branches/remote%2Fonly"
         {
             json!({"commit":{"sha":"abc","commit":{"tree":{"sha":"def"}}}})
         } else if path == "/repos/o/r/git/trees/def" {
@@ -2777,6 +2777,27 @@ pub(super) struct MockScmClient {
 }
 
 impl ScmClient for MockScmClient {
+    fn candidate_ci<'a>(
+        &'a self,
+        _repo: &'a str,
+        _base: &'a str,
+        _head: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<polyclave_hub::scm::CandidateCi, ScmError>> {
+        use polyclave_hub::scm::{CandidateCi, CheckRunInfo, CheckSource};
+        Box::pin(async {
+            Ok(CandidateCi {
+                required: vec![],
+                checks: vec![CheckRunInfo {
+                    source: CheckSource::Run { app_id: None },
+                    id: 1,
+                    name: "ci".into(),
+                    status: "completed".into(),
+                    conclusion: Some("success".into()),
+                    html_url: None,
+                }],
+            })
+        })
+    }
     fn apply_branch_protection<'a>(
         &'a self,
         _repo: &'a str,

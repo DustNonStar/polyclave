@@ -198,7 +198,9 @@ impl ScmObserver {
                 name: INCOMPLETE_CHECKS_NAME.into(),
                 check_id: INCOMPLETE_CHECKS_ID.into(),
                 status: TestStatus::Pending,
-                summary: "the host could not read every check run for this commit".into(),
+                summary:
+                    "the host could not read every check run and commit status for this commit"
+                        .into(),
             };
             let changes = self
                 .store
@@ -214,10 +216,14 @@ impl ScmObserver {
                 sha: pr_state.head_sha.clone(),
                 source: TestResultSource::Ci,
                 name: check.name.clone(),
-                check_id: check.id.to_string(),
+                check_id: check.ledger_id(),
                 status: check_status(check),
                 summary: format!(
-                    "{}: {}",
+                    "{} {}: {}",
+                    match check.source {
+                        crate::scm::CheckSource::Run { .. } => "Check Run",
+                        crate::scm::CheckSource::CommitStatus => "Commit Status",
+                    },
                     check.name,
                     check.conclusion.as_deref().unwrap_or(&check.status)
                 ),
@@ -456,7 +462,6 @@ impl ScmObserver {
                     &gate,
                     &pr_state.head_sha,
                     &details,
-                    true,
                 )
                 .await
                 .is_err()
@@ -689,7 +694,7 @@ impl ScmObserver {
                     if self.emit_event(
                         policy.as_ref(),
                         &ev,
-                        &format!("ci:{}:{}", check.id, pr_state.head_sha),
+                        &format!("ci:{}:{}", check.ledger_id(), pr_state.head_sha),
                         None,
                     ) {
                         events.push(ev);
@@ -745,6 +750,20 @@ mod tests {
         merges: AtomicUsize,
     }
     impl ScmClient for AutoScm {
+        fn candidate_ci<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: &'a str,
+        ) -> crate::scm::BoxFuture<'a, std::result::Result<crate::scm::CandidateCi, ScmError>>
+        {
+            Box::pin(async {
+                Ok(crate::scm::CandidateCi {
+                    checks: self.checks.lock().unwrap().clone(),
+                    required: vec![],
+                })
+            })
+        }
         fn preflight_repo<'a>(
             &'a self,
             _: &'a str,
@@ -816,12 +835,32 @@ mod tests {
         }
     }
 
+    fn mark_no_ci(store: &Store) {
+        store.write(|db|{
+            db.execute("INSERT INTO repo_scm_settings(repo_slug,updated_at,ci_policy) VALUES('org/repo','now',?1)", [r#"{"no_remote_ci":true}"#])?;
+            Ok(())
+        }).unwrap();
+        store
+            .record_test_result(NewTestResult {
+                run_id: "run1".into(),
+                sha: PAGED_SHA.into(),
+                source: TestResultSource::HostRun,
+                name: "local".into(),
+                check_id: "local".into(),
+                status: TestStatus::Passed,
+                summary: "local pass".into(),
+            })
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn observer_merges_only_after_pending_check_passes_or_no_checks() {
         for pending in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(dir.path().join("ledger")).unwrap();
-            let id = create_gate(&store);
+            let (_dir, store) = store_with_sha();
+            let id = store.list_pr_gates().unwrap()[0].id.clone();
+            if !pending {
+                mark_no_ci(&store);
+            }
             store
                 .record_pr_review(
                     &id,
@@ -829,7 +868,7 @@ mod tests {
                         coverage: None,
                         reviewer_vendor: polyclave_proto::Vendor::Claude,
                         reviewer_model: "test".into(),
-                        reviewed_sha: "sha_abc".into(),
+                        reviewed_sha: PAGED_SHA.into(),
                         verdict: polyclave_proto::ReviewVerdict::Approve,
                         comments: String::new(),
                         github_review_id: None,
@@ -838,6 +877,7 @@ mod tests {
                 .unwrap();
             store.write({ let id = id.clone(); move |db| { db.execute("UPDATE pr_gates SET status='awaiting_checks', scm_policy='strict' WHERE id=?1", [&id])?; Ok(()) } }).unwrap();
             let check = CheckRunInfo {
+                source: crate::scm::CheckSource::Run { app_id: None },
                 id: 1,
                 name: "ci".into(),
                 status: "in_progress".into(),
@@ -854,7 +894,7 @@ mod tests {
                     mergeable: Some(true),
                     mergeable_state: None,
                     merge_state_status: Some("CLEAN".into()),
-                    head_sha: "sha_abc".into(),
+                    head_sha: PAGED_SHA.into(),
                     auto_merge_enabled: false,
                     html_url: "url".into(),
                 },
@@ -908,16 +948,10 @@ mod tests {
             comments: vec![],
             reviews: vec![],
         };
-        let result = crate::pr_gate::auto_merge_checked_gate(
-            &store,
-            &scm,
-            &gate,
-            &gate.head_sha,
-            &details,
-            true,
-        )
-        .await
-        .unwrap();
+        let result =
+            crate::pr_gate::auto_merge_checked_gate(&store, &scm, &gate, &gate.head_sha, &details)
+                .await
+                .unwrap();
         assert_eq!(result.status, PrGateStatus::AwaitingHumanApproval);
         assert!(result.status_detail.as_deref().unwrap().contains("approv"));
         assert!(!store.hub_messages("hub").unwrap().is_empty());
@@ -925,9 +959,9 @@ mod tests {
 
     #[tokio::test]
     async fn observer_falls_back_for_unmergeable_single_account_gate() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("ledger")).unwrap();
-        let id = create_gate(&store);
+        let (_dir, store) = store_with_sha();
+        let id = store.list_pr_gates().unwrap()[0].id.clone();
+        mark_no_ci(&store);
         store
             .record_pr_review(
                 &id,
@@ -935,7 +969,7 @@ mod tests {
                     coverage: None,
                     reviewer_vendor: polyclave_proto::Vendor::Claude,
                     reviewer_model: "test".into(),
-                    reviewed_sha: "sha_abc".into(),
+                    reviewed_sha: PAGED_SHA.into(),
                     verdict: polyclave_proto::ReviewVerdict::Approve,
                     comments: String::new(),
                     github_review_id: None,
@@ -953,7 +987,7 @@ mod tests {
                 mergeable: Some(false),
                 mergeable_state: None,
                 merge_state_status: Some("DIRTY".into()),
-                head_sha: "sha_abc".into(),
+                head_sha: PAGED_SHA.into(),
                 auto_merge_enabled: false,
                 html_url: "url".into(),
             },
@@ -1023,7 +1057,14 @@ mod tests {
                 auto_merge_enabled: false,
                 html_url: "url".into(),
             },
-            checks: std::sync::Mutex::new(vec![]),
+            checks: std::sync::Mutex::new(vec![CheckRunInfo {
+                source: crate::scm::CheckSource::Run { app_id: None },
+                id: 1,
+                name: "ci".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                html_url: None,
+            }]),
             merges: AtomicUsize::new(0),
         });
         ScmObserver::new(store.clone(), scm)
@@ -1074,6 +1115,7 @@ mod tests {
         });
         let mut details = PrChecksAndComments {
             check_runs: vec![CheckRunInfo {
+                source: crate::scm::CheckSource::Run { app_id: None },
                 id: 1,
                 name: "ci".into(),
                 status: "in_progress".into(),
@@ -1084,29 +1126,17 @@ mod tests {
             comments: vec![],
             reviews: vec![],
         };
-        let pending = crate::pr_gate::auto_merge_checked_gate(
-            &store,
-            &scm,
-            &gate,
-            &gate.head_sha,
-            &details,
-            true,
-        )
-        .await
-        .unwrap();
+        let pending =
+            crate::pr_gate::auto_merge_checked_gate(&store, &scm, &gate, &gate.head_sha, &details)
+                .await
+                .unwrap();
         assert_eq!(pending.status, PrGateStatus::AwaitingChecks);
         details.check_runs[0].status = "completed".into();
         details.check_runs[0].conclusion = Some("failure".into());
-        let failed = crate::pr_gate::auto_merge_checked_gate(
-            &store,
-            &scm,
-            &gate,
-            &gate.head_sha,
-            &details,
-            true,
-        )
-        .await
-        .unwrap();
+        let failed =
+            crate::pr_gate::auto_merge_checked_gate(&store, &scm, &gate, &gate.head_sha, &details)
+                .await
+                .unwrap();
         assert_eq!(failed.status, PrGateStatus::AwaitingHumanApproval);
         assert_eq!(failed.status_detail.as_deref(), Some("a CI check failed"));
     }
@@ -1359,9 +1389,17 @@ mod tests {
         assert_eq!(events[0].summary, "PR #42 (org/repo) merged");
     }
 
+    async fn empty_status(
+        axum::extract::Path((_, _, sha)): axum::extract::Path<(String, String, String)>,
+    ) -> Json<serde_json::Value> {
+        Json(json!({"total_count":0,"statuses":[],"state":"pending","sha":sha}))
+    }
+
     struct ObserverGhState {
         merged: AtomicBool,
     }
+
+    const OBSERVER_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
     async fn spawn_observer_gh() -> (String, Arc<ObserverGhState>, tokio::task::JoinHandle<()>) {
         let state = Arc::new(ObserverGhState {
@@ -1380,17 +1418,18 @@ mod tests {
                         "mergeable": true,
                         "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
-                        "head": { "sha": "sha_abc" },
+                        "head": { "sha": OBSERVER_SHA },
                         "auto_merge": null
                     }))
                 }),
             )
+            .route("/repos/{owner}/{repo}/commits/{sha}/status", get(empty_status))
             .route(
                 "/repos/{owner}/{repo}/commits/{sha}/check-runs",
                 get(|| async {
                     Json(json!({
-                        "check_runs": [
-                            { "id": 101, "name": "ci/test", "status": "completed", "conclusion": "failure", "html_url": null }
+                        "total_count":1,"check_runs": [
+                            { "id": 101, "head_sha":OBSERVER_SHA, "name": "ci/test", "status": "completed", "conclusion": "failure", "html_url": null }
                         ]
                     }))
                 }),
@@ -1416,15 +1455,15 @@ mod tests {
                             "id": 301,
                             "user": { "login": "polyclave-reviewer" },
                             "state": "APPROVED",
-                            "commit_id": "sha_abc",
-                            "body": "[agent-reviewer · claude/claude-sonnet-4-6 · sha_abc]\nLGTM",
+                            "commit_id": OBSERVER_SHA,
+                            "body": format!("[agent-reviewer · claude/claude-sonnet-4-6 · {OBSERVER_SHA}]\nLGTM"),
                             "submitted_at": "2026-11-27T00:00:00Z"
                         },
                         {
                             "id": 302,
                             "user": { "login": "bob" },
                             "state": "CHANGES_REQUESTED",
-                            "commit_id": "sha_abc",
+                            "commit_id": OBSERVER_SHA,
                             "body": "Fix edge case",
                             "submitted_at": "2026-11-27T00:01:00Z"
                         }
@@ -1443,6 +1482,10 @@ mod tests {
 
     /// The ledger a gate needs: one Hub session, one Run, one open PR gate.
     fn create_gate(store: &Store) -> String {
+        create_gate_with_head(store, "sha_abc")
+    }
+
+    fn create_gate_with_head(store: &Store, head: &str) -> String {
         store
             .write(|db| {
                 db.execute_batch(
@@ -1466,7 +1509,7 @@ mod tests {
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
                 base_sha: "base".into(),
-                head_sha: "sha_abc".into(),
+                head_sha: head.into(),
                 touched_paths: vec!["src/**".into()],
             })
             .unwrap();
@@ -1476,7 +1519,7 @@ mod tests {
         gate.id
     }
 
-    fn observer_for(store: &Store, base_url: &str) -> ScmObserver {
+    pub(super) fn observer_for(store: &Store, base_url: &str) -> ScmObserver {
         let scm = Arc::new(
             GitHubScmClient::new(
                 GitHubConfig::new(
@@ -1530,6 +1573,10 @@ mod tests {
                 }),
             )
             .route(
+                "/repos/{owner}/{repo}/commits/{sha}/status",
+                get(empty_status),
+            )
+            .route(
                 "/repos/{owner}/{repo}/commits/{sha}/check-runs",
                 get(
                     |State(st): State<Arc<PagedGhState>>,
@@ -1544,6 +1591,9 @@ mod tests {
                         let total: usize = pages.iter().map(|p| p.len()).sum::<usize>()
                             + st.unreachable_checks.load(Ordering::SeqCst);
                         let mut runs = runs;
+                        for run in &mut runs {
+                            run["head_sha"] = json!(PAGED_SHA);
+                        }
                         if st.second_page_failure.load(Ordering::SeqCst) {
                             for run in runs.iter_mut() {
                                 if run["id"] == 2002 {
@@ -1575,11 +1625,11 @@ mod tests {
 
     /// The PR head used by the paged GitHub stand-in: a full commit id, which is
     /// what a recorded check-run row is keyed by.
-    const PAGED_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub(super) const PAGED_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     /// A ledger where the Run's evidence SHA is the PR's head, so check runs are
     /// recorded.
-    fn store_with_sha() -> (tempfile::TempDir, Store) {
+    pub(super) fn store_with_sha() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger")).unwrap();
         create_gate(&store);
@@ -1745,7 +1795,7 @@ mod tests {
     async fn a_large_review_id_does_not_hide_later_comments_with_smaller_ids() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger")).unwrap();
-        create_gate(&store);
+        create_gate_with_head(&store, OBSERVER_SHA);
 
         // GitHub numbers reviews and issue comments independently: the review
         // id here is far above the comment ids.
@@ -1762,13 +1812,17 @@ mod tests {
                         "number": 42, "node_id": "PR_node_42", "state": "open", "merged": false,
                         "mergeable": true, "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
-                        "head": { "sha": "sha_abc" }, "auto_merge": null
+                        "head": { "sha": OBSERVER_SHA }, "auto_merge": null
                     }))
                 }),
             )
             .route(
+                "/repos/{owner}/{repo}/commits/{sha}/status",
+                get(empty_status),
+            )
+            .route(
                 "/repos/{owner}/{repo}/commits/{sha}/check-runs",
-                get(|| async { Json(json!({ "check_runs": [] })) }),
+                get(|| async { Json(json!({ "total_count":0,"check_runs": [] })) }),
             )
             .route(
                 "/repos/{owner}/{repo}/issues/{num}/comments",
@@ -1782,7 +1836,7 @@ mod tests {
                 get(|| async {
                     Json(json!([{
                         "id": 900, "user": { "login": "bob" }, "state": "APPROVED",
-                        "commit_id": "sha_abc", "body": "ok", "submitted_at": "t"
+                        "commit_id": OBSERVER_SHA, "body": "ok", "submitted_at": "t"
                     }]))
                 }),
             );
@@ -1826,7 +1880,7 @@ mod tests {
     async fn external_comments_are_host_input_never_user_input() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger")).unwrap();
-        create_gate(&store);
+        create_gate_with_head(&store, OBSERVER_SHA);
         let (base_url, _state, server) = spawn_observer_gh().await;
         let observer = observer_for(&store, &base_url);
         let events = observer.poll_once().await.unwrap();
@@ -1853,7 +1907,7 @@ mod tests {
     async fn a_bot_comment_never_wakes_the_hub() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger")).unwrap();
-        create_gate(&store);
+        create_gate_with_head(&store, OBSERVER_SHA);
         let router = Router::new()
             .route(
                 "/repos/{owner}/{repo}/pulls/{num}",
@@ -1862,13 +1916,17 @@ mod tests {
                         "number": 42, "node_id": "PR_node_42", "state": "open", "merged": false,
                         "mergeable": true, "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
-                        "head": { "sha": "sha_abc" }, "auto_merge": null
+                        "head": { "sha": OBSERVER_SHA }, "auto_merge": null
                     }))
                 }),
             )
             .route(
+                "/repos/{owner}/{repo}/commits/{sha}/status",
+                get(empty_status),
+            )
+            .route(
                 "/repos/{owner}/{repo}/commits/{sha}/check-runs",
-                get(|| async { Json(json!({ "check_runs": [] })) }),
+                get(|| async { Json(json!({ "total_count":0,"check_runs": [] })) }),
             )
             .route(
                 "/repos/{owner}/{repo}/issues/{num}/comments",
@@ -1928,7 +1986,7 @@ mod tests {
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
                 base_sha: "base".into(),
-                head_sha: "sha_abc".into(),
+                head_sha: OBSERVER_SHA.into(),
                 touched_paths: vec!["src/**".into()],
             })
             .unwrap();
@@ -1999,8 +2057,11 @@ mod tests {
 
         async fn serve(
             head: String,
-            checks: serde_json::Value,
+            mut checks: serde_json::Value,
         ) -> (String, tokio::task::JoinHandle<()>) {
+            for row in checks.as_array_mut().unwrap() {
+                row["head_sha"] = json!(head);
+            }
             let pr_head = head.clone();
             let router = Router::new()
             .route(
@@ -2017,11 +2078,12 @@ mod tests {
                     }
                 }),
             )
+            .route("/repos/{owner}/{repo}/commits/{sha}/status", get(empty_status))
             .route(
                 "/repos/{owner}/{repo}/commits/{sha}/check-runs",
                 get(move || {
                     let checks = checks.clone();
-                    async move { Json(json!({ "check_runs": checks })) }
+                    async move { Json(json!({ "total_count":checks.as_array().unwrap().len(),"check_runs": checks })) }
                 }),
             )
             .route(
@@ -2089,3 +2151,6 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod ci_tests;

@@ -372,8 +372,18 @@ async fn scm_accounts(State(hub): State<Hub>) -> Reply {
 }
 
 async fn repo_scm_settings(State(hub): State<Hub>) -> Reply {
-    let settings =
-        run_blocking(move || hub.store.list_repo_scm_settings().map_err(HttpError::from)).await?;
+    let settings = run_blocking(move || {
+        hub.store
+            .list_repo_scm_settings()?
+            .into_iter()
+            .map(|dto| {
+                let mut row = json!(dto);
+                row["ci_policy"] = json!(hub.store.repo_ci_policy(&dto.repo_slug)?);
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>, HttpError>>()
+    })
+    .await?;
     Ok(Json(json!(settings)))
 }
 
@@ -480,6 +490,7 @@ struct RepoScmBody {
     merge_mode: Option<Option<String>>,
     #[serde(default, deserialize_with = "present_value")]
     extra_sensitive_paths: Option<Option<Vec<String>>>,
+    ci_policy: Option<polyclave_store::RepoCiPolicy>,
 }
 
 fn present_value<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -585,13 +596,15 @@ async fn save_repo_scm_setting(State(hub): State<Hub>, Json(body): Json<RepoScmB
         extra_sensitive_paths: Vec::new(),
         updated_at: String::new(),
     };
-    let saved = run_blocking(move || {
+    let (saved, ci) = run_blocking(move || {
         hub.store
-            .patch_repo_scm_setting(dto, merge_mode, paths)
+            .patch_repo_scm_with_ci(dto, merge_mode, paths, body.ci_policy)
             .map_err(HttpError::from)
     })
     .await?;
-    Ok(Json(json!(saved)))
+    let mut row = json!(saved);
+    row["ci_policy"] = json!(ci);
+    Ok(Json(row))
 }
 
 fn valid_repo_slug(slug: &str) -> bool {

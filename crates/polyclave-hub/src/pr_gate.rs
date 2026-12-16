@@ -27,6 +27,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+mod ci;
+
 const MAX_REVISE_ROUNDS: u32 = 2;
 
 pub const REVIEW_REQUIRED_HEADINGS: [&str; 3] =
@@ -4067,7 +4069,6 @@ async fn execute_per_run_pr_gate(
         &awaiting,
         &current_head,
         &details,
-        false,
     )
     .await
 }
@@ -5323,9 +5324,11 @@ pub(crate) async fn auto_merge_checked_gate(
     gate: &PrGateDto,
     remote_head: &str,
     details: &crate::scm::PrChecksAndComments,
-    allow_empty: bool,
 ) -> Result<PrGateDto> {
     use polyclave_proto::{TestResultSource, TestStatus};
+    let policy = store
+        .repo_ci_policy(&gate.repo_slug)
+        .map_err(map_store_err)?;
     let results = store
         .test_results_for_sha(&gate.run_id, &gate.head_sha)
         .map_err(map_store_err)?;
@@ -5333,14 +5336,14 @@ pub(crate) async fn auto_merge_checked_gate(
         Some("the PR head changed after review")
     } else if !gate.scope_violations.is_empty() {
         Some("outside the ticket's allowed paths")
-    } else if results
-        .iter()
-        .any(|row| row.source == TestResultSource::Ci && row.status == TestStatus::Failed)
-        || details
-            .check_runs
-            .iter()
-            .any(|check| crate::scm_observer::check_status(check) == TestStatus::Failed)
-    {
+    } else if results.iter().any(|row| {
+        row.source == TestResultSource::Ci
+            && row.status == TestStatus::Failed
+            && !ci::optional(&policy, &row.name)
+    }) || details.check_runs.iter().any(|check| {
+        crate::scm_observer::check_status(check) == TestStatus::Failed
+            && !ci::optional(&policy, &check.name)
+    }) {
         Some("a CI check failed")
     } else {
         None
@@ -5387,18 +5390,11 @@ pub(crate) async fn auto_merge_checked_gate(
         return Ok(waiting);
     }
     let complete = details.checks_complete
-        && if details.check_runs.is_empty() {
-            allow_empty
-        } else {
-            details
-                .check_runs
-                .iter()
-                .all(|check| crate::scm_observer::check_status(check) == TestStatus::Passed)
-                && results
-                    .iter()
-                    .filter(|row| row.source == TestResultSource::Ci)
-                    .all(|row| row.status == TestStatus::Passed)
-        };
+        && (policy.no_remote_ci || !details.check_runs.is_empty())
+        && details.check_runs.iter().all(|check| {
+            crate::scm_observer::check_status(check) == TestStatus::Passed
+                || ci::optional(&policy, &check.name)
+        });
     if !complete || store.pause_state().map_err(map_store_err)?.paused {
         return Ok(gate.clone());
     }
@@ -5410,7 +5406,6 @@ pub(crate) async fn auto_merge_checked_gate(
         &gate.head_sha,
         (PrGateStatus::AwaitingChecks, "host:auto"),
         hub.as_deref(),
-        allow_empty && details.check_runs.is_empty(),
     )
     .await
 }
@@ -5485,7 +5480,6 @@ pub async fn approve_pr_gate(
         expected_head_sha,
         (PrGateStatus::AwaitingHumanApproval, "user"),
         hub_session_id,
-        false,
     )
     .await
 }
@@ -5502,7 +5496,6 @@ pub(crate) async fn merge_or_arm_approved_gate(
     expected_head_sha: &str,
     approval: (PrGateStatus, &str),
     hub_session_id: Option<&str>,
-    no_checks: bool,
 ) -> Result<PrGateDto> {
     let (allowed_status, actor) = approval;
     if !matches!(
@@ -5553,17 +5546,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
                 .pr_gate_review_mode(gate_id)
                 .map_err(map_store_err)?
                 .as_deref()
-                == Some("off")
-            || deps
-                .store
-                .test_results_for_sha(&waiting_gate.run_id, expected_head_sha)
-                .map_err(map_store_err)?
-                .iter()
-                .any(|r| {
-                    r.source == polyclave_proto::TestResultSource::Ci
-                        && (r.status == polyclave_proto::TestStatus::Failed
-                            || (!no_checks && r.status != polyclave_proto::TestStatus::Passed))
-                });
+                == Some("off");
         if unsafe_gate {
             return Err(Error::Policy);
         }
@@ -5627,6 +5610,24 @@ pub(crate) async fn merge_or_arm_approved_gate(
         );
         return Ok(gate);
     }
+    if waiting_gate.head_sha != expected_head_sha || waiting_gate.status != allowed_status {
+        return Err(Error::Policy);
+    }
+    // Re-read BOTH check sources and target requirements after obtaining
+    // the gate lock. Previous CI, human approval and mergeability are not proof.
+    let Some((ci_policy, warnings)) = ci::check(store, scm, &waiting_gate).await? else {
+        if actor == "host:auto" {
+            return Ok(waiting_gate);
+        }
+        return Err(Error::Http {
+            status: 409,
+            detail: "CI evidence is incomplete, pending or failed for this candidate".into(),
+        });
+    };
+    ci::record_warnings(store, &waiting_gate, &warnings)?;
+    let can_merge = |status: Option<&str>| {
+        is_immediately_mergeable(status) || (!warnings.is_empty() && status == Some("UNSTABLE"))
+    };
     let review_mode = deps
         .store
         .pr_gate_review_mode(gate_id)
@@ -5664,7 +5665,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
                     ),
                 })?,
         };
-        if !is_immediately_mergeable(merge_state.as_deref()) {
+        if !can_merge(merge_state.as_deref()) {
             return Err(Error::Http {
                 status: 409,
                 detail: blocked_detail(
@@ -5681,6 +5682,17 @@ pub(crate) async fn merge_or_arm_approved_gate(
             .store
             .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
             .map_err(map_store_err)?;
+        if deps
+            .store
+            .repo_ci_policy(&gate.repo_slug)
+            .map_err(map_store_err)?
+            != ci_policy
+        {
+            deps.store
+                .set_pr_gate_status(gate_id, allowed_status)
+                .map_err(map_store_err)?;
+            return Err(Error::Policy);
+        }
         return merge_immediately(
             &deps,
             guard,
@@ -5696,6 +5708,17 @@ pub(crate) async fn merge_or_arm_approved_gate(
         .store
         .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
         .map_err(map_store_err)?;
+    if deps
+        .store
+        .repo_ci_policy(&gate.repo_slug)
+        .map_err(map_store_err)?
+        != ci_policy
+    {
+        deps.store
+            .set_pr_gate_status(gate_id, allowed_status)
+            .map_err(map_store_err)?;
+        return Err(Error::Policy);
+    }
     if allowed_status == PrGateStatus::AwaitingChecks {
         let audit_gate = gate_id.to_owned();
         let audit_sha = expected_head_sha.to_owned();
@@ -5767,7 +5790,13 @@ pub(crate) async fn merge_or_arm_approved_gate(
             .ok()
             .flatten(),
     };
-    if is_immediately_mergeable(merge_state.as_deref()) {
+    if merge_state.as_deref() == Some("UNSTABLE") && warnings.is_empty() {
+        deps.store
+            .set_pr_gate_status(gate_id, allowed_status)
+            .map_err(map_store_err)?;
+        return Err(Error::Policy);
+    }
+    if can_merge(merge_state.as_deref()) {
         return merge_immediately(
             &deps,
             guard,
@@ -5856,11 +5885,8 @@ async fn blocked_detail(
 }
 
 pub fn is_immediately_mergeable(merge_state_status: Option<&str>) -> bool {
-    merge_state_status.is_some_and(|s| {
-        s.eq_ignore_ascii_case("CLEAN")
-            || s.eq_ignore_ascii_case("HAS_HOOKS")
-            || s.eq_ignore_ascii_case("UNSTABLE")
-    })
+    merge_state_status
+        .is_some_and(|s| s.eq_ignore_ascii_case("CLEAN") || s.eq_ignore_ascii_case("HAS_HOOKS"))
 }
 
 async fn merge_immediately(
@@ -6125,7 +6151,12 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
                 continue;
             }
         };
-        if must_disable {
+        let ci_blocked = !must_disable
+            && pr_state.auto_merge_enabled
+            && !pr_state.merged
+            && (pr_state.head_sha != current.head_sha
+                || ci::check(store, scm, &current).await?.is_none());
+        if must_disable || ci_blocked {
             if pr_state.auto_merge_enabled {
                 // Same ordering as Pause: the intent is durable before the call,
                 // so a crash during reconciliation is still recoverable.
@@ -6134,7 +6165,7 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
                     .map_err(map_store_err)?;
                 match scm.disable_auto_merge(&pr_state.node_id).await {
                     Ok(()) => (),
-                    Err(err) if remote_answer_is_definite(&err) => (),
+                    Err(err) if !ci_blocked && remote_answer_is_definite(&err) => (),
                     Err(err) => {
                         // No usable answer: the remote may still be armed, so the
                         // gate stays armed and the rest are still reconciled.
