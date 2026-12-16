@@ -176,27 +176,31 @@ impl Triage {
             ));
         }
         let ticket = request.ticket_id.as_ref().ok_or(Error::Policy)?.clone();
-        let repo =
+        request.repo_cwd =
             polyclave_os::canonical_real_path(&request.repo_cwd).map_err(|_| Error::Policy)?;
-        let repo = repo.to_str().ok_or(Error::Policy)?;
+        let repo = request.repo_cwd.to_str().ok_or(Error::Policy)?;
+        let (role, project, _) = self
+            .store
+            .hub_scope(&request.hub_session_id)
+            .map_err(|_| Error::Policy)?;
+        if role != "hub" || project != repo {
+            return Err(Error::Policy);
+        }
         let (saved, mandate) = self
             .store
             .hub_ticket_mandate(&ticket)
             .map_err(|_| Error::Policy)?;
-        if saved.hub != request.hub_session_id {
+        if saved.hub != request.hub_session_id || saved.repo != repo {
             return Err(Error::Policy);
         }
         let mandate: Mandate = serde_json::from_value(mandate).map_err(|_| Error::Policy)?;
         if !mandate.valid() {
             return Err(Error::Policy);
         }
-        self.store
-            .hub_ticket_for_dispatch(&request.hub_session_id, &ticket, repo)
-            .map_err(|_| Error::Policy)?;
+        // Compare the same mandate-wrapped instructions that were admitted.
+        // Only a new request may check/close the budget and reserve a slot.
         request.instructions = under_mandate(&mandate, &request.instructions);
-        // RunManager reserves the budget with admission in the single SQLite
-        // writer. A competing caller cannot spend a slot this check observed.
-        match self.runs.accept(request) {
+        match self.runs.accept_hub_task(request) {
             Ok(r) => Ok(r),
             Err(polyclave_store::Error::BudgetExceededError) => {
                 let _ = self.store.hub_close_ticket_budget(&ticket);
@@ -417,5 +421,111 @@ mod tests {
             .begin(&run.id, polyclave_proto::TurnMode::Start)
             .unwrap();
         assert!(work.review_only);
+    }
+
+    #[test]
+    fn last_slot_replay_is_read_only_and_checks_the_current_scope_and_payload() {
+        let (dir, store, triage, mut request) = fixture();
+        let authorize = |key: &str| {
+            let msg = store.hub_enqueue("hub", key, "work").unwrap();
+            triage
+                .explicit("hub", msg.id, key, mandate(), 1)
+                .unwrap()
+                .id
+        };
+        let ticket = authorize("one");
+        let other = authorize("two");
+        request.ticket_id = Some(ticket.clone());
+        triage.runs.set_local_run_cap(1).unwrap();
+        let (run, fresh) = triage.dispatch(request.clone()).unwrap();
+        assert!(fresh);
+
+        // Both budgets (Ticket and host concurrency) are now full.
+        request.repo_cwd.push(".");
+        let (same, created) = triage.dispatch(request.clone()).unwrap();
+        assert!(!created);
+        assert_eq!(same, run);
+        for change in [
+            json!({"instructions":"different"}),
+            json!({"ticket_id":other}),
+            json!({"base_branch":"other"}),
+            json!({"vendor":"claude"}),
+            json!({"model":"different"}),
+            json!({"reasoning_effort":"high"}),
+            json!({"review_only":true}),
+            json!({"hub_session_id":"another"}),
+            json!({"repo_cwd":dir.path().join("other")}),
+        ] {
+            let mut args = json!({
+                "hub_session_id":"hub", "request_id":request.request_id,
+                "vendor":"codex", "instructions":request.instructions,
+                "ticket_id":ticket, "repo_cwd":request.repo_cwd, "base_branch":"main"
+            });
+            args.as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(triage
+                .dispatch(serde_json::from_value(args).unwrap())
+                .is_err());
+        }
+        assert_eq!(triage.runs.list().unwrap().len(), 1);
+        assert_eq!(triage.runs.active_local_runs().unwrap(), 1);
+        let saved = store.hub_ticket_mandate(&ticket).unwrap().0;
+        assert_eq!((saved.used, saved.status.as_str()), (1, "active"));
+        assert_eq!(store.hub_ticket_mandate(&other).unwrap().0.used, 0);
+
+        // A genuinely new request still goes through the outer budget gate.
+        let mut new = request.clone();
+        new.request_id = "another".into();
+        assert!(triage.dispatch(new).is_err());
+        let saved = store.hub_ticket_mandate(&ticket).unwrap().0;
+        assert_eq!((saved.used, saved.status.as_str()), (1, "blocked_on_user"));
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runs SET status='interrupted' WHERE request_id='dispatch-1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (current, created) = triage.dispatch(request.clone()).unwrap();
+        assert!(!created);
+        assert_eq!(current.id, run.id);
+        assert_eq!(current.status, polyclave_proto::RunStatus::Interrupted);
+        assert_eq!(triage.runs.active_local_runs().unwrap(), 0);
+        assert_eq!(
+            store.hub_ticket_mandate(&ticket).unwrap().0.status,
+            "blocked_on_user"
+        );
+        store
+            .write(|db| {
+                db.execute("UPDATE sessions SET repo_cwd='moved' WHERE id='hub'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(triage.dispatch(request).is_err());
+    }
+
+    #[test]
+    fn concurrent_last_slot_dispatches_share_one_admission() {
+        let (_dir, store, triage, mut request) = fixture();
+        let msg = store.hub_enqueue("hub", "once", "work").unwrap();
+        let ticket = triage.explicit("hub", msg.id, "one", mandate(), 1).unwrap();
+        request.ticket_id = Some(ticket.id.clone());
+        let barrier = std::sync::Barrier::new(2);
+        let run = || {
+            barrier.wait();
+            triage.dispatch(request.clone()).unwrap()
+        };
+        let ((a, first), (b, second)) = std::thread::scope(|scope| {
+            let other = scope.spawn(run);
+            (run(), other.join().unwrap())
+        });
+        assert_eq!(a.id, b.id);
+        assert_ne!(first, second);
+        assert_eq!(triage.runs.active_local_runs().unwrap(), 1);
+        let saved = store.hub_ticket_mandate(&ticket.id).unwrap().0;
+        assert_eq!((saved.used, saved.status.as_str()), (1, "active"));
     }
 }

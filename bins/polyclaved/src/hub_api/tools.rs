@@ -634,6 +634,7 @@ impl Hub {
                     self.track(run.id.clone(), launch);
                 }
                 let mut out = serde_json::to_value(&run).expect("run json");
+                out["created"] = json!(new);
                 let warnings = self.runs.dispatch_warnings(&run);
                 if !warnings.is_empty() {
                     out["warnings"] = json!(warnings);

@@ -774,6 +774,100 @@ async fn manual_ticket_close_refuses_missing_and_closed_tickets() {
 }
 
 #[tokio::test]
+async fn last_slot_mcp_replay_requires_current_authority_and_does_not_reschedule() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = polyclave_os::canonical_real_path(&dir.path().join("repo")).unwrap();
+    git_cmd(&repo, &["init", "-b", "main", "--template="]);
+    git_cmd(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    let repo = repo.to_str().unwrap().to_owned();
+    hub.store
+        .write({
+            let repo = repo.clone();
+            move |db| {
+                db.execute("UPDATE sessions SET repo_cwd=?1 WHERE id='hub'", [repo])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    insert_ticket(&hub.store, "once", "hub", &repo, 1, "active");
+    hub.store.hub_enqueue("hub", "one", "start").unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let args = json!({
+        "hub_session_id":"hub", "request_id":"one", "ticket_id":"once",
+        "vendor":"codex", "instructions":"update CHANGELOG.md", "base_branch":"main"
+    });
+    // Admit a pending Run without a launcher. The MCP replay must not start it,
+    // even when the caller leaves the default effort to the host.
+    let mut normalized = args.clone();
+    normalized["repo_cwd"] = json!(repo);
+    normalized["reasoning_effort"] = json!("medium");
+    let (run, fresh) = hub
+        .triage
+        .dispatch(serde_json::from_value(normalized).unwrap())
+        .unwrap();
+    assert!(fresh);
+    let app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let call = |args: Value| {
+        app.clone().oneshot(
+            Request::post("/mcp")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", claim.turn_credential()),
+                )
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"dispatch_task","arguments":args}})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    let response = call(args.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["result"]["isError"], false, "{body}");
+    let replay: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(replay["id"], run.id);
+    assert_eq!(replay["status"], "pending");
+    assert_eq!(replay["created"], false);
+    assert_eq!(hub.runs.get(&run.id).unwrap(), run);
+    assert_eq!(ticket_use(&hub.store, "once"), (1, "active".into()));
+    let mut wrong = args.clone();
+    wrong["hub_session_id"] = json!("other");
+    let response = call(wrong).await.unwrap();
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["result"]["isError"], true);
+    hub.store.hub_end_without_reply(claim.id, "cancel").unwrap();
+    assert_eq!(call(args).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(hub.runs.list().unwrap().len(), 1);
+    assert_eq!(hub.runs.get(&run.id).unwrap(), run);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn ticket_tool_mcp_reports_missing_title() {
     let (_dir, hub, _rx) = test_hub().await;
     hub.store
