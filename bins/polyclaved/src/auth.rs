@@ -1,18 +1,66 @@
 use axum::{
-    extract::{Request, State},
+    extract::{MatchedPath, Path, Request, State},
     http::{header, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
+    RequestExt,
 };
-use polyclave_store::Store;
+use polyclave_store::{
+    stage3::{DeviceAccess, DeviceAuthorization},
+    Store,
+};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
-pub struct AuthenticatedDeviceId(pub String, pub bool);
+pub struct AuthenticatedDeviceId(pub DeviceAuthorization);
 
 impl AuthenticatedDeviceId {
-    pub fn is_remote(&self) -> bool {
-        self.1
+    pub fn can_manage_ticket(&self) -> bool {
+        matches!(self.0.access, DeviceAccess::Owner | DeviceAccess::LocalCli)
+    }
+
+    async fn permits(&self, request: &mut Request) -> bool {
+        let route = request
+            .extensions()
+            .get::<MatchedPath>()
+            .map(MatchedPath::as_str);
+        let operation = (request.method(), route);
+        match &self.0.access {
+            DeviceAccess::Owner => true,
+            // Scope restricted readers by the router's matched operation and
+            // decoded Hub ID. Global feeds and all unlisted routes are closed.
+            DeviceAccess::ReadOnly { project_ids } => match operation {
+                (&Method::GET, Some("/api/sessions")) => true, // filtered by sessions()
+                (&Method::GET, Some("/api/sessions/{id}/messages"))
+                | (&Method::POST, Some("/api/sessions/{id}/repo-file")) => request
+                    .extract_parts::<Path<String>>()
+                    .await
+                    .is_ok_and(|Path(id)| project_ids.contains(&id)),
+                _ => false,
+            },
+            DeviceAccess::Legacy | DeviceAccess::LocalCli => match operation {
+                (&Method::POST, Some("/api/pairing/tickets" | "/api/devices/{id}/revoke")) => false,
+                (&Method::POST, Some("/api/sessions")) => self.0.access == DeviceAccess::LocalCli,
+                _ => true,
+            },
+        }
+    }
+}
+
+/// A proxy identity is binding evidence, never a device or a grant on its own.
+/// Reject malformed/ambiguous headers instead of treating them as loopback.
+pub(crate) fn peer_identity(headers: &axum::http::HeaderMap) -> Result<Option<&str>, StatusCode> {
+    let mut values = headers.get_all("tailscale-user-login").iter();
+    match (values.next(), values.next()) {
+        (None, None) => Ok(None),
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Some)
+            .ok_or(StatusCode::FORBIDDEN),
+        _ => Err(StatusCode::FORBIDDEN),
     }
 }
 
@@ -78,12 +126,10 @@ pub async fn require(State(auth): State<LocalAuth>, mut request: Request, next: 
     let headers = request.headers();
     // Only the identity Tailscale Serve sets. A Mesh node header is a routing
     // label a caller can write itself, so it is never an identity.
-    let peer_identity = headers
-        .get("tailscale-user-login")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let peer_identity = match peer_identity(headers) {
+        Ok(peer) => peer,
+        Err(status) => return status.into_response(),
+    };
     // Exactly one Host header, or none is trusted: a duplicated or missing Host
     // cannot prove which origin the browser reached.
     let host = if headers.get_all(header::HOST).iter().count() == 1 {
@@ -99,7 +145,7 @@ pub async fn require(State(auth): State<LocalAuth>, mut request: Request, next: 
         Some(v)
             if headers.get_all(header::ORIGIN).iter().count() == 1
                 && v.to_str()
-                    .is_ok_and(|s| auth.origin_allowed(s, host, peer_identity.as_deref())) =>
+                    .is_ok_and(|s| auth.origin_allowed(s, host, peer_identity)) =>
         {
             Some(v.clone())
         }
@@ -117,58 +163,35 @@ pub async fn require(State(auth): State<LocalAuth>, mut request: Request, next: 
             .get(header::AUTHORIZATION)
             .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
         let single_auth = headers.get_all(header::AUTHORIZATION).iter().count() == 1;
-        let mut authorized = false;
-        let mut device_id: Option<String> = None;
-        if single_auth {
-            if let Some(k) = key {
-                if let Some(peer) = peer_identity.as_deref() {
-                    // Non-loopback / peer-tagged requests require BOTH valid device token AND matching peer identity.
-                    if let (Some(store), Ok(token_str)) =
-                        (auth.store.clone(), std::str::from_utf8(k))
-                    {
-                        let token_owned = token_str.to_owned();
-                        let peer_owned = peer.to_owned();
-                        device_id = tokio::task::spawn_blocking(move || {
-                            store
-                                .verify_device_token(&token_owned, Some(&peer_owned))
-                                .ok()
-                                .flatten()
-                                .map(|d| d.id)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        authorized = device_id.is_some();
-                    }
-                } else if auth.matches(k) {
-                    authorized = true;
-                } else if let (Some(store), Ok(token_str)) =
-                    (auth.store.clone(), std::str::from_utf8(k))
-                {
-                    let token_owned = token_str.to_owned();
-                    device_id = tokio::task::spawn_blocking(move || {
-                        store
-                            .verify_device_token(&token_owned, None)
-                            .ok()
-                            .flatten()
-                            .map(|d| d.id)
+        let key = key.filter(|_| single_auth);
+        let owner = peer_identity.is_none() && key.is_some_and(|k| auth.matches(k));
+        if !owner {
+            let verified = match (auth.store, key.and_then(|k| std::str::from_utf8(k).ok())) {
+                (Some(store), Some(token)) => {
+                    let token = token.to_owned();
+                    let peer = peer_identity.map(str::to_owned);
+                    tokio::task::spawn_blocking(move || {
+                        store.authenticate_device(&token, peer.as_deref())
                     })
                     .await
                     .ok()
-                    .flatten();
-                    authorized = device_id.is_some();
+                    .and_then(Result::ok)
+                    .flatten()
                 }
+                _ => None,
+            };
+            let Some(verified) = verified else {
+                let mut r = StatusCode::UNAUTHORIZED.into_response();
+                cors(&mut r, origin);
+                return r;
+            };
+            let device = AuthenticatedDeviceId(verified);
+            if !device.permits(&mut request).await {
+                let mut r = StatusCode::FORBIDDEN.into_response();
+                cors(&mut r, origin);
+                return r;
             }
-        }
-        if !authorized {
-            let mut r = StatusCode::UNAUTHORIZED.into_response();
-            cors(&mut r, origin);
-            return r;
-        }
-        if let Some(id) = device_id {
-            request
-                .extensions_mut()
-                .insert(AuthenticatedDeviceId(id, peer_identity.is_some()));
+            request.extensions_mut().insert(device);
         }
     }
     let mut response = if preflight {
@@ -183,16 +206,56 @@ pub async fn require(State(auth): State<LocalAuth>, mut request: Request, next: 
     response
 }
 
-/// `origin` is `https://<authority>` and `<authority>` is exactly `host`
-/// (case-insensitively, as host names are). Anything carrying userinfo, a path,
-/// a query or a fragment is not an origin a browser sends, so it is refused.
+/// QR links and allowed remote page origins must agree. HTTP's structured URI
+/// parser permits arbitrary reg-names and an unparsable port looks like no port;
+/// require a DNS name or IP literal and validate any explicit port separately.
+pub(crate) fn pairing_authority(value: &str) -> Option<axum::http::uri::Authority> {
+    let uri = value.parse::<axum::http::Uri>().ok()?;
+    if uri.scheme() != Some(&axum::http::uri::Scheme::HTTPS)
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || value.contains(['#', '@', '\\'])
+    {
+        return None;
+    }
+    let authority = uri.into_parts().authority?;
+    let host = authority.host();
+    if let Some(literal) = host.strip_prefix('[') {
+        literal
+            .strip_suffix(']')?
+            .parse::<std::net::Ipv6Addr>()
+            .ok()?;
+    } else if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        host.parse::<std::net::Ipv4Addr>().ok()?;
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.len() > 253
+            || !name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+    }
+    let suffix = authority.as_str().strip_prefix(host)?;
+    if !suffix.is_empty() {
+        let digits = suffix.strip_prefix(':')?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) || authority.port_u16()? == 0 {
+            return None;
+        }
+    }
+    Some(authority)
+}
+
 fn same_https_origin(origin: &str, host: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("https://") else {
-        return false;
-    };
-    !authority.is_empty()
-        && !authority.contains(['/', '@', '?', '#', '\\'])
-        && authority.eq_ignore_ascii_case(host)
+    !origin.ends_with('/')
+        && pairing_authority(origin).is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
 }
 
 fn cors(response: &mut Response, origin: Option<HeaderValue>) {

@@ -868,7 +868,7 @@ async fn close_ticket(
     Path(id): Path<String>,
     Json(req): Json<CloseTicket>,
 ) -> Reply {
-    if device.is_some_and(|d| d.0.is_remote()) {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
         return Err(HttpError(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -889,7 +889,7 @@ async fn extend_ticket(
     Path(id): Path<String>,
     Json(req): Json<ExtendTicket>,
 ) -> Reply {
-    if device.is_some_and(|d| d.0.is_remote()) {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
         return Err(HttpError(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -1745,6 +1745,12 @@ struct CreatePairingTicketBody {
     client_kind: ClientKind,
     device_label: String,
     ttl_secs: Option<i64>,
+    #[serde(default = "owner_invitation")]
+    access: polyclave_store::stage3::DeviceAccess,
+}
+
+fn owner_invitation() -> polyclave_store::stage3::DeviceAccess {
+    polyclave_store::stage3::DeviceAccess::Owner
 }
 
 async fn create_pairing_ticket(
@@ -1756,7 +1762,7 @@ async fn create_pairing_ticket(
     let store = hub.store.clone();
     let (ticket, secret) = run_blocking(move || {
         store
-            .create_pairing_ticket(body.client_kind, body.device_label, ttl)
+            .create_device_invite(body.client_kind, body.device_label, ttl, body.access)
             .map_err(HttpError::from)
     })
     .await?;

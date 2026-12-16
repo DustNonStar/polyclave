@@ -8384,3 +8384,5 @@ impl polyclave_hub::pr_gate::ReviewerExecutor for ApprovingB2Reviewer {
 
 #[path = "job_branch_tests.rs"]
 mod job_branch_tests;
+
+mod device_access;

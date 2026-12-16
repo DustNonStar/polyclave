@@ -33,6 +33,7 @@ struct Inner {
     read_gate: Mutex<Option<ReadGate>>,
     mcp_activity: Mutex<HashMap<i64, Instant>>,
     turn_activity: Mutex<HashMap<i64, Instant>>,
+    device_streams: crate::stage3::DeviceStreams,
 }
 
 impl Drop for Inner {
@@ -153,6 +154,7 @@ impl Store {
         crate::hidden_projects::upgrade(&migration)?;
         crate::scm_cursors::upgrade(&migration)?;
         crate::test_results::upgrade(&migration)?;
+        crate::stage3::upgrade_device_access(&migration)?;
         migration.execute_batch("CREATE TABLE IF NOT EXISTS host_codex_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), service_tier TEXT); INSERT OR IGNORE INTO host_codex_settings(singleton, service_tier) VALUES(1, NULL);")?;
         if version <= 10 {
             merge_project_hubs(&migration)?;
@@ -189,7 +191,12 @@ impl Store {
             read_gate: Mutex::new(None),
             mcp_activity: Mutex::new(HashMap::new()),
             turn_activity: Mutex::new(HashMap::new()),
+            device_streams: crate::stage3::DeviceStreams::default(),
         })))
+    }
+
+    pub(crate) fn device_streams(&self) -> crate::stage3::DeviceStreams {
+        self.0.device_streams.clone()
     }
 
     /// Returns the filesystem path to the SQLite database file.

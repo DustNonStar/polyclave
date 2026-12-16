@@ -582,11 +582,8 @@ async fn exchange_pairing(
 ) -> Reply {
     // Only the identity the trusted proxy sets. `X-AgentMesh-Node` is a routing
     // label any client can send, so it can never stand as a pairing identity.
-    let peer = headers
-        .get("tailscale-user-login")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let peer = auth::peer_identity(&headers)
+        .map_err(|status| HttpError(status, "forbidden", "Pairing request refused"))?
         .map(str::to_owned);
     let host = if headers.get_all(axum::http::header::HOST).iter().count() == 1 {
         headers
@@ -630,7 +627,16 @@ async fn exchange_pairing(
     Ok(Json(json!({ "device": device, "token": token })))
 }
 
-async fn sessions(State(app): State<App>) -> Reply {
+async fn sessions(
+    State(app): State<App>,
+    device: Option<Extension<auth::AuthenticatedDeviceId>>,
+) -> Reply {
+    let projects = match device.map(|Extension(d)| d.0.access) {
+        Some(polyclave_store::stage3::DeviceAccess::ReadOnly { project_ids }) => {
+            Some(json!(project_ids).to_string())
+        }
+        _ => None,
+    };
     let store = app.store.clone();
     Ok(Json(json!(blocking(move || app.store.read(|db| {
         let mut q = db.prepare(
@@ -641,9 +647,10 @@ async fn sessions(State(app): State<App>) -> Reply {
              FROM sessions s
              LEFT JOIN turns t
                ON t.session_id = s.id AND t.status = 'running' AND t.run_id IS NULL AND t.mode != 'consult'
+             WHERE ?1 IS NULL OR (s.role='hub' AND s.id IN (SELECT value FROM json_each(?1)))
              ORDER BY s.id",
         )?;
-        let list = q.query_map([], |r| {
+        let list = q.query_map([projects], |r| {
             let live_turn = match r.get::<_, Option<i64>>(10)? {
                 Some(turn_id) => {
                     let started_at: String = r.get(11)?;
@@ -678,8 +685,14 @@ async fn events(
     State(app): State<App>,
     headers: HeaderMap,
     device: Option<Extension<auth::AuthenticatedDeviceId>>,
+    #[cfg(test)] before_subscribe: Option<Extension<std::sync::Arc<tokio::sync::Barrier>>>,
 ) -> Result<Response, HttpError> {
-    let device_id = device.map(|Extension(d)| d.0);
+    #[cfg(test)]
+    if let Some(Extension(gate)) = before_subscribe {
+        gate.wait().await;
+        gate.wait().await;
+    }
+    let device_id = device.as_ref().map(|Extension(d)| d.0.device.id.clone());
     let mut cursor =
         match headers.get("last-event-id") {
             None => None,
@@ -693,10 +706,26 @@ async fn events(
         };
     let mut streaming = app.stream.subscribe();
     let changes = app.store.clone();
+    let guard = if let Some(Extension(device)) = device {
+        let store = app.store.clone();
+        let lease = blocking(move || store.subscribe_device_stream(device.0)).await?;
+        Some(lease.ok_or_else(|| {
+            HttpError(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Device access changed",
+            )
+        })?)
+    } else {
+        None
+    };
     let stream = async_stream::stream! {
+        // Consult the per-device guard before every yield, including resumed
+        // replay batches. No per-frame SQL, no reliance on notification order.
+        let current = || guard.as_ref().is_none_or(|lease| lease.current());
         let mut ticks=tokio::time::interval(Duration::from_millis(200));
         let mut transient_open=true;
-        loop {
+        'feed: while current() {
             tokio::select! {
                 _=ticks.tick()=>{
                     let changes=changes.clone();
@@ -704,15 +733,18 @@ async fn events(
                         Ok(Ok(Changes::Events(events)))=>for item in events {
                             cursor=Some(item.seq);
                             let ev=Event::default().event("change").id(item.seq.to_string()).json_data(item);
+                            if !current() { break 'feed; }
                             if let Ok(ev)=ev {yield Ok::<Event,Infallible>(ev);}
                         },
                         _=>{
+                            if !current() { break; }
                             yield Ok(Event::default().event("resync_required").data("{}"));
                             break;
                         }
                     }
                 },
                 event=streaming.recv(), if transient_open=>match event{
+                    _ if !current() => break,
                     Ok((run, crate::hub_api::StreamEvent::Resync)) => {
                         let _ = run;
                         yield Ok(Event::default().event("resync_required").data("{}"));
@@ -726,6 +758,7 @@ async fn events(
                     }
                     Ok((run, message)) => {
                         if let Ok(ev)=Event::default().event("agent").json_data(json!({"run_id":run,"message":message})) {
+                            if !current() { break; }
                             yield Ok(ev);
                         }
                     },
@@ -733,6 +766,7 @@ async fn events(
                         yield Ok(Event::default().event("resync_required").data("{}"));
                         break;
                     }
+                    Err(broadcast::error::RecvError::Closed) if guard.is_some() => break,
                     Err(broadcast::error::RecvError::Closed)=>transient_open=false,
                 }
             }
