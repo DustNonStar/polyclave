@@ -65,8 +65,12 @@ pub enum Error {
     Invalid(&'static str),
     #[error("invalid request: {0}")]
     InvalidDetail(String),
-    #[error("the SQLite writer stopped")]
+    #[error("a host resource is closed")]
     Closed,
+    #[error(
+        "storage is read-only: SQLite writer stopped; verify outstanding writes before retrying"
+    )]
+    WriterUnavailable,
     #[error("invalid data serialization")]
     Serde(#[from] serde_json::Error),
     #[error("storage operation failed")]

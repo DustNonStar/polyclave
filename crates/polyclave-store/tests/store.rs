@@ -185,6 +185,92 @@ fn profile_switch_explains_missing_and_unoffered_model() {
 }
 
 #[test]
+fn sql_failure_rolls_back_without_disabling_writes() {
+    let (_dir, store) = fixture();
+    let failed = store.write(|db| {
+        db.execute("UPDATE tickets SET runs_used=1", [])?;
+        db.execute("INSERT INTO missing_table VALUES(1)", [])?;
+        Ok(())
+    });
+    assert!(matches!(failed, Err(Error::Sql(_))));
+    store.ensure_writable().unwrap();
+    assert_eq!(store.hub_ticket_mandate("ticket").unwrap().0.used, 0);
+    store
+        .charge_remote_dispatch("hub", "new", "node", "ticket", "repo")
+        .unwrap();
+    assert_eq!(store.hub_ticket_mandate("ticket").unwrap().0.used, 1);
+}
+
+#[test]
+fn stopped_writer_keeps_reads_but_refuses_dispatch_approval_and_settlement() {
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    let clone = store.clone();
+    let lost = store.write::<(), _>(|db| {
+        db.execute("UPDATE tickets SET runs_used=1", [])?;
+        panic!("synthetic failure before commit");
+    });
+    assert!(matches!(lost, Err(Error::WriterUnavailable)));
+    assert!(matches!(
+        clone.ensure_writable(),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        clone.charge_remote_dispatch("hub", "new", "node", "ticket", "repo"),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        store.approve_pr_gate(&gate.id, "head"),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        store.auto_close_ticket_if_settled("ticket"),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        store.close_ticket("ticket", "done"),
+        Err(Error::WriterUnavailable)
+    ));
+    let ticket = clone.hub_ticket_mandate("ticket").unwrap().0;
+    assert_eq!(ticket.used, 0);
+    assert_eq!(ticket.status, "active");
+    assert_eq!(
+        clone.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingHumanApproval
+    );
+    assert!(clone.remote_dispatch("hub", "new").unwrap().is_none());
+}
+
+#[test]
+fn lost_reply_after_commit_requires_reconciliation_not_replay() {
+    let (dir, store) = fixture();
+    let lost = store.write::<(), _>(|db| {
+        // Fault injection: commit before dropping the reply, as if the
+        // writer disappeared between tr.commit() and tx.send().
+        db.execute_batch("UPDATE tickets SET runs_used=runs_used+1; COMMIT;")?;
+        panic!("synthetic failure after commit");
+    });
+    assert!(matches!(lost, Err(Error::WriterUnavailable)));
+    assert_eq!(store.hub_ticket_mandate("ticket").unwrap().0.used, 1);
+    drop(store);
+    let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+    assert_eq!(reopened.hub_ticket_mandate("ticket").unwrap().0.used, 1);
+    reopened.set_project_hidden("repo", true).unwrap();
+}
+
+#[test]
 fn remote_reservation_prevents_close_and_closed_ticket_rejects_charge() {
     let (_dir, store) = fixture();
     store

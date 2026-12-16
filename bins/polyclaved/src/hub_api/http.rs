@@ -1456,10 +1456,16 @@ async fn approve_pr_gate(
             "expected_sha must be a full commit id",
         ));
     }
+    hub.store.ensure_writable()?;
     let gate = hub
         .approve_pr_gate(&id, &body.expected_sha, body.hub_session_id)
         .await
-        .map_err(map_page_err)?;
+        .map_err(|err| match err {
+            super::Error::Store if hub.store.ensure_writable().is_err() => {
+                HttpError::from(polyclave_store::Error::WriterUnavailable)
+            }
+            other => map_page_err(other),
+        })?;
     Ok(Json(json!(gate)))
 }
 
@@ -2023,7 +2029,7 @@ pub fn mesh_router(hub: Hub) -> Router {
 async fn mesh_health(State(hub): State<Hub>) -> Json<polyclave_mesh::RemoteHealth> {
     Json(polyclave_mesh::RemoteHealth {
         node_id: hub.host.clone(),
-        ok: true,
+        ok: hub.store.ensure_writable().is_ok(),
     })
 }
 
@@ -2110,7 +2116,7 @@ async fn mesh_worker_run(
     node_id: String,
     req: polyclave_mesh::RemoteDispatchRequest,
 ) -> Response {
-    if hub.is_closed() {
+    if hub.is_closed() || hub.store.ensure_writable().is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     // The sender's request_id is the only idempotency key: a retried dispatch

@@ -281,6 +281,7 @@ impl TurnRunner {
             )?)
         })?;
         if !exists {
+            self.runs.store.ensure_writable()?;
             self.check_free_space()?;
         }
         Ok(())

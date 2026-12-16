@@ -1961,6 +1961,7 @@ impl Hub {
                 let runs = self.runs.clone();
                 let head = gate.head_sha.clone();
                 blocking(move || {
+                    runs.store.ensure_writable().map_err(|_| Error::Store)?;
                     runs.publish_result_branch(&run, &head)
                         .map(|_| ())
                         .map_err(|err| match err {
@@ -2108,6 +2109,7 @@ impl Hub {
                 let jb_for_git = job_branch.clone();
                 let bb_for_git = base_branch.clone();
                 blocking(move || {
+                    runs.store.ensure_writable().map_err(|_| Error::Store)?;
                     runs.git
                         .merge_local_job_branch(
                             FsPath::new(&run.repo_cwd),
@@ -3632,6 +3634,7 @@ impl Hub {
                         StoreError::NotFound => "not_found",
                         StoreError::Invalid(_) | StoreError::InvalidDetail(_) => "invalid",
                         StoreError::Closed => "closed",
+                        StoreError::WriterUnavailable => "writer_unavailable",
                         StoreError::Serde(_) => "serialization",
                         StoreError::Sql(_) => "sql",
                     };
