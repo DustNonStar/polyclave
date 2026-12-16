@@ -36,6 +36,7 @@ async fn immediate_merge_rejects_designated_merger_without_touching_refs() {
     let scm = RacingScm::new(EnableAnswer::Armed);
     let before = git(&fix.mirror, &["show-ref"]);
     let deps = MergeDeps {
+        window: fix.store.gate_action_window().unwrap(),
         store: &fix.store,
         scm: scm.as_ref(),
     };
@@ -1224,6 +1225,8 @@ struct RacingState {
     /// The head this stand-in reports for the PR.
     head: Mutex<String>,
     merge_status: Mutex<Option<String>>,
+    hold_state: AtomicBool,
+    hold_merge: AtomicBool,
     review_decision: Mutex<Option<String>>,
     reviews: Mutex<Vec<SubmitReviewRequest>>,
     requests: Mutex<Vec<String>>,
@@ -1420,7 +1423,13 @@ impl ScmClient for RacingScm {
         _expected_head_oid: &'a str,
     ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
         self.state.ops.lock().unwrap().push("merge");
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if self.state.hold_merge.load(Ordering::SeqCst) {
+                self.started.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+            }
+            Ok(())
+        })
     }
     fn get_pr_merge_state_status<'a>(
         &'a self,
@@ -1456,6 +1465,10 @@ impl ScmClient for RacingScm {
             .iter()
             .any(|slug| slug == repo_slug);
         Box::pin(async move {
+            if self.state.hold_state.load(Ordering::SeqCst) {
+                self.started.add_permits(1);
+                self.release.acquire().await.unwrap().forget();
+            }
             if unreadable {
                 return Err(ScmError::Http {
                     op: "get_pr_state",
@@ -9488,5 +9501,157 @@ fn formal_verdict_only_counts_one_unquoted_trailing_line() {
         "\tVERDICT: APPROVE",
     ] {
         assert!(report_verdict(invalid).is_err(), "{invalid}");
+fn r54_git_fixture() -> GitFixture {
+    let fix = setup_git_and_store();
+    let project = fix._dir.path().join("work").to_string_lossy().into_owned();
+    let mirror = fix.mirror.to_string_lossy().into_owned();
+    fix.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE runs SET repo_cwd=?1,mirror_remote=?2 WHERE id='run1'",
+                [project, mirror],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fix
+}
+
+#[tokio::test]
+async fn r54_pause_invalidates_waiters_and_preflight_but_preserves_an_inflight_merge() {
+    let fix = r54_git_fixture();
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&fix.good_head_sha);
+    *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+    let deps = arming_deps(&fix, scm.clone()).await;
+    let request = range_request(&fix, &fix.good_head_sha, "feat/pause-immediate");
+    let gate = run_pr_gate(&deps, request).await.unwrap();
+
+    // A request already waiting on the gate lock cannot outlive Pause/Resume.
+    let guard = auto_merge_locks().lock(&gate.id).await;
+    let mut queued = std::pin::pin!(human_approve(&deps, &gate, None));
+    tokio::select! {
+        biased;
+        _ = &mut queued => panic!("did not wait for gate lock"),
+        _ = std::future::ready(()) => {}
+    }
+    pause_all(&fix.store, scm.as_ref(), None).await.unwrap();
+    resume_all(&fix.store).unwrap();
+    drop(guard);
+    assert!(queued.await.is_err());
+    assert_eq!(fix.store.pr_gate(&gate.id).unwrap(), gate);
+
+    scm.state.hold_state.store(true, Ordering::SeqCst);
+    let mut preflight = std::pin::pin!(human_approve(&deps, &gate, None));
+    tokio::select! {
+        _ = &mut preflight => panic!("preflight did not wait"),
+        permit = scm.started.acquire() => permit.unwrap().forget()
+    }
+    pause_all(&fix.store, scm.as_ref(), None).await.unwrap();
+    scm.release.add_permits(1);
+    assert!(preflight.await.is_err());
+    assert_eq!(
+        fix.store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingHumanApproval
+    );
+    assert!(scm.ops().is_empty());
+    resume_all(&fix.store).unwrap();
+
+    // A fresh approval may dispatch. Once sent, a later Pause cannot unsend it.
+    scm.state.hold_state.store(false, Ordering::SeqCst);
+    scm.state.hold_merge.store(true, Ordering::SeqCst);
+    let mut sent = std::pin::pin!(human_approve(&deps, &gate, None));
+    tokio::select! {
+        _ = &mut sent => panic!("merge did not wait"),
+        permit = scm.started.acquire() => permit.unwrap().forget()
+    }
+    pause_all(&fix.store, scm.as_ref(), None).await.unwrap();
+    scm.release.add_permits(1);
+    assert_eq!(sent.await.unwrap().status, PrGateStatus::Merged);
+    assert_eq!(scm.ops(), ["merge"]);
+    assert!(fix.store.pause_state().unwrap().paused);
+}
+
+#[tokio::test]
+async fn r54_pause_and_observer_record_one_real_merge_without_regression() {
+    let fix = r54_git_fixture();
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&fix.good_head_sha);
+    let deps = arming_deps(&fix, scm.clone()).await;
+    let request = range_request(&fix, &fix.good_head_sha, "feat/pause-observed");
+    let gate = run_pr_gate(&deps, request).await.unwrap();
+    scm.release.add_permits(1);
+    let armed = human_approve(&deps, &gate, None).await.unwrap();
+    assert!(armed.auto_merge_armed);
+    // Drain both signals from the completed enable before using the same
+    // stand-in for a different barrier (the Pause's read of PR state).
+    scm.started.try_acquire().unwrap().forget();
+    scm.release.try_acquire().unwrap().forget();
+    // Pause is awaiting a remote read under the gate lock. Both polls see the
+    // external merge before the pre-merge disable answer comes back.
+    scm.state.hold_state.store(true, Ordering::SeqCst);
+    let mut pause = std::pin::pin!(pause_all(&fix.store, scm.as_ref(), None));
+    tokio::select! {
+        _ = &mut pause => panic!("pause did not wait"),
+        permit = scm.started.acquire() => permit.unwrap().forget()
+    }
+    scm.state.hold_state.store(false, Ordering::SeqCst);
+    scm.state.merged.store(true, Ordering::SeqCst);
+    scm.state.closed.store(true, Ordering::SeqCst);
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm.clone());
+    let mut first = std::pin::pin!(observer.poll_once());
+    let mut second = std::pin::pin!(observer.poll_once());
+    for poll in [&mut first, &mut second] {
+        tokio::select! {
+            biased;
+            _ = poll => panic!("observer skipped the gate lock"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(
+            fix.store.pr_gate(&gate.id).unwrap().status,
+            PrGateStatus::AutoMergeArmed
+        );
+    }
+    scm.release.add_permits(1);
+    pause.await.unwrap();
+    let (one, two) = tokio::join!(first, second);
+    assert_eq!(one.unwrap().len() + two.unwrap().len(), 1);
+    assert_eq!(
+        fix.store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::Merged
+    );
+    assert_eq!(fix.store.pr_gate_remote_intent(&gate.id).unwrap(), None);
+    assert!(fix.store.pause_state().unwrap().paused);
+}
+
+#[tokio::test]
+async fn r54_pause_interrupts_designated_comment_and_review_off_merge_preflight() {
+    for designated in [true, false] {
+        let fix = r54_git_fixture();
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&fix.good_head_sha);
+        *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let mut request = range_request(&fix, &fix.good_head_sha, "feat/pause-comment");
+        if designated {
+            request.scm_policy = ScmPolicy::DesignatedMerger;
+            request.merger_login = Some("reviewer".into());
+        } else {
+            request.review_mode = Some(ReviewMode::Off);
+        }
+        let gate = run_pr_gate(&deps, request).await.unwrap();
+        let comments_before = scm.state.comments.lock().unwrap().clone();
+        scm.state.hold_state.store(true, Ordering::SeqCst);
+        let mut approval = std::pin::pin!(human_approve(&deps, &gate, None));
+        tokio::select! {
+            _ = &mut approval => panic!("preflight did not wait"),
+            permit = scm.started.acquire() => permit.unwrap().forget()
+        }
+        pause_all(&fix.store, scm.as_ref(), None).await.unwrap();
+        scm.release.add_permits(1);
+        assert!(approval.await.is_err());
+        assert_eq!(fix.store.pr_gate(&gate.id).unwrap(), gate);
+        assert_eq!(*scm.state.comments.lock().unwrap(), comments_before);
+        assert!(scm.ops().is_empty());
     }
 }

@@ -263,16 +263,6 @@ impl ScmObserver {
             };
 
             let policy = self.policy_for(&gate.run_id);
-            let mut cursor = self
-                .store
-                .scm_cursor(&gate.repo_slug, pr_number)
-                .map_err(map_store_err)?
-                .unwrap_or_else(|| ScmCursor {
-                    repo_slug: gate.repo_slug.clone(),
-                    pr_number,
-                    ..Default::default()
-                });
-
             let pr_state = self
                 .scm
                 .get_pr_state(&gate.repo_slug, pr_number as u64)
@@ -314,6 +304,35 @@ impl ScmObserver {
                 .list_pr_checks_and_comments(&gate.repo_slug, pr_number as u64, &pr_state.head_sha)
                 .await
                 .map_err(map_scm_err)?;
+            // Keep SCM reads outside the lock. Re-read after them under the
+            // same gate lock as approval, Pause and revocation. A real merge
+            // of this head may settle even after a concurrent Pause, but a
+            // stale open/closed snapshot cannot regress a later settlement.
+            let guard = crate::pr_gate::auto_merge_locks().lock(&gate.id).await;
+            let current = self.store.pr_gate(&gate.id).map_err(map_store_err)?;
+            if current.repo_slug != gate.repo_slug
+                || current.pr_number != gate.pr_number
+                || current.head_sha != gate.head_sha
+                || matches!(
+                    current.status,
+                    PrGateStatus::Merged | PrGateStatus::Failed | PrGateStatus::Escalated
+                )
+                || (current.status != gate.status
+                    && !(pr_state.merged && current.status == PrGateStatus::Paused))
+            {
+                continue;
+            }
+            let gate = current;
+            let mut cursor = self
+                .store
+                .scm_cursor(&gate.repo_slug, pr_number)
+                .map_err(map_store_err)?
+                .unwrap_or_else(|| ScmCursor {
+                    repo_slug: gate.repo_slug.clone(),
+                    pr_number,
+                    ..Default::default()
+                });
+
             let (test_changes, recorded_for_sha, marker_cleared) =
                 self.record_check_runs(&gate, &pr_state, &details)?;
             // A cleared marker carries no transition (the row is gone), so the
@@ -353,8 +372,11 @@ impl ScmObserver {
                     )
                     .await;
                     let _ = if gate.auto_merge_armed {
-                        self.store
-                            .disarm_auto_merge(&gate.id, PrGateStatus::Escalated)
+                        self.store.disarm_auto_merge(
+                            &gate.id,
+                            &gate.head_sha,
+                            PrGateStatus::Escalated,
+                        )
                     } else {
                         self.store
                             .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)
@@ -425,7 +447,7 @@ impl ScmObserver {
                 }
                 let merged = self
                     .store
-                    .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+                    .transition_current_gate(&gate, PrGateStatus::Merged)
                     .map_err(map_store_err)?;
                 crate::pr_gate::close_settled_ticket(&self.store, &merged)?;
                 let designated_merger_matches = gate.scm_policy
@@ -489,6 +511,8 @@ impl ScmObserver {
             )
             .await;
             if gate.status == PrGateStatus::AwaitingChecks {
+                // Approval acquires the same lock and checks the phase again.
+                drop(guard);
                 if crate::pr_gate::auto_merge_checked_gate(
                     &self.store,
                     self.scm.as_ref(),
