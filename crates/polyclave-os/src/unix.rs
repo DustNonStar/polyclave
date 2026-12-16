@@ -129,31 +129,36 @@ fn kill_tree_with<FG, FK, FR>(
     }
 }
 
+// Only query a direct child owned by this handle. WNOWAIT keeps the leader's
+// PID pinned even after exit; ECHILD is *not* permission to signal a numeric PGID.
+fn exited_unreaped(pid: i32) -> io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // libc exposes the accessor on both Darwin and Linux (not a field on Linux).
+    Ok(unsafe { info.si_pid() } == pid)
+}
+
 fn wait_for_exit_without_reaping(pid: i32, timeout: Duration) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-            )
-        };
-        if rc == 0 {
-            if info.si_pid != 0 {
-                return Ok(());
-            }
-        } else {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::EINTR) => continue,
-                Some(libc::ECHILD) => return Ok(()),
-                _ => return Err(err),
-            }
+        match exited_unreaped(pid) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
@@ -162,23 +167,67 @@ fn wait_for_exit_without_reaping(pid: i32, timeout: Duration) -> io::Result<()> 
                 ),
             ));
         }
-        std::thread::park_timeout(Duration::from_millis(10));
+        std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
     }
 }
 
-fn wait_for_group_gone(pgid: i32) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn wait_for_group_gone(pgid: i32, deadline: Instant) -> io::Result<()> {
     loop {
-        if unsafe { libc::kill(-pgid, 0) } != 0
-            && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-        {
-            break;
+        // Read only after reaping. Reuse can cause a conservative failure but
+        // never a signal to another group. EPERM is not evidence of absence.
+        if unsafe { libc::kill(-pgid, 0) } != 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ESRCH) => return Ok(()),
+                Some(libc::EINTR) => {}
+                _ => return Err(err),
+            }
         }
-        if Instant::now() >= deadline {
-            break;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "process group still present",
+            ));
         }
-        std::thread::park_timeout(Duration::from_millis(10));
+        std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
     }
+}
+
+fn drain_owned_group(mut child: Child) -> io::Result<std::process::ExitStatus> {
+    let pgid = child.id() as i32;
+    let deadline = Instant::now() + KILL_WAIT_TIMEOUT;
+    let result = (|| {
+        if !exited_unreaped(pgid)? {
+            if signal_group(pgid, libc::SIGKILL).is_err() {
+                // Still try to stop and reap our own child, even on refusal.
+                let _ = child.kill();
+            }
+            wait_for_exit_without_reaping(
+                pgid,
+                deadline.saturating_duration_since(Instant::now()),
+            )?;
+        }
+        // Covers ordinary exit and helpers forked during cancellation. Darwin
+        // may refuse a zombie-only group; require kernel-confirmed absence below.
+        let _ = signal_group(pgid, libc::SIGKILL);
+        child
+            .try_wait()?
+            .ok_or_else(|| io::Error::other("missing child exit status"))
+    })();
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            // No more signalling. Retain a reaper for a delayed child exit
+            // without blocking the caller or declaring the workspace safe.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = child.wait();
+            });
+            return Err(error);
+        }
+    };
+    wait_for_group_gone(pgid, deadline)?;
+    Ok(status)
 }
 
 pub(crate) struct CommandTree(Option<Child>);
@@ -195,19 +244,30 @@ impl CommandTree {
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
-        let status = self.0.as_mut().expect("running command").try_wait()?;
-        if status.is_some() {
-            self.0 = None;
+        let pid = self.0.as_ref().expect("running command").id() as i32;
+        match exited_unreaped(pid) {
+            Ok(false) => Ok(None),
+            Ok(true) => self.drain().map(Some),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+            Err(error) => {
+                self.drain()?;
+                Err(error)
+            }
         }
-        Ok(status)
+    }
+
+    pub(crate) fn drain(&mut self) -> io::Result<std::process::ExitStatus> {
+        drain_owned_group(self.0.take().expect("running command"))
+            .map_err(|err| io::Error::other(format!("command stop unconfirmed: {err}")))
     }
 }
 
 impl Drop for CommandTree {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = signal_group(child.id() as i32, libc::SIGKILL);
-            let _ = child.wait();
+        if self.0.is_some() {
+            if let Err(err) = self.drain() {
+                report_stderr(&err.to_string());
+            }
         }
     }
 }
@@ -389,7 +449,7 @@ fn kill_and_wait_child_with<FG, FK, FR>(
                 }
             }
             reap_bounded(child, wait_timeout, &mut report);
-            wait_for_group_gone(pid);
+            let _ = wait_for_group_gone(pid, Instant::now() + Duration::from_secs(2));
             return;
         }
     }
@@ -1303,6 +1363,20 @@ mod idle_tests {
 #[cfg(test)]
 mod managed_child_tests {
     use super::*;
+
+    #[test]
+    fn a_reaped_leader_is_not_authority_to_signal_its_old_group() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            drain_owned_group(child).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
 
     fn pid_alive(pid: i32) -> bool {
         u32::try_from(pid)

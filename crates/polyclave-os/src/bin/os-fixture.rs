@@ -77,6 +77,16 @@ fn main() {
             }
             println!("leaf:{}", std::process::id());
             io::stdout().flush().unwrap();
+            // A broker regression must not leave an orphan behind on test failure.
+            if let Some(lifeline) = std::env::var_os("OS_FIXTURE_LIFELINE") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while std::path::Path::new(&lifeline).exists()
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                return;
+            }
             loop {
                 std::thread::park();
             }

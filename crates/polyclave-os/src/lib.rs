@@ -195,7 +195,11 @@ pub fn cancellable_output(
     let mut child =
         platform::CommandTree::spawn(&mut command, File::create(&stdout)?, File::create(&stderr)?)?;
     let status = loop {
-        check()?;
+        if let Err(error) = check() {
+            #[cfg(unix)]
+            child.drain()?;
+            return Err(error);
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
