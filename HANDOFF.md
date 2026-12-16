@@ -69,7 +69,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-16)
 
-- **Active:** none on main. m00-oneshot-sandbox merged (6cee7f5) and its Task 3 real check passed (below): mcode may now be a PR Gate reviewer and council seat. A separate Gemini integration of the 48 cloud/b1–b6 branches lives in `/Users/dust/Developer/polyclave-integration` (`integration/a-class-batch1-6`, base c4f001b); it does not compile yet and is not under review.
+- **Active:** none on main. m00-oneshot-sandbox merged (6cee7f5) and its Task 3 real check passed (below): mcode may now be a PR Gate reviewer and council seat. A separate Gemini integration of the 48 cloud/b1–b6 branches lives in a separate worktree `polyclave-integration` beside this checkout (`integration/a-class-batch1-6`, base c4f001b); it does not compile yet and is not under review.
 - **Next:** Windows CI fix on `lead/windows-ci` by the merge reviewer. main is red on windows-latest since 12-09 (Unix-only test code in `gate_and_vendor_tests.rs` and `cli_provider.rs`, an unused `MirrorManager` import, the mmx_text tests, `concurrent_mcp_leads_share_one_daemon`); macOS is green.
 - **Dispatch models (user, 2026-12-16):** Worker `agy` / `gemini-4-hydrogen-medium` / medium; review `claude` / `claude-sonnet-5-5` / medium, `review_only`. mcode/MiniMax stays supported but is no longer the default Worker.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user; dsh drops `reasoning_effort`, so max cannot be verified yet.
