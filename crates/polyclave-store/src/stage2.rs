@@ -1897,6 +1897,46 @@ impl Store {
         })
     }
 
+    /// Apply an unmerged PR readback only to the armed candidate and intent
+    /// observed before the network call. A late reply cannot reopen a merged
+    /// gate or acknowledge a newer disable as an enable.
+    pub fn settle_auto_merge_readback(
+        &self,
+        gate: &PrGateDto,
+        intent: Option<&str>,
+        enabled: bool,
+    ) -> Result<bool> {
+        let (gate, intent) = (gate.clone(), intent.map(str::to_owned));
+        self.write(move |db| {
+            let revoking = intent.as_deref() == Some("disable");
+            let status = if enabled {
+                if revoking || load_pause(db)?.paused {
+                    return Ok(false);
+                }
+                PrGateStatus::AutoMergeArmed
+            } else if revoking {
+                PrGateStatus::Paused
+            } else {
+                PrGateStatus::AwaitingHumanApproval
+            };
+            let changed = db.execute(
+                "UPDATE pr_gates SET auto_merge_armed=?1,remote_intent=NULL,status=?2,status_detail=NULL
+                 WHERE id=?3 AND auto_merge_armed=1 AND status='auto_merge_armed'
+                   AND remote_intent IS ?4 AND repo_slug=?5 AND pr_number=?6
+                   AND head_sha=?7 AND base_sha=?8 AND base_branch IS ?9
+                   AND approved_at IS ?10 AND updated_at=?11",
+                params![enabled, enum_value(status)?, gate.id, intent, gate.repo_slug,
+                        gate.pr_number, gate.head_sha, gate.base_sha, gate.base_branch,
+                        gate.approved_at, gate.updated_at],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            publish_pr_gate(db, &gate.id)?;
+            Ok(true)
+        })
+    }
+
     /// The remote auto-merge operation whose outcome is not confirmed yet.
     /// `Some("enable")` means GitHub may have armed the PR; `Some("disable")`
     /// means it was asked to disarm and the answer never arrived. Either way the

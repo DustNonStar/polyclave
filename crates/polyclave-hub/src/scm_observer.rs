@@ -267,11 +267,30 @@ impl ScmObserver {
                     ..Default::default()
                 });
 
+            let pending_disable = gate.auto_merge_armed
+                && self
+                    .store
+                    .pr_gate_remote_intent(&gate.id)
+                    .map_err(map_store_err)?
+                    .as_deref()
+                    == Some("disable");
             let pr_state = self
                 .scm
                 .get_pr_state(&gate.repo_slug, pr_number as u64)
                 .await
                 .map_err(map_scm_err)?;
+            // Resolve only an already-pending revocation from this ordinary
+            // observation. Don't poll again, retry a write or settle a merge.
+            if pending_disable
+                && !pr_state.merged
+                && !pr_state.auto_merge_enabled
+                && pr_state.number == u64::from(pr_number)
+                && !pr_state.node_id.trim().is_empty()
+            {
+                self.store
+                    .settle_auto_merge_readback(&gate, Some("disable"), false)
+                    .map_err(map_store_err)?;
+            }
 
             // Check runs are read even when the PR is already merged: a PR that
             // was merged before the first poll still has evidence for its final

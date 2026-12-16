@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tokio::net::TcpListener;
 
+mod reconciliation;
+
 #[tokio::test]
 async fn immediate_merge_rejects_designated_merger_without_touching_refs() {
     let fix = setup_git_and_store();
@@ -442,7 +444,10 @@ async fn spawn_fake_github(
                         "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
                         "head": { "sha": head },
-                        "auto_merge": null
+                        "auto_merge": if st.gh.enable_auto_merge_calls.lock().unwrap().len()
+                            > st.gh.disable_auto_merge_calls.lock().unwrap().len() {
+                            json!({"merge_method": "squash"})
+                        } else { Value::Null }
                     }))
                 },
             ),
@@ -496,7 +501,7 @@ async fn spawn_fake_github(
                             .unwrap_or("")
                             .to_owned();
                         st.gh.disable_auto_merge_calls.lock().unwrap().push(pr_id);
-                        Json(json!({"data": {"disablePullRequestAutoMerge": {"pullRequest": {"id": "PR_node_42"}}}}))
+                        Json(json!({"data": {"disablePullRequestAutoMerge": {"pullRequest": {"id": "PR_node_42", "merged": false, "autoMergeRequest": null}}}}))
                     } else {
                         Json(json!({"data": {}}))
                     }
