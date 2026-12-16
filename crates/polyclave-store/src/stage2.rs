@@ -76,6 +76,8 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "base_branch",
         "approved_at",
         "merged_sha",
+        "rejected_review_json",
+        "approval_history_json",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -237,15 +239,17 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            escalation_route_json TEXT,
            base_branch           TEXT,
            approved_at           TEXT,
-           merged_sha            TEXT);
+           merged_sha            TEXT,
+           rejected_review_json  TEXT,
+           approval_history_json TEXT);
          INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha)
+                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha
+                  base_branch,approved_at,merged_sha,rejected_review_json,approval_history_json
            FROM pr_gates_parked;
          DROP TABLE pr_gates_parked;
          CREATE INDEX IF NOT EXISTS pr_gates_armed ON pr_gates(auto_merge_armed) WHERE auto_merge_armed = 1;",
@@ -272,6 +276,31 @@ use polyclave_proto::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
+
+/// Only the authentication middleware identifies a client. The shared
+/// loopback credential identifies neither a particular person nor a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApprovalActor {
+    LocalClient,
+    Device(String),
+    HostAuto,
+    Internal,
+}
+
+impl ApprovalActor {
+    pub fn required_status(&self) -> PrGateStatus {
+        match self {
+            Self::HostAuto => PrGateStatus::AwaitingChecks,
+            _ => PrGateStatus::AwaitingHumanApproval,
+        }
+    }
+}
+
+enum ApprovalEffect {
+    Remote,
+    Publish,
+    Merge { sha: String, detail: String },
+}
 
 pub fn host_check_sandbox_available() -> bool {
     #[cfg(target_os = "macos")]
@@ -1647,9 +1676,42 @@ impl Store {
                 return Err(Error::ConflictError);
             }
             db.execute(
-                "UPDATE pr_gates SET head_sha=?2 WHERE id=?1",
+                "UPDATE pr_gates SET head_sha=?2,
+                     approved_at=CASE WHEN head_sha=?2 THEN approved_at END WHERE id=?1",
                 params![gate_id, head_sha],
             )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// Keep untrusted evidence local, outside approved/revise rows and SSE.
+    /// The same write pins it to the reviewing head and stops this gate.
+    pub fn reject_pr_review(
+        &self,
+        gate_id: &str,
+        expected_head: &str,
+        detail: &str,
+        evidence: Value,
+    ) -> Result<PrGateDto> {
+        let (gate_id, expected_head, detail) = (
+            gate_id.to_owned(),
+            expected_head.to_owned(),
+            detail.to_owned(),
+        );
+        self.write(move |db| {
+            let changed = db.execute(
+                "UPDATE pr_gates SET status='escalated',status_detail=?3,rejected_review_json=?4
+                 WHERE id=?1 AND head_sha=?2 AND status='reviewing' AND auto_merge_armed=0",
+                params![
+                    gate_id,
+                    expected_head,
+                    detail,
+                    serde_json::to_string(&evidence)?
+                ],
+            )?;
+            if changed == 0 {
+                return load_pr_gate(db, &gate_id);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }
@@ -1748,16 +1810,10 @@ impl Store {
         })
     }
 
-    /// A person approved exactly `expected_head_sha`.
-    ///
-    /// The comparison happens inside this write, so an approval for an older SHA
-    /// is refused rather than applied to the SHA the gate carries now.
+    /// Compatibility entry for trusted callers without an authenticated request.
+    /// It must never attest to an identified human.
     pub fn approve_pr_gate(&self, gate_id: &str, expected_head_sha: &str) -> Result<PrGateDto> {
-        self.approve_pr_gate_from(
-            gate_id,
-            expected_head_sha,
-            PrGateStatus::AwaitingHumanApproval,
-        )
+        self.approve_pr_gate_by(gate_id, expected_head_sha, ApprovalActor::Internal)
     }
 
     pub fn approve_pr_gate_from(
@@ -1766,29 +1822,32 @@ impl Store {
         expected_head_sha: &str,
         allowed_status: PrGateStatus,
     ) -> Result<PrGateDto> {
-        if !matches!(
-            allowed_status,
-            PrGateStatus::AwaitingHumanApproval | PrGateStatus::AwaitingChecks
-        ) {
-            return Err(Error::ConflictError);
-        }
-        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
-        self.write(move |db| {
-            let (status, armed, head) = gate_state(db, &gate_id)?;
-            if armed || head != expected || status != allowed_status {
-                return Err(Error::ConflictError);
-            }
-            let at = now(db)?;
-            db.execute(
-                "UPDATE pr_gates SET status='approved',status_detail=NULL,approved_at=COALESCE(approved_at,?2) WHERE id=?1",
-                params![gate_id, at],
-            )?;
-            publish_pr_gate(db, &gate_id)
-        })
+        let actor = match allowed_status {
+            PrGateStatus::AwaitingChecks => ApprovalActor::HostAuto,
+            PrGateStatus::AwaitingHumanApproval => ApprovalActor::Internal,
+            _ => return Err(Error::ConflictError),
+        };
+        self.approve_pr_gate_by(gate_id, expected_head_sha, actor)
     }
 
-    /// Records human approval and local fast-forward merge result on a `local_only`
-    /// job-branch gate. Idempotent when already `Merged` at the same `expected_head_sha`.
+    pub fn approve_pr_gate_by(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        actor: ApprovalActor,
+    ) -> Result<PrGateDto> {
+        self.record_gate_approval(gate_id, expected_head_sha, actor, ApprovalEffect::Remote)
+    }
+
+    pub fn record_local_result_published_by(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        actor: ApprovalActor,
+    ) -> Result<PrGateDto> {
+        self.record_gate_approval(gate_id, expected_head_sha, actor, ApprovalEffect::Publish)
+    }
+
     pub fn record_local_job_branch_merged(
         &self,
         gate_id: &str,
@@ -1796,35 +1855,126 @@ impl Store {
         merged_sha: &str,
         detail: &str,
     ) -> Result<PrGateDto> {
+        self.record_local_job_branch_merged_by(
+            gate_id,
+            expected_head_sha,
+            merged_sha,
+            detail,
+            ApprovalActor::Internal,
+        )
+    }
+
+    pub fn record_local_job_branch_merged_by(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        merged_sha: &str,
+        detail: &str,
+        actor: ApprovalActor,
+    ) -> Result<PrGateDto> {
         ensure(
             !expected_head_sha.is_empty() && !merged_sha.is_empty(),
             "expected head and merged sha are required",
         )?;
-        let (gate_id, expected, merged_sha, detail) = (
-            gate_id.to_owned(),
-            expected_head_sha.to_owned(),
-            merged_sha.to_owned(),
-            detail.to_owned(),
-        );
+        self.record_gate_approval(
+            gate_id,
+            expected_head_sha,
+            actor,
+            ApprovalEffect::Merge {
+                sha: merged_sha.to_owned(),
+                detail: detail.to_owned(),
+            },
+        )
+    }
+
+    /// Never infer approval from a status alone. Write the exact transition,
+    /// persistent receipt and bounded public event in one writer transaction.
+    fn record_gate_approval(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        actor: ApprovalActor,
+        effect: ApprovalEffect,
+    ) -> Result<PrGateDto> {
+        use polyclave_proto::{PrGateKind, ScmPolicy};
+        let (id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
         self.write(move |db| {
-            let (status, armed, head) = gate_state(db, &gate_id)?;
-            if status == PrGateStatus::Merged && head == expected {
-                return load_pr_gate(db, &gate_id);
-            }
-            if armed || head != expected || status != PrGateStatus::AwaitingHumanApproval {
+            let gate = load_pr_gate(db, &id)?;
+            if gate.head_sha != expected || gate.auto_merge_armed {
                 return Err(Error::ConflictError);
             }
+            let local = gate.scm_policy == Some(ScmPolicy::LocalOnly);
+            let auto = actor == ApprovalActor::HostAuto;
+            if local && (auto || gate.pr_number.is_some()) {
+                return Err(Error::ConflictError);
+            }
+            let (status, action, detail, merged_sha) = match effect {
+                ApprovalEffect::Remote if !local && gate.kind == PrGateKind::PerRun => {
+                    if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+                        if auto {
+                            return Err(Error::ConflictError);
+                        }
+                        (PrGateStatus::AwaitingMerger, "await_merger", None, None)
+                    } else {
+                        (PrGateStatus::Approved, "approve", None, None)
+                    }
+                }
+                ApprovalEffect::Publish if local && gate.kind == PrGateKind::PerRun => (
+                    PrGateStatus::Merged,
+                    "result_published",
+                    Some(format!("Published polyclave/{} at {expected}; not integrated", gate.run_id)),
+                    None,
+                ),
+                ApprovalEffect::Merge { sha, detail }
+                    if local && gate.kind == PrGateKind::JobBranch && sha == expected =>
+                {
+                    (PrGateStatus::Merged, "local_merge", Some(detail), Some(sha))
+                }
+                _ => return Err(Error::ConflictError),
+            };
+            if local && gate.status == PrGateStatus::Merged {
+                return Ok(gate);
+            }
+            if gate.status != actor.required_status() || gate.merged_sha.is_some() {
+                return Err(Error::ConflictError);
+            }
+            let (principal, source, client_kind) = match actor {
+                ApprovalActor::HostAuto => ("host:auto".to_owned(), "merge_policy", None),
+                ApprovalActor::LocalClient => ("local_client".to_owned(), "local_auth", None),
+                ApprovalActor::Internal => ("internal".to_owned(), "internal", None),
+                ApprovalActor::Device(device) => {
+                    let kind = db.query_row("SELECT client_kind FROM paired_devices WHERE id=?1",
+                        [&device], |r| r.get::<_, String>(0))?;
+                    (format!("device:{device}"), "paired_device", Some(kind))
+                }
+            };
+            // Older per-run gates carry the target only on the originating Run.
+            let target = match gate.base_branch {
+                Some(branch) => Some(branch),
+                None => db.query_row("SELECT base_branch FROM runs WHERE id=?1", [&gate.run_id], |r| r.get(0))?,
+            };
             let at = now(db)?;
-            db.execute(
-                "UPDATE pr_gates
-                 SET status='merged',
-                     status_detail=?2,
-                     approved_at=COALESCE(approved_at, ?3),
-                     merged_sha=?4
-                 WHERE id=?1",
-                params![gate_id, detail, at, merged_sha],
+            let receipt = serde_json::json!({
+                "kind": "approval", "actor": principal, "source": source, "client_kind": client_kind,
+                "gate_id": id, "gate_kind": gate.kind, "run_id": gate.run_id,
+                "repo_slug": gate.repo_slug, "branch": gate.branch, "pr_number": gate.pr_number,
+                "base_branch": target, "base_sha": gate.base_sha, "head_sha": expected,
+                "scm_policy": gate.scm_policy, "review_mode": gate.review_mode,
+                "from_status": gate.status, "status": status, "action": action, "approved_at": at,
+            });
+            let changed = db.execute(
+                "UPDATE pr_gates SET status=?2, status_detail=?3, approved_at=?4,
+                     merged_sha=?5, approval_history_json=json_insert(
+                         COALESCE(approval_history_json,'[]'),'$[#]',json(?6))
+                 WHERE id=?1 AND (approval_history_json IS NULL OR json_type(approval_history_json)='array')
+                   AND (?7=0 OR remote_intent IS NULL)",
+                params![id, enum_value(status)?, detail, at, merged_sha, serde_json::to_string(&receipt)?, local],
             )?;
-            publish_pr_gate(db, &gate_id)
+            if changed != 1 {
+                return Err(Error::ConflictError);
+            }
+            Store::append_change(db, ChangeTopic::PrGate, &id, &receipt)?;
+            publish_pr_gate(db, &id)
         })
     }
 

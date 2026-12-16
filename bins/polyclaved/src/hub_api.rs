@@ -39,7 +39,7 @@ use polyclave_proto::{
     MemoryKind, PauseStateDto, PrGateDto, ReasoningEffort, ReviewMode, ReviewVerdict,
     RolePresetDto, TurnMode, Vendor,
 };
-use polyclave_store::{now, Curator, HubCompletion, HubTurn, MemoryFilter, Store};
+use polyclave_store::{now, ApprovalActor, Curator, HubCompletion, HubTurn, MemoryFilter, Store};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -959,7 +959,10 @@ async fn execute_review_chunk(
     provider: &dyn HubModelProvider,
     req: ReviewWorktreeRequest,
 ) -> HubResult<ReviewOutcome> {
-    execute_review_chunk_with_mandate(provider, req, None).await
+    // Match the gate's post-verdict section enforcement for this single chunk.
+    execute_review_chunk_with_mandate(provider, req, None)
+        .await
+        .and_then(polyclave_hub::pr_gate::check_review_chunk)
 }
 
 async fn execute_review_chunk_with_mandate(
@@ -1000,13 +1003,16 @@ async fn execute_review_chunk_with_mandate(
             last_err = Error::Protocol;
             continue;
         };
+        // Reject a contradictory report even if coverage is also incomplete:
+        // a coverage retry must not replace the original verdict evidence.
+        polyclave_hub::pr_gate::check_review_verdict(&outcome, Some(&reply.text))?;
         if let Some(files) = value.get("files").and_then(Value::as_array) {
             let actual: Option<std::collections::HashSet<_>> = files
                 .iter()
                 .map(|f| f.as_str().map(review_file_path))
                 .collect();
             if actual.as_ref() == Some(&expected) {
-                return Ok(polyclave_hub::pr_gate::enforce_review_sections(outcome));
+                return Ok(outcome);
             }
         }
         last_err = Error::ReviewCoverage;
@@ -1928,13 +1934,30 @@ impl Hub {
         })
     }
 
-    /// Records a person's approval of exactly `expected_sha` and only then arms
-    /// auto-merge for that same SHA, or merges locally for `local_only` gates.
+    #[cfg(test)]
     pub async fn approve_pr_gate(
         &self,
         gate_id: &str,
         expected_sha: &str,
         hub_session_id: Option<String>,
+    ) -> HubResult<polyclave_proto::PrGateDto> {
+        self.approve_pr_gate_by(
+            gate_id,
+            expected_sha,
+            hub_session_id,
+            ApprovalActor::Internal,
+        )
+        .await
+    }
+
+    /// The principal comes from authentication, never from a model-supplied
+    /// session ID (which is only the notification destination).
+    async fn approve_pr_gate_by(
+        &self,
+        gate_id: &str,
+        expected_sha: &str,
+        hub_session_id: Option<String>,
+        actor: ApprovalActor,
     ) -> HubResult<polyclave_proto::PrGateDto> {
         let gate = self.store.pr_gate(gate_id).map_err(|err| match err {
             polyclave_store::Error::NotFound => Error::Policy,
@@ -1962,18 +1985,19 @@ impl Hub {
         }
         if local {
             return self
-                .approve_local_pr_gate(gate_id, expected_sha, hub_session_id)
+                .approve_local_pr_gate(gate_id, expected_sha, hub_session_id, actor)
                 .await;
         }
         let deps = self.pr_gate_deps(local).map_err(|err| match err {
             Error::Credential => Error::Credential,
             _ => Error::Store,
         })?;
-        polyclave_hub::pr_gate::approve_pr_gate(
+        polyclave_hub::pr_gate::approve_pr_gate_by(
             &deps,
             gate_id,
             expected_sha,
             hub_session_id.as_deref(),
+            actor,
         )
         .await
     }
@@ -1986,6 +2010,7 @@ impl Hub {
         gate_id: &str,
         expected_sha: &str,
         hub_session_id: Option<String>,
+        actor: ApprovalActor,
     ) -> HubResult<polyclave_proto::PrGateDto> {
         use polyclave_proto::{PrGateKind, PrGateStatus, ReviewMode, ReviewVerdict};
         let _guard = polyclave_hub::pr_gate::auto_merge_locks()
@@ -2025,7 +2050,7 @@ impl Hub {
                 .await?;
                 let merged = self
                     .store
-                    .set_pr_gate_status(gate_id, PrGateStatus::Merged)
+                    .record_local_result_published_by(gate_id, expected_sha, actor)
                     .map_err(|_| Error::Store)?;
                 polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
                 if let Some(hub) = hub_session_id.as_deref() {
@@ -2196,7 +2221,13 @@ impl Hub {
                 };
                 let merged = self
                     .store
-                    .record_local_job_branch_merged(gate_id, expected_sha, &gate.head_sha, &detail)
+                    .record_local_job_branch_merged_by(
+                        gate_id,
+                        expected_sha,
+                        &gate.head_sha,
+                        &detail,
+                        actor,
+                    )
                     .map_err(|err| match err {
                         polyclave_store::Error::ConflictError => Error::Policy,
                         _ => Error::Store,
@@ -4379,6 +4410,47 @@ mod stage2_host_executors_tests {
     }
 
     #[tokio::test]
+    async fn conflicting_review_reply_is_not_an_implicit_revise_or_an_extra_model_call() {
+        for (verdict, comments) in [
+            ("approve", "private fixture\nVERDICT: REQUEST CHANGES"),
+            ("approve", "private fixture\n> VERDICT: APPROVE"),
+            (
+                "approve",
+                "private fixture\nVERDICT: APPROVE\nVERDICT: APPROVE",
+            ),
+            ("revise", "private fixture\nVERDICT: APPROVE WITH NITS"),
+        ] {
+            let provider = ReplySequence(std::sync::Mutex::new(vec![
+                json!({"verdict": verdict, "comments": comments, "files":["src/a", "src/b"]})
+                    .to_string(),
+            ]));
+            let error = execute_review_chunk(&provider, chunk_request())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidReview(_)));
+            assert!(!format!("{error:?}").contains("private fixture"));
+            assert!(provider.0.lock().unwrap().is_empty());
+        }
+        let incomplete = ReplySequence(std::sync::Mutex::new(vec![
+            json!({"verdict":"approve","comments":"VERDICT: REQUEST CHANGES","files":[]})
+                .to_string(),
+        ]));
+        assert!(matches!(
+            execute_review_chunk(&incomplete, chunk_request()).await,
+            Err(Error::InvalidReview(_))
+        ));
+        for verdict in ["revise", "request_changes"] {
+            let provider = ReplySequence(std::sync::Mutex::new(vec![
+                json!({"verdict": verdict, "comments": "Fix this.\nVERDICT: REQUEST CHANGES", "files":["src/a", "src/b"]}).to_string(),
+            ]));
+            let outcome = execute_review_chunk(&provider, chunk_request())
+                .await
+                .unwrap();
+            assert_eq!(outcome.verdict, ReviewVerdict::Revise);
+        }
+    }
+
+    #[tokio::test]
     async fn execute_review_chunk_rejects_approval_missing_callers_section() {
         let incomplete = "## Safety constraints\nok\n\n## Frequency claims\nok\n\nVERDICT: APPROVE";
         let provider = ReplySequence(std::sync::Mutex::new(vec![
@@ -4573,7 +4645,8 @@ mod stage2_host_executors_tests {
     async fn reviewer_rejects_two_incomplete_replies() {
         let provider = ReplySequence(std::sync::Mutex::new(vec![
             "not json".into(),
-            r#"{"verdict":"approve","comments":"ok","files":["src/a"]}"#.into(),
+            json!({"verdict":"approve","comments":COMPLETE_REVIEW_COMMENTS,"files":["src/a"]})
+                .to_string(),
         ]));
         assert!(matches!(
             execute_review_chunk(&provider, chunk_request()).await,

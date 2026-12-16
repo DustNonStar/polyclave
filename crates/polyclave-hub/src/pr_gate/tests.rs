@@ -751,7 +751,11 @@ impl ReviewerExecutor for MockReviewer {
             let verdict = self.verdicts.lock().unwrap().remove(0);
             Ok(ReviewOutcome {
                 verdict,
-                comments: COMPLETE_REVIEW_REPORT.to_owned(),
+                comments: match verdict {
+                    ReviewVerdict::Approve => COMPLETE_REVIEW_REPORT.to_owned(),
+                    ReviewVerdict::Revise => COMPLETE_REVIEW_REPORT
+                        .replace("VERDICT: APPROVE", "VERDICT: REQUEST CHANGES"),
+                },
             })
         })
     }
@@ -5052,7 +5056,11 @@ impl ReviewerExecutor for RevisionSeatReviewer {
                 } else {
                     ReviewVerdict::Approve
                 },
-                comments: "fix this".into(),
+                comments: if seat == 0 {
+                    "fix this\nVERDICT: REQUEST CHANGES".into()
+                } else {
+                    COMPLETE_REVIEW_REPORT.to_owned()
+                },
             })
         })
     }
@@ -5111,7 +5119,7 @@ impl ReviewerExecutor for EscalationReviewer {
         Box::pin(async move {
             Ok(ReviewOutcome {
                 verdict: ReviewVerdict::Revise,
-                comments: format!("round {n}"),
+                comments: format!("round {n}\nVERDICT: REQUEST CHANGES"),
             })
         })
     }
@@ -5246,7 +5254,7 @@ impl ReviewerExecutor for AlwaysReviseReviewer {
         Box::pin(async {
             Ok(ReviewOutcome {
                 verdict: ReviewVerdict::Revise,
-                comments: "needs another round".into(),
+                comments: "needs another round\nVERDICT: REQUEST CHANGES".into(),
             })
         })
     }
@@ -9361,4 +9369,124 @@ fn sweep_stale_check_scratch_dirs_removes_only_old_matching_dirs_and_never_follo
     );
     assert!(file_entry.is_file());
     assert!(other_dir.is_dir());
+}
+
+struct ReportReviewer(ReviewOutcome);
+
+impl ReviewerExecutor for ReportReviewer {
+    fn check_available(&self, _: &ReviewerSpec) -> Result<()> {
+        Ok(())
+    }
+    fn run_review<'a>(&'a self, _: ReviewWorktreeRequest) -> BoxFuture<'a, Result<ReviewOutcome>> {
+        Box::pin(async { Ok(self.0.clone()) })
+    }
+}
+
+#[tokio::test]
+async fn conflicting_review_verdict_never_publishes_or_dispatches_or_becomes_a_review() {
+    let fix = setup_git_and_store();
+    let (url, gh, _, server) = spawn_fake_github(fix.store.clone()).await;
+    let scm = Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(
+                SecretToken::new("bot-tok"),
+                Some(SecretToken::new("rev-tok")),
+            )
+            .with_base_urls(&url, format!("{url}/graphql")),
+        )
+        .unwrap(),
+    );
+    let revise = Arc::new(UnverifiedRevise {
+        revisions: AtomicUsize::new(0),
+    });
+    let report = COMPLETE_REVIEW_REPORT.replace("VERDICT: APPROVE", "VERDICT: REQUEST CHANGES");
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm,
+        reviewer: Arc::new(ReportReviewer(ReviewOutcome {
+            verdict: ReviewVerdict::Approve,
+            comments: report.clone(),
+        })),
+        worker_revise: Some(revise.clone()),
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: None,
+    };
+    let mut req = range_request(&fix, &fix.good_head_sha, "feat/conflict");
+    req.hub_session_id = Some("hub".into());
+    let gate = run_pr_gate(&deps, req).await.unwrap();
+    server.abort();
+    assert_eq!(gate.status, PrGateStatus::Escalated);
+    assert!(gate.status_detail.as_deref().unwrap().contains("disagrees"));
+    assert!(gate.reviews.is_empty());
+    assert_eq!(gate.revise_rounds, 0);
+    assert_eq!(revise.revisions.load(Ordering::SeqCst), 0);
+    assert!(gh.submitted_reviews.lock().unwrap().is_empty());
+    assert!(!serde_json::to_string(&gate)
+        .unwrap()
+        .contains("REQUEST CHANGES"));
+    let reopened = Store::open(fix._dir.path().join("ledger")).unwrap();
+    let saved = reopened
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT rejected_review_json FROM pr_gates WHERE id=?1",
+                [&gate.id],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["head_sha"], gate.head_sha);
+    assert_eq!(saved["reply"]["comments"], report);
+    assert_eq!(saved["reply"]["verdict"], "approve");
+}
+
+#[tokio::test]
+async fn job_gate_rejects_duplicate_formal_verdicts_before_host_checks() {
+    let fix = setup_job_branch_scratch("lead/duplicate");
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(ReportReviewer(ReviewOutcome {
+            verdict: ReviewVerdict::Approve,
+            comments: format!("{COMPLETE_REVIEW_REPORT}\nVERDICT: APPROVE"),
+        })),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(Vec::new()),
+        }),
+        check_runner: None,
+    };
+    let req = job_branch_request(&fix, "lead/duplicate", &fix.c2_sha, ScmPolicy::LocalOnly);
+    let gate = run_pr_gate(&deps, req).await.unwrap();
+    assert_eq!(gate.status, PrGateStatus::Escalated);
+    assert!(gate.status_detail.as_deref().unwrap().contains("multiple"));
+    assert!(gate.reviews.is_empty() && gate.host_checks.is_empty());
+    assert_eq!(gate.revise_rounds, 0);
+}
+
+#[test]
+fn formal_verdict_only_counts_one_unquoted_trailing_line() {
+    let examples = "> VERDICT: REQUEST CHANGES\n```md\nVERDICT: REQUEST CHANGES\n```\n~~~text\nVERDICT: APPROVE\n~~~\n    VERDICT: APPROVE\nA non-blocking suggestion: consider this.";
+    assert_eq!(
+        report_verdict(&format!("{examples}\nVERDICT: APPROVE WITH NITS\n")),
+        Ok(ReviewVerdict::Approve)
+    );
+    assert_eq!(
+        report_verdict(&format!("{examples}\nVERDICT: REQUEST CHANGES")),
+        Ok(ReviewVerdict::Revise)
+    );
+    for invalid in [
+        examples,
+        "VERDICT: APPROVE\nnot the final line",
+        "VERDICT: APPROVE\nVERDICT: REQUEST CHANGES",
+        "VERDICT: APPROVE OR NOT",
+        "```\nVERDICT: APPROVE",
+        "> VERDICT: APPROVE",
+        "    VERDICT: APPROVE",
+        "\tVERDICT: APPROVE",
+    ] {
+        assert!(report_verdict(invalid).is_err(), "{invalid}");
+    }
 }

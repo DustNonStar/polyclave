@@ -16,8 +16,8 @@ use polyclave_proto::{
     ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
 };
 use polyclave_store::{
-    host_check_sandbox_available as store_host_check_sandbox_available, NewJobBranchPrGate,
-    NewPrGate, NewPrGateCheck, NewPrReview, Store,
+    host_check_sandbox_available as store_host_check_sandbox_available, ApprovalActor,
+    NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, Store,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -157,6 +157,83 @@ fn is_verdict_line(line: &str) -> bool {
     })
 }
 
+/// A failed verdict is evidence, not an approving review or a request for code
+/// changes. Never print the provider reply or include it in the public notice.
+pub struct RejectedReview {
+    reason: &'static str,
+    reply: serde_json::Value,
+}
+
+impl std::fmt::Debug for RejectedReview {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str(self.reason)
+    }
+}
+
+fn report_verdict(report: &str) -> std::result::Result<ReviewVerdict, &'static str> {
+    let mut fence = None;
+    let mut verdict = None;
+    let mut last = false;
+    for line in report.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        last = false;
+        if line.starts_with("    ")
+            || line.trim_start_matches(' ').starts_with('\t')
+            || !step_markdown_fence(&mut fence, line)
+        {
+            continue;
+        }
+        let Some((label, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        // Only a top-level label counts. Quoted examples, inline code, list
+        // items and ordinary sentences discussing the verdict are not labels.
+        if !label.trim_end().eq_ignore_ascii_case("VERDICT") {
+            continue;
+        }
+        if verdict.is_some() {
+            return Err("multiple formal VERDICT lines");
+        }
+        let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        verdict = Some(match normalized.to_ascii_uppercase().as_str() {
+            "APPROVE" | "APPROVE WITH NITS" => ReviewVerdict::Approve,
+            "REQUEST CHANGES" => ReviewVerdict::Revise,
+            _ => return Err("unrecognized formal VERDICT"),
+        });
+        last = true;
+    }
+    match verdict {
+        None => Err("missing final VERDICT line"),
+        Some(_) if !last => Err("VERDICT must be the final line"),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Check each seat and chunk before the host can rewrite a missing-section
+/// approval to a revision or combine several valid, independent parts.
+pub fn check_review_verdict(outcome: &ReviewOutcome, raw: Option<&str>) -> Result<()> {
+    let reason = match report_verdict(&outcome.comments) {
+        Ok(verdict) if verdict == outcome.verdict => return Ok(()),
+        Ok(_) => "structured verdict disagrees with the final VERDICT line",
+        Err(reason) => reason,
+    };
+    let reply = match raw {
+        Some(text) => serde_json::Value::String(text.to_owned()),
+        None => serde_json::json!({"verdict": outcome.verdict, "comments": outcome.comments}),
+    };
+    Err(Error::InvalidReview(Box::new(RejectedReview {
+        reason,
+        reply,
+    })))
+}
+
+pub fn check_review_chunk(outcome: ReviewOutcome) -> Result<ReviewOutcome> {
+    check_review_verdict(&outcome, None)?;
+    Ok(enforce_review_sections(outcome))
+}
+
 /// Returns the required markdown headings missing from a review report.
 ///
 /// Headings are matched after stripping leading `#`s, surrounding whitespace,
@@ -246,6 +323,7 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
         Error::ReviewMandateUnreadable | Error::ReviewMandateMissing | Error::StaleCandidate => {
             error.to_string()
         }
+        Error::InvalidReview(_) => "review verdict could not be verified".into(),
         Error::ReviewCoverage => "review coverage could not be verified".into(),
         Error::ReviewerVendor(_) => {
             "reviewer model vendor must differ from the author model vendor".into()
@@ -2763,6 +2841,37 @@ where
     last_match
 }
 
+fn reject_review(
+    deps: &PrGateDeps,
+    gate: &PrGateDto,
+    hub: Option<&str>,
+    spec: &ReviewerSpec,
+    index: usize,
+    rejection: RejectedReview,
+) -> Result<PrGateDto> {
+    let detail = format!(
+        "Reviewer report rejected (chunk {index}): {}",
+        rejection.reason
+    );
+    let evidence = serde_json::json!({
+        "head_sha": gate.head_sha, "vendor": spec.vendor, "model": spec.model,
+        "chunk": index, "reply": rejection.reply,
+    });
+    let escalated = deps
+        .store
+        .reject_pr_review(&gate.id, &gate.head_sha, &detail, evidence)
+        .map_err(map_store_err)?;
+    if escalated.status == PrGateStatus::Escalated {
+        enqueue_hub_notice(
+            &deps.store,
+            hub,
+            &format!("pr_gate:{}:review_verdict", gate.id),
+            &format!("PR gate {} escalated: {detail}", gate.id),
+        );
+    }
+    Ok(escalated)
+}
+
 fn escalate(
     deps: &PrGateDeps,
     gate_id: &str,
@@ -3628,7 +3737,8 @@ async fn execute_per_run_pr_gate(
                                     model: spec_clone.model.clone(),
                                     work_list: work_list.clone(),
                                 })
-                                .await;
+                                .await
+                                .and_then(check_review_chunk);
                             match result {
                                 Ok(outcome) => outcomes.push((chunk.index, chunk.files, outcome)),
                                 Err(e) => return Ok(Err((chunk.index, e))),
@@ -3639,8 +3749,18 @@ async fn execute_per_run_pr_gate(
                 )
                 .await
                 .map_err(map_git_err)?;
-                let mut outcome = enforce_review_sections(match outcome {
+                let mut outcome = match outcome {
                     Ok(outcome) => outcome,
+                    Err((index, Error::InvalidReview(rejection))) => {
+                        return reject_review(
+                            deps,
+                            &gate,
+                            req.hub_session_id.as_deref(),
+                            spec,
+                            index,
+                            *rejection,
+                        )
+                    }
                     Err((index, Error::ReviewCoverage)) => {
                         return escalate(
                             deps,
@@ -3668,7 +3788,7 @@ async fn execute_per_run_pr_gate(
                         )
                     }
                     Err((_, error)) => return Err(error),
-                });
+                };
 
                 if round == 0 && rounds == 2 {
                     first_round.push(outcome);
@@ -4695,7 +4815,8 @@ async fn execute_job_branch_gate(
                                             model: spec_clone.model.clone(),
                                             work_list: work_list.clone(),
                                         })
-                                        .await;
+                                        .await
+                                        .and_then(check_review_chunk);
                                     match result {
                                         Ok(outcome) => {
                                             outcomes.push((chunk.index, chunk.files, outcome))
@@ -4709,8 +4830,18 @@ async fn execute_job_branch_gate(
                         )
                         .await
                         .map_err(map_git_err)?;
-                        let mut outcome = enforce_review_sections(match outcome {
+                        let mut outcome = match outcome {
                             Ok(outcome) => outcome,
+                            Err((index, Error::InvalidReview(rejection))) => {
+                                return reject_review(
+                                    deps,
+                                    &gate,
+                                    notice_hub.as_deref(),
+                                    spec,
+                                    index,
+                                    *rejection,
+                                )
+                            }
                             Err((index, Error::ReviewCoverage)) => {
                                 return escalate_job_branch_with_detail(
                                     deps,
@@ -4738,7 +4869,7 @@ async fn execute_job_branch_gate(
                                 );
                             }
                             Err((_, error)) => return Err(error),
-                        });
+                        };
 
                         if round == 0 && rounds == 2 {
                             first_round.push(outcome);
@@ -5431,7 +5562,7 @@ pub(crate) async fn auto_merge_checked_gate(
         scm,
         &gate.id,
         &gate.head_sha,
-        (PrGateStatus::AwaitingChecks, "host:auto"),
+        ApprovalActor::HostAuto,
         hub.as_deref(),
     )
     .await
@@ -5488,24 +5619,40 @@ async fn request_designated_review(
     Ok(())
 }
 
-/// Arms and enables auto-merge for a gate a person approved.
-///
-/// `expected_head_sha` is the SHA the person saw: the approval is recorded only if
-/// the gate still carries it and the remote branch is still there, and the same
-/// SHA is what GitHub is asked to arm. Called by the approval endpoint, never by
-/// `run_pr_gate`.
+/// Compatibility path for callers without an authenticated request.
 pub async fn approve_pr_gate(
     deps: &PrGateDeps,
     gate_id: &str,
     expected_head_sha: &str,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
+    approve_pr_gate_by(
+        deps,
+        gate_id,
+        expected_head_sha,
+        hub_session_id,
+        ApprovalActor::Internal,
+    )
+    .await
+}
+
+/// Explicit approval is separate from the host policy's automatic path.
+pub async fn approve_pr_gate_by(
+    deps: &PrGateDeps,
+    gate_id: &str,
+    expected_head_sha: &str,
+    hub_session_id: Option<&str>,
+    actor: ApprovalActor,
+) -> Result<PrGateDto> {
+    if actor == ApprovalActor::HostAuto {
+        return Err(Error::Policy);
+    }
     merge_or_arm_approved_gate(
         &deps.store,
         deps.scm.as_ref(),
         gate_id,
         expected_head_sha,
-        (PrGateStatus::AwaitingHumanApproval, "user"),
+        actor,
         hub_session_id,
     )
     .await
@@ -5617,16 +5764,11 @@ pub(crate) async fn merge_or_arm_approved_gate(
     scm: &dyn ScmClient,
     gate_id: &str,
     expected_head_sha: &str,
-    approval: (PrGateStatus, &str),
+    actor: ApprovalActor,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
-    let (allowed_status, actor) = approval;
-    if !matches!(
-        (allowed_status, actor),
-        (PrGateStatus::AwaitingChecks, "host:auto") | (PrGateStatus::AwaitingHumanApproval, "user")
-    ) {
-        return Err(Error::Policy);
-    }
+    let allowed_status = actor.required_status();
+    let automatic = actor == ApprovalActor::HostAuto;
     let deps = MergeDeps { store, scm };
     let waiting = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
     if waiting.kind == PrGateKind::JobBranch {
@@ -5653,7 +5795,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
     let guard = auto_merge_locks().lock(gate_id).await;
     deps.store.ensure_writable().map_err(map_store_err)?;
     let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
-    if actor == "host:auto" {
+    if automatic {
         let reviews: Vec<_> = waiting_gate
             .reviews
             .iter()
@@ -5713,7 +5855,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
         }
         let gate = deps
             .store
-            .set_pr_gate_status(gate_id, PrGateStatus::AwaitingMerger)
+            .approve_pr_gate_by(gate_id, expected_head_sha, actor)
             .map_err(map_store_err)?;
         enqueue_hub_notice(
             deps.store,
@@ -5780,7 +5922,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
         recheck_after_query(&deps, &waiting_gate, &pr_state, hub_session_id).await?;
         let gate = deps
             .store
-            .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
+            .approve_pr_gate_by(gate_id, expected_head_sha, actor)
             .map_err(map_store_err)?;
         if deps
             .store
@@ -5816,7 +5958,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
     // Atomic against the ledger: the gate must still be waiting for this SHA.
     let gate = deps
         .store
-        .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
+        .approve_pr_gate_by(gate_id, expected_head_sha, actor)
         .map_err(map_store_err)?;
     if deps
         .store
@@ -5828,18 +5970,6 @@ pub(crate) async fn merge_or_arm_approved_gate(
             .set_pr_gate_status(gate_id, allowed_status)
             .map_err(map_store_err)?;
         return Err(Error::Policy);
-    }
-    if allowed_status == PrGateStatus::AwaitingChecks {
-        let audit_gate = gate_id.to_owned();
-        let audit_sha = expected_head_sha.to_owned();
-        let audit_actor = actor.to_owned();
-        if let Err(error) = deps.store.write(move |db| {
-            Store::append_change(db, polyclave_proto::ChangeTopic::PrGate, &audit_gate,
-                &serde_json::json!({"kind": "approval", "actor": audit_actor, "head_sha": audit_sha}))
-        }) {
-            let _ = deps.store.set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
-            return Err(map_store_err(error));
-        }
     }
     if merge_state.as_deref() == Some("UNSTABLE") && warnings.is_empty() {
         deps.store
@@ -5867,7 +5997,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
             merge_state.as_deref(),
         )
         .await;
-        if actor == "host:auto" {
+        if automatic {
             let waiting = deps
                 .store
                 .await_human_approval_with_detail(&gate.id, expected_head_sha, Some(&detail))

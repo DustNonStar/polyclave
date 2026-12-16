@@ -56,6 +56,8 @@ pub enum Error {
     ReviewMandateMissing,
     #[error("The candidate changed; reload the PR gate and review the latest candidate before approving")]
     StaleCandidate,
+    #[error("review verdict could not be verified")]
+    InvalidReview(Box<pr_gate::RejectedReview>),
     #[error("review coverage could not be verified")]
     ReviewCoverage,
     #[error("{0}")]

@@ -3609,3 +3609,123 @@ fn pre_mcode_council_proposals_and_pr_reviews_migrate_keeping_rows_and_allowing_
         .unwrap();
     assert_eq!(count, (2, 2));
 }
+
+#[test]
+fn gate_approval_and_audit_failure_are_atomic() {
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER fail_approval BEFORE INSERT ON change_log
+            WHEN json_extract(NEW.payload_json, '$.kind')='approval'
+            BEGIN SELECT RAISE(ABORT, 'approval evidence unavailable'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.approve_pr_gate(&gate.id, "head").is_err());
+    let waiting = store.pr_gate(&gate.id).unwrap();
+    assert_eq!(waiting.status, PrGateStatus::AwaitingHumanApproval);
+    assert!(waiting.approved_at.is_none());
+}
+
+#[test]
+fn gate_approval_history_survives_reopen_and_never_relabels_an_auto_or_stale_head() {
+    use polyclave_proto::ScmPolicy;
+    use polyclave_store::ApprovalActor;
+    for policy in [
+        ScmPolicy::SingleAccount,
+        ScmPolicy::Strict,
+        ScmPolicy::DesignatedMerger,
+    ] {
+        let (dir, store) = fixture();
+        let gate = store
+            .create_pr_gate_with_policy(
+                NewPrGate {
+                    run_id: "run".into(),
+                    repo_slug: "org/repo".into(),
+                    branch: "candidate".into(),
+                    base_sha: "base".into(),
+                    head_sha: "v1".into(),
+                    touched_paths: vec![],
+                },
+                Some("daily_heterogeneous".into()),
+                Some(policy),
+                Some("merger".into()),
+            )
+            .unwrap();
+        let designated = policy == ScmPolicy::DesignatedMerger;
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+            .unwrap();
+        assert!(store
+            .approve_pr_gate_by(&gate.id, "v1", ApprovalActor::LocalClient)
+            .is_err());
+        let automatic = store.approve_pr_gate_by(&gate.id, "v1", ApprovalActor::HostAuto);
+        if designated {
+            assert!(automatic.is_err());
+        } else {
+            assert_eq!(automatic.unwrap().status, PrGateStatus::Approved);
+        }
+        store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+            .unwrap();
+        let v2 = store.set_pr_head(&gate.id, "v2").unwrap();
+        assert!(v2.approved_at.is_none());
+        assert!(store
+            .approve_pr_gate_by(&gate.id, "v1", ApprovalActor::LocalClient)
+            .is_err());
+        assert!(store
+            .approve_pr_gate_by(&gate.id, "v2", ApprovalActor::HostAuto)
+            .is_err());
+        let approved = store
+            .approve_pr_gate_by(&gate.id, "v2", ApprovalActor::LocalClient)
+            .unwrap();
+        let expected = if designated {
+            PrGateStatus::AwaitingMerger
+        } else {
+            PrGateStatus::Approved
+        };
+        assert_eq!(approved.status, expected);
+        drop(store);
+        let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+        let history = store
+            .read(|db| {
+                let raw = db.query_row(
+                    "SELECT approval_history_json FROM pr_gates WHERE id=?1",
+                    [&gate.id],
+                    |r| r.get::<_, String>(0),
+                )?;
+                Ok(serde_json::from_str::<Vec<serde_json::Value>>(&raw)?)
+            })
+            .unwrap();
+        assert_eq!(history.len(), if designated { 1 } else { 2 });
+        if !designated {
+            assert_eq!(history[0]["actor"], "host:auto");
+            assert_eq!(history[0]["source"], "merge_policy");
+            assert_eq!(history[0]["from_status"], "awaiting_checks");
+            assert_eq!(history[0]["head_sha"], "v1");
+        }
+        let latest = history.last().unwrap();
+        assert_eq!(latest["actor"], "local_client");
+        assert_eq!(latest["source"], "local_auth");
+        assert_eq!(latest["head_sha"], "v2");
+        assert_eq!(latest["base_sha"], "base");
+        assert_eq!(latest["scm_policy"], json!(policy));
+        assert_eq!(latest["status"], json!(expected));
+        assert_eq!(latest["approved_at"], json!(approved.approved_at));
+    }
+}
