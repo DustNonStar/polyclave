@@ -765,6 +765,7 @@ impl RunManager {
             }
             Ok(())
         })?;
+        self.store.ensure_writable()?;
         let run_git = self
             .git
             .admit(&repo, &id, &request.base_branch)
@@ -838,6 +839,7 @@ impl RunManager {
 
     pub fn begin(&self, id: &str, mode: TurnMode) -> Result<RunWork> {
         let _gate = self.gate.lock().map_err(|_| Error::Closed)?;
+        self.store.ensure_writable()?;
         let run = self.get(id)?;
         if matches!(run.status, RunStatus::Done | RunStatus::Failed) {
             return Err(Error::ConflictError);
@@ -1043,6 +1045,7 @@ impl RunManager {
     /// SHA and any approval of it are never reused.
     pub fn begin_revision(&self, id: &str) -> Result<RunWork> {
         let _gate = self.gate.lock().map_err(|_| Error::Closed)?;
+        self.store.ensure_writable()?;
         let run = self.get(id)?;
         let Some(prior) = self.r1_verified_sha(&run)? else {
             return Err(Error::ConflictError);

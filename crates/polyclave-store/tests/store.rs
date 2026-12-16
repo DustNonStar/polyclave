@@ -185,6 +185,92 @@ fn profile_switch_explains_missing_and_unoffered_model() {
 }
 
 #[test]
+fn sql_failure_rolls_back_without_disabling_writes() {
+    let (_dir, store) = fixture();
+    let failed = store.write(|db| {
+        db.execute("UPDATE tickets SET runs_used=1", [])?;
+        db.execute("INSERT INTO missing_table VALUES(1)", [])?;
+        Ok(())
+    });
+    assert!(matches!(failed, Err(Error::Sql(_))));
+    store.ensure_writable().unwrap();
+    assert_eq!(store.hub_ticket_mandate("ticket").unwrap().0.used, 0);
+    store
+        .charge_remote_dispatch("hub", "new", "node", "ticket", "repo")
+        .unwrap();
+    assert_eq!(store.hub_ticket_mandate("ticket").unwrap().0.used, 1);
+}
+
+#[test]
+fn stopped_writer_keeps_reads_but_refuses_dispatch_approval_and_settlement() {
+    let (_dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "org/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    let clone = store.clone();
+    let lost = store.write::<(), _>(|db| {
+        db.execute("UPDATE tickets SET runs_used=1", [])?;
+        panic!("synthetic failure before commit");
+    });
+    assert!(matches!(lost, Err(Error::WriterUnavailable)));
+    assert!(matches!(
+        clone.ensure_writable(),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        clone.charge_remote_dispatch("hub", "new", "node", "ticket", "repo"),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        store.approve_pr_gate(&gate.id, "head"),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        store.auto_close_ticket_if_settled("ticket"),
+        Err(Error::WriterUnavailable)
+    ));
+    assert!(matches!(
+        store.close_ticket("ticket", "done"),
+        Err(Error::WriterUnavailable)
+    ));
+    let ticket = clone.hub_ticket_mandate("ticket").unwrap().0;
+    assert_eq!(ticket.used, 0);
+    assert_eq!(ticket.status, "active");
+    assert_eq!(
+        clone.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingHumanApproval
+    );
+    assert!(clone.remote_dispatch("hub", "new").unwrap().is_none());
+}
+
+#[test]
+fn lost_reply_after_commit_requires_reconciliation_not_replay() {
+    let (dir, store) = fixture();
+    let lost = store.write::<(), _>(|db| {
+        // Fault injection: commit before dropping the reply, as if the
+        // writer disappeared between tr.commit() and tx.send().
+        db.execute_batch("UPDATE tickets SET runs_used=runs_used+1; COMMIT;")?;
+        panic!("synthetic failure after commit");
+    });
+    assert!(matches!(lost, Err(Error::WriterUnavailable)));
+    assert_eq!(store.hub_ticket_mandate("ticket").unwrap().0.used, 1);
+    drop(store);
+    let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+    assert_eq!(reopened.hub_ticket_mandate("ticket").unwrap().0.used, 1);
+    reopened.set_project_hidden("repo", true).unwrap();
+}
+
+#[test]
 fn remote_reservation_prevents_close_and_closed_ticket_rejects_charge() {
     let (_dir, store) = fixture();
     store
@@ -3034,6 +3120,82 @@ fn hub_claim_claims_every_queued_message_in_id_order() {
         next.inputs.iter().map(|m| m.id).collect::<Vec<_>>(),
         vec![u3.id]
     );
+}
+
+#[test]
+fn runs_vendor_rebuild_preserves_review_only_and_defaults_older_workers_on_reopen() {
+    // Reconstruct schema.sql from 7e34031^ (pre-mcode), and 7469076^
+    // (pre-review reports). Both exercise the actual runs table rebuild.
+    for has_flag in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let schema: String = include_str!("../src/schema.sql")
+            .replace(", 'mcode_cli'", "")
+            .replace(", 'mcode'", "")
+            .split_inclusive('\n')
+            .filter(|line| {
+                has_flag
+                    || !["review_only", "report_text", "review_verdict"]
+                        .iter()
+                        .any(|column| line.contains(column))
+            })
+            .collect();
+        assert!(!schema.contains("'mcode'"));
+        assert_eq!(schema.contains("review_only"), has_flag);
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        db.execute_batch(&schema).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+               VALUES('p','Test','codex_cli','[]','now');
+             INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+               VALUES('h','Hub','hub','repo','p','test','now'),
+                     ('w1','First','worker','repo','p','test','now'),
+                     ('w2','Second','worker','repo','p','test','now');
+             INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+               VALUES('t','h','repo','Test','{}','explicit_user','active','now','now');
+             INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+               VALUES('r1','t','h','w1','q1','repo','codex','work','mirror','main','base','pending','now','now'),
+                     ('r2','t','h','w2','q2','repo','codex','work','mirror','main','base','pending','now','now');",
+        ).unwrap();
+        if has_flag {
+            assert_eq!(
+                db.execute("UPDATE runs SET review_only=1 WHERE id='r2'", [])
+                    .unwrap(),
+                1
+            );
+        }
+        drop(db);
+
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            store
+                .read(|db| {
+                    let ddl: String =
+                        db.query_row("SELECT sql FROM sqlite_schema WHERE name='runs'", [], |r| {
+                            r.get(0)
+                        })?;
+                    assert!(ddl.contains("'mcode'"));
+                    let matched: i64 = db.query_row(
+                        "SELECT COUNT(*) FROM runs WHERE
+                       (id='r1' AND worker_session_id='w1' AND review_only=0) OR
+                       (id='r2' AND worker_session_id='w2' AND review_only=?1)",
+                        [has_flag],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(matched, 2);
+                    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!store.run_report_details("r1", 0).unwrap().review_only);
+            assert_eq!(
+                store.run_report_details("r2", 0).unwrap().review_only,
+                has_flag
+            );
+        }
+    }
 }
 
 #[test]

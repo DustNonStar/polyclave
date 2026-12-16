@@ -5532,6 +5532,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
         return Err(Error::Policy);
     }
     let guard = auto_merge_locks().lock(gate_id).await;
+    deps.store.ensure_writable().map_err(map_store_err)?;
     let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
     if actor == "host:auto" {
         let reviews: Vec<_> = waiting_gate
@@ -5600,6 +5601,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
             .as_deref()
             != Some(expected_head_sha)
         {
+            deps.store.ensure_writable().map_err(map_store_err)?;
             deps.scm.comment_on_pr(&waiting_gate.repo_slug, number, &format!("Approved in Polyclave for merge at {expected_head_sha}. @{login} please review and merge.")).await.map_err(map_scm_err)?;
             deps.store
                 .record_merger_comment(gate_id, expected_head_sha)

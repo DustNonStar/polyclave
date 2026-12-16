@@ -6,7 +6,6 @@ use rusqlite::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -26,6 +25,7 @@ struct Inner {
     path: PathBuf,
     sender: Option<mpsc::SyncSender<Job>>,
     thread: Option<JoinHandle<()>>,
+    writer_stopped: AtomicBool,
     readers: Mutex<Vec<Connection>>,
     #[cfg(test)]
     read_gate_armed: AtomicBool,
@@ -172,11 +172,12 @@ impl Store {
                     job(&mut db);
                 }
             })
-            .map_err(|_| Error::Closed)?;
+            .map_err(|_| Error::WriterUnavailable)?;
         Ok(Self(Arc::new(Inner {
             path,
             sender: Some(tx),
             thread: Some(thread),
+            writer_stopped: AtomicBool::new(false),
             readers: Mutex::new(Vec::new()),
             #[cfg(test)]
             read_gate_armed: AtomicBool::new(false),
@@ -266,11 +267,30 @@ impl Store {
         turn_map.remove(&turn_id);
     }
 
+    /// A preflight for operations with side effects before their first write,
+    /// not a guarantee of commit. Only reopening the Store restores service.
+    pub fn ensure_writable(&self) -> Result<()> {
+        if self.0.writer_stopped.load(Ordering::Acquire)
+            || self.0.thread.as_ref().is_none_or(JoinHandle::is_finished)
+        {
+            return Err(Error::WriterUnavailable);
+        }
+        Ok(())
+    }
+
+    fn writer_disconnected(&self) -> Error {
+        // A lost reply may precede thread termination and may follow commit.
+        // Latch the failure across clones immediately; never replay the job.
+        self.0.writer_stopped.store(true, Ordering::Release);
+        Error::WriterUnavailable
+    }
+
     pub fn write<T, F>(&self, job: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
+        self.ensure_writable()?;
         if self
             .0
             .thread
@@ -283,7 +303,7 @@ impl Store {
         self.0
             .sender
             .as_ref()
-            .ok_or(Error::Closed)?
+            .ok_or(Error::WriterUnavailable)?
             .send(Box::new(move |db| {
                 let result = (|| {
                     let tr = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -293,8 +313,9 @@ impl Store {
                 })();
                 let _ = tx.send(result);
             }))
-            .map_err(|_| Error::Closed)?;
-        rx.recv().map_err(|_| Error::Closed)?
+            .map_err(|_| self.writer_disconnected())?;
+        // A normal transaction error is a delivered reply, not a disconnect.
+        rx.recv().map_err(|_| self.writer_disconnected())?
     }
 
     pub fn read<T>(&self, job: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

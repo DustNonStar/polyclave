@@ -31,6 +31,7 @@ pub struct App {
 }
 
 pub fn router(app: App, auth: LocalAuth) -> Router {
+    let store = app.store.clone();
     let mesh_hub = app.hub.clone();
     let extension = app.hub.clone().map(crate::hub_api::router);
     let public_api = Router::new()
@@ -59,6 +60,7 @@ pub fn router(app: App, auth: LocalAuth) -> Router {
         api
     };
     let api = api
+        .layer(middleware::map_response_with_state(store, storage_status))
         .layer(middleware::from_fn_with_state(auth, auth::require))
         .merge(public_api);
     let directory = resolve_ui_dir();
@@ -193,9 +195,25 @@ impl IntoResponse for HttpError {
             .into_response()
     }
 }
+// Mark authenticated reads without changing existing JSON or blocking Stop.
+async fn storage_status(State(store): State<Store>, mut response: Response) -> Response {
+    if store.ensure_writable().is_err() {
+        response.headers_mut().insert(
+            "x-polyclave-storage",
+            axum::http::HeaderValue::from_static("read-only"),
+        );
+    }
+    response
+}
+
 impl From<Error> for HttpError {
     fn from(error: Error) -> Self {
         match error {
+            Error::WriterUnavailable => HttpError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_read_only",
+                error.to_string(),
+            ),
             Error::NotFound => HttpError(StatusCode::NOT_FOUND, "not_found", "Not found"),
             Error::Missing(detail) => HttpError(StatusCode::NOT_FOUND, "not_found", detail),
             err @ Error::Refused(_) if is_local_run_cap_error(&err) => HttpError(
@@ -756,6 +774,57 @@ mod tests {
             LocalAuth::new(token, port),
         );
         (dir, store, app)
+    }
+
+    #[tokio::test]
+    async fn stopped_writer_marks_reads_and_refuses_new_dispatch_before_git() {
+        let (dir, store, app) = fixture();
+        // Not a Git repository: reaching mirror admission would fail differently.
+        let repo = polyclave_os::canonical_real_path(dir.path()).unwrap();
+        let (hub, _) = store.project_hub(repo.to_str().unwrap(), "Hub").unwrap();
+        let source = store.hub_enqueue(&hub, "input", "work").unwrap();
+        let ticket = store
+            .hub_ticket(
+                &hub,
+                source.id,
+                "work",
+                json!({"allowed_paths":["README.md"]}),
+                1,
+            )
+            .unwrap();
+        assert!(matches!(
+            store.write::<(), _>(|_| panic!("synthetic writer failure")),
+            Err(Error::WriterUnavailable)
+        ));
+        let read = Request::get("/api/runs")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(read).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-polyclave-storage"], "read-only");
+
+        let req = Request::post("/api/runs")
+            .header("host", "127.0.0.1:4310")
+            .header("authorization", "Bearer test-only")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "hub_session_id":hub, "ticket_id":ticket.id, "request_id":"new",
+                    "vendor":"codex", "repo_cwd":repo, "instructions":"work", "base_branch":"main"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["code"],
+            "storage_read_only"
+        );
+        assert_eq!(store.hub_ticket_mandate(&ticket.id).unwrap().0.used, 0);
     }
 
     #[tokio::test]
