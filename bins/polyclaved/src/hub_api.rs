@@ -588,7 +588,7 @@ impl OneShotCliModelProvider {
         Self::council_seat(vendor, None, state, repo_cwd)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn for_council_seat_with_bin(
         vendor: Vendor,
         executable: &FsPath,
