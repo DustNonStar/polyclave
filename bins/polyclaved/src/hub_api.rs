@@ -1285,14 +1285,7 @@ pub struct Hub {
 /// code a person scans, so a path, a query, a fragment or userinfo would make the
 /// link point somewhere else than the daemon.
 pub fn pairing_origin_from_env(value: Option<String>) -> Option<String> {
-    let value = value?.trim().trim_end_matches('/').to_owned();
-    let authority = value.strip_prefix("https://")?;
-    if authority.is_empty()
-        || authority.contains(['/', '@', '?', '#', '\\'])
-        || authority.chars().any(char::is_whitespace)
-    {
-        return None;
-    }
+    let authority = crate::auth::pairing_authority(value?.trim())?;
     Some(format!("https://{authority}"))
 }
 async fn blocking<T: Send + 'static>(

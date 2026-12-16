@@ -206,16 +206,56 @@ pub async fn require(State(auth): State<LocalAuth>, mut request: Request, next: 
     response
 }
 
-/// `origin` is `https://<authority>` and `<authority>` is exactly `host`
-/// (case-insensitively, as host names are). Anything carrying userinfo, a path,
-/// a query or a fragment is not an origin a browser sends, so it is refused.
+/// QR links and allowed remote page origins must agree. HTTP's structured URI
+/// parser permits arbitrary reg-names and an unparsable port looks like no port;
+/// require a DNS name or IP literal and validate any explicit port separately.
+pub(crate) fn pairing_authority(value: &str) -> Option<axum::http::uri::Authority> {
+    let uri = value.parse::<axum::http::Uri>().ok()?;
+    if uri.scheme() != Some(&axum::http::uri::Scheme::HTTPS)
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || value.contains(['#', '@', '\\'])
+    {
+        return None;
+    }
+    let authority = uri.into_parts().authority?;
+    let host = authority.host();
+    if let Some(literal) = host.strip_prefix('[') {
+        literal
+            .strip_suffix(']')?
+            .parse::<std::net::Ipv6Addr>()
+            .ok()?;
+    } else if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        host.parse::<std::net::Ipv4Addr>().ok()?;
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.len() > 253
+            || !name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+    }
+    let suffix = authority.as_str().strip_prefix(host)?;
+    if !suffix.is_empty() {
+        let digits = suffix.strip_prefix(':')?;
+        if !digits.bytes().all(|b| b.is_ascii_digit()) || authority.port_u16()? == 0 {
+            return None;
+        }
+    }
+    Some(authority)
+}
+
 fn same_https_origin(origin: &str, host: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("https://") else {
-        return false;
-    };
-    !authority.is_empty()
-        && !authority.contains(['/', '@', '?', '#', '\\'])
-        && authority.eq_ignore_ascii_case(host)
+    !origin.ends_with('/')
+        && pairing_authority(origin).is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
 }
 
 fn cors(response: &mut Response, origin: Option<HeaderValue>) {

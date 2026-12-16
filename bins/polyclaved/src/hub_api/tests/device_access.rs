@@ -338,3 +338,70 @@ async fn reducing_access_stops_buffered_replay_only_for_that_device() {
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn pairing_origins_require_a_valid_https_authority_and_keep_desktop_access() {
+    use crate::hub_api::pairing_origin_from_env;
+
+    let auth = LocalAuth::new("fixture".into(), 4310);
+    assert!(auth.origin_allowed("http://127.0.0.1:4310", Some("127.0.0.1:4310"), None));
+    assert!(auth.origin_allowed("tauri://localhost", None, None));
+    for authority in [
+        "host.tailnet.ts.net",
+        "phone.example.org:8443",
+        "localhost",
+        "127.0.0.1:4310",
+        "[::1]:8443",
+    ] {
+        let origin = format!("https://{authority}");
+        assert_eq!(
+            pairing_origin_from_env(Some(format!("{origin}/"))).as_deref(),
+            Some(origin.as_str())
+        );
+        assert!(auth.origin_allowed(&origin, Some(authority), Some("fixture")));
+    }
+    for bad in [
+        "https://:443",
+        "https://host:",
+        "https://host:0",
+        "https://host:65536",
+        "https://host:bad",
+        "https://host:443:443",
+        "https://not..a.name",
+        "https://[invalid]",
+        "https://host//",
+        "https://host/#fragment",
+        "https:///missing",
+        "https://invalid name",
+        "ftp://host",
+        "http://host",
+    ] {
+        assert_eq!(pairing_origin_from_env(Some(bad.into())), None, "{bad}");
+    }
+
+    let (_dir, hub, _rx) = test_hub().await;
+    let app = app(&hub);
+    let owner = Caller {
+        bearer: "owner".into(),
+        via_peer: false,
+    };
+    for (input, expected) in [
+        ("https://host:bad", None),
+        (
+            "https://host.tailnet.ts.net:8443/",
+            Some("https://host.tailnet.ts.net:8443"),
+        ),
+    ] {
+        hub.set_pairing_origin(pairing_origin_from_env(Some(input.into())));
+        let body = owner
+            .json(
+                &app,
+                "/api/pairing/tickets",
+                Some(json!({"device_label":"fixture","client_kind":"web"})),
+            )
+            .await;
+        assert_eq!(body["origin"].as_str(), expected);
+        assert_eq!(body["qr_uri"].is_string(), expected.is_some());
+    }
+    hub.close().await;
+}
