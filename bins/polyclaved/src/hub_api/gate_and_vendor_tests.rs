@@ -3871,6 +3871,7 @@ for line in sys.stdin:
     std::fs::set_permissions(&fake_mcode, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let store = Store::open(dir.path().join("mcode-rev.sqlite")).unwrap();
+    super::stage2_host_executors_tests::seed_review_gate(&store, &work);
     let host = HostReviewerExecutor {
         store,
         state: state.clone(),

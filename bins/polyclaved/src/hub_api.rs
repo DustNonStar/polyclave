@@ -861,6 +861,20 @@ fn reviewer_cli_name(vendor: Vendor) -> Option<&'static str> {
 
 pub(crate) use polyclave_hub::pr_gate::REVIEWER_SYSTEM_PROMPT;
 
+/// An empty object is a recorded mandate with no paths. An absent mandate
+/// or malformed path list must not be silently converted to the same scope.
+fn review_mandate_paths(mandate: &Value) -> HubResult<Vec<String>> {
+    if mandate.is_null() {
+        return Err(Error::ReviewMandateMissing);
+    }
+    match mandate.get("allowed_paths") {
+        None => Ok(Vec::new()),
+        Some(paths) => {
+            serde_json::from_value(paths.clone()).map_err(|_| Error::ReviewMandateUnreadable)
+        }
+    }
+}
+
 impl ReviewerExecutor for HostReviewerExecutor {
     fn write_escalation_report<'a>(
         &'a self,
@@ -922,23 +936,16 @@ impl ReviewerExecutor for HostReviewerExecutor {
         req: ReviewWorktreeRequest,
     ) -> BoxFuture<'a, HubResult<ReviewOutcome>> {
         Box::pin(async move {
-            let ticket_mandate = match self.store.pr_gate(&req.gate_id) {
-                Ok(gate) => match self.store.hub_ticket_mandate(&gate.ticket_id) {
-                    Ok((_, mandate)) => Some(mandate.to_string()),
-                    Err(err) => {
-                        let line = format!("Ticket mandate unavailable (host error: {err})");
-                        eprintln!("{line}");
-                        Some(line)
-                    }
-                },
-                Err(err) => {
-                    let line = format!("Ticket mandate unavailable (host error: {err})");
-                    eprintln!("{line}");
-                    Some(line)
-                }
-            };
+            // Recheck each chunk, even if preparation succeeded earlier.
+            // A store error must never become reviewer input.
+            let (_, mandate) = self
+                .store
+                .pr_gate(&req.gate_id)
+                .and_then(|gate| self.store.hub_ticket_mandate(&gate.ticket_id))
+                .map_err(|_| Error::ReviewMandateUnreadable)?;
+            review_mandate_paths(&mandate)?;
             let provider = self.resolve_provider(req.vendor, &req.model, &req.worktree_path)?;
-            execute_review_chunk_with_mandate(provider.as_ref(), req, ticket_mandate.as_deref())
+            execute_review_chunk_with_mandate(provider.as_ref(), req, Some(&mandate.to_string()))
                 .await
         })
     }
@@ -2490,25 +2497,17 @@ impl Hub {
             .runs
             .get(&gate.run_id)
             .map_err(|_| PrGatePrepError::NotFound)?;
-        let run_id = run.id.clone();
-        let (mirror_remote, mandate_json): (String, String) = self
-            .store
-            .read(move |db| {
-                db.query_row(
-                    "SELECT r.mirror_remote, t.mandate_json
-                     FROM runs r JOIN tickets t ON t.id = r.ticket_id
-                     WHERE r.id=?1",
-                    [&run_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(Into::into)
-            })
-            .map_err(|_| PrGatePrepError::Internal)?;
-        let touched_paths: Vec<String> = serde_json::from_str::<Value>(&mandate_json)
-            .ok()
-            .and_then(|v| v.get("allowed_paths").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        let (mirror_remote, touched_paths) =
+            self.gate_mirror_and_paths(&run.id).map_err(|err| {
+                // Recovery must not escalate a recoverable read failure or advance
+                // the gate to checks without reviewing the candidate.
+                let _ = self.store.hub_enqueue_external(
+                    &run.hub_session_id,
+                    &format!("pr_gate:{}:mandate_unavailable", gate.id),
+                    &format!("PR gate {} paused: {err}", gate.id),
+                );
+                PrGatePrepError::Internal
+            })?;
         let policy = self
             .store
             .get_review_policy()
@@ -2916,6 +2915,24 @@ impl Hub {
         })
     }
 
+    fn gate_mirror_and_paths(&self, run_id: &str) -> HubResult<(String, Vec<String>)> {
+        let (mirror, raw): (String, String) = self
+            .store
+            .read(|db| {
+                db.query_row(
+                    "SELECT r.mirror_remote, t.mandate_json
+                     FROM runs r JOIN tickets t ON t.id = r.ticket_id
+                     WHERE r.id = ?1",
+                    [run_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(Into::into)
+            })
+            .map_err(|_| Error::ReviewMandateUnreadable)?;
+        let mandate = serde_json::from_str(&raw).map_err(|_| Error::ReviewMandateUnreadable)?;
+        Ok((mirror, review_mandate_paths(&mandate)?))
+    }
+
     pub(crate) fn prepare_pr_gate_run(
         &self,
         inputs: PrGateRunInputs,
@@ -3035,25 +3052,11 @@ impl Hub {
                 return Err(PrGatePrepError::InvalidDetail(detail));
             }
         }
-        let run_id = run.id.clone();
-        let (mirror_remote, mandate_json): (String, String) = self
-            .store
-            .read(|db| {
-                db.query_row(
-                    "SELECT r.mirror_remote, t.mandate_json
-                     FROM runs r JOIN tickets t ON t.id = r.ticket_id
-                     WHERE r.id = ?1",
-                    [&run_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(Into::into)
-            })
-            .map_err(|_| PrGatePrepError::Internal)?;
-        let mandate_paths: Vec<String> = serde_json::from_str::<Value>(&mandate_json)
-            .ok()
-            .and_then(|v| v.get("allowed_paths").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+        // Refuse before admission. A retry after repair sees the same Run,
+        // without a failed gate, published PR, or consumed review.
+        let (mirror_remote, mandate_paths) = self
+            .gate_mirror_and_paths(&run.id)
+            .map_err(|err| PrGatePrepError::InvalidDetail(err.to_string()))?;
         let policy = self
             .store
             .get_review_policy()
@@ -4315,17 +4318,7 @@ mod stage2_host_executors_tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn host_reviewer_executor_prompt_includes_sections_mandate_work_list_and_truncates_oversized(
-    ) {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let work = dir.path().join("worktree");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&work).unwrap();
-        let store = Store::open(dir.path().join("rev.sqlite")).unwrap();
+    pub(super) fn seed_review_gate(store: &Store, work: &FsPath) {
         store.builtin_profiles().unwrap();
         let repo_str = work.to_string_lossy().into_owned();
         store
@@ -4350,13 +4343,28 @@ mod stage2_host_executors_tests {
                     )?;
                     db.execute(
                         "INSERT INTO pr_gates(id,run_id,ticket_id,repo_slug,branch,base_sha,head_sha,status,touched_paths_json,created_at,updated_at)
-                         VALUES('gate-p','r-prompt','t-prompt','owner/repo','feat/p','base','head','reviewing','[\"src/a\"]','now','now')",
+                         VALUES('gate','r-prompt','t-prompt','owner/repo','feat/p','base','head','reviewing','[\"src/a\"]','now','now')",
                         [],
                     )?;
                     Ok(())
                 }
             })
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_reviewer_executor_prompt_includes_sections_mandate_work_list_and_truncates_oversized(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("worktree");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let store = Store::open(dir.path().join("rev.sqlite")).unwrap();
+        seed_review_gate(&store, &work);
 
         let captured_prompt = dir.path().join("captured-prompt.txt");
         let fake_dsh = dir.path().join("fake-dsh-prompt");
@@ -4388,7 +4396,7 @@ mod stage2_host_executors_tests {
             range_overview: "overview".into(),
             reasoning_effort: None,
             cross_review_summary: None,
-            gate_id: "gate-p".into(),
+            gate_id: "gate".into(),
             repo_slug: "owner/repo".into(),
             pr_number: 1,
             base_sha: "base".into(),
@@ -4426,14 +4434,51 @@ mod stage2_host_executors_tests {
         assert!(truncated_seen.contains("[Work list truncated by host]"));
         assert!(!truncated_seen.contains(tail_marker));
 
-        let mut missing_gate_req = req;
+        // The failure must precede provider resolution: no new prompt, no verdict.
+        let mut missing_gate_req = req.clone();
         missing_gate_req.gate_id = "missing-gate".into();
-        host.run_review(missing_gate_req).await.unwrap();
-        let unavailable_seen = std::fs::read_to_string(&captured_prompt).unwrap();
-        assert!(
-            unavailable_seen.contains("Ticket mandate unavailable (host error: entity not found)"),
-            "missing unavailability line in:\n{unavailable_seen}"
+        let error = host.run_review(missing_gate_req).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Required Ticket mandate could not be read; restore it and retry the review"
         );
+        assert_eq!(
+            polyclave_hub::pr_gate::sanitized_gate_failure(&error),
+            error.to_string()
+        );
+        let set_mandate = |text: &'static str| {
+            host.store
+                .write(move |db| {
+                    db.execute(
+                        "UPDATE tickets SET mandate_json=?1 WHERE id='t-prompt'",
+                        [text],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        set_mandate("malformed-canary");
+        let error = host.run_review(req.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("could not be read"));
+        assert!(!error.to_string().contains("canary"));
+        set_mandate("null");
+        let error = host.run_review(req.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("not configured"));
+        assert_eq!(
+            std::fs::read_to_string(&captured_prompt).unwrap(),
+            truncated_seen
+        );
+        assert!(host.store.pr_gate("gate").unwrap().reviews.is_empty());
+
+        // A valid, empty mandate is data, not a read error. Retry the same request.
+        set_mandate("{}");
+        assert_eq!(
+            host.run_review(req).await.unwrap().verdict,
+            ReviewVerdict::Approve
+        );
+        assert!(std::fs::read_to_string(&captured_prompt)
+            .unwrap()
+            .contains("Ticket mandate:\n{}\n"));
     }
 
     #[tokio::test]
@@ -4702,6 +4747,7 @@ for line in sys.stdin:
         std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let store = Store::open(dir.path().join("rev.sqlite")).unwrap();
+        seed_review_gate(&store, &work);
         let host = HostReviewerExecutor {
             store,
             state: state.clone(),

@@ -50,6 +50,10 @@ pub enum Error {
     Policy,
     #[error("{0}")]
     Refused(String),
+    #[error("Required Ticket mandate could not be read; restore it and retry the review")]
+    ReviewMandateUnreadable,
+    #[error("Required Ticket mandate is not configured; supply it and retry the review")]
+    ReviewMandateMissing,
     #[error("review coverage could not be verified")]
     ReviewCoverage,
     #[error("{0}")]

@@ -241,6 +241,7 @@ pub fn sanitized_gate_failure(error: &Error) -> String {
         Error::Limit => "provider response exceeded the configured bound".into(),
         Error::Store => "the local conversation ledger could not be accessed".into(),
         Error::Policy => "requested action is outside the registered scope".into(),
+        Error::ReviewMandateUnreadable | Error::ReviewMandateMissing => error.to_string(),
         Error::ReviewCoverage => "review coverage could not be verified".into(),
         Error::ReviewerVendor(_) => {
             "reviewer model vendor must differ from the author model vendor".into()

@@ -4207,6 +4207,123 @@ async fn pause_and_resume_routes_handle_missing_token_revoke_armed_prs_and_block
 }
 
 #[tokio::test]
+async fn pr_gate_http_mandate_read_failure_preserves_admission_for_retry() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, head) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(MockReviewer));
+    let app = daemon_router(&hub);
+    let post = || authed_post(&format!("/api/pr-gates/{run_id}/run"), json!({}));
+    let set_mandate = |text: &'static str| {
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE tickets SET mandate_json=?1 WHERE id='t-gate'",
+                    [text],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    for (text, reason) in [
+        ("null", "not configured"),
+        ("malformed-canary", "could not be read"),
+        (r#"{"allowed_paths":"canary"}"#, "could not be read"),
+    ] {
+        set_mandate(text);
+        let res = app.clone().oneshot(post()).await.unwrap();
+        assert!(res.status().is_client_error());
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            message.contains("Ticket mandate") && message.contains(reason),
+            "{message}"
+        );
+        assert!(!message.contains("canary"));
+        assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    }
+    set_mandate(r#"{"goal":"g","allowed_paths":["src/**"]}"#);
+    let res = app.oneshot(post()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let gate: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(id).await;
+    let after = hub.store.pr_gate(id).unwrap();
+    assert_eq!(
+        after.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(after.head_sha, head);
+    assert_eq!(after.reviews.len(), 1);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn job_gate_mandate_read_failure_is_recoverable_on_the_same_candidate() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+
+    let (dir, hub, _rx) = test_hub().await;
+    let branch = "lead/mandate";
+    let (repo, _, run_id, base_sha, _, head) =
+        setup_two_run_job_branch_fixture(dir.path(), &hub, branch);
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), false)
+        .unwrap();
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id,
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: branch.into(),
+                base_branch: "main".into(),
+                base_sha,
+                head_sha: head.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("daily_heterogeneous".into()),
+            Some(ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    let set_mandate = |text: &'static str| {
+        hub.store
+            .write(move |db| {
+                db.execute("UPDATE tickets SET mandate_json=?1 WHERE id='t-b2'", [text])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    set_mandate("broken-fixture");
+    hub.recover_job_branch_gates().await;
+    hub.wait_pr_gate(&gate.id).await;
+    let blocked = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(blocked.status, PrGateStatus::Pending);
+    assert!(blocked.reviews.is_empty());
+    set_mandate(
+        r#"{"goal":"deliver local_only job","allowed_paths":["src/**"],"acceptance_criteria":["merged to main"]}"#,
+    );
+    hub.recover_job_branch_gates().await;
+    hub.wait_pr_gate(&gate.id).await;
+    let done = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(done.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(done.head_sha, head);
+    assert_eq!(done.reviews.len(), 1);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn pr_gate_http_reports_same_vendor_refusal() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
