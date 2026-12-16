@@ -5773,6 +5773,9 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"
                 assert!(captured.contains(expected), "{captured}");
                 assert!(!captured.contains("mcp-polyclave"));
             }
+            // The overlay is captured by a Unix shell fake only.
+            #[cfg(not(unix))]
+            let _ = expected;
         }
 
         for (effort, label) in [
