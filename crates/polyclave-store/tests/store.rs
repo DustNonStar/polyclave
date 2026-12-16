@@ -503,7 +503,7 @@ fn pr_gate_failure_detail_is_persisted_and_cleared_on_reset() {
     );
     assert_eq!(
         store
-            .set_pr_gate_status(&gate.id, PrGateStatus::Pending)
+            .transition_current_gate(&failed, PrGateStatus::Pending)
             .unwrap()
             .status_detail,
         None
@@ -1308,7 +1308,7 @@ fn pr_gate_auto_merge_ledger_and_pause_flag_persist_across_reopen() {
     assert_eq!(in_flight[0].id, gate.id);
     assert_eq!(in_flight[0].head_sha, "head2");
     let revoked = store
-        .disarm_auto_merge(&gate.id, PrGateStatus::Paused)
+        .disarm_auto_merge(&gate.id, "head2", PrGateStatus::Paused)
         .unwrap();
     assert!(!revoked.auto_merge_armed);
     assert!(store.armed_pr_gates().unwrap().is_empty());
@@ -2616,6 +2616,11 @@ fn rebuild_preserves_existing_failure_detail() {
     assert_eq!(kept.scm_policy, Some(ScmPolicy::DesignatedMerger));
     assert_eq!(kept.merger_login.as_deref(), Some("merger"));
     assert_eq!(kept.review_mode, gate.review_mode);
+    // The migration kept a failed gate. Supply its verified snapshot for
+    // an explicit reset before exercising the newly supported CHECK value.
+    store
+        .transition_current_gate(&kept, PrGateStatus::Pending)
+        .unwrap();
     let waiting = store
         .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
         .unwrap();
@@ -2659,6 +2664,10 @@ fn awaiting_checks_upgrade_preserves_existing_gate_detail() {
         store.pr_gate(&gate.id).unwrap().status_detail.as_deref(),
         Some("failure retained")
     );
+    let failed = store.pr_gate(&gate.id).unwrap();
+    store
+        .transition_current_gate(&failed, PrGateStatus::Pending)
+        .unwrap();
     assert_eq!(
         store
             .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
@@ -3345,4 +3354,169 @@ fn pre_mcode_council_proposals_and_pr_reviews_migrate_keeping_rows_and_allowing_
         })
         .unwrap();
     assert_eq!(count, (2, 2));
+}
+
+fn c53_gate(store: &Store) -> String {
+    store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "owner/repo".into(),
+            branch: "feature".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap()
+        .id
+}
+
+#[test]
+fn c53_terminal_gates_reject_late_status_scope_failure_and_disarm_updates() {
+    for status in [
+        PrGateStatus::Merged,
+        PrGateStatus::Escalated,
+        PrGateStatus::Failed,
+    ] {
+        let (_dir, store) = fixture();
+        let id = c53_gate(&store);
+        let terminal = store.set_pr_gate_status(&id, status).unwrap();
+        let seq = || {
+            store
+                .read(|db| {
+                    Ok(db.query_row("SELECT MAX(seq) FROM change_log", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?)
+                })
+                .unwrap()
+        };
+        let before = seq();
+        for target in [
+            PrGateStatus::Pending,
+            PrGateStatus::AwaitingMerger,
+            PrGateStatus::AwaitingChecks,
+            PrGateStatus::AwaitingHumanApproval,
+            PrGateStatus::Approved,
+            PrGateStatus::Paused,
+            PrGateStatus::Reviewing,
+            PrGateStatus::Merged,
+            PrGateStatus::Escalated,
+            PrGateStatus::Failed,
+        ] {
+            assert_eq!(store.set_pr_gate_status(&id, target).unwrap(), terminal);
+        }
+        assert_eq!(
+            store
+                .record_scope_violations(&id, vec!["late".into()])
+                .unwrap(),
+            terminal
+        );
+        assert_eq!(
+            store.record_scope_violations(&id, vec![]).unwrap(),
+            terminal
+        );
+        assert_eq!(store.set_pr_gate_failed(&id, "late").unwrap(), terminal);
+        assert_eq!(
+            store
+                .set_pr_gate_status_unless_terminal(&id, PrGateStatus::Pending)
+                .unwrap(),
+            terminal
+        );
+        assert!(matches!(
+            store.set_pr_head(&id, "other"),
+            Err(Error::ConflictError)
+        ));
+        assert_eq!(
+            store
+                .disarm_auto_merge(&id, "head", PrGateStatus::Paused)
+                .unwrap(),
+            terminal
+        );
+        assert_eq!(store.confirm_auto_merge(&id).unwrap(), terminal);
+        assert_eq!(store.begin_auto_merge_disable(&id).unwrap(), terminal);
+        assert_eq!(
+            seq(),
+            before,
+            "late responses must not republish a terminal gate"
+        );
+    }
+}
+
+#[test]
+fn c53_disable_intent_survives_late_enable_confirmation_and_stale_answers() {
+    let (dir, store) = fixture();
+    let id = c53_gate(&store);
+    assert_eq!(
+        store
+            .record_scope_violations(&id, vec!["scope".into()])
+            .unwrap()
+            .status,
+        PrGateStatus::ScopeViolation
+    );
+    assert_eq!(
+        store.record_scope_violations(&id, vec![]).unwrap().status,
+        PrGateStatus::Pending
+    );
+    store
+        .set_pr_gate_status(&id, PrGateStatus::Approved)
+        .unwrap();
+    store.arm_auto_merge(&id, "head").unwrap().unwrap();
+    store.begin_auto_merge_disable(&id).unwrap();
+    store.confirm_auto_merge(&id).unwrap();
+    drop(store);
+    let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+    assert_eq!(
+        store.pr_gate_remote_intent(&id).unwrap().as_deref(),
+        Some("disable")
+    );
+    assert!(store.pr_gate(&id).unwrap().auto_merge_armed);
+    assert!(matches!(
+        store.disarm_auto_merge(&id, "stale", PrGateStatus::Paused),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.arm_auto_merge(&id, "head"),
+        Err(Error::ConflictError)
+    ));
+    let late = store
+        .disarm_auto_merge(&id, "head", PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    assert!(late.auto_merge_armed);
+    assert_eq!(
+        store.pr_gate_remote_intent(&id).unwrap().as_deref(),
+        Some("disable")
+    );
+    let paused = store
+        .disarm_auto_merge(&id, "head", PrGateStatus::Paused)
+        .unwrap();
+    assert_eq!(paused.status, PrGateStatus::Paused);
+    assert_eq!(store.pr_gate_remote_intent(&id).unwrap(), None);
+    assert_eq!(
+        store
+            .disarm_auto_merge(&id, "head", PrGateStatus::AwaitingHumanApproval)
+            .unwrap(),
+        paused
+    );
+}
+
+#[test]
+fn c53_reset_requires_the_failed_snapshot_and_exact_head() {
+    let (_dir, store) = fixture();
+    let id = c53_gate(&store);
+    let failed = store.set_pr_gate_failed(&id, "failed").unwrap();
+    let mut stale = failed.clone();
+    stale.head_sha = "other".into();
+    assert!(matches!(
+        store.transition_current_gate(&stale, PrGateStatus::Pending),
+        Err(Error::ConflictError)
+    ));
+    assert_eq!(store.pr_gate(&id).unwrap(), failed);
+    let reset = store
+        .transition_current_gate(&failed, PrGateStatus::Pending)
+        .unwrap();
+    assert_eq!(reset.status, PrGateStatus::Pending);
+    assert!(reset.status_detail.is_none());
+    assert!(matches!(
+        store.transition_current_gate(&failed, PrGateStatus::Pending),
+        Err(Error::ConflictError)
+    ));
 }

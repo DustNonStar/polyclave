@@ -701,6 +701,26 @@ fn publish_pr_gate(db: &Connection, id: &str) -> Result<PrGateDto> {
     Ok(gate)
 }
 
+fn terminal_gate(status: PrGateStatus) -> bool {
+    matches!(
+        status,
+        PrGateStatus::Merged | PrGateStatus::Failed | PrGateStatus::Escalated
+    )
+}
+
+/// The only generic transition that resolves an outstanding remote intent is
+/// a confirmed merge. Every other transition off the armed state is explicit.
+fn write_gate_status(db: &Connection, id: &str, status: PrGateStatus) -> Result<PrGateDto> {
+    db.execute(
+        "UPDATE pr_gates SET status=?2,
+           status_detail=CASE WHEN ?2='failed' THEN status_detail ELSE NULL END,
+           auto_merge_armed=CASE WHEN ?2='merged' THEN 0 ELSE auto_merge_armed END,
+           remote_intent=CASE WHEN ?2='merged' THEN NULL ELSE remote_intent END WHERE id=?1",
+        params![id, enum_value(status)?],
+    )?;
+    publish_pr_gate(db, id)
+}
+
 fn gate_state(db: &Connection, id: &str) -> Result<(PrGateStatus, bool, String)> {
     let row: Option<(String, bool, String)> = db
         .query_row(
@@ -1300,6 +1320,7 @@ impl Store {
             matches!(
                 (gate.status, next),
                 (_, PrGateStatus::Merged)
+                    | (PrGateStatus::Failed, PrGateStatus::Pending)
                     | (PrGateStatus::AwaitingChecks, PrGateStatus::AwaitingChecks)
                     | (PrGateStatus::Approved, PrGateStatus::Paused)
                     | (
@@ -1312,18 +1333,17 @@ impl Store {
         let (id, phase, expected) = (gate.id.clone(), gate.status, gate.head_sha.clone());
         self.write(move |db| {
             let (status, armed, head) = gate_state(db, &id)?;
-            if phase != status || head != expected || (armed && next != PrGateStatus::Merged)
-                || matches!(status, PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed)
+            // A reset requires an explicit matching failed snapshot; no
+            // asynchronous setter may revive a terminal gate by ID alone.
+            let reset = phase == PrGateStatus::Failed && next == PrGateStatus::Pending;
+            if phase != status
+                || head != expected
+                || (armed && next != PrGateStatus::Merged)
+                || (terminal_gate(status) && !reset)
             {
                 return Err(Error::ConflictError);
             }
-            db.execute(
-                "UPDATE pr_gates SET status=?2,status_detail=NULL,
-                   auto_merge_armed=CASE WHEN ?2='merged' THEN 0 ELSE auto_merge_armed END,
-                   remote_intent=CASE WHEN ?2='merged' THEN NULL ELSE remote_intent END WHERE id=?1",
-                params![id,enum_value(next)?],
-            )?;
-            publish_pr_gate(db, &id)
+            write_gate_status(db, &id, next)
         })
     }
 
@@ -1336,16 +1356,14 @@ impl Store {
         )?;
         let gate_id = gate_id.to_owned();
         self.write(move |db| {
-            let (_, armed, _) = gate_state(db, &gate_id)?;
+            let (current, armed, _) = gate_state(db, &gate_id)?;
+            if terminal_gate(current) {
+                return load_pr_gate(db, &gate_id);
+            }
             if armed && status != PrGateStatus::Merged {
                 return Err(Error::ConflictError);
             }
-            db.execute(
-                "UPDATE pr_gates SET status=?2, status_detail=CASE WHEN ?2='failed' THEN status_detail ELSE NULL END,
-                    auto_merge_armed=CASE WHEN ?2='merged' THEN 0 ELSE auto_merge_armed END WHERE id=?1",
-                params![gate_id, enum_value(status)?],
-            )?;
-            publish_pr_gate(db, &gate_id)
+            write_gate_status(db, &gate_id, status)
         })
     }
 
@@ -1354,7 +1372,10 @@ impl Store {
         let gate_id = gate_id.to_owned();
         let detail = detail.to_owned();
         self.write(move |db| {
-            let (_, armed, _) = gate_state(db, &gate_id)?;
+            let (current, armed, _) = gate_state(db, &gate_id)?;
+            if terminal_gate(current) {
+                return load_pr_gate(db, &gate_id);
+            }
             if armed {
                 return Err(Error::ConflictError);
             }
@@ -1594,28 +1615,7 @@ impl Store {
         gate_id: &str,
         status: PrGateStatus,
     ) -> Result<PrGateDto> {
-        ensure(
-            status != PrGateStatus::AutoMergeArmed,
-            "use arm_auto_merge to arm a pr gate",
-        )?;
-        let id = gate_id.to_owned();
-        self.write(move |db| {
-            let (current, armed, _) = gate_state(db, &id)?;
-            if matches!(
-                current,
-                PrGateStatus::Escalated | PrGateStatus::Merged | PrGateStatus::Failed
-            ) {
-                return load_pr_gate(db, &id);
-            }
-            if armed && status != PrGateStatus::Merged {
-                return Err(Error::ConflictError);
-            }
-            db.execute(
-                "UPDATE pr_gates SET status=?2, status_detail=CASE WHEN ?2='failed' THEN status_detail ELSE NULL END WHERE id=?1",
-                params![id, enum_value(status)?],
-            )?;
-            publish_pr_gate(db, &id)
-        })
+        self.set_pr_gate_status(gate_id, status)
     }
 
     pub fn record_pr_gate_escalation(
@@ -1650,7 +1650,12 @@ impl Store {
     ) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
         self.write(move |db| {
-            if gate_state(db, &gate_id)?.1 {
+            let (current, armed, _) = gate_state(db, &gate_id)?;
+            if terminal_gate(current) {
+                return load_pr_gate(db, &gate_id);
+            }
+            if armed || !matches!(current, PrGateStatus::Pending | PrGateStatus::ScopeViolation
+                | PrGateStatus::Reviewing | PrGateStatus::ReviseRequested) {
                 return Err(Error::ConflictError);
             }
             let status = if violations.is_empty() {
@@ -1687,7 +1692,8 @@ impl Store {
         ensure(!head_sha.is_empty(), "head sha is required")?;
         let (gate_id, head_sha) = (gate_id.to_owned(), head_sha.to_owned());
         self.write(move |db| {
-            if gate_state(db, &gate_id)?.1 {
+            let (status, armed, _) = gate_state(db, &gate_id)?;
+            if armed || terminal_gate(status) {
                 return Err(Error::ConflictError);
             }
             db.execute(
@@ -1920,10 +1926,16 @@ impl Store {
                 return Ok(None);
             }
             let (status, armed, head) = gate_state(db, &gate_id)?;
-            if armed {
-                return load_pr_gate(db, &gate_id).map(Some);
+            if armed && status == PrGateStatus::AutoMergeArmed && head == expected {
+                let disabling: bool = db.query_row(
+                    "SELECT remote_intent IS 'disable' FROM pr_gates WHERE id=?1",
+                    [&gate_id], |r| r.get(0),
+                )?;
+                if !disabling {
+                    return load_pr_gate(db, &gate_id).map(Some);
+                }
             }
-            if head != expected || status != PrGateStatus::Approved {
+            if armed || head != expected || status != PrGateStatus::Approved {
                 return Err(Error::ConflictError);
             }
             // The intent is persisted in the same write as the armed bit, so a
@@ -1943,11 +1955,15 @@ impl Store {
     pub fn confirm_auto_merge(&self, gate_id: &str) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
         self.write(move |db| {
-            gate_state(db, &gate_id)?;
-            db.execute(
-                "UPDATE pr_gates SET remote_intent=NULL WHERE id=?1 AND auto_merge_armed=1",
+            // An enable acknowledgement must never erase a later disable.
+            if db.execute(
+                "UPDATE pr_gates SET remote_intent=NULL WHERE id=?1 AND auto_merge_armed=1
+                 AND status='auto_merge_armed' AND remote_intent='enable'",
                 [&gate_id],
-            )?;
+            )? == 0
+            {
+                return load_pr_gate(db, &gate_id);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }
@@ -1957,29 +1973,53 @@ impl Store {
     pub fn begin_auto_merge_disable(&self, gate_id: &str) -> Result<PrGateDto> {
         let gate_id = gate_id.to_owned();
         self.write(move |db| {
-            gate_state(db, &gate_id)?;
-            db.execute(
-                "UPDATE pr_gates SET remote_intent='disable' WHERE id=?1 AND auto_merge_armed=1",
+            if db.execute(
+                "UPDATE pr_gates SET remote_intent='disable' WHERE id=?1 AND auto_merge_armed=1
+                 AND status='auto_merge_armed' AND remote_intent IS NOT 'disable'",
                 [&gate_id],
-            )?;
+            )? == 0
+            {
+                return load_pr_gate(db, &gate_id);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }
 
     /// Clears the ledger once GitHub confirmed auto-merge was disabled (or the
     /// enable call failed), moving the gate to `next`.
-    pub fn disarm_auto_merge(&self, gate_id: &str, next: PrGateStatus) -> Result<PrGateDto> {
+    pub fn disarm_auto_merge(
+        &self,
+        gate_id: &str,
+        expected_head_sha: &str,
+        next: PrGateStatus,
+    ) -> Result<PrGateDto> {
         ensure(
-            next != PrGateStatus::AutoMergeArmed,
-            "disarm must leave the armed state",
+            matches!(
+                next,
+                PrGateStatus::Paused
+                    | PrGateStatus::AwaitingHumanApproval
+                    | PrGateStatus::Escalated
+                    | PrGateStatus::Merged
+            ),
+            "unsupported disarm transition",
         )?;
-        let gate_id = gate_id.to_owned();
+        let (gate_id, expected) = (gate_id.to_owned(), expected_head_sha.to_owned());
         self.write(move |db| {
-            gate_state(db, &gate_id)?;
-            db.execute(
-                "UPDATE pr_gates SET auto_merge_armed=0,remote_intent=NULL,status=?2,status_detail=NULL WHERE id=?1",
+            let (status, armed, head) = gate_state(db, &gate_id)?;
+            if terminal_gate(status) || !armed {
+                return load_pr_gate(db, &gate_id);
+            }
+            if head != expected || status != PrGateStatus::AutoMergeArmed {
+                return Err(Error::ConflictError);
+            }
+            // A rejected enable cannot settle an outstanding disable.
+            if db.execute(
+                "UPDATE pr_gates SET auto_merge_armed=0,remote_intent=NULL,status=?2,status_detail=NULL
+                    WHERE id=?1 AND (?2!='awaiting_human_approval' OR remote_intent IS NOT 'disable')",
                 params![gate_id, enum_value(next)?],
-            )?;
+            )? == 0 {
+                return load_pr_gate(db, &gate_id);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }

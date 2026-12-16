@@ -334,8 +334,11 @@ impl ScmObserver {
                     )
                     .await;
                     let _ = if gate.auto_merge_armed {
-                        self.store
-                            .disarm_auto_merge(&gate.id, PrGateStatus::Escalated)
+                        self.store.disarm_auto_merge(
+                            &gate.id,
+                            &gate.head_sha,
+                            PrGateStatus::Escalated,
+                        )
                     } else {
                         self.store
                             .set_pr_gate_status(&gate.id, PrGateStatus::Escalated)

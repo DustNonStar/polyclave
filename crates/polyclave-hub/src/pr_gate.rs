@@ -5996,9 +5996,11 @@ async fn arm_and_enable(
         Err(err) if remote_answer_is_definite(&err) => {
             // GitHub answered: it did not arm this PR. Return to the human wait
             // so the gate is never wedged in `approved`.
-            let _ = deps
-                .store
-                .disarm_auto_merge(&armed.id, PrGateStatus::AwaitingHumanApproval);
+            let _ = deps.store.disarm_auto_merge(
+                &armed.id,
+                &armed.head_sha,
+                PrGateStatus::AwaitingHumanApproval,
+            );
             drop(guard);
             Err(map_scm_err(err))
         }
@@ -6069,13 +6071,13 @@ pub async fn pause_all(
         match scm.disable_auto_merge(&pr_state.node_id).await {
             Ok(()) => {
                 store
-                    .disarm_auto_merge(&current.id, PrGateStatus::Paused)
+                    .disarm_auto_merge(&current.id, &current.head_sha, PrGateStatus::Paused)
                     .map_err(map_store_err)?;
             }
             Err(err) if remote_answer_is_definite(&err) => {
                 // GitHub answered: it is not armed whatever the ledger said.
                 store
-                    .disarm_auto_merge(&current.id, PrGateStatus::Paused)
+                    .disarm_auto_merge(&current.id, &current.head_sha, PrGateStatus::Paused)
                     .map_err(map_store_err)?;
             }
             Err(err) => unconfirmed.push((current.id.clone(), format!("{err}"))),
@@ -6176,7 +6178,7 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
                 }
             }
             store
-                .disarm_auto_merge(&current.id, PrGateStatus::Paused)
+                .disarm_auto_merge(&current.id, &current.head_sha, PrGateStatus::Paused)
                 .map_err(map_store_err)?;
             settled += 1;
         } else if pr_state.auto_merge_enabled {
@@ -6187,7 +6189,11 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
             settled += 1;
         } else {
             store
-                .disarm_auto_merge(&current.id, PrGateStatus::AwaitingHumanApproval)
+                .disarm_auto_merge(
+                    &current.id,
+                    &current.head_sha,
+                    PrGateStatus::AwaitingHumanApproval,
+                )
                 .map_err(map_store_err)?;
             settled += 1;
         }
