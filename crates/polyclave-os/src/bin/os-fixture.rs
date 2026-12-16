@@ -91,6 +91,18 @@ fn main() {
                 std::thread::park();
             }
         }
+        #[cfg(unix)]
+        "ignore-control" => {
+            let identity = polyclave_os::process_identity(std::process::id())
+                .unwrap()
+                .unwrap();
+            println!("ready\t{}", identity.started_at);
+            io::stdout().flush().unwrap();
+            // A broken supervisor never installs an EOF guard.
+            loop {
+                std::thread::park();
+            }
+        }
         "hold" => {
             println!("worker-ready");
             io::stdout().flush().unwrap();

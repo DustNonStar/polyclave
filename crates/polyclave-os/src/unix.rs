@@ -275,6 +275,7 @@ impl Drop for CommandTree {
 pub(crate) struct Process {
     child: Option<Child>,
     scope: Option<String>,
+    cancel_deadline: Option<Instant>,
 }
 
 impl Process {
@@ -283,32 +284,34 @@ impl Process {
     }
 
     pub(crate) fn cancel(&mut self) -> io::Result<()> {
-        // Closing the control pipe drives the wrapper's TERM/KILL path.
+        // Give the wrapper its normal EOF guard grace period. A stuck or
+        // missing guard cannot keep resetting the host's deadline.
+        self.cancel_deadline
+            .get_or_insert_with(|| Instant::now() + GUARD_GRACE);
         Ok(())
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        let status = self
+        let child = self
             .child
-            .as_mut()
-            .ok_or_else(|| io::Error::other("missing supervisor"))?
-            .try_wait()?
-            .map(exit_code);
-        if status.is_some() {
-            self.child = None;
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing supervisor"))?;
+        let expired = self
+            .cancel_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if !expired && !exited_unreaped(child.id() as i32)? {
+            return Ok(None);
         }
-        Ok(status)
+        self.drain().map(Some)
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<i32> {
-        let status = self
-            .child
-            .as_mut()
-            .ok_or_else(|| io::Error::other("missing supervisor"))?
-            .wait()
-            .map(exit_code)?;
-        self.child = None;
-        Ok(status)
+        loop {
+            if let Some(code) = self.try_wait()? {
+                return Ok(code);
+            }
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
     }
 
     pub(crate) fn cleanup_scope(&mut self) {
@@ -317,27 +320,18 @@ impl Process {
         }
     }
 
-    pub(crate) fn kill_and_wait(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            kill_and_wait_child(&mut child, true);
-        }
-        self.cleanup_scope();
+    fn drain(&mut self) -> io::Result<i32> {
+        let child = self
+            .child
+            .take()
+            .ok_or_else(|| io::Error::other("missing supervisor"))?;
+        drain_owned_group(child).map(exit_code)
     }
 
-    pub(crate) fn reap_on_drop(&mut self) {
-        let scope = self.scope.take();
-        if let Some(mut child) = self.child.take() {
-            let _ = std::thread::Builder::new()
-                .name("supervisor-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                    if let Some(marker) = scope {
-                        let _ = kill_scope(&marker);
-                    }
-                });
-        } else if let Some(marker) = scope {
-            let _ = kill_scope(&marker);
-        }
+    pub(crate) fn kill_and_wait(&mut self) -> io::Result<()> {
+        let result = self.drain();
+        self.cleanup_scope();
+        result.map(|_| ())
     }
 }
 
@@ -497,6 +491,7 @@ pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
         process: Process {
             child: Some(child),
             scope,
+            cancel_deadline: None,
         },
         control,
         stdout,
@@ -547,7 +542,18 @@ fn signal_group(pgid: i32, sig: i32) -> io::Result<()> {
     }
 }
 
+const GUARD_GRACE: Duration = Duration::from_secs(2);
+
+fn guard_group() -> io::Result<i32> {
+    let group = unsafe { libc::getpgrp() };
+    if group <= 1 || group != std::process::id() as i32 {
+        return Err(io::Error::other("supervisor is not its group leader"));
+    }
+    Ok(group)
+}
+
 pub(crate) fn guard_parent(mut pipe: impl Read + Send + 'static) -> io::Result<()> {
+    let group = guard_group()?;
     extern "C" fn swallow_term(_: i32) {}
     if unsafe {
         libc::signal(
@@ -563,10 +569,12 @@ pub(crate) fn guard_parent(mut pipe: impl Read + Send + 'static) -> io::Result<(
         .spawn(move || {
             // Only the host has the pipe's write end. EOF remains authoritative after go.
             let _ = io::copy(&mut pipe, &mut io::sink());
-            let group = unsafe { libc::getpgrp() };
             let _ = signal_group(group, libc::SIGTERM);
-            std::thread::park_timeout(std::time::Duration::from_secs(2));
-            let _ = signal_group(group, libc::SIGKILL);
+            std::thread::park_timeout(GUARD_GRACE);
+            if let Err(err) = signal_group(group, libc::SIGKILL) {
+                report_stderr(&format!("polyclave-os: guard stop unconfirmed: {err}"));
+                std::process::exit(125);
+            }
         })
         .map(|_| ())
 }
@@ -583,45 +591,27 @@ pub(crate) fn finish_parent_guard() -> io::Result<()> {
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
-    if fd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-        loop {
-            std::thread::park();
-        }
-    }
-    // Normal Worker exit does not grant descendants permission to keep
-    // writing. Wait on actual group membership, not a fixed delay in tests.
-    let group = unsafe { libc::getpgrp() };
-    if group_members(group).is_ok_and(|p| p.is_empty()) {
+    let group = guard_group()?;
+    let disconnected = fd.revents & (libc::POLLHUP | libc::POLLERR) != 0;
+    // A snapshot is a hint about whether to offer TERM grace, never proof
+    // that the group is gone. The host always confirms via drain_owned_group.
+    if !disconnected && group_members(group).is_ok_and(|members| members.is_empty()) {
         return Ok(());
     }
     signal_group(group, libc::SIGTERM)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = Instant::now() + GUARD_GRACE;
     loop {
-        if let Ok(members) = group_members(group) {
-            if members.is_empty() {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                for pid in members {
-                    // Recheck group membership before acting on each PID.
-                    if unsafe { libc::getpgid(pid) } == group {
-                        let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-                    }
-                }
-                for _ in 0..10 {
-                    if group_members(group).is_ok_and(|p| p.is_empty()) {
-                        return Ok(());
-                    }
-                    std::thread::park_timeout(std::time::Duration::from_millis(25));
-                }
-                signal_group(group, libc::SIGKILL)?;
-                std::thread::park();
-            }
-        } else if std::time::Instant::now() >= deadline {
-            signal_group(group, libc::SIGKILL)?;
-            std::thread::park();
+        if !disconnected && group_members(group).is_ok_and(|members| members.is_empty()) {
+            return Ok(());
         }
-        std::thread::park_timeout(std::time::Duration::from_millis(20));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // Never signal a list of bare PIDs from an earlier snapshot. This
+            // wrapper still pins its own PGID even if the controller died.
+            signal_group(group, libc::SIGKILL)?;
+            return Err(io::Error::other("group kill did not stop supervisor"));
+        }
+        std::thread::park_timeout(remaining.min(Duration::from_millis(20)));
     }
 }
 

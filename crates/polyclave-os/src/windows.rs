@@ -40,6 +40,7 @@ pub(crate) struct Process {
     job: Option<Arc<OwnedHandle>>,
     scope: Option<String>,
     pid: u32,
+    cancel_deadline: Option<Instant>,
 }
 
 fn raw(h: &OwnedHandle) -> HANDLE {
@@ -199,6 +200,20 @@ fn command_environment_block(command: &Command) -> io::Result<Vec<u16>> {
     environment_block(pairs.values().map(|(k, v)| (k.as_os_str(), v.as_os_str())))
 }
 
+fn reap_failed_launch(child: &OwnedHandle, job: &OwnedHandle) -> io::Result<()> {
+    // Assignment itself might have failed. A Job close alone does not prove
+    // that the suspended child is gone.
+    let deadline = Instant::now() + KILL_WAIT_TIMEOUT;
+    unsafe {
+        TerminateProcess(raw(child), 125);
+        TerminateJobObject(raw(job), 125);
+    }
+    super::wait_job_until(deadline, [raw(child)], wait_for_handle, || {
+        query_job_active_processes(job)
+    })
+    .map_err(super::unconfirmed)
+}
+
 impl ManagedChild {
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
         let (stdin_child, stdin_host) = pipe(true)?;
@@ -248,10 +263,7 @@ impl ManagedChild {
             Ok(())
         })();
         if let Err(err) = launch {
-            unsafe {
-                TerminateProcess(raw(&child), 125);
-                WaitForSingleObject(raw(&child), 2000);
-            }
+            reap_failed_launch(&child, &job)?;
             return Err(err);
         }
         Ok(Self {
@@ -617,9 +629,11 @@ impl Process {
 
     pub(crate) fn cancel(&mut self) -> io::Result<()> {
         self.clear_scope_registration();
-        if let Some(job) = self.job.take() {
-            // Drop still executes KILL_ON_JOB_CLOSE even if the explicit termination fails.
-            ok(unsafe { TerminateJobObject(raw(&job), 125) })?;
+        self.cancel_deadline
+            .get_or_insert_with(|| Instant::now() + KILL_WAIT_TIMEOUT);
+        // TerminateJobObject is asynchronous. Keep the handle for accounting.
+        if let Some(job) = self.job.as_ref() {
+            ok(unsafe { TerminateJobObject(raw(job), 125) })?;
         }
         Ok(())
     }
@@ -627,20 +641,29 @@ impl Process {
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<i32>> {
         match unsafe { WaitForSingleObject(raw(&self.child), 0) } {
             WAIT_SIGNALED => self.wait().map(Some),
+            WAIT_TIMEOUT
+                if self
+                    .cancel_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline) =>
+            {
+                Err(io::ErrorKind::TimedOut.into())
+            }
             WAIT_TIMEOUT => Ok(None),
             _ => Err(io::Error::last_os_error()),
         }
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<i32> {
-        if unsafe { WaitForSingleObject(raw(&self.child), FOREVER) } != WAIT_SIGNALED {
-            return Err(io::Error::last_os_error());
-        }
+        let timeout = self.cancel_deadline.map_or(FOREVER, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX - 1)) as u32
+        });
+        wait_for_handle(raw(&self.child), timeout)?;
         let mut code = 0;
         ok(unsafe { GetExitCodeProcess(raw(&self.child), &mut code) })?;
-        // No background descendant should outlive the authorized turn.
-        self.clear_scope_registration();
-        self.job.take();
+        self.kill_and_wait()?;
         let exit = if code >= 0x8000_0000 {
             (code & 0x7fff_ffff).max(1) as i32
         } else {
@@ -649,14 +672,23 @@ impl Process {
         Ok(exit)
     }
 
-    pub(crate) fn reap_on_drop(&mut self) {
+    pub(crate) fn kill_and_wait(&mut self) -> io::Result<()> {
         self.clear_scope_registration();
-        self.job.take();
-    }
-
-    pub(crate) fn kill_and_wait(&mut self) {
-        let _ = self.cancel();
-        let _ = self.wait();
+        let job = self
+            .job
+            .take()
+            .ok_or_else(|| io::Error::other("missing supervisor job"))?;
+        let deadline = self
+            .cancel_deadline
+            .unwrap_or_else(|| Instant::now() + KILL_WAIT_TIMEOUT);
+        let result = drain_job_until(&job, &self.child, deadline);
+        if result.is_err() {
+            // A failed snapshot can precede the drain's termination request.
+            // Preserve kill-on-close and explicitly terminate even if a sampler
+            // briefly holds another Arc to this Job.
+            let _ = unsafe { TerminateJobObject(raw(&job), 125) };
+        }
+        result
     }
 
     pub(crate) fn cleanup_scope(&mut self) {
@@ -822,9 +854,7 @@ pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
         Ok(())
     })();
     if let Err(error) = launch {
-        unsafe {
-            TerminateProcess(raw(&child), 125);
-        }
+        reap_failed_launch(&child, &job)?;
         return Err(error);
     }
     if let Some(marker) = scope.as_ref() {
@@ -838,6 +868,7 @@ pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
             job: Some(job),
             scope,
             pid: pi.dwProcessId,
+            cancel_deadline: None,
         },
         control: Box::new(File::from(input_host)),
         stdout: Box::new(File::from(output_host)),
@@ -1461,6 +1492,15 @@ mod tests {
     fn manual_reset_event(signaled: bool) -> OwnedHandle {
         owned(unsafe { CreateEventW(null(), 1, i32::from(signaled), null()) })
             .expect("CreateEventW should succeed")
+    }
+
+    #[test]
+    fn failed_launch_without_job_evidence_is_unconfirmed() {
+        let child = exited_child_handle();
+        let wrong_job = manual_reset_event(true);
+        let err = reap_failed_launch(&child, &wrong_job).unwrap_err();
+        assert!(crate::is_stop_unconfirmed(&err));
+        reap_failed_launch(&child, &kill_on_close_job().unwrap()).unwrap();
     }
 
     #[test]

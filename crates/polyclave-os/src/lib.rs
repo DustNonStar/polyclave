@@ -259,6 +259,29 @@ pub struct SpawnSpec {
     pub released: PathBuf,
 }
 
+#[derive(Debug)]
+struct StopUnconfirmed(io::Error);
+
+impl std::fmt::Display for StopUnconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "supervisor stop unconfirmed: {}", self.0)
+    }
+}
+
+impl std::error::Error for StopUnconfirmed {}
+
+fn unconfirmed(error: io::Error) -> io::Error {
+    io::Error::other(StopUnconfirmed(error))
+}
+
+/// A failed start or wait with this error must not authorize workspace reuse.
+/// Confirmation covers the owned group/Job, not an escaped Unix writer.
+pub fn is_stop_unconfirmed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<StopUnconfirmed>())
+}
+
 pub struct Supervised {
     process: platform::Process,
     control: Option<Box<dyn Write + Send>>,
@@ -266,6 +289,7 @@ pub struct Supervised {
     stderr: Option<Box<dyn Read + Send>>,
     identity: ProcessIdentity,
     released: bool,
+    stopped: bool,
 }
 
 impl Supervised {
@@ -298,37 +322,49 @@ impl Supervised {
         self.stderr.take()
     }
 
+    /// Request termination. Only wait/try_wait or try_kill_and_wait confirms it.
     pub fn cancel(&mut self) -> io::Result<()> {
         self.control.take();
-        self.process.cancel()
+        self.process.cancel().map_err(unconfirmed)
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        let status = self.process.try_wait()?;
+        let status = self.process.try_wait().map_err(unconfirmed)?;
         if status.is_some() {
+            self.stopped = true;
             self.process.cleanup_scope();
         }
         Ok(status)
     }
 
     pub fn wait(&mut self) -> io::Result<i32> {
-        let status = self.process.wait();
+        let status = self.process.wait().map_err(unconfirmed)?;
+        self.stopped = true;
         self.process.cleanup_scope();
-        status
+        Ok(status)
     }
 
-    /// Terminates the supervisor, its descendants, its process group, and any
-    /// remaining processes carrying this turn's scope marker, then reaps it.
-    pub fn kill_and_wait(&mut self) {
+    /// Force a bounded stop and require positive group/Job drain evidence.
+    pub fn try_kill_and_wait(&mut self) -> io::Result<()> {
         self.control.take();
-        self.process.kill_and_wait();
+        if !self.stopped {
+            self.process.kill_and_wait().map_err(unconfirmed)?;
+            self.stopped = true;
+        }
+        Ok(())
+    }
+
+    /// Compatibility cleanup. Call try_kill_and_wait when reuse needs evidence.
+    pub fn kill_and_wait(&mut self) {
+        if let Err(error) = self.try_kill_and_wait() {
+            let _ = writeln!(io::stderr(), "polyclave-os: {error}");
+        }
     }
 }
 
 impl Drop for Supervised {
     fn drop(&mut self) {
-        self.control.take();
-        self.process.reap_on_drop();
+        self.kill_and_wait();
     }
 }
 
@@ -369,8 +405,9 @@ pub fn spawn_supervised(spec: &SpawnSpec) -> io::Result<Supervised> {
         Ok(v) => v,
         Err(error) => {
             control.take();
-            let _ = process.cancel();
-            process.reap_on_drop();
+            // A broken wrapper may never observe EOF or even install its
+            // parent guard. Reap it here, before the caller can retry.
+            process.kill_and_wait().map_err(unconfirmed)?;
             return Err(error);
         }
     };
@@ -381,6 +418,7 @@ pub fn spawn_supervised(spec: &SpawnSpec) -> io::Result<Supervised> {
         stderr: Some(handle.stderr),
         identity,
         released: false,
+        stopped: false,
     })
 }
 

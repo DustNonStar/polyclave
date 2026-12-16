@@ -131,3 +131,132 @@ fn normal_exit_does_not_leave_background_group_members() {
         }
     }
 }
+
+#[cfg(unix)]
+fn scripted_supervisor(root: &Path, mode: &str) -> SpawnSpec {
+    use std::os::unix::fs::PermissionsExt;
+    let mut spec = spec(root);
+    let wrapper = root.join("vendor-supervisor");
+    // The wrapper receives --supervisor-exec, a marker and the fixture binary.
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$$\" > supervisor.pid\nexec \"$3\" {mode}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    spec.supervisor = wrapper;
+    spec.env.push(("OS_FIXTURE_LIFELINE".into(), root.into()));
+    spec
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_ready_reaps_the_noncooperating_wrapper_and_helper_before_return() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = scripted_supervisor(dir.path(), "tree");
+    // The helper reports its PID instead of the expected ready line. The
+    // supervisor waits on it and neither process observes EOF on the control pipe.
+    let err = spawn_supervised(&spec).err().expect("malformed ready");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    let pid: u32 = std::fs::read_to_string(dir.path().join("supervisor.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_identity(pid).unwrap().is_none());
+    assert_ne!(unsafe { libc::kill(-(pid as i32), 0) }, 0);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    assert!(!spec.released.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_released_controller_waits_for_the_execed_workers_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    spec.args = vec![
+        "-c".into(),
+        r#"exec "$@""#.into(),
+        "vendor-cli".into(),
+        spec.worker.into_os_string(),
+        "tree".into(),
+    ];
+    spec.worker = "/bin/sh".into();
+    spec.env
+        .push(("OS_FIXTURE_LIFELINE".into(), dir.path().into()));
+    let mut host = spawn_supervised(&spec).unwrap();
+    let mut out = host.take_stdout().unwrap();
+    host.go(b"").unwrap();
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let leaf = line.trim().strip_prefix("leaf:").unwrap().parse().unwrap();
+    let identity = process_identity(leaf).unwrap().unwrap();
+    drop(host);
+    assert_ne!(process_identity(leaf).unwrap().as_ref(), Some(&identity));
+    assert!(spec.released.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_escalates_if_the_supervisor_ignores_control_eof() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let spec = scripted_supervisor(dir.path(), "ignore-control");
+    let mut host = spawn_supervised(&spec).unwrap();
+    let id = host.identity().clone();
+    host.cancel().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = host.try_wait().unwrap() {
+            assert_ne!(status, 0);
+            break;
+        }
+        if Instant::now() >= deadline {
+            host.kill_and_wait();
+            panic!("uncooperative supervisor blocked cancellation");
+        }
+        std::thread::yield_now();
+    }
+    assert_ne!(process_identity(id.pid).unwrap().as_ref(), Some(&id));
+    assert!(!spec.released.exists());
+}
+
+#[test]
+fn cancellation_waits_for_the_helpers_exit_before_confirming_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    spec.args.push("tree".into());
+    spec.env
+        .push(("OS_FIXTURE_LIFELINE".into(), dir.path().into()));
+    let mut host = spawn_supervised(&spec).unwrap();
+    let mut out = host.take_stdout().unwrap();
+    host.go(b"").unwrap();
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    let pid = line.trim().strip_prefix("leaf:").unwrap().parse().unwrap();
+    let identity = process_identity(pid).unwrap().unwrap();
+    host.cancel().unwrap();
+    assert_ne!(host.wait().unwrap(), 0);
+    assert_ne!(process_identity(pid).unwrap().as_ref(), Some(&identity));
+}
+
+#[cfg(unix)]
+#[test]
+fn losing_ownership_never_turns_a_missing_process_into_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = spec(dir.path());
+    let mut host = spawn_supervised(&spec).unwrap();
+    host.cancel().unwrap();
+    let pid = host.identity().pid as i32;
+    // Simulate a competing reaper, only for this fixture's own direct child.
+    assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
+    let err = host.wait().unwrap_err();
+    assert!(polyclave_os::is_stop_unconfirmed(&err));
+    assert!(polyclave_os::is_stop_unconfirmed(
+        &host.try_kill_and_wait().unwrap_err()
+    ));
+    assert!(!spec.released.exists());
+}
