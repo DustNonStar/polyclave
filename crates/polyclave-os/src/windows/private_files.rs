@@ -131,7 +131,13 @@ pub(crate) fn check(file: &File, dir: bool, private: bool) -> io::Result<String>
         ok(GetAce(expected, 0, &mut ace))?;
         let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
         let sid = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
-        if owner.is_null() || EqualSid(owner, sid) == 0 || acl.is_null() {
+        if owner.is_null() || acl.is_null() {
+            return Err(unsafe_entry());
+        }
+        // New objects carry the token's default owner (TokenOwner), which
+        // differs from the token user when running as an elevated
+        // administrator; the private DACL still grants only the user SID.
+        if EqualSid(owner, sid) == 0 && sid_string(owner)? != default_owner_sid()? {
             return Err(unsafe_entry());
         }
         if !private {

@@ -3244,14 +3244,15 @@ for line in sys.stdin:
         use std::io::BufRead;
         use std::process::{Command, Stdio};
 
-        let mut child = Command::new("python3")
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut child = Command::new(python)
             .arg("-c")
             .arg(script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("python3 fake cli must spawn");
+            .expect("python fake cli must spawn");
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
         let (send, receive) = std::sync::mpsc::sync_channel(64);

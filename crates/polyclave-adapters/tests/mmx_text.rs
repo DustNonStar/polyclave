@@ -1,3 +1,7 @@
+//! The fake `mmx` fixture is a pair of POSIX shell scripts, so this target runs
+//! on Unix only.
+#![cfg(unix)]
+
 use polyclave_adapters::{run_text, MmxError, MmxMessage, MmxTextRequest, MmxUsage};
 use polyclave_os::{kill_process_tree, process_identity};
 use std::path::{Path, PathBuf};

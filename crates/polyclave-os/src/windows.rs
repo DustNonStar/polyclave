@@ -1204,34 +1204,50 @@ impl Drop for Local {
 #[path = "windows/private_files.rs"]
 pub(crate) mod private_files;
 
-fn only_current_user() -> io::Result<Local> {
+fn token_info(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
     let mut token = null_mut();
     ok(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
     let token = owned(token)?;
     let mut len = 0;
     unsafe {
-        GetTokenInformation(raw(&token), TokenUser, null_mut(), 0, &mut len);
+        GetTokenInformation(raw(&token), class, null_mut(), 0, &mut len);
     }
     if len == 0 {
         return Err(io::Error::last_os_error());
     }
     let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-    ok(unsafe {
-        GetTokenInformation(
-            raw(&token),
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            len,
-            &mut len,
-        )
-    })?;
-    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
-    let mut sid = null_mut();
-    ok(unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid) })?;
-    let sid_mem = Local(sid.cast());
-    let n = (0..).take_while(|&i| unsafe { *sid.add(i) != 0 }).count();
-    let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(sid, n) })
+    let result = unsafe {
+        GetTokenInformation(raw(&token), class, buf.as_mut_ptr().cast(), len, &mut len)
+    };
+    ok(result)?;
+    Ok(buf)
+}
+
+fn sid_string(sid: *mut c_void) -> io::Result<String> {
+    let mut string = null_mut();
+    ok(unsafe { ConvertSidToStringSidW(sid, &mut string) })?;
+    let allocated = Local(string.cast());
+    let n = (0..).take_while(|&i| unsafe { *string.add(i) != 0 }).count();
+    let result = String::from_utf16(unsafe { std::slice::from_raw_parts(string, n) })
         .map_err(io::Error::other)?;
+    drop(allocated);
+    Ok(result)
+}
+
+fn current_user_sid() -> io::Result<String> {
+    let buf = token_info(TokenUser)?;
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+fn default_owner_sid() -> io::Result<String> {
+    let buf = token_info(TokenOwner)?;
+    let owner = unsafe { &*buf.as_ptr().cast::<TOKEN_OWNER>() };
+    sid_string(owner.Owner)
+}
+
+fn only_current_user() -> io::Result<Local> {
+    let sid = current_user_sid()?;
     let mut sd = null_mut();
     ok(unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -1241,7 +1257,6 @@ fn only_current_user() -> io::Result<Local> {
             null_mut(),
         )
     })?;
-    drop(sid_mem);
     Ok(Local(sd))
 }
 
@@ -1269,7 +1284,7 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
         CreateFileW(
             w(path.as_os_str()).as_ptr(),
             GENERIC_WRITE,
-            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &security_attributes(&sd),
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
