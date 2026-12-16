@@ -1860,7 +1860,7 @@ impl Store {
         })
     }
 
-    /// Records a new head after a revise push. Refused while auto-merge is armed.
+    /// Records the R1-verified candidate for review before publication. Refused while auto-merge is armed.
     pub fn set_pr_head(&self, gate_id: &str, head_sha: &str) -> Result<PrGateDto> {
         ensure(!head_sha.is_empty(), "head sha is required")?;
         let (gate_id, head_sha) = (gate_id.to_owned(), head_sha.to_owned());
@@ -1934,6 +1934,32 @@ impl Store {
                     input.coverage.map(|v| serde_json::to_string(&v)).transpose().map_err(|_| Error::ConflictError)?
                 ],
             )?;
+            publish_pr_gate(db, &gate_id)
+        })
+    }
+
+    /// Complete the local approval's remote receipt, never an earlier round.
+    pub fn link_published_review(
+        &self,
+        gate_id: &str,
+        review_id: &str,
+        head: &str,
+        github_id: i64,
+    ) -> Result<PrGateDto> {
+        let (gate_id, review_id, head) =
+            (gate_id.to_owned(), review_id.to_owned(), head.to_owned());
+        self.write(move |db| {
+            let (status, _, current) = gate_state(db, &gate_id)?;
+            if status != PrGateStatus::Reviewing
+                || current != head
+                || db.execute(
+                    "UPDATE pr_reviews SET github_review_id=?1 WHERE id=?2 AND pr_gate_id=?3
+                 AND reviewed_sha=?4 AND verdict='approve' AND github_review_id IS NULL",
+                    params![github_id, review_id, gate_id, head],
+                )? != 1
+            {
+                return Err(Error::ConflictError);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }

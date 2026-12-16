@@ -2095,6 +2095,9 @@ async fn pr_gate_defaults_route_reports_policy_origin_reviewer_and_verification(
 async fn repository_override_defaults_and_local_fallback() {
     use polyclave_proto::{ProtectedMode, RepoScmSettingDto, ScmPolicy};
     let (dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_review_policy(ReviewMode::Off, vec![], 2, ScmPolicy::SingleAccount)
+        .unwrap();
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
     hub.store
         .set_repo_scm_setting(RepoScmSettingDto {
@@ -2228,6 +2231,14 @@ async fn pr_gate_http_and_tool_accept_omitted_repo_slug() {
 #[tokio::test]
 async fn missing_origin_selects_local_without_credentials_and_strict_does_not_fallback() {
     let (dir, hub, _rx) = test_hub().await;
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
     let snapshot_run_id = run_id.clone();
     hub.store.write(move |db| {
@@ -9347,3 +9358,237 @@ mod job_branch_tests;
 
 mod device_access;
 mod mesh_admission;
+
+#[tokio::test]
+async fn gate_mode_cannot_be_downgraded_by_http_or_hub_tool() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    hub.store
+        .hub_enqueue("hub", "gate-mode", "open gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    for (policy, requested) in [
+        (ReviewMode::DailyHeterogeneous, "off"),
+        (ReviewMode::TokenSaverBlind, "daily_heterogeneous"),
+        (ReviewMode::MilestoneCrossReview, "token_saver_blind"),
+    ] {
+        hub.store
+            .set_review_policy(policy, vec![], 2, polyclave_proto::ScmPolicy::SingleAccount)
+            .unwrap();
+        let response = daemon_router(&hub)
+            .oneshot(authed_post(
+                &format!("/api/pr-gates/{run_id}/run"),
+                json!({"review_mode":requested}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{policy:?} -> {requested}"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&body).contains("review policy"));
+        let err = hub
+            .call_tool(
+                &scope,
+                "run_pr_gate",
+                json!({"run_id":run_id,"review_mode":requested}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("review policy"), "{err:?}");
+        assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    }
+    // Keeping the mode name but reducing the required seats is not an override.
+    let preset = |model: &str| RolePresetDto {
+        role: AgentRole::Reviewer,
+        vendor: Vendor::Claude,
+        model: Some(model.to_owned()),
+        reasoning_effort: None,
+        updated_at: String::new(),
+    };
+    hub.store
+        .set_review_policy(
+            ReviewMode::TokenSaverBlind,
+            vec![preset("first"), preset("second")],
+            2,
+            polyclave_proto::ScmPolicy::SingleAccount,
+        )
+        .unwrap();
+    let err = hub
+        .call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({"run_id":run_id,
+        "reviewers":[{"vendor":"claude","model":"first"}]}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("configured blind reviewer"),
+        "{err:?}"
+    );
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    // The same explicit off setting is valid when the host policy grants it.
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    let gate = hub
+        .call_tool(
+            &scope,
+            "run_pr_gate",
+            json!({"run_id":run_id,"review_mode":"off"}),
+        )
+        .await
+        .unwrap();
+    let id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(id).await;
+    let gate = hub.store.pr_gate(id).unwrap();
+    assert_eq!(
+        gate.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    assert_eq!(gate.review_mode, Some(ReviewMode::Off));
+    assert!(gate.reviews.is_empty());
+    assert!(!gate.auto_merge_armed);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn gate_mode_rechecks_policy_after_preparation_and_honors_snapshot() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let inputs = |target: &str, review_mode| PrGateRunInputs {
+        target_id: target.to_owned(),
+        resume_gate_id: None,
+        ticket_id: None,
+        repo_cwd: None,
+        hub_session_id: None,
+        repo_slug: None,
+        branch: None,
+        job_branch: None,
+        head_sha: None,
+        pr_title: None,
+        pr_body: None,
+        is_high_risk: None,
+        reviewers: None,
+        review_mode,
+        work_list: None,
+    };
+    let policy = |mode| {
+        hub.store
+            .set_review_policy(mode, vec![], 2, polyclave_proto::ScmPolicy::LocalOnly)
+            .unwrap()
+    };
+    policy(ReviewMode::Off);
+    let (req, deps, _) = hub.prepare_pr_gate_run(inputs(&run_id, None)).ok().unwrap();
+    policy(ReviewMode::DailyHeterogeneous);
+    let err = hub.start_pr_gate_async(deps, req).await.unwrap_err();
+    assert!(err.to_string().contains("review policy"), "{err:?}");
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    let (req, _, _) = hub
+        .prepare_pr_gate_run(inputs(&run_id, Some(ReviewMode::MilestoneCrossReview)))
+        .ok()
+        .unwrap();
+    let (gate, _) = polyclave_hub::pr_gate::admit_pr_gate(&hub.store, &req).unwrap();
+    policy(ReviewMode::Off);
+    assert!(matches!(
+        hub.prepare_pr_gate_run(inputs(&gate.id, Some(ReviewMode::Off))),
+        Err(PrGatePrepError::Invalid(_))
+    ));
+    let (frozen, _, _) = hub
+        .prepare_pr_gate_run(inputs(&gate.id, None))
+        .ok()
+        .unwrap();
+    assert_eq!(frozen.review_mode, Some(ReviewMode::MilestoneCrossReview));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn gate_mode_job_branch_requires_an_independent_review_and_keeps_its_snapshot() {
+    let (dir, hub, _rx) = test_hub().await;
+    let branch = "lead/review-mode";
+    let (_, _, id, base, _, head) = setup_two_run_job_branch_fixture(dir.path(), &hub, branch);
+    let policy = |mode| {
+        hub.store
+            .set_review_policy(mode, vec![], 2, polyclave_proto::ScmPolicy::LocalOnly)
+            .unwrap()
+    };
+    policy(ReviewMode::Off);
+    let response = daemon_router(&hub)
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{id}/run"),
+            json!({"branch":branch, "review_mode":"off"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: id.clone(),
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: branch.into(),
+                base_branch: "main".into(),
+                base_sha: base,
+                head_sha: head,
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("token_saver_blind".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    let req = |review_mode| PrGateRunInputs {
+        target_id: id.clone(),
+        resume_gate_id: Some(gate.id.clone()),
+        ticket_id: None,
+        repo_cwd: None,
+        hub_session_id: None,
+        repo_slug: None,
+        branch: Some(branch.into()),
+        job_branch: None,
+        head_sha: None,
+        pr_title: None,
+        pr_body: None,
+        is_high_risk: None,
+        reviewers: None,
+        review_mode,
+        work_list: None,
+    };
+    let (frozen, _, _) = hub.prepare_pr_gate_run(req(None)).ok().unwrap();
+    assert_eq!(frozen.review_mode, Some(ReviewMode::TokenSaverBlind));
+    assert!(matches!(
+        hub.prepare_pr_gate_run(req(Some(ReviewMode::DailyHeterogeneous))),
+        Err(PrGatePrepError::Invalid(_))
+    ));
+    policy(ReviewMode::MilestoneCrossReview);
+    assert!(matches!(
+        hub.prepare_pr_gate_run(req(None)),
+        Err(PrGatePrepError::Invalid(_))
+    ));
+    assert_eq!(hub.store.pr_gate(&gate.id).unwrap(), gate);
+    hub.close().await;
+}

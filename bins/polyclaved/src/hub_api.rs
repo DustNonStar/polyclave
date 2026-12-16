@@ -2388,6 +2388,16 @@ impl Hub {
                     req.branch
                 )));
             }
+            polyclave_hub::pr_gate::checked_review_mode(
+                existing.kind,
+                self.store
+                    .get_review_policy()
+                    .map_err(|_| Error::Store)?
+                    .mode,
+                existing.review_mode,
+                req.review_mode,
+            )
+            .map_err(|reason| Error::Refused(reason.to_owned()))?;
             let already_running = {
                 let tasks = self.lifecycle.pr_gate_tasks.lock().await;
                 tasks
@@ -2598,7 +2608,13 @@ impl Hub {
             .get_review_policy()
             .map_err(|_| PrGatePrepError::Internal)?;
         let scm_policy = gate.scm_policy.unwrap_or(policy.scm_policy);
-        let mode = gate.review_mode.unwrap_or(policy.mode);
+        let mode = polyclave_hub::pr_gate::checked_review_mode(
+            gate.kind,
+            policy.mode,
+            gate.review_mode,
+            None,
+        )
+        .map_err(PrGatePrepError::Invalid)?;
         let reviewers = if gate.status == polyclave_proto::PrGateStatus::AwaitingChecks {
             Vec::new()
         } else {
@@ -3400,16 +3416,32 @@ impl Hub {
         // Path scope is the Ticket's mandate, never the caller's list.
         let touched_paths = mandate_paths;
         let is_high_risk = inputs.is_high_risk.unwrap_or(false);
-        let mode = inputs
-            .review_mode
-            .or_else(|| existing_gate.as_ref().and_then(|g| g.review_mode))
-            .unwrap_or(policy.mode);
-        if kind == polyclave_proto::PrGateKind::JobBranch && mode == ReviewMode::Off {
-            return Err(PrGatePrepError::Invalid(
-                "job-branch gates require a reviewer",
-            ));
-        }
-        let resuming_awaiting_checks = existing_gate.as_ref().is_some_and(|g| {
+        // A run or ticket URL can also name the gate through resume_gate_id.
+        // Resolve just its review snapshot; start_pr_gate_locked still checks
+        // the project, ticket, status, head and branch before resuming.
+        let resume_snapshot = match (existing_gate.as_ref(), effective_resume_gate_id.as_deref()) {
+            (None, Some(id)) => match self.store.pr_gate(id) {
+                Ok(g) if g.ticket_id == run.ticket_id && g.kind == kind => Some(g),
+                Ok(_) | Err(polyclave_store::Error::NotFound) => None,
+                Err(_) => return Err(PrGatePrepError::Internal),
+            },
+            _ => None,
+        };
+        let review_gate = existing_gate.as_ref().or(resume_snapshot.as_ref());
+        let frozen = review_gate.and_then(|g| g.review_mode);
+        let mode = match (kind, frozen, inputs.review_mode) {
+            // Reading a per-run snapshot isn't permission to rerun it. Keep
+            // the dedicated refusal in start_pr_gate_locked for this case.
+            (polyclave_proto::PrGateKind::PerRun, Some(saved), None) => saved,
+            _ => polyclave_hub::pr_gate::checked_review_mode(
+                kind,
+                policy.mode,
+                frozen,
+                inputs.review_mode,
+            )
+            .map_err(PrGatePrepError::Invalid)?,
+        };
+        let resuming_awaiting_checks = review_gate.is_some_and(|g| {
             g.kind == polyclave_proto::PrGateKind::JobBranch
                 && g.status == polyclave_proto::PrGateStatus::AwaitingChecks
         });

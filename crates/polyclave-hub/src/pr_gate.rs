@@ -29,6 +29,8 @@ use std::{
 };
 
 mod ci;
+mod candidate;
+use candidate::{CandidateReview, ReviewAnchor};
 
 const MAX_REVISE_ROUNDS: u32 = 2;
 
@@ -356,7 +358,8 @@ pub struct ReviewPlan {
     pub too_large: bool,
 }
 
-fn coverage(plan: &ReviewPlan, base: &str, head: &str) -> Result<ReviewCoverageDto> {
+/// Fingerprint the chunks of a host-generated plan for this exact range.
+pub fn coverage(plan: &ReviewPlan, base: &str, head: &str) -> Result<ReviewCoverageDto> {
     let expected: std::collections::HashSet<_> =
         plan.files.iter().map(|f| f.path.clone()).collect();
     let mut covered = std::collections::HashSet::new();
@@ -3051,8 +3054,6 @@ pub fn repository_high_risk_reason(
 }
 
 fn select_reviewers_for_gate(store: &Store, req: &RunPrGateRequest) -> Result<Vec<ReviewerSpec>> {
-    let (author_cli, author_model, _) = lookup_author_launch(store, &req.run_id)?;
-    let author_vendor = model_vendor(author_cli, author_model.as_deref().unwrap_or("default"));
     let is_high_risk = req.is_high_risk
         || polyclave_core::scope::read_touched_paths(
             &req.mirror_path,
@@ -3061,6 +3062,16 @@ fn select_reviewers_for_gate(store: &Store, req: &RunPrGateRequest) -> Result<Ve
         )
         .map(|paths| host_high_risk_reason(&paths).is_some())
         .unwrap_or(true);
+    select_for_risk(store, req, is_high_risk)
+}
+
+fn select_for_risk(
+    store: &Store,
+    req: &RunPrGateRequest,
+    is_high_risk: bool,
+) -> Result<Vec<ReviewerSpec>> {
+    let (author_cli, author_model, _) = lookup_author_launch(store, &req.run_id)?;
+    let author_vendor = model_vendor(author_cli, author_model.as_deref().unwrap_or("default"));
     let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
     if req.kind == PrGateKind::JobBranch && mode == ReviewMode::Off {
         return Err(Error::Policy);
@@ -3131,6 +3142,76 @@ fn select_reviewers_for_gate(store: &Store, req: &RunPrGateRequest) -> Result<Ve
     Ok(selected)
 }
 
+/// A request may opt into stronger review, but cannot undo an admitted
+/// gate's mode or weaken the current host requirement. Blind modes retain
+/// *all* configured seats; the milestone mode also requires a second pass.
+pub fn checked_review_mode(
+    kind: PrGateKind,
+    active: ReviewMode,
+    snapshot: Option<ReviewMode>,
+    requested: Option<ReviewMode>,
+) -> std::result::Result<ReviewMode, &'static str> {
+    let mode = requested.or(snapshot).unwrap_or(active);
+    if kind == PrGateKind::JobBranch && mode == ReviewMode::Off {
+        return Err("job-branch gates require a reviewer");
+    }
+    if snapshot.is_some_and(|frozen| frozen != mode) {
+        return Err("review policy: cannot replace a gate's frozen review mode");
+    }
+    let permitted = match active {
+        ReviewMode::Off => true,
+        ReviewMode::DailyHeterogeneous => mode != ReviewMode::Off,
+        ReviewMode::TokenSaverBlind => matches!(
+            mode,
+            ReviewMode::TokenSaverBlind | ReviewMode::MilestoneCrossReview
+        ),
+        ReviewMode::MilestoneCrossReview => mode == ReviewMode::MilestoneCrossReview,
+    };
+    if !permitted {
+        return Err("review policy: requested mode would lower the host requirement");
+    }
+    Ok(mode)
+}
+
+fn enforce_review_policy(
+    store: &Store,
+    req: &RunPrGateRequest,
+    gate: Option<&PrGateDto>,
+) -> Result<ReviewMode> {
+    let policy = store.get_review_policy().map_err(map_store_err)?;
+    let mode = checked_review_mode(
+        req.kind,
+        policy.mode,
+        gate.and_then(|g| g.review_mode),
+        Some(req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous)),
+    )
+    .map_err(|reason| Error::Refused(reason.to_owned()))?;
+    // A caller-supplied list must not discard a mandatory seat, even if
+    // the mode name stays the same. Consume duplicates only once. Recovery
+    // at AwaitingChecks verifies existing receipts without launching seats.
+    if matches!(
+        policy.mode,
+        ReviewMode::TokenSaverBlind | ReviewMode::MilestoneCrossReview
+    ) && !gate.is_some_and(|g| g.status == PrGateStatus::AwaitingChecks)
+    {
+        let mut available: Vec<_> = req.reviewers.iter().collect();
+        for seat in policy.blind_seats {
+            let model = normalize_reviewer_model(seat.model.as_deref().unwrap_or_default());
+            let Some(index) = available.iter().position(|r| {
+                r.vendor == seat.vendor
+                    && normalize_reviewer_model(&r.model) == model
+                    && r.reasoning_effort == seat.reasoning_effort
+            }) else {
+                return Err(Error::Refused(
+                    "review policy: missing a configured blind reviewer".into(),
+                ));
+            };
+            available.swap_remove(index);
+        }
+    }
+    Ok(mode)
+}
+
 /// Admits a PR gate synchronously: checks global pause, heterogeneous reviewer
 /// selection, non-empty diff range, and creates the `pending` PR gate row
 /// (enforcing I1: at most one active/armed gate per Run).
@@ -3142,7 +3223,11 @@ pub fn admit_pr_gate(
     {
         return Err(Error::Policy);
     }
-    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+    if req.kind == PrGateKind::JobBranch && req.review_mode == Some(ReviewMode::Off) {
+        return Err(Error::Policy);
+    }
+    // Re-read here, after async request preparation, before creating a row.
+    let mode = enforce_review_policy(store, req, None)?;
     let selected_reviewers = select_reviewers_for_gate(store, req)?;
 
     // The reviewed range must exist: a Run whose verified head is its own base
@@ -3258,6 +3343,7 @@ pub async fn recover_and_resume_job_branch_gate(
     {
         return Ok(gate);
     }
+    enforce_review_policy(&deps.store, &req, Some(&gate))?;
     let selected_reviewers = if gate.status == PrGateStatus::AwaitingChecks {
         Vec::new()
     } else {
@@ -3279,6 +3365,15 @@ pub async fn execute_admitted_pr_gate(
     req: RunPrGateRequest,
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
+    if req.kind != gate.kind
+        || gate
+            .review_mode
+            .is_some_and(|m| m != req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous))
+    {
+        return Err(Error::Refused(
+            "review policy: gate snapshot mismatch".into(),
+        ));
+    }
     match gate.kind {
         PrGateKind::PerRun => execute_per_run_pr_gate(deps, gate, req, selected_reviewers).await,
         PrGateKind::JobBranch => execute_job_branch_gate(deps, gate, req, selected_reviewers).await,
@@ -3537,120 +3632,20 @@ async fn execute_per_run_pr_gate(
         }
     }
 
-    // Push exactly the R1-verified SHA from the authoritative mirror, then
-    // open/find the PR. The pusher confirms the remote tip equals that SHA.
-    // A publish refusal means the destination branch is not this gate's to
-    // overwrite: nothing was pushed, and a human decides rather than the gate
-    // forcing the branch.
-    let pr_number = if let Some(target) = target.as_ref() {
-        check_publication_source(&deps.store, &gate.id, &req, &current_head, None)?;
-        let Some(body) =
-            publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &current_head)
-        else {
-            return escalate(
-                deps,
-                &gate.id,
-                req.hub_session_id.as_deref(),
-                "publication_refused",
-                "PR draft withheld: check source, length and private content; nothing was pushed",
-            );
-        };
-
-        match deps
-        .pusher
-        .push_verified_sha(target, &req.mirror_path, &current_head, &req.branch, None)
-        .await
-    {
-        Ok(()) => {}
-        Err(Error::Publish) => {
-            return escalate(
-                deps,
-                &gate.id,
-                req.hub_session_id.as_deref(),
-                "push_refused",
-                &format!(
-                    "refusing to publish {current_head} to {} on branch {}: the branch already holds a different commit, so pushing would overwrite work this gate did not create; nothing was pushed and no PR was opened",
-                    req.repo_slug, req.branch
-                ),
-            );
-        }
-        Err(Error::Policy) => return escalate(
-            deps,
-            &gate.id,
-            req.hub_session_id.as_deref(),
-            "push_unpublishable",
-            &format!(
-                "refusing to publish {current_head} to {} on branch {}: the SHA is not a commit of the host mirror, or the branch name is not a valid ref; nothing was pushed",
-                req.repo_slug, req.branch
-            ),
-        ),
-        Err(err) => return Err(err),
-    }
-
-        // The push awaited a separate external operation. Do not open a PR
-        // with the old draft if the stored candidate changed meanwhile.
-        check_publication_source(&deps.store, &gate.id, &req, &current_head, None)?;
-        let pr = deps
-            .scm
-            .open_or_find_pr(OpenPrRequest {
-                repo_slug: req.repo_slug.clone(),
-                head_branch: req.branch.clone(),
-                base_branch: req.base_branch.clone(),
-                title: req.pr_title.clone(),
-                body,
-            })
-            .await
-            .map_err(map_scm_err)?;
-
-        gate = deps
-            .store
-            .record_pr_opened(
-                &gate.id,
-                u32::try_from(pr.number).map_err(|_| Error::Protocol)?,
-                &pr.html_url,
-            )
-            .map_err(map_store_err)?;
-        pr.number
-    } else {
-        0
-    };
-
-    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
-    if mode == ReviewMode::Off {
-        request_designated_review(deps, &req, &gate, pr_number).await?;
-        // Review disabled: push & open PR, never arm auto-merge, require human approval.
-        let awaiting = deps
-            .store
-            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::AwaitingHumanApproval)
-            .map_err(map_store_err)?;
-        if awaiting.status != PrGateStatus::AwaitingHumanApproval {
-            return Ok(awaiting);
-        }
-        enqueue_hub_notice(
-            &deps.store,
-            req.hub_session_id.as_deref(),
-            &format!("pr_gate:{}:awaiting_human", awaiting.id),
-            &format!(
-                "PR gate {} {} with AI review off; awaiting human approval",
-                awaiting.id,
-                if local {
-                    "completed locally"
-                } else {
-                    "opened PR"
-                }
-            ),
-        );
-        return Ok(awaiting);
-    }
-
     let max_revise_rounds = req
         .max_revise_rounds
         .unwrap_or(MAX_REVISE_ROUNDS)
         .clamp(1, 10);
 
+    let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
     let mut review_history = Vec::new();
-    // Heterogeneous disposable worktree review loop (up to max_revise_rounds)
+    let mut anchor = None;
+    let mut approvals = Vec::new();
+    // Review locally. Even an R1-verified candidate is not yet publishable.
     loop {
+        if mode == ReviewMode::Off {
+            break;
+        }
         if !local && deps.store.pause_state().map_err(map_store_err)?.paused {
             return deps
                 .store
@@ -3667,7 +3662,18 @@ async fn execute_per_run_pr_gate(
         }
 
         let mut revise_comments = Vec::new();
-        let mode = req.review_mode.unwrap_or(ReviewMode::DailyHeterogeneous);
+        let candidate = match CandidateReview::prepare(deps, &req, &gate, &selected_reviewers, anchor.as_ref()) {
+            Ok(candidate) => candidate,
+            Err(Error::ReviewCoverage) => return escalate(
+                deps, &gate.id, req.hub_session_id.as_deref(), "review_coverage",
+                "Review plan does not cover every changed file",
+            ),
+            Err(_) => return escalate(
+                deps, &gate.id, req.hub_session_id.as_deref(), "review_risk",
+                "The current candidate lacks verifiable risk coverage or eligible reviewers; nothing was pushed",
+            ),
+        };
+        let selected_reviewers = &candidate.seats;
         let rounds = if mode == ReviewMode::MilestoneCrossReview {
             2
         } else {
@@ -3690,7 +3696,7 @@ async fn execute_per_run_pr_gate(
                     })
                     .collect::<Vec<_>>()
                     .join("\n---\n");
-                for spec in &selected_reviewers {
+                for spec in selected_reviewers {
                     for name in [vendor_slug(spec.vendor), spec.model.as_str()] {
                         if !name.is_empty() {
                             summary = redact_case_insensitive(&summary, name);
@@ -3701,29 +3707,9 @@ async fn execute_per_run_pr_gate(
             } else {
                 None
             };
-            let plan = review_plan(&req.mirror_path, &req.base_sha, &current_head)?;
-            let receipt = match coverage(&plan, &req.base_sha, &current_head) {
-                Ok(receipt) => receipt,
-                Err(_) => {
-                    return escalate(
-                        deps,
-                        &gate.id,
-                        req.hub_session_id.as_deref(),
-                        "review_coverage",
-                        "Review plan does not cover every changed file",
-                    )
-                }
-            };
-            let overview = format!(
-                "Commits:\n{}\nStat:\n{}\nExcluded files:\n{}",
-                plan.commits,
-                plan.stat,
-                plan.files
-                    .iter()
-                    .filter_map(|f| f.excluded.map(|r| format!("{}: {r}", f.path)))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
+            let plan = &candidate.plan;
+            let receipt = &candidate.receipt;
+            let overview = candidate.overview();
             last_overview = overview.clone();
             for (seat, spec) in selected_reviewers.iter().enumerate() {
                 let mirror = req.mirror_path.clone();
@@ -3756,7 +3742,7 @@ async fn execute_per_run_pr_gate(
                                     cross_review_summary: summary.clone(),
                                     gate_id: gate_id.clone(),
                                     repo_slug: repo_slug.clone(),
-                                    pr_number,
+                                    pr_number: 0,
                                     base_sha: base_sha.clone(),
                                     head_sha: sha.clone(),
                                     worktree_path: wt_path.clone(),
@@ -3831,7 +3817,7 @@ async fn execute_per_run_pr_gate(
                     continue;
                 }
                 if mode != ReviewMode::DailyHeterogeneous {
-                    for reviewer in &selected_reviewers {
+                    for reviewer in selected_reviewers {
                         for name in [vendor_slug(reviewer.vendor), reviewer.model.as_str()] {
                             if !name.is_empty() {
                                 outcome.comments = redact_case_insensitive(&outcome.comments, name);
@@ -3844,59 +3830,6 @@ async fn execute_per_run_pr_gate(
                         outcome.comments
                     );
                 }
-                let event = if matches!(
-                    req.scm_policy,
-                    ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
-                ) {
-                    ReviewEvent::Comment
-                } else {
-                    match outcome.verdict {
-                        ReviewVerdict::Approve => ReviewEvent::Approve,
-                        ReviewVerdict::Revise => ReviewEvent::RequestChanges,
-                    }
-                };
-                let submitted = if !local {
-                    check_publication_source(
-                        &deps.store,
-                        &gate.id,
-                        &req,
-                        &current_head,
-                        Some(pr_number),
-                    )?;
-                    let mut review = SubmitReviewRequest {
-                        scm_policy: req.scm_policy,
-                        repo_slug: req.repo_slug.clone(),
-                        pr_number,
-                        reviewed_sha: current_head.clone(),
-                        vendor: vendor_slug(spec.vendor).to_owned(),
-                        model: spec.model.clone(),
-                        event,
-                        body: if event == ReviewEvent::Comment {
-                            let verdict = if outcome.verdict == ReviewVerdict::Approve {
-                                "approve"
-                            } else {
-                                "revise"
-                            };
-                            format!("Polyclave review verdict: {verdict}\n{}", outcome.comments)
-                        } else {
-                            outcome.comments.clone()
-                        },
-                    };
-                    let Some(body) = publication::review_body(&review) else {
-                        return escalate(
-                            deps,
-                            &gate.id,
-                            req.hub_session_id.as_deref(),
-                            "publication_refused",
-                            "review withheld: check source, length and private content",
-                        );
-                    };
-                    review.body = body;
-                    Some(deps.scm.submit_review(review).await.map_err(map_scm_err)?)
-                } else {
-                    None
-                };
-
                 gate = deps
                     .store
                     .record_pr_review(
@@ -3908,19 +3841,35 @@ async fn execute_per_run_pr_gate(
                             reviewed_sha: current_head.clone(),
                             verdict: outcome.verdict,
                             comments: outcome.comments.clone(),
-                            github_review_id: submitted.map(|review| review.id as i64),
+                            github_review_id: None,
                         },
                     )
                     .map_err(map_store_err)?;
 
+                if gate.status != PrGateStatus::Reviewing {
+                    return Ok(gate);
+                }
                 if outcome.verdict == ReviewVerdict::Revise {
                     revise_comments.push(outcome.comments);
                 }
             }
         }
         if revise_comments.is_empty() {
+            if !candidate.still_current(deps, &req, &gate, &current_head)? {
+                return escalate(
+                    deps,
+                    &gate.id,
+                    req.hub_session_id.as_deref(),
+                    "review_risk",
+                    "Candidate changed during review or its risk is no longer covered",
+                );
+            }
+            if !local {
+                approvals = gate.reviews[gate.reviews.len() - candidate.seats.len()..].to_vec();
+            }
             break;
         }
+        anchor = candidate.anchor;
 
         review_history.push(revise_comments.join("\n---\n"));
         if gate.revise_rounds >= max_revise_rounds {
@@ -4054,7 +4003,7 @@ async fn execute_per_run_pr_gate(
                 req.hub_session_id.as_deref(),
                 "revise_scope_violation",
                 &format!(
-                    "the revise Worker submitted {new_head}, which touches paths outside the Run's mandate ({}); it was not pushed, so the PR still shows {current_head}",
+                    "the revise Worker submitted {new_head}, which touches paths outside the Run's mandate ({}); neither candidate was published",
                     violations.join(", ")
                 ),
             );
@@ -4072,68 +4021,206 @@ async fn execute_per_run_pr_gate(
             return Ok(escalated);
         }
 
-        // Any path allowed to change the remote PR head must confirm remote
-        // auto-merge is disarmed before pushing.
-        if let Some(target) = target.as_ref() {
-            if new_head != current_head {
-                // The lease protects against concurrent writers, not against
-                // replacing our own published history with a sibling commit.
-                if verify_strict_fast_forward(&req.mirror_path, &current_head, &new_head).is_err() {
-                    return escalate(
-                        deps,
-                        &gate.id,
-                        req.hub_session_id.as_deref(),
-                        "revise_not_fast_forward",
-                        &format!("could not verify a fast-forward from {current_head} to {new_head}; the revision was not published"),
-                    );
-                }
-                let pr_state = deps
-                    .scm
-                    .get_pr_state(&req.repo_slug, pr_number)
-                    .await
-                    .map_err(map_scm_err)?;
-                if pr_state.auto_merge_enabled {
-                    deps.scm
-                        .disable_auto_merge(&pr_state.node_id)
-                        .await
-                        .map_err(map_scm_err)?;
-                }
-            }
-
-            // A repeated SHA still verifies the exact tip and readback, but
-            // the pusher does not write it again or recreate a missing ref.
-            match deps
-                .pusher
-                .push_verified_sha(
-                    target,
-                    &req.mirror_path,
-                    &new_head,
-                    &req.branch,
-                    Some(current_head.as_str()),
-                )
-                .await
-            {
-                Ok(()) => {}
-                Err(Error::Publish) => {
-                    return escalate(
-                    deps,
-                    &gate.id,
-                    req.hub_session_id.as_deref(),
-                    "revise_push_refused",
-                    &format!(
-                        "the revision {new_head} did not replace {current_head} on branch {}: the branch moved, so the revised commit was not published and the PR still shows {current_head}",
-                        req.branch
-                    ),
-                );
-                }
-                Err(err) => return Err(err),
-            }
+        if new_head != current_head
+            && verify_strict_fast_forward(&req.mirror_path, &current_head, &new_head).is_err()
+        {
+            return escalate(
+                deps,
+                &gate.id,
+                req.hub_session_id.as_deref(),
+                "revise_not_fast_forward",
+                &format!(
+                    "could not verify a fast-forward from {current_head} to {new_head}; the revision was not published"
+                ),
+            );
         }
         current_head = new_head;
         gate = deps
             .store
             .set_pr_head(&gate.id, &current_head)
             .map_err(map_store_err)?;
+    }
+
+    // Push exactly the R1-verified SHA from the authoritative mirror, then
+    // open/find the PR. The pusher confirms the remote tip equals that SHA.
+    // A publish refusal means the destination branch is not this gate's to
+    // overwrite: nothing was pushed, and a human decides rather than the gate
+    // forcing the branch.
+    let pr_number = if let Some(target) = target.as_ref() {
+        // Preflight can precede several independent review rounds.
+        if mode != ReviewMode::Off
+            && deps
+                .pusher
+                .confirm_review_base(target, &req.mirror_path, &req.base_branch, &req.base_sha)
+                .await
+                .is_err()
+        {
+            return escalate(
+                deps,
+                &gate.id,
+                req.hub_session_id.as_deref(),
+                "review_base",
+                "The reviewed baseline changed before publication; nothing was pushed",
+            );
+        }
+        if let Some(stopped) = candidate::publication_stopped(deps, &gate)? {
+            return Ok(stopped);
+        }
+        check_publication_source(&deps.store, &gate.id, &req, &current_head, None)?;
+        let Some(pr_body) =
+            publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &current_head)
+        else {
+            return escalate(
+                deps,
+                &gate.id,
+                req.hub_session_id.as_deref(),
+                "publication_refused",
+                "PR draft withheld: check source, length and private content; nothing was pushed",
+            );
+        };
+        match deps
+            .pusher
+            .push_verified_sha(target, &req.mirror_path, &current_head, &req.branch, None)
+            .await
+        {
+            Ok(()) => {}
+            Err(Error::Publish) => {
+                return escalate(
+                    deps,
+                    &gate.id,
+                    req.hub_session_id.as_deref(),
+                    "push_refused",
+                    &format!(
+                        "refusing to publish {current_head} to {} on branch {}: the branch moved or already holds a different commit, so pushing would overwrite work this gate did not create; nothing was pushed and no PR was opened",
+                        req.repo_slug, req.branch
+                    ),
+                );
+            }
+            Err(Error::Policy) => {
+                return escalate(
+                    deps,
+                    &gate.id,
+                    req.hub_session_id.as_deref(),
+                    "push_unpublishable",
+                    &format!(
+                        "refusing to publish {current_head} to {} on branch {}: the SHA is not a commit of the host mirror, or the branch name is not a valid ref; nothing was pushed",
+                        req.repo_slug, req.branch
+                    ),
+                );
+            }
+            Err(err) => return Err(err),
+        }
+
+        if let Some(stopped) = candidate::publication_stopped(deps, &gate)? {
+            return Ok(stopped);
+        }
+        let pr = deps
+            .scm
+            .open_or_find_pr(OpenPrRequest {
+                repo_slug: req.repo_slug.clone(),
+                head_branch: req.branch.clone(),
+                base_branch: req.base_branch.clone(),
+                title: req.pr_title.clone(),
+                body: pr_body,
+            })
+            .await
+            .map_err(map_scm_err)?;
+
+        gate = deps
+            .store
+            .record_pr_opened(&gate.id, pr.number as u32, &pr.html_url)
+            .map_err(map_store_err)?;
+        pr.number
+    } else {
+        0
+    };
+
+    if mode == ReviewMode::Off {
+        request_designated_review(deps, &req, &gate, pr_number).await?;
+        // Review disabled: push & open PR, never arm auto-merge, require human approval.
+        let awaiting = deps
+            .store
+            .set_pr_gate_status_unless_terminal(&gate.id, PrGateStatus::AwaitingHumanApproval)
+            .map_err(map_store_err)?;
+        if awaiting.status != PrGateStatus::AwaitingHumanApproval {
+            return Ok(awaiting);
+        }
+        enqueue_hub_notice(
+            &deps.store,
+            req.hub_session_id.as_deref(),
+            &format!("pr_gate:{}:awaiting_human", awaiting.id),
+            &format!(
+                "PR gate {} {} with AI review off; awaiting human approval",
+                awaiting.id,
+                if local {
+                    "completed locally"
+                } else {
+                    "opened PR"
+                }
+            ),
+        );
+        return Ok(awaiting);
+    }
+
+    if !local {
+        // Persisted review IDs distinguish this final round from old verdicts,
+        // including a rejected round followed by a review of the same SHA.
+        for review in approvals {
+            if let Some(stopped) = candidate::publication_stopped(deps, &gate)? {
+                return Ok(stopped);
+            }
+            let comment = matches!(
+                req.scm_policy,
+                ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
+            );
+            let vendor = vendor_slug(review.reviewer_vendor);
+            check_publication_source(&deps.store, &gate.id, &req, &current_head, Some(pr_number))?;
+            let mut submit_req = SubmitReviewRequest {
+                scm_policy: req.scm_policy,
+                repo_slug: req.repo_slug.clone(),
+                pr_number,
+                reviewed_sha: current_head.clone(),
+                vendor: vendor.to_owned(),
+                model: review.reviewer_model.clone(),
+                event: if comment {
+                    ReviewEvent::Comment
+                } else {
+                    ReviewEvent::Approve
+                },
+                body: if comment {
+                    format!(
+                        "Polyclave review verdict: approve\n{}\n\n{}",
+                        crate::scm::format_agent_reviewer_marker(
+                            vendor,
+                            &review.reviewer_model,
+                            &current_head
+                        ),
+                        review.comments
+                    )
+                } else {
+                    review.comments
+                },
+            };
+            let Some(sanitized_body) = publication::review_body(&submit_req) else {
+                return escalate(
+                    deps,
+                    &gate.id,
+                    req.hub_session_id.as_deref(),
+                    "publication_refused",
+                    "review withheld: check source, length and private content",
+                );
+            };
+            submit_req.body = sanitized_body;
+            let submitted = deps
+                .scm
+                .submit_review(submit_req)
+                .await
+                .map_err(map_scm_err)?;
+            gate = deps
+                .store
+                .link_published_review(&gate.id, &review.id, &current_head, submitted.id as i64)
+                .map_err(map_store_err)?;
+        }
     }
 
     request_designated_review(deps, &req, &gate, pr_number).await?;
@@ -4720,6 +4807,7 @@ async fn execute_job_branch_gate(
             .clamp(1, 10);
         let mut review_history: Vec<String> = Vec::new();
         let mut resuming_revise = gate.status == PrGateStatus::ReviseRequested;
+        let mut anchor: Option<ReviewAnchor> = None;
         loop {
             if req.scm_policy != ScmPolicy::LocalOnly
                 && deps.store.pause_state().map_err(map_store_err)?.paused
@@ -4733,6 +4821,32 @@ async fn execute_job_branch_gate(
             let mut revise_comments = Vec::new();
             let mut last_overview = String::new();
             let mut already_in_revise_round = false;
+            let candidate = match CandidateReview::prepare(
+                deps,
+                &req,
+                &gate,
+                &selected_reviewers,
+                anchor.as_ref(),
+            ) {
+                Ok(candidate) => candidate,
+                Err(Error::ReviewCoverage) => {
+                    return escalate_job_branch_with_detail(
+                        deps,
+                        &gate.id,
+                        notice_hub.as_deref(),
+                        "review_coverage",
+                        "Review plan does not cover every changed file",
+                    )
+                }
+                Err(_) => return escalate_job_branch_with_detail(
+                    deps,
+                    &gate.id,
+                    notice_hub.as_deref(),
+                    "review_risk",
+                    "The current candidate lacks verifiable risk coverage or eligible reviewers",
+                ),
+            };
+            let selected_reviewers = &candidate.seats;
 
             if resuming_revise {
                 resuming_revise = false;
@@ -4762,7 +4876,10 @@ async fn execute_job_branch_gate(
                 let mut existing_for_head: Vec<polyclave_proto::PrReviewDto> = gate
                     .reviews
                     .iter()
-                    .filter(|r| r.reviewed_sha == current_head)
+                    .filter(|r| {
+                        r.reviewed_sha == current_head
+                            && r.coverage.as_ref() == Some(&candidate.receipt)
+                    })
                     .cloned()
                     .collect();
                 let all_seats_already_recorded = {
@@ -4803,7 +4920,7 @@ async fn execute_job_branch_gate(
                             })
                             .collect::<Vec<_>>()
                             .join("\n---\n");
-                        for spec in &selected_reviewers {
+                        for spec in selected_reviewers {
                             for name in [vendor_slug(spec.vendor), spec.model.as_str()] {
                                 if !name.is_empty() {
                                     summary = redact_case_insensitive(&summary, name);
@@ -4814,29 +4931,9 @@ async fn execute_job_branch_gate(
                     } else {
                         None
                     };
-                    let plan = review_plan(&req.mirror_path, &req.base_sha, &current_head)?;
-                    let receipt = match coverage(&plan, &req.base_sha, &current_head) {
-                        Ok(receipt) => receipt,
-                        Err(_) => {
-                            return escalate_job_branch_with_detail(
-                                deps,
-                                &gate.id,
-                                notice_hub.as_deref(),
-                                "review_coverage",
-                                "Review plan does not cover every changed file",
-                            );
-                        }
-                    };
-                    let overview = format!(
-                        "Commits:\n{}\nStat:\n{}\nExcluded files:\n{}",
-                        plan.commits,
-                        plan.stat,
-                        plan.files
-                            .iter()
-                            .filter_map(|f| f.excluded.map(|r| format!("{}: {r}", f.path)))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    );
+                    let plan = &candidate.plan;
+                    let receipt = &candidate.receipt;
+                    let overview = candidate.overview();
                     last_overview = overview.clone();
                     for (seat, spec) in selected_reviewers.iter().enumerate() {
                         if round == rounds - 1 {
@@ -4951,7 +5048,7 @@ async fn execute_job_branch_gate(
                             continue;
                         }
                         if mode != ReviewMode::DailyHeterogeneous {
-                            for reviewer in &selected_reviewers {
+                            for reviewer in selected_reviewers {
                                 for name in [vendor_slug(reviewer.vendor), reviewer.model.as_str()]
                                 {
                                     if !name.is_empty() {
@@ -4989,8 +5086,21 @@ async fn execute_job_branch_gate(
                 }
             }
             if revise_comments.is_empty() {
+                if gate.status != PrGateStatus::Reviewing {
+                    return Ok(gate);
+                }
+                if !candidate.still_current(deps, &req, &gate, &current_head)? {
+                    return escalate_job_branch_with_detail(
+                        deps,
+                        &gate.id,
+                        notice_hub.as_deref(),
+                        "review_risk",
+                        "Candidate changed during review or its risk is no longer covered",
+                    );
+                }
                 break;
             }
+            anchor = candidate.anchor;
 
             review_history.push(revise_comments.join("\n---\n"));
             if !already_in_revise_round && gate.revise_rounds >= max_revise_rounds {
@@ -5224,6 +5334,9 @@ async fn execute_job_branch_gate(
         }
     }
 
+    if resuming_awaiting_checks && !candidate::can_resume_checks(&deps.store, &req, &gate) {
+        return escalate_job_branch_with_detail(deps, &gate.id, notice_hub.as_deref(), "review_coverage", "Cannot verify independent review coverage for this head; check the candidate before resuming");
+    }
     // Review passed. Host checks default ON on macOS (sandboxed) and OFF on
     // platforms without a sandbox, unless explicitly disabled for the project.
     let project_repo_cwd: Option<String> = match req.repo_cwd.as_deref().and_then(|p| p.to_str()) {
