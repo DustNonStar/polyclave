@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -92,28 +92,12 @@ fn query_job_active_processes(job: &OwnedHandle) -> io::Result<u32> {
     Ok(accounting.ActiveProcesses)
 }
 
-fn wait_for_zero_active_processes<F>(
-    timeout: std::time::Duration,
-    mut query_active: F,
-) -> io::Result<()>
-where
-    F: FnMut() -> io::Result<u32>,
-{
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        let active = query_active()?;
-        if active == 0 {
-            return Ok(());
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("Windows job still had {active} active processes after drain timeout"),
-            ));
-        }
-        std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(10)));
-    }
+#[cfg(test)]
+fn wait_for_zero_active_processes(
+    timeout: Duration,
+    query_active: impl FnMut() -> io::Result<u32>,
+) -> io::Result<()> {
+    super::wait_job_until(Instant::now() + timeout, [], wait_for_handle, query_active)
 }
 
 pub(crate) struct ManagedChild {
@@ -325,12 +309,13 @@ impl ManagedChild {
     }
 
     fn try_kill_and_wait_with_timeout(&mut self, timeout: std::time::Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
         self.stdin.take();
         self.stdout.take();
         let mut first_err = None;
         let mut descendants = Vec::new();
         if let Some(job) = self.job.as_ref() {
-            let (members, err) = job_members_best_effort(job);
+            let (members, err) = job_members_before(job, Some(deadline));
             descendants.extend(members);
             if let Some(err) = err {
                 record_error(&mut first_err, err);
@@ -349,15 +334,14 @@ impl ManagedChild {
             }
         }
         if let Some(job) = self.job.as_ref() {
-            let (more, err) = job_members_best_effort(job);
+            let (more, err) = job_members_before(job, Some(deadline));
             descendants.extend(more);
             if let Some(err) = err {
                 record_error(&mut first_err, err);
             }
         }
-        let wait_deadline = std::time::Instant::now() + timeout;
         for process in self.child.take().into_iter().chain(descendants) {
-            let remaining_ms = wait_deadline
+            let remaining_ms = deadline
                 .saturating_duration_since(std::time::Instant::now())
                 .as_millis()
                 .min(u128::from(u32::MAX - 1)) as u32;
@@ -369,9 +353,9 @@ impl ManagedChild {
             if let Err(err) = ok(unsafe { TerminateJobObject(raw(&job), 125) }) {
                 record_error(&mut first_err, err);
             }
-            if let Err(err) =
-                wait_for_zero_active_processes(timeout, || query_job_active_processes(&job))
-            {
+            if let Err(err) = super::wait_job_until(deadline, [], wait_for_handle, || {
+                query_job_active_processes(&job)
+            }) {
                 record_error(&mut first_err, err);
             }
             drop(job);
@@ -467,56 +451,46 @@ impl CommandTree {
             WAIT_SIGNALED => {
                 let mut code = 0;
                 ok(unsafe { GetExitCodeProcess(raw(child), &mut code) })?;
-                self.drain_job()?;
+                self.drain()?;
                 Ok(Some(ExitStatus::from_raw(code)))
             }
             _ => Err(io::Error::last_os_error()),
         }
     }
 
-    fn drain_job(&mut self) -> io::Result<()> {
-        let Some(job) = self.job.as_ref() else {
+    pub(crate) fn drain(&mut self) -> io::Result<()> {
+        let Some(job) = self.job.take() else {
             return Ok(());
         };
-        let mut descendants = job_members(job)?;
-        ok(unsafe { TerminateJobObject(raw(job), 125) })?;
-        descendants.extend(job_members(job)?);
-        for process in self.child.take().into_iter().chain(descendants) {
-            if unsafe { WaitForSingleObject(raw(&process), FOREVER) } != WAIT_SIGNALED {
-                return Err(io::Error::last_os_error());
-            }
+        let child = self.child.take().expect("command owns a process handle");
+        let deadline = Instant::now() + KILL_WAIT_TIMEOUT;
+        if drain_job_until(&job, &child, deadline).is_err() {
+            // This broker cannot durably quarantine its workspace. Never let
+            // staging resume after uncertain writer exclusion. Closing the Job
+            // also requests termination; Drop must not start another timeout.
+            drop(job);
+            std::process::abort();
         }
-        // Include descendants created between the handle snapshot and termination.
-        loop {
-            let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            ok(unsafe {
-                QueryInformationJobObject(
-                    raw(job),
-                    JobObjectBasicAccountingInformation,
-                    (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    null_mut(),
-                )
-            })?;
-            if accounting.ActiveProcesses == 0 {
-                break;
-            }
-            std::thread::park_timeout(std::time::Duration::from_millis(10));
-        }
-        self.job.take();
         Ok(())
     }
 }
 
 impl Drop for CommandTree {
     fn drop(&mut self) {
-        if self.drain_job().is_err() {
-            // The mirror cannot be reconciled safely if writer exclusion is unknown.
-            // Closing the Job also requests termination during fail-closed shutdown.
-            self.job.take();
-            std::process::abort();
-        }
+        let _ = self.drain();
     }
+}
+
+fn drain_job_until(job: &OwnedHandle, child: &OwnedHandle, deadline: Instant) -> io::Result<()> {
+    let mut descendants = job_members(job, deadline)?;
+    ok(unsafe { TerminateJobObject(raw(job), 125) })?;
+    descendants.extend(job_members(job, deadline)?);
+    super::wait_job_until(
+        deadline,
+        std::iter::once(child).chain(descendants.iter()).map(raw),
+        wait_for_handle,
+        || query_job_active_processes(job),
+    )
 }
 
 fn inheritable_handle(file: &File) -> io::Result<OwnedHandle> {
@@ -575,9 +549,19 @@ where
 }
 
 fn job_members_best_effort(job: &OwnedHandle) -> (Vec<OwnedHandle>, Option<io::Error>) {
+    job_members_before(job, None)
+}
+
+fn job_members_before(
+    job: &OwnedHandle,
+    deadline: Option<Instant>,
+) -> (Vec<OwnedHandle>, Option<io::Error>) {
     const HEADER: usize = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
     let mut buffer = vec![0usize; 16];
     loop {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return (Vec::new(), Some(io::ErrorKind::TimedOut.into()));
+        }
         let queried = ok(unsafe {
             QueryInformationJobObject(
                 raw(job),
@@ -602,12 +586,17 @@ fn job_members_best_effort(job: &OwnedHandle) -> (Vec<OwnedHandle>, Option<io::E
         }
         let start = HEADER / size_of::<usize>();
         let pids = &buffer[start..start + list.NumberOfProcessIdsInList as usize];
-        return collect_job_member_handles(pids, |pid| resolve_job_member(job, pid));
+        return collect_job_member_handles(pids, |pid| {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            resolve_job_member(job, pid)
+        });
     }
 }
 
-fn job_members(job: &OwnedHandle) -> io::Result<Vec<OwnedHandle>> {
-    let (handles, first_err) = job_members_best_effort(job);
+fn job_members(job: &OwnedHandle, deadline: Instant) -> io::Result<Vec<OwnedHandle>> {
+    let (handles, first_err) = job_members_before(job, Some(deadline));
     match first_err {
         Some(err) => Err(err),
         None => Ok(handles),
@@ -1472,6 +1461,19 @@ mod tests {
     fn manual_reset_event(signaled: bool) -> OwnedHandle {
         owned(unsafe { CreateEventW(null(), 1, i32::from(signaled), null()) })
             .expect("CreateEventW should succeed")
+    }
+
+    #[test]
+    fn broker_drain_bound_and_snapshot_failure_cannot_report_success() {
+        let job = kill_on_close_job().unwrap();
+        let signalled = manual_reset_event(true);
+        let err = drain_job_until(&job, &signalled, Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let invalid_job = manual_reset_event(false);
+        let err = drain_job_until(&invalid_job, &signalled, Instant::now() + KILL_WAIT_TIMEOUT)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_INVALID_HANDLE as i32));
+        drain_job_until(&job, &signalled, Instant::now() + KILL_WAIT_TIMEOUT).unwrap();
     }
 
     #[test]

@@ -180,6 +180,39 @@ impl Drop for ManagedChild {
     }
 }
 
+// A single absolute deadline covers all captured handles and the final Job
+// accounting query. Keep the time budget testable without a Windows host.
+#[cfg(any(windows, test))]
+fn wait_job_until<T>(
+    deadline: Instant,
+    handles: impl IntoIterator<Item = T>,
+    mut wait: impl FnMut(T, u32) -> io::Result<()>,
+    mut query_active: impl FnMut() -> io::Result<u32>,
+) -> io::Result<()> {
+    for handle in handles {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u128::from(u32::MAX - 1)) as u32;
+        wait(handle, remaining_ms)?;
+    }
+    // A racing descendant may not have appeared in either snapshot.
+    loop {
+        let active = query_active()?;
+        if active == 0 {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Windows job still had {active} active processes after drain timeout"),
+            ));
+        }
+        std::thread::park_timeout(remaining.min(Duration::from_millis(10)));
+    }
+}
+
 /// Runs a trusted command in a managed process tree. Files in the caller's
 /// private scratch directory avoid waiting on pipes held open by descendants.
 pub fn cancellable_output(
@@ -196,7 +229,6 @@ pub fn cancellable_output(
         platform::CommandTree::spawn(&mut command, File::create(&stdout)?, File::create(&stderr)?)?;
     let status = loop {
         if let Err(error) = check() {
-            #[cfg(unix)]
             child.drain()?;
             return Err(error);
         }
@@ -800,5 +832,43 @@ mod scope_probe_tests {
             "-c".into(),
             "print('mcp-server')".into(),
         ]));
+    }
+}
+
+#[cfg(test)]
+mod job_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn expired_job_budget_means_only_zero_time_probes_even_after_signalled_handles() {
+        let mut seen = Vec::new();
+        let mut queries = 0;
+        let err = wait_job_until(
+            Instant::now(),
+            [1, 2, 3],
+            |handle, timeout| {
+                seen.push((handle, timeout));
+                Ok(())
+            },
+            || {
+                queries += 1;
+                Ok(1)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(seen, [(1, 0), (2, 0), (3, 0)]);
+        assert_eq!(queries, 1);
+    }
+
+    #[test]
+    fn job_drain_needs_handle_and_final_accounting_evidence() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let err = wait_job_until(deadline, [()], |_, _| Err(denied()), || Ok(0)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let err = wait_job_until(deadline, [()], |_, _| Ok(()), || Err(denied())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        wait_job_until(deadline, [()], |_, _| Ok(()), || Ok(0)).unwrap();
     }
 }

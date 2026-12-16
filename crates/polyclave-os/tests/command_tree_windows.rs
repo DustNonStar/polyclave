@@ -188,3 +188,27 @@ fn managed_child_batch_launch_rejects_embedded_double_quotes() {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
+
+#[test]
+fn broker_expiry_waits_for_a_live_helper_before_returning_the_deadline() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_os-fixture"));
+    command
+        .arg("tree")
+        .env("OS_FIXTURE_LIFELINE", scratch.path());
+    let observed = Cell::new(None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = cancellable_output(command, scratch.path(), || {
+        let stdout = std::fs::read_to_string(scratch.path().join("command.stdout"));
+        if let Some(pid) = stdout.ok().as_deref().and_then(leaf_pid) {
+            assert!(process_identity(pid)?.is_some());
+            observed.set(Some(pid));
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        assert!(Instant::now() < deadline, "helper did not report");
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(process_identity(observed.get().unwrap()).unwrap().is_none());
+}
