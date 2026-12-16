@@ -1392,7 +1392,7 @@ fn seatbelt_profile_allows_signal_to_same_sandbox_not_self() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn claude_worker_seatbelt_allows_claude_uid_tmp_and_blocks_sibling_tmp() {
+fn claude_worker_seatbelt_allows_turn_tmp_and_blocks_uid_and_sibling_tmp() {
     use polyclave_adapters::MacosSeatbeltIsolation;
     use std::{ffi::OsStr, os::unix::fs::MetadataExt, process::Command};
 
@@ -1427,12 +1427,21 @@ fn claude_worker_seatbelt_allows_claude_uid_tmp_and_blocks_sibling_tmp() {
     let iso = MacosSeatbeltIsolation::detect(&state).unwrap();
     let worker = claude_worker(&ctx, Uuid::nil(), Some(&iso)).unwrap();
     let uid = std::fs::metadata(&state).unwrap().uid();
-    let allowed_tmp_dir = PathBuf::from(format!("/private/tmp/claude-{uid}"));
-    let profile = worker.args[1].to_str().unwrap();
-    assert!(
-        profile.contains(&format!("(subpath \"{}\")", allowed_tmp_dir.display())),
-        "Seatbelt profile missing /private/tmp/claude-{uid}: {profile}"
+    let allowed_tmp_dir = worker
+        .env
+        .iter()
+        .find(|(k, _)| k == "CLAUDE_CODE_TMPDIR")
+        .map(|(_, v)| PathBuf::from(v))
+        .unwrap();
+    assert_eq!(
+        allowed_tmp_dir.parent().unwrap(),
+        staging.join("polyclave-tmp")
     );
+    let profile = worker.args[1].to_str().unwrap();
+    assert!(profile.contains(&format!("(subpath \"{}\")", allowed_tmp_dir.display())));
+    assert!(profile.contains(&format!(
+        "(deny file-read* file-write* (subpath \"/private/tmp/claude-{uid}\"))"
+    )));
 
     let probe_id = Uuid::new_v4();
     let allowed_file = allowed_tmp_dir.join(format!("polyclave-test-{probe_id}"));
@@ -1465,6 +1474,11 @@ fn claude_worker_seatbelt_allows_claude_uid_tmp_and_blocks_sibling_tmp() {
         allowed_tmp_dir.display(),
         String::from_utf8_lossy(&ok_out.stderr)
     );
+
+    let peer = staging
+        .join("polyclave-tmp")
+        .join(format!("peer-{probe_id}"));
+    assert!(!run_write(&peer).status.success(), "sibling turn writable");
 
     let denied_out = run_write(&denied_file);
     let _ = std::fs::remove_file(&denied_file);
@@ -2783,17 +2797,30 @@ except PermissionError as e:
 ";
         for (name, cmd) in [("agy", agy_iso), ("dsh", dsh_iso), ("claude", claude_iso)] {
             let profile = cmd.args[1].to_str().unwrap();
+            let allowed = if name == "claude" {
+                let tmp = cmd
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == "CLAUDE_CODE_TMPDIR")
+                    .unwrap();
+                let dir = PathBuf::from(&tmp.1);
+                assert_eq!(dir.parent().unwrap(), stage_tmp);
+                assert!(!profile.contains(&format!("(subpath \"{}\")", stage_tmp.display())));
+                dir
+            } else {
+                stage_tmp.clone()
+            };
             assert!(
                 !profile.contains(&format!("(subpath \"{}\")", stage.display())),
                 "{name} profile must not grant whole staging repo"
             );
             assert!(
-                profile.contains(&format!("(subpath \"{}\")", stage_tmp.display())),
-                "{name} profile must grant <staging>/polyclave-tmp"
+                profile.contains(&format!("(subpath \"{}\")", allowed.display())),
+                "{name} profile must grant its private staging temp"
             );
             let out = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args(["-p", profile, "/usr/bin/python3", "-c", check_py])
-                .arg(&stage_tmp)
+                .arg(&allowed)
                 .arg(stage.join(format!("escape-{name}.txt")))
                 .output()
                 .unwrap();
@@ -2981,7 +3008,20 @@ for mode in ('w', 'r'):
         ] {
             let profile = cmd.args[1].to_str().unwrap();
             let vendor_name = vendor_capabilities(vendor).cli_name;
-            let worker_home = state.join("isolated-homes").join(vendor_name);
+            let shared = state.join("isolated-homes").join(vendor_name);
+            let worker_home = if vendor == Vendor::Claude {
+                let (_, home) = cmd
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+                    .unwrap();
+                let turn = PathBuf::from(home);
+                assert!(turn.starts_with(state.join("tmp/worker-92")));
+                assert!(!profile.contains(&format!("(subpath \"{}\")", shared.display())));
+                turn
+            } else {
+                shared
+            };
             let hub_home = state.join("hub-homes").join(vendor_name);
             // A fresh state directory has no homes, so stand them up the way a Run finds
             // them — but never through a symlink: `prepare_isolated_link` may point the
@@ -3907,12 +3947,15 @@ fn worker_seatbelt_profile_text_remains_unchanged_after_shared_builder() {
         expected_ports.push_str(&format!(" (remote tcp \"localhost:{p}\")"));
     }
 
+    let turn = Uuid::nil();
+    let turn_home = state.join("tmp/worker-1").join(turn.to_string());
+    std::fs::create_dir_all(&turn_home).unwrap();
     let (_, claude_args) = iso
         .verified_worker_command_for(
             Vendor::Claude,
             Path::new("/usr/bin/true"),
             &[],
-            &[work.clone(), staging.clone()],
+            &[work.clone(), staging.clone(), turn_home.clone()],
             Some(&config),
             mcp_url,
         )
@@ -3920,7 +3963,12 @@ fn worker_seatbelt_profile_text_remains_unchanged_after_shared_builder() {
     let claude_profile = claude_args[1].to_str().unwrap();
     let uid = std::fs::metadata(&state).unwrap().uid();
     let claude_iso_home = state.join("isolated-homes/claude");
-    let claude_tmp = state.join("staging/r1-a1.git/polyclave-tmp");
+    let claude_tmp = state
+        .join("staging/r1-a1.git/polyclave-tmp")
+        .join(turn.to_string());
+    let project = claude_iso_home
+        .join("projects")
+        .join(encode_claude_project_dir(&work));
     let claude_uid_tmp = PathBuf::from(format!("/private/tmp/claude-{uid}"));
     let expected_claude = format!(
         "(version 1)\n\
@@ -3928,27 +3976,34 @@ fn worker_seatbelt_profile_text_remains_unchanged_after_shared_builder() {
          (allow process*)\n\
          (allow sysctl-read)\n\
          (allow mach-lookup)\n\
+         (deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n\
          (allow ipc-posix*)\n\
          (allow signal (target same-sandbox))\n\
          (allow file-read*)\n\
          (deny file-read* (require-all (subpath \"{state}\")\n\
-              (require-not (require-any (subpath \"{claude_iso_home}\") (subpath \"{work}\") (subpath \"{claude_tmp}\") (subpath \"{claude_uid_tmp}\") (literal \"{config}\")))))\n\
-         (allow file-read-metadata (literal \"{state}\") (literal \"{state}/isolated-homes\") (literal \"{state}/worktrees\") (literal \"{state}/staging\") (literal \"{staging}\") (literal \"{state}/tmp\"))\n\
-         (deny file-read* (subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\") (subpath \"{home}/.codex\") (subpath \"{home}/.gemini\") (subpath \"{home}/Library/Keychains\") (subpath \"{home}/.dsh\") (subpath \"{home}/.minimax\") (subpath \"{home}/.ssh\") (subpath \"{home}/.config/gh\") (subpath \"{home}/.aws\") (subpath \"{home}/.gnupg\") (subpath \"{home}/.kube\") (subpath \"{home}/.config/gcloud\") (subpath \"{home}/.zsh_sessions\") (subpath \"{home}/Library/Safari\") (subpath \"{home}/Library/Application Support/Google/Chrome\") (subpath \"{home}/Library/Application Support/Chromium\") (subpath \"{home}/Library/Application Support/Microsoft Edge\") (subpath \"{home}/Library/Application Support/BraveSoftware/Brave-Browser\") (subpath \"{home}/Library/Application Support/Arc\") (subpath \"{home}/Library/Application Support/Firefox\") (subpath \"{home}/Library/Cookies\") (subpath \"{home}/Library/Mail\") (subpath \"{home}/Library/Messages\") (literal \"{home}/.netrc\") (literal \"{home}/.git-credentials\") (literal \"{home}/.zsh_history\") (literal \"{home}/.bash_history\"))\n\
+              (require-not (require-any (subpath \"{work}\") (subpath \"{claude_tmp}\") (subpath \"{turn_home}\") (subpath \"{project}\") (subpath \"{claude_iso_home}/skills\") (literal \"{config}\")))))\n\
+         (allow file-read-metadata (literal \"{state}\") (literal \"{state}/worktrees\") (literal \"{state}/staging\") (literal \"{staging}\") (literal \"{staging}/polyclave-tmp\") (literal \"{state}/tmp\") (literal \"{state}/tmp/worker-1\") (literal \"{state}/isolated-homes\") (literal \"{claude_iso_home}\") (literal \"{claude_iso_home}/projects\"))\n\
+         (deny file-read* (require-all (subpath \"{home}/.claude\") (require-not (require-any (literal \"{home}/.claude/.credentials.json\") (subpath \"{home}/.claude/skills\")))))\n\
+         (allow file-read-metadata (literal \"{home}/.claude\"))\n\
+         (deny file-read* (literal \"{home}/.cargo/credentials\") (literal \"{home}/.cargo/credentials.toml\"))\n\
+         (deny file-read* (subpath \"/Library/Keychains\") (subpath \"/System/Library/Keychains\") (subpath \"{home}/.codex\") (subpath \"{home}/.gemini\") (subpath \"{home}/.dsh\") (subpath \"{home}/Library/Keychains\") (subpath \"{home}/.minimax\") (subpath \"{home}/.ssh\") (subpath \"{home}/.config/gh\") (subpath \"{home}/.aws\") (subpath \"{home}/.gnupg\") (subpath \"{home}/.kube\") (subpath \"{home}/.config/gcloud\") (subpath \"{home}/.config/op\") (subpath \"{home}/Library/Group Containers\") (subpath \"{home}/.zsh_sessions\") (subpath \"{home}/Library/Safari\") (subpath \"{home}/Library/Application Support/Google/Chrome\") (subpath \"{home}/Library/Application Support/Chromium\") (subpath \"{home}/Library/Application Support/Microsoft Edge\") (subpath \"{home}/Library/Application Support/BraveSoftware/Brave-Browser\") (subpath \"{home}/Library/Application Support/Arc\") (subpath \"{home}/Library/Application Support/Firefox\") (subpath \"{home}/Library/Cookies\") (subpath \"{home}/Library/Mail\") (subpath \"{home}/Library/Messages\") (literal \"{home}/.claude.json\") (literal \"{home}/.netrc\") (literal \"{home}/.docker/config.json\") (literal \"{home}/.config/git/credentials\") (literal \"{home}/.pypirc\") (literal \"{home}/.git-credentials\") (literal \"{home}/.zsh_history\") (literal \"{home}/.bash_history\"))\n\
          (allow network-bind (local ip \"localhost:*\"))\n\
          (allow network-inbound (local ip \"localhost:*\"))\n\
          (deny file-read* (regex #\"^/dev/ttys[0-9]+$\"))\n\
-         (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"{claude_iso_home}\") (subpath \"{work}\") (subpath \"{claude_tmp}\") (subpath \"{claude_uid_tmp}\"))\n\
+         (allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (subpath \"{work}\") (subpath \"{claude_tmp}\") (subpath \"{turn_home}\") (subpath \"{project}\"))\n\
          (allow network-outbound{expected_ports}\n\
               (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\"))\n\
               (require-all (remote tcp \"*:80\") (require-not (remote ip \"localhost:*\")))\n\
               (require-all (remote tcp \"*:443\") (require-not (remote ip \"localhost:*\")))\n\
               (require-all (remote udp \"*:53\") (require-not (remote ip \"localhost:*\"))))\n\
+         (deny file-read* file-write* (subpath \"{claude_uid_tmp}\"))\n\
          (deny file-write* (subpath \"{work}/.git\"))",
         state = state.display(),
         claude_iso_home = claude_iso_home.display(),
         work = work.display(),
         claude_tmp = claude_tmp.display(),
+        turn_home = turn_home.display(),
+        project = project.display(),
         claude_uid_tmp = claude_uid_tmp.display(),
         config = config.display(),
         staging = staging.display(),
