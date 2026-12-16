@@ -332,3 +332,125 @@ async fn refuses_paired_device_and_live_run_without_removing_files() {
     assert!(hub.state.join("worktrees/r0000000a-a1").exists());
     hub.close().await;
 }
+
+#[tokio::test]
+async fn owner_delete_waits_for_dispatch_and_a_live_manager_without_cancelling_it() {
+    use http_body_util::BodyExt;
+    let (_dir, hub, repos) = make_hub().await;
+    let repo = &repos[0];
+    let repo_text = repo.to_str().unwrap();
+    let (owner, _) = hub.store.project_hub(repo_text, "Hub").unwrap();
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[\"default\"]' WHERE id='builtin-hub'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let manager = hub
+        .store
+        .register_manager(&owner, "builtin-hub", "default", "Advisor")
+        .unwrap();
+    let before = snapshot(repo);
+    let mirror = hub.runs.git.mirror_path(repo);
+    let worktree = hub.state.join("worktrees/r0000000a-a1");
+    let checkout = snapshot(&worktree);
+    let refs = snapshot(&mirror);
+    hub.store
+        .hub_enqueue(&manager, "question", "Check this")
+        .unwrap();
+
+    // The driver owns the dispatch but has not acquired its SQLite turn yet.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *hub.lifecycle.claim_fault.lock().unwrap() = Some((entered_tx, release_rx));
+    hub.kick(manager.clone());
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let response = delete(&hub, repo, "owner").await;
+    let drained = hub.lifecycle.drained.notified();
+    tokio::pin!(drained);
+    drained.as_mut().enable();
+    release_tx.send(()).unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    tokio::time::timeout(Duration::from_secs(10), drained)
+        .await
+        .unwrap();
+
+    let claim = hub
+        .store
+        .hub_claim(&manager, "test", "boot")
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let response = delete(&hub, repo, "owner").await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("ManagerTurn"));
+    assert_eq!(snapshot(repo), before);
+    assert_eq!(snapshot(&worktree), checkout);
+    assert_eq!(snapshot(&mirror), refs);
+    hub.store
+        .hub_finish(claim, polyclave_store::HubCompletion::default())
+        .unwrap();
+
+    assert_eq!(delete(&hub, repo, "owner").await.status(), StatusCode::OK);
+    assert_eq!(snapshot(repo), before);
+    assert!(!worktree.exists());
+    assert!(!mirror.exists());
+    assert_eq!(
+        delete(&hub, repo, "owner").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(hub.store.project_hub(repo_text, "fresh").unwrap().1);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn owner_retry_after_partial_cleanup_does_not_delete_a_neighbor() {
+    use http_body_util::BodyExt;
+    let (_dir, hub, repos) = make_hub().await;
+    let repo = &repos[0];
+    let worktrees = hub.state.join("worktrees");
+    let held = hub.state.join("held");
+    std::fs::rename(&worktrees, &held).unwrap();
+    // A non-directory parent produces an actual, portable filesystem failure.
+    std::fs::write(&worktrees, b"not a workspace").unwrap();
+    let response = delete(&hub, repo, "owner").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        !serde_json::from_slice::<Value>(&body).unwrap()["cleanup_errors"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(hub
+        .store
+        .project_hub(repo.to_str().unwrap(), "early")
+        .is_err());
+    assert_eq!(std::fs::read(&worktrees).unwrap(), b"not a workspace");
+    std::fs::remove_file(&worktrees).unwrap();
+    std::fs::rename(&held, &worktrees).unwrap();
+    let retry = delete(&hub, repo, "owner").await;
+    assert_eq!(retry.status(), StatusCode::OK);
+    let body = retry.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["cleanup_errors"],
+        json!([])
+    );
+    assert!(!worktrees.join("r0000000a-a1").exists());
+    assert!(worktrees.join("r0000000b-a1").exists());
+    assert!(hub.runs.git.mirror_path(&repos[1]).exists());
+    assert!(
+        hub.store
+            .project_hub(repo.to_str().unwrap(), "fresh")
+            .unwrap()
+            .1
+    );
+    hub.close().await;
+}

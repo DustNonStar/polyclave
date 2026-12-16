@@ -80,6 +80,11 @@ pub enum Error {
 impl From<rusqlite::Error> for Error {
     fn from(value: rusqlite::Error) -> Self {
         if let rusqlite::Error::SqliteFailure(code, name) = &value {
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+                && name.as_deref() == Some("project deletion fence")
+            {
+                return Self::ConflictError;
+            }
             if code.extended_code == 2067 {
                 let key = name.as_deref().unwrap_or_default();
                 if key.contains("turns.session_id") || key.contains("turns.run_id") {

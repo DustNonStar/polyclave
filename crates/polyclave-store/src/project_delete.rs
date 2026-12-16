@@ -7,35 +7,140 @@ use serde_json::json;
 pub enum LiveWork {
     Run(String),
     HubTurn(i64),
+    ManagerTurn(i64),
+    OtherTurn(i64),
+    Dispatch(String),
+    Attempt(i64),
+    RemoteDispatch(String),
     PrGate(String),
     Council(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeletedProject {
     pub run_ids: Vec<String>,
     pub session_ids: Vec<String>,
     pub worktree_paths: Vec<String>,
 }
 
-fn live_work(db: &Connection, repo: &str) -> Result<Option<LiveWork>> {
-    for (sql, kind) in [
-        ("SELECT id FROM runs WHERE repo_cwd=?1 AND status IN ('pending','running') LIMIT 1", 0),
-        ("SELECT CAST(t.id AS TEXT) FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.repo_cwd=?1 AND s.role='hub' AND t.status='running' LIMIT 1", 1),
-        ("SELECT g.id FROM pr_gates g JOIN runs r ON r.id=g.run_id WHERE r.repo_cwd=?1 AND g.status NOT IN ('merged','escalated','failed') LIMIT 1", 2),
-        ("SELECT id FROM councils WHERE repo_cwd=?1 AND status IN ('running','awaiting_user') LIMIT 1", 3),
+// While files are outstanding there is no longer a session row to own new
+// objects. Fence even independent repo-keyed writes (settings, history, etc.).
+// Foreign keys protect children keyed by old session/run/turn IDs.
+pub(crate) fn upgrade(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_deletions(
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             repo_cwd TEXT NOT NULL UNIQUE,
+             inventory TEXT
+         );",
+    )?;
+    for table in [
+        "sessions",
+        "runs",
+        "tickets",
+        "councils",
+        "admission_policies",
+        "hidden_projects",
+        "project_settings",
+        "project_branch_cleanups",
+        "merge_branch_cleanups",
+        "memory_items",
     ] {
-        let id: Option<String> = db.query_row(sql, [repo], |row| row.get(0)).optional()?;
-        if let Some(id) = id {
-            return Ok(Some(match kind {
-                0 => LiveWork::Run(id),
-                1 => LiveWork::HubTurn(id.parse().map_err(|_| Error::Invalid("invalid turn id"))?),
-                2 => LiveWork::PrGate(id),
-                _ => LiveWork::Council(id),
-            }));
+        // Older, partially upgraded ledgers can lack a project table.
+        if !db.table_exists(None, table)? {
+            continue;
+        }
+        let memory = table == "memory_items";
+        let scoped = if memory {
+            "NEW.scope != 'global' AND"
+        } else {
+            ""
+        };
+        let update = if memory {
+            "UPDATE OF repo_cwd,scope"
+        } else {
+            "UPDATE OF repo_cwd"
+        };
+        for (suffix, event) in [("insert", "INSERT"), ("update", update)] {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS pd_{table}_{suffix} BEFORE {event} ON {table}
+                 WHEN {scoped} EXISTS(SELECT 1 FROM project_deletions WHERE repo_cwd=NEW.repo_cwd)
+                 BEGIN SELECT RAISE(ABORT, 'project deletion fence'); END;"
+            ))?;
         }
     }
-    Ok(None)
+    Ok(())
+}
+
+fn live_work(db: &Connection, repo: &str) -> Result<Option<LiveWork>> {
+    let run = db
+        .query_row(
+            "SELECT id FROM runs WHERE repo_cwd=?1 AND status IN ('pending','running') LIMIT 1",
+            [repo],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = run {
+        return Ok(Some(LiveWork::Run(id)));
+    }
+    // Include both prepared claims and authorized turns. A terminal parent
+    // Run is not proof that a Worker, consult or correction has drained.
+    let turn = db
+        .query_row(
+            "SELECT t.id,t.mode FROM turns t LEFT JOIN sessions s ON s.id=t.session_id
+         LEFT JOIN runs r ON r.id=t.run_id
+         WHERE (s.repo_cwd=?1 OR r.repo_cwd=?1)
+           AND (t.status='running' OR (t.writer_check='possible' AND r.status='needs_review'))
+         LIMIT 1",
+            [repo],
+            |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((id, mode)) = turn {
+        return Ok(Some(match mode.as_str() {
+            "hub" => LiveWork::HubTurn(id),
+            "manager" => LiveWork::ManagerTurn(id),
+            _ => LiveWork::OtherTurn(id),
+        }));
+    }
+    let attempt = db
+        .query_row(
+            "SELECT a.id FROM attempts a JOIN runs r ON r.id=a.run_id
+         WHERE r.repo_cwd=?1 AND a.status IN ('prepared','running') LIMIT 1",
+            [repo],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = attempt {
+        return Ok(Some(LiveWork::Attempt(id)));
+    }
+    let remote = db
+        .query_row(
+            "SELECT d.request_id FROM remote_dispatches d
+         LEFT JOIN sessions s ON s.id=d.hub_session_id LEFT JOIN tickets k ON k.id=d.ticket_id
+         WHERE (s.repo_cwd=?1 OR k.repo_cwd=?1) AND d.outcome='reserved' LIMIT 1",
+            [repo],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = remote {
+        return Ok(Some(LiveWork::RemoteDispatch(id)));
+    }
+    let gate = db
+        .query_row(
+            "SELECT g.id FROM pr_gates g JOIN runs r ON r.id=g.run_id
+         WHERE r.repo_cwd=?1 AND g.status NOT IN ('merged','escalated','failed') LIMIT 1",
+            [repo],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = gate {
+        return Ok(Some(LiveWork::PrGate(id)));
+    }
+    Ok(db.query_row(
+        "SELECT id FROM councils WHERE repo_cwd=?1 AND status IN ('running','awaiting_user') LIMIT 1",
+        [repo], |row| row.get(0)
+    ).optional()?.map(LiveWork::Council))
 }
 
 fn strings(db: &Connection, sql: &str, repo: &str) -> Result<Vec<String>> {
@@ -50,8 +155,49 @@ impl Store {
     }
 
     pub fn delete_project(&self, repo_cwd: &str) -> Result<DeletedProject> {
+        self.delete_inner(repo_cwd, None)
+            .map(|(_, deleted)| deleted)
+    }
+
+    /// Owner-only delete/retry. The caller holds the dispatch registry lock
+    /// across this short write, not during filesystem cleanup.
+    pub fn begin_project_cleanup(
+        &self,
+        repo_cwd: &str,
+        dispatches: Vec<String>,
+    ) -> Result<(i64, DeletedProject)> {
+        self.delete_inner(repo_cwd, Some(dispatches))
+    }
+
+    /// A late completion must never release a later deletion of the same cwd.
+    pub fn finish_project_cleanup(&self, id: i64) -> Result<()> {
+        self.write(move |db| {
+            if db.execute(
+                "UPDATE project_deletions SET inventory=NULL WHERE id=?1 AND inventory IS NOT NULL",
+                [id],
+            )? != 1
+            {
+                return Err(Error::ConflictError);
+            }
+            Ok(())
+        })
+    }
+
+    fn delete_inner(
+        &self,
+        repo_cwd: &str,
+        dispatches: Option<Vec<String>>,
+    ) -> Result<(i64, DeletedProject)> {
         let repo = repo_cwd.to_owned();
         self.write(move |db| {
+            if dispatches.is_some() {
+                if let Some((id, inventory)) = db.query_row(
+                    "SELECT id,inventory FROM project_deletions WHERE repo_cwd=?1 AND inventory IS NOT NULL",
+                    [&repo], |row| Ok((row.get(0)?, row.get::<_, String>(1)?))
+                ).optional()? {
+                    return Ok((id, serde_json::from_str(&inventory)?));
+                }
+            }
             let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM runs WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM tickets WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM councils WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM hidden_projects WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM project_settings WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM admission_policies WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM project_branch_cleanups WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM merge_branch_cleanups WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM memory_items WHERE repo_cwd=?1 AND scope IN ('project','run'))", [&repo], |row| row.get(0))?;
             if !exists { return Err(Error::NotFound); }
             if let Some(work) = live_work(db, &repo)? { return Err(Error::ProjectLiveWork(work)); }
@@ -60,6 +206,13 @@ impl Store {
                 session_ids: strings(db, "SELECT id FROM sessions WHERE repo_cwd=?1 ORDER BY id", &repo)?,
                 worktree_paths: strings(db, "SELECT a.worktree_path FROM attempts a JOIN runs r ON r.id=a.run_id WHERE r.repo_cwd=?1 ORDER BY a.id", &repo)?,
             };
+            if let Some(id) = dispatches.into_iter().flatten().find(|id| deleted.session_ids.contains(id)) {
+                return Err(Error::ProjectLiveWork(LiveWork::Dispatch(id)));
+            }
+            // Snapshot exact pre-existing violations, not just their count.
+            // A new reference must still veto this transaction even if it also
+            // removed a different, historically broken child.
+            db.execute_batch("CREATE TEMP TABLE pd_old_fk AS SELECT * FROM pragma_foreign_key_check;")?;
             db.execute_batch("PRAGMA defer_foreign_keys=ON; CREATE TEMP TABLE pd_sessions AS SELECT id FROM sessions WHERE 0; CREATE TEMP TABLE pd_runs AS SELECT id FROM runs WHERE 0; CREATE TEMP TABLE pd_tickets AS SELECT id FROM tickets WHERE 0; CREATE TEMP TABLE pd_attempts AS SELECT id FROM attempts WHERE 0; CREATE TEMP TABLE pd_turns AS SELECT id FROM turns WHERE 0; CREATE TEMP TABLE pd_messages AS SELECT id FROM messages WHERE 0; CREATE TEMP TABLE pd_gates AS SELECT id FROM pr_gates WHERE 0; CREATE TEMP TABLE pd_councils AS SELECT id FROM councils WHERE 0; CREATE TEMP TABLE pd_memory AS SELECT id FROM memory_items WHERE 0;")?;
             for (table, sql) in [
                 ("pd_sessions", "SELECT id FROM sessions WHERE repo_cwd=?1"),
@@ -75,10 +228,10 @@ impl Store {
                 db.execute(&format!("INSERT INTO {table} {sql}"), [&repo])?;
             }
             let cross: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM memory_items WHERE repo_cwd IS NOT NULL AND repo_cwd != ?1 AND (source_run_id IN (SELECT id FROM pd_runs) OR source_turn_id IN (SELECT id FROM pd_turns) OR supersedes_id IN (SELECT id FROM pd_memory)))",
+                "SELECT EXISTS(SELECT 1 FROM memory_items WHERE scope!='global' AND repo_cwd != ?1 AND (source_run_id IN (SELECT id FROM pd_runs) OR source_turn_id IN (SELECT id FROM pd_turns) OR supersedes_id IN (SELECT id FROM pd_memory)))",
                 [&repo], |row| row.get(0))?;
             if cross { return Err(Error::ProjectReferenced); }
-            db.execute_batch("UPDATE memory_items SET source_run_id=CASE WHEN source_run_id IN (SELECT id FROM pd_runs) THEN NULL ELSE source_run_id END, source_turn_id=CASE WHEN source_turn_id IN (SELECT id FROM pd_turns) THEN NULL ELSE source_turn_id END, supersedes_id=CASE WHEN supersedes_id IN (SELECT id FROM pd_memory) THEN NULL ELSE supersedes_id END WHERE scope='global';")?;
+            db.execute_batch("UPDATE memory_items SET source_run_id=CASE WHEN source_run_id IN (SELECT id FROM pd_runs) THEN NULL ELSE source_run_id END, source_turn_id=CASE WHEN source_turn_id IN (SELECT id FROM pd_turns) THEN NULL ELSE source_turn_id END, supersedes_id=CASE WHEN supersedes_id IN (SELECT id FROM pd_memory) THEN NULL ELSE supersedes_id END WHERE scope='global' AND (source_run_id IN (SELECT id FROM pd_runs) OR source_turn_id IN (SELECT id FROM pd_turns) OR supersedes_id IN (SELECT id FROM pd_memory));")?;
             for sql in [
                 "DELETE FROM change_log WHERE (topic='message' AND entity_id IN (SELECT CAST(id AS TEXT) FROM pd_messages)) OR (topic='turn' AND entity_id IN (SELECT CAST(id AS TEXT) FROM pd_turns)) OR (topic='attempt' AND entity_id IN (SELECT CAST(id AS TEXT) FROM pd_attempts)) OR (topic='ticket' AND entity_id IN (SELECT id FROM pd_tickets)) OR (topic IN ('run','hub_receipt','inbox') AND entity_id IN (SELECT id FROM pd_runs)) OR (topic='inbox' AND entity_id IN (SELECT id FROM pd_sessions)) OR (topic='memory' AND entity_id IN (SELECT id FROM pd_memory)) OR (topic='council' AND entity_id IN (SELECT id FROM pd_councils)) OR (topic='pr_gate' AND entity_id IN (SELECT id FROM pd_gates))",
                 "DELETE FROM hub_thread_ack WHERE session_id IN (SELECT id FROM pd_sessions)",
@@ -113,11 +266,15 @@ impl Store {
                 db.execute(&format!("DELETE FROM {table} WHERE repo_cwd=?1"), [&repo])?;
             }
             db.execute("DELETE FROM change_log WHERE topic='project_deleted' AND entity_id=?1", [&repo])?;
-            let foreign_violation: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)", [], |row| row.get(0))?;
+            let foreign_violation: bool = db.query_row("SELECT EXISTS(SELECT * FROM pragma_foreign_key_check EXCEPT SELECT * FROM pd_old_fk)", [], |row| row.get(0))?;
             if foreign_violation { return Err(Error::ProjectReferenced); }
-            db.execute_batch("DROP TABLE pd_sessions; DROP TABLE pd_runs; DROP TABLE pd_tickets; DROP TABLE pd_attempts; DROP TABLE pd_turns; DROP TABLE pd_messages; DROP TABLE pd_gates; DROP TABLE pd_councils; DROP TABLE pd_memory;")?;
+            db.execute_batch("DROP TABLE pd_old_fk; DROP TABLE pd_sessions; DROP TABLE pd_runs; DROP TABLE pd_tickets; DROP TABLE pd_attempts; DROP TABLE pd_turns; DROP TABLE pd_messages; DROP TABLE pd_gates; DROP TABLE pd_councils; DROP TABLE pd_memory;")?;
             Store::append_change(db, ChangeTopic::ProjectDeleted, &repo, &json!({"repo_cwd":repo}))?;
-            Ok(deleted)
+            db.execute(
+                "INSERT INTO project_deletions(repo_cwd,inventory) VALUES(?1,?2)",
+                rusqlite::params![repo,serde_json::to_string(&deleted)?],
+            )?;
+            Ok((db.last_insert_rowid(), deleted))
         })
     }
 }

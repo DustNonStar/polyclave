@@ -97,11 +97,30 @@ pub const HOST_OBSERVATION_KIND: &str = "scm_observation";
 
 impl Store {
     pub fn project_hub(&self, repo_cwd: &str, name_if_new: &str) -> Result<(String, bool)> {
+        self.open_project_hub(repo_cwd, name_if_new, true)
+    }
+
+    /// A background mesh admission is not an explicit re-registration.
+    pub fn mesh_project_hub(&self, repo_cwd: &str) -> Result<(String, bool)> {
+        self.open_project_hub(repo_cwd, "Hub", false)
+    }
+
+    fn open_project_hub(
+        &self,
+        repo_cwd: &str,
+        name_if_new: &str,
+        register: bool,
+    ) -> Result<(String, bool)> {
         let repo = repo_cwd.to_owned();
         let name = name_if_new.to_owned();
         self.write(move |db| {
             if let Some(id) = db.query_row("SELECT id FROM sessions WHERE role='hub' AND repo_cwd=?1", [&repo], |r| r.get(0)).optional()? {
                 return Ok((id, false));
+            }
+            if register {
+                // The fence outlives cleanup until explicit registration. Never
+                // release an unfinished deletion or revive old session IDs.
+                db.execute("DELETE FROM project_deletions WHERE repo_cwd=?1 AND inventory IS NULL", [&repo])?;
             }
             let stamp = now(db)?;
             db.execute("INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at) VALUES('builtin-hub','Local hub','codex_cli','[]',?1)", [&stamp])?;
