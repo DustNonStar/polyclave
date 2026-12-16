@@ -382,23 +382,52 @@ impl MacosSeatbeltIsolation {
         dev_ports: Option<(u16, u16)>,
         mcode_worker_writable: bool,
     ) -> Result<String, Error> {
+        self.profile_for_roots(
+            vendor,
+            &self.isolated_home_for(vendor),
+            roots,
+            config,
+            mcp_port,
+            dev_ports,
+            vendor == Vendor::Mcode && !mcode_worker_writable,
+        )
+    }
+
+    /// The reviewer profile over explicit roots.
+    ///
+    /// `home` is the agent's isolated home (always writable) and `roots[0]` the
+    /// worktree; the remaining roots are the further writable roots. With
+    /// `first_root_read_only` the worktree is readable only: that is the mcode
+    /// Reviewer (`mcode_acp_reviewer`) and every one-shot reviewer.
+    #[allow(clippy::too_many_arguments)]
+    fn profile_for_roots(
+        &self,
+        vendor: Vendor,
+        home: &Path,
+        roots: &[PathBuf],
+        config: Option<&Path>,
+        mcp_port: Option<u16>,
+        dev_ports: Option<(u16, u16)>,
+        first_root_read_only: bool,
+    ) -> Result<String, Error> {
         if roots.is_empty() {
             return Err(Error::Invalid);
         }
         let mut write_roots = Vec::with_capacity(roots.len() + 1);
-        write_roots.push(self.isolated_home_for(vendor));
+        write_roots.push(home.to_path_buf());
         write_roots.extend(roots.iter().cloned());
 
         let mut read_only_subpaths = Vec::new();
-        if vendor == Vendor::Mcode && !mcode_worker_writable {
-            // For the mcode Reviewer, the first root passed to `profile_for_vendor`
-            // is the worktree (readable, never writable); remaining roots are
-            // staging tmp, scratch and optional `.mcode-active`. For the mcode
-            // Worker (`mcode_worker_writable`), the worktree stays in `write_roots`
-            // while `<worktree>/.git` is still denied below.
+        if first_root_read_only {
+            // The first root is the worktree (readable, never writable); the
+            // remaining roots are staging tmp, scratch and optional
+            // `.mcode-active` (mcode Reviewer) or the per-call scratch and the
+            // launcher's `.mcode-active` (one-shot). For a writable worktree
+            // (mcode Worker, agy, claude, dsh), it stays in `write_roots` while
+            // `<worktree>/.git` is still denied by the caller.
             if let Some((worktree, writable)) = roots.split_first() {
                 write_roots.clear();
-                write_roots.push(self.isolated_home_for(vendor));
+                write_roots.push(home.to_path_buf());
                 write_roots.extend(writable.iter().cloned());
                 read_only_subpaths.push(worktree.clone());
             }
@@ -789,6 +818,32 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
         let git = Self::escape_sbpl_path(&roots[0].join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
         Ok(self.wrap(worker, args, profile))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::acp::OneShotIsolation for MacosSeatbeltIsolation {
+    fn verified_one_shot_command(
+        &self,
+        vendor: Vendor,
+        agent: &Path,
+        workdir: &Path,
+        home: &Path,
+        writable: &[PathBuf],
+    ) -> Result<(PathBuf, Vec<OsString>), Error> {
+        // The reviewer profile `mcode_acp_reviewer` and the agy path build: the
+        // workdir is readable only, and the agent's Hub home, the per-call
+        // scratch directory and the mcode launcher's marker directory are the
+        // only writable roots. A one-shot has no host MCP server and no staging
+        // directory, so no loopback port and no staging tmp are opened.
+        let mut roots = Vec::with_capacity(writable.len() + 1);
+        roots.push(canonical_or_parent_join(workdir)?);
+        for root in writable {
+            roots.push(canonical_or_parent_join(root)?);
+        }
+        let home = canonical_or_parent_join(home)?;
+        let profile = self.profile_for_roots(vendor, &home, &roots, None, None, None, true)?;
+        Ok(self.wrap(agent, &[], profile))
     }
 }
 

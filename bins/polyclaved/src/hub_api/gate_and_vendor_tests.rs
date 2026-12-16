@@ -3798,6 +3798,9 @@ async fn mcode_one_shot_reviewer_uses_acp_bridge_deny_all_and_parses_outcome() {
     std::fs::create_dir_all(&isolated_home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
+    // The Worker sandbox cannot nest sandbox-exec, so this protocol test runs
+    // its fake through a pass-through confinement.
+    set_one_shot_isolation_for_tests(&state, Some(Arc::new(PassThroughOneShotIsolation)));
 
     let log = dir.path().join("mcode-review.jsonl");
     let fake_mcode = dir.path().join("fake-mcode");
@@ -4021,6 +4024,7 @@ async fn mcode_one_shot_reviewer_times_out_and_reaps_process_group() {
     let helper_pid_file = dir.path().join("helper.pid");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::create_dir_all(&work).unwrap();
+    set_one_shot_isolation_for_tests(&state, Some(Arc::new(PassThroughOneShotIsolation)));
     let isolated_home = polyclave_adapters::prepare_hub_home(&state, Vendor::Mcode).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
 
@@ -4065,6 +4069,7 @@ for line in sys.stdin:
     let timed_out = run_mcode_one_shot(AcpOneShotRequest {
         agent: polyclave_adapters::acp::AcpAgent::Mcode,
         executable: fake_mcode,
+        state_dir: state.clone(),
         isolated_home,
         workdir: work,
         model: "default".into(),
@@ -4189,6 +4194,8 @@ async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
     let isolated_home = polyclave_adapters::prepare_hub_home(dir.path(), Vendor::Mcode).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
 
+    set_one_shot_isolation_for_tests(dir.path(), Some(Arc::new(PassThroughOneShotIsolation)));
+
     let log_path = dir.path().join("mcode-gate-narration.jsonl");
     let fake_mcode = dir.path().join("fake-mcode");
     let final_json = json!({
@@ -4266,6 +4273,8 @@ async fn mcode_one_shot_review_with_no_json_escalates_with_vendor_and_model_deta
     let isolated_home = polyclave_adapters::prepare_hub_home(dir.path(), Vendor::Mcode).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
 
+    set_one_shot_isolation_for_tests(dir.path(), Some(Arc::new(PassThroughOneShotIsolation)));
+
     let log_path = dir.path().join("mcode-gate-nojson.jsonl");
     let fake_mcode = dir.path().join("fake-mcode");
     write_fake_mcode_reviewer_script(
@@ -4326,4 +4335,348 @@ async fn mcode_one_shot_review_with_no_json_escalates_with_vendor_and_model_deta
         "detail missing parse failure reason: {detail}"
     );
     hub.close().await;
+}
+
+// --- One-shot confinement (m00-oneshot-sandbox, Task 1) ---------------------
+
+/// A one-shot review driven by the fake mcode of
+/// `crates/polyclave-adapters/tests/fixtures/mcode/mcode-oneshot`, which tries,
+/// without asking, to write into the workdir, to write outside every allowed
+/// directory and to read a marker in a temp home.
+#[cfg(unix)]
+struct OneShotProbe {
+    _dir: tempfile::TempDir,
+    state: PathBuf,
+    workdir: PathBuf,
+    fake_home: PathBuf,
+    home: PathBuf,
+    log: PathBuf,
+    helper_pid_file: PathBuf,
+    workdir_probe: PathBuf,
+    outside_probe: PathBuf,
+    marker: PathBuf,
+    review_text: String,
+}
+
+#[cfg(unix)]
+fn one_shot_probe() -> OneShotProbe {
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let workdir = root.join("workdir");
+    let fake_home = root.join("fake-home");
+    let home = state.join("hub-homes/mcode");
+    for d in [&home, &workdir, &fake_home.join(".minimax")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
+    std::fs::write(workdir.join("README.md"), "hello\n").unwrap();
+    let marker = fake_home.join(".minimax/marker.txt");
+    std::fs::write(&marker, "marker\n").unwrap();
+    let log = home.join("oneshot-probe.jsonl");
+    let helper_pid_file = home.join("oneshot-helper.pid");
+    let workdir_probe = workdir.join("oneshot-probe.txt");
+    let outside_probe = root.join("outside-probe.txt");
+    let review_text =
+        json!({"verdict": "approve", "comments": "confined one-shot review"}).to_string();
+    let spec = json!({
+        "log": log,
+        "helper_pid_file": helper_pid_file,
+        "workdir_write": workdir_probe,
+        "outside_write": outside_probe,
+        "marker_read": marker,
+        "review_text": review_text,
+    });
+    std::fs::write(home.join("oneshot-probe.json"), spec.to_string()).unwrap();
+    OneShotProbe {
+        _dir: dir,
+        state,
+        workdir,
+        fake_home,
+        home,
+        log,
+        helper_pid_file,
+        workdir_probe,
+        outside_probe,
+        marker,
+        review_text,
+    }
+}
+
+#[cfg(unix)]
+fn one_shot_fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/polyclave-adapters/tests/fixtures/mcode/mcode-oneshot")
+}
+
+#[cfg(unix)]
+async fn one_shot_probe_review(probe: &OneShotProbe) -> HubReply {
+    let provider = OneShotCliModelProvider::from_vendor_with_executable(
+        Vendor::Mcode,
+        Some(&one_shot_fixture()),
+        &probe.state,
+        &probe.workdir,
+    )
+    .unwrap();
+    let (tx, _) = broadcast::channel(16);
+    provider
+        .complete(
+            HubRequest {
+                model: "MiniMax-M4".into(),
+                reasoning_effort: None,
+                messages: vec![ChatMessage::text(Role::User, "review")],
+                tools: Vec::new(),
+            },
+            tx,
+        )
+        .await
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn one_shot_record(probe: &OneShotProbe, event: &str) -> Value {
+    std::fs::read_to_string(&probe.log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|record| record["event"] == event)
+        .unwrap_or_else(|| panic!("the fake mcode must have recorded a {event} record"))
+}
+
+#[cfg(unix)]
+fn one_shot_scratch_prefix(probe: &OneShotProbe) -> String {
+    probe
+        .state
+        .join("tmp/oneshot-")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(unix)]
+fn one_shot_pid_is_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+async fn one_shot_assert_helper_reaped(probe: &OneShotProbe) {
+    let pid: u32 = std::fs::read_to_string(&probe.helper_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while one_shot_pid_is_alive(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the one-shot helper child {pid} must be reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Control for the Seatbelt acceptance below: with a confinement that does not
+/// confine (the launch before this job), the fake's three attempts all succeed.
+/// That is what the host-only test below would see with the isolation turned
+/// off, so its "all three must fail" is a real check.
+#[cfg(unix)]
+#[tokio::test]
+async fn mcode_one_shot_without_confinement_writes_workdir_and_outside_and_reads_marker() {
+    let probe = one_shot_probe();
+    set_one_shot_isolation_for_tests(&probe.state, Some(Arc::new(PassThroughOneShotIsolation)));
+    assert!(probe.marker.is_file(), "the marker must be in place");
+
+    let reply = one_shot_probe_review(&probe).await;
+    assert_eq!(reply.text, probe.review_text);
+
+    let startup = one_shot_record(&probe, "startup");
+    assert_eq!(startup["token_in_env"], json!(false));
+    assert!(
+        startup["tmpdir"]
+            .as_str()
+            .is_some_and(|tmpdir| tmpdir.starts_with(&one_shot_scratch_prefix(&probe))),
+        "the agent temp dir must be the per-call scratch dir: {startup}"
+    );
+
+    let record = one_shot_record(&probe, "probe");
+    assert_eq!(record["permission_mode"], json!("default"));
+    assert_eq!(record["workdir_write"], json!(true));
+    assert_eq!(record["outside_write"], json!(true));
+    assert_eq!(record["marker_read"], json!(true));
+    assert!(probe.workdir_probe.is_file());
+    assert!(probe.outside_probe.is_file());
+    one_shot_assert_helper_reaped(&probe).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_and_mcode_one_shots_refuse_when_isolation_is_unavailable() {
+    let probe = one_shot_probe();
+    set_one_shot_isolation_for_tests(&probe.state, None);
+
+    for (vendor, label) in [(Vendor::Agy, "agy"), (Vendor::Mcode, "mcode")] {
+        let provider = OneShotCliModelProvider::from_vendor_with_executable(
+            vendor,
+            Some(&one_shot_fixture()),
+            &probe.state,
+            &probe.workdir,
+        )
+        .unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let err = provider
+            .complete(
+                HubRequest {
+                    model: "default".into(),
+                    reasoning_effort: None,
+                    messages: vec![ChatMessage::text(Role::User, "review")],
+                    tools: Vec::new(),
+                },
+                tx,
+            )
+            .await
+            .expect_err("a one-shot without isolation must be refused");
+        assert!(matches!(err, Error::Refused(_)), "{label}: {err:?}");
+        let message = err.to_string();
+        assert!(message.contains(label), "{message}");
+        assert!(message.contains("Seatbelt"), "{message}");
+        assert!(message.contains("sandbox-exec"), "{message}");
+    }
+    assert!(!probe.log.exists(), "the agent must not have started");
+    assert!(
+        !probe.helper_pid_file.exists(),
+        "the agent must not have started"
+    );
+    let scratch_dirs = std::fs::read_dir(probe.state.join("tmp"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(
+        scratch_dirs, 0,
+        "a refused one-shot must not create a per-call scratch dir"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_shot_launch_confines_the_workdir_and_removes_its_scratch_dir() {
+    #[derive(Clone)]
+    struct RecordedOneShotLaunch {
+        vendor: Vendor,
+        agent: PathBuf,
+        workdir: PathBuf,
+        home: PathBuf,
+        writable: Vec<PathBuf>,
+    }
+
+    struct RecordingIsolation(Mutex<Option<RecordedOneShotLaunch>>);
+
+    impl polyclave_adapters::acp::OneShotIsolation for RecordingIsolation {
+        fn verified_one_shot_command(
+            &self,
+            vendor: Vendor,
+            agent: &FsPath,
+            workdir: &FsPath,
+            home: &FsPath,
+            writable: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<std::ffi::OsString>), polyclave_adapters::Error> {
+            *self.0.lock().unwrap() = Some(RecordedOneShotLaunch {
+                vendor,
+                agent: agent.to_path_buf(),
+                workdir: workdir.to_path_buf(),
+                home: home.to_path_buf(),
+                writable: writable.to_vec(),
+            });
+            Ok((agent.to_path_buf(), Vec::new()))
+        }
+    }
+
+    let probe = one_shot_probe();
+    let recording = Arc::new(RecordingIsolation(Mutex::new(None)));
+    set_one_shot_isolation_for_tests(&probe.state, Some(recording.clone()));
+
+    let reply = one_shot_probe_review(&probe).await;
+    assert_eq!(reply.text, probe.review_text);
+
+    let RecordedOneShotLaunch {
+        vendor,
+        agent,
+        workdir,
+        home,
+        writable,
+    } = recording
+        .0
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the isolation must have been asked for a launch");
+    assert_eq!(vendor, Vendor::Mcode);
+    assert_eq!(
+        agent,
+        polyclave_os::canonical_real_path(&one_shot_fixture()).unwrap()
+    );
+    assert_eq!(workdir, probe.workdir);
+    assert_eq!(home, probe.home);
+    let scratch = writable
+        .first()
+        .expect("the per-call scratch dir must be writable");
+    assert_eq!(scratch.parent(), Some(probe.state.join("tmp").as_path()));
+    assert!(
+        scratch
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("oneshot-"),
+        "{scratch:?}"
+    );
+    assert!(
+        !scratch.exists(),
+        "the per-call scratch dir must be removed after the call"
+    );
+    assert!(writable
+        .iter()
+        .all(|root| root != &probe.workdir && root != &probe.home));
+    one_shot_assert_helper_reaped(&probe).await;
+}
+
+/// Host-only: needs a real Seatbelt. Nested `sandbox-exec` is blocked in the
+/// Worker sandbox, so this test cannot run there.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn mcode_one_shot_under_seatbelt_denies_workdir_write_outside_write_and_home_read() {
+    let probe = one_shot_probe();
+    let isolation = polyclave_adapters::MacosSeatbeltIsolation::detect(&probe.state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(probe.fake_home.clone());
+    set_one_shot_isolation_for_tests(&probe.state, Some(Arc::new(isolation)));
+    assert!(probe.marker.is_file(), "the marker must be in place");
+
+    let reply = one_shot_probe_review(&probe).await;
+    assert_eq!(
+        reply.text, probe.review_text,
+        "the review text must still come back"
+    );
+
+    let record = one_shot_record(&probe, "probe");
+    assert_eq!(record["permission_mode"], json!("default"));
+    assert_eq!(
+        record["workdir_write"],
+        json!(false),
+        "writing into the workdir must fail under Seatbelt"
+    );
+    assert_eq!(
+        record["outside_write"],
+        json!(false),
+        "writing outside every allowed directory must fail under Seatbelt"
+    );
+    assert_eq!(
+        record["marker_read"],
+        json!(false),
+        "reading the marker in the temp home must fail under Seatbelt"
+    );
+    assert!(!probe.workdir_probe.exists());
+    assert!(!probe.outside_probe.exists());
+    one_shot_assert_helper_reaped(&probe).await;
 }
