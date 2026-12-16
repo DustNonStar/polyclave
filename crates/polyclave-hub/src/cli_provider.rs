@@ -1,8 +1,8 @@
 //! Read-only CLI Hub wire format and host-owned continuation.
 use crate::{
     provider::{
-        assemble, ChatMessage, HubModelProvider, HubReply, HubRequest, ProviderEvent,
-        ProviderFuture, Role,
+        context_sections, initial_prefix, ChatMessage, HubModelProvider, HubReply, HubRequest,
+        ProviderEvent, ProviderFuture, Role,
     },
     Error, Result,
 };
@@ -10,6 +10,7 @@ use polyclave_adapters::{claude_effort_args, codex_effort_args};
 use polyclave_proto::{AgentEvent, MemoryItemDto, ReasoningEffort, Vendor};
 use polyclave_store::{HubCompletion, HubTurn, Store, ThreadDelta};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     io::{BufRead, Read},
@@ -268,8 +269,22 @@ impl CliHubProvider {
         system: &str,
         memory: &[MemoryItemDto],
     ) -> Result<Conversation> {
+        self.prepare_with_revision(claim, rebuild, system, memory)
+            .map(|(session, _)| session)
+    }
+
+    fn prepare_with_revision(
+        &self,
+        claim: &HubTurn,
+        rebuild: bool,
+        system: &str,
+        memory: &[MemoryItemDto],
+    ) -> Result<(Conversation, [String; 3])> {
         let ThreadDelta {
-            handle, messages, ..
+            handle,
+            messages,
+            prompt_digests,
+            ..
         } = self
             .store
             .hub_delta(claim, rebuild)
@@ -300,30 +315,54 @@ impl CliHubProvider {
             .iter()
             .map(|m| ChatMessage::text(Role::User, crate::provider::prompt_text(m)));
         let first_input = inputs.next().expect("at least one turn input");
-        let history = if handle.is_none() {
-            let mut assembled = assemble(
-                system,
-                memory,
-                &claim.summary,
-                &history,
-                &Value::Null,
-                first_input,
-            )?;
-            assembled.extend(inputs);
-            assembled
+        let sections = context_sections(system, memory, &claim.summary);
+        let digests = sections
+            .each_ref()
+            .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
+        let mut assembled = if handle.is_none() {
+            initial_prefix(&sections)
         } else {
-            history
-                .into_iter()
-                .chain(std::iter::once(first_input))
-                .chain(inputs)
-                .collect()
+            let mut updates = Vec::new();
+            let names = [
+                "System instructions",
+                "Verified project memory",
+                "Rolling conversation summary",
+            ];
+            for (i, section) in sections.iter().enumerate() {
+                if prompt_digests
+                    .as_ref()
+                    .is_some_and(|saved| saved[i] == digests[i])
+                {
+                    continue;
+                }
+                // Empty replacements explicitly withdraw the previous section.
+                let content = if section.is_empty() {
+                    "(cleared)"
+                } else {
+                    section
+                };
+                updates.push(ChatMessage::text(
+                    Role::System,
+                    format!(
+                        "{} update (replaces the previous version of this section):\n{content}",
+                        names[i]
+                    ),
+                ));
+            }
+            updates
         };
-        Ok(Conversation {
-            native_thread: handle,
-            history,
-            included,
-            reasoning_effort: None,
-        })
+        assembled.extend(history);
+        assembled.push(first_input);
+        assembled.extend(inputs);
+        Ok((
+            Conversation {
+                native_thread: handle,
+                history: assembled,
+                included,
+                reasoning_effort: None,
+            },
+            digests,
+        ))
     }
     pub fn reply(
         &self,
@@ -344,11 +383,12 @@ impl CliHubProvider {
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<HubReply> {
         let prepare = |claim: &HubTurn, rebuild| {
-            let mut session = self.prepare(claim, rebuild, system, memory)?;
+            let (mut session, digests) =
+                self.prepare_with_revision(claim, rebuild, system, memory)?;
             session.reasoning_effort = reasoning_effort;
-            Ok::<_, Error>(session)
+            Ok::<_, Error>((session, digests))
         };
-        let mut session = prepare(&claim, false)?;
+        let (mut session, mut digests) = prepare(&claim, false)?;
         let mut rebuilt = false;
         let output = self.transport.execute(&claim, &session, events.clone());
         let result = match output {
@@ -360,7 +400,7 @@ impl CliHubProvider {
                     .hub_replace_missing_turn(claim)
                     .map_err(|_| Error::Store)?;
                 self.transport.terminal(old);
-                session = prepare(&claim, true)?;
+                (session, digests) = prepare(&claim, true)?;
                 self.transport.execute(&claim, &session, events)
             }
             other => other,
@@ -406,6 +446,7 @@ impl CliHubProvider {
                     native_thread: reply.native_thread.clone(),
                     delivered: session.included,
                     rebuilt,
+                    prompt_digests: Some(digests),
                 },
             )
             .map_err(|_| Error::Store)?;
@@ -2341,6 +2382,204 @@ mod ledger_tests {
         let next = p.prepare(&claim(&s), false, "system", &[]).unwrap();
         assert_eq!(next.native_thread.as_deref(), Some("replacement"));
         assert!(!next.history.iter().any(|msg| msg.content == "action"));
+    }
+
+    #[test]
+    fn prompt_revision_refreshes_only_changed_sections_on_resume_and_model_switch() {
+        let (_d, s, f) = fixture();
+        let p = CliHubProvider::new(s.clone(), f.clone());
+        let submit = |id: &str, system: &str, memory: &[MemoryItemDto]| {
+            s.hub_enqueue("s", id, id).unwrap();
+            p.reply(claim(&s), system, memory, broadcast::channel(8).0)
+                .unwrap();
+            f.calls.lock().unwrap().last().unwrap().clone()
+        };
+        let first = submit("first input", "policy v1", &[]);
+        let (initial, body) = format_prompt(Vendor::Claude, &first.history, false);
+        assert_eq!(body, "first input");
+        let (prefix, append) = initial.unwrap();
+        assert!(!append);
+        assert_eq!(prefix.matches("policy v1").count(), 1);
+        assert_eq!(prefix.matches("project summary").count(), 1);
+
+        let same = submit("same", "policy v1", &[]);
+        assert_eq!(same.history, [ChatMessage::text(Role::User, "same")]);
+        let changed = submit("updated", "policy v2", &[]);
+        assert_eq!(changed.native_thread.as_deref(), Some("native-1"));
+        assert_eq!(changed.history.len(), 2);
+        let (update, body) = format_prompt(Vendor::Claude, &changed.history, true);
+        assert_eq!(body, "updated");
+        let (policy, append) = update.unwrap();
+        assert!(append);
+        assert_eq!(policy.matches("policy v2").count(), 1);
+        assert!(!policy.contains("project summary"));
+        assert!(!policy.contains("project_memory_brief"));
+        let args = cli_hub_args(
+            Vendor::Claude,
+            "test",
+            changed.native_thread.as_deref(),
+            false,
+            "http://127.0.0.1:1/mcp",
+            Path::new("config.json"),
+            Some((&policy, append)),
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--append-system-prompt" && w[1] == policy.as_str()));
+        for vendor in [Vendor::Codex, Vendor::Dsh, Vendor::Agy, Vendor::Mcode] {
+            let (_, body) = format_prompt(vendor, &changed.history, true);
+            assert_eq!(body.matches("policy v2").count(), 1);
+            assert!(body.ends_with("updated"));
+            assert!(!body.contains("first input"));
+        }
+
+        let memory: MemoryItemDto = serde_json::from_value(json!({
+            "id":"example","scope":"project","repo_cwd":"project","kind":"constraint",
+            "title":"rule","content":"verified only","tags":[],"status":"verified",
+            "created_by":"host","created_at":"now","updated_at":"now"
+        }))
+        .unwrap();
+        let mut candidate = memory.clone();
+        candidate.status = polyclave_proto::MemoryStatus::Candidate;
+        let ignored = submit("candidate", "policy v2", &[candidate]);
+        assert_eq!(ignored.history.len(), 1);
+        let revised = submit("memory", "policy v2", &[memory]);
+        assert_eq!(revised.history.len(), 2);
+        assert!(revised.history[0].content.contains("verified only"));
+        assert!(!revised.history[0].content.contains("policy v2"));
+        let retired = submit("retired", "policy v2", &[]);
+        assert_eq!(retired.history.len(), 2);
+        assert!(retired.history[0]
+            .content
+            .contains("<project_memory_brief>\n</project_memory_brief>"));
+        s.write(|db| {
+            db.execute("UPDATE sessions SET rolling_summary='' WHERE id='s'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let cleared = submit("clear", "policy v2", &[]);
+        assert_eq!(cleared.history.len(), 2);
+        assert!(cleared.history[0].content.contains("summary"));
+        assert!(!cleared.history[0].content.contains("policy v2"));
+        s.write(|db| {
+            db.execute(
+                "UPDATE sessions SET provider_model='other' WHERE id='s'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let switched = submit("switch", "policy v2", &[]);
+        let (_, wire) = format_prompt(Vendor::Codex, &switched.history, true);
+        assert_eq!(wire.matches("policy v2").count(), 1);
+        assert!(!wire.contains("first input"));
+        assert_eq!(submit("next", "policy v2", &[]).history.len(), 1);
+        f.fail_resume.store(true, Ordering::Release);
+        let rebuilt = submit("rebuild", "policy v3", &[]);
+        let (_, wire) = format_prompt(Vendor::Codex, &rebuilt.history, false);
+        assert!(rebuilt.native_thread.is_none());
+        assert_eq!(wire.matches("policy v3").count(), 1);
+        assert_eq!(wire.matches("first input").count(), 1);
+        assert!(!wire.contains("policy v2"));
+        assert_eq!(submit("final", "policy v3", &[]).history.len(), 1);
+        assert_eq!(
+            f.calls.lock().unwrap().len(),
+            12,
+            "only the explicit missing thread gets a second launch"
+        );
+    }
+
+    #[test]
+    fn prompt_revision_survives_reopen_and_uncertain_update_cannot_mask_a_revert() {
+        let (d, s, f) = fixture();
+        s.hub_enqueue("s", "first", "first").unwrap();
+        execute(&CliHubProvider::new(s.clone(), f), claim(&s));
+        drop(s);
+        let s = Store::open(d.path().join("fixture.db")).unwrap();
+        let f = Arc::new(Fake {
+            store: s.clone(),
+            calls: Mutex::new(vec![]),
+            fail_resume: AtomicBool::new(false),
+        });
+        let p = CliHubProvider::new(s.clone(), f.clone());
+        s.hub_enqueue("s", "restart", "after restart").unwrap();
+        let turn = claim(&s);
+        assert_eq!(
+            p.prepare(&turn, false, "system", &[])
+                .unwrap()
+                .history
+                .len(),
+            1
+        );
+        let update = p.prepare(&turn, false, "temporary", &[]).unwrap();
+        assert!(update.history[0].content.contains("temporary"));
+        s.hub_authorize(turn.id, Some((123, "fake".into())))
+            .unwrap();
+        interrupt(&s, turn.id, "host_lost");
+        s.hub_enqueue("s", "next", "continue").unwrap();
+        execute(&p, claim(&s));
+        let calls = f.calls.lock().unwrap();
+        assert!(calls[0]
+            .history
+            .iter()
+            .any(|m| m.role == Role::System && m.content.contains("system")));
+        assert!(!calls[0]
+            .history
+            .iter()
+            .any(|m| m.content.contains("temporary")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_revision_reaches_the_native_acp_wire_without_extra_prompt_calls() {
+        // Only synthetic policy and prompt strings cross this test bridge.
+        let (_d, s, transport) = agy_cli_fixture(
+            r#"#!/usr/bin/env python3
+import json, sys
+def send(msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    op = m["method"]
+    result = {}
+    if op == "initialize":
+        result = {"protocolVersion": 1}
+    elif op == "session/new":
+        result = {"sessionId": "fixture-native"}
+    elif op == "session/load":
+        assert m["params"]["sessionId"] == "fixture-native"
+    elif op == "session/prompt":
+        body = m["params"]["prompt"][0]["text"]
+        send({"method":"session/update","params":{"sessionId":"fixture-native","update":{
+            "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":body}}}})
+        result = {"stopReason":"end_turn"}
+    send({"id":m["id"],"result":result})
+"#,
+        );
+        let p = CliHubProvider::new(s.clone(), transport.clone());
+        let send = |id: &str, system: &str| {
+            s.hub_enqueue("s", id, id).unwrap();
+            p.reply(claim(&s), system, &[], broadcast::channel(8).0)
+                .unwrap()
+                .text
+        };
+        assert_eq!(
+            send("first input", "policy alpha")
+                .matches("policy alpha")
+                .count(),
+            1
+        );
+        assert_eq!(send("second", "policy alpha"), "second");
+        let third = send("third", "policy beta");
+        assert_eq!(third.matches("policy beta").count(), 1);
+        assert!(!third.contains("policy alpha") && !third.contains("first input"));
+        assert_eq!(send("fourth", "policy beta"), "fourth");
+        let launches = transport.launches.lock().unwrap();
+        assert_eq!(launches.len(), 4);
+        assert!(launches[0].0.is_none());
+        assert!(launches[1..]
+            .iter()
+            .all(|x| x.0.as_deref() == Some("fixture-native")));
     }
 
     #[cfg(unix)]

@@ -12,7 +12,12 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS hub_input_holds(
             message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
-            delivery TEXT NOT NULL CHECK(delivery IN ('unknown','consumed')));",
+            delivery TEXT NOT NULL CHECK(delivery IN ('unknown','consumed')));
+         CREATE TABLE IF NOT EXISTS hub_prompt_revisions(
+            session_id TEXT NOT NULL,profile_id TEXT NOT NULL,
+            handle TEXT NOT NULL, model TEXT NOT NULL, digests_json TEXT NOT NULL,
+            PRIMARY KEY(session_id,profile_id),
+            FOREIGN KEY(session_id,profile_id) REFERENCES hub_provider_threads(session_id,profile_id) ON DELETE CASCADE);",
     )?;
     Ok(())
 }
@@ -57,6 +62,9 @@ impl HubTurn {
 pub struct ThreadDelta {
     pub handle: Option<String>,
     pub last_synced: i64,
+    /// Digests of the system instructions, rendered memory brief and summary,
+    /// in that order. None means this native thread/model needs a fresh prefix.
+    pub prompt_digests: Option<[String; 3]>,
     pub messages: Vec<HubMessage>,
 }
 #[derive(Default)]
@@ -67,6 +75,7 @@ pub struct HubCompletion {
     pub native_thread: Option<String>,
     pub delivered: Vec<i64>,
     pub rebuilt: bool,
+    pub prompt_digests: Option<[String; 3]>,
 }
 
 const MESSAGE_COLUMNS: &str =
@@ -336,9 +345,16 @@ impl Store {
     /// lower ID than an assistant reply and must not be skipped by a high cursor.
     pub fn hub_delta(&self, claim: &HubTurn, rebuild: bool) -> Result<ThreadDelta> {
         self.read(|db|{
-            let state:Option<(String,i64)>=db.query_row("SELECT agent_thread_id,last_synced_msg_id FROM hub_provider_threads
-                WHERE session_id=?1 AND profile_id=?2",params![claim.session,claim.profile],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let state=if rebuild{None}else{state};
+            let state = if rebuild { None } else {
+                db.query_row(
+                    "SELECT h.agent_thread_id,h.last_synced_msg_id,p.digests_json FROM hub_provider_threads h
+                     LEFT JOIN hub_prompt_revisions p ON p.session_id=h.session_id AND p.profile_id=h.profile_id
+                        AND p.handle=h.agent_thread_id AND p.model=?3
+                     WHERE h.session_id=?1 AND h.profile_id=?2",
+                    params![claim.session,claim.profile,claim.model],
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?))
+                ).optional()?
+            };
             let delta=state.is_some();
             let mut q=db.prepare(&format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.session_id=?1 AND m.queued=0
                 AND NOT EXISTS(SELECT 1 FROM hub_input_holds h WHERE h.message_id=m.id)
@@ -346,8 +362,11 @@ impl Store {
                 ORDER BY m.id"))?;
             let messages=q.query_map(params![claim.session,claim.profile,delta],row)?.collect::<rusqlite::Result<_>>()?;
             Ok(match state{
-                Some((handle,last_synced))=>ThreadDelta{handle:Some(handle),last_synced,messages},
-                None=>ThreadDelta{handle:None,last_synced:0,messages},
+                Some((handle,last_synced,digests))=>ThreadDelta{
+                    handle:Some(handle),last_synced,messages,
+                    prompt_digests:digests.and_then(|v|serde_json::from_str(&v).ok()),
+                },
+                None=>ThreadDelta{handle:None,last_synced:0,messages,prompt_digests:None},
             })
         })
     }
@@ -488,6 +507,17 @@ impl Store {
                     VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,profile_id) DO UPDATE
                     SET agent_thread_id=excluded.agent_thread_id,last_synced_msg_id=excluded.last_synced_msg_id,updated_at=excluded.updated_at",
                     params![claim.session,claim.profile,thread,id,now(db)?])?;
+                // Publish only with the successful turn and the exact thread,
+                // not when a prompt is assembled or a process is released.
+                if let Some(digests) = reply.prompt_digests {
+                    db.execute("INSERT INTO hub_prompt_revisions(session_id,profile_id,handle,model,digests_json)
+                        VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,profile_id) DO UPDATE
+                        SET handle=excluded.handle,model=excluded.model,digests_json=excluded.digests_json",
+                        params![claim.session,claim.profile,thread,claim.model,serde_json::to_string(&digests)?])?;
+                } else {
+                    db.execute("DELETE FROM hub_prompt_revisions WHERE session_id=?1 AND profile_id=?2",
+                        params![claim.session,claim.profile])?;
+                }
                 for delivered in reply.delivered.into_iter().chain([id]){
                     db.execute("INSERT OR IGNORE INTO hub_thread_ack(session_id,profile_id,message_id)
                         SELECT ?1,?2,id FROM messages WHERE id=?3 AND session_id=?1 AND queued=0",params![claim.session,claim.profile,delivered])?;
@@ -593,6 +623,13 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
             publish(db, id)?;
         }
     } else if !ids.is_empty() {
+        // A native update might have been consumed before interruption. In
+        // particular, reverting to the prior policy must not skip its refresh.
+        db.execute(
+            "DELETE FROM hub_prompt_revisions WHERE session_id=(SELECT session_id FROM turns WHERE id=?1)
+             AND profile_id=(SELECT profile_id FROM hub_turn_profiles WHERE turn_id=?1)",
+            [turn],
+        )?;
         let mut unknown = false;
         for id in &ids {
             let confirmed = db.query_row(
