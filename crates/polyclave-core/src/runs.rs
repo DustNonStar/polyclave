@@ -85,6 +85,30 @@ fn check_local_run_cap(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Revalidate the scheduling snapshot in the same writer transaction that
+/// changes occupancy. A pending start and a continuation already own a slot,
+/// even if the cap was lowered since admission.
+fn check_activation(db: &Connection, expected: &RunDto) -> Result<()> {
+    let current = load_run(db, &expected.id)?;
+    if &current != expected {
+        return Err(Error::ConflictError);
+    }
+    if matches!(current.status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(());
+    }
+    let node: Option<String> = db
+        .query_row(
+            "SELECT node_id FROM mesh_admissions WHERE run_id=?1",
+            [&current.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match node {
+        Some(node) => polyclave_store::mesh_limits::check_mesh_capacity(db, &node),
+        None => check_local_run_cap(db),
+    }
+}
+
 fn blocked_reason(db: &Connection, attempt: i64, turn: Option<i64>) -> Result<Option<String>> {
     Ok(db.query_row(
         "SELECT json_extract(payload_json,'$.reason') FROM results WHERE attempt_id=?1 AND error='blocked' AND (?2 IS NULL OR turn_id=?2) ORDER BY id DESC LIMIT 1",
@@ -883,6 +907,7 @@ impl RunManager {
             };
             let rid = run.id.clone();
             let run = self.store.write(move |db| {
+                check_activation(db, &run)?;
                 let changed = db.execute(
                     "UPDATE runs SET status='running',updated_at=?2 WHERE id=?1 AND status!='running'",
                     params![rid, now(db)?],
@@ -944,7 +969,9 @@ impl RunManager {
         let id = run.id.clone();
         let from_sha = from_sha.map(str::to_owned);
         let inherit_thread_id = inherit_thread_id.map(str::to_owned);
+        let expected = run.clone();
         let attempt = self.store.write(move |db| {
+            check_activation(db, &expected)?;
             let stamp = now(db)?;
             if let Some(previous) = previous {
                 db.execute(
@@ -1755,6 +1782,7 @@ impl RunManager {
 
 #[cfg(test)]
 mod tests {
+    mod admission;
     use super::*;
 
     #[test]
