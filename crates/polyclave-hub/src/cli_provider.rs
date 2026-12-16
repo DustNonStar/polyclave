@@ -366,16 +366,26 @@ impl CliHubProvider {
             other => other,
         };
         let reply = match result {
-            Ok(reply) => reply,
-            Err(e) => {
+            Ok(reply) if reply.native_thread.is_some() => reply,
+            other => {
+                let error = other.err().unwrap_or(Error::Protocol);
+                if !matches!(
+                    error,
+                    Error::NotStarted
+                        | Error::CancelledBeforeStart
+                        | Error::Profile
+                        | Error::Credential
+                ) {
+                    // The daemon finalizes errors later. Preserve the ambiguity
+                    // before terminal() removes the supervisor's release file.
+                    self.store
+                        .hub_hold_unsettled_inputs(claim.id)
+                        .map_err(|_| Error::Store)?;
+                }
                 self.transport.terminal(claim.id);
-                return Err(e);
+                return Err(error);
             }
         };
-        if reply.native_thread.is_none() {
-            self.transport.terminal(claim.id);
-            return Err(Error::Protocol);
-        }
         let id = claim.id;
         self.store
             .hub_finish(
@@ -1306,6 +1316,13 @@ impl CliOutputCollector {
                             let _ = events.send(ProviderEvent::Text(text));
                         }
                     }
+                    if let Some(handle) = self.result.native_thread.as_deref() {
+                        if confirms_native_input(self.vendor, line, handle) {
+                            store
+                                .hub_confirm_native_inputs(claim, handle)
+                                .map_err(|_| Error::Store)?;
+                        }
+                    }
                 }
             }
             _ => (),
@@ -1350,6 +1367,26 @@ impl CliOutputCollector {
         }
         let _ = events.send(ProviderEvent::Finished);
         Ok(self.result)
+    }
+}
+
+// Compatibility parsers may accept a result with no status. Positive
+// recovery evidence is stricter, and must belong to this native thread.
+fn confirms_native_input(vendor: Vendor, line: &str, handle: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if ["session_id", "sessionId", "thread_id", "conversation_id"]
+        .iter()
+        .any(|field| v.get(field).is_some_and(|id| id.as_str() != Some(handle)))
+    {
+        return false;
+    }
+    match vendor {
+        Vendor::Codex => v["type"] == "turn.completed",
+        Vendor::Claude => v["type"] == "result" && v["subtype"] == "success",
+        Vendor::Agy | Vendor::Mcode => v["event"] == "result" && v["result"]["status"] == "SUCCESS",
+        Vendor::Dsh => v["type"] == "final" && v["reason"]["kind"] == "completed",
     }
 }
 
@@ -2085,6 +2122,225 @@ mod ledger_tests {
             .history
             .iter()
             .any(|m| m.content.contains("interrupted")));
+    }
+
+    fn input_acked(s: &Store, id: i64) -> bool {
+        s.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_thread_ack WHERE message_id=?1)",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+    }
+
+    // Simulate the state left by supervisor recovery immediately before the
+    // Hub's durable input recovery runs. Do not call the normal finish path.
+    fn interrupt(s: &Store, id: i64, reason: &'static str) {
+        s.write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='interrupted',end_reason=?2,mcp_revoked=1 WHERE id=?1",
+                (id, reason),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        s.hub_recover_inputs().unwrap();
+        s.hub_recover_inputs().unwrap();
+    }
+
+    #[test]
+    fn input_receipt_released_without_consumption_is_held_not_acked_or_replayed() {
+        let (d, s, f) = fixture();
+        let input = s.hub_enqueue("s", "request", "expensive action").unwrap();
+        let observation = s
+            .hub_enqueue_external("s", "host", "external event")
+            .unwrap();
+        let prepared = claim(&s);
+        interrupt(&s, prepared.id, "never_started");
+        let turn = claim(&s);
+        assert_eq!(turn.input.id, input.id);
+        assert_eq!(turn.inputs[1].id, observation.id);
+        s.hub_authorize(turn.id, Some((123, "synthetic".into())))
+            .unwrap();
+        s.hub_record_handle("s", "cli", turn.id, "native").unwrap();
+        interrupt(&s, turn.id, "host_lost");
+        assert!(!input_acked(&s, input.id));
+        assert!(!input_acked(&s, observation.id));
+        assert!(s.hub_idle_sessions().unwrap().is_empty());
+        drop(f);
+        drop(s);
+
+        let s = Store::open(d.path().join("fixture.db")).unwrap();
+        s.hub_recover_inputs().unwrap();
+        assert!(s.hub_claim("s", "new", "boot").unwrap().is_none());
+        let rows = s.hub_messages("s").unwrap();
+        assert_eq!(rows.len(), 3, "one notice for the interrupted group");
+        assert_eq!(rows[0].text, "expensive action");
+        assert_eq!(rows[1].text, "external event");
+        let note = rows[2].metadata.as_ref().unwrap();
+        assert_eq!(note["delivery"], "unknown");
+        assert_eq!(note["input_ids"], json!([input.id, observation.id]));
+        assert_eq!(
+            s.hub_enqueue("s", "request", "expensive action")
+                .unwrap()
+                .id,
+            input.id
+        );
+        assert!(s.hub_idle_sessions().unwrap().is_empty());
+        let next = s.hub_enqueue("s", "new", "check status only").unwrap();
+        let current = claim(&s);
+        assert_eq!(current.inputs.len(), 1);
+        assert_eq!(current.input.id, next.id);
+        for rebuild in [false, true] {
+            let delta = s.hub_delta(&current, rebuild).unwrap();
+            assert_eq!(delta.messages, [rows[2].clone(), current.input.clone()]);
+        }
+        let api = s.hub_api_history("s", "api", next.id).unwrap();
+        assert_eq!(api.len(), 1);
+        assert_eq!(api[0].message, rows[2]);
+        let transport = Arc::new(Fake {
+            store: s.clone(),
+            calls: Mutex::new(vec![]),
+            fail_resume: AtomicBool::new(false),
+        });
+        execute(&CliHubProvider::new(s.clone(), transport), current);
+        assert!(input_acked(&s, next.id));
+        assert!(!input_acked(&s, input.id));
+        assert!(!input_acked(&s, observation.id));
+    }
+
+    #[test]
+    fn input_receipt_native_completion_survives_interruption_before_process_exit() {
+        for completed in [false, true] {
+            let (_d, s, _) = fixture();
+            let message = s.hub_enqueue("s", "req", "do work").unwrap();
+            let turn = claim(&s);
+            s.hub_authorize(turn.id, Some((123, "synthetic".into())))
+                .unwrap();
+            let mut collector = CliOutputCollector::new(Vendor::Codex);
+            let (tx, _) = broadcast::channel(8);
+            let mut push = |value: Value| {
+                collector
+                    .push_line(&value.to_string(), &[], &s, &turn, &tx)
+                    .unwrap()
+            };
+            push(json!({"type":"thread.started","thread_id":"native"}));
+            push(json!({"type":"item.completed","item":{"type":"agent_message","text":"partial"}}));
+            assert!(!input_acked(&s, message.id));
+            push(json!({"type":"turn.completed","thread_id":"different"}));
+            assert!(!input_acked(&s, message.id));
+            if completed {
+                push(json!({"type":"turn.completed"}));
+                push(json!({"type":"turn.completed"}));
+                assert!(input_acked(&s, message.id));
+            }
+            interrupt(&s, turn.id, "host_lost");
+            assert_eq!(input_acked(&s, message.id), completed);
+            let rows = s.hub_messages("s").unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                rows[1].metadata.as_ref().unwrap()["delivery"],
+                if completed { "consumed" } else { "unknown" }
+            );
+            assert!(s.hub_idle_sessions().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn input_receipt_resume_cancel_and_unsupervised_api_recovery_do_not_replay() {
+        for api in [false, true] {
+            let (_d, s, f) = fixture();
+            let p = CliHubProvider::new(s.clone(), f.clone());
+            s.hub_enqueue("s", "ok", "settled").unwrap();
+            execute(&p, claim(&s));
+            if api {
+                switch(&s, "api");
+            }
+            let input = s.hub_enqueue("s", "interrupted", "do not repeat").unwrap();
+            let turn = claim(&s);
+            s.hub_authorize(turn.id, None).unwrap();
+            if api {
+                // API requests have no supervisor and thus no release file.
+                interrupt(&s, turn.id, "never_started");
+                switch(&s, "cli");
+            } else {
+                s.hub_end_without_reply(turn.id, "cancel").unwrap();
+            }
+            assert!(s.hub_idle_sessions().unwrap().is_empty());
+            s.hub_enqueue("s", "next", "status only").unwrap();
+            execute(&p, claim(&s));
+            assert!(!input_acked(&s, input.id));
+            let calls = f.calls.lock().unwrap();
+            let resumed = &calls[1];
+            assert_eq!(resumed.native_thread.as_deref(), Some("native-1"));
+            assert_eq!(resumed.history.last().unwrap().content, "status only");
+            assert!(!resumed
+                .history
+                .iter()
+                .any(|m| m.content.contains("do not repeat")));
+            assert!(resumed
+                .history
+                .iter()
+                .any(|m| m.content.contains("interrupted")));
+        }
+    }
+
+    #[test]
+    fn input_receipt_crash_after_failed_transport_cleanup_does_not_repeat() {
+        struct Failed(Store);
+        impl CliTransport for Failed {
+            fn execute(
+                &self,
+                claim: &HubTurn,
+                _: &Conversation,
+                _: broadcast::Sender<ProviderEvent>,
+            ) -> Result<HubReply> {
+                self.0
+                    .hub_authorize(claim.id, Some((123, "fake".into())))
+                    .unwrap();
+                Err(Error::Transport)
+            }
+        }
+        let (_d, s, _) = fixture();
+        let p = CliHubProvider::new(s.clone(), Arc::new(Failed(s.clone())));
+        let message = s.hub_enqueue("s", "failure", "check once").unwrap();
+        let turn = claim(&s);
+        let id = turn.id;
+        let (tx, _) = broadcast::channel(8);
+        assert!(matches!(
+            p.reply(turn, "system", &[], tx),
+            Err(Error::Transport)
+        ));
+        // Marker cleaned up, but daemon error settlement did not run.
+        interrupt(&s, id, "never_started");
+        assert!(s.hub_idle_sessions().unwrap().is_empty());
+        assert!(!input_acked(&s, message.id));
+        let rows = s.hub_messages("s").unwrap();
+        assert_eq!(rows[1].metadata.as_ref().unwrap()["delivery"], "unknown");
+    }
+
+    #[test]
+    fn input_receipt_rebuilt_handle_survives_loss_without_acknowledging_the_prompt() {
+        let (_d, s, f) = fixture();
+        let p = CliHubProvider::new(s.clone(), f);
+        s.hub_enqueue("s", "first", "history").unwrap();
+        execute(&p, claim(&s));
+        let prompt = s.hub_enqueue("s", "second", "action").unwrap();
+        let old = claim(&s);
+        s.hub_authorize(old.id, None).unwrap();
+        let replacement = s.hub_replace_missing_turn(old).unwrap();
+        s.hub_authorize(replacement.id, Some((123, "fake".into())))
+            .unwrap();
+        s.hub_record_handle("s", "cli", replacement.id, "replacement")
+            .unwrap();
+        interrupt(&s, replacement.id, "host_lost");
+        assert!(!input_acked(&s, prompt.id));
+        s.hub_enqueue("s", "third", "next").unwrap();
+        let next = p.prepare(&claim(&s), false, "system", &[]).unwrap();
+        assert_eq!(next.native_thread.as_deref(), Some("replacement"));
+        assert!(!next.history.iter().any(|msg| msg.content == "action"));
     }
 
     #[cfg(unix)]
