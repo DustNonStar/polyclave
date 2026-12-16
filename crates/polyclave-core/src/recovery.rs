@@ -167,7 +167,7 @@ impl TurnRunner {
                             Some(sha),
                         )?;
                     }
-                    change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)
+                    crate::runs::record_settlement(db, &load_run(db, &rid)?)
                 })?;
                 if let Some(sha) = sync_sha {
                     self.runs.sync_verified(&work.id, &sha)?;
@@ -213,6 +213,9 @@ impl TurnRunner {
                     remove(&path)?;
                 }
             }
+        }
+        if let Err(err) = self.runs.retry_pending_result_sync() {
+            eprintln!("verified result pullback deferred: {err}");
         }
         Ok(stale.len())
     }

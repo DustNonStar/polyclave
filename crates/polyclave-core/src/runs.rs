@@ -1341,7 +1341,7 @@ impl RunManager {
             }
             Store::record_run_memory(db,&id,&r.repo_cwd,&note,tip.as_deref())?;
             let result=load_run(db,&id)?;
-            change(db,ChangeTopic::Run,&id,&result)?;
+            record_settlement(db,&result)?;
             Ok(result)
         })?;
         if !matches!(decision, Resolution::ConfirmFailed) {
@@ -1352,9 +1352,57 @@ impl RunManager {
         Ok(completed)
     }
 
+    /// On restart, retry only a recorded, still-authoritative pullback.
+    /// Older ledgers have no intents; absence of a local branch is not one.
+    pub(crate) fn retry_pending_result_sync(&self) -> Result<()> {
+        let rows=self.store.read(|db|{
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_result_sync')",
+                [],|r|r.get(0))?;
+            if !exists {return Ok(Vec::new());}
+            let mut q=db.prepare(
+                "SELECT p.run_id,p.attempt_no,p.sha FROM pending_result_sync p
+                 JOIN runs r ON r.id=p.run_id AND r.status='done' AND r.current_attempt=p.attempt_no AND r.result_sha=p.sha
+                 JOIN attempts a ON a.id=r.accepted_attempt_id AND a.run_id=r.id AND a.attempt_no=p.attempt_no AND a.status='completed'
+                 WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.attempt_id=a.id AND (t.status='running' OR t.writer_check='possible'))
+                   AND NOT EXISTS (SELECT 1 FROM pr_gates g WHERE g.status='merged'
+                     AND (g.run_id=r.id OR (g.kind='job_branch' AND g.ticket_id=r.ticket_id)))")?;
+            let rows=q.query_map([],|row| Ok((row.get::<_,String>(0)?, row.get::<_,u32>(1)?,row.get::<_,String>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })?;
+        for (id, number, sha) in rows {
+            let run = self.get(&id)?;
+            if run.status != RunStatus::Done
+                || run.current_attempt != number
+                || run.result_sha.as_ref() != Some(&sha)
+            {
+                continue;
+            }
+            let attempt = self.attempt_git(&run, number)?;
+            if self.git.sync_done(&attempt, &sha).is_ok() {
+                self.acknowledge_result_sync(&attempt, &sha)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn acknowledge_result_sync(&self, a: &AttemptGit, sha: &str) -> Result<()> {
+        let (id, number, sha) = (a.run.id.clone(), a.number, sha.to_owned());
+        self.store.write(move |db| {
+            db.execute(
+                "DELETE FROM pending_result_sync WHERE run_id=?1 AND attempt_no=?2 AND sha=?3",
+                params![id, number, sha],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Terminal state is durable before any pullback. Failure only records a warning.
     pub(crate) fn sync_verified(&self, a: &AttemptGit, sha: &str) -> Result<()> {
-        if self.git.sync_done(a, sha).is_err() {
+        if self.git.sync_done(a, sha).is_ok() {
+            self.acknowledge_result_sync(a, sha)?;
+        } else {
             let id = a.run.id.clone();
             self.store.write(move |db| {
                 change(
@@ -1585,6 +1633,23 @@ pub(crate) fn path_text(p: &Path) -> Result<String> {
         .map(str::to_owned)
         .ok_or(Error::Invalid("host paths must be valid Unicode"))
 }
+/// Persist the exact generation and verified SHA in the settlement transaction,
+/// before either a Git failure or a crash can lose the intent. Never synthesize
+/// work for older terminal rows whose branches might have been deliberately removed.
+pub(crate) fn record_settlement(db: &Connection, run: &RunDto) -> Result<()> {
+    if let (RunStatus::Done, Some(sha)) = (run.status, run.result_sha.as_deref()) {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pending_result_sync(
+            run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            attempt_no INTEGER NOT NULL, sha TEXT NOT NULL,
+            PRIMARY KEY(run_id,attempt_no,sha));",
+        )?;
+        db.execute("INSERT INTO pending_result_sync(run_id,attempt_no,sha) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",
+            params![run.id,run.current_attempt,sha])?;
+    }
+    change(db, ChangeTopic::Run, &run.id, run)
+}
+
 pub(crate) fn change<T: Serialize>(
     db: &Connection,
     topic: ChangeTopic,

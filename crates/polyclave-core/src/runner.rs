@@ -990,7 +990,7 @@ impl TurnRunner {
                 params![id,enum_value(verdict.status)?,verdict.detail,verdict.result_sha,verdict.observed_sha,accepted,source,stamp])?;
             if let Some(sha)=&verdict.result_sha{Store::record_run_memory(db,&id,&current.repo_cwd,"Host verified the result",Some(sha))?;}
             let r=load_run(db,&id)?;
-            change(db,ChangeTopic::Run,&id,&r)?;
+            crate::runs::record_settlement(db,&r)?;
             Ok(Some(r))
         })
     }
