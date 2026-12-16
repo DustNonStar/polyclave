@@ -1181,6 +1181,9 @@ impl Drop for Local {
     }
 }
 
+#[path = "windows/private_files.rs"]
+pub(crate) mod private_files;
+
 fn only_current_user() -> io::Result<Local> {
     let mut token = null_mut();
     ok(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
