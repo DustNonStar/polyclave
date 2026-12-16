@@ -5950,10 +5950,13 @@ async fn merge_immediately(
     };
     match proof {
         Ok(merged_sha) => {
-            let merged = deps
+            let (merged, hold) = deps
                 .store
-                .record_remote_merge(&gate, &merged_sha)
+                .record_remote_merge(&gate, &merged_sha, None)
                 .map_err(map_store_err)?;
+            if hold.is_some() {
+                return Err(Error::Policy);
+            }
             close_settled_ticket(deps.store, &merged)?;
             let cleanup_store = deps.store.clone();
             let cleanup_gate = merged.clone();

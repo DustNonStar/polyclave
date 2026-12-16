@@ -76,6 +76,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "base_branch",
         "approved_at",
         "merged_sha",
+        "merger_anomaly",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -230,15 +231,16 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            escalation_route_json TEXT,
            base_branch           TEXT,
            approved_at           TEXT,
-           merged_sha            TEXT);
+           merged_sha            TEXT,
+           merger_anomaly        TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha)
+                  base_branch,approved_at,merged_sha,merger_anomaly)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha
+                  base_branch,approved_at,merged_sha,merger_anomaly
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -1775,15 +1777,50 @@ impl Store {
 
     /// Commit the observed target commit, not the possibly different PR head.
     /// A late receipt cannot settle another revision or replace a previous fact.
-    pub fn record_remote_merge(&self, gate: &PrGateDto, merged_sha: &str) -> Result<PrGateDto> {
+    /// Return any settlement hold together with the fact, from the same write.
+    pub fn record_remote_merge(
+        &self,
+        gate: &PrGateDto,
+        merged_sha: &str,
+        merged_by: Option<&str>,
+    ) -> Result<(PrGateDto, Option<&'static str>)> {
         ensure(
             !merged_sha.is_empty() && gate.pr_number.is_some(),
             "missing remote merge proof",
         )?;
-        let (gate, sha) = (gate.clone(), merged_sha.to_owned());
+        let (gate, sha, actor) = (
+            gate.clone(),
+            merged_sha.to_owned(),
+            merged_by.map(str::to_owned),
+        );
         self.write(move |db| {
+            let designated = gate.scm_policy == Some(polyclave_proto::ScmPolicy::DesignatedMerger);
+            let unapproved = designated && gate.status != PrGateStatus::AwaitingMerger;
+            let anomaly = if designated {
+                // The host's invitation records the exact approved head; a
+                // status by itself cannot attest approval of this revision.
+                let invited: Option<String> = db.query_row(
+                    "SELECT merger_comment_sha FROM pr_gates WHERE id=?1", [&gate.id], |r| r.get(0),
+                )?;
+                let expected = gate.merger_login.as_deref().filter(|s| !s.trim().is_empty());
+                let actual = actor.as_deref().filter(|s| !s.trim().is_empty());
+                if unapproved || invited.as_deref() != Some(gate.head_sha.as_str()) {
+                    Some("merged_without_host_approval: designated merger lacks approval for this head")
+                } else {
+                    match (expected, actual) {
+                        (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => None,
+                        (Some(_), Some(_)) => Some("designated merger does not match"),
+                        (None, _) => Some("designated merger account is not configured"),
+                        (_, None) => Some("designated merger identity is missing"),
+                    }
+                }
+            } else {
+                None
+            };
+            let status = if unapproved { "escalated" } else { "merged" };
+            let detail = anomaly.map(|issue| format!("Merged on GitHub; {issue}; verification required"));
             let changed = db.execute(
-                "UPDATE pr_gates SET status='merged',merged_sha=?1,status_detail=NULL,
+                "UPDATE pr_gates SET status=?10,merged_sha=?1,status_detail=?11,merger_anomaly=?12,
                      auto_merge_armed=0,remote_intent=NULL
                  WHERE id=?2 AND head_sha=?3 AND repo_slug=?4 AND pr_number=?5
                     AND base_branch IS ?6 AND status=?7 AND status NOT IN ('merged','failed')
@@ -1798,13 +1835,16 @@ impl Store {
                     gate.base_branch,
                     enum_value(gate.status)?,
                     gate.scm_policy.map(enum_value).transpose()?,
-                    gate.merger_login
+                    gate.merger_login,
+                    status,
+                    detail,
+                    anomaly
                 ],
             )?;
             if changed != 1 {
                 return Err(Error::ConflictError);
             }
-            publish_pr_gate(db, &gate.id)
+            Ok((publish_pr_gate(db, &gate.id)?, anomaly))
         })
     }
 
@@ -2093,7 +2133,8 @@ impl Store {
         let run_id = run_id.to_owned();
         self.read(move |db| {
             db.query_row(
-                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status
+                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status,
+                    EXISTS(SELECT 1 FROM pr_gates g WHERE g.ticket_id=runs.ticket_id AND g.merger_anomaly IS NOT NULL)
                  FROM runs WHERE id=?1",
                 [&run_id],
                 row_to_run_cleanup_info,
@@ -2107,7 +2148,8 @@ impl Store {
         let ticket_id = ticket_id.to_owned();
         self.read(move |db| {
             let mut stmt = db.prepare(
-                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status
+                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status,
+                    EXISTS(SELECT 1 FROM pr_gates g WHERE g.ticket_id=runs.ticket_id AND g.merger_anomaly IS NOT NULL)
                  FROM runs WHERE ticket_id=?1 ORDER BY created_at ASC, id ASC",
             )?;
             let rows = stmt
@@ -2121,7 +2163,8 @@ impl Store {
         let variants = repo_cwd_variants(repo_cwd);
         self.read(move |db| {
             let mut stmt = db.prepare(
-                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status
+                "SELECT id, ticket_id, repo_cwd, mirror_remote, base_branch, base_sha, result_sha, status,
+                    EXISTS(SELECT 1 FROM pr_gates g WHERE g.ticket_id=runs.ticket_id AND g.merger_anomaly IS NOT NULL)
                  FROM runs WHERE repo_cwd IN (?1, ?2, ?3) ORDER BY created_at ASC, id ASC",
             )?;
             let rows = stmt
@@ -2345,6 +2388,9 @@ pub struct RunCleanupInfo {
     pub base_sha: String,
     pub result_sha: Option<String>,
     pub status: polyclave_proto::RunStatus,
+    /// An unverified designated merge holds the ticket's evidence across restarts.
+    #[serde(default)]
+    pub merger_verification_pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2377,6 +2423,7 @@ fn row_to_run_cleanup_info(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunClean
         base_sha: row.get(5)?,
         result_sha: row.get(6)?,
         status,
+        merger_verification_pending: row.get(8)?,
     })
 }
 
@@ -2433,6 +2480,67 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn designated_merger_hold_is_bound_to_the_receipt_and_shared_by_ticket_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let repo = dir.path().to_str().unwrap();
+        seed_run(&store, "t1", "r1", repo);
+        seed_run(&store, "t1", "r2", repo);
+        seed_run(&store, "t2", "r3", repo);
+        let gate = store
+            .create_pr_gate_with_policy(
+                NewPrGate {
+                    run_id: "r1".into(),
+                    repo_slug: "org/repo".into(),
+                    branch: "feature".into(),
+                    base_sha: "base".into(),
+                    head_sha: "a".repeat(40),
+                    touched_paths: vec![],
+                },
+                None,
+                Some(polyclave_proto::ScmPolicy::DesignatedMerger),
+                Some("alice".into()),
+            )
+            .unwrap();
+        store
+            .record_pr_opened(&gate.id, 42, "https://example.invalid/pr/42")
+            .unwrap();
+        store
+            .record_merger_comment(&gate.id, &gate.head_sha)
+            .unwrap();
+        let gate = store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingMerger)
+            .unwrap();
+        let mut stale = gate.clone();
+        stale.merger_login = Some("bob".into());
+        let sha = "b".repeat(40);
+        assert!(matches!(
+            store.record_remote_merge(&stale, &sha, Some("bob")),
+            Err(Error::ConflictError)
+        ));
+        assert_eq!(store.pr_gate(&gate.id).unwrap().merged_sha, None);
+        let (merged, hold) = store.record_remote_merge(&gate, &sha, Some("bob")).unwrap();
+        assert!(hold.is_some());
+        assert_eq!(merged.merged_sha.as_deref(), Some(sha.as_str()));
+        assert!(store
+            .record_remote_merge(&gate, &sha, Some("alice"))
+            .is_err());
+        assert!(store.auto_close_ticket_if_settled("t1").unwrap().is_none());
+        assert!(store
+            .runs_for_ticket_cleanup("t1")
+            .unwrap()
+            .iter()
+            .all(|r| r.merger_verification_pending));
+        assert!(
+            !store
+                .run_cleanup_info("r3")
+                .unwrap()
+                .unwrap()
+                .merger_verification_pending
+        );
     }
 
     #[test]

@@ -1740,7 +1740,7 @@ impl ScmClient for GitHubScmClient {
                 node_id: pr.node_id,
                 state: pr.state,
                 merged: pr.merged.unwrap_or(false),
-                merged_by: pr.merged_by.map(|user| user.login),
+                merged_by: pr.merged_by.and_then(|user| user.login),
                 mergeable: pr.mergeable,
                 mergeable_state: pr.mergeable_state,
                 merge_state_status: None,
@@ -2066,6 +2066,11 @@ struct GitHubPullRepo {
 }
 
 #[derive(Deserialize)]
+struct GitHubMergeActor {
+    login: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GitHubPull {
     base: Option<GitHubPullBase>,
     merge_commit_sha: Option<String>,
@@ -2075,7 +2080,7 @@ struct GitHubPull {
     html_url: String,
     head: GitHubPullHead,
     merged: Option<bool>,
-    merged_by: Option<GitHubUser>,
+    merged_by: Option<GitHubMergeActor>,
     mergeable: Option<bool>,
     mergeable_state: Option<String>,
     auto_merge: Option<serde_json::Value>,
