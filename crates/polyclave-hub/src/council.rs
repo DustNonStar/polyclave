@@ -57,28 +57,9 @@ fn vendor_slug(vendor: Vendor) -> &'static str {
     }
 }
 
-fn compute_input_hash(
-    council_id: &str,
-    level: CouncilLevel,
-    repo_cwd: &str,
-    prompt: &str,
-    vendor: Vendor,
-    model: &str,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(council_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(format!("{level:?}").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(repo_cwd.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(prompt.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(vendor_slug(vendor).as_bytes());
-    hasher.update(b"\0");
-    hasher.update(model.as_bytes());
-    format!("{:x}", hasher.finalize())
-}
+mod replay;
+pub use replay::CouncilOptions;
+use replay::{Plan, Reservation};
 
 fn assign_blind_labels(council_id: &str, count: usize) -> Vec<String> {
     let mut labels: Vec<String> = (0..count)
@@ -290,230 +271,37 @@ fn format_blind_summary(council: &CouncilDto) -> String {
 
 /// Starts (or resumes from checkpoints) a blind multi-model council.
 pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<CouncilDto> {
-    if req.prompt.trim().is_empty() || req.repo_cwd.trim().is_empty() || req.participants.is_empty()
+    if req.prompt.trim().is_empty()
+        || req.repo_cwd.trim().is_empty()
+        || store.pause_state().map_err(map_store_err)?.paused
     {
         return Err(Error::Policy);
     }
-    if store.pause_state().map_err(map_store_err)?.paused {
-        return Err(Error::Policy);
-    }
-
-    let level = req.level.unwrap_or(CouncilLevel::Direction);
-    let council = if let Some(ref existing_id) = req.council_id {
-        let existing = store.council(existing_id).map_err(map_store_err)?;
-        if existing.status != CouncilStatus::Running {
-            return Ok(existing);
-        }
-        existing
+    let (council, plan, _reservation) = if let Some(id) = &req.council_id {
+        let reservation = Reservation::acquire(store, id)?;
+        let (current, plan) = Plan::load(
+            store,
+            id,
+            &req.repo_cwd,
+            req.hub_session_id.as_deref(),
+            req.ticket_id.as_deref(),
+        )?;
+        let Some(plan) = plan else {
+            return Ok(current);
+        };
+        plan.verify(&current, &req)?;
+        (current, plan, reservation)
     } else {
-        store
-            .create_council(NewCouncil {
-                ticket_id: req.ticket_id.clone(),
-                repo_cwd: req.repo_cwd.clone(),
-                level,
-                preference: req.preference,
-                prompt: req.prompt.clone(),
-            })
-            .map_err(map_store_err)?
+        let (current, plan) = Plan::create(store, &req)?;
+        let reservation = Reservation::acquire(store, &current.id)?;
+        (current, plan, reservation)
     };
-
-    let labels = assign_blind_labels(&council.id, req.participants.len());
-
-    let futs = req.participants.iter().zip(labels.iter()).enumerate().map(
-        |(idx, (participant, label))| {
-            let store = store.clone();
-            let council_id = council.id.clone();
-            let repo_cwd = req.repo_cwd.clone();
-            let prompt = req.prompt.clone();
-            let label = label.clone();
-            let participant = participant.clone();
-            async move {
-                let step_key = format!(
-                    "proposal:{idx}:{}:{}",
-                    vendor_slug(participant.vendor),
-                    participant.model
-                );
-                let input_hash = compute_input_hash(
-                    &council_id,
-                    level,
-                    &repo_cwd,
-                    &prompt,
-                    participant.vendor,
-                    &participant.model,
-                );
-
-                if let Some(cp) = store
-                    .council_checkpoint(&council_id, &step_key)
-                    .map_err(|e| format!("checkpoint read error: {e}"))?
-                {
-                    if cp.input_hash == input_hash {
-                        let payload: ProposalPayload = serde_json::from_value(cp.output)
-                            .map_err(|e| format!("corrupt checkpoint payload: {e}"))?;
-                        return Ok((
-                            label,
-                            participant.vendor,
-                            participant.model,
-                            payload,
-                            input_hash,
-                        ));
-                    }
-                }
-
-                let payload =
-                    run_isolated_participant(&participant, &repo_cwd, level, &prompt).await?;
-                let val = serde_json::to_value(&payload)
-                    .map_err(|e| format!("serialize payload error: {e}"))?;
-                store
-                    .record_council_checkpoint(&council_id, &step_key, &input_hash, val)
-                    .map_err(|e| format!("checkpoint write error: {e}"))?;
-                Ok((
-                    label,
-                    participant.vendor,
-                    participant.model,
-                    payload,
-                    input_hash,
-                ))
-            }
-        },
-    );
-
-    let results = join_all(futs).await;
-    let mut failure_reasons = Vec::new();
-    let mut added_count = 0usize;
-
-    for res in results {
-        match res {
-            Ok((label, vendor, model, payload, input_hash)) => {
-                store
-                    .add_council_proposal(
-                        &council.id,
-                        NewProposal {
-                            label,
-                            vendor,
-                            model,
-                            payload,
-                            input_hash,
-                        },
-                    )
-                    .map_err(map_store_err)?;
-                added_count += 1;
-            }
-            Err(err) => {
-                failure_reasons.push(err);
-            }
-        }
-    }
-
-    if added_count == 0 {
+    let level = council.level;
+    let (current, failure_reasons) = plan.collect(store, council, &req.participants).await?;
+    if current.proposals.is_empty() {
         return store
-            .update_council_status(&council.id, CouncilStatus::Failed, Some(failure_reasons))
+            .update_council_status(&current.id, CouncilStatus::Failed, Some(failure_reasons))
             .map_err(map_store_err);
-    }
-
-    let mut current = store.council(&council.id).map_err(map_store_err)?;
-    if req.review_mode == Some(ReviewMode::MilestoneCrossReview) {
-        let mut summary = current
-            .proposals
-            .iter()
-            .map(|p| {
-                format!(
-                    "{}: {}",
-                    p.label,
-                    serde_json::to_string(&p.payload).unwrap_or_default()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        for participant in &req.participants {
-            for name in [vendor_slug(participant.vendor), participant.model.as_str()] {
-                if !name.is_empty() {
-                    summary = crate::pr_gate::redact_case_insensitive(&summary, name);
-                }
-            }
-        }
-        let prompt = format!(
-            "Original task:\n{}\n\nCross-critique these anonymized proposals and return your revised proposal.\n{summary}",
-            req.prompt
-        );
-        let results = join_all(req.participants.iter().zip(labels.iter()).enumerate().map(
-            |(idx, (participant, label))| {
-                let prompt = prompt.clone();
-                let council_id = council.id.clone();
-                let label = label.clone();
-                let repo_cwd = req.repo_cwd.clone();
-                async move {
-                    let step = format!(
-                        "cross_review:{idx}:{}:{}",
-                        vendor_slug(participant.vendor),
-                        participant.model
-                    );
-                    let hash = compute_input_hash(
-                        &council_id,
-                        level,
-                        &repo_cwd,
-                        &prompt,
-                        participant.vendor,
-                        &participant.model,
-                    );
-                    let payload = if let Some(cp) = store
-                        .council_checkpoint(&council_id, &step)
-                        .map_err(|e| e.to_string())?
-                    {
-                        if cp.input_hash != hash {
-                            return Err("cross-review checkpoint mismatch".to_owned());
-                        }
-                        serde_json::from_value(cp.output)
-                            .map_err(|e| format!("corrupt cross-review checkpoint: {e}"))?
-                    } else {
-                        let payload =
-                            run_isolated_participant(participant, &repo_cwd, level, &prompt)
-                                .await?;
-                        store
-                            .record_council_checkpoint(
-                                &council_id,
-                                &step,
-                                &hash,
-                                serde_json::to_value(&payload).map_err(|e| e.to_string())?,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        payload
-                    };
-                    Ok::<_, String>(CouncilProposalDto {
-                        label,
-                        payload,
-                        vendor: None,
-                        model: None,
-                    })
-                }
-            },
-        ))
-        .await;
-        let mut critiques = Vec::new();
-        for result in results {
-            match result {
-                Ok(critique) => critiques.push(critique),
-                Err(err) => failure_reasons.push(err),
-            }
-        }
-        failure_reasons.extend(
-            evaluate_escalations(level, &critiques)
-                .into_iter()
-                .map(|reason| format!("cross-review: {reason}")),
-        );
-        if !critiques.is_empty() {
-            let updates: Vec<(String, String)> = critiques
-                .iter()
-                .filter_map(|c| {
-                    serde_json::to_string(&c.payload)
-                        .ok()
-                        .map(|json| (c.label.clone(), json))
-                })
-                .collect();
-            store
-                .update_council_proposal_payloads(&council.id, updates)
-                .map_err(map_store_err)?;
-            current = store.council(&council.id).map_err(map_store_err)?;
-        }
     }
     let mut escalation_reasons = evaluate_escalations(level, &current.proposals);
     escalation_reasons.extend(failure_reasons);
@@ -521,7 +309,7 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
     if level == CouncilLevel::Direction || !escalation_reasons.is_empty() {
         let awaiting = store
             .update_council_status(
-                &council.id,
+                &current.id,
                 CouncilStatus::AwaitingUser,
                 Some(escalation_reasons),
             )
@@ -533,10 +321,10 @@ pub async fn start_council(store: &Store, req: StartCouncilRequest) -> Result<Co
         return Ok(awaiting);
     }
 
-    let chosen = select_by_preference(req.preference, &current.proposals).ok_or(Error::Policy)?;
-    let note = format!("auto-selected via {:?} preference", req.preference);
+    let chosen = select_by_preference(plan.preference, &current.proposals).ok_or(Error::Policy)?;
+    let note = format!("auto-selected via {:?} preference", plan.preference);
     store
-        .resolve_council(&council.id, &chosen, Some(note))
+        .resolve_council(&current.id, &chosen, Some(note))
         .map_err(map_store_err)
 }
 
@@ -643,6 +431,116 @@ mod tests {
         .to_string()
     }
 
+    fn scoped_request(provider: Arc<dyn HubModelProvider>) -> StartCouncilRequest {
+        StartCouncilRequest {
+            review_mode: None,
+            council_id: None,
+            hub_session_id: Some("hub".into()),
+            ticket_id: None,
+            repo_cwd: "/tmp/repo".into(),
+            level: None,
+            preference: PlanningPreference::Balanced,
+            prompt: "Original task".into(),
+            participants: vec![CouncilParticipant {
+                reasoning_effort: Some(ReasoningEffort::High),
+                vendor: Vendor::Codex,
+                model: "test-model".into(),
+                provider,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn council_scope_binds_ticket_including_absence_and_checks_live_hub() {
+        let (_dir, store) = setup_store();
+        store.write(|db| {
+            db.execute_batch(
+                "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                 VALUES('one','hub','/tmp/repo','a','{}','explicit_user','active','now','now'),
+                       ('two','hub','/tmp/repo','b','{}','explicit_user','active','now','now');
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('manager','other','manager','/tmp/repo','p','test','now');"
+            )?;
+            Ok(())
+        }).unwrap();
+        let provider = ScriptedProvider::new(vec![
+            &valid_payload_json("Bound", &["a"]),
+            &valid_payload_json("Unbound", &["b"]),
+        ]);
+        for ticket in [Some("one"), None] {
+            let mut req = scoped_request(provider.clone());
+            req.ticket_id = ticket.map(str::to_owned);
+            let current = start_council(&store, req.clone()).await.unwrap();
+            req.council_id = Some(current.id.clone());
+            assert_eq!(start_council(&store, req.clone()).await.unwrap(), current);
+            for wrong in [Some("two"), None, Some("one")] {
+                if wrong != ticket {
+                    let mut other = req.clone();
+                    other.ticket_id = wrong.map(str::to_owned);
+                    assert!(matches!(
+                        start_council(&store, other).await,
+                        Err(Error::Policy)
+                    ));
+                }
+            }
+            req.hub_session_id = Some("manager".into());
+            assert!(matches!(
+                start_council(&store, req).await,
+                Err(Error::Policy)
+            ));
+        }
+        assert_eq!(provider.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn council_scope_rejects_replaced_project_even_at_the_same_path() {
+        let (_dir, store) = setup_store();
+        let provider = ScriptedProvider::new(vec![&valid_payload_json("Archive", &[])]);
+        let mut req = scoped_request(provider.clone());
+        let old = start_council(&store, req.clone()).await.unwrap();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "UPDATE sessions SET repo_cwd='/tmp/moved' WHERE id='hub';
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('replacement','new','hub','/tmp/repo','p','test','now');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        req.council_id = Some(old.id.clone());
+        for session in [Some("hub"), Some("replacement"), None] {
+            req.hub_session_id = session.map(str::to_owned);
+            assert!(matches!(
+                start_council(&store, req.clone()).await,
+                Err(Error::Policy)
+            ));
+        }
+        assert_eq!(provider.call_count(), 1);
+        assert_eq!(store.council(&old.id).unwrap(), old);
+    }
+
+    #[tokio::test]
+    async fn council_scope_rejects_foreign_running_id_without_dispatch_or_writes() {
+        let (_dir, store) = setup_store();
+        let foreign = store
+            .create_council(NewCouncil {
+                ticket_id: None,
+                repo_cwd: "/tmp/elsewhere".into(),
+                level: CouncilLevel::Direction,
+                preference: PlanningPreference::Balanced,
+                prompt: "Original task".into(),
+            })
+            .unwrap();
+        let provider = ScriptedProvider::new(vec![&valid_payload_json("Wrong", &[])]);
+        let mut req = scoped_request(provider.clone());
+        req.council_id = Some(foreign.id.clone());
+        let result = start_council(&store, req).await;
+        assert_eq!(provider.call_count(), 0);
+        assert!(matches!(result, Err(Error::Policy)));
+        assert_eq!(store.council(&foreign.id).unwrap(), foreign);
+    }
+
     #[tokio::test]
     async fn blind_stripping_direction_never_auto_decides_and_resolve_reveals_attribution() {
         let (_dir, store) = setup_store();
@@ -726,6 +624,210 @@ mod tests {
         }
     }
 
+    struct BlockAt {
+        wait_on: usize,
+        calls: AtomicUsize,
+    }
+
+    impl HubModelProvider for BlockAt {
+        fn complete(
+            &self,
+            _request: HubRequest,
+            _events: tokio::sync::broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call == self.wait_on {
+                    std::future::pending::<()>().await;
+                }
+                Ok(HubReply {
+                    text: valid_payload_json("First round", &["one"]),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    async fn interrupt(store: &Store, req: &mut StartCouncilRequest, wait_on: usize) {
+        let blocked = Arc::new(BlockAt {
+            wait_on,
+            calls: AtomicUsize::new(0),
+        });
+        let mut initial = req.clone();
+        initial.participants.last_mut().unwrap().provider = blocked.clone();
+        let mut run = Box::pin(start_council(store, initial));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert_eq!(blocked.calls.load(Ordering::SeqCst), wait_on);
+        req.council_id = Some(store.list_councils().unwrap()[0].id.clone());
+    }
+
+    #[tokio::test]
+    async fn council_resume_freezes_all_inputs_and_skips_ambiguous_history() {
+        let (dir, store) = setup_store();
+        let provider = ScriptedProvider::new(vec![&valid_payload_json("Resume", &["a"])]);
+        let mut req = scoped_request(provider.clone());
+        req.preference = PlanningPreference::Thorough;
+        interrupt(&store, &mut req, 1).await;
+        let before = store.list_councils().unwrap();
+        drop(store);
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        for n in 0..8 {
+            let mut changed = req.clone();
+            match n {
+                0 => changed.prompt.push('!'),
+                1 => changed.level = Some(CouncilLevel::Detail),
+                2 => changed.preference = PlanningPreference::Conservative,
+                3 => changed.review_mode = Some(ReviewMode::MilestoneCrossReview),
+                4 => changed.participants[0].model.push('!'),
+                5 => changed.participants[0].vendor = Vendor::Claude,
+                6 => changed.participants[0].reasoning_effort = Some(ReasoningEffort::Max),
+                _ => changed.participants.push(req.participants[0].clone()),
+            }
+            assert!(start_council(&store, changed).await.is_err(), "input {n}");
+        }
+        assert_eq!(provider.call_count(), 0);
+        assert_eq!(store.list_councils().unwrap(), before);
+        let finished = start_council(&store, req.clone()).await.unwrap();
+        assert_eq!(finished.status, CouncilStatus::AwaitingUser);
+        assert_eq!(finished.prompt, "Original task");
+        assert_eq!(provider.call_count(), 1);
+        let old = store
+            .create_council(NewCouncil {
+                ticket_id: None,
+                repo_cwd: req.repo_cwd.clone(),
+                level: CouncilLevel::Direction,
+                preference: req.preference,
+                prompt: req.prompt.clone(),
+            })
+            .unwrap();
+        req.council_id = Some(old.id.clone());
+        assert!(start_council(&store, req.clone()).await.is_err());
+        assert_eq!(store.council(&old.id).unwrap(), old);
+        let archived = store
+            .update_council_status(&old.id, CouncilStatus::Cancelled, None)
+            .unwrap();
+        assert_eq!(start_council(&store, req).await.unwrap(), archived);
+        assert_eq!(provider.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn council_legacy_upgrade_preserves_history_without_inventing_execution_evidence() {
+        let (dir, store) = setup_store();
+        // Recreate the previous schema only in this test's temporary ledger.
+        store.write(|db| {
+            db.execute_batch(
+                "ALTER TABLE councils DROP COLUMN execution_json;
+                 ALTER TABLE councils DROP COLUMN owner_hub_id;
+                 INSERT INTO councils(id,repo_cwd,level,status,prompt,preference,created_at)
+                 VALUES ('past','/tmp/repo','detail','cancelled','Old topic','balanced','now'),
+                        ('interrupted','/tmp/repo','detail','running','Old topic','balanced','now');"
+            )?;
+            Ok(())
+        }).unwrap();
+        drop(store);
+        let provider = ScriptedProvider::new(vec![]);
+        for _ in 0..2 {
+            let store = Store::open(dir.path().join("ledger")).unwrap();
+            let mut req = scoped_request(provider.clone());
+            req.prompt = "Old topic".into();
+            req.council_id = Some("past".into());
+            let history = start_council(&store, req.clone()).await.unwrap();
+            assert_eq!(history.status, CouncilStatus::Cancelled);
+            assert_eq!(history.prompt, "Old topic");
+            req.council_id = Some("interrupted".into());
+            assert!(matches!(
+                start_council(&store, req).await,
+                Err(Error::Refused(_))
+            ));
+            let old = store.council("interrupted").unwrap();
+            assert_eq!(old.status, CouncilStatus::Running);
+            assert_eq!(old.prompt, "Old topic");
+        }
+        assert_eq!(provider.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn council_resume_cross_phase_never_reproposes_failed_seats() {
+        let (dir, store) = setup_store();
+        let first = ScriptedProvider::new(vec![
+            "bad",
+            "bad",
+            "bad",
+            &valid_payload_json("Critique", &["b"]),
+        ]);
+        let other = ScriptedProvider::new(vec![&valid_payload_json("Revision", &["a"])]);
+        let mut req = scoped_request(first.clone());
+        req.review_mode = Some(ReviewMode::MilestoneCrossReview);
+        req.participants.push(CouncilParticipant {
+            reasoning_effort: Some(ReasoningEffort::Low),
+            vendor: Vendor::Claude,
+            model: "model-two".into(),
+            provider: other.clone(),
+        });
+        interrupt(&store, &mut req, 2).await;
+        assert_eq!(first.call_count(), 4);
+        drop(store);
+        let store = Store::open(dir.path().join("ledger")).unwrap();
+        let current = start_council(&store, req).await.unwrap();
+        assert_eq!(first.call_count(), 4);
+        assert_eq!(other.call_count(), 1);
+        assert!(other.seen_prompts.lock().unwrap()[0].contains("First round"));
+        assert_eq!(current.proposals.len(), 1);
+        assert_eq!(current.proposals[0].payload.summary, "Revision");
+        assert!(current
+            .escalation_reasons
+            .iter()
+            .any(|r| r.contains("validation")));
+    }
+
+    #[tokio::test]
+    async fn council_resume_preflights_every_versioned_checkpoint_before_missing_siblings() {
+        for (phase, call) in [("proposal", 1), ("cross_review", 2)] {
+            let (_dir, store) = setup_store();
+            let first = ScriptedProvider::new(vec![
+                &valid_payload_json("First", &["a"]),
+                &valid_payload_json("Critique", &["a"]),
+            ]);
+            let missing = ScriptedProvider::new(vec![&valid_payload_json("Missing", &[])]);
+            let mut req = scoped_request(first.clone());
+            req.review_mode = Some(ReviewMode::MilestoneCrossReview);
+            req.participants.push(CouncilParticipant {
+                vendor: Vendor::Claude,
+                model: "model-two".into(),
+                reasoning_effort: None,
+                provider: missing.clone(),
+            });
+            interrupt(&store, &mut req, call).await;
+            let id = req.council_id.as_deref().unwrap();
+            let steps = store.council_steps(id).unwrap();
+            let key = format!("{phase}:0:codex:test-model");
+            assert!(steps[&key].input_hash.starts_with("v1:"));
+            if phase == "cross_review" {
+                assert_ne!(
+                    steps[&key].input_hash,
+                    steps["proposal:0:codex:test-model"].input_hash
+                );
+            }
+            let before = store.council(id).unwrap();
+            store
+                .write(move |db| {
+                    assert_eq!(
+                        db.execute(
+                            "UPDATE council_checkpoints SET input_hash='old' WHERE step_key=?1",
+                            [key]
+                        )?,
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            assert!(start_council(&store, req.clone()).await.is_err());
+            assert_eq!(first.call_count(), call);
+            assert_eq!(missing.call_count(), 0);
+            assert_eq!(store.council(id).unwrap(), before);
+        }
+    }
+
     #[tokio::test]
     async fn checkpoint_replay_skips_completed_providers_and_retries_schema_errors() {
         let (_dir, store) = setup_store();
@@ -736,67 +838,53 @@ mod tests {
         ]);
         let p2 = ScriptedProvider::new(vec![&valid_payload_json("Direct", &["src/main.rs"])]);
 
-        // Pre-create council so we can simulate a restart mid-run
-        let created = store
-            .create_council(NewCouncil {
-                ticket_id: None,
-                repo_cwd: "/tmp/repo".into(),
-                level: CouncilLevel::Detail,
-                preference: PlanningPreference::Conservative,
-                prompt: "Implement Y".into(),
-            })
-            .unwrap();
-
-        // Pre-populate checkpoint for participant 1 (p2)
-        let hash_p2 = compute_input_hash(
-            &created.id,
-            CouncilLevel::Detail,
-            "/tmp/repo",
-            "Implement Y",
-            Vendor::Claude,
-            "claude-opus",
-        );
-        let cp_payload =
-            parse_proposal_payload(&valid_payload_json("From checkpoint", &["src/main.rs"]))
-                .unwrap();
-        store
-            .record_council_checkpoint(
-                &created.id,
-                "proposal:1:claude:claude-opus",
-                &hash_p2,
-                serde_json::to_value(&cp_payload).unwrap(),
-            )
-            .unwrap();
-
-        let result = start_council(
-            &store,
-            StartCouncilRequest {
-                review_mode: None,
-                council_id: Some(created.id.clone()),
-                hub_session_id: None,
-                ticket_id: None,
-                repo_cwd: "/tmp/repo".into(),
-                level: Some(CouncilLevel::Detail),
-                preference: PlanningPreference::Conservative,
-                prompt: "Implement Y".into(),
-                participants: vec![
-                    CouncilParticipant {
-                        reasoning_effort: None,
-                        vendor: Vendor::Codex,
-                        model: "gpt-5".into(),
-                        provider: p1.clone(),
-                    },
-                    CouncilParticipant {
-                        reasoning_effort: None,
-                        vendor: Vendor::Claude,
-                        model: "claude-opus".into(),
-                        provider: p2.clone(),
-                    },
-                ],
-            },
-        )
-        .await
-        .unwrap();
+        // Interrupt a real fan-out after the second seat has checkpointed.
+        // The pre-upgrade hand-built row had no immutable execution evidence.
+        let recorded = ScriptedProvider::new(vec![&valid_payload_json(
+            "From checkpoint",
+            &["src/main.rs"],
+        )]);
+        let blocked = Arc::new(BlockAt {
+            wait_on: 1,
+            calls: AtomicUsize::new(0),
+        });
+        let mut req = StartCouncilRequest {
+            review_mode: None,
+            council_id: None,
+            hub_session_id: None,
+            ticket_id: None,
+            repo_cwd: "/tmp/repo".into(),
+            level: Some(CouncilLevel::Detail),
+            preference: PlanningPreference::Conservative,
+            prompt: "Implement Y".into(),
+            participants: vec![
+                CouncilParticipant {
+                    reasoning_effort: None,
+                    vendor: Vendor::Codex,
+                    model: "gpt-5".into(),
+                    provider: blocked.clone(),
+                },
+                CouncilParticipant {
+                    reasoning_effort: None,
+                    vendor: Vendor::Claude,
+                    model: "claude-opus".into(),
+                    provider: recorded.clone(),
+                },
+            ],
+        };
+        let mut initial = Box::pin(start_council(&store, req.clone()));
+        assert!(futures_util::poll!(&mut initial).is_pending());
+        assert_eq!(recorded.call_count(), 1);
+        assert_eq!(blocked.calls.load(Ordering::SeqCst), 1);
+        drop(initial);
+        req.council_id = Some(store.list_councils().unwrap()[0].id.clone());
+        req.participants[0].provider = p1.clone();
+        req.participants[1].provider = p2.clone();
+        let result = start_council(&store, req).await.unwrap();
+        assert!(result
+            .proposals
+            .iter()
+            .any(|p| p.payload.summary == "From checkpoint"));
 
         assert_eq!(p1.call_count(), 3); // 1 initial + 2 schema-correction retries
         assert_eq!(p2.call_count(), 0); // Replayed from checkpoint!

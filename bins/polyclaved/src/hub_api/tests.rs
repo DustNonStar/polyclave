@@ -4717,6 +4717,220 @@ async fn host_reviewer_preflight_refuses_a_vendor_without_cli_or_api_profile() {
 }
 
 #[tokio::test]
+async fn council_resume_through_mcp_and_http_never_crosses_projects() {
+    use polyclave_proto::{CouncilLevel, CouncilStatus, PlanningPreference};
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.set_council_participants(vec![CouncilParticipant {
+        reasoning_effort: None,
+        vendor: Vendor::Codex,
+        model: "test-model".into(),
+        provider: Arc::new(MockCouncilProvider {
+            summary: "Local plan".into(),
+            vendor_leak_check: "other project".into(),
+        }),
+    }]);
+    hub.store.hub_enqueue("hub", "req-council", "plan").unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let mcp = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let http = daemon_router(&hub);
+    let new_council = |repo: &str| {
+        hub.store
+            .create_council(polyclave_store::NewCouncil {
+                repo_cwd: repo.into(),
+                ticket_id: None,
+                level: CouncilLevel::Direction,
+                preference: PlanningPreference::Balanced,
+                prompt: "Private topic".into(),
+            })
+            .unwrap()
+    };
+    let foreign = new_council("other project");
+    let running = new_council("other project");
+    let own = new_council(&claim.repo);
+    for id in [&foreign.id, &own.id] {
+        hub.store
+            .update_council_status(id, CouncilStatus::Cancelled, None)
+            .unwrap();
+    }
+    let before = hub.store.list_councils().unwrap();
+    for (id, allowed) in [(&own.id, true), (&foreign.id, false), (&running.id, false)] {
+        let request = Request::post("/mcp")
+            .header(
+                "authorization",
+                format!("Bearer {}", claim.turn_credential()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                    "name":"start_council","arguments":{"council_id":id,"prompt":"Private topic"}
+                }})
+                .to_string(),
+            ))
+            .unwrap();
+        let response = mcp.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rpc["result"]["isError"], !allowed);
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).contains("Private topic"),
+            allowed
+        );
+
+        let response = http
+            .clone()
+            .oneshot(authed_post(
+                "/api/councils",
+                json!({
+                    "hub_session_id":"hub", "council_id":id, "prompt":"Private topic"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if allowed {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            }
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            String::from_utf8_lossy(&bytes).contains("Private topic"),
+            allowed
+        );
+    }
+    assert_eq!(hub.store.list_councils().unwrap(), before);
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn council_resume_restores_http_seats_and_phase_through_hub_tool_after_policy_change() {
+    #[derive(Default)]
+    struct RecordingSeat {
+        entered: Notify,
+        seen: Mutex<Vec<(String, Option<ReasoningEffort>)>>,
+    }
+    impl HubModelProvider for RecordingSeat {
+        fn complete(
+            &self,
+            request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                let first = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((request.model, request.reasoning_effort));
+                    seen.len() == 1
+                };
+                if first {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(HubReply {
+                    text: json!({
+                        "summary":"Plan","approach":"Small steps","touched_paths":["a"],
+                        "public_interface_changes":false,"new_dependencies":[],
+                        "security_sensitive":false,"beyond_request":false,
+                        "open_questions":[],"pros":[],"cons":[]
+                    })
+                    .to_string(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    let (_dir, hub, _rx) = test_hub().await;
+    let probe = Arc::new(RecordingSeat::default());
+    hub.set_council_participants(vec![CouncilParticipant {
+        vendor: Vendor::Codex,
+        model: "current-default".into(),
+        reasoning_effort: None,
+        provider: probe.clone(),
+    }]);
+    let app = daemon_router(&hub);
+    let mut args = json!({
+        "hub_session_id":"hub", "prompt":"Original topic", "level":"detail",
+        "preference":"thorough","review_mode":"milestone_cross_review",
+        "seats":[{"role":"council_seat","vendor":"codex","model":"pinned",
+            "reasoning_effort":"max","updated_at":"initial"}]
+    });
+    {
+        let request = app
+            .clone()
+            .oneshot(authed_post("/api/councils", args.clone()));
+        tokio::pin!(request);
+        tokio::select! {
+            response = &mut request => panic!("expected a pending council, got {:?}", response.unwrap().status()),
+            _ = probe.entered.notified() => {}
+        }
+        let meeting = hub.store.list_councils().unwrap().remove(0);
+        args["council_id"] = json!(meeting.id);
+        let busy = app
+            .clone()
+            .oneshot(authed_post("/api/councils", args.clone()))
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+    }
+    args["seats"][0]["reasoning_effort"] = json!("low");
+    let refused = app
+        .oneshot(authed_post("/api/councils", args.clone()))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(probe.seen.lock().unwrap().len(), 1);
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::Strict,
+        )
+        .unwrap();
+    hub.store
+        .hub_enqueue("hub", "resume-council", "resume")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let result = hub
+        .call_tool(
+            &scope,
+            "start_council",
+            json!({
+                "council_id":args["council_id"],"prompt":"Original topic"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "decided");
+    assert_eq!(result["level"], "detail");
+    assert_eq!(
+        result["decision_note"],
+        "auto-selected via Thorough preference"
+    );
+    assert_eq!(
+        *probe.seen.lock().unwrap(),
+        vec![("pinned".into(), Some(ReasoningEffort::Max)); 3]
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
     let (_dir, hub, _rx) = test_hub().await;
     hub.set_council_participants(vec![

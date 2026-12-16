@@ -10,6 +10,19 @@ pub use settlement::{Delivery, GateSettlement, SettlementStep};
 /// Additive and idempotent, checked against the live schema so `user_version`
 /// stays 10. A `NULL` value means no unconfirmed remote operation.
 pub(crate) fn upgrade(db: &Connection) -> Result<()> {
+    // A pre-binding council keeps its original repository/ticket scope. Never
+    // infer who owned a historical meeting from today's sessions.
+    if db.table_exists(None, "councils")? {
+        for column in ["owner_hub_id", "execution_json"] {
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('councils') WHERE name=?1)",
+                [column],
+                |r| r.get::<_, bool>(0),
+            )? {
+                db.execute_batch(&format!("ALTER TABLE councils ADD COLUMN {column} TEXT;"))?;
+            }
+        }
+    }
     let present: Option<i64> = db
         .query_row(
             "SELECT 1 FROM pragma_table_info('pr_gates') WHERE name='remote_intent'",
@@ -575,6 +588,38 @@ fn ensure(cond: bool, message: &'static str) -> Result<()> {
     }
 }
 
+// The single-repo ledger has exactly one Hub per project (schema v11).
+// A repo-only desktop request has no session credential; still verify the
+// stored Hub and Ticket against the live project, never just the ticket ID.
+fn council_owner(
+    db: &Connection,
+    repo: &str,
+    hub: Option<&str>,
+    ticket: Option<&str>,
+) -> Result<Option<String>> {
+    let owner: Option<String> = db
+        .query_row(
+            "SELECT id FROM sessions WHERE role='hub' AND repo_cwd=?1",
+            [repo],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if hub.is_some() && hub != owner.as_deref() {
+        return Err(Error::NotFound);
+    }
+    if let Some(ticket) = ticket {
+        let owned: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=?1 AND repo_cwd=?2 AND hub_session_id=?3)",
+            params![ticket, repo, owner],
+            |r| r.get(0),
+        )?;
+        if !owned {
+            return Err(Error::NotFound);
+        }
+    }
+    Ok(owner)
+}
+
 fn load_council(db: &Connection, id: &str) -> Result<CouncilDto> {
     let row = db
         .query_row(
@@ -822,16 +867,66 @@ fn ids(db: &Connection, sql: &str) -> Result<Vec<String>> {
 impl Store {
     // ---- Council ----------------------------------------------------------
 
+    /// Avoid initializing a provider for an out-of-scope new request. The
+    /// writer checks again before binding the new meeting.
+    pub fn check_council_scope(
+        &self,
+        repo: &str,
+        hub: Option<&str>,
+        ticket: Option<&str>,
+    ) -> Result<()> {
+        self.read(|db| council_owner(db, repo, hub, ticket).map(|_| ()))
+    }
+
+    /// Authorize before loading any payload, even when a terminal meeting is
+    /// about to be returned without running a single seat.
+    pub fn council_in_scope(
+        &self,
+        id: &str,
+        repo: &str,
+        hub: Option<&str>,
+        ticket: Option<&str>,
+    ) -> Result<(CouncilDto, PlanningPreference, Option<String>)> {
+        self.read(|db| {
+            let tx = db.unchecked_transaction()?;
+            let owner = council_owner(&tx, repo, hub, ticket)?;
+            let (preference, plan) = tx
+                .query_row(
+                    "SELECT preference,execution_json FROM councils WHERE id=?1 AND repo_cwd=?2
+                 AND ticket_id IS ?3 AND (owner_hub_id IS NULL OR owner_hub_id=?4)",
+                    params![id, repo, ticket, owner],
+                    |r| Ok((decode_enum(&r.get::<_, String>(0)?)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(Error::NotFound)?;
+            let council = load_council(&tx, id)?;
+            tx.commit()?;
+            Ok((council, preference, plan))
+        })
+    }
+
     pub fn create_council(&self, input: NewCouncil) -> Result<CouncilDto> {
+        self.create_council_for_hub(input, None, None)
+    }
+
+    /// Private execution evidence is committed with the initial row and never
+    /// projected into a blind DTO or its change event.
+    pub fn create_council_for_hub(
+        &self,
+        input: NewCouncil,
+        hub: Option<String>,
+        execution_json: Option<String>,
+    ) -> Result<CouncilDto> {
         ensure(
             !input.prompt.trim().is_empty() && !input.repo_cwd.is_empty(),
             "council prompt and repository are required",
         )?;
         self.write(move |db| {
+            let owner = council_owner(db, &input.repo_cwd, hub.as_deref(), input.ticket_id.as_deref())?;
             let id = new_id('c');
             db.execute(
-                "INSERT INTO councils(id,ticket_id,repo_cwd,level,status,prompt,preference,created_at)
-                 VALUES(?1,?2,?3,?4,'running',?5,?6,?7)",
+                "INSERT INTO councils(id,ticket_id,repo_cwd,level,status,prompt,preference,created_at,owner_hub_id,execution_json)
+                 VALUES(?1,?2,?3,?4,'running',?5,?6,?7,?8,?9)",
                 params![
                     id,
                     input.ticket_id,
@@ -839,7 +934,9 @@ impl Store {
                     enum_value(input.level)?,
                     input.prompt,
                     enum_value(input.preference)?,
-                    now(db)?
+                    now(db)?,
+                    owner,
+                    execution_json
                 ],
             )?;
             publish_council(db, &id)
@@ -888,6 +985,25 @@ impl Store {
         })
     }
 
+    /// Read a whole replay set before launching any missing siblings.
+    pub fn council_steps(
+        &self,
+        council_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, CouncilCheckpoint>> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT step_key,input_hash,output_json FROM council_checkpoints WHERE council_id=?1"
+            )?;
+            let rows = stmt.query_map([council_id], |row| {
+                Ok((row.get(0)?, CouncilCheckpoint {
+                    input_hash: row.get(1)?,
+                    output: parse_json(row.get(2)?, 2)?,
+                }))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn council_checkpoint(
         &self,
         council_id: &str,
@@ -931,7 +1047,7 @@ impl Store {
             input_hash.to_owned(),
         );
         self.write(move |db| {
-            council_status(db, &council_id)?;
+            let status = council_status(db, &council_id)?;
             let existing: Option<(String, String)> = db
                 .query_row(
                     "SELECT input_hash,output_json FROM council_checkpoints
@@ -946,6 +1062,9 @@ impl Store {
                 } else {
                     Err(Error::ConflictError)
                 };
+            }
+            if status != CouncilStatus::Running {
+                return Err(Error::ConflictError);
             }
             db.execute(
                 "INSERT INTO council_checkpoints(council_id,step_key,input_hash,output_json,created_at)
@@ -1000,6 +1119,9 @@ impl Store {
     ) -> Result<()> {
         let council_id = council_id.to_owned();
         self.write(move |db| {
+            if council_status(db, &council_id)? != CouncilStatus::Running {
+                return Err(Error::ConflictError);
+            }
             for (label, payload_json) in updates {
                 db.execute(
                     "UPDATE council_proposals SET payload_json=?3 WHERE council_id=?1 AND label=?2",
