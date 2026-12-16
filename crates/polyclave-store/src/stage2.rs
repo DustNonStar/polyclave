@@ -1041,8 +1041,9 @@ impl Store {
             let at = now(db)?;
             db.execute(
                 "INSERT INTO pr_gates(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,status,
-                    touched_paths_json,created_at,updated_at,review_mode,scm_policy,merger_login)
-                 VALUES(?1,?2,?3,'per_run',NULL,?4,?5,?6,?7,'pending',?8,?9,?9,?10,?11,?12)",
+                    touched_paths_json,created_at,updated_at,review_mode,scm_policy,merger_login,base_branch)
+                 VALUES(?1,?2,?3,'per_run',NULL,?4,?5,?6,?7,'pending',?8,?9,?9,?10,?11,?12,
+                        (SELECT base_branch FROM runs WHERE id=?2))",
                 params![
                     id,
                     input.run_id,
@@ -1616,10 +1617,14 @@ impl Store {
         let (gate_id, url) = (gate_id.to_owned(), url.to_owned());
         self.write(move |db| {
             gate_state(db, &gate_id)?;
-            db.execute(
-                "UPDATE pr_gates SET pr_number=?2,pr_url=?3 WHERE id=?1",
+            if db.execute(
+                "UPDATE pr_gates SET pr_number=?2,pr_url=?3
+                 WHERE id=?1 AND (pr_number IS NULL OR pr_number=?2)",
                 params![gate_id, number, url],
-            )?;
+            )? != 1
+            {
+                return Err(Error::ConflictError);
+            }
             publish_pr_gate(db, &gate_id)
         })
     }
@@ -1833,10 +1838,13 @@ impl Store {
                 return Ok(None);
             }
             let (status, armed, head) = gate_state(db, &gate_id)?;
+            if head != expected {
+                return Err(Error::ConflictError);
+            }
             if armed {
                 return load_pr_gate(db, &gate_id).map(Some);
             }
-            if head != expected || status != PrGateStatus::Approved {
+            if status != PrGateStatus::Approved {
                 return Err(Error::ConflictError);
             }
             // The intent is persisted in the same write as the armed bit, so a

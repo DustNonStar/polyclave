@@ -3,7 +3,7 @@
 use crate::{
     publish_origin::{resolve_publish_target, PublishTarget},
     scm::{
-        BoxFuture, OpenPrRequest, ReviewEvent, ScmClient, ScmError, SecretToken,
+        BoxFuture, OpenPrRequest, PrState, ReviewEvent, ScmClient, ScmError, SecretToken,
         SubmitReviewRequest,
     },
     Error, Result,
@@ -3191,6 +3191,15 @@ async fn execute_per_run_pr_gate(
     selected_reviewers: Vec<ReviewerSpec>,
 ) -> Result<PrGateDto> {
     let local = req.scm_policy == ScmPolicy::LocalOnly;
+    if !local && gate.base_branch.as_deref() != Some(req.base_branch.as_str()) {
+        return escalate(
+            deps,
+            &gate.id,
+            req.hub_session_id.as_deref(),
+            "target_changed",
+            "the requested PR target does not match the Run; nothing was published",
+        );
+    }
     // Publish target: only the origin snapshotted at admission, and only when
     // it names exactly this GitHub repository. Checked before anything is
     // pushed or a PR is opened.
@@ -3454,7 +3463,11 @@ async fn execute_per_run_pr_gate(
 
         gate = deps
             .store
-            .record_pr_opened(&gate.id, pr.number as u32, &pr.html_url)
+            .record_pr_opened(
+                &gate.id,
+                u32::try_from(pr.number).map_err(|_| Error::Protocol)?,
+                &pr.html_url,
+            )
             .map_err(map_store_err)?;
         pr.number
     } else {
@@ -5492,6 +5505,102 @@ struct MergeDeps<'a> {
     scm: &'a dyn ScmClient,
 }
 
+pub(crate) fn same_pr(gate: &PrGateDto, state: &PrState) -> bool {
+    state.number != 0
+        && !state.node_id.trim().is_empty()
+        && gate.pr_number.map(u64::from) == Some(state.number)
+        && state
+            .base
+            .as_ref()
+            .is_some_and(|b| b.repo_slug.eq_ignore_ascii_case(&gate.repo_slug))
+}
+
+/// Do not compare the tip of a *merged* PR with the pre-merge base: a merge
+/// normally advances it. The repository and destination branch still matter.
+pub(crate) fn matches_pr_target(gate: &PrGateDto, state: &PrState) -> bool {
+    same_pr(gate, state)
+        && state.base.as_ref().is_some_and(|b| {
+            !b.branch.is_empty()
+                && !b.sha.is_empty()
+                && gate.base_branch.as_deref() == Some(b.branch.as_str())
+        })
+}
+
+pub(crate) fn check_open_candidate(gate: &PrGateDto, state: &PrState) -> Result<()> {
+    if state.state != "open"
+        || state.merged
+        || state.head_sha != gate.head_sha
+        || !matches_pr_target(gate, state)
+    {
+        return Err(Error::Policy);
+    }
+    if state.base.as_ref().is_none_or(|b| b.sha != gate.base_sha) {
+        // The branch has not been retargeted, but the old review cannot
+        // implicitly approve the range against a different version.
+        return Err(Error::Http {
+            status: 409,
+            detail: "the PR base moved; revalidate the candidate against the updated base".into(),
+        });
+    }
+    Ok(())
+}
+
+async fn read_candidate(
+    deps: &MergeDeps<'_>,
+    gate: &PrGateDto,
+    hub_session_id: Option<&str>,
+) -> Result<PrState> {
+    let number = gate.pr_number.ok_or(Error::Policy)?;
+    let result = deps
+        .scm
+        .get_pr_state(&gate.repo_slug, number.into())
+        .await
+        .map_err(map_scm_err)
+        .and_then(|state| {
+            if gate.status == PrGateStatus::Merged {
+                if !state.merged
+                    || state.head_sha != gate.head_sha
+                    || !matches_pr_target(gate, &state)
+                {
+                    return Err(Error::Policy);
+                }
+            } else {
+                check_open_candidate(gate, &state)?;
+            }
+            Ok(state)
+        });
+    if result.is_err() && gate.status == PrGateStatus::AwaitingChecks {
+        let reason = "the PR head or reviewed target could not be confirmed";
+        deps.store
+            .await_human_approval_with_detail(&gate.id, &gate.head_sha, Some(reason))
+            .map_err(map_store_err)?;
+        enqueue_hub_notice(
+            deps.store,
+            hub_session_id,
+            &format!("pr_gate:{}:auto_floor", gate.id),
+            reason,
+        );
+    }
+    result
+}
+
+// A separate mergeability query yields to GitHub. Re-read just before
+// approval and dispatch, under the same per-gate lock. GitHub's mutation
+// only offers a head CAS: it cannot also lock the base after our last read.
+async fn recheck_after_query(
+    deps: &MergeDeps<'_>,
+    gate: &PrGateDto,
+    state: &PrState,
+    hub_session_id: Option<&str>,
+) -> Result<()> {
+    if state.merge_state_status.is_none()
+        && read_candidate(deps, gate, hub_session_id).await?.node_id != state.node_id
+    {
+        return Err(Error::Policy);
+    }
+    Ok(())
+}
+
 pub(crate) async fn merge_or_arm_approved_gate(
     store: &Store,
     scm: &dyn ScmClient,
@@ -5564,35 +5673,28 @@ pub(crate) async fn merge_or_arm_approved_gate(
             return Err(Error::Policy);
         }
     }
-    if waiting_gate.status == PrGateStatus::Merged && waiting_gate.head_sha == expected_head_sha {
+    if waiting_gate.head_sha != expected_head_sha {
+        return Err(Error::Policy);
+    }
+    let designated = waiting_gate.scm_policy == Some(ScmPolicy::DesignatedMerger);
+    if waiting_gate.status == PrGateStatus::Merged
+        || (designated
+            && allowed_status == PrGateStatus::AwaitingHumanApproval
+            && waiting_gate.status == PrGateStatus::AwaitingMerger)
+    {
+        read_candidate(&deps, &waiting_gate, hub_session_id).await?;
         return Ok(waiting_gate);
     }
-    if waiting_gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
+    if waiting_gate.status != allowed_status || waiting_gate.auto_merge_armed {
+        return Err(Error::Policy);
+    }
+    let pr_state = read_candidate(&deps, &waiting_gate, hub_session_id).await?;
+    if designated {
         if allowed_status != PrGateStatus::AwaitingHumanApproval {
-            return Err(Error::Policy);
-        }
-        if waiting_gate.head_sha != expected_head_sha {
-            return Err(Error::Policy);
-        }
-        if matches!(
-            waiting_gate.status,
-            PrGateStatus::AwaitingMerger | PrGateStatus::Merged
-        ) {
-            return Ok(waiting_gate);
-        }
-        if waiting_gate.status != PrGateStatus::AwaitingHumanApproval {
             return Err(Error::Policy);
         }
         let number = waiting_gate.pr_number.ok_or(Error::Policy)? as u64;
         let login = waiting_gate.merger_login.as_deref().ok_or(Error::Policy)?;
-        let state = deps
-            .scm
-            .get_pr_state(&waiting_gate.repo_slug, number)
-            .await
-            .map_err(map_scm_err)?;
-        if state.head_sha != expected_head_sha || state.state != "open" || state.merged {
-            return Err(Error::Policy);
-        }
         if deps
             .store
             .merger_comment_sha(gate_id)
@@ -5625,21 +5727,6 @@ pub(crate) async fn merge_or_arm_approved_gate(
         if allowed_status != PrGateStatus::AwaitingHumanApproval {
             return Err(Error::Policy);
         }
-        if waiting_gate.status != PrGateStatus::AwaitingHumanApproval
-            || waiting_gate.auto_merge_armed
-            || waiting_gate.head_sha != expected_head_sha
-        {
-            return Err(Error::Policy);
-        }
-        let pr_number = waiting_gate.pr_number.ok_or(Error::Policy)?;
-        let pr_state = deps
-            .scm
-            .get_pr_state(&waiting_gate.repo_slug, pr_number as u64)
-            .await
-            .map_err(map_scm_err)?;
-        if pr_state.head_sha != expected_head_sha {
-            return Err(Error::Policy);
-        }
         let merge_state = match pr_state.merge_state_status.clone() {
             Some(status) => Some(status),
             None => deps
@@ -5667,6 +5754,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
                 .await,
             });
         }
+        recheck_after_query(&deps, &waiting_gate, &pr_state, hub_session_id).await?;
         let gate = deps
             .store
             .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
@@ -5681,6 +5769,16 @@ pub(crate) async fn merge_or_arm_approved_gate(
         )
         .await;
     }
+    let merge_state = match pr_state.merge_state_status.clone() {
+        Some(status) => Some(status),
+        None => deps
+            .scm
+            .get_pr_merge_state_status(&pr_state.node_id)
+            .await
+            .ok()
+            .flatten(),
+    };
+    recheck_after_query(&deps, &waiting_gate, &pr_state, hub_session_id).await?;
     // Atomic against the ledger: the gate must still be waiting for this SHA.
     let gate = deps
         .store
@@ -5698,61 +5796,6 @@ pub(crate) async fn merge_or_arm_approved_gate(
             return Err(map_store_err(error));
         }
     }
-    let Some(pr_number) = gate.pr_number else {
-        drop(guard);
-        return Err(Error::Policy);
-    };
-    let pr_state = match deps
-        .scm
-        .get_pr_state(&gate.repo_slug, pr_number as u64)
-        .await
-    {
-        Ok(state) => state,
-        Err(err) => {
-            // The approval could not be checked against GitHub, so it did not
-            // happen: put the gate back in the wait instead of leaving it
-            // `approved` with nothing armed and no way to approve it again.
-            let _ = deps
-                .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
-            drop(guard);
-            return Err(map_scm_err(err));
-        }
-    };
-    // The remote must still serve the approved SHA: anything else means the branch
-    // moved after the person looked at it, and the approval is not for it.
-    if pr_state.head_sha != expected_head_sha {
-        // Back to the human wait: the person must approve whatever is there now.
-        if allowed_status == PrGateStatus::AwaitingChecks {
-            let reason = "the PR head changed after review";
-            let _ = deps.store.await_human_approval_with_detail(
-                &gate.id,
-                expected_head_sha,
-                Some(reason),
-            );
-            enqueue_hub_notice(
-                deps.store,
-                hub_session_id,
-                &format!("pr_gate:{}:auto_floor", gate.id),
-                reason,
-            );
-        } else {
-            let _ = deps
-                .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
-        }
-        drop(guard);
-        return Err(Error::Policy);
-    }
-    let merge_state = match pr_state.merge_state_status.clone() {
-        Some(status) => Some(status),
-        None => deps
-            .scm
-            .get_pr_merge_state_status(&pr_state.node_id)
-            .await
-            .ok()
-            .flatten(),
-    };
     if is_immediately_mergeable(merge_state.as_deref()) {
         return merge_immediately(
             &deps,
@@ -5849,6 +5892,25 @@ pub fn is_immediately_mergeable(merge_state_status: Option<&str>) -> bool {
     })
 }
 
+/// The host approval must still refer to the candidate we just checked.
+/// This is not a substitute for the writer's atomic expected-head check.
+fn current_approval(store: &Store, approved: &PrGateDto) -> Result<PrGateDto> {
+    let current = store.pr_gate(&approved.id).map_err(map_store_err)?;
+    if current.status != PrGateStatus::Approved
+        || current.auto_merge_armed
+        || current.approved_at.is_none()
+        || current.approved_at != approved.approved_at
+        || current.head_sha != approved.head_sha
+        || current.base_sha != approved.base_sha
+        || current.repo_slug != approved.repo_slug
+        || current.base_branch != approved.base_branch
+        || current.pr_number != approved.pr_number
+    {
+        return Err(Error::Policy);
+    }
+    Ok(current)
+}
+
 async fn merge_immediately(
     deps: &MergeDeps<'_>,
     guard: tokio::sync::OwnedMutexGuard<()>,
@@ -5860,6 +5922,7 @@ async fn merge_immediately(
     if gate.scm_policy == Some(ScmPolicy::DesignatedMerger) {
         return Err(Error::Policy);
     }
+    current_approval(deps.store, &gate)?;
     match if gate.scm_policy == Some(ScmPolicy::SingleAccount) {
         deps.scm
             .merge_single_account(&gate.repo_slug, &pr_node_id, &expected_head_sha)
@@ -5941,7 +6004,7 @@ async fn arm_and_enable(
     // a Pause committing at any point here either sees this gate in its armed
     // snapshot — and revokes it — or refuses the arm. One serialized writer
     // decides both, so there is no window in between.
-    let current = deps.store.pr_gate(&gate.id).map_err(map_store_err)?;
+    let current = current_approval(deps.store, &gate)?;
     // Crash-safe ordering: persist auto_merge_armed = 1 *and* the unconfirmed
     // remote intent in SQLite BEFORE calling GitHub enableAutoMerge.
     let Some(armed) = deps
@@ -6072,9 +6135,16 @@ pub async fn pause_all(
 /// Called at startup (after a crash or a lost response) and safe to call at any
 /// time: the remote state decides, and only a confirmed answer changes the ledger.
 pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<usize> {
-    let paused = store.pause_state().map_err(map_store_err)?.paused;
+    reconcile_arms(store, scm, store.armed_pr_gates().map_err(map_store_err)?).await
+}
+
+pub(crate) async fn reconcile_arms(
+    store: &Store,
+    scm: &dyn ScmClient,
+    gates: Vec<PrGateDto>,
+) -> Result<usize> {
     let mut settled = 0;
-    for gate in store.armed_pr_gates().map_err(map_store_err)? {
+    for gate in gates {
         if gate.scm_policy == Some(ScmPolicy::LocalOnly) {
             continue;
         }
@@ -6091,7 +6161,8 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
             .map_err(map_store_err)?;
         // A pause, or a disable that never got an answer, means the remote must
         // end up disarmed; otherwise GitHub decides and the ledger follows.
-        let must_disable = paused || intent.as_deref() == Some("disable");
+        let must_disable = store.pause_state().map_err(map_store_err)?.paused
+            || intent.as_deref() == Some("disable");
         let pr_state = match scm.get_pr_state(&current.repo_slug, pr_number as u64).await {
             Ok(state) => state,
             // One gate GitHub cannot answer for must not stop the others from
@@ -6111,7 +6182,15 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
                 continue;
             }
         };
-        if must_disable {
+        // Never confirm an old intent for a different candidate, and never
+        // address a disable to a PR of unverified identity. A merged fact
+        // belongs to the observer, not to an approval replay.
+        if !same_pr(&current, &pr_state) || pr_state.merged {
+            continue;
+        }
+        let stale =
+            current.approved_at.is_none() || check_open_candidate(&current, &pr_state).is_err();
+        if must_disable || stale {
             if pr_state.auto_merge_enabled {
                 // Same ordering as Pause: the intent is durable before the call,
                 // so a crash during reconciliation is still recoverable.
@@ -6120,7 +6199,7 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
                     .map_err(map_store_err)?;
                 match scm.disable_auto_merge(&pr_state.node_id).await {
                     Ok(()) => (),
-                    Err(err) if remote_answer_is_definite(&err) => (),
+                    Err(err) if !stale && remote_answer_is_definite(&err) => (),
                     Err(err) => {
                         // No usable answer: the remote may still be armed, so the
                         // gate stays armed and the rest are still reconciled.
@@ -6139,7 +6218,14 @@ pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<
                 }
             }
             store
-                .disarm_auto_merge(&current.id, PrGateStatus::Paused)
+                .disarm_auto_merge(
+                    &current.id,
+                    if must_disable {
+                        PrGateStatus::Paused
+                    } else {
+                        PrGateStatus::AwaitingHumanApproval
+                    },
+                )
                 .map_err(map_store_err)?;
             settled += 1;
         } else if pr_state.auto_merge_enabled {

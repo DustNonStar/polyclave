@@ -339,6 +339,9 @@ fn risk_paths_normalize_backslashes() {
 
 #[derive(Default)]
 struct FakeGhState {
+    base_override: Mutex<Option<Value>>,
+    move_during_query: AtomicBool,
+    auto_merge_enabled: AtomicBool,
     enable_auto_merge_calls: Mutex<Vec<(String, String)>>,
     disable_auto_merge_calls: Mutex<Vec<String>>,
     submitted_reviews: Mutex<Vec<Value>>,
@@ -433,6 +436,10 @@ async fn spawn_fake_github(
                         .ok()
                         .flatten()
                         .unwrap_or_else(|| "head_sha_placeholder".to_owned());
+                    let target = st.gh.base_override.lock().unwrap().clone().unwrap_or_else(|| {
+                        let gate = st.store.list_pr_gates().unwrap().into_iter().find(|gate| gate.pr_number == Some(num as u32)).unwrap();
+                        json!({"repo": {"full_name": "org/repo"}, "ref": "main", "sha": gate.base_sha})
+                    });
                     Json(json!({
                         "number": 42,
                         "node_id": "PR_node_42",
@@ -441,8 +448,9 @@ async fn spawn_fake_github(
                         "mergeable": true,
                         "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
+                        "base": target,
                         "head": { "sha": head },
-                        "auto_merge": null
+                        "auto_merge": st.gh.auto_merge_enabled.load(Ordering::SeqCst).then(|| json!({}))
                     }))
                 },
             ),
@@ -466,6 +474,9 @@ async fn spawn_fake_github(
             post(
                 |State(st): State<Arc<AppState>>, Json(body): Json<Value>| async move {
                     let query = body["query"].as_str().unwrap_or("");
+                    if query.contains("PrMergeState") && st.gh.move_during_query.swap(false, Ordering::SeqCst) {
+                        *st.gh.base_override.lock().unwrap() = Some(json!({"repo":{"full_name":"org/repo"},"ref":"release","sha":"changed"}));
+                    }
                     if query.contains("enablePullRequestAutoMerge") {
                         let pr_id = body["variables"]["pullRequestId"]
                             .as_str()
@@ -754,6 +765,157 @@ impl WorkerReviseExecutor for MockRevise {
 }
 
 #[tokio::test]
+async fn approval_rechecks_the_remote_target_even_at_the_same_head() {
+    let fix = setup_git_and_store();
+    let (url, gh, _, server) = spawn_fake_github(fix.store.clone()).await;
+    let mut deps = arming_deps(&fix, RacingScm::new(EnableAnswer::Armed)).await;
+    deps.scm = Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(
+                SecretToken::new("bot-tok"),
+                Some(SecretToken::new("rev-tok")),
+            )
+            .with_base_urls(&url, format!("{url}/graphql")),
+        )
+        .unwrap(),
+    );
+    let gate = run_pr_gate(&deps, range_request(&fix, &fix.good_head_sha, "feat/bind"))
+        .await
+        .unwrap();
+    for target in [
+        json!({"repo":{"full_name":"org/repo"},"ref":"release","sha":fix.base_sha}),
+        json!({"repo":{"full_name":"org/other"},"ref":"main","sha":fix.base_sha}),
+        json!({"repo":{"full_name":"org/repo"},"ref":"main","sha":"new-tip"}),
+        Value::Null,
+    ] {
+        *gh.base_override.lock().unwrap() = Some(target.clone());
+        assert!(human_approve(&deps, &gate, None).await.is_err(), "{target}");
+        let waiting = fix.store.pr_gate(&gate.id).unwrap();
+        assert_eq!(waiting.status, PrGateStatus::AwaitingHumanApproval);
+        assert!(waiting.approved_at.is_none());
+    }
+    // A mergeability lookup is a network yield after the first PR read.
+    *gh.base_override.lock().unwrap() = None;
+    gh.move_during_query.store(true, Ordering::SeqCst);
+    assert!(human_approve(&deps, &gate, None).await.is_err());
+    assert!(gh.enable_auto_merge_calls.lock().unwrap().is_empty());
+    assert!(!fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
+
+    *gh.base_override.lock().unwrap() = None;
+    let approved = human_approve(&deps, &gate, None).await.unwrap();
+    assert_eq!(approved.base_branch.as_deref(), Some("main"));
+    assert!(approved.auto_merge_armed);
+    assert_eq!(gh.enable_auto_merge_calls.lock().unwrap().len(), 1);
+    // If the target changes while the daemon is down, do not confirm this arm.
+    gh.auto_merge_enabled.store(true, Ordering::SeqCst);
+    *gh.base_override.lock().unwrap() =
+        Some(json!({"repo":{"full_name":"org/repo"},"ref":"release","sha":fix.base_sha}));
+    reconcile_auto_merge(&fix.store, deps.scm.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(gh.disable_auto_merge_calls.lock().unwrap().len(), 1);
+    assert_ne!(
+        fix.store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AutoMergeArmed
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn base_movement_prevents_clean_merge_and_designated_approval_until_revalidated() {
+    for policy in [
+        ScmPolicy::SingleAccount,
+        ScmPolicy::Strict,
+        ScmPolicy::DesignatedMerger,
+    ] {
+        let fix = setup_git_and_store();
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&fix.good_head_sha);
+        *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+        let deps = arming_deps(&fix, scm.clone()).await;
+        let mut req = range_request(&fix, &fix.good_head_sha, "feat/move");
+        req.scm_policy = policy;
+        if policy == ScmPolicy::DesignatedMerger {
+            req.merger_login = Some("reviewer".into());
+        } else if policy == ScmPolicy::SingleAccount {
+            req.review_mode = Some(ReviewMode::Off);
+        }
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        *scm.state.base_sha.lock().unwrap() = "new-tip".into();
+        assert!(matches!(human_approve(&deps, &gate, None).await,
+            Err(Error::Http {status: 409, detail}) if detail.contains("revalidate")));
+        assert_eq!(fix.store.pr_gate(&gate.id).unwrap(), gate);
+        assert!(scm.ops().is_empty());
+        assert!(scm.state.comments.lock().unwrap().is_empty());
+
+        *scm.state.base_sha.lock().unwrap() = fix.base_sha.clone();
+        let approved = human_approve(&deps, &gate, None).await.unwrap();
+        if policy == ScmPolicy::DesignatedMerger {
+            assert_eq!(approved.status, PrGateStatus::AwaitingMerger);
+            *scm.state.base_sha.lock().unwrap() = "new-tip".into();
+            assert!(approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
+                .await
+                .is_err());
+            assert_eq!(scm.state.comments.lock().unwrap().len(), 1);
+        } else {
+            assert_eq!(approved.status, PrGateStatus::Merged);
+            assert_eq!(scm.ops(), vec!["merge"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_approval_cannot_reuse_a_review_against_a_different_base() {
+    let fix = setup_git_and_store();
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&fix.good_head_sha);
+    *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+    let deps = arming_deps(&fix, scm.clone()).await;
+    let gate = run_pr_gate(&deps, range_request(&fix, &fix.good_head_sha, "feat/auto"))
+        .await
+        .unwrap();
+    fix.store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+    *scm.state.base_sha.lock().unwrap() = "new-tip".into();
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm.clone());
+    observer.poll_once().await.unwrap();
+    let blocked = fix.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(blocked.status, PrGateStatus::AwaitingHumanApproval);
+    assert!(blocked.approved_at.is_none());
+    assert!(blocked
+        .status_detail
+        .as_deref()
+        .unwrap()
+        .contains("reviewed target"));
+    assert!(scm.ops().is_empty());
+}
+
+#[tokio::test]
+async fn observer_revokes_a_stale_arm_without_waiting_for_restart() {
+    let fix = setup_git_and_store();
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.release.add_permits(1);
+    scm.set_head(&fix.good_head_sha);
+    let deps = arming_deps(&fix, scm.clone()).await;
+    let gate = run_pr_gate(&deps, range_request(&fix, &fix.good_head_sha, "feat/armed"))
+        .await
+        .unwrap();
+    let approved = human_approve(&deps, &gate, None).await.unwrap();
+    assert!(approved.auto_merge_armed);
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm.clone());
+    observer.poll_once().await.unwrap();
+    assert_eq!(scm.ops(), vec!["enable"]);
+    *scm.state.base_sha.lock().unwrap() = "new-tip".into();
+    observer.poll_once().await.unwrap();
+    assert_eq!(scm.ops(), vec!["enable", "disable"]);
+    assert_eq!(
+        fix.store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingHumanApproval
+    );
+}
+
+#[tokio::test]
 async fn full_pr_gate_disposable_worktree_crash_safe_automerge_and_pause_revocation() {
     let fix = setup_git_and_store();
     let (base_url, gh, app_state, server) = spawn_fake_github(fix.store.clone()).await;
@@ -1028,6 +1190,7 @@ struct RacingScm {
 
 #[derive(Default)]
 struct RacingState {
+    base_sha: Mutex<String>,
     /// Completed remote operations, in completion order.
     ops: Mutex<Vec<&'static str>>,
     /// What GitHub would report as the PR's auto-merge flag.
@@ -1255,6 +1418,11 @@ impl ScmClient for RacingScm {
                 });
             }
             Ok(PrState {
+                base: Some(crate::scm::PrBase {
+                    repo_slug: repo_slug.into(),
+                    branch: "main".into(),
+                    sha: self.state.base_sha.lock().unwrap().clone(),
+                }),
                 number: pr_number,
                 node_id: format!("PR_node_{pr_number}"),
                 state: if closed { "closed" } else { "open" }.into(),
@@ -1333,6 +1501,7 @@ async fn human_approve(
 /// A gate whose reviews all approve, so `run_pr_gate` reaches the auto-merge
 /// step, with the given remote stand-in.
 async fn arming_deps(fix: &GitFixture, scm: Arc<RacingScm>) -> PrGateDeps {
+    *scm.state.base_sha.lock().unwrap() = fix.base_sha.clone();
     let pusher = Arc::new(MockPusher {
         pushed: Mutex::new(Vec::new()),
     });
@@ -3171,6 +3340,8 @@ async fn merged_github_gate_reapproval_is_idempotent() {
             scm.set_head(&head);
             let deps = arming_deps(&fix, scm.clone()).await;
             let gate = run_pr_gate(&deps, req).await.unwrap();
+            scm.state.merged.store(true, Ordering::SeqCst);
+            scm.state.closed.store(true, Ordering::SeqCst);
             fix.store
                 .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
                 .unwrap();
@@ -3443,6 +3614,8 @@ async fn designated_merger_requests_review_and_awaits_merge() {
     );
     assert!(!scm.ops().contains(&"merge"));
     assert!(!scm.ops().contains(&"enable"));
+    scm.state.merged.store(true, Ordering::SeqCst);
+    scm.state.closed.store(true, Ordering::SeqCst);
     fix.store
         .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
         .unwrap();
@@ -4317,6 +4490,7 @@ async fn publish_token_never_reaches_argv_stderr_errors_events_or_the_database()
 #[tokio::test]
 async fn uncertain_clean_merge_failure_returns_gate_to_awaiting_human_approval() {
     struct FlakyCleanMergeScm {
+        base_sha: String,
         head_sha: String,
         merge_calls: AtomicUsize,
     }
@@ -4383,6 +4557,11 @@ async fn uncertain_clean_merge_failure_returns_gate_to_awaiting_human_approval()
             let head = self.head_sha.clone();
             Box::pin(async move {
                 Ok(PrState {
+                    base: Some(crate::scm::PrBase {
+                        repo_slug: _repo_slug.into(),
+                        branch: "main".into(),
+                        sha: self.base_sha.clone(),
+                    }),
                     number: pr_number,
                     node_id: format!("PR_node_{pr_number}"),
                     state: "open".into(),
@@ -4430,6 +4609,7 @@ async fn uncertain_clean_merge_failure_returns_gate_to_awaiting_human_approval()
         .unwrap();
 
     let scm = Arc::new(FlakyCleanMergeScm {
+        base_sha: fix.base_sha.clone(),
         head_sha: fix.good_head_sha.clone(),
         merge_calls: AtomicUsize::new(0),
     });

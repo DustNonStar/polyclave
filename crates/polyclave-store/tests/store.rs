@@ -1228,6 +1228,46 @@ fn review_coverage_round_trips_through_ledger_and_dto() {
 }
 
 #[test]
+fn rearming_requires_the_same_candidate_after_restart() {
+    let (dir, store) = fixture();
+    let gate = store
+        .create_pr_gate(NewPrGate {
+            run_id: "run".into(),
+            repo_slug: "owner/repo".into(),
+            branch: "agent/run".into(),
+            base_sha: "base".into(),
+            head_sha: "head".into(),
+            touched_paths: vec![],
+        })
+        .unwrap();
+    store
+        .record_pr_opened(&gate.id, 42, "https://example.invalid/pr/42")
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+        .unwrap();
+    let armed = store.arm_auto_merge(&gate.id, "head").unwrap().unwrap();
+    drop(store);
+    let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+    assert!(matches!(
+        store.record_pr_opened(&gate.id, 43, "https://example.invalid/pr/43"),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        store.arm_auto_merge(&gate.id, "old"),
+        Err(Error::ConflictError)
+    ));
+    assert_eq!(
+        store.arm_auto_merge(&gate.id, "head").unwrap().unwrap(),
+        armed
+    );
+    assert_eq!(
+        store.pr_gate_remote_intent(&gate.id).unwrap().as_deref(),
+        Some("enable")
+    );
+}
+
+#[test]
 fn pr_gate_auto_merge_ledger_and_pause_flag_persist_across_reopen() {
     let (dir, store) = fixture();
     assert!(!store.pause_state().unwrap().paused);

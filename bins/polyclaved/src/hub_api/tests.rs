@@ -2298,6 +2298,7 @@ impl HubModelProvider for MockCouncilProvider {
 
 #[derive(Default)]
 pub(super) struct MockScmState {
+    base_sha: Mutex<String>,
     pub(super) open_error: Mutex<Option<String>>,
     pub(super) protection_error: Mutex<Option<bool>>,
     pub(super) protection_without_reviews: Mutex<bool>,
@@ -2450,6 +2451,11 @@ impl ScmClient for MockScmClient {
                 notify.notify_waiters();
             }
             Ok(PrState {
+                base: Some(polyclave_hub::scm::PrBase {
+                    repo_slug: _repo_slug.into(),
+                    branch: "main".into(),
+                    sha: self.state.base_sha.lock().unwrap().clone(),
+                }),
                 number: pr_number,
                 node_id: format!("PR_node_{pr_number}"),
                 state: "open".into(),
@@ -3951,6 +3957,7 @@ async fn pr_gate_routes_run_gate_and_expose_reviews_scope_and_auto_merge() {
     let pusher = Arc::new(MockPusher::new());
     hub.set_scm(scm);
     // A real PR reports the head the gate pushed; the approval compares it.
+    *scm_state.base_sha.lock().unwrap() = _base.clone();
     *scm_state.head_sha.lock().unwrap() = Some(head_sha.clone());
     hub.set_reviewer(Arc::new(MockReviewer));
     hub.set_pusher(pusher.clone());
@@ -4429,6 +4436,7 @@ async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direct
         model: "claude-sonnet-4-6".into(),
     }]);
     // A real PR reports the head the gate pushed; the approval compares it.
+    *scm_state.base_sha.lock().unwrap() = _base.clone();
     *scm_state.head_sha.lock().unwrap() = Some(head_sha.clone());
 
     hub.store
@@ -6893,6 +6901,7 @@ async fn pr_gate_is_async_enforces_i1_recovers_stalled_and_merges_clean_pr() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _base, head_sha) = setup_git_run_fixture(dir.path(), &hub);
     let scm_state = Arc::new(MockScmState::default());
+    *scm_state.base_sha.lock().unwrap() = _base.clone();
     *scm_state.head_sha.lock().unwrap() = Some(head_sha.clone());
     *scm_state.merge_state_status.lock().unwrap() = Some("CLEAN".into());
     hub.set_scm(Arc::new(MockScmClient {
@@ -7393,6 +7402,7 @@ async fn approve_off_blocked_and_unknown_gate_http_status() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, base, head) = setup_git_run_fixture(dir.path(), &hub);
     let state = Arc::new(MockScmState::default());
+    *state.base_sha.lock().unwrap() = base.clone();
     *state.head_sha.lock().unwrap() = Some(head.clone());
     *state.merge_state_status.lock().unwrap() = Some("BLOCKED".into());
     hub.set_scm(Arc::new(MockScmClient {
