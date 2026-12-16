@@ -2642,6 +2642,112 @@ async fn unverified_revise_result_escalates_instead_of_reaching_review() {
 }
 
 #[tokio::test]
+async fn per_run_revision_must_extend_the_last_published_head_not_just_its_base() {
+    for case in ["fork", "advance", "repeat"] {
+        let fix = setup_git_and_store();
+        let work = fix._dir.path().join("work");
+        let next = match case {
+            "advance" => extend_good_head(&fix, "src/revised.rs", "pub fn revised() {}"),
+            "repeat" => fix.good_head_sha.clone(),
+            _ => {
+                // In scope and based on the same reviewed base, but discards
+                // the first published commit. A matching lease alone allows it.
+                git(&work, &["checkout", "-b", "sibling", &fix.base_sha]);
+                std::fs::write(work.join("src/side.rs"), "pub fn side() {}").unwrap();
+                git(&work, &["add", "src/side.rs"]);
+                git(&work, &["commit", "-m", "sibling"]);
+                git(
+                    &work,
+                    &[
+                        "push",
+                        fix.mirror.to_str().unwrap(),
+                        "HEAD:refs/heads/sibling",
+                    ],
+                );
+                git(&work, &["rev-parse", "HEAD"])
+            }
+        };
+        let github = fix._dir.path().join("github");
+        let remote = github.join("org/repo.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        git(&remote, &["init", "--bare", "--template="]);
+        git(
+            &work,
+            &[
+                "push",
+                remote.to_str().unwrap(),
+                &format!("{}:refs/heads/main", fix.base_sha),
+            ],
+        );
+        let scm = RacingScm::new(EnableAnswer::Armed);
+        scm.set_head(&fix.good_head_sha);
+        *scm.state.enabled.lock().unwrap() = true;
+        let mut deps = arming_deps(&fix, scm.clone()).await;
+        deps.pusher = Arc::new(GitMirrorPusher::with_local_base(&github));
+        deps.reviewer = Arc::new(MockReviewer {
+            verdicts: Mutex::new(vec![ReviewVerdict::Revise, ReviewVerdict::Approve]),
+            seen_worktrees: Mutex::new(Vec::new()),
+        });
+        deps.worker_revise = Some(Arc::new(MockRevise {
+            next_sha: next.clone(),
+            bounces: AtomicUsize::new(0),
+        }));
+        let mut req = range_request(&fix, &fix.good_head_sha, "feat/revise");
+        req.hub_session_id = Some("hub".into());
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        let tip = git(&remote, &["rev-parse", "refs/heads/feat/revise"]);
+        if case == "fork" {
+            assert_eq!(tip, fix.good_head_sha);
+            assert_eq!(gate.status, PrGateStatus::Escalated);
+            assert_eq!(gate.reviews.len(), 1);
+            assert!(fix
+                .store
+                .hub_messages("hub")
+                .unwrap()
+                .iter()
+                .any(|m| m.text.contains("fast-forward")));
+        } else {
+            assert_eq!(tip, next);
+            assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+            assert_eq!(gate.reviews.len(), 2);
+        }
+        assert_eq!(gate.head_sha, tip);
+        if case == "advance" {
+            assert_eq!(scm.ops(), vec!["disable"]);
+        } else {
+            assert!(scm.ops().is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeat_revision_still_checks_the_remote_tip_without_disarming() {
+    let fix = setup_git_and_store();
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    *scm.state.enabled.lock().unwrap() = true;
+    let pusher = Arc::new(FlakyPusher {
+        calls: AtomicUsize::new(0),
+    });
+    let mut deps = arming_deps(&fix, scm.clone()).await;
+    deps.pusher = pusher.clone();
+    deps.reviewer = Arc::new(MockReviewer {
+        verdicts: Mutex::new(vec![ReviewVerdict::Revise]),
+        seen_worktrees: Mutex::new(Vec::new()),
+    });
+    deps.worker_revise = Some(Arc::new(MockRevise {
+        next_sha: fix.good_head_sha.clone(),
+        bounces: AtomicUsize::new(0),
+    }));
+    let gate = run_pr_gate(&deps, range_request(&fix, &fix.good_head_sha, "feat/retry"))
+        .await
+        .unwrap();
+    assert_eq!(pusher.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(gate.status, PrGateStatus::Escalated);
+    assert_eq!(gate.head_sha, fix.good_head_sha);
+    assert!(scm.ops().is_empty());
+}
+
+#[tokio::test]
 async fn a_branch_that_moved_under_a_revise_escalates_instead_of_being_forced() {
     let fix = setup_git_and_store();
     // An in-scope revision: another commit touching src/lib.rs.

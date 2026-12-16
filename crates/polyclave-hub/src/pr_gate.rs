@@ -3912,19 +3912,33 @@ async fn execute_per_run_pr_gate(
         // Any path allowed to change the remote PR head must confirm remote
         // auto-merge is disarmed before pushing.
         if let Some(target) = target.as_ref() {
-            let pr_state = deps
-                .scm
-                .get_pr_state(&req.repo_slug, pr_number)
-                .await
-                .map_err(map_scm_err)?;
-            if pr_state.auto_merge_enabled {
-                deps.scm
-                    .disable_auto_merge(&pr_state.node_id)
+            if new_head != current_head {
+                // The lease protects against concurrent writers, not against
+                // replacing our own published history with a sibling commit.
+                if verify_strict_fast_forward(&req.mirror_path, &current_head, &new_head).is_err() {
+                    return escalate(
+                        deps,
+                        &gate.id,
+                        req.hub_session_id.as_deref(),
+                        "revise_not_fast_forward",
+                        &format!("could not verify a fast-forward from {current_head} to {new_head}; the revision was not published"),
+                    );
+                }
+                let pr_state = deps
+                    .scm
+                    .get_pr_state(&req.repo_slug, pr_number)
                     .await
                     .map_err(map_scm_err)?;
+                if pr_state.auto_merge_enabled {
+                    deps.scm
+                        .disable_auto_merge(&pr_state.node_id)
+                        .await
+                        .map_err(map_scm_err)?;
+                }
             }
 
-            // The revise head may only replace the tip this gate pushed last.
+            // A repeated SHA still verifies the exact tip and readback, but
+            // the pusher does not write it again or recreate a missing ref.
             match deps
                 .pusher
                 .push_verified_sha(
