@@ -3123,6 +3123,82 @@ fn hub_claim_claims_every_queued_message_in_id_order() {
 }
 
 #[test]
+fn runs_vendor_rebuild_preserves_review_only_and_defaults_older_workers_on_reopen() {
+    // Reconstruct schema.sql from 7e34031^ (pre-mcode), and 7469076^
+    // (pre-review reports). Both exercise the actual runs table rebuild.
+    for has_flag in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let schema: String = include_str!("../src/schema.sql")
+            .replace(", 'mcode_cli'", "")
+            .replace(", 'mcode'", "")
+            .split_inclusive('\n')
+            .filter(|line| {
+                has_flag
+                    || !["review_only", "report_text", "review_verdict"]
+                        .iter()
+                        .any(|column| line.contains(column))
+            })
+            .collect();
+        assert!(!schema.contains("'mcode'"));
+        assert_eq!(schema.contains("review_only"), has_flag);
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        db.execute_batch(&schema).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+               VALUES('p','Test','codex_cli','[]','now');
+             INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+               VALUES('h','Hub','hub','repo','p','test','now'),
+                     ('w1','First','worker','repo','p','test','now'),
+                     ('w2','Second','worker','repo','p','test','now');
+             INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+               VALUES('t','h','repo','Test','{}','explicit_user','active','now','now');
+             INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at)
+               VALUES('r1','t','h','w1','q1','repo','codex','work','mirror','main','base','pending','now','now'),
+                     ('r2','t','h','w2','q2','repo','codex','work','mirror','main','base','pending','now','now');",
+        ).unwrap();
+        if has_flag {
+            assert_eq!(
+                db.execute("UPDATE runs SET review_only=1 WHERE id='r2'", [])
+                    .unwrap(),
+                1
+            );
+        }
+        drop(db);
+
+        for _ in 0..2 {
+            let store = Store::open(&path).unwrap();
+            store
+                .read(|db| {
+                    let ddl: String =
+                        db.query_row("SELECT sql FROM sqlite_schema WHERE name='runs'", [], |r| {
+                            r.get(0)
+                        })?;
+                    assert!(ddl.contains("'mcode'"));
+                    let matched: i64 = db.query_row(
+                        "SELECT COUNT(*) FROM runs WHERE
+                       (id='r1' AND worker_session_id='w1' AND review_only=0) OR
+                       (id='r2' AND worker_session_id='w2' AND review_only=?1)",
+                        [has_flag],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(matched, 2);
+                    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!store.run_report_details("r1", 0).unwrap().review_only);
+            assert_eq!(
+                store.run_report_details("r2", 0).unwrap().review_only,
+                has_flag
+            );
+        }
+    }
+}
+
+#[test]
 fn pre_mcode_schema_migrates_keeping_existing_rows_and_allowing_mcode() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pre-mcode.sqlite");
