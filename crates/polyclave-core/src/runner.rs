@@ -1,4 +1,4 @@
-use crate::runs::{change, load_attempt, load_run, Result, RunManager, RunWork};
+use crate::runs::{change, load_attempt, load_run, reservation, Result, RunManager, RunWork};
 use polyclave_adapters::{
     agy_acp_worker, claude_worker, codex_worker, dsh_worker, mcode_acp_reviewer, mcode_acp_worker,
     parse_agy, parse_claude, parse_codex, parse_dsh, tmp_config_path, tmp_dsh_patch_path,
@@ -367,6 +367,26 @@ impl TurnRunner {
         mode: TurnMode,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+        let result = self.try_schedule(id, mode, text);
+        if mode == TurnMode::Start && result.is_err() {
+            let id = id.to_owned();
+            self.runs.store.write(move |db| {
+                reservation::interrupt_pending(
+                    db,
+                    &id,
+                    "Scheduling failed before dispatch; safe to retry",
+                )
+            })?;
+        }
+        result
+    }
+
+    fn try_schedule(
+        &self,
+        id: &str,
+        mode: TurnMode,
+        text: String,
+    ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
         self.check_free_space()?;
         let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
         if jobs.contains_key(id) {
@@ -412,6 +432,7 @@ impl TurnRunner {
         let runner = self.clone();
         let run_id = work.run.id.clone();
         let owned = run_id.clone();
+        let attempt = work.attempt.clone();
         match std::thread::Builder::new()
             .name("polyclave-turn".into())
             .spawn(move || {
@@ -426,19 +447,7 @@ impl TurnRunner {
             Err(_) => {
                 jobs.remove(&run_id);
                 self.idle.notify_all();
-                let rid = run_id;
-                let _ = self.runs.store.write(move |db| {
-                    let changed = db.execute(
-                        "UPDATE runs SET status='interrupted',detail='failed to spawn worker thread',updated_at=?2
-                         WHERE id=?1 AND status='running'
-                         AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",
-                        params![rid, now(db)?],
-                    )?;
-                    if changed > 0 {
-                        change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)?;
-                    }
-                    Ok(())
-                });
+                self.runs.interrupt_unstarted_attempt(attempt)?;
                 Err(Error::Closed)
             }
         }
@@ -459,7 +468,9 @@ impl TurnRunner {
         loop {
             let token = Uuid::new_v4().simple().to_string();
             let input = worker_instructions(&work, &prompt);
-            let turn = self.prepare(&work, mode, &token)?;
+            let turn = self
+                .runs
+                .guard_prelaunch(&work.attempt, self.prepare(&work, mode, &token))?;
             let step = (|| -> Result<Option<RunDto>> {
                 let outcome = self.run_process(&work, turn, &token, input, cancel);
                 if let Some(detail) = &outcome.detail {
@@ -531,7 +542,10 @@ impl TurnRunner {
             match step {
                 Ok(Some(run)) => return Ok(run),
                 Ok(None) => {
-                    work = self.runs.old_work(&work.run.id, work.attempt.id)?;
+                    work = self.runs.guard_prelaunch(
+                        &work.attempt,
+                        self.runs.old_work(&work.run.id, work.attempt.id),
+                    )?;
                     mode = TurnMode::Correction;
                     prompt = if work.review_only {
                         "The host did not see a submitted review report. Complete the review without changing files and call submit_result with run_id, branch, complete: true, and report.".into()
@@ -542,17 +556,20 @@ impl TurnRunner {
                 }
                 Err(err) => {
                     let _ = self.revoke(turn);
-                    // The turn never settles, so its token-bearing overlay and
-                    // marker must not wait for the next recovery pass.
-                    let _ = self.remove_turn_files(turn);
+                    // Strip temporary configuration now, but never erase release
+                    // evidence before a terminal record is durable. Otherwise a
+                    // failed write would look like a non-start at recovery.
+                    let _ = self.remove_turn_overlays(turn);
+                    let never_started = matches!(self.release_present(turn), Ok(false));
                     let rid = work.run.id.clone();
                     let aid = work.attempt.id;
-                    let _ = self.runs.store.write(move |db| {
+                    let number = work.attempt.attempt_no;
+                    let settled = self.runs.store.write(move |db| {
                         let stamp = now(db)?;
-                        db.execute(
-                            "UPDATE turns SET status='interrupted',end_reason='host_lost',writer_check='excluded',mcp_revoked=1,ended_at=?2
+                        let ended = db.execute(
+                            "UPDATE turns SET status='interrupted',end_reason=?3,writer_check='excluded',mcp_revoked=1,ended_at=?2
                              WHERE id=?1 AND status='running'",
-                            params![turn, stamp],
+                            params![turn, stamp, if never_started { "never_started" } else { "host_lost" }],
                         )?;
                         change(db, ChangeTopic::Turn, &turn.to_string(), &load_turn(db, turn)?)?;
                         db.execute(
@@ -561,11 +578,18 @@ impl TurnRunner {
                         )?;
                         db.execute(
                             "UPDATE runs SET status='interrupted',detail='host error during turn finalization',updated_at=?2
-                             WHERE id=?1 AND status='running'",
-                            params![rid, stamp],
+                             WHERE id=?1 AND status='running' AND current_attempt=?3",
+                            params![rid, stamp, number],
                         )?;
-                        change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)
+                        let run = load_run(db, &rid)?;
+                        if ended == 1 && never_started && run.current_attempt == number {
+                            reservation::release_unstarted(db, &run)?;
+                        }
+                        change(db, ChangeTopic::Run, &rid, &run)
                     });
+                    if settled.is_ok() {
+                        let _ = remove(&self.marker(turn));
+                    }
                     return Err(err);
                 }
             }
@@ -580,7 +604,7 @@ impl TurnRunner {
         let number = work.attempt.attempt_no;
         self.runs.store.write(move|db|{
             let r=load_run(db,&id)?;
-            if matches!(r.status,RunStatus::Done|RunStatus::Failed)|| r.current_attempt!=number{return Err(Error::ConflictError);}
+            if r.status!=RunStatus::Running || r.current_attempt!=number{return Err(Error::ConflictError);}
             db.execute("INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
                 VALUES(?1,?2,?3,?4,'running','prepared',?5,?6,?7,?8)",
                 params![session,id,aid,enum_value(mode)?,instance,boot,token,now(db)?])?;
@@ -990,6 +1014,9 @@ impl TurnRunner {
                 params![id,enum_value(verdict.status)?,verdict.detail,verdict.result_sha,verdict.observed_sha,accepted,source,stamp])?;
             if let Some(sha)=&verdict.result_sha{Store::record_run_memory(db,&id,&current.repo_cwd,"Host verified the result",Some(sha))?;}
             let r=load_run(db,&id)?;
+            if end == EndReason::NeverStarted && writer == WriterCheck::Excluded {
+                reservation::release_unstarted(db, &r)?;
+            }
             change(db,ChangeTopic::Run,&id,&r)?;
             Ok(Some(r))
         })
@@ -1002,10 +1029,14 @@ impl TurnRunner {
         })
     }
 
-    pub(crate) fn remove_turn_files(&self, turn: i64) -> Result<()> {
+    fn remove_turn_overlays(&self, turn: i64) -> Result<()> {
         remove(&tmp_config_path(&self.state, turn))?;
         remove(&tmp_dsh_patch_path(&self.state, turn))?;
-        remove_dir(&tmp_worker_scratch_dir(&self.state, turn))?;
+        remove_dir(&tmp_worker_scratch_dir(&self.state, turn))
+    }
+
+    pub(crate) fn remove_turn_files(&self, turn: i64) -> Result<()> {
+        self.remove_turn_overlays(turn)?;
         remove(&self.marker(turn))
     }
 }

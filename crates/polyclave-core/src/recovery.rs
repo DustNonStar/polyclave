@@ -1,7 +1,7 @@
 //! Crash recovery never restarts a Worker or discards release evidence early.
 use crate::{
     runner::{remove, remove_dir, TurnRunner},
-    runs::{change, load_run, Result},
+    runs::{change, load_run, reservation, Result},
 };
 use polyclave_os::{exclude_old_supervisor, hard_stop_excludes_writers, ProcessIdentity};
 use polyclave_proto::{AttemptStatus, ChangeTopic, EndReason, WriterCheck};
@@ -70,14 +70,20 @@ impl TurnRunner {
                 }
             }
         }
-        self.runs.store.write(|db|{
-            // A persisted admission is not permission to replay a Worker on startup.
-            let mut q=db.prepare("SELECT id FROM runs WHERE status='pending' AND current_attempt=0")?;
-            let ids=q.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        // A persisted admission is not permission to replay a Worker on startup.
+        self.runs.store.write(|db| {
+            let mut q = db.prepare(
+                "SELECT id FROM runs WHERE status IN ('pending','running') AND current_attempt=0",
+            )?;
+            let ids = q
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
-                db.execute("UPDATE runs SET status='interrupted',detail='host stopped before dispatch; safe to retry',
-                    updated_at=?2 WHERE id=?1",rusqlite::params![id,now(db)?])?;
-                change(db,ChangeTopic::Run,&id,&load_run(db,&id)?)?;
+                reservation::interrupt_pending(
+                    db,
+                    &id,
+                    "host stopped before dispatch; safe to retry",
+                )?;
             }
             Ok(())
         })?;
@@ -93,17 +99,7 @@ impl TurnRunner {
             Ok(rows)
         })?;
         for (id, attempt_no) in zombies {
-            if attempt_no == 0 {
-                let rid = id.clone();
-                self.runs.store.write(move |db| {
-                    db.execute(
-                        "UPDATE runs SET status='interrupted',detail='host stopped before dispatch; safe to retry',
-                         updated_at=?2 WHERE id=?1 AND status='running'",
-                        rusqlite::params![rid, now(db)?],
-                    )?;
-                    change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)
-                })?;
-            } else {
+            if attempt_no != 0 {
                 let attempt_id = self.runs.store.read(|db| {
                     Ok(db.query_row(
                         "SELECT id FROM attempts WHERE run_id=?1 AND attempt_no=?2",

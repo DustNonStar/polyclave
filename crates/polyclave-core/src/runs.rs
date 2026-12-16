@@ -1,3 +1,5 @@
+pub(crate) mod reservation;
+
 use crate::{
     classify::{classify_review_run, classify_run, BranchCheck, ReviewReceipt, Verdict},
     mirror::{AttemptGit, MirrorManager, RunGit},
@@ -83,6 +85,31 @@ fn check_local_run_cap(db: &Connection) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Revalidate the scheduling snapshot in the same writer transaction that
+/// changes occupancy. A pending start and a continuation already own a slot,
+/// even if the cap was lowered since admission.
+fn check_activation(db: &Connection, expected: &RunDto) -> Result<()> {
+    let current = load_run(db, &expected.id)?;
+    if &current != expected {
+        return Err(Error::ConflictError);
+    }
+    if matches!(current.status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(());
+    }
+    let node: Option<String> = db
+        .query_row(
+            "SELECT node_id FROM mesh_admissions WHERE run_id=?1",
+            [&current.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match node {
+        Some(node) => polyclave_store::mesh_limits::check_mesh_capacity(db, &node),
+        None => check_local_run_cap(db),
+    }?;
+    reservation::reacquire(db, &current)
 }
 
 fn blocked_reason(db: &Connection, attempt: i64, turn: Option<i64>) -> Result<Option<String>> {
@@ -829,7 +856,15 @@ impl RunManager {
         })?;
         let previous = self.store.read(|db| current_attempt(db, &run))?;
         let new = match mode {
-            TurnMode::Start if run.status == RunStatus::Pending && previous.is_none() => true,
+            TurnMode::Start
+                if previous.is_none()
+                    && (run.status == RunStatus::Pending
+                        || (run.status == RunStatus::Interrupted
+                            && run.current_attempt == 0
+                            && self.store.read(|db| reservation::can_restart(db, id))?)) =>
+            {
+                true
+            }
             TurnMode::Retry
                 if run.status == RunStatus::Interrupted
                     || run.resolution.as_deref() == Some("allow_retry") =>
@@ -883,6 +918,7 @@ impl RunManager {
             };
             let rid = run.id.clone();
             let run = self.store.write(move |db| {
+                check_activation(db, &run)?;
                 let changed = db.execute(
                     "UPDATE runs SET status='running',updated_at=?2 WHERE id=?1 AND status!='running'",
                     params![rid, now(db)?],
@@ -910,7 +946,7 @@ impl RunManager {
                 return Err(Error::Invalid("cannot prepare isolated Attempt"));
             }
         };
-        let run = self.get(&run.id)?;
+        let run = self.guard_prelaunch(&attempt, self.get(&run.id))?;
         Ok(RunWork {
             run,
             attempt,
@@ -944,7 +980,9 @@ impl RunManager {
         let id = run.id.clone();
         let from_sha = from_sha.map(str::to_owned);
         let inherit_thread_id = inherit_thread_id.map(str::to_owned);
+        let expected = run.clone();
         let attempt = self.store.write(move |db| {
+            check_activation(db, &expected)?;
             let stamp = now(db)?;
             if let Some(previous) = previous {
                 db.execute(
@@ -1026,7 +1064,7 @@ impl RunManager {
                 return Err(Error::Invalid("cannot prepare the revision Attempt"));
             }
         };
-        let run = self.get(&run.id)?;
+        let run = self.guard_prelaunch(&attempt, self.get(&run.id))?;
         Ok(RunWork {
             run,
             attempt,
@@ -1047,30 +1085,44 @@ impl RunManager {
         })
     }
 
-    /// The next dispatch takes a fresh number. The abandoned files remain
-    /// isolated even if their Git layout was only partially created.
+    /// Every fallible read or turn insertion after preparing an Attempt must
+    /// either reach the launcher or settle this generation first.
+    pub(crate) fn guard_prelaunch<T>(&self, attempt: &AttemptDto, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.interrupt_unstarted_attempt(attempt.clone())?;
+        }
+        result
+    }
+
+    /// A failed launch cannot unwind a newer generation or a live turn.
+    /// Isolate a fresh, partially prepared workspace, but retain previous
+    /// turns and evidence on a continuation that failed to start.
     pub(crate) fn interrupt_unstarted_attempt(&self, attempt: AttemptDto) -> Result<()> {
         self.store.write(move |db| {
             let stamp = now(db)?;
             let changed = db.execute(
-                "UPDATE attempts SET status='superseded',ended_at=?2 WHERE id=?1 AND status='prepared'
-                 AND NOT EXISTS (SELECT 1 FROM turns WHERE attempt_id=?1)",
+                "UPDATE runs SET status=CASE WHEN observed_sha IS NOT NULL OR accepted_attempt_id IS NOT NULL
+                      OR EXISTS (SELECT 1 FROM results WHERE attempt_id=?4) THEN 'needs_review' ELSE 'interrupted' END,
+                    detail=COALESCE(detail,'Worker turn did not start'),updated_at=?3
+                 WHERE id=?1 AND current_attempt=?2 AND status='running'
+                   AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",
+                params![attempt.run_id, attempt.attempt_no, stamp, attempt.id],
+            )?;
+            if changed == 0 {
+                return Ok(());
+            }
+            if db.execute(
+                "UPDATE attempts SET ended_at=?2,
+                    status=CASE WHEN status='prepared' THEN 'superseded' ELSE 'interrupted' END
+                 WHERE id=?1 AND (status='running' OR (status='prepared'
+                    AND NOT EXISTS (SELECT 1 FROM turns WHERE attempt_id=?1)))",
                 params![attempt.id, stamp],
-            )?;
-            if changed != 1 {
-                return Err(Error::ConflictError);
+            )? == 1 {
+                change(db, ChangeTopic::Attempt, &attempt.id.to_string(), &load_attempt(db, attempt.id)?)?;
             }
-            let changed = db.execute(
-                "UPDATE runs SET status='interrupted',detail='Attempt did not start; safe to retry',
-                 result_sha=NULL,observed_sha=NULL,accepted_attempt_id=NULL,result_source=NULL,updated_at=?3
-                 WHERE id=?1 AND current_attempt=?2 AND status='running'",
-                params![attempt.run_id, attempt.attempt_no, stamp],
-            )?;
-            if changed != 1 {
-                return Err(Error::ConflictError);
-            }
-            change(db, ChangeTopic::Attempt, &attempt.id.to_string(), &load_attempt(db, attempt.id)?)?;
-            change(db, ChangeTopic::Run, &attempt.run_id, &load_run(db, &attempt.run_id)?)
+            let run = load_run(db, &attempt.run_id)?;
+            reservation::release_unstarted(db, &run)?;
+            change(db, ChangeTopic::Run, &run.id, &run)
         })
     }
 
@@ -1755,6 +1807,7 @@ impl RunManager {
 
 #[cfg(test)]
 mod tests {
+    mod admission;
     use super::*;
 
     #[test]
