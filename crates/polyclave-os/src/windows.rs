@@ -1216,9 +1216,8 @@ fn token_info(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
         return Err(io::Error::last_os_error());
     }
     let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-    let result = unsafe {
-        GetTokenInformation(raw(&token), class, buf.as_mut_ptr().cast(), len, &mut len)
-    };
+    let result =
+        unsafe { GetTokenInformation(raw(&token), class, buf.as_mut_ptr().cast(), len, &mut len) };
     ok(result)?;
     Ok(buf)
 }
@@ -1227,7 +1226,9 @@ fn sid_string(sid: *mut c_void) -> io::Result<String> {
     let mut string = null_mut();
     ok(unsafe { ConvertSidToStringSidW(sid, &mut string) })?;
     let allocated = Local(string.cast());
-    let n = (0..).take_while(|&i| unsafe { *string.add(i) != 0 }).count();
+    let n = (0..)
+        .take_while(|&i| unsafe { *string.add(i) != 0 })
+        .count();
     let result = String::from_utf16(unsafe { std::slice::from_raw_parts(string, n) })
         .map_err(io::Error::other)?;
     drop(allocated);
