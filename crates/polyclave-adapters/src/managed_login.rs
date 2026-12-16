@@ -133,6 +133,51 @@ impl Ledger {
         Ok(())
     }
 
+    /// The previous release linked a vendor home's login straight to the
+    /// user's file, with no record here. Take back only such a link: a
+    /// symlink we own, with one name, pointing at this source's login. It is
+    /// moved into the host-only registry and checked again before removal,
+    /// so a path swapped meanwhile is restored, never deleted. The caller
+    /// then links the login afresh and records it.
+    #[cfg(unix)]
+    fn adopt_legacy_link(
+        &self,
+        dst: &Path,
+        source: Option<&Path>,
+        entry: &str,
+    ) -> Result<(), Error> {
+        use std::os::unix::fs::MetadataExt;
+        let source = source.ok_or(Error::LoginNeedsRelink)?;
+        // Both releases link to `<canonical source>/<entry>` when the login
+        // file is a regular file, the only kind this release accepts.
+        let expected = polyclave_os::canonical_real_path(source)?.join(entry);
+        let ours = |path: &Path| -> Option<(u64, u64)> {
+            let m = path.symlink_metadata().ok()?;
+            if !m.is_symlink() || !polyclave_os::is_owned_by_current_user(&m) || m.nlink() != 1 {
+                return None;
+            }
+            let target = fs::read_link(path).ok()?;
+            (target == expected).then(|| (m.dev(), m.ino()))
+        };
+        let before = ours(dst).ok_or(Error::LoginNeedsRelink)?;
+        let name = dst.file_name().ok_or(Error::Invalid)?;
+        let parent = Dir::private(dst.parent().ok_or(Error::Invalid)?)?;
+        let held = temporary();
+        parent.move_new(name, &self.dir, held.as_ref())?;
+        let moved = self.path.join(&held);
+        if ours(&moved) != Some(before) {
+            let _ = self.dir.move_new(held.as_ref(), &parent, name);
+            return Err(Error::LoginNeedsRelink);
+        }
+        fs::remove_file(moved)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn adopt_legacy_link(&self, _: &Path, _: Option<&Path>, _: &str) -> Result<(), Error> {
+        Err(Error::LoginNeedsRelink)
+    }
+
     fn sync_entry(
         &self,
         key: &str,
@@ -144,6 +189,9 @@ impl Ledger {
         let dst = home.join(entry);
         let name = dst.file_name().ok_or(Error::Invalid)?;
         let parent_path = dst.parent().ok_or(Error::Invalid)?;
+        if old.is_none() && !self.copy && exists(&dst)? {
+            self.adopt_legacy_link(&dst, source, entry)?;
+        }
         // Do not even open an unowned credential for reading.
         if exists(&dst)? != old.is_some() {
             return Err(Error::LoginNeedsRelink);

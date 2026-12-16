@@ -153,3 +153,86 @@ fn nested_login_parent_disappearing_differs_from_detaching_the_source() {
     assert!(dst.symlink_metadata().is_err());
     assert_eq!(fs::read(source.join(key)).unwrap(), b"fixture");
 }
+
+/// Builds the layout an install on the previous release left behind: a
+/// private `<bucket>/codex` home whose `auth.json` is a plain symlink to the
+/// user's login, with no provenance record yet.
+#[cfg(unix)]
+fn legacy_home(
+    state: &std::path::Path,
+    bucket: &str,
+    target: &std::path::Path,
+) -> std::path::PathBuf {
+    for dir in [
+        state.to_path_buf(),
+        state.join(bucket),
+        state.join(bucket).join("codex"),
+    ] {
+        if !dir.exists() {
+            polyclave_os::create_private_dir(&dir).unwrap();
+        }
+    }
+    let home = state.join(bucket).join("codex");
+    std::os::unix::fs::symlink(target, home.join("auth.json")).unwrap();
+    home
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_login_links_from_the_previous_release_are_adopted_and_foreign_links_are_not() {
+    type Provision = fn(
+        &std::path::Path,
+        Vendor,
+        Option<&std::path::Path>,
+    ) -> Result<std::path::PathBuf, polyclave_adapters::Error>;
+    for (provision, bucket) in [
+        (prepare_isolated_home_from as Provision, "isolated-homes"),
+        (prepare_hub_home_from as Provision, "hub-homes"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = polyclave_os::canonical_real_path(root.path()).unwrap();
+        let state = root_path.join("state");
+        let source = root_path.join("source");
+        fs::create_dir(&source).unwrap();
+        let real = source.join("auth.json");
+        fs::write(&real, b"fixture").unwrap();
+        let home = legacy_home(&state, bucket, &real);
+        let dst = home.join("auth.json");
+        assert_eq!(
+            provision(&state, Vendor::Codex, Some(&source)).unwrap(),
+            home,
+            "{bucket}"
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"fixture");
+        // Adopted and recorded: a second run is stable and rotations follow.
+        assert_eq!(
+            provision(&state, Vendor::Codex, Some(&source)).unwrap(),
+            home
+        );
+        fs::write(&real, b"rotated").unwrap();
+        assert_eq!(
+            provision(&state, Vendor::Codex, Some(&source)).unwrap(),
+            home
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"rotated");
+        assert!(state.join("private-copies").read_dir().unwrap().count() > 0);
+
+        // A link that points anywhere else is not ours to adopt.
+        let root = tempfile::tempdir().unwrap();
+        let root_path = polyclave_os::canonical_real_path(root.path()).unwrap();
+        let state = root_path.join("state");
+        let source = root_path.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("auth.json"), b"fixture").unwrap();
+        let elsewhere = root_path.join("elsewhere.json");
+        fs::write(&elsewhere, b"other").unwrap();
+        let home = legacy_home(&state, bucket, &elsewhere);
+        let dst = home.join("auth.json");
+        assert!(
+            provision(&state, Vendor::Codex, Some(&source)).is_err(),
+            "{bucket}"
+        );
+        assert_eq!(fs::read_link(&dst).unwrap(), elsewhere);
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"other");
+    }
+}
