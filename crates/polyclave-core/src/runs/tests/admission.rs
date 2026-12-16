@@ -71,6 +71,17 @@ fn reactivation_cap_preserves_chat_progress_and_existing_slots() {
     runs.set_local_run_cap(1).unwrap();
     // Lowering the limit does not block already reserved work.
     let work = runs.begin(&old.id, TurnMode::Start).unwrap();
+    let (rid, sid, aid) = (old.id.clone(), old.worker_session_id.clone(), work.attempt.id);
+    runs.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,end_reason,writer_check,started_at,ended_at)
+                 VALUES(?1,?2,?3,'start','completed','authorized','h1','b1','tok-1','exit','excluded','now','now')",
+                polyclave_store::rusqlite::params![sid, rid, aid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     for mode in [TurnMode::Correction, TurnMode::WorkerChat] {
         assert_eq!(
             runs.begin(&old.id, mode).unwrap().attempt.id,
