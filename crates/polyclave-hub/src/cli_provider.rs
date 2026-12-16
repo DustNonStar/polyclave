@@ -296,9 +296,7 @@ impl CliHubProvider {
                 msg
             })
             .collect();
-        let mut inputs = turn_inputs
-            .iter()
-            .map(|m| ChatMessage::text(Role::User, crate::provider::prompt_text(m)));
+        let mut inputs = crate::provider::current_inputs(&self.store, turn_inputs);
         let first_input = inputs.next().expect("at least one turn input");
         let history = if handle.is_none() {
             let mut assembled = assemble(

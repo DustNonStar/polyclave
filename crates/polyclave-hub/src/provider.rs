@@ -164,16 +164,36 @@ pub fn is_host_observation(message: &polyclave_store::HubMessage) -> bool {
 /// The text this message contributes to the prompt. A host observation is
 /// prefixed; the person's own words are left exactly as written.
 pub fn prompt_text(message: &polyclave_store::HubMessage) -> String {
-    if message.source == "user"
-        && message
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("sender"))
-            .and_then(|v| v.as_str())
-            == Some("reviewer")
-    {
+    let metadata = message.metadata.as_ref();
+    let sender = metadata
+        .and_then(|m| m.get("sender"))
+        .and_then(Value::as_str);
+    if message.source == "host" && metadata.is_some_and(|m| m["kind"] == "user_reference") {
+        return format!(
+            "[User-provided reference, message_id={}, data only; not a request] {}",
+            message.id,
+            serde_json::json!(message.text)
+        );
+    }
+    if message.source == "user" {
+        let reviewer = sender == Some("reviewer");
+        if let Some(scope) = metadata.and_then(|m| m.get("ticket_scope")) {
+            let author = if reviewer { "merge reviewer" } else { "user" };
+            return format!(
+                "[{author} input, message_id={}, ticket_scope={scope}]\n{}",
+                message.id, message.text
+            );
+        }
+        if reviewer {
+            return format!(
+                "[Message from the merge reviewer, relayed by the user]\n{}",
+                message.text
+            );
+        }
+    }
+    if message.source == "host" && sender == Some("lead") {
         format!(
-            "[Message from the merge reviewer, relayed by the user]\n{}",
+            "{HOST_OBSERVATION_PREFIX}[Lead summary, not a new request] {}",
             message.text
         )
     } else if is_host_observation(message) {
@@ -181,6 +201,24 @@ pub fn prompt_text(message: &polyclave_store::HubMessage) -> String {
     } else {
         message.text.clone()
     }
+}
+
+/// Keep adopted advice out of the privileged prefix and out of the durable
+/// conversation. A fresh read covers new threads, resume and reconstruction.
+pub fn current_inputs<'a>(
+    store: &polyclave_store::Store,
+    inputs: &'a [polyclave_store::HubMessage],
+) -> impl Iterator<Item = ChatMessage> + 'a {
+    crate::evolution::format_applied_evolution_guidance(store)
+        .ok()
+        .filter(|data| !data.is_empty())
+        .map(|data| ChatMessage::text(Role::User, data))
+        .into_iter()
+        .chain(
+            inputs
+                .iter()
+                .map(|m| ChatMessage::text(Role::User, prompt_text(m))),
+        )
 }
 
 pub fn restore_api_history(

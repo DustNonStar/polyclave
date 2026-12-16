@@ -108,7 +108,15 @@ pub(crate) fn lead_tool_list() -> Value {
                     },
                     "basis_text": {
                         "type": "string",
-                        "description": "Optional basis message text (defaults to title)."
+                        "description": "Lead's summary, not user-authored text (defaults to title)."
+                    },
+                    "origin_message_id": {
+                        "type": "integer", "minimum": 1,
+                        "description": "When relaying a Hub input, use the original user message ID in this session. Never use an observation."
+                    },
+                    "request_id": {
+                        "type":"string",
+                        "description":"Unique local action ID. Reuse on retry. Defaults to a digest of this scoped action."
                     }
                 }
             }
@@ -593,7 +601,24 @@ fn tool_create_ticket(
     };
     let basis_text = optional_non_empty_str(args, "basis_text")?.unwrap_or(title);
 
-    let msg_req_id = format!("lead-ticket-{}", Uuid::new_v4().simple());
+    let origin = args
+        .get("origin_message_id")
+        .map(|v| {
+            v.as_i64()
+                .filter(|id| *id > 0)
+                .ok_or("invalid origin_message_id")
+        })
+        .transpose()?;
+    let mandate = json!({
+        "goal": goal,
+        "allowed_paths": allowed_paths,
+        "forbidden_actions": forbidden_actions,
+        "acceptance_criteria": acceptance_criteria
+    });
+    let scope = json!({"title":title,"mandate":mandate,"max_runs":max_runs.unwrap_or(4)});
+    let msg_req_id = optional_non_empty_str(args, "request_id")?
+        .map(str::to_owned)
+        .unwrap_or_else(|| polyclave_hub::triage::lead_action_key(&scope, basis_text, origin));
     let msg = daemon_request_with_cancel(
         config.port,
         &config.state_dir,
@@ -602,7 +627,9 @@ fn tool_create_ticket(
         Some(&json!({
             "request_id": msg_req_id,
             "text": basis_text,
-            "basis_only": true
+            "basis_only": true,
+            "origin_message_id": origin,
+            "ticket_scope": scope
         })),
         Some(cancel),
     )?;
@@ -610,12 +637,6 @@ fn tool_create_ticket(
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| "daemon did not return a numeric basis message id".to_owned())?;
-    let mandate = json!({
-        "goal": goal,
-        "allowed_paths": allowed_paths,
-        "forbidden_actions": forbidden_actions,
-        "acceptance_criteria": acceptance_criteria
-    });
     let mut ticket_body = json!({
         "message_id": message_id,
         "title": title,

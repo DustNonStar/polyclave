@@ -683,13 +683,25 @@ async fn run_blocking<T: Send + 'static>(
     })?
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TicketScope {
+    title: String,
+    mandate: Mandate,
+    max_runs: u32,
+}
+
 #[derive(Deserialize)]
 struct Input {
     request_id: String,
     text: String,
     #[serde(default)]
     basis_only: bool,
+    #[serde(default)]
+    reference_only: bool,
     metadata: Option<Value>,
+    ticket_scope: Option<TicketScope>,
+    origin_message_id: Option<i64>,
 }
 async fn enqueue(
     State(hub): State<Hub>,
@@ -703,6 +715,26 @@ async fn enqueue(
             "unavailable",
             "Hub is shutting down",
         ));
+    }
+    if input.reference_only {
+        if input.basis_only
+            || input.metadata.is_some()
+            || input.ticket_scope.is_some()
+            || input.origin_message_id.is_some()
+        {
+            return Err(HttpError(
+                StatusCode::BAD_REQUEST,
+                "invalid_reference",
+                "Reference material cannot be an authorization",
+            ));
+        }
+        let msg = run_blocking(move || {
+            hub.store
+                .hub_record_reference(&id, &input.request_id, &input.text)
+                .map_err(HttpError::from)
+        })
+        .await?;
+        return Ok(Json(json!(msg)));
     }
     if let Some(metadata) = &input.metadata {
         if metadata.as_object().is_none_or(|m| {
@@ -723,17 +755,64 @@ async fn enqueue(
             ));
         }
     }
+    if input.basis_only && device.is_some() {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "lead_local_only",
+            "Local Lead action required",
+        ));
+    }
+    if input.origin_message_id.is_some() && (!input.basis_only || input.ticket_scope.is_none()) {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_origin",
+            "A relay requires a scoped Lead action",
+        ));
+    }
+    if input
+        .ticket_scope
+        .as_ref()
+        .is_some_and(|s| json!(s).to_string().len() > 18_432)
+    {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "Ticket scope too large",
+        ));
+    }
     let store = hub.store.clone();
     let session = id.clone();
     let basis_only = input.basis_only;
     let msg = run_blocking(move || {
         if basis_only {
+            if let Some(scope) = input.ticket_scope {
+                return store
+                    .hub_record_lead_action(
+                        &session,
+                        &input.request_id,
+                        &input.text,
+                        json!(scope),
+                        input.origin_message_id,
+                    )
+                    .map_err(|err| match err {
+                        polyclave_store::Error::TicketMessageNotFound => HttpError(
+                            StatusCode::CONFLICT,
+                            "invalid_origin",
+                            "No matching user input in this session",
+                        ),
+                        other => HttpError::from(other),
+                    });
+            }
             store
                 .hub_record_basis(&session, &input.request_id, &input.text)
                 .map_err(HttpError::from)
         } else {
+            let mut metadata = input.metadata;
+            if let Some(scope) = input.ticket_scope {
+                metadata.get_or_insert_with(|| json!({}))["ticket_scope"] = json!(scope);
+            }
             store
-                .hub_enqueue_with_metadata(&session, &input.request_id, &input.text, input.metadata)
+                .hub_enqueue_with_metadata(&session, &input.request_id, &input.text, metadata)
                 .map_err(HttpError::from)
         }
     })
