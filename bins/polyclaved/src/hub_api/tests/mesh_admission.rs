@@ -3,6 +3,7 @@ use super::*;
 #[tokio::test]
 async fn mesh_replay_and_status_belong_only_to_the_admitting_node() {
     let f = mesh_cap_fixture().await;
+    approve(&f.remote, &f.repo, &["own"], false, None);
     let run_id = admit_running(&f, "own").await;
     f.remote
         .store
@@ -54,6 +55,7 @@ async fn mesh_replay_and_status_belong_only_to_the_admitting_node() {
 #[tokio::test]
 async fn mesh_retry_after_limit_rejects_changed_work_without_another_debit() {
     let p = mesh_pair().await;
+    approve(&p.remote, &p.repo, &["hub/first", "hub/retry"], true, None);
     insert_ticket(&p.primary.store, "bounded", "hub", &p.repo, 3, "active");
     let scope = ToolScope::new(1, "hub", "hub", &p.repo);
     p.remote
@@ -122,7 +124,22 @@ impl polyclave_core::runs::AdmissionGuard for ChangeAfterCheck {
 
 #[tokio::test]
 async fn mesh_policy_change_before_commit_rolls_back_the_whole_reservation() {
-    let changes: [fn(&Store); 4] = [
+    let changes: [fn(&Store); 5] = [
+        |store| {
+            store
+                .write(|db| {
+                    db.execute(
+                        "UPDATE tickets SET mandate_json=?1 WHERE id='approved-waiting'",
+                        [json!({
+                            "goal":"Different scope", "allowed_paths":["other.md"],
+                            "acceptance_criteria":[], "forbidden_actions":[]
+                        })
+                        .to_string()],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        },
         |store| {
             store.set_pause(true, None).unwrap();
         },
@@ -148,7 +165,7 @@ async fn mesh_policy_change_before_commit_rolls_back_the_whole_reservation() {
         let input: polyclave_mesh::RemoteDispatchRequest =
             serde_json::from_value((f.request)("waiting")).unwrap();
         let (session, _) = store.project_hub(&f.repo, "Hub").unwrap();
-        insert_ticket(store, "before-commit", &session, &f.repo, 1, "active");
+        approve(&f.remote, &f.repo, &["waiting"], false, None);
         let request = RunRequest {
             hub_session_id: session,
             request_id: "waiting".into(),
@@ -158,7 +175,7 @@ async fn mesh_policy_change_before_commit_rolls_back_the_whole_reservation() {
             model: None,
             reasoning_effort: None,
             base_branch: "main".into(),
-            ticket_id: Some("before-commit".into()),
+            ticket_id: Some("approved-waiting".into()),
             review_only: false,
         };
         let guard = ChangeAfterCheck {
@@ -170,7 +187,7 @@ async fn mesh_policy_change_before_commit_rolls_back_the_whole_reservation() {
             f.remote.runs.accept_guarded(request, Some(Arc::new(guard))),
             Err(polyclave_store::Error::ConflictError)
         ));
-        assert_eq!(ticket_use(store, "before-commit").0, 0);
+        assert_eq!(ticket_use(store, "approved-waiting").0, 0);
         assert!(f.remote.runs.list().unwrap().is_empty());
         assert_eq!(store.mesh_node_limit("node-win").unwrap().active_runs, 0);
         let rows: (i64,i64) = store.read(|db| Ok(db.query_row("SELECT (SELECT COUNT(*) FROM mesh_admissions), (SELECT COUNT(*) FROM sessions WHERE role='worker')",[],|r| Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
@@ -182,6 +199,7 @@ async fn mesh_policy_change_before_commit_rolls_back_the_whole_reservation() {
 #[tokio::test]
 async fn mesh_simultaneous_retries_keep_the_last_debit_and_run_unique() {
     let p = mesh_pair().await;
+    approve(&p.remote, &p.repo, &["hub/simultaneous"], true, None);
     insert_ticket(&p.primary.store, "single", "hub", &p.repo, 1, "active");
     let scope = ToolScope::new(1, "hub", "hub", &p.repo);
     let work = remote_worker_run("single", "simultaneous");
@@ -195,4 +213,154 @@ async fn mesh_simultaneous_retries_keep_the_last_debit_and_run_unique() {
     p.srv.abort();
     p.remote.close().await;
     p.primary.close().await;
+}
+
+#[tokio::test]
+async fn mesh_worker_run_cannot_invent_an_approval_or_a_project() {
+    let f = mesh_cap_fixture().await;
+    let counts = || {
+        f.remote
+            .store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM sessions), (SELECT COUNT(*) FROM tickets),
+                    (SELECT COUNT(*) FROM runs), (SELECT COUNT(*) FROM mesh_admissions)",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let before = counts();
+    let mut req = (f.request)("unapproved");
+    req["instructions"] = json!("Only update CHANGELOG.md.");
+    req["allowed_paths"] = json!(["CHANGELOG.md"]);
+    req["ticket_id"] = json!("not-host-approved");
+    let (code, _) = post_mesh_dispatch(&f.remote, req).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert_eq!(counts(), before);
+    assert_eq!(
+        f.remote
+            .store
+            .mesh_node_limit("node-win")
+            .unwrap()
+            .active_runs,
+        0
+    );
+    f.remote.close().await;
+}
+
+// Supply explicit receiver-local approvals for the positive loopback cases.
+// Nothing in the network request can create or broaden one of these records.
+pub(super) fn approve(hub: &Hub, repo: &str, ids: &[&str], forwarded: bool, model: Option<&str>) {
+    for id in ids {
+        grant(hub, repo, id, forwarded, model, json!(["CHANGELOG.md"]));
+    }
+}
+
+fn grant(hub: &Hub, repo: &str, id: &str, forwarded: bool, model: Option<&str>, paths: Value) {
+    let (session, _) = hub.store.project_hub(repo, "Hub").unwrap();
+    let ticket = format!("approved-{id}");
+    insert_ticket(&hub.store, &ticket, &session, repo, 1, "active");
+    let (_, mut mandate) = hub.store.hub_ticket_mandate(&ticket).unwrap();
+    if mandate["allowed_paths"] != paths {
+        mandate["allowed_paths"] = paths;
+        let (key, value) = (ticket.clone(), mandate.to_string());
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE tickets SET mandate_json=?1 WHERE id=?2",
+                    params![value, key],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let task = "Add a CHANGELOG entry.";
+    let instructions = if forwarded {
+        hub.triage
+            .remote_ticket(&session, &ticket, repo, task, false)
+            .unwrap()
+            .1
+    } else {
+        task.to_owned()
+    };
+    let approval = crate::hub_api::http::MeshWriteGrant {
+        snapshot: hub.store.mesh_admission_snapshot("node-win").unwrap(),
+        session,
+        ticket,
+        mandate,
+        request_id: id.into(),
+        repo: repo.into(),
+        vendor: "codex".into(),
+        model: model.map(str::to_owned),
+        base_branch: "main".into(),
+        instructions,
+    };
+    hub.mesh_write_grants
+        .lock()
+        .unwrap()
+        .push(Arc::new(approval));
+}
+
+#[tokio::test]
+async fn mesh_only_exact_host_scoped_work_can_spend_a_ticket() {
+    let f = mesh_cap_fixture().await;
+    let store = &f.remote.store;
+    for (id, paths) in [
+        ("omitted", Value::Null),
+        ("empty", json!([])),
+        ("blank", json!([" "])),
+        ("root", json!(["."])),
+        ("broad", json!(["**"])),
+        ("absolute", json!(["/other"])),
+        ("outside", json!(["../other"])),
+    ] {
+        grant(&f.remote, &f.repo, id, false, None, paths);
+        let (code, _) = post_mesh_dispatch(&f.remote, (f.request)(id)).await;
+        assert!(!code.is_success(), "{id}");
+        assert_eq!(ticket_use(store, &format!("approved-{id}")).0, 0);
+    }
+    approve(&f.remote, &f.repo, &["exact"], false, None);
+    let mut substituted = (f.request)("exact");
+    substituted["instructions"] = json!("Different instructions.");
+    assert_eq!(
+        post_mesh_dispatch(&f.remote, substituted).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(ticket_use(store, "approved-exact").0, 0);
+    assert!(f.remote.runs.list().unwrap().is_empty());
+    assert_eq!(store.mesh_node_limit("node-win").unwrap().active_runs, 0);
+    let id = admit_running(&f, "exact").await;
+    let run = f.remote.runs.get(&id).unwrap();
+    assert_eq!(run.ticket_id, "approved-exact");
+    let (_, scope) = store.hub_ticket_mandate(&run.ticket_id).unwrap();
+    assert_eq!(scope["allowed_paths"], json!(["CHANGELOG.md"]));
+    assert_eq!(ticket_use(store, &run.ticket_id).0, 1);
+    // Losing the transient grant cannot create more work. An exact replay
+    // for an admitted node still resolves the old Run without a second debit.
+    f.remote.mesh_write_grants.lock().unwrap().clear();
+    let (code, answer) = post_mesh_dispatch(&f.remote, (f.request)("exact")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(answer["run_id"], id);
+    assert_eq!(ticket_use(store, &run.ticket_id).0, 1);
+    assert_eq!(
+        post_mesh_dispatch(&f.remote, (f.request)("other")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    store.revoke_mesh_node("node-win").unwrap();
+    assert_eq!(
+        post_mesh_dispatch(&f.remote, (f.request)("exact")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(f.remote.runs.list().unwrap().len(), 1);
+    assert_eq!(store.mesh_node_limit("node-win").unwrap().active_runs, 1);
+    f.remote.close().await;
 }
