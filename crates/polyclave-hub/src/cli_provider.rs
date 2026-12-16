@@ -747,7 +747,7 @@ impl SupervisedCli {
         });
         let mut output = child.get_mut()?.take_stdout().ok_or(Error::Transport)?;
         let (send, receive) = std::sync::mpsc::sync_channel(64);
-        std::thread::spawn(move || loop {
+        let stdout_handle = std::thread::spawn(move || loop {
             let mut line = String::new();
             match (&mut output).take(1024 * 1024).read_line(&mut line) {
                 Ok(0) => break,
@@ -773,20 +773,24 @@ impl SupervisedCli {
             claim.id,
         );
         let mut collector = CliOutputCollector::new(self.vendor);
-        if let Err(err) = collect_cli_lines(&receive, &self.stop, liveness, |line| {
+        let stream = collect_cli_lines(&receive, &self.stop, liveness, |line| {
             self.store.record_hub_turn_activity(claim.id);
             collector.push_line(line, &secrets, &self.store, claim, &events)
-        }) {
-            if !matches!(err, Error::Cancelled) {
-                child.kill_and_wait();
-            }
-            return Err(err);
-        }
+        });
+        // An early error can leave the stdout pump blocked on a full channel.
+        drop(receive);
+        let status = child.settle(stream, &self.stop, budgets, || {
+            stdout_handle.is_finished()
+                && stderr_handle
+                    .as_ref()
+                    .is_none_or(std::thread::JoinHandle::is_finished)
+        });
+        let stdout = stdout_handle.join();
+        let stderr = stderr_handle.map(std::thread::JoinHandle::join).transpose();
         drop(cleanup);
-        let status = child.wait().map_err(|_| Error::Transport)?;
-        let stderr_text = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let status = status?;
+        stdout.map_err(|_| Error::Transport)?;
+        let stderr_text = stderr.map_err(|_| Error::Transport)?.unwrap_or_default();
         collector.finish(
             status,
             &stderr_text,
@@ -1115,7 +1119,7 @@ fn collect_cli_lines<C, P, M>(
     stop: &std::sync::atomic::AtomicBool,
     mut liveness: Liveness<C, P, M>,
     mut on_line: impl FnMut(&str) -> Result<()>,
-) -> Result<()>
+) -> Result<Instant>
 where
     C: FnMut() -> Instant,
     P: LivenessProbe,
@@ -1135,7 +1139,7 @@ where
         liveness.record_line();
         on_line(&line)?;
     }
-    Ok(())
+    Ok(liveness.last_activity)
 }
 
 struct CliOutputCollector {
@@ -1358,12 +1362,78 @@ impl ChildGuard {
     fn get_mut(&mut self) -> Result<&mut polyclave_os::Supervised> {
         self.0.as_mut().ok_or(Error::Transport)
     }
-    fn wait(mut self) -> std::io::Result<i32> {
-        let mut child = self
-            .0
-            .take()
-            .ok_or_else(|| std::io::Error::other("missing child"))?;
-        child.wait()
+    /// EOF ends the protocol, not the turn. Carry the remaining idle budget
+    /// through process and pipe shutdown; a lingering helper alone cannot renew it.
+    fn settle(
+        mut self,
+        mut stream: Result<Instant>,
+        stop: &std::sync::atomic::AtomicBool,
+        budgets: TurnBudgets,
+        drained: impl Fn() -> bool,
+    ) -> Result<i32> {
+        let mut exit = None;
+        let mut cancelled_at = None;
+        let mut escalated = false;
+        let mut unconfirmed = false;
+        loop {
+            if let Ok(last_activity) = stream {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    stream = Err(Error::Cancelled);
+                } else if last_activity.elapsed() >= budgets.limit {
+                    stream = Err(Error::TurnStalled {
+                        quiet: budgets.quiet,
+                        limit: budgets.limit,
+                    });
+                }
+            }
+            if let Some(child) = self.0.as_mut() {
+                if stream.is_err() && cancelled_at.is_none() {
+                    cancelled_at = Some(Instant::now());
+                    // The control-pipe guard / Job owns termination. Requesting
+                    // it (even successfully) is not a receipt for the exit.
+                    let _ = child.cancel();
+                }
+                match child.try_wait() {
+                    Ok(Some(code)) => {
+                        self.0.take();
+                        exit = Some(code);
+                    }
+                    Ok(None) => {
+                        // Unix spawn_supervised creates a dedicated group. Only
+                        // this handle can reap its leader; while it is pinned,
+                        // escalate once if the two-second EOF guard itself hung.
+                        if cfg!(unix)
+                            && !unconfirmed
+                            && !escalated
+                            && cancelled_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                        {
+                            escalated = true;
+                            let _ = polyclave_os::kill_process_tree(child.identity());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        // Returning any result releases the host's turn. Keep
+                        // only this claim occupied until a positive wait.
+                        if !unconfirmed {
+                            eprintln!("CLI Hub supervisor stop unconfirmed; retaining turn");
+                            unconfirmed = true;
+                            stream = Err(Error::Transport);
+                        }
+                    }
+                }
+            }
+            if let Some(code) = exit {
+                if drained() {
+                    return stream.map(|_| code);
+                }
+            }
+            std::thread::park_timeout(if unconfirmed {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(25)
+            });
+        }
     }
     fn kill_and_wait(mut self) {
         if let Some(mut child) = self.0.take() {
@@ -1861,6 +1931,184 @@ mod ledger_tests {
         });
         (d, s, fake)
     }
+
+    #[cfg(unix)]
+    fn supervised_eof(case: &str) -> Result<HubReply> {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_db, store, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("scratch");
+        let repo = dir.path().join("repo");
+        let home = dir.path().join("home");
+        for path in [&scratch, &repo, &home] {
+            std::fs::create_dir(path).unwrap();
+        }
+        store.hub_enqueue("s", "first", "hello").unwrap();
+        let mut turn = claim(&store);
+        turn.repo = repo.to_string_lossy().into_owned();
+        // Exercise the real spawn + handshake. The ordinary supervisor keeps its
+        // stdout open, so use a protocol peer which can close *its* copy early.
+        let supervisor = dir.path().join("launcher");
+        let executable = dir.path().join("peer");
+        std::fs::write(&supervisor, "#!/bin/sh\nexec python3 -u \"$3\" \"$@\"\n").unwrap();
+        std::fs::write(
+            &executable,
+            r#"import os, select, subprocess, sys
+from pathlib import Path
+assert sys.argv[1] == '--supervisor-exec'
+def publish(name, pid):
+    Path('pending').write_text(str(pid))
+    Path('pending').replace(name)
+os.mkfifo('gate')
+gate = os.fdopen(os.open('gate', os.O_RDWR), 'rb', buffering=0)
+def receive():
+    assert select.select([gate], [], [], 8)[0]
+    return gate.readline().decode().strip()
+publish('supervisor', os.getpid())
+start = receive()
+print('ready\t' + start)
+control = sys.stdin.buffer
+assert control.readline() == b'go\n'
+assert control.read(int(control.readline())) == b'hello'
+with open(sys.argv[2], 'wb') as marker:
+    marker.write(b'released\n')
+with subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as helper:
+    print('{"type":"thread.started","thread_id":"fixture"}')
+    print('{"type":"turn.completed"}')
+    os.close(1)
+    publish('closed', helper.pid)
+    event = receive()
+    if event == 'cancel':
+        # Cancellation and timeout must close control before we exit.
+        assert select.select([control], [], [], 5)[0] and control.read() == b''
+        Path('stopping').touch()
+        event = receive()
+    assert event in ('exit', 'ignore')
+    sys.stderr.write('final diagnostic\n')
+if event == 'ignore':
+    # Faulty peer: even after observing EOF, it doesn't exit. The helper
+    # has already been reaped. Bound the fixture even against the old code.
+    Path('ignoring').touch()
+    select.select([gate], [], [], 6)
+    Path('overdue').touch()
+"#,
+        )
+        .unwrap();
+        for path in [&supervisor, &executable] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let cli = SupervisedCli {
+            store: store.clone(),
+            vendor: Vendor::Codex,
+            supervisor,
+            executable,
+            home,
+            scratch: scratch.clone(),
+            tmp: dir.path().to_owned(),
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            manager: false,
+            stop: stop.clone(),
+        };
+        let mut budgets = TurnBudgets::default();
+        if case == "stall" {
+            budgets.quiet = Duration::from_millis(250);
+            budgets.limit = Duration::from_millis(500);
+        }
+        let (events, mut observed) = broadcast::channel(8);
+        let run = std::thread::spawn(move || {
+            let conversation = Conversation {
+                native_thread: None,
+                history: vec![ChatMessage::text(Role::User, "hello")],
+                included: vec![],
+                reasoning_effort: None,
+            };
+            cli.execute_with_budgets(&turn, &conversation, events, budgets)
+        });
+
+        let wait_for = |name: &str| {
+            let path = scratch.join(name);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !path.exists() {
+                assert!(
+                    !run.is_finished() && Instant::now() < deadline,
+                    "missing event {name}: {case}"
+                );
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            std::fs::read_to_string(path).unwrap()
+        };
+        let identity = |pid| polyclave_os::process_identity(pid).unwrap();
+        let supervisor = identity(wait_for("supervisor").parse().unwrap()).unwrap();
+        let mut gate = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(scratch.join("gate"))
+            .unwrap();
+        writeln!(gate, "{}", supervisor.started_at).unwrap();
+        let helper = identity(wait_for("closed").parse().unwrap()).unwrap();
+        if matches!(case, "cancel" | "ignore") {
+            stop.store(true, Ordering::Release);
+        }
+        if case != "normal" {
+            writeln!(gate, "cancel").unwrap();
+            wait_for("stopping");
+        }
+        assert!(!run.is_finished());
+        assert!(observed.try_recv().is_err());
+        assert!(matches!(
+            store.hub_claim("s", "fixture-host", "boot"),
+            Err(polyclave_store::Error::BusyError)
+        ));
+        if case == "ignore" {
+            writeln!(gate, "ignore").unwrap();
+            wait_for("ignoring");
+        } else {
+            writeln!(gate, "exit").unwrap();
+        }
+        let result = run.join().unwrap();
+        assert!(!scratch.join("overdue").exists(), "guard never escalated");
+        for proc in [supervisor, helper] {
+            assert_ne!(identity(proc.pid), Some(proc));
+        }
+        assert_eq!(
+            matches!(observed.try_recv(), Ok(ProviderEvent::Finished)),
+            case == "normal"
+        );
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_eof_allows_normal_shutdown() {
+        assert_eq!(
+            supervised_eof("normal").unwrap().native_thread.as_deref(),
+            Some("fixture")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_eof_still_responds_to_cancel() {
+        assert!(matches!(supervised_eof("cancel"), Err(Error::Cancelled)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_eof_reaps_a_peer_ignoring_control() {
+        assert!(matches!(supervised_eof("ignore"), Err(Error::Cancelled)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervised_eof_stall_uses_the_existing_limit() {
+        assert!(
+            matches!(supervised_eof("stall"), Err(Error::TurnStalled { limit, .. }) if limit == Duration::from_millis(500))
+        );
+    }
+
     fn switch(s: &Store, profile: &'static str) {
         s.write(move |db| {
             db.execute("UPDATE sessions SET profile_id=?1 WHERE id='s'", [profile])?;
