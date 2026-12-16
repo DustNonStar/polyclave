@@ -438,6 +438,53 @@ fn prepare_home_under_with_migration(
 
 const HUB_MIGRATION_MARKER: &str = ".migrated-from-isolated";
 
+// NotFound is the only successful absence. A malformed or inaccessible
+// marker/source must not turn a retryable migration into a permanent no-op.
+fn migration_dir(path: &Path) -> Result<bool, Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(true),
+        Ok(_) => Err(Error::Invalid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn migration_record(path: &Path) -> Result<bool, Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta)
+            if meta.is_file()
+                && meta.len() == 0
+                && polyclave_os::is_owned_by_current_user(&meta) =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(Error::Invalid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Hold the same inode across launches: removing the lock on exit would split
+// waiters across two locks. The OS releases it even if the migrator exits.
+fn lock_hub_migration(dst_home: &Path) -> Result<std::fs::File, Error> {
+    let path = dst_home.join(".migration.lock");
+    migration_record(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 fn migrate_hub_session_state(
     state_dir: &Path,
     vendor: Vendor,
@@ -448,17 +495,19 @@ fn migrate_hub_session_state(
     // sandboxed Worker's reach, so writing it does not make the Hub home
     // writable by a Worker.
     let marker = dst_home.join(HUB_MIGRATION_MARKER);
-    if std::fs::symlink_metadata(&marker).is_ok() {
+    let _lock = lock_hub_migration(dst_home)?;
+    if migration_record(&marker)? {
         return Ok(());
     }
     let vendor_name = vendor_capabilities(vendor).cli_name;
-    let src_home = state_dir.join("isolated-homes").join(vendor_name);
+    let bucket = state_dir.join("isolated-homes");
+    let src_home = bucket.join(vendor_name);
     let ids: Vec<&str> = hub_thread_ids
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let copied_bytes = if src_home.is_dir() {
+    let copied_bytes = if migration_dir(&bucket)? && migration_dir(&src_home)? {
         match vendor {
             Vendor::Claude => migrate_claude_hub_projects(state_dir, &src_home, dst_home)?,
             Vendor::Dsh => migrate_dsh_hub_state(state_dir, &src_home, dst_home, &ids)?,
@@ -474,6 +523,13 @@ fn migrate_hub_session_state(
     } else {
         0
     };
+    // Publish the legacy empty marker only after all copies and the marker
+    // sync succeed. Link rather than replace an unexpected competing entry.
+    let pending = dst_home.join(format!(".migration-{}.tmp", uuid::Uuid::new_v4()));
+    write_private_file(&pending, b"")?;
+    let published = std::fs::hard_link(&pending, &marker);
+    let _ = std::fs::remove_file(pending);
+    published?;
     if copied_bytes > 0 {
         use std::io::Write;
         let _ = writeln!(
@@ -481,7 +537,6 @@ fn migrate_hub_session_state(
             "migrated {vendor_name} hub session state: {copied_bytes} bytes"
         );
     }
-    write_private_file(&marker, b"")?;
     Ok(())
 }
 
@@ -501,90 +556,126 @@ fn hub_cwd_candidates(state_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn claude_hub_key(cwd: &str) -> String {
+    cwd.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+}
+
+// Some keys can have two dashes for an astral character, one per UTF-16
+// code unit. Preserve this spelling only when observed in the source.
+fn claude_hub_utf16_key(cwd: &str) -> String {
+    cwd.encode_utf16()
+        .map(|unit| {
+            char::from_u32(u32::from(unit))
+                .filter(char::is_ascii_alphanumeric)
+                .unwrap_or('-')
+        })
+        .collect()
+}
+
+fn claude_hub_spellings(cwd: &str) -> Vec<String> {
+    // Only a Windows drive/UNC prefix can account for extra leading dashes.
+    // Folding arbitrary names or stripping every dash also matches other projects.
+    let mut names = vec![cwd.to_owned()];
+    if let [drive @ (b'a'..=b'z' | b'A'..=b'Z'), b':', b'\\' | b'/', ..] = cwd.as_bytes() {
+        for letter in [drive.to_ascii_lowercase(), drive.to_ascii_uppercase()] {
+            let path = format!("{}{}", char::from(letter), &cwd[1..]);
+            names.push(format!(r"\\?\{path}"));
+            if path != cwd {
+                names.push(path);
+            }
+        }
+    } else if let Some(unc) = cwd.strip_prefix(r"\\") {
+        names.push(format!(r"\\?\UNC\{unc}"));
+    }
+    names
+}
+
+#[test]
+fn claude_windows_keys_treat_drive_case_and_verbatim_prefix_as_aliases() {
+    let variants = claude_hub_spellings(r"Q:\Application Support\P.1\hub-read-only");
+    let keys: Vec<_> = variants.iter().map(|cwd| claude_hub_key(cwd)).collect();
+    assert_eq!(keys.len(), 4);
+    for prefix in ["Q", "q", "----Q", "----q"] {
+        assert!(keys.contains(&format!("{prefix}--Application-Support-P-1-hub-read-only")));
+    }
+}
+
+fn check_claude_hub_history(project: &Path, cwds: &[String]) -> Result<(), Error> {
+    // Two different paths can encode to a single directory. Older records
+    // omit cwd; any *contradictory* record vetoes the entire copy. Read only
+    // the top-level location, never resolve paths supplied by a transcript.
+    #[derive(serde::Deserialize)]
+    struct Location {
+        cwd: Option<String>,
+    }
+    for entry in std::fs::read_dir(project)? {
+        let entry = entry?;
+        if entry.path().extension() != Some(OsStr::new("jsonl")) {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            return Err(Error::Invalid);
+        }
+        let file = std::io::BufReader::new(std::fs::File::open(entry.path())?);
+        for record in serde_json::Deserializer::from_reader(file).into_iter::<Location>() {
+            let location = record.map_err(|_| Error::Invalid)?;
+            if location.cwd.is_some_and(|cwd| !cwds.contains(&cwd)) {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn migrate_claude_hub_projects(
     state_dir: &Path,
     src_home: &Path,
     dst_home: &Path,
 ) -> Result<u64, Error> {
     let src_projects = src_home.join("projects");
-    if !src_projects.is_dir() {
+    if !migration_dir(&src_projects)? {
         return Ok(0);
     }
-    let mut encoded_names = Vec::new();
-    for cwd in hub_cwd_candidates(state_dir) {
-        let s = cwd.to_string_lossy();
-        let slash_dot: String = s
-            .chars()
-            .map(|c| {
-                if matches!(c, '/' | '\\' | '.') {
-                    '-'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let non_alnum: String = s
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        for name in [slash_dot, non_alnum] {
-            if !encoded_names.contains(&name) {
-                encoded_names.push(name);
+    let candidates = hub_cwd_candidates(state_dir);
+    let mut cwds = Vec::new();
+    for path in &candidates {
+        let cwd = normalize_link_target(path);
+        cwds.extend(claude_hub_spellings(cwd.to_str().ok_or(Error::Invalid)?));
+    }
+    let mut keys = Vec::new();
+    for cwd in &cwds {
+        keys.push((claude_hub_key(cwd), false));
+        keys.push((claude_hub_utf16_key(cwd), true));
+        keys.push((cwd.replace(['/', '\\', '.'], "-"), false));
+    }
+
+    // Finish selection before writing anything. A second candidate is not
+    // evidence that the two histories belong to the same project.
+    let mut source = None;
+    for entry in std::fs::read_dir(&src_projects)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some((_, utf16)) = keys.iter().find(|(key, _)| name == OsStr::new(key)) {
+            if !entry.file_type()?.is_dir() || source.is_some() {
+                return Err(Error::Invalid);
             }
+            source = Some((entry.path(), *utf16));
         }
     }
-    // Windows reports the state directory with a `\\?\` prefix and the CLI may encode the
-    // drive letter in either case, so the encoded name on disk can differ from any candidate
-    // string. Match the directory names that exist case-insensitively instead of guessing
-    // the exact spelling.
-    let existing: Vec<String> = std::fs::read_dir(&src_projects)
-        .map(|it| {
-            it.flatten()
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut to_copy: Vec<String> = Vec::new();
-    for name in &existing {
-        if encoded_names
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(name))
-            && !to_copy.contains(name)
-        {
-            to_copy.push(name.clone());
-            continue;
-        }
-        // A `\\?\` prefix survives into the encoded name as extra dashes; compare the tail
-        // after them so a verbatim path still matches.
-        let stripped = name.trim_start_matches('-');
-        if encoded_names.iter().any(|candidate| {
-            let c = candidate.trim_start_matches('-');
-            c.eq_ignore_ascii_case(stripped)
-        }) {
-            to_copy.push(name.clone());
-        }
-    }
-    let mut copied = 0u64;
+    let Some((source, utf16)) = source else {
+        return Ok(0);
+    };
+    check_claude_hub_history(&source, &cwds)?;
+    let canonical = normalize_link_target(candidates.last().ok_or(Error::Invalid)?);
+    let cwd = canonical.to_str().ok_or(Error::Invalid)?;
+    let key = if utf16 {
+        claude_hub_utf16_key(cwd)
+    } else {
+        claude_hub_key(cwd)
+    };
     let dst_projects = dst_home.join("projects");
-    for name in to_copy {
-        let src_dir = src_projects.join(&name);
-        if std::fs::symlink_metadata(&src_dir)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        private_dir(&dst_projects)?;
-        copied += copy_dir_missing(&src_dir, &dst_projects.join(&name))?;
-    }
-    Ok(copied)
+    private_dir(&dst_projects)?;
+    copy_dir_missing(&source, &dst_projects.join(key))
 }
 
 fn migrate_dsh_hub_state(
@@ -595,7 +686,7 @@ fn migrate_dsh_hub_state(
 ) -> Result<u64, Error> {
     let mut copied = 0u64;
     let src_sessions = src_home.join("sessions");
-    if src_sessions.is_dir() {
+    if migration_dir(&src_sessions)? {
         let source = Dir::source(&src_sessions)?;
         let hub_cwds = hub_cwd_candidates(state_dir);
         let dst_sessions = dst_home.join("sessions");
@@ -625,7 +716,7 @@ fn migrate_dsh_hub_state(
     }
     for dir_name in ["llm-deepseek", "attachments"] {
         let src_dir = src_home.join(dir_name);
-        if src_dir.is_dir() {
+        if migration_dir(&src_dir)? {
             copied += copy_dir_missing(&src_dir, &dst_home.join(dir_name))?;
         }
     }
@@ -671,7 +762,7 @@ fn migrate_thread_subdirs(
     let mut copied = 0u64;
     for dir_name in subdirs {
         let src_dir = src_home.join(dir_name);
-        if !src_dir.is_dir() {
+        if !migration_dir(&src_dir)? {
             continue;
         }
         copied += copy_matching_thread_entries(&src_dir, &dst_home.join(dir_name), thread_ids)?;

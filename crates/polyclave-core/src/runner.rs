@@ -384,7 +384,6 @@ impl TurnRunner {
         mode: TurnMode,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
-<<<<<<< HEAD
         let result = self.try_schedule(id, mode, text);
         if mode == TurnMode::Start && result.is_err() {
             let id = id.to_owned();
@@ -405,9 +404,7 @@ impl TurnRunner {
         mode: TurnMode,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
-=======
         let slot = self.reserve(id)?;
->>>>>>> origin/cloud/b3-run-isolation
         self.check_free_space()?;
         let work = self.runs.begin(id, mode)?;
         let allow_correction = matches!(
@@ -439,41 +436,17 @@ impl TurnRunner {
         allow_correction: bool,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
         let runner = self.clone();
-<<<<<<< HEAD
-        let run_id = work.run.id.clone();
-        let owned = run_id.clone();
         let attempt = work.attempt.clone();
-=======
-        let rid = work.run.id.clone();
-        let number = work.attempt.attempt_no;
         // Retain our reference through spawn-error compensation. The last
         // owner releases the reservation exactly once on every exit path.
         let worker = slot.clone();
->>>>>>> origin/cloud/b3-run-isolation
         match std::thread::Builder::new()
             .name("polyclave-turn".into())
             .spawn(move || runner.execute(work, mode, text, &worker.cancel, allow_correction))
         {
             Ok(thread) => Ok(thread),
             Err(_) => {
-<<<<<<< HEAD
-                jobs.remove(&run_id);
-                self.idle.notify_all();
-                self.runs.interrupt_unstarted_attempt(attempt)?;
-=======
-                let _ = self.runs.store.write(move |db| {
-                    let changed = db.execute(
-                        "UPDATE runs SET status='interrupted',detail='failed to spawn worker thread',updated_at=?2
-                         WHERE id=?1 AND status='running' AND current_attempt=?3
-                         AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",
-                        params![rid, now(db)?, number],
-                    )?;
-                    if changed > 0 {
-                        change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)?;
-                    }
-                    Ok(())
-                });
->>>>>>> origin/cloud/b3-run-isolation
+                let _ = self.runs.interrupt_unstarted_attempt(attempt);
                 Err(Error::Closed)
             }
         }
@@ -494,30 +467,27 @@ impl TurnRunner {
         loop {
             let token = Uuid::new_v4().simple().to_string();
             let input = worker_instructions(&work, &prompt);
-<<<<<<< HEAD
+            // PR revisions also use worker_chat, but have their own fresh Attempt.
+            let input = if mode == TurnMode::WorkerChat
+                && self.runs.guard_prelaunch(
+                    &work.attempt,
+                    self.runs.attempt_has_receipt(work.attempt.id),
+                )?
+            {
+                format!(
+                    "Run: {}\nAttempt branch: {}\nDiscussion only: this Attempt already has an accepted receipt. Do not edit, commit, stage or submit another result. Completion status cannot change here. A new delivery requires a separately authorized Attempt within budget.\n\n{prompt}",
+                    work.run.id, work.attempt.branch
+                )
+            } else {
+                input
+            };
             let turn = self
                 .runs
                 .guard_prelaunch(&work.attempt, self.prepare(&work, mode, &token))?;
-            let step = (|| -> Result<Option<RunDto>> {
-                // PR revisions also use worker_chat, but have their own fresh Attempt.
-                let input = if mode == TurnMode::WorkerChat
-                    && self.runs.attempt_has_receipt(work.attempt.id)?
-                {
-                    format!(
-                        "Run: {}\nAttempt branch: {}\nDiscussion only: this Attempt already has an accepted receipt. Do not edit, commit, stage or submit another result. Completion status cannot change here. A new delivery requires a separately authorized Attempt within budget.\n\n{prompt}",
-                        work.run.id, work.attempt.branch
-                    )
-                } else {
-                    input
-                };
-                let outcome = self.run_process(&work, turn, &token, input, cancel);
-=======
-            let turn = self.prepare(&work, mode, &token)?;
             let outcome = self.run_process(&work, turn, &token, input, cancel);
             let release = self.release_present(turn);
             let never_started = !outcome.unconfirmed && matches!(release, Ok(false));
             let step = (|| -> Result<Option<RunDto>> {
->>>>>>> origin/cloud/b3-run-isolation
                 if let Some(detail) = &outcome.detail {
                     let rid = work.run.id.clone();
                     let detail = detail.clone();
@@ -586,28 +556,14 @@ impl TurnRunner {
                 }
                 Err(err) => {
                     let _ = self.revoke(turn);
-<<<<<<< HEAD
-                    // Strip temporary configuration now, but never erase release
-                    // evidence before a terminal record is durable. Otherwise a
-                    // failed write would look like a non-start at recovery.
-                    let _ = self.remove_turn_overlays(turn);
-                    let never_started = matches!(self.release_present(turn), Ok(false));
-=======
                     // Strip credentials even if the store is down. A failed
                     // terminal transaction must leave release proof for restart.
                     let _ = self.remove_turn_overlays(turn);
->>>>>>> origin/cloud/b3-run-isolation
                     let rid = work.run.id.clone();
                     let aid = work.attempt.id;
                     let number = work.attempt.attempt_no;
                     let settled = self.runs.store.write(move |db| {
                         let stamp = now(db)?;
-<<<<<<< HEAD
-                        let ended = db.execute(
-                            "UPDATE turns SET status='interrupted',end_reason=?3,writer_check='excluded',mcp_revoked=1,ended_at=?2
-                             WHERE id=?1 AND status='running'",
-                            params![turn, stamp, if never_started { "never_started" } else { "host_lost" }],
-=======
                         let (end, writer, attempt_status, run_status) = if never_started {
                             ("never_started", "excluded", "interrupted", "interrupted")
                         } else {
@@ -617,7 +573,6 @@ impl TurnRunner {
                             "UPDATE turns SET status='interrupted',end_reason=?3,writer_check=?4,mcp_revoked=1,ended_at=?2
                              WHERE id=?1 AND status='running'",
                             params![turn, stamp, end, writer],
->>>>>>> origin/cloud/b3-run-isolation
                         )?;
                         // Cleanup or sync can also fail *after* settlement.
                         if changed == 0 {
@@ -630,18 +585,12 @@ impl TurnRunner {
                         )?;
                         change(db, ChangeTopic::Attempt, &aid.to_string(), &load_attempt(db, aid)?)?;
                         db.execute(
-<<<<<<< HEAD
-                            "UPDATE runs SET status='interrupted',detail='host error during turn finalization',updated_at=?2
-                             WHERE id=?1 AND status='running' AND current_attempt=?3",
-                            params![rid, stamp, number],
-=======
                             "UPDATE runs SET status=?4,detail='host error during turn finalization',updated_at=?2
                              WHERE id=?1 AND status='running' AND current_attempt=?3",
                             params![rid, stamp, number, run_status],
->>>>>>> origin/cloud/b3-run-isolation
                         )?;
                         let run = load_run(db, &rid)?;
-                        if ended == 1 && never_started && run.current_attempt == number {
+                        if never_started && run.current_attempt == number {
                             reservation::release_unstarted(db, &run)?;
                         }
                         change(db, ChangeTopic::Run, &rid, &run)
@@ -664,15 +613,12 @@ impl TurnRunner {
         self.runs.store.write(move|db|{
             let r=load_run(db,&id)?;
             if r.status!=RunStatus::Running || r.current_attempt!=number{return Err(Error::ConflictError);}
-<<<<<<< HEAD
-=======
             let claimed = db.execute(
                 "UPDATE attempts SET status='running',ended_at=NULL
                  WHERE id=?1 AND run_id=?2 AND attempt_no=?3 AND status IN ('prepared','running','interrupted')",
                 params![aid,id,number],
             )?;
             if claimed != 1 {return Err(Error::ConflictError);}
->>>>>>> origin/cloud/b3-run-isolation
             db.execute("INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
                 VALUES(?1,?2,?3,?4,'running','prepared',?5,?6,?7,?8)",
                 params![session,id,aid,enum_value(mode)?,instance,boot,token,now(db)?])?;
