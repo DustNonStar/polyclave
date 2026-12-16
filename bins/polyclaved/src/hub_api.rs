@@ -2540,7 +2540,7 @@ impl Hub {
                 polyclave_core::GitError::Invalid(msg) => PrGatePrepError::Invalid(msg),
                 _ => PrGatePrepError::Invalid("could not resolve job branch range"),
             })?;
-        self.verify_job_branch_belongs_to_ticket(
+        let commits = self.verify_job_branch_belongs_to_ticket(
             &gate.ticket_id,
             FsPath::new(&run.repo_cwd),
             Some(FsPath::new(&mirror_remote)),
@@ -2570,6 +2570,8 @@ impl Hub {
             &self.store,
             &gate.ticket_id,
             &run.repo_cwd,
+            &gate.head_sha,
+            &commits,
         ));
         Ok((
             RunPrGateRequest {
@@ -2771,8 +2773,8 @@ impl Hub {
             is_high_risk: None,
             reviewers: None,
             review_mode: None,
-            work_list: is_job_branch
-                .then(|| derive_job_work_list(&self.store, &run.ticket_id, &run.repo_cwd)),
+            // Derive this only after preparation has verified the candidate range.
+            work_list: None,
         };
         let started = match self.prepare_pr_gate_run(inputs) {
             Ok((req, deps, _)) => self
@@ -3242,7 +3244,7 @@ impl Hub {
                             polyclave_core::GitError::Invalid(msg) => PrGatePrepError::Invalid(msg),
                             _ => PrGatePrepError::Invalid("could not resolve job branch range"),
                         })?;
-                    self.verify_job_branch_belongs_to_ticket(
+                    let commits = self.verify_job_branch_belongs_to_ticket(
                         &run.ticket_id,
                         FsPath::new(&run.repo_cwd),
                         Some(FsPath::new(&mirror_remote)),
@@ -3278,6 +3280,8 @@ impl Hub {
                             &self.store,
                             &run.ticket_id,
                             &run.repo_cwd,
+                            &head_sha,
+                            &commits,
                         )),
                     };
                     (
@@ -3470,8 +3474,8 @@ impl Hub {
         mirror_cwd: Option<&FsPath>,
         base_sha: &str,
         head_sha: &str,
-    ) -> Result<(), PrGatePrepError> {
-        polyclave_hub::pr_gate::verify_job_branch_ticket_ownership(
+    ) -> Result<Vec<String>, PrGatePrepError> {
+        polyclave_hub::pr_gate::verified_job_branch_commits(
             &self.store,
             ticket_id,
             repo_cwd,
@@ -4026,7 +4030,13 @@ pub(crate) struct PrGateRunInputs {
     pub work_list: Option<String>,
 }
 
-fn derive_job_work_list(store: &Store, ticket_id: &str, repo_cwd: &str) -> String {
+fn derive_job_work_list(
+    store: &Store,
+    ticket_id: &str,
+    repo_cwd: &str,
+    head_sha: &str,
+    commits: &[String],
+) -> String {
     struct LoadedJob {
         title: String,
         mandate_json: String,
@@ -4044,12 +4054,24 @@ fn derive_job_work_list(store: &Store, ticket_id: &str, repo_cwd: &str) -> Strin
             let Some((title, mandate_json)) = ticket else {
                 return Ok(None);
             };
+            // A Ticket can include earlier blind reviews, unrelated deliveries,
+            // and gate fix Runs whose instructions quote the last seat verbatim.
+            // Require a receipt in this candidate, not just the same Ticket.
             let mut stmt = db.prepare(
-                "SELECT id, base_branch, status, instructions
-                 FROM runs WHERE ticket_id=?1 ORDER BY created_at ASC, rowid ASC",
+                "SELECT r.id, r.base_branch, r.status, r.instructions
+                 FROM runs r
+                 WHERE r.ticket_id=?1 AND r.repo_cwd=?2 AND r.review_only=0
+                   AND r.request_id NOT GLOB 'gate-revise-*'
+                   AND r.request_id NOT GLOB 'gate-bounce-*'
+                   AND r.status='done' AND r.result_source='agent' AND r.detail IS NULL
+                   AND r.result_sha IN (SELECT value FROM json_each(?3))
+                   AND EXISTS (SELECT 1 FROM results res
+                               WHERE res.run_id=r.id AND res.attempt_id=r.accepted_attempt_id
+                                 AND res.accepted=1 AND json_extract(res.payload_json, '$.sha')=r.result_sha)
+                 ORDER BY r.created_at ASC, r.rowid ASC",
             )?;
             let runs = stmt
-                .query_map([&ticket_id_owned], |r| {
+                .query_map(params![ticket_id_owned, repo_cwd, json!(commits).to_string()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4118,14 +4140,12 @@ fn derive_job_work_list(store: &Store, ticket_id: &str, repo_cwd: &str) -> Strin
         }
     }
     if let Some(rel_plan) = plan_candidate {
-        if let Ok(repo_real) = polyclave_os::canonical_real_path(FsPath::new(repo_cwd)) {
-            if let Ok(plan_real) = polyclave_os::canonical_real_path(&repo_real.join(&rel_plan)) {
-                if plan_real.starts_with(&repo_real) {
-                    if let Ok(plan_text) = std::fs::read_to_string(&plan_real) {
-                        parts.push(format!("Plan ({rel_plan}):\n{plan_text}"));
-                    }
-                }
-            }
+        if let Some(plan_text) = polyclave_hub::pr_gate::candidate_work_list_plan(
+            FsPath::new(repo_cwd),
+            head_sha,
+            &rel_plan,
+        ) {
+            parts.push(format!("Plan ({rel_plan}):\n{plan_text}"));
         }
     }
     parts.join("\n\n")
