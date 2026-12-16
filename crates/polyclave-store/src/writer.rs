@@ -145,6 +145,7 @@ impl Store {
         // so they apply once to every v10 ledger, new or existing.
         migration.execute_batch("DROP TABLE IF EXISTS cua_lock_state;")?;
         crate::attempts::upgrade(&migration)?;
+        crate::hub::upgrade(&migration)?;
         crate::stage2::upgrade(&migration)?;
         crate::stage4::upgrade(&migration)?;
         crate::mesh_limits::upgrade(&migration)?;

@@ -5,6 +5,23 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+// A hold is not a delivery ACK. Keep the original message, provenance and
+// request identity intact, but never replay a possibly executed instruction
+// as a new request (including after a profile change or thread rebuild).
+pub(crate) fn upgrade(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hub_input_holds(
+            message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            delivery TEXT NOT NULL CHECK(delivery IN ('unknown','consumed')));
+         CREATE TABLE IF NOT EXISTS hub_prompt_revisions(
+            session_id TEXT NOT NULL,profile_id TEXT NOT NULL,
+            handle TEXT NOT NULL, model TEXT NOT NULL, digests_json TEXT NOT NULL,
+            PRIMARY KEY(session_id,profile_id),
+            FOREIGN KEY(session_id,profile_id) REFERENCES hub_provider_threads(session_id,profile_id) ON DELETE CASCADE);",
+    )?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HubMessage {
     pub id: i64,
@@ -45,6 +62,9 @@ impl HubTurn {
 pub struct ThreadDelta {
     pub handle: Option<String>,
     pub last_synced: i64,
+    /// Digests of the system instructions, rendered memory brief and summary,
+    /// in that order. None means this native thread/model needs a fresh prefix.
+    pub prompt_digests: Option<[String; 3]>,
     pub messages: Vec<HubMessage>,
 }
 #[derive(Default)]
@@ -55,6 +75,7 @@ pub struct HubCompletion {
     pub native_thread: Option<String>,
     pub delivered: Vec<i64>,
     pub rebuilt: bool,
+    pub prompt_digests: Option<[String; 3]>,
 }
 
 const MESSAGE_COLUMNS: &str =
@@ -335,7 +356,9 @@ impl Store {
                 COALESCE(m.provider_label=?2,0),
                 CASE WHEN m.provider_label=?2 THEN a.transcript_json ELSE NULL END
                 FROM messages m LEFT JOIN hub_api_replay a ON a.message_id=m.id
-                WHERE m.session_id=?1 AND m.id!=?3 AND m.queued=0 ORDER BY m.id"
+                WHERE m.session_id=?1 AND m.id!=?3 AND m.queued=0
+                AND NOT EXISTS(SELECT 1 FROM hub_input_holds h WHERE h.message_id=m.id)
+                ORDER BY m.id"
             ))?;
             let rows = q
                 .query_map(params![session, profile, exclude], |r| {
@@ -423,17 +446,28 @@ impl Store {
     /// lower ID than an assistant reply and must not be skipped by a high cursor.
     pub fn hub_delta(&self, claim: &HubTurn, rebuild: bool) -> Result<ThreadDelta> {
         self.read(|db|{
-            let state:Option<(String,i64)>=db.query_row("SELECT agent_thread_id,last_synced_msg_id FROM hub_provider_threads
-                WHERE session_id=?1 AND profile_id=?2",params![claim.session,claim.profile],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let state=if rebuild{None}else{state};
+            let state = if rebuild { None } else {
+                db.query_row(
+                    "SELECT h.agent_thread_id,h.last_synced_msg_id,p.digests_json FROM hub_provider_threads h
+                     LEFT JOIN hub_prompt_revisions p ON p.session_id=h.session_id AND p.profile_id=h.profile_id
+                        AND p.handle=h.agent_thread_id AND p.model=?3
+                     WHERE h.session_id=?1 AND h.profile_id=?2",
+                    params![claim.session,claim.profile,claim.model],
+                    |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?))
+                ).optional()?
+            };
             let delta=state.is_some();
             let mut q=db.prepare(&format!("SELECT {MESSAGE_COLUMNS} FROM messages m WHERE m.session_id=?1 AND m.queued=0
+                AND NOT EXISTS(SELECT 1 FROM hub_input_holds h WHERE h.message_id=m.id)
                 AND (NOT ?3 OR NOT EXISTS (SELECT 1 FROM hub_thread_ack a WHERE a.session_id=?1 AND a.profile_id=?2 AND a.message_id=m.id))
                 ORDER BY m.id"))?;
             let messages=q.query_map(params![claim.session,claim.profile,delta],row)?.collect::<rusqlite::Result<_>>()?;
             Ok(match state{
-                Some((handle,last_synced))=>ThreadDelta{handle:Some(handle),last_synced,messages},
-                None=>ThreadDelta{handle:None,last_synced:0,messages},
+                Some((handle,last_synced,digests))=>ThreadDelta{
+                    handle:Some(handle),last_synced,messages,
+                    prompt_digests:digests.and_then(|v|serde_json::from_str(&v).ok()),
+                },
+                None=>ThreadDelta{handle:None,last_synced:0,messages,prompt_digests:None},
             })
         })
     }
@@ -457,6 +491,43 @@ impl Store {
         })
     }
 
+    /// The transport can clean up its temporary release evidence on failure
+    /// only after we have durably recorded that these inputs may have escaped.
+    /// The daemon will settle the turn (or recover it on the next startup).
+    pub fn hub_hold_unsettled_inputs(&self, turn: i64) -> Result<()> {
+        self.write(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO hub_input_holds(message_id,delivery)
+                 SELECT m.id,'unknown' FROM messages m JOIN turns t ON m.turn_id=t.id
+                 WHERE t.id=?1 AND t.mode IN ('hub','manager') AND t.phase='authorized'
+                 AND t.status='running' AND m.queued=0 AND m.source IN ('user','host')",
+                [turn],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Only a positive native turn completion on the observed thread is a
+    /// receipt. Record it before waiting for the CLI to exit; initialization,
+    /// text deltas, tool activity and a successful pipe write are not receipts.
+    pub fn hub_confirm_native_inputs(&self, claim: &HubTurn, handle: &str) -> Result<()> {
+        let turn = claim.id;
+        let handle = handle.to_owned();
+        self.write(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO hub_thread_ack(session_id,profile_id,message_id)
+                 SELECT t.session_id,p.profile_id,m.id FROM turns t
+                 JOIN hub_turn_profiles p ON p.turn_id=t.id
+                 JOIN hub_provider_threads h ON h.session_id=t.session_id AND h.profile_id=p.profile_id
+                 JOIN messages m ON m.turn_id=t.id AND m.session_id=t.session_id
+                 WHERE t.id=?1 AND t.phase='authorized' AND t.status='running' AND t.mcp_revoked=0
+                 AND h.agent_thread_id=?2 AND m.queued=0 AND m.source IN ('user','host')",
+                params![turn, handle],
+            )?;
+            Ok(())
+        })
+    }
+
     /// A provider explicitly refused to open the native thread. Rebuild under
     /// a new launch grant without duplicating the user's canonical message.
     pub fn hub_replace_missing_turn(&self, mut claim: HubTurn) -> Result<HubTurn> {
@@ -467,6 +538,10 @@ impl Store {
                 mcp_revoked=1,ended_at=?2 WHERE id=?1 AND status='running'",params![claim.id,now(db)?])?!=1 {
                 return Err(Error::ConflictError);
             }
+            // The missing handle is not a valid sync point for the new grant.
+            // Make discovery of its replacement durable even if this turn crashes.
+            db.execute("DELETE FROM hub_thread_ack WHERE session_id=?1 AND profile_id=?2",params![claim.session,claim.profile])?;
+            db.execute("DELETE FROM hub_provider_threads WHERE session_id=?1 AND profile_id=?2",params![claim.session,claim.profile])?;
             db.execute("INSERT INTO turns(session_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
                 SELECT session_id,mode,'running','prepared',host_instance_id,boot_epoch,?2,?3 FROM turns WHERE id=?1",
                 params![claim.id,key,now(db)?])?;
@@ -533,6 +608,17 @@ impl Store {
                     VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,profile_id) DO UPDATE
                     SET agent_thread_id=excluded.agent_thread_id,last_synced_msg_id=excluded.last_synced_msg_id,updated_at=excluded.updated_at",
                     params![claim.session,claim.profile,thread,id,now(db)?])?;
+                // Publish only with the successful turn and the exact thread,
+                // not when a prompt is assembled or a process is released.
+                if let Some(digests) = reply.prompt_digests {
+                    db.execute("INSERT INTO hub_prompt_revisions(session_id,profile_id,handle,model,digests_json)
+                        VALUES(?1,?2,?3,?4,?5) ON CONFLICT(session_id,profile_id) DO UPDATE
+                        SET handle=excluded.handle,model=excluded.model,digests_json=excluded.digests_json",
+                        params![claim.session,claim.profile,thread,claim.model,serde_json::to_string(&digests)?])?;
+                } else {
+                    db.execute("DELETE FROM hub_prompt_revisions WHERE session_id=?1 AND profile_id=?2",
+                        params![claim.session,claim.profile])?;
+                }
                 for delivered in reply.delivered.into_iter().chain([id]){
                     db.execute("INSERT OR IGNORE INTO hub_thread_ack(session_id,profile_id,message_id)
                         SELECT ?1,?2,id FROM messages WHERE id=?3 AND session_id=?1 AND queued=0",params![claim.session,claim.profile,delivered])?;
@@ -597,20 +683,39 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
         db.execute("UPDATE turns SET status=?2,end_reason=?3,mcp_revoked=1,writer_check='excluded',ended_at=?4 WHERE id=?1",
             params![turn,status,reason,now(db)?])?;
     }
-    if matches!(reason, "never_started" | "dispatch_closed") {
-        let mut q = db.prepare(
-            "SELECT id FROM messages WHERE turn_id=?1 AND source IN ('user','host')
-             AND NOT (
-                 CASE
-                     WHEN metadata_json IS NOT NULL AND json_valid(metadata_json)
-                         THEN COALESCE(json_extract(metadata_json,'$.kind'),'')='hub_error'
-                     ELSE 0
-                 END
-             )",
+    // A recovered API turn does not use a supervisor. Absence of a release
+    // file cannot prove it was never sent. A durable receipt also takes
+    // precedence over a missing marker.
+    let uncertain_start = recovered
+        && reason == "never_started"
+        && db.query_row(
+            "SELECT (t.phase='authorized' AND t.os_proc_id IS NULL) OR EXISTS(
+                SELECT 1 FROM messages m JOIN hub_thread_ack a ON a.message_id=m.id WHERE m.turn_id=t.id)
+             OR EXISTS(SELECT 1 FROM messages m JOIN hub_input_holds h ON h.message_id=m.id WHERE m.turn_id=t.id)
+             FROM turns t WHERE t.id=?1",
+            [turn],
+            |r| r.get::<_, bool>(0),
         )?;
-        let ids = q
-            .query_map([turn], |r| r.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+    if uncertain_start {
+        db.execute(
+            "UPDATE turns SET end_reason='host_lost' WHERE id=?1",
+            [turn],
+        )?;
+    }
+    let mut q = db.prepare(
+        "SELECT id FROM messages WHERE turn_id=?1 AND source IN ('user','host')
+         AND NOT (
+             CASE
+                 WHEN metadata_json IS NOT NULL AND json_valid(metadata_json)
+                     THEN COALESCE(json_extract(metadata_json,'$.kind'),'')='hub_error'
+                 ELSE 0
+             END
+         ) ORDER BY id",
+    )?;
+    let ids = q
+        .query_map([turn], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !uncertain_start && matches!(reason, "never_started" | "dispatch_closed") {
         for id in ids {
             db.execute(
                 "UPDATE messages SET queued=1,turn_id=NULL WHERE id=?1",
@@ -618,14 +723,42 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
             )?;
             publish(db, id)?;
         }
-    } else if reason == "host_lost" {
-        db.execute("INSERT OR IGNORE INTO hub_thread_ack(session_id,profile_id,message_id)
-            SELECT t.session_id,p.profile_id,m.id FROM turns t JOIN hub_turn_profiles p ON p.turn_id=t.id
-            JOIN hub_provider_threads h ON h.session_id=t.session_id AND h.profile_id=p.profile_id
-            JOIN messages m ON m.turn_id=t.id AND m.source IN ('user','host') WHERE t.id=?1",[turn])?;
-        db.execute("INSERT INTO messages(session_id,turn_id,source,text,metadata_json,created_at)
-            SELECT session_id,id,'host','The prior conversation was interrupted.',?2,?3 FROM turns WHERE id=?1",
-            params![turn,json!({"kind":"hub_interrupted"}).to_string(),now(db)?])?;
+    } else if !ids.is_empty() {
+        // A native update might have been consumed before interruption. In
+        // particular, reverting to the prior policy must not skip its refresh.
+        db.execute(
+            "DELETE FROM hub_prompt_revisions WHERE session_id=(SELECT session_id FROM turns WHERE id=?1)
+             AND profile_id=(SELECT profile_id FROM hub_turn_profiles WHERE turn_id=?1)",
+            [turn],
+        )?;
+        let mut unknown = false;
+        for id in &ids {
+            let confirmed = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_thread_ack a
+                 JOIN hub_turn_profiles p ON p.turn_id=?1 AND p.profile_id=a.profile_id
+                 WHERE a.message_id=?2)",
+                params![turn, id],
+                |r| r.get::<_, bool>(0),
+            )?;
+            unknown |= !confirmed;
+            db.execute(
+                "INSERT INTO hub_input_holds(message_id,delivery) VALUES(?1,?2)
+                 ON CONFLICT(message_id) DO UPDATE SET delivery=excluded.delivery",
+                params![id, if confirmed { "consumed" } else { "unknown" }],
+            )?;
+        }
+        let delivery = if unknown { "unknown" } else { "consumed" };
+        let text = format!(
+            "[Host recovery notice] The prior conversation was interrupted. \
+             Input delivery: {delivery} (message IDs {ids:?}). \
+             Check the original messages and any side effects before explicitly retrying. Do not repeat actions automatically."
+        );
+        let meta = json!({"kind":"hub_interrupted","delivery":delivery,"input_ids":ids});
+        db.execute(
+            "INSERT INTO messages(session_id,turn_id,source,text,metadata_json,created_at)
+            SELECT session_id,id,'host',?2,?3,?4 FROM turns WHERE id=?1",
+            params![turn, text, meta.to_string(), now(db)?],
+        )?;
         publish(db, db.last_insert_rowid())?;
     }
     Ok(())

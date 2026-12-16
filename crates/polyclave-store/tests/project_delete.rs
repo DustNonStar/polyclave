@@ -21,6 +21,8 @@ fn setup() -> (tempfile::TempDir, Store) {
                 INSERT INTO hub_thread_ack VALUES('{hub}','builtin-hub',{id});
                 INSERT INTO hub_input_requests VALUES('{hub}','request',{id});
                 INSERT INTO hub_input_recovery VALUES({id});
+                INSERT INTO hub_input_holds VALUES({id},'consumed');
+                INSERT INTO hub_prompt_revisions VALUES('{hub}','builtin-hub','thread','default','["system","memory","summary"]');
                 INSERT INTO hub_turn_profiles VALUES({id},'builtin-hub');
                 INSERT INTO hub_api_replay VALUES({id},'[]');
                 INSERT INTO remote_dispatches VALUES('{hub}','request','node','ticket-{name}',NULL,'admitted',NULL,'now','now');
@@ -63,6 +65,8 @@ const DELETED_TABLES: &[&str] = &[
     "hub_thread_ack",
     "hub_input_requests",
     "hub_input_recovery",
+    "hub_input_holds",
+    "hub_prompt_revisions",
     "hub_turn_profiles",
     "hub_api_replay",
     "remote_dispatches",
@@ -174,6 +178,12 @@ fn all_project_tables_are_classified_and_deleted() {
                     1,
                 ),
                 ("hub_input_recovery", "turn_id=2", 1),
+                ("hub_input_holds", "message_id=2", 1),
+                (
+                    "hub_prompt_revisions",
+                    "session_id IN (SELECT id FROM sessions WHERE repo_cwd='/b')",
+                    1,
+                ),
                 ("hub_turn_profiles", "turn_id=2", 1),
                 ("hub_api_replay", "message_id=2", 1),
                 ("remote_dispatches", "ticket_id='ticket-b'", 1),

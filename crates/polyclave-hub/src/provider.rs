@@ -81,15 +81,13 @@ pub struct HubReply {
     pub native_thread: Option<String>,
 }
 
-/// The memory byte limit is conservative for tokenizers with byte fallback.
-pub fn assemble(
+/// The digest and wire representation must use the exact same normalized
+/// brief. Changes to ignored candidates or metadata do not invalidate it.
+pub(crate) fn context_sections(
     system: &str,
     memories: &[MemoryItemDto],
     summary: &str,
-    history: &[ChatMessage],
-    snapshot: &Value,
-    input: ChatMessage,
-) -> Result<Vec<ChatMessage>> {
+) -> [String; 3] {
     let mut candidates: Vec<_> = memories
         .iter()
         .filter(|m| m.status == MemoryStatus::Verified)
@@ -115,20 +113,41 @@ pub fn assemble(
             brief.push_str(&entry);
         }
     }
-    if input.role != Role::User {
-        return Err(Error::Protocol);
-    }
-    let mut messages = Vec::with_capacity(history.len() + 4);
-    messages.push(ChatMessage::text(
+    [
+        system.to_owned(),
+        format!("<project_memory_brief>\n{brief}</project_memory_brief>"),
+        summary.to_owned(),
+    ]
+}
+
+pub(crate) fn initial_prefix([system, brief, summary]: &[String; 3]) -> Vec<ChatMessage> {
+    let mut messages = vec![ChatMessage::text(
         Role::System,
-        format!("{system}\n<project_memory_brief>\n{brief}</project_memory_brief>"),
-    ));
+        format!("{system}\n{brief}"),
+    )];
     if !summary.is_empty() {
         messages.push(ChatMessage::text(
             Role::System,
             format!("Rolling conversation summary:\n{summary}"),
         ));
     }
+    messages
+}
+
+/// The memory byte limit is conservative for tokenizers with byte fallback.
+pub fn assemble(
+    system: &str,
+    memories: &[MemoryItemDto],
+    summary: &str,
+    history: &[ChatMessage],
+    snapshot: &Value,
+    input: ChatMessage,
+) -> Result<Vec<ChatMessage>> {
+    if input.role != Role::User {
+        return Err(Error::Protocol);
+    }
+    let mut messages = initial_prefix(&context_sections(system, memories, summary));
+    messages.reserve(history.len() + 2);
     messages.extend_from_slice(history);
     if !snapshot.is_null() {
         messages.push(ChatMessage::text(
