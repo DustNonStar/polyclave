@@ -203,7 +203,7 @@ impl GitHubScmClient {
         if !valid_branch_name(base) {
             return Err(ScmError::InvalidBranchName);
         }
-        let path = encode_branch_path(base);
+        let path = encode_component(base);
         let branch = format!("/repos/{repo}/branches/{path}");
         let mut required = Vec::new();
         let protection = self

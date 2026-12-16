@@ -1399,6 +1399,8 @@ mod tests {
         merged: AtomicBool,
     }
 
+    const OBSERVER_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
     async fn spawn_observer_gh() -> (String, Arc<ObserverGhState>, tokio::task::JoinHandle<()>) {
         let state = Arc::new(ObserverGhState {
             merged: AtomicBool::new(false),
@@ -1416,7 +1418,7 @@ mod tests {
                         "mergeable": true,
                         "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
-                        "head": { "sha": "sha_abc" },
+                        "head": { "sha": OBSERVER_SHA },
                         "auto_merge": null
                     }))
                 }),
@@ -1427,7 +1429,7 @@ mod tests {
                 get(|| async {
                     Json(json!({
                         "total_count":1,"check_runs": [
-                            { "id": 101, "head_sha":"sha_abc", "name": "ci/test", "status": "completed", "conclusion": "failure", "html_url": null }
+                            { "id": 101, "head_sha":OBSERVER_SHA, "name": "ci/test", "status": "completed", "conclusion": "failure", "html_url": null }
                         ]
                     }))
                 }),
@@ -1453,15 +1455,15 @@ mod tests {
                             "id": 301,
                             "user": { "login": "polyclave-reviewer" },
                             "state": "APPROVED",
-                            "commit_id": "sha_abc",
-                            "body": "[agent-reviewer · claude/claude-sonnet-4-6 · sha_abc]\nLGTM",
+                            "commit_id": OBSERVER_SHA,
+                            "body": format!("[agent-reviewer · claude/claude-sonnet-4-6 · {OBSERVER_SHA}]\nLGTM"),
                             "submitted_at": "2026-11-27T00:00:00Z"
                         },
                         {
                             "id": 302,
                             "user": { "login": "bob" },
                             "state": "CHANGES_REQUESTED",
-                            "commit_id": "sha_abc",
+                            "commit_id": OBSERVER_SHA,
                             "body": "Fix edge case",
                             "submitted_at": "2026-11-27T00:01:00Z"
                         }
@@ -1480,6 +1482,10 @@ mod tests {
 
     /// The ledger a gate needs: one Hub session, one Run, one open PR gate.
     fn create_gate(store: &Store) -> String {
+        create_gate_with_head(store, "sha_abc")
+    }
+
+    fn create_gate_with_head(store: &Store, head: &str) -> String {
         store
             .write(|db| {
                 db.execute_batch(
@@ -1503,7 +1509,7 @@ mod tests {
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
                 base_sha: "base".into(),
-                head_sha: "sha_abc".into(),
+                head_sha: head.into(),
                 touched_paths: vec!["src/**".into()],
             })
             .unwrap();
@@ -1789,7 +1795,7 @@ mod tests {
     async fn a_large_review_id_does_not_hide_later_comments_with_smaller_ids() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger")).unwrap();
-        create_gate(&store);
+        create_gate_with_head(&store, OBSERVER_SHA);
 
         // GitHub numbers reviews and issue comments independently: the review
         // id here is far above the comment ids.
@@ -1806,7 +1812,7 @@ mod tests {
                         "number": 42, "node_id": "PR_node_42", "state": "open", "merged": false,
                         "mergeable": true, "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
-                        "head": { "sha": "sha_abc" }, "auto_merge": null
+                        "head": { "sha": OBSERVER_SHA }, "auto_merge": null
                     }))
                 }),
             )
@@ -1830,7 +1836,7 @@ mod tests {
                 get(|| async {
                     Json(json!([{
                         "id": 900, "user": { "login": "bob" }, "state": "APPROVED",
-                        "commit_id": "sha_abc", "body": "ok", "submitted_at": "t"
+                        "commit_id": OBSERVER_SHA, "body": "ok", "submitted_at": "t"
                     }]))
                 }),
             );
@@ -1874,7 +1880,7 @@ mod tests {
     async fn external_comments_are_host_input_never_user_input() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger")).unwrap();
-        create_gate(&store);
+        create_gate_with_head(&store, OBSERVER_SHA);
         let (base_url, _state, server) = spawn_observer_gh().await;
         let observer = observer_for(&store, &base_url);
         let events = observer.poll_once().await.unwrap();
@@ -1901,7 +1907,7 @@ mod tests {
     async fn a_bot_comment_never_wakes_the_hub() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ledger")).unwrap();
-        create_gate(&store);
+        create_gate_with_head(&store, OBSERVER_SHA);
         let router = Router::new()
             .route(
                 "/repos/{owner}/{repo}/pulls/{num}",
@@ -1910,7 +1916,7 @@ mod tests {
                         "number": 42, "node_id": "PR_node_42", "state": "open", "merged": false,
                         "mergeable": true, "mergeable_state": "clean",
                         "html_url": "https://github.com/org/repo/pull/42",
-                        "head": { "sha": "sha_abc" }, "auto_merge": null
+                        "head": { "sha": OBSERVER_SHA }, "auto_merge": null
                     }))
                 }),
             )
@@ -1980,7 +1986,7 @@ mod tests {
                 repo_slug: "org/repo".into(),
                 branch: "feat/x".into(),
                 base_sha: "base".into(),
-                head_sha: "sha_abc".into(),
+                head_sha: OBSERVER_SHA.into(),
                 touched_paths: vec!["src/**".into()],
             })
             .unwrap();
