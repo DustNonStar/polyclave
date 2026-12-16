@@ -1,13 +1,13 @@
 use crate::{
     mirror::{validate_oid, AttemptGit, MirrorManager},
-    scope::{parse_touched_paths, touched_paths_args, validate_touched_paths},
+    scope::{is_literal_path, parse_touched_paths, touched_paths_args, validate_touched_paths},
     GitError,
 };
 use polyclave_os::{cancellable_output, canonical_real_path, create_private_dir};
 use std::{
     ffi::{OsStr, OsString},
     io,
-    path::{Component, Path, PathBuf},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -47,7 +47,9 @@ impl MirrorManager {
         }) {
             return Err(GitError::Invalid("Run-Id is assigned by the host"));
         }
-        if paths.is_some_and(|paths| paths.iter().any(|path| !is_literal_path(path))) {
+        if paths.is_some_and(|paths| {
+            paths.is_empty() || paths.iter().any(|path| !is_literal_path(path))
+        }) {
             return Err(GitError::Invalid("Expected literal Attempt-relative paths"));
         }
 
@@ -233,9 +235,7 @@ impl MirrorManager {
             let range = format!("{}..{sha}", attempt.run.base);
             let changed_paths =
                 parse_touched_paths(broker.git(admin, touched_paths_args(&range))?)?;
-            if changed_paths.iter().any(|path| !is_literal_path(path))
-                || !validate_touched_paths(&changed_paths, allowed_paths).allowed
-            {
+            if !validate_touched_paths(&changed_paths, allowed_paths).allowed {
                 return Err(GitError::Invalid(
                     "Changes are outside the Ticket path scope",
                 ));
@@ -257,13 +257,4 @@ impl MirrorManager {
             Ok(sha)
         })
     }
-}
-
-fn is_literal_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\\', '\0', ':'])
-        && path.split('/').all(|part| !part.is_empty() && !matches!(part, "." | ".."))
-        && Path::new(path).components().all(|component| {
-            matches!(component, Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))
-        })
 }
