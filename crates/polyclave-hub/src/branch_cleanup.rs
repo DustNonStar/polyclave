@@ -57,6 +57,42 @@ pub struct BranchCleanupReport {
     pub unconfirmed_reason: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mirror_bases_pruned: bool,
+    /// Stable Run IDs; the exact retained refs and tips are in kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_confirmation: Vec<String>,
+}
+
+impl BranchCleanupReport {
+    // Kept, non-active outcomes need a human decision, not another age-based
+    // sweep. Use exact owned references, never text from a diagnostic message.
+    fn flag_unproven_results(&mut self, store: &Store, repo: &Path) {
+        let mut seen = HashSet::new();
+        for item in &self.kept {
+            let Some(id) = item.run_id.as_deref() else {
+                continue;
+            };
+            if !(exact_polyclave_run_id(&item.ref_name) == Some(id)
+                || exact_mirror_attempt_ref(&item.ref_name, id)
+                || exact_mirror_base_ref(&item.ref_name, id))
+                || !seen.insert(id)
+            {
+                continue;
+            }
+            if store
+                .run_cleanup_info(id)
+                .ok()
+                .flatten()
+                .is_some_and(|run| {
+                    owns_repository(&run, repo)
+                        && !matches!(run.status, RunStatus::Pending | RunStatus::Running)
+                })
+            {
+                self.pending_confirmation.push(id.to_owned());
+            }
+        }
+        self.pending_confirmation.sort_unstable();
+        self.pending_confirmation.dedup();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +259,14 @@ fn safe_delete_ref(
     }
     if !is_valid_oid(old_sha) {
         return Err(format!("invalid expected sha for {ref_name}: {old_sha}"));
+    }
+    if checked_out_branches(git, dir)?.contains(ref_name)
+        || run_git(git, dir, &["symbolic-ref", "-q", ref_name])?
+            .status
+            .code()
+            != Some(1)
+    {
+        return Err(format!("ref {ref_name} is in use or symbolic"));
     }
     let fmt = run_git(git, dir, &["check-ref-format", ref_name])?;
     if !fmt.status.success() {
@@ -541,7 +585,7 @@ fn delete_matching_mirror_refs(
                 run_id: Some(run_id.into()),
                 ref_name,
                 tip_sha: Some(tip_sha),
-                reason: "kept: agent ref changed after verification".into(),
+                reason: "kept: ref changed after verification or baseline mismatch".into(),
             });
             continue;
         }
@@ -598,14 +642,15 @@ fn mirror_ref_rules(run_id: &str) -> [MirrorRefRule<'static>; 2] {
 }
 
 fn delete_mirror_refs(
-    git: &Path,
-    mirror: &Path,
-    run_id: &str,
-    reason: &str,
+    ctx: &CleanupContext<'_>,
+    run: &RunCleanupInfo,
     report: &mut BranchCleanupReport,
     verified_tips: &BTreeMap<String, String>,
-    project_deleted: bool,
 ) {
+    let git = ctx.git;
+    let run_id = &run.id;
+    let mirror = Path::new(&run.mirror_remote);
+    let reason = ctx.reason;
     if !is_valid_run_id(run_id) || mirror.as_os_str().is_empty() || !mirror.is_dir() {
         return;
     }
@@ -622,37 +667,114 @@ fn delete_mirror_refs(
             return;
         }
     };
-    for (index, rule) in mirror_ref_rules(run_id).iter().enumerate() {
-        if index == 1 && !project_deleted {
-            let prefix = format!("refs/heads/agent/{run_id}/");
-            match list_refs_with_tips(git, &mirror, &prefix) {
-                Ok(refs)
-                    if !refs
-                        .keys()
-                        .any(|name| exact_mirror_attempt_ref(name, run_id)) => {}
-                _ => {
-                    keep_matching_mirror_refs(
-                        git,
-                        &mirror,
-                        run_id,
-                        rule,
-                        "kept: agent refs remain",
-                        report,
-                    );
-                    continue;
-                }
-            }
+    delete_matching_mirror_refs(
+        git,
+        &mirror,
+        &mirror_checked_out,
+        run_id,
+        &mirror_ref_rules(run_id)[0],
+        reason,
+        report,
+        Some(verified_tips),
+    );
+    release_base(ctx, run, None, reason, report);
+}
+
+/// A result branch having landed does not mean the immutable retry base is
+/// unreferenced. Recheck the current ledger, occupancy and *all* Attempt refs
+/// on the actual mirror after deleting eligible tips, including for backfills.
+fn check_base_release(
+    store: &Store,
+    git: &Path,
+    repo: &Path,
+    mirror: &Path,
+    run: &RunCleanupInfo,
+    tip: &str,
+) -> Result<(), String> {
+    if tip != run.base_sha
+        || Path::new(&run.mirror_remote) != mirror
+        || !owns_repository(run, repo)
+        || store.run_cleanup_info(&run.id).ok().flatten().as_ref() != Some(run)
+    {
+        return Err("baseline or ownership changed".into());
+    }
+    if recovery_dependency(store, run) {
+        return Err("recovery depends on this baseline".into());
+    }
+    let project = format!("refs/heads/polyclave/{}", run.id);
+    let base = format!("refs/bases/{}", run.id);
+    let prefix = format!("refs/heads/agent/{}/", run.id);
+    let mirror_checked = checked_out_branches(git, mirror)?;
+    if !list_refs_with_tips(git, repo, &project)?.is_empty()
+        || checked_out_branches(git, repo)?.contains(&project)
+        || mirror_checked.contains(&base)
+        || mirror_checked.iter().any(|name| name.starts_with(&prefix))
+        || !list_refs_with_tips(git, mirror, &prefix)?.is_empty()
+    {
+        return Err("kept: project or Attempt refs remain in use".into());
+    }
+    Ok(())
+}
+
+fn recovery_dependency(store: &Store, run: &RunCleanupInfo) -> bool {
+    if !matches!(run.status, RunStatus::Done | RunStatus::Failed) {
+        return true;
+    }
+    store
+        .read(|db| {
+            let clear: bool = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM runs r
+              WHERE r.id=?1 AND r.status IN ('done','failed')
+                AND r.resolution IS NOT 'allow_retry'
+                AND (r.observed_sha IS NULL OR r.observed_sha=r.result_sha)
+                AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.run_id=r.id
+                  AND a.status IN ('running','prepared','interrupted','cancelled'))
+                AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.run_id=r.id
+                  AND (t.status='running' OR t.writer_check='possible')))",
+                [&run.id],
+                |r| r.get(0),
+            )?;
+            Ok(!clear)
+        })
+        .unwrap_or(true)
+}
+
+fn keep_status(run: &RunCleanupInfo) -> String {
+    match run.status {
+        RunStatus::Interrupted => "unmerged (interrupted)".to_owned(),
+        RunStatus::Done | RunStatus::Failed => "kept for recovery pending confirmation".to_owned(),
+        other => format!("run status is {}", status_slug(other)),
+    }
+}
+
+fn release_base(
+    ctx: &CleanupContext<'_>,
+    run: &RunCleanupInfo,
+    target: Option<&Landing>,
+    reason: &str,
+    report: &mut BranchCleanupReport,
+) {
+    let mirror = Path::new(&run.mirror_remote);
+    let rule = &mirror_ref_rules(&run.id)[1];
+    let checked = checked_out_branches(ctx.git, mirror);
+    let proof = check_base_release(ctx.store, ctx.git, ctx.repo_cwd, mirror, run, &run.base_sha)
+        .and_then(|()| target.map_or(Ok(()), |t| t.check(ctx.git, ctx.repo_cwd)))
+        .and(checked);
+    match proof {
+        Ok(checked) => {
+            let expected = BTreeMap::from([(rule.prefix.clone(), run.base_sha.clone())]);
+            delete_matching_mirror_refs(
+                ctx.git,
+                mirror,
+                &checked,
+                &run.id,
+                rule,
+                reason,
+                report,
+                Some(&expected),
+            );
         }
-        delete_matching_mirror_refs(
-            git,
-            &mirror,
-            &mirror_checked_out,
-            run_id,
-            rule,
-            reason,
-            report,
-            (index == 0).then_some(verified_tips),
-        );
+        Err(detail) => keep_matching_mirror_refs(ctx.git, mirror, &run.id, rule, &detail, report),
     }
 }
 
@@ -687,13 +809,14 @@ fn local_mirror_preflight(
 }
 
 fn cleanup_local_mirror_refs(
-    git: &Path,
-    repo: &Path,
+    ctx: &CleanupContext<'_>,
     mirror: &Path,
     run: &RunCleanupInfo,
     target: &Landing,
     report: &mut BranchCleanupReport,
 ) {
+    let git = ctx.git;
+    let repo = ctx.repo_cwd;
     if !mirror.is_dir() {
         return;
     }
@@ -774,25 +897,7 @@ fn cleanup_local_mirror_refs(
             reason,
         });
     }
-    if let Ok(remaining) = list_refs_with_tips(git, mirror, &prefix) {
-        if target.check(git, repo).is_ok()
-            && !remaining
-                .keys()
-                .any(|name| exact_mirror_attempt_ref(name, &run.id))
-        {
-            let reason = target.reason(run);
-            delete_matching_mirror_refs(
-                git,
-                mirror,
-                &checked,
-                &run.id,
-                &mirror_ref_rules(&run.id)[1],
-                &reason,
-                report,
-                None,
-            );
-        }
-    }
+    release_base(ctx, run, Some(target), &target.reason(run), report);
 }
 
 fn keep_matching_mirror_refs(
@@ -1003,6 +1108,7 @@ fn cleanup_after_merge_observation(
         format!("merged in gate {}", gate.id)
     };
     let ctx = CleanupContext {
+        store,
         git: &git,
         repo_cwd: &repo_cwd,
         reason: &reason,
@@ -1066,6 +1172,7 @@ fn cleanup_after_merge_observation(
         }
     }
 
+    report.flag_unproven_results(store, &repo_cwd);
     record_merge_report(store, &gate.id, &repo_str, &report);
     report
 }
@@ -1081,6 +1188,7 @@ fn record_merge_report(store: &Store, gate_id: &str, repo_str: &str, report: &Br
 
 #[derive(Clone, Copy)]
 struct CleanupContext<'a> {
+    store: &'a Store,
     git: &'a Path,
     repo_cwd: &'a Path,
     reason: &'a str,
@@ -1147,12 +1255,9 @@ fn cleanup_single_merged_run(
         keep_single_run(ctx, run, &reason, report);
         return;
     }
-    if matches!(
-        run.status,
-        RunStatus::Pending | RunStatus::Running | RunStatus::NeedsReview
-    ) {
+    if recovery_dependency(ctx.store, run) {
         let poly_ref = format!("refs/heads/polyclave/{}", run.id);
-        let keep_reason = format!("run status is {}", status_slug(run.status));
+        let keep_reason = keep_status(run);
         if let Some(tip) = ctx.project_polyclave_refs.get(&poly_ref) {
             report.kept.push(KeptRefEntry {
                 repo_kind: "project".to_owned(),
@@ -1206,7 +1311,6 @@ fn cleanup_single_merged_run(
         }
     }
     let poly_ref = format!("refs/heads/polyclave/{}", run.id);
-    let mut project_deleted = false;
     let mut keep_mirror_reason: Option<&'static str> =
         if ctx.project_checked_out.contains(&poly_ref) {
             Some("checked out in a worktree")
@@ -1236,7 +1340,6 @@ fn cleanup_single_merged_run(
                     ctx.project_checked_out,
                 ) {
                     Ok(()) => {
-                        project_deleted = true;
                         report.deleted.push(DeletedRefEntry {
                             repo_kind: "project".to_owned(),
                             run_id: Some(run.id.clone()),
@@ -1277,15 +1380,7 @@ fn cleanup_single_merged_run(
     if let Some(keep_reason) = keep_mirror_reason {
         keep_mirror_refs(ctx.git, mirror, &run.id, keep_reason, report);
     } else {
-        delete_mirror_refs(
-            ctx.git,
-            mirror,
-            &run.id,
-            ctx.reason,
-            report,
-            &verified_tips,
-            project_deleted,
-        );
+        delete_mirror_refs(ctx, run, report, &verified_tips);
     }
 }
 
@@ -1306,11 +1401,8 @@ fn cleanup_ticket_run_after_job_merge(
         reason: &merged_reason,
         ..*ctx
     };
-    if matches!(
-        run.status,
-        RunStatus::Pending | RunStatus::Running | RunStatus::NeedsReview
-    ) {
-        let keep_reason = format!("run status is {}", status_slug(run.status));
+    if recovery_dependency(ctx.store, run) {
+        let keep_reason = keep_status(run);
         if let Some(tip) = ctx.project_polyclave_refs.get(&poly_ref) {
             report.kept.push(KeptRefEntry {
                 repo_kind: "project".to_owned(),
@@ -1401,7 +1493,7 @@ fn cleanup_ticket_run_after_job_merge(
             report,
         );
     } else {
-        cleanup_local_mirror_refs(ctx.git, ctx.repo_cwd, mirror, run, target, report);
+        cleanup_local_mirror_refs(ctx, mirror, run, target, report);
     }
 }
 
@@ -1443,7 +1535,7 @@ fn delete_project_and_mirror(
                 old_sha: tip_sha.to_owned(),
                 reason: ctx.reason.to_owned(),
             });
-            cleanup_local_mirror_refs(ctx.git, ctx.repo_cwd, mirror, run, target, report);
+            cleanup_local_mirror_refs(ctx, mirror, run, target, report);
         }
         Err(detail) => {
             report.errors.push(CleanupErrorEntry {
@@ -1575,9 +1667,11 @@ pub fn run_one_time_cleanup_for_project(
             Some(&existing),
             &mut backfill,
         );
+        backfill.flag_unproven_results(store, &repo_real);
         existing.deleted.extend(backfill.deleted.iter().cloned());
         existing.kept.extend(backfill.kept.iter().cloned());
         existing.errors.extend(backfill.errors.iter().cloned());
+        existing.flag_unproven_results(store, &repo_real);
         existing.mirror_bases_pruned = true;
         log_report(&format!("one-time refs/bases {repo_str}"), &backfill);
         if !backfill.errors.is_empty() && backfill.deleted.is_empty() {
@@ -1602,6 +1696,7 @@ pub fn run_one_time_cleanup_for_project(
     }
 
     let ctx = CleanupContext {
+        store,
         git: &git,
         repo_cwd: &repo_real,
         reason: "",
@@ -1652,11 +1747,8 @@ pub fn run_one_time_cleanup_for_project(
             );
             continue;
         }
-        if matches!(
-            run.status,
-            RunStatus::Pending | RunStatus::Running | RunStatus::NeedsReview
-        ) {
-            let reason = format!("run status is {}", status_slug(run.status));
+        if recovery_dependency(store, &run) {
+            let reason = keep_status(&run);
             report.kept.push(KeptRefEntry {
                 repo_kind: "project".to_owned(),
                 run_id: Some(run_id.to_owned()),
@@ -1682,17 +1774,14 @@ pub fn run_one_time_cleanup_for_project(
 
     for run in runs_map.values() {
         let poly_ref = format!("refs/heads/polyclave/{}", run.id);
-        if !polyclave_refs.contains_key(&poly_ref)
-            && !checked_out.contains(&poly_ref)
-            && matches!(
-                run.status,
-                RunStatus::Done | RunStatus::Failed | RunStatus::Interrupted
-            )
-        {
+        if !polyclave_refs.contains_key(&poly_ref) && !checked_out.contains(&poly_ref) {
+            if recovery_dependency(store, run) {
+                keep_single_run(&ctx, run, &keep_status(run), &mut report);
+                continue;
+            }
             if let Some(target) = Landing::for_startup(store, &git, &repo_real, run) {
                 cleanup_local_mirror_refs(
-                    &git,
-                    &repo_real,
+                    &ctx,
                     Path::new(&run.mirror_remote),
                     run,
                     &target,
@@ -1715,6 +1804,7 @@ pub fn run_one_time_cleanup_for_project(
         &mut report,
     );
 
+    report.flag_unproven_results(store, &repo_real);
     log_report(&format!("one-time {repo_str}"), &report);
     if !report.errors.is_empty() && report.deleted.is_empty() {
         return Some(report);
@@ -1844,16 +1934,13 @@ fn prune_absent_run_mirror_bases(
                 });
                 continue;
             }
-            if matches!(
-                run.status,
-                RunStatus::Pending | RunStatus::Running | RunStatus::NeedsReview
-            ) {
+            if recovery_dependency(store, run) {
                 report.kept.push(KeptRefEntry {
                     repo_kind: "mirror".to_owned(),
                     run_id: Some(run_id.to_owned()),
                     ref_name: base_ref,
                     tip_sha: Some(tip_sha),
-                    reason: format!("run status is {}", status_slug(run.status)),
+                    reason: keep_status(run),
                 });
                 continue;
             }
@@ -1896,6 +1983,7 @@ fn prune_absent_run_mirror_bases(
                     }
                 }
                 local_mirror_preflight(git, repo_real, &mirror, run, &target)?;
+                check_base_release(store, git, repo_real, &mirror, run, &tip_sha)?;
                 target.check(git, repo_real)
             })();
             if let Err(reason) = proof {
@@ -3308,7 +3396,7 @@ mod tests {
         let report = &ran[0].1;
 
         // Deleted branches and their mirror refs:
-        for id in [r_fail_merged, r_int_merged, r_cherry, r_ff] {
+        for id in [r_fail_merged, r_cherry, r_ff] {
             assert!(
                 !ref_exists(&repo, &format!("refs/heads/polyclave/{id}")),
                 "expected deleted: {id}"
@@ -3322,6 +3410,7 @@ mod tests {
         for id in [
             r_fail,
             r_int,
+            r_int_merged,
             r_unmerged,
             r_wt,
             r_running,
@@ -3351,8 +3440,16 @@ mod tests {
             .kept
             .iter()
             .any(|k| k.run_id.as_deref() == Some(r_int) && k.reason == "unmerged (interrupted)"));
+        assert!(report.pending_confirmation.contains(&r_unmerged.to_owned()));
+        for id in [r_running, r_pending, r_cherry, "unknown99"] {
+            assert!(!report.pending_confirmation.contains(&id.to_owned()));
+        }
         assert!(ref_exists(&mirror, &format!("refs/bases/{r_int}")));
-        assert!(!ref_exists(&mirror, &format!("refs/bases/{r_int_merged}")));
+        assert!(ref_exists(&mirror, &format!("refs/bases/{r_int_merged}")));
+        assert!(report
+            .kept
+            .iter()
+            .any(|k| k.ref_name == format!("refs/bases/{r_int_merged}")));
         assert!(report
             .kept
             .iter()
@@ -4724,5 +4821,161 @@ mod tests {
         assert!(ref_exists(&other, "refs/heads/polyclave/same"));
         assert!(ref_exists(&mirror, "refs/heads/agent/same/a1"));
         assert!(ref_exists(&mirror, "refs/bases/same"));
+    }
+    #[test]
+    fn maintenance_preserves_retry_across_restart_and_batch_removal() {
+        use polyclave_core::{
+            mirror::MirrorManager,
+            runs::{Resolution, RunManager},
+        };
+        use polyclave_proto::TurnMode;
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, _, base) = init_scratch_repo(&root, "retry");
+        let store = Store::open(root.join("ledger")).unwrap();
+        let manager = Arc::new(MirrorManager::new(&root).unwrap());
+        let id = "rdeadbeef";
+        let run = manager.admit(&repo, id, "main").unwrap();
+        seed_run(
+            &store,
+            "retry",
+            id,
+            &repo,
+            &run.mirror,
+            &base,
+            None,
+            "pending",
+        );
+        let runs = RunManager::new(store.clone(), manager);
+        let first = runs.begin(id, TurnMode::Start).unwrap();
+        std::fs::write(first.workspace.cwd.join("result"), b"only copy").unwrap();
+        store
+            .write(move |db| {
+                db.execute("UPDATE runs SET status='needs_review' WHERE id=?1", [id])?;
+                db.execute(
+                    "UPDATE attempts SET status='cancelled' WHERE run_id=?1",
+                    [id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        runs.resolve(id, Resolution::AllowRetry, "retain old generation")
+            .unwrap();
+        // An unrelated, proven delivery can go away in the same pass.
+        let delivered = "r12345678";
+        git(&repo, &["branch", &format!("polyclave/{delivered}"), &base]);
+        git(
+            &run.mirror,
+            &["update-ref", &format!("refs/bases/{delivered}"), &base],
+        );
+        seed_run(
+            &store,
+            "delivered",
+            delivered,
+            &repo,
+            &run.mirror,
+            &base,
+            Some(&base),
+            "done",
+        );
+        drop(runs);
+        drop(store);
+        let store = Store::open(root.join("ledger")).unwrap();
+        let reports = run_one_time_cleanup_all_projects(&store);
+        assert!(!ref_exists(
+            &repo,
+            &format!("refs/heads/polyclave/{delivered}")
+        ));
+        assert!(!ref_exists(&run.mirror, &format!("refs/bases/{delivered}")));
+        assert!(ref_exists(&run.mirror, &run.base_ref()), "{reports:?}");
+        let runs = RunManager::new(store, Arc::new(MirrorManager::new(&root).unwrap()));
+        let retry = runs.begin(id, TurnMode::Retry).unwrap();
+        assert_eq!(retry.attempt.attempt_no, 2);
+        assert_eq!(git(&retry.workspace.cwd, &["rev-parse", "HEAD"]), base);
+        assert_eq!(
+            std::fs::read(first.workspace.cwd.join("result")).unwrap(),
+            b"only copy"
+        );
+    }
+
+    #[test]
+    fn maintenance_never_drops_a_base_while_a_checked_out_mirror_attempt_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, mirror, base) = init_scratch_repo(&root, "busy");
+        let id = "r12345678";
+        let head = make_commit_on(
+            &root, &repo, &mirror, &base, "file", "ok", "change", id, 1, true,
+        );
+        git(&mirror, &["update-ref", &format!("refs/bases/{id}"), &base]);
+        git(
+            &mirror,
+            &[
+                "worktree",
+                "add",
+                root.join("busy-attempt").to_str().unwrap(),
+                &format!("agent/{id}/a1"),
+            ],
+        );
+        let store = Store::open(root.join("ledger")).unwrap();
+        seed_run(&store, "t", id, &repo, &mirror, &base, Some(&head), "done");
+        let gate = store
+            .create_pr_gate_with_policy(
+                polyclave_store::NewPrGate {
+                    run_id: id.into(),
+                    repo_slug: "org/repo".into(),
+                    branch: format!("polyclave/{id}"),
+                    base_sha: base,
+                    head_sha: head,
+                    touched_paths: vec![],
+                },
+                Some("daily_heterogeneous".into()),
+                Some(ScmPolicy::SingleAccount),
+                None,
+            )
+            .unwrap();
+        store
+            .record_pr_opened(&gate.id, 7, "https://example.invalid/pr/7")
+            .unwrap();
+        let merged = store
+            .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
+            .unwrap();
+        let report = cleanup_after_confirmed_merge(&store, &merged);
+        assert!(!ref_exists(&repo, &format!("refs/heads/polyclave/{id}")));
+        assert!(ref_exists(&mirror, &format!("refs/heads/agent/{id}/a1")));
+        assert!(
+            ref_exists(&mirror, &format!("refs/bases/{id}")),
+            "{report:?}"
+        );
+        assert!(report
+            .kept
+            .iter()
+            .any(|r| r.ref_name == format!("refs/bases/{id}")));
+    }
+
+    #[test]
+    fn maintenance_rejects_replaced_baseline_and_retains_unsettled_ledger_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical_real_path(dir.path()).unwrap();
+        let (repo, mirror, base) = init_scratch_repo(&root, "changed");
+        let store = Store::open(root.join("ledger")).unwrap();
+        let tip = make_commit_on(
+            &root, &repo, &mirror, &base, "file", "unique", "change", "another", 1, false,
+        );
+        git(&mirror, &["update-ref", "refs/bases/replaced", &tip]);
+        git(&mirror, &["update-ref", "refs/bases/active", &base]);
+        seed_run(
+            &store, "t", "replaced", &repo, &mirror, &base, None, "failed",
+        );
+        seed_run(&store, "t", "active", &repo, &mirror, &base, None, "failed");
+        store.write(|db|{
+            db.execute("INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at) VALUES('active',1,'agent/active/a1','isolated','prepared','now')",[])?;
+            Ok(())
+        }).unwrap();
+        let reports = run_one_time_cleanup_all_projects(&store);
+        for name in ["refs/bases/replaced", "refs/bases/active"] {
+            assert!(ref_exists(&mirror, name), "{reports:?}");
+            assert!(reports[0].1.kept.iter().any(|r| r.ref_name == name));
+        }
     }
 }
