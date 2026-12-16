@@ -3,7 +3,8 @@
 use crate::{
     publish_origin::{resolve_publish_target, PublishTarget},
     scm::{
-        BoxFuture, OpenPrRequest, PrState, ReviewEvent, ScmClient, ScmError, SecretToken,
+        publication, BoxFuture, OpenPrRequest, PrState, ReviewEvent, ScmClient, ScmError,
+        SecretToken,
         SubmitReviewRequest,
     },
     Error, Result,
@@ -3284,6 +3285,30 @@ pub async fn execute_admitted_pr_gate(
     }
 }
 
+/// Bind draft metadata to the stored candidate, not caller-supplied prose.
+/// The local head can legitimately advance after an R1-verified revision.
+fn check_publication_source(
+    store: &Store,
+    gate_id: &str,
+    req: &RunPrGateRequest,
+    head: &str,
+    pr: Option<u64>,
+) -> Result<()> {
+    let gate = store.pr_gate(gate_id).map_err(map_store_err)?;
+    if gate.kind != PrGateKind::PerRun
+        || gate.run_id != req.run_id
+        || gate.repo_slug != req.repo_slug
+        || gate.branch != req.branch
+        || gate.base_sha != req.base_sha
+        || gate.head_sha != head
+        || gate.scm_policy != Some(req.scm_policy)
+        || gate.pr_number.map(u64::from) != pr
+    {
+        return Err(Error::Policy);
+    }
+    Ok(())
+}
+
 async fn execute_per_run_pr_gate(
     deps: &PrGateDeps,
     mut gate: PrGateDto,
@@ -3518,6 +3543,19 @@ async fn execute_per_run_pr_gate(
     // overwrite: nothing was pushed, and a human decides rather than the gate
     // forcing the branch.
     let pr_number = if let Some(target) = target.as_ref() {
+        check_publication_source(&deps.store, &gate.id, &req, &current_head, None)?;
+        let Some(body) =
+            publication::draft(&req.pr_title, &req.pr_body, &req.base_sha, &current_head)
+        else {
+            return escalate(
+                deps,
+                &gate.id,
+                req.hub_session_id.as_deref(),
+                "publication_refused",
+                "PR draft withheld: check source, length and private content; nothing was pushed",
+            );
+        };
+
         match deps
         .pusher
         .push_verified_sha(target, &req.mirror_path, &current_head, &req.branch, None)
@@ -3549,6 +3587,9 @@ async fn execute_per_run_pr_gate(
         Err(err) => return Err(err),
     }
 
+        // The push awaited a separate external operation. Do not open a PR
+        // with the old draft if the stored candidate changed meanwhile.
+        check_publication_source(&deps.store, &gate.id, &req, &current_head, None)?;
         let pr = deps
             .scm
             .open_or_find_pr(OpenPrRequest {
@@ -3556,7 +3597,7 @@ async fn execute_per_run_pr_gate(
                 head_branch: req.branch.clone(),
                 base_branch: req.base_branch.clone(),
                 title: req.pr_title.clone(),
-                body: req.pr_body.clone(),
+                body,
             })
             .await
             .map_err(map_scm_err)?;
@@ -3776,6 +3817,15 @@ async fn execute_per_run_pr_gate(
                     Err((_, error)) => return Err(error),
                 };
 
+                if !local && !publication::valid_report(&outcome.comments) {
+                    return escalate(
+                        deps,
+                        &gate.id,
+                        req.hub_session_id.as_deref(),
+                        "publication_refused",
+                        "review withheld: check source, length and private content",
+                    );
+                }
                 if round == 0 && rounds == 2 {
                     first_round.push(outcome);
                     continue;
@@ -3806,41 +3856,43 @@ async fn execute_per_run_pr_gate(
                     }
                 };
                 let submitted = if !local {
-                    Some(
-                        deps.scm
-                            .submit_review(SubmitReviewRequest {
-                                scm_policy: req.scm_policy,
-                                repo_slug: req.repo_slug.clone(),
-                                pr_number,
-                                reviewed_sha: current_head.clone(),
-                                vendor: vendor_slug(spec.vendor).to_owned(),
-                                model: spec.model.clone(),
-                                event,
-                                body: if matches!(
-                                    req.scm_policy,
-                                    ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
-                                ) {
-                                    format!(
-                                        "Polyclave review verdict: {}\n{}\n\n{}",
-                                        if outcome.verdict == ReviewVerdict::Approve {
-                                            "approve"
-                                        } else {
-                                            "revise"
-                                        },
-                                        crate::scm::format_agent_reviewer_marker(
-                                            vendor_slug(spec.vendor),
-                                            &spec.model,
-                                            &current_head
-                                        ),
-                                        outcome.comments
-                                    )
-                                } else {
-                                    outcome.comments.clone()
-                                },
-                            })
-                            .await
-                            .map_err(map_scm_err)?,
-                    )
+                    check_publication_source(
+                        &deps.store,
+                        &gate.id,
+                        &req,
+                        &current_head,
+                        Some(pr_number),
+                    )?;
+                    let mut review = SubmitReviewRequest {
+                        scm_policy: req.scm_policy,
+                        repo_slug: req.repo_slug.clone(),
+                        pr_number,
+                        reviewed_sha: current_head.clone(),
+                        vendor: vendor_slug(spec.vendor).to_owned(),
+                        model: spec.model.clone(),
+                        event,
+                        body: if event == ReviewEvent::Comment {
+                            let verdict = if outcome.verdict == ReviewVerdict::Approve {
+                                "approve"
+                            } else {
+                                "revise"
+                            };
+                            format!("Polyclave review verdict: {verdict}\n{}", outcome.comments)
+                        } else {
+                            outcome.comments.clone()
+                        },
+                    };
+                    let Some(body) = publication::review_body(&review) else {
+                        return escalate(
+                            deps,
+                            &gate.id,
+                            req.hub_session_id.as_deref(),
+                            "publication_refused",
+                            "review withheld: check source, length and private content",
+                        );
+                    };
+                    review.body = body;
+                    Some(deps.scm.submit_review(review).await.map_err(map_scm_err)?)
                 } else {
                     None
                 };

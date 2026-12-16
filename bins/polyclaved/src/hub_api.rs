@@ -1856,18 +1856,21 @@ impl Hub {
             })
             .collect()
     }
-    pub(crate) fn resolve_default_reviewers(&self, repo_cwd: &str) -> Vec<ReviewerSpec> {
+    pub(crate) fn resolve_default_reviewers(
+        &self,
+        repo_cwd: &str,
+    ) -> Result<Vec<ReviewerSpec>, PrGatePrepError> {
         if let Some(injected) = self.stage2.default_reviewers.lock().unwrap().clone() {
-            return injected;
+            return Ok(injected);
         }
         let repo = repo_cwd.to_owned();
         let rows = self
             .store
             .read(move |db| {
                 let mut stmt = db.prepare(
-                    "SELECT s.profile_id, s.provider_model, s.vendor, p.base_url
+                    "SELECT p.id, s.provider_model, s.vendor, p.base_url
                      FROM sessions s
-                     JOIN provider_profiles p ON p.id = s.profile_id
+                     LEFT JOIN provider_profiles p ON p.id = s.profile_id
                      WHERE s.role = 'manager' AND s.repo_cwd = ?1
                      ORDER BY s.created_at, s.id",
                 )?;
@@ -1883,8 +1886,9 @@ impl Hub {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(list)
             })
-            .unwrap_or_default();
-        rows.into_iter()
+            .map_err(|_| PrGatePrepError::Internal)?;
+        Ok(rows
+            .into_iter()
             .map(|(profile_id, model, vendor_col, base_url)| ReviewerSpec {
                 reasoning_effort: None,
                 vendor: infer_vendor(
@@ -1894,7 +1898,14 @@ impl Hub {
                 ),
                 model,
             })
-            .collect()
+            .collect())
+    }
+
+    fn lookup_gate(&self, gate_id: &str) -> HubResult<PrGateDto> {
+        self.store.pr_gate(gate_id).map_err(|err| match err {
+            polyclave_store::Error::NotFound => Error::Policy,
+            _ => Error::Store,
+        })
     }
     /// The mirror diff for a gate's exact `base_sha..head_sha`, bounded so a page
     /// can show it. `truncated` is reported, never hidden.
@@ -1903,7 +1914,7 @@ impl Hub {
         gate_id: &str,
         max_bytes: usize,
     ) -> HubResult<polyclave_proto::PrGateDiffDto> {
-        let gate = self.store.pr_gate(gate_id).map_err(|_| Error::Policy)?;
+        let gate = self.lookup_gate(gate_id)?;
         let mirror: String = self
             .store
             .read({
@@ -1961,10 +1972,7 @@ impl Hub {
         hub_session_id: Option<String>,
         actor: ApprovalActor,
     ) -> HubResult<polyclave_proto::PrGateDto> {
-        let gate = self.store.pr_gate(gate_id).map_err(|err| match err {
-            polyclave_store::Error::NotFound => Error::Policy,
-            _ => Error::Store,
-        })?;
+        let gate = self.lookup_gate(gate_id)?;
         // Authentication is enforced by the route. An optional notification
         // session can narrow this operation, never grant access to another Hub.
         if let Some(session) = hub_session_id.as_deref() {
@@ -2023,7 +2031,7 @@ impl Hub {
         let _guard = polyclave_hub::pr_gate::auto_merge_locks()
             .lock(gate_id)
             .await;
-        let gate = self.store.pr_gate(gate_id).map_err(|_| Error::Store)?;
+        let gate = self.lookup_gate(gate_id)?;
         if gate.head_sha != expected_sha {
             return Err(Error::StaleCandidate);
         }
@@ -2573,7 +2581,10 @@ impl Hub {
         if self.is_closed() {
             return;
         }
-        let gates = self.store.list_pr_gates().unwrap_or_default();
+        let Ok(gates) = self.store.list_pr_gates() else {
+            eprintln!("PR gate recovery deferred: could not read gates");
+            return;
+        };
         let pending = self.store.pending_gate_settlements().unwrap_or_default();
         for gate in gates {
             if pending.contains(&gate.id)
@@ -2609,6 +2620,7 @@ impl Hub {
             }
             let Ok(run) = self.runs.get(&gate.run_id) else {
                 continue;
+
             };
             let key = Self::job_gate_key(
                 &run.repo_cwd,
@@ -2680,10 +2692,10 @@ impl Hub {
         &self,
         gate: &PrGateDto,
     ) -> Result<(RunPrGateRequest, PrGateDeps), PrGatePrepError> {
-        let run = self
-            .runs
-            .get(&gate.run_id)
-            .map_err(|_| PrGatePrepError::NotFound)?;
+        let run = self.runs.get(&gate.run_id).map_err(|err| match err {
+            polyclave_store::Error::NotFound => PrGatePrepError::NotFound,
+            _ => PrGatePrepError::Internal,
+        })?;
         let (mirror_remote, touched_paths) =
             self.gate_mirror_and_paths(&run.id).map_err(|err| {
                 // Recovery must not escalate a recoverable read failure or advance
@@ -2831,14 +2843,12 @@ impl Hub {
     /// a gate (a SQLite date modifier).
     const PR_GATE_OFFER_RECOVERY_WINDOW: &'static str = "-1 day";
     async fn recover_pr_gate_offers(&self) {
-        let ids = self
-            .store
-            .read(|db| {
-                // Only Runs that settled recently and were never offered: a first
-                // start after an upgrade, or turning auto_gate_on_done on later,
-                // must not back-fill notices or gates for old Runs.
-                let mut stmt = db.prepare(
-                    "SELECT r.id FROM runs r
+        let Ok(ids) = self.store.read(|db| {
+            // Only Runs that settled recently and were never offered: a first
+            // start after an upgrade, or turning auto_gate_on_done on later,
+            // must not back-fill notices or gates for old Runs.
+            let mut stmt = db.prepare(
+                "SELECT r.id FROM runs r
                      WHERE r.status='done'
                        AND r.result_sha IS NOT NULL
                        AND r.updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)
@@ -2846,15 +2856,17 @@ impl Hub {
                        AND NOT EXISTS (SELECT 1 FROM hub_input_requests h
                                        WHERE h.session_id=r.hub_session_id
                                          AND h.request_id='pr_gate_offer:'||r.id)",
-                )?;
-                let ids = stmt
-                    .query_map([Self::PR_GATE_OFFER_RECOVERY_WINDOW], |row| {
-                        row.get::<_, String>(0)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(ids)
-            })
-            .unwrap_or_default();
+            )?;
+            let ids = stmt
+                .query_map([Self::PR_GATE_OFFER_RECOVERY_WINDOW], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        }) else {
+            eprintln!("PR gate offers deferred: could not read pending offers");
+            return;
+        };
         for id in ids {
             self.offer_pr_gate_for_done(&id).await;
         }
@@ -2899,12 +2911,11 @@ impl Hub {
             return;
         }
         if run.base_branch.starts_with("lead/")
-            && self
-                .store
-                .active_job_branch_gate(&run.ticket_id, &run.base_branch)
-                .ok()
-                .flatten()
-                .is_some()
+            && !matches!(
+                self.store
+                    .active_job_branch_gate(&run.ticket_id, &run.base_branch),
+                Ok(None)
+            )
         {
             return;
         }
@@ -3594,30 +3605,26 @@ impl Hub {
                     .map_err(|_| PrGatePrepError::Internal)?
                     .into_iter()
                     .find(|p| p.role == AgentRole::Reviewer);
-                Ok(preset
-                    .map(|p| {
-                        vec![ReviewerSpec {
-                            vendor: p.vendor,
-                            model: p
-                                .model
-                                .filter(|m| !m.trim().is_empty())
-                                .unwrap_or_else(|| "default".to_owned()),
-                            reasoning_effort: p.reasoning_effort,
-                        }]
-                    })
-                    .unwrap_or_else(|| {
-                        let reviewers = self.resolve_default_reviewers(&run.repo_cwd);
-                        if reviewers.is_empty() {
-                            let suggestion = suggested_pr_gate_reviewer(run.vendor);
-                            vec![ReviewerSpec {
-                                vendor: suggestion.vendor,
-                                model: suggestion.model,
-                                reasoning_effort: suggestion.reasoning_effort,
-                            }]
-                        } else {
-                            reviewers
-                        }
-                    }))
+                if let Some(p) = preset {
+                    return Ok(vec![ReviewerSpec {
+                        vendor: p.vendor,
+                        model: p
+                            .model
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or_else(|| "default".to_owned()),
+                        reasoning_effort: p.reasoning_effort,
+                    }]);
+                }
+                let mut reviewers = self.resolve_default_reviewers(&run.repo_cwd)?;
+                if reviewers.is_empty() {
+                    let suggestion = suggested_pr_gate_reviewer(run.vendor);
+                    reviewers.push(ReviewerSpec {
+                        vendor: suggestion.vendor,
+                        model: suggestion.model,
+                        reasoning_effort: suggestion.reasoning_effort,
+                    });
+                }
+                Ok(reviewers)
             }
         }
     }

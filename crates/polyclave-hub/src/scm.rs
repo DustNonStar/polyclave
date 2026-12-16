@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, future::Future, pin::Pin};
 use zeroize::Zeroizing;
 
+pub(crate) mod publication;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Whether a value can safely identify a Git branch in a GitHub API path.
@@ -1304,6 +1306,9 @@ impl ScmClient for GitHubScmClient {
     ) -> BoxFuture<'a, Result<(), ScmError>> {
         Box::pin(async move {
             parse_repo_slug(repo)?;
+            if !publication::valid_report(body) || self.redact_tokens(body) != body {
+                return Err(publication::refused());
+            }
             let _: serde_json::Value = self
                 .rest_json(
                     Method::POST,
@@ -1537,6 +1542,12 @@ impl ScmClient for GitHubScmClient {
     ) -> BoxFuture<'a, Result<PullRequestInfo, ScmError>> {
         Box::pin(async move {
             let (owner, repo) = parse_repo_slug(&req.repo_slug)?;
+            if !publication::valid_draft(&req.title, &req.body)
+                || self.redact_tokens(&req.title) != req.title
+                || self.redact_tokens(&req.body) != req.body
+            {
+                return Err(publication::refused());
+            }
             if !valid_branch_name(&req.head_branch) || !valid_branch_name(&req.base_branch) {
                 return Err(ScmError::InvalidBranchName);
             }
@@ -1605,21 +1616,10 @@ impl ScmClient for GitHubScmClient {
     ) -> BoxFuture<'a, Result<SubmittedReview, ScmError>> {
         Box::pin(async move {
             let (owner, repo) = parse_repo_slug(&req.repo_slug)?;
-            let marker = format_agent_reviewer_marker(&req.vendor, &req.model, &req.reviewed_sha);
-            let formatted_body = if req.body.contains(&marker) {
-                req.body
-            } else if matches!(
-                req.scm_policy,
-                ScmPolicy::SingleAccount | ScmPolicy::DesignatedMerger
-            ) && req.body.starts_with("Polyclave review verdict: ")
-            {
-                let (verdict, comments) = req.body.split_once('\n').unwrap_or((&req.body, ""));
-                format!("{verdict}\n{marker}\n\n{comments}")
-            } else if req.body.trim().is_empty() {
-                marker
-            } else {
-                format!("{marker}\n\n{}", req.body)
-            };
+            let formatted_body = publication::review_body(&req).ok_or_else(publication::refused)?;
+            if self.redact_tokens(&formatted_body) != formatted_body {
+                return Err(publication::refused());
+            }
 
             let path = format!("/repos/{owner}/{repo}/pulls/{}/reviews", req.pr_number);
             let payload = CreateReviewPayload {
@@ -3105,6 +3105,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publication_transport_checks_final_size_provenance_and_known_credentials() {
+        let state = Arc::new(Mutex::new(MockGitHubState {
+            bot_token: "fixture-bot-value".into(),
+            reviewer_token: "fixture-review-value".into(),
+            ..Default::default()
+        }));
+        let base = spawn_mock_github(state.clone()).await;
+        let client = GitHubScmClient::new(
+            GitHubConfig::new(
+                SecretToken::new("fixture-bot-value"),
+                Some(SecretToken::new("fixture-review-value")),
+            )
+            .with_base_urls(&base, format!("{base}/graphql")),
+        )
+        .unwrap();
+        let review = SubmitReviewRequest {
+            scm_policy: ScmPolicy::Strict,
+            repo_slug: "owner/repo".into(),
+            pr_number: 1,
+            reviewed_sha: "a".repeat(40),
+            vendor: "claude".into(),
+            model: "model".into(),
+            event: ReviewEvent::Approve,
+            body: "Approved for src/lib.rs".into(),
+        };
+        for bad in [
+            SubmitReviewRequest {
+                body: "b".repeat(65_535),
+                ..review.clone()
+            },
+            SubmitReviewRequest {
+                body: "fixture-bot-value".into(),
+                ..review.clone()
+            },
+            SubmitReviewRequest {
+                model: "broken\nsource".into(),
+                ..review.clone()
+            },
+            SubmitReviewRequest {
+                reviewed_sha: "unknown".into(),
+                ..review.clone()
+            },
+            SubmitReviewRequest {
+                body: "[agent-reviewer · other/model · stale]".into(),
+                ..review.clone()
+            },
+            SubmitReviewRequest {
+                body: "   ".into(),
+                ..review.clone()
+            },
+        ] {
+            let err = client.submit_review(bad).await.unwrap_err();
+            assert!(!err.to_string().contains("fixture-bot-value"));
+        }
+        let unsourced = OpenPrRequest {
+            repo_slug: "owner/repo".into(),
+            head_branch: "feat/one".into(),
+            base_branch: "main".into(),
+            title: "Heading".into(),
+            body: "No candidate identity".into(),
+        };
+        assert!(client.open_or_find_pr(unsourced).await.is_err());
+        assert!(state.lock().unwrap().prs.is_empty());
+        assert!(state.lock().unwrap().reviews.is_empty());
+        let submitted = client.submit_review(review).await.unwrap();
+        assert_eq!(submitted.commit_id, "a".repeat(40));
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.reviews.len(), 1);
+        let body = guard.reviews[0]["body"].as_str().unwrap();
+        assert_eq!(body.matches("[agent-reviewer · ").count(), 1);
+        assert!(body.contains("Approved for src/lib.rs"));
+    }
+
+    #[tokio::test]
     async fn single_account_revise_review_is_a_comment() {
         let state = Arc::new(Mutex::new(MockGitHubState {
             bot_token: "bot".into(),
@@ -3121,7 +3195,7 @@ mod tests {
                 scm_policy: ScmPolicy::SingleAccount,
                 repo_slug: "owner/repo".into(),
                 pr_number: 1,
-                reviewed_sha: "head".into(),
+                reviewed_sha: "a".repeat(40),
                 vendor: "claude".into(),
                 model: "model".into(),
                 event: ReviewEvent::Comment,
@@ -3154,7 +3228,7 @@ mod tests {
                 scm_policy: ScmPolicy::SingleAccount,
                 repo_slug: "owner/repo".into(),
                 pr_number: 1,
-                reviewed_sha: "head".into(),
+                reviewed_sha: "a".repeat(40),
                 vendor: "claude".into(),
                 model: "model".into(),
                 event: ReviewEvent::Comment,
@@ -3165,7 +3239,11 @@ mod tests {
         let state = state.lock().unwrap();
         let body = state.reviews[0]["body"].as_str().unwrap();
         assert!(body.starts_with("Polyclave review verdict: approve\n"));
-        assert!(body.contains(&format_agent_reviewer_marker("claude", "model", "head")));
+        assert!(body.contains(&format_agent_reviewer_marker(
+            "claude",
+            "model",
+            &"a".repeat(40)
+        )));
     }
 
     #[tokio::test]
@@ -3258,13 +3336,20 @@ mod tests {
         assert_eq!(preflight.reviewer_login, "polyclave-reviewer");
 
         // 2. Open PR, then find existing PR
+        let body = publication::draft(
+            "Stage 2 PR",
+            "Automated PR",
+            &"b".repeat(40),
+            &"a".repeat(40),
+        )
+        .unwrap();
         let pr1 = client
             .open_or_find_pr(OpenPrRequest {
                 repo_slug: "owner/repo".into(),
                 head_branch: "polyclave/ra0000001".into(),
                 base_branch: "main".into(),
                 title: "Stage 2 PR".into(),
-                body: "Automated PR".into(),
+                body: body.clone(),
             })
             .await
             .unwrap();
@@ -3277,7 +3362,7 @@ mod tests {
                 head_branch: "polyclave/ra0000001".into(),
                 base_branch: "main".into(),
                 title: "Stage 2 PR".into(),
-                body: "Automated PR".into(),
+                body,
             })
             .await
             .unwrap();

@@ -308,7 +308,7 @@ impl RepoScope {
     }
 }
 
-fn redact_run_text(raw: &str, tokens: &[String]) -> String {
+pub(crate) fn redact_run_text(raw: &str, tokens: &[String]) -> String {
     let mut sanitized = raw.to_owned();
     for token in tokens {
         if !token.is_empty() {

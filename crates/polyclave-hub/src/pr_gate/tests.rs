@@ -3576,6 +3576,118 @@ async fn designated_merger_missing_login_fails_gate() {
 }
 
 #[tokio::test]
+async fn publication_rejects_malformed_private_or_unsourced_drafts_before_push() {
+    let fix = setup_git_and_store();
+    let head = &fix.good_head_sha;
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(head);
+    let mut deps = arming_deps(&fix, scm.clone()).await;
+    let pusher = Arc::new(MockPusher {
+        pushed: Mutex::new(Vec::new()),
+    });
+    deps.pusher = pusher.clone();
+    let cases = [
+        ("first\nsecond".to_owned(), "notes".to_owned()),
+        ("a".repeat(257), "notes".into()),
+        ("valid".into(), "a".repeat(65_536)),
+        ("valid".into(), "Bearer fake-private-fixture".into()),
+        ("valid".into(), "path: /tmp/fixture/secret".into()),
+        (
+            "valid".into(),
+            "[agent-reviewer · other/model · stale]".into(),
+        ),
+    ];
+    for (i, (title, body)) in cases.into_iter().enumerate() {
+        let mut req = range_request(&fix, head, &format!("feat/draft-{i}"));
+        req.pr_title = title;
+        req.pr_body = body;
+        let gate = run_pr_gate(&deps, req).await.unwrap();
+        assert_eq!(gate.status, PrGateStatus::Escalated, "case {i}");
+        assert!(gate.pr_number.is_none());
+        assert!(!gate
+            .status_detail
+            .unwrap_or_default()
+            .contains("fake-private-fixture"));
+        assert!(pusher.pushed.lock().unwrap().is_empty());
+        assert!(scm.state.reviews.lock().unwrap().is_empty());
+    }
+    let mut req = range_request(&fix, head, "feat/normal");
+    req.pr_title = "修正清理边界".into();
+    req.pr_body.clear(); // A title-only request still gets the host provenance.
+    let gate = run_pr_gate(&deps, req).await.unwrap();
+    assert_eq!(gate.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(pusher.pushed.lock().unwrap().len(), 1);
+    assert_eq!(scm.state.reviews.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn publication_checks_admitted_source_before_pushing_a_draft() {
+    let fix = setup_git_and_store();
+    let head = &fix.good_head_sha;
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(head);
+    let mut deps = arming_deps(&fix, scm.clone()).await;
+    let pusher = Arc::new(MockPusher {
+        pushed: Mutex::new(Vec::new()),
+    });
+    deps.pusher = pusher.clone();
+    // A valid-looking description cannot be reused for a different candidate.
+    let mut req = range_request(&fix, head, "feat/source");
+    let (gate, reviewers) = admit_pr_gate(&deps.store, &req).unwrap();
+    req.branch = "feat/other".into();
+    let wrong_target =
+        execute_admitted_pr_gate(&deps, gate.clone(), req.clone(), reviewers.clone()).await;
+    assert!(matches!(wrong_target, Err(Error::Policy)));
+    req.branch = gate.branch.clone();
+    fix.store
+        .set_pr_head(&gate.id, &fix.bad_head_sha_1)
+        .unwrap();
+    let result = execute_admitted_pr_gate(&deps, gate, req, reviewers).await;
+    assert!(matches!(result, Err(Error::Policy)));
+    assert!(pusher.pushed.lock().unwrap().is_empty());
+    assert!(scm.state.reviews.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn publication_never_posts_an_unsafe_reviewer_report_or_records_approval() {
+    struct FixtureReviewer;
+    impl ReviewerExecutor for FixtureReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<()> {
+            Ok(())
+        }
+        fn run_review<'a>(
+            &'a self,
+            req: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            Box::pin(async move {
+                Ok(ReviewOutcome {
+                    comments: format!("{}\n{COMPLETE_REVIEW_REPORT}", req.worktree_path.display()),
+                    verdict: ReviewVerdict::Approve,
+                })
+            })
+        }
+    }
+    let fix = setup_git_and_store();
+    let head = &fix.good_head_sha;
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(head);
+    let mut deps = arming_deps(&fix, scm.clone()).await;
+    deps.reviewer = Arc::new(FixtureReviewer);
+    let gate = run_pr_gate(&deps, range_request(&fix, head, "feat/review"))
+        .await
+        .unwrap();
+    assert_eq!(gate.status, PrGateStatus::Escalated);
+    assert!(gate.pr_number.is_some());
+    assert!(gate.reviews.is_empty());
+    assert!(!gate
+        .status_detail
+        .unwrap_or_default()
+        .contains("polyclave-review-"));
+    assert!(scm.state.reviews.lock().unwrap().is_empty());
+    assert!(scm.ops().is_empty());
+}
+
+#[tokio::test]
 async fn single_account_gate_posts_comment_and_merges_only_after_approval() {
     let fix = setup_git_and_store();
     let head = extend_good_head(&fix, "src/single.rs", "single account");
