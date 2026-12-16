@@ -236,3 +236,53 @@ fn legacy_login_links_from_the_previous_release_are_adopted_and_foreign_links_ar
         assert_eq!(fs::read(&elsewhere).unwrap(), b"other");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_legacy_agy_login_in_an_open_nested_folder_is_adopted_and_the_folder_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    type Provision = fn(
+        &std::path::Path,
+        Vendor,
+        Option<&std::path::Path>,
+    ) -> Result<std::path::PathBuf, polyclave_adapters::Error>;
+    for (provision, bucket) in [
+        (prepare_isolated_home_from as Provision, "isolated-homes"),
+        (prepare_hub_home_from as Provision, "hub-homes"),
+    ] {
+        for (mode, adopted) in [(0o755, true), (0o775, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let root_path = polyclave_os::canonical_real_path(root.path()).unwrap();
+            let state = root_path.join("state");
+            let source = root_path.join("source");
+            fs::create_dir_all(source.join("antigravity-cli")).unwrap();
+            let real = source.join("antigravity-cli/antigravity-oauth-token");
+            fs::write(&real, b"fixture").unwrap();
+            let home = state.join(bucket).join("agy");
+            for dir in [state.clone(), state.join(bucket), home.clone()] {
+                polyclave_os::create_private_dir(&dir).unwrap();
+            }
+            // The previous release left this folder at the default umask.
+            let nested = home.join("antigravity-cli");
+            fs::create_dir(&nested).unwrap();
+            fs::set_permissions(&nested, fs::Permissions::from_mode(mode)).unwrap();
+            let dst = nested.join("antigravity-oauth-token");
+            std::os::unix::fs::symlink(&real, &dst).unwrap();
+            let result = provision(&state, Vendor::Agy, Some(&source));
+            let found = fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777;
+            if adopted {
+                assert_eq!(result.unwrap(), home, "{bucket}");
+                assert_eq!(fs::read(&dst).unwrap(), b"fixture");
+                assert_eq!(found, 0o700, "{bucket}");
+                fs::write(&real, b"rotated").unwrap();
+                provision(&state, Vendor::Agy, Some(&source)).unwrap();
+                assert_eq!(fs::read(&dst).unwrap(), b"rotated");
+            } else {
+                // Writable by others: never tightened or adopted.
+                assert!(result.is_err(), "{bucket}");
+                assert_eq!(found, mode, "{bucket}");
+                assert_eq!(fs::read_link(&dst).unwrap(), real);
+            }
+        }
+    }
+}

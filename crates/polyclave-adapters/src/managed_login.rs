@@ -161,7 +161,13 @@ impl Ledger {
         };
         let before = ours(dst).ok_or(Error::LoginNeedsRelink)?;
         let name = dst.file_name().ok_or(Error::Invalid)?;
-        let parent = Dir::private(dst.parent().ok_or(Error::Invalid)?)?;
+        let parent_path = dst.parent().ok_or(Error::Invalid)?;
+        // A nested login folder (agy) may still carry the old umask mode.
+        let parent = if Path::new(entry).components().count() > 1 {
+            Dir::tighten(parent_path)?
+        } else {
+            Dir::private(parent_path)?
+        };
         let held = temporary();
         parent.move_new(name, &self.dir, held.as_ref())?;
         let moved = self.path.join(&held);

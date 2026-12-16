@@ -59,6 +59,22 @@ impl Dir {
         })
     }
 
+    /// Close an owned folder that only lacks `0700` (an older release left it
+    /// at the default umask). A folder others can write to stays refused.
+    #[cfg(unix)]
+    pub fn tighten(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let open = Self::source(path)?;
+        open.handle
+            .file()
+            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        let closed = Self::private(path)?;
+        if closed.id != open.id {
+            return Err(unsafe_entry());
+        }
+        Ok(closed)
+    }
+
     pub fn ensure(path: &Path) -> io::Result<Self> {
         let parent = Self::source(path.parent().ok_or_else(unsafe_entry)?)?;
         let name = path.file_name().ok_or_else(unsafe_entry)?;
