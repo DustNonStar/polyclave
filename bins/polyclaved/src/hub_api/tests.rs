@@ -4353,6 +4353,114 @@ async fn pr_gate_http_reports_same_vendor_refusal() {
 }
 
 #[tokio::test]
+async fn pr_gate_mcp_scopes_run_ticket_and_resume_before_preparation() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, base, _) = setup_git_run_fixture(dir.path(), &hub);
+    let repo = dir.path().join("repo");
+    let other = dir.path().join("unrelated");
+    std::fs::create_dir(&other).unwrap();
+    let (other_id, _) = hub
+        .store
+        .project_hub(other.to_str().unwrap(), "Other")
+        .unwrap();
+    hub.store
+        .hub_enqueue(&other_id, "req-scope", "run gate")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim(&other_id, "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let app = Router::new()
+        .route("/mcp", axum::routing::post(super::http::mcp))
+        .with_state(hub.clone());
+    let denied = |args: Value| {
+        let request = Request::post("/mcp")
+            .header(
+                "authorization",
+                format!("Bearer {}", claim.turn_credential()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+                    "name":"run_pr_gate", "arguments":args
+                }})
+                .to_string(),
+            ))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(request).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(body["result"]["isError"], true);
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let missing = denied(json!({"run_id":"unknown"})).await;
+    for target in [&run_id[..], "t-gate"] {
+        assert_eq!(denied(json!({"run_id":target})).await, missing);
+    }
+    // Neither a matching Hub ID alone nor a matching repo alone suffices.
+    for scope in [
+        ToolScope::new(claim.id, &other_id, "hub", repo.to_str().unwrap()),
+        ToolScope::new(claim.id, "hub", "hub", &claim.repo),
+    ] {
+        let err = hub
+            .call_tool(&scope, "run_pr_gate", json!({"run_id":run_id}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), missing);
+    }
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    // The owner still gets actionable diagnostics and can gate via the
+    // ticket alias and an equivalent canonical repository path.
+    let owner = ToolScope::new(0, "hub", "hub", repo.to_str().unwrap());
+    let err = hub
+        .call_tool(
+            &owner,
+            "run_pr_gate",
+            json!({"run_id":run_id, "head_sha":base}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("head_sha must equal"));
+    hub.set_scm(Arc::new(MockScmClient {
+        state: Arc::new(MockScmState::default()),
+        polled: None,
+    }));
+    hub.set_reviewer(Arc::new(MockReviewer));
+    hub.set_pusher(Arc::new(MockPusher::new()));
+    let gate = hub
+        .call_tool(
+            &owner,
+            "run_pr_gate",
+            json!({
+                "run_id":"t-gate", "ticket_id":"t-gate", "repo_cwd":repo.join("."),
+                "repo_slug":"org/repo", "branch":"feat/gate-auth"
+            }),
+        )
+        .await
+        .unwrap();
+    let gate_id = gate["id"].as_str().unwrap();
+    hub.wait_pr_gate(gate_id).await;
+    assert_eq!(hub.store.pr_gate(gate_id).unwrap().run_id, run_id);
+    assert_eq!(denied(json!({"run_id":gate_id})).await, missing);
+    assert_eq!(
+        denied(json!({"run_id":run_id, "resume_gate_id":gate_id})).await,
+        missing
+    );
+    assert_eq!(hub.store.list_pr_gates().unwrap().len(), 1);
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn pr_gate_mcp_reports_same_vendor_refusal_as_tool_error() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
