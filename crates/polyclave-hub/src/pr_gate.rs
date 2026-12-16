@@ -6020,13 +6020,42 @@ pub async fn pause_all(
 /// Reconcile after a crash or a lost response. A new Pause takes precedence
 /// over any unresolved enable, even if it started while we waited for a lock.
 pub async fn reconcile_auto_merge(store: &Store, scm: &dyn ScmClient) -> Result<usize> {
-    reconcile_arms(
+    let approvals = store.unregistered_pr_approvals().map_err(map_store_err)?;
+    let mut settled = reconcile_arms(
         store,
         scm,
         store.armed_pr_gates().map_err(map_store_err)?,
         false,
     )
-    .await
+    .await?;
+
+    // An unregistered approval may precede a request, or follow a lost
+    // immediate merge response. Never replay either operation on startup.
+    for gate in approvals {
+        let _guard = auto_merge_locks().lock(&gate.id).await;
+        if store.pr_gate(&gate.id).map_err(map_store_err)? != gate {
+            continue;
+        }
+        let Some(state) = read_unmerged_pr(store, scm, &gate).await else {
+            continue;
+        };
+        let problem = if state.auto_merge_enabled {
+            Some("GitHub reports auto-merge without a registered request; verify ownership before proceeding")
+        } else if state.state != "open" {
+            Some("The PR is no longer open; verify delivery before proceeding")
+        } else if state.head_sha != gate.head_sha {
+            Some("The PR head changed; review the new candidate before proceeding")
+        } else {
+            None
+        };
+        if store
+            .recover_unregistered_pr_approval(&gate, problem)
+            .map_err(map_store_err)?
+        {
+            settled += 1;
+        }
+    }
+    Ok(settled)
 }
 
 fn reconciliation_notice(store: &Store, gate: &PrGateDto, detail: &str) {
@@ -6040,6 +6069,35 @@ fn reconciliation_notice(store: &Store, gate: &PrGateDto, detail: &str) {
             gate.id
         ),
     );
+}
+
+/// Shared restart and Pause read. Merged is a separate fact for the SCM
+/// observer to verify, not permission to pause, reapprove, or mutate that PR.
+async fn read_unmerged_pr(
+    store: &Store,
+    scm: &dyn ScmClient,
+    gate: &PrGateDto,
+) -> Option<crate::scm::PrState> {
+    let Some(number) = gate.pr_number else {
+        reconciliation_notice(store, gate, "has no PR number");
+        return None;
+    };
+    match scm.get_pr_state(&gate.repo_slug, u64::from(number)).await {
+        Ok(state) if state.number != u64::from(number) || state.node_id.trim().is_empty() => {
+            reconciliation_notice(store, gate, "returned the wrong PR");
+            None
+        }
+        Ok(state) if state.merged => None,
+        Ok(state) => Some(state),
+        Err(err) => {
+            reconciliation_notice(
+                store,
+                gate,
+                &format!("could not be reconciled ({})", scm_error_kind(&err)),
+            );
+            None
+        }
+    }
 }
 
 async fn reconcile_arms(
@@ -6071,35 +6129,9 @@ async fn reconcile_arms(
             }
             intent = Some("disable".into());
         }
-        let Some(number) = current.pr_number else {
-            reconciliation_notice(store, &current, "has no PR number");
+        let Some(state) = read_unmerged_pr(store, scm, &current).await else {
             continue;
         };
-        let state = match scm
-            .get_pr_state(&current.repo_slug, u64::from(number))
-            .await
-        {
-            Ok(state) if state.number == u64::from(number) && !state.node_id.trim().is_empty() => {
-                state
-            }
-            Ok(_) => {
-                reconciliation_notice(store, &current, "returned the wrong PR");
-                continue;
-            }
-            Err(err) => {
-                reconciliation_notice(
-                    store,
-                    &current,
-                    &format!("could not be reconciled ({})", scm_error_kind(&err)),
-                );
-                continue;
-            }
-        };
-        if state.merged {
-            // ScmObserver verifies merged PRs. Never replace that fact with a
-            // paused gate or ask GitHub to mutate an already merged PR.
-            continue;
-        }
         let mut enabled = state.auto_merge_enabled;
         if enabled && intent.as_deref() == Some("disable") {
             if let Err(err) = scm.disable_auto_merge(&state.node_id).await {

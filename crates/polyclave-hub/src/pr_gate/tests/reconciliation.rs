@@ -251,3 +251,112 @@ async fn startup_does_not_acknowledge_an_enable_on_a_different_head() {
     assert_eq!(fix.store.pr_gate_remote_intent(&gate.id).unwrap(), None);
     assert_eq!(remote.writes.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn restart_reads_a_persisted_approval_before_returning_it_for_fresh_confirmation() {
+    for paused in [false, true] {
+        let fix = setup_git_and_store();
+        // Crash after approve_pr_gate_from, before arm_auto_merge or an
+        // immediate merge. The process that saved the approval is gone.
+        let gate = approved(&fix);
+        assert!(gate.approved_at.is_some());
+        assert!(fix.store.armed_pr_gates().unwrap().is_empty());
+        if paused {
+            fix.store.set_pause(true, None).unwrap();
+        }
+        drop(fix.store);
+        let store = Store::open(fix._dir.path().join("ledger")).unwrap();
+        let (client, remote) = remote(&gate).await;
+        remote.pr.lock().unwrap()["auto_merge"] = Value::Null;
+        assert_eq!(reconcile_auto_merge(&store, &client).await.unwrap(), 1);
+        let recovered = store.pr_gate(&gate.id).unwrap();
+        assert_eq!(
+            recovered.status,
+            if paused {
+                PrGateStatus::Paused
+            } else {
+                PrGateStatus::AwaitingHumanApproval
+            }
+        );
+        assert!(recovered.approved_at.is_none());
+        assert!(!recovered.auto_merge_armed);
+        assert_eq!(store.pr_gate_remote_intent(&gate.id).unwrap(), None);
+        assert_eq!(reconcile_auto_merge(&store, &client).await.unwrap(), 0);
+        assert_eq!(remote.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn unregistered_approval_never_replays_an_unknown_or_already_merged_result() {
+    let fix = setup_git_and_store();
+    let gate = approved(&fix);
+    let (client, remote) = remote(&gate).await;
+    remote
+        .pr
+        .lock()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("auto_merge");
+    assert_eq!(reconcile_auto_merge(&fix.store, &client).await.unwrap(), 0);
+    assert_eq!(fix.store.pr_gate(&gate.id).unwrap(), gate);
+    remote.pr.lock().unwrap()["merged"] = json!(true);
+    assert_eq!(reconcile_auto_merge(&fix.store, &client).await.unwrap(), 0);
+    // Neither read is permission to mutate anything: only the merge observer
+    // may verify and settle a remotely merged PR.
+    assert_eq!(fix.store.pr_gate(&gate.id).unwrap(), gate);
+    assert_eq!(remote.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(remote.writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn recovery_does_not_adopt_a_foreign_request_or_reapprove_a_changed_candidate() {
+    for problem in ["queued", "closed", "changed"] {
+        let fix = setup_git_and_store();
+        let gate = approved(&fix);
+        let (client, remote) = remote(&gate).await;
+        {
+            let mut pr = remote.pr.lock().unwrap();
+            if problem != "queued" {
+                pr["auto_merge"] = Value::Null;
+            }
+            if problem == "changed" {
+                pr["head"]["sha"] = json!(fix.bad_head_sha_1);
+            } else if problem == "closed" {
+                pr["state"] = json!("closed");
+            }
+        }
+        assert_eq!(reconcile_auto_merge(&fix.store, &client).await.unwrap(), 1);
+        let recovered = fix.store.pr_gate(&gate.id).unwrap();
+        assert_eq!(recovered.status, PrGateStatus::Escalated);
+        assert!(recovered.status_detail.is_some());
+        assert!(!recovered.auto_merge_armed);
+        assert_eq!(fix.store.pr_gate_remote_intent(&gate.id).unwrap(), None);
+        assert_eq!(remote.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_late_approval_readback_cannot_erase_a_new_arm() {
+    let fix = setup_git_and_store();
+    let old = approved(&fix);
+    assert_eq!(
+        fix.store.unregistered_pr_approvals().unwrap(),
+        std::slice::from_ref(&old)
+    );
+    fix.store
+        .arm_auto_merge(&old.id, &old.head_sha)
+        .unwrap()
+        .unwrap();
+    assert!(!fix
+        .store
+        .recover_unregistered_pr_approval(&old, None)
+        .unwrap());
+    assert_eq!(
+        fix.store.pr_gate_remote_intent(&old.id).unwrap().as_deref(),
+        Some("enable")
+    );
+    assert!(fix.store.unregistered_pr_approvals().unwrap().is_empty());
+}
