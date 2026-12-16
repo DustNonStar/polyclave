@@ -854,15 +854,23 @@ impl RunManager {
                     RunStatus::Running | RunStatus::Interrupted | RunStatus::NeedsReview
                 ) =>
             {
-                previous.as_ref().is_some_and(|a| {
-                    matches!(
-                        a.status,
-                        polyclave_proto::AttemptStatus::Cancelled
-                            | polyclave_proto::AttemptStatus::Superseded
-                    )
-                })
+                let attempt = previous.as_ref().ok_or(Error::ConflictError)?;
+                matches!(
+                    attempt.status,
+                    polyclave_proto::AttemptStatus::Cancelled
+                        | polyclave_proto::AttemptStatus::Superseded
+                ) || match self.last_writer_check(attempt.id)? {
+                    Some(writer) => writer == WriterCheck::Possible,
+                    None => attempt.status != polyclave_proto::AttemptStatus::Prepared,
+                }
             }
-            TurnMode::Correction if run.status == RunStatus::Running => false,
+            TurnMode::Correction if run.status == RunStatus::Running => {
+                let attempt = previous.as_ref().ok_or(Error::ConflictError)?;
+                if self.last_writer_check(attempt.id)? != Some(WriterCheck::Excluded) {
+                    return Err(Error::ConflictError);
+                }
+                false
+            }
             _ => return Err(Error::ConflictError),
         };
         if !new {
@@ -1035,6 +1043,36 @@ impl RunManager {
             reasoning_effort,
             review_only,
         })
+    }
+
+    /// A missing live row is not an exit observation. In particular, old
+    /// finalizers sometimes wrote "host_lost/excluded" even after a failed
+    /// same-boot hard stop. A consult never establishes Worker quiescence.
+    pub(crate) fn last_writer_check(&self, attempt_id: i64) -> Result<Option<WriterCheck>> {
+        let last = self.store.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT COALESCE(writer_check='excluded' AND end_reason IS NOT NULL, 0),
+                        CASE WHEN end_reason='host_lost' THEN boot_epoch END
+                 FROM turns WHERE attempt_id=?1 AND mode!='consult' ORDER BY id DESC LIMIT 1",
+                    [attempt_id],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?)
+        })?;
+        Ok(last.map(|(excluded, lost_boot)| {
+            if excluded
+                && lost_boot.is_none_or(|boot| {
+                    polyclave_os::hard_stop_excludes_writers()
+                        || polyclave_os::boot_epoch()
+                            .is_ok_and(|current| !boot.is_empty() && current != boot)
+                })
+            {
+                WriterCheck::Excluded
+            } else {
+                WriterCheck::Possible
+            }
+        }))
     }
 
     pub(crate) fn attempt_has_turn(&self, attempt_id: i64) -> Result<bool> {

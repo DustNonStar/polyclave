@@ -819,3 +819,60 @@ fn recover_removes_stale_worker_scratch_dir() {
     assert_eq!(runner.recover().unwrap(), 1);
     assert!(!scratch.exists());
 }
+
+#[test]
+fn unreadable_release_evidence_isolates_only_its_attempt() {
+    let (_tmp, rm, runner, mut req) = fixture();
+    let (run, _) = rm.accept(req.clone()).unwrap();
+    let old = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &old, polyclave_os::boot_epoch().unwrap());
+    std::fs::create_dir(runner.marker(turn)).unwrap();
+    let artifact = runner.marker(turn).join("not-a-marker");
+    std::fs::write(&artifact, b"keep").unwrap();
+    req.request_id = "independent".into();
+    let (other, _) = rm.accept(req).unwrap();
+    let clean = rm.begin(&other.id, TurnMode::Start).unwrap();
+    let other_turn = crashed(&rm, &clean, polyclave_os::boot_epoch().unwrap());
+
+    assert_eq!(runner.recover().unwrap(), 2);
+    assert_eq!(end(&rm, turn), ("host_lost".into(), "possible".into()));
+    assert_eq!(
+        end(&rm, other_turn),
+        ("never_started".into(), "excluded".into())
+    );
+    assert_eq!(std::fs::read(&artifact).unwrap(), b"keep");
+    assert_eq!(rm.get(&run.id).unwrap().status, RunStatus::NeedsReview);
+    let resumed = rm.begin(&other.id, TurnMode::WorkerChat).unwrap();
+    assert_eq!(resumed.workspace.cwd, clean.workspace.cwd);
+    let next = rm.begin(&run.id, TurnMode::WorkerChat).unwrap();
+    assert_ne!(next.workspace.cwd, old.workspace.cwd);
+}
+
+#[test]
+fn missing_live_turn_is_not_proof_the_previous_writer_exited() {
+    for writer in [Some("possible"), None, Some("excluded")] {
+        let (_tmp, rm, runner, req) = fixture();
+        let (run, _) = rm.accept(req).unwrap();
+        let old = rm.begin(&run.id, TurnMode::Start).unwrap();
+        let turn = crashed(&rm, &old, polyclave_os::boot_epoch().unwrap());
+        rm.store.write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='interrupted',end_reason='host_lost',writer_check=?2 WHERE id=?1",
+                params![turn,writer],
+            )?;
+            Ok(())
+        }).unwrap();
+        // Legacy failed finalizers could also write 'excluded' on the same
+        // boot despite a hard stop; it does not prove Unix descendants exited.
+        assert_eq!(runner.recover().unwrap(), 0);
+        let uncertain = writer != Some("excluded") || !polyclave_os::hard_stop_excludes_writers();
+        let status = if uncertain {
+            RunStatus::NeedsReview
+        } else {
+            RunStatus::Interrupted
+        };
+        assert_eq!(rm.get(&run.id).unwrap().status, status);
+        let next = rm.begin(&run.id, TurnMode::WorkerChat).unwrap();
+        assert_eq!(next.workspace.cwd != old.workspace.cwd, uncertain);
+    }
+}

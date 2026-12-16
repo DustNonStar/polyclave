@@ -1876,3 +1876,134 @@ async fn mcode_non_review_run_uses_worker_policy_and_review_only_uses_reviewer_p
     assert!(calls[3..].iter().all(|a| policy_of(a) == "reviewer"));
     assert!(!calls[3].iter().any(|a| a == "--add-dir"));
 }
+
+async fn cancel_with_settlement_fault(fail_fallback: bool) {
+    let f = fixture().await;
+    let (run, _) = f.manager.accept(f.request.clone()).unwrap();
+    let barrier = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let job = f
+        .runner
+        .schedule(
+            &run.id,
+            TurnMode::Start,
+            format!("Fixture barrier: {}", barrier.local_addr().unwrap()),
+        )
+        .unwrap();
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(10), barrier.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut pending = stream.into_std().unwrap();
+    pending.set_nonblocking(false).unwrap();
+    pending
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut signal = [0; 8];
+    pending.read_exact(&mut signal).unwrap();
+    assert_eq!(&signal, b"started\n");
+    let (turn, old) = f
+        .manager
+        .store
+        .write(move |db| {
+            // The real cancellation only fails in the terminal transaction. In
+            // the second case even the fallback transaction cannot commit.
+            let condition = if fail_fallback {
+                "1"
+            } else {
+                "NEW.end_reason='cancel'"
+            };
+            db.execute_batch(&format!(
+                "CREATE TRIGGER reject_end BEFORE UPDATE OF status ON turns
+             WHEN NEW.status!='running' AND {condition}
+             BEGIN SELECT RAISE(ABORT, 'fixture settlement failure'); END;"
+            ))?;
+            Ok(db.query_row(
+                "SELECT t.id,a.worktree_path FROM turns t JOIN attempts a ON a.id=t.attempt_id
+             WHERE t.status='running'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(f.runner.marker(turn).is_file());
+    let artifact = std::path::Path::new(&old).join("unpublished");
+    std::fs::write(&artifact, b"keep").unwrap();
+    f.runner.cancel(&run.id).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || job.join().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(result.is_err());
+    assert!(f.runner.wait_idle(Duration::ZERO));
+    assert_eq!(f.runner.marker(turn).is_file(), fail_fallback);
+    assert!(!f
+        .runner
+        .marker(turn)
+        .with_file_name(format!("mcp-turn-{turn}.json"))
+        .exists());
+
+    if fail_fallback {
+        f.manager
+            .store
+            .write(move |db| {
+                db.execute_batch("DROP TRIGGER reject_end")?;
+                // Lost process metadata on restart is not proof of termination.
+                db.execute("UPDATE turns SET os_proc_id='unknown' WHERE id=?1", [turn])?;
+                Ok(())
+            })
+            .unwrap();
+        let restarted = TurnRunner::new(
+            f.manager.clone(),
+            &f._temp.path().join("state"),
+            "replacement".into(),
+            RunnerConfig {
+                supervisor: "unused".into(),
+                mcp_url: "unused".into(),
+                codex: "unused".into(),
+                claude: "unused".into(),
+                worker_isolation: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(restarted.recover().unwrap(), 1);
+        assert_eq!(restarted.recover().unwrap(), 0);
+        assert!(!restarted.marker(turn).exists());
+    }
+    let isolated = f
+        .manager
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT t.writer_check='possible' AND t.mcp_revoked=1 AND a.status='cancelled'
+         FROM turns t JOIN attempts a ON a.id=t.attempt_id WHERE t.id=?1",
+                [turn],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap();
+    assert!(isolated);
+    assert_eq!(
+        f.manager.get(&run.id).unwrap().status,
+        RunStatus::NeedsReview
+    );
+    let next = f.manager.begin(&run.id, TurnMode::WorkerChat).unwrap();
+    assert_eq!(next.attempt.attempt_no, 2);
+    assert_ne!(next.workspace.cwd, std::path::Path::new(&old));
+    assert_eq!(std::fs::read(artifact).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn failed_cancel_settlement_isolates_the_released_attempt() {
+    cancel_with_settlement_fault(false).await;
+}
+
+#[tokio::test]
+async fn failed_cancel_fallback_retains_release_evidence_until_restart() {
+    cancel_with_settlement_fault(true).await;
+}

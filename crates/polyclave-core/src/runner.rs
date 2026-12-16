@@ -460,8 +460,10 @@ impl TurnRunner {
             let token = Uuid::new_v4().simple().to_string();
             let input = worker_instructions(&work, &prompt);
             let turn = self.prepare(&work, mode, &token)?;
+            let outcome = self.run_process(&work, turn, &token, input, cancel);
+            let release = self.release_present(turn);
+            let never_started = !outcome.unconfirmed && matches!(release, Ok(false));
             let step = (|| -> Result<Option<RunDto>> {
-                let outcome = self.run_process(&work, turn, &token, input, cancel);
                 if let Some(detail) = &outcome.detail {
                     let rid = work.run.id.clone();
                     let detail = detail.clone();
@@ -474,22 +476,7 @@ impl TurnRunner {
                         )
                     })?;
                 }
-                let released = self.release_present(turn)?;
-                let end = if !released {
-                    EndReason::NeverStarted
-                } else if outcome.cancelled {
-                    EndReason::Cancel
-                } else if outcome.code.is_some_and(|code| code >= 0) {
-                    EndReason::Exit
-                } else {
-                    EndReason::HostLost
-                };
-                let writer = if released && end != EndReason::Exit && !hard_stop_excludes_writers()
-                {
-                    WriterCheck::Possible
-                } else {
-                    WriterCheck::Excluded
-                };
+                let (end, writer) = outcome.evidence(release?);
                 if end == EndReason::Exit && allow_correction {
                     self.revoke(turn)?;
                     let verdict = self.runs.verdict(&work, writer, Some(turn))?;
@@ -542,30 +529,44 @@ impl TurnRunner {
                 }
                 Err(err) => {
                     let _ = self.revoke(turn);
-                    // The turn never settles, so its token-bearing overlay and
-                    // marker must not wait for the next recovery pass.
-                    let _ = self.remove_turn_files(turn);
+                    // Strip credentials even if the store is down. A failed
+                    // terminal transaction must leave release proof for restart.
+                    let _ = self.remove_turn_overlays(turn);
                     let rid = work.run.id.clone();
                     let aid = work.attempt.id;
-                    let _ = self.runs.store.write(move |db| {
+                    let number = work.attempt.attempt_no;
+                    let settled = self.runs.store.write(move |db| {
                         let stamp = now(db)?;
-                        db.execute(
-                            "UPDATE turns SET status='interrupted',end_reason='host_lost',writer_check='excluded',mcp_revoked=1,ended_at=?2
+                        let (end, writer, attempt_status, run_status) = if never_started {
+                            ("never_started", "excluded", "interrupted", "interrupted")
+                        } else {
+                            ("host_lost", "possible", "cancelled", "needs_review")
+                        };
+                        let changed = db.execute(
+                            "UPDATE turns SET status='interrupted',end_reason=?3,writer_check=?4,mcp_revoked=1,ended_at=?2
                              WHERE id=?1 AND status='running'",
-                            params![turn, stamp],
+                            params![turn, stamp, end, writer],
                         )?;
+                        // Cleanup or sync can also fail *after* settlement.
+                        if changed == 0 {
+                            return Ok(());
+                        }
                         change(db, ChangeTopic::Turn, &turn.to_string(), &load_turn(db, turn)?)?;
                         db.execute(
-                            "UPDATE attempts SET status='interrupted',ended_at=COALESCE(ended_at,?2) WHERE id=?1 AND status='running'",
-                            params![aid, stamp],
+                            "UPDATE attempts SET status=?3,ended_at=COALESCE(ended_at,?2) WHERE id=?1 AND status='running'",
+                            params![aid, stamp, attempt_status],
                         )?;
+                        change(db, ChangeTopic::Attempt, &aid.to_string(), &load_attempt(db, aid)?)?;
                         db.execute(
-                            "UPDATE runs SET status='interrupted',detail='host error during turn finalization',updated_at=?2
-                             WHERE id=?1 AND status='running'",
-                            params![rid, stamp],
+                            "UPDATE runs SET status=?4,detail='host error during turn finalization',updated_at=?2
+                             WHERE id=?1 AND status='running' AND current_attempt=?3",
+                            params![rid, stamp, number, run_status],
                         )?;
                         change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)
                     });
+                    if settled.is_ok() {
+                        let _ = remove(&self.marker(turn));
+                    }
                     return Err(err);
                 }
             }
@@ -676,7 +677,7 @@ impl TurnRunner {
         let stdin_input = prompt.as_bytes();
         if wrapper.go(stdin_input).is_err() {
             wrapper.kill_and_wait();
-            return Exit::error("could not release worker");
+            return Exit::unconfirmed("could not confirm worker release or stop");
         }
         let stdout = wrapper.take_stdout();
         let stderr = wrapper.take_stderr();
@@ -746,9 +747,10 @@ impl TurnRunner {
         });
         loop {
             if cancel.load(Ordering::Acquire) {
-                let _ = wrapper.cancel();
-                if wrapper.wait().is_err() {
+                let cancelled = wrapper.cancel();
+                if wrapper.wait().is_err() || cancelled.is_err() {
                     wrapper.kill_and_wait();
+                    return Exit::unconfirmed("worker stop unconfirmed after cancellation");
                 }
                 return Exit::cancelled();
             }
@@ -794,6 +796,7 @@ impl TurnRunner {
                     };
                     return Exit {
                         code: Some(code),
+                        unconfirmed: false,
                         cancelled: false,
                         detail,
                     };
@@ -801,7 +804,7 @@ impl TurnRunner {
                 Ok(None) => (),
                 Err(_) => {
                     wrapper.kill_and_wait();
-                    return Exit::error("worker exit status unavailable");
+                    return Exit::unconfirmed("worker exit status unavailable");
                 }
             }
         }
@@ -1002,10 +1005,14 @@ impl TurnRunner {
         })
     }
 
-    pub(crate) fn remove_turn_files(&self, turn: i64) -> Result<()> {
+    fn remove_turn_overlays(&self, turn: i64) -> Result<()> {
         remove(&tmp_config_path(&self.state, turn))?;
         remove(&tmp_dsh_patch_path(&self.state, turn))?;
-        remove_dir(&tmp_worker_scratch_dir(&self.state, turn))?;
+        remove_dir(&tmp_worker_scratch_dir(&self.state, turn))
+    }
+
+    pub(crate) fn remove_turn_files(&self, turn: i64) -> Result<()> {
+        self.remove_turn_overlays(turn)?;
         remove(&self.marker(turn))
     }
 }
@@ -1025,13 +1032,46 @@ impl Drop for Slot {
 }
 struct Exit {
     code: Option<i32>,
+    // GO may have reached the supervisor and no successful wait followed.
+    unconfirmed: bool,
     cancelled: bool,
     detail: Option<String>,
 }
 impl Exit {
+    fn evidence(&self, released: bool) -> (EndReason, WriterCheck) {
+        // A failed GO or wait may race a late marker. Even a platform
+        // guaranteeing hard stops cannot vouch for an unconfirmed stop.
+        if self.unconfirmed {
+            return (EndReason::HostLost, WriterCheck::Possible);
+        }
+        if !released {
+            return (EndReason::NeverStarted, WriterCheck::Excluded);
+        }
+        let end = if self.cancelled {
+            EndReason::Cancel
+        } else if self.code.is_some_and(|code| code >= 0) {
+            return (EndReason::Exit, WriterCheck::Excluded);
+        } else {
+            EndReason::HostLost
+        };
+        let writer = if hard_stop_excludes_writers() {
+            WriterCheck::Excluded
+        } else {
+            WriterCheck::Possible
+        };
+        (end, writer)
+    }
+
+    fn unconfirmed(detail: &str) -> Self {
+        Self {
+            unconfirmed: true,
+            ..Self::error(detail)
+        }
+    }
     fn cancelled() -> Self {
         Self {
             code: None,
+            unconfirmed: false,
             cancelled: true,
             detail: None,
         }
@@ -1039,6 +1079,7 @@ impl Exit {
     fn error(detail: impl Into<String>) -> Self {
         Self {
             code: None,
+            unconfirmed: false,
             cancelled: false,
             detail: Some(detail.into()),
         }
@@ -1191,6 +1232,21 @@ fn usable_codex_service_tier(result: polyclave_store::Result<Option<String>>) ->
 #[cfg(test)]
 mod tests {
     use super::{redact_stderr_tail, reported_worker_error};
+
+    #[test]
+    fn unconfirmed_stop_does_not_depend_on_marker_timing() {
+        use super::{EndReason, Exit, WriterCheck};
+        for released in [false, true] {
+            assert_eq!(
+                Exit::unconfirmed("wait failed").evidence(released),
+                (EndReason::HostLost, WriterCheck::Possible)
+            );
+        }
+        assert_eq!(
+            Exit::cancelled().evidence(false),
+            (EndReason::NeverStarted, WriterCheck::Excluded)
+        );
+    }
 
     #[test]
     fn unavailable_codex_tier_is_ignored() {

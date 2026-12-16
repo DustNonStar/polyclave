@@ -39,25 +39,33 @@ impl TurnRunner {
         })?;
         for old in &stale {
             let same_boot = old.boot == self.boot;
-            if same_boot {
-                if let (Some(pid), Some(started)) = (&old.pid, &old.started) {
-                    let pid = pid
-                        .parse()
-                        .map_err(|_| Error::Invalid("invalid supervisor identity"))?;
-                    exclude_old_supervisor(&ProcessIdentity{pid,started_at:started.into()})
-                        .map_err(|_|Error::Invalid("old supervisor is not yet excluded; recovery did not clear its evidence"))?;
+            // An inconclusive lookup must isolate this Attempt, not fail
+            // startup for every unrelated project. Never signal a partial ID.
+            let supervisor_excluded = !old.boot.is_empty()
+                && (!same_boot
+                    || match (&old.pid, &old.started) {
+                        (None, None) => true,
+                        (Some(pid), Some(started)) if !started.is_empty() => pid
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|p| *p > 0 && *p <= i32::MAX as u32)
+                            .is_some_and(|pid| {
+                                exclude_old_supervisor(&ProcessIdentity {
+                                    pid,
+                                    started_at: started.clone(),
+                                })
+                                .is_ok()
+                            }),
+                        _ => false,
+                    });
+            let (end, writer) = match self.release_present(old.id) {
+                Ok(false) if supervisor_excluded => {
+                    (EndReason::NeverStarted, WriterCheck::Excluded)
                 }
-            }
-            let released = self.release_present(old.id)?;
-            let end = if released {
-                EndReason::HostLost
-            } else {
-                EndReason::NeverStarted
-            };
-            let writer = if released && same_boot && !hard_stop_excludes_writers() {
-                WriterCheck::Possible
-            } else {
-                WriterCheck::Excluded
+                Ok(true) if supervisor_excluded && (!same_boot || hard_stop_excludes_writers()) => {
+                    (EndReason::HostLost, WriterCheck::Excluded)
+                }
+                _ => (EndReason::HostLost, WriterCheck::Possible),
             };
             let work = match (&old.run, old.attempt) {
                 (Some(run), Some(attempt)) => Some(self.runs.old_work(run, attempt)?),
@@ -118,12 +126,18 @@ impl TurnRunner {
                     self.runs.interrupt_unstarted_attempt(work.attempt)?;
                     continue;
                 }
-                let verdict = self.runs.verdict(&work, WriterCheck::Excluded, None)?;
+                let writer = self
+                    .runs
+                    .last_writer_check(attempt_id)?
+                    .unwrap_or(WriterCheck::Possible);
+                let verdict = self.runs.verdict(&work, writer, None)?;
                 let rid = id.clone();
                 let sync_sha = verdict.result_sha.clone();
                 self.runs.store.write(move |db| {
                     let stamp = now(db)?;
-                    let end_status = if verdict.status == polyclave_proto::RunStatus::Done {
+                    let end_status = if writer == WriterCheck::Possible {
+                        "cancelled"
+                    } else if verdict.status == polyclave_proto::RunStatus::Done {
                         "completed"
                     } else {
                         "interrupted"
@@ -207,6 +221,10 @@ impl TurnRunner {
                 .is_some_and(|id| id >= 0 && !current.contains(&id))
             {
                 let path = entry.path();
+                if name.ends_with(".released") && !entry.file_type().is_ok_and(|ty| ty.is_file()) {
+                    // An unexpected directory is not a host release marker.
+                    continue;
+                }
                 if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
                     remove_dir(&path)?;
                 } else {
