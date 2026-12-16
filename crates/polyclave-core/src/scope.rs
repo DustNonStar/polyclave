@@ -5,7 +5,7 @@ use crate::{
 use polyclave_os::resolve_cli_binary;
 use serde::{Deserialize, Serialize};
 use std::{
-    path::Path,
+    path::{Component, Path},
     process::{Command, Output, Stdio},
 };
 
@@ -71,6 +71,7 @@ pub(crate) fn touched_paths_args(range: &str) -> [&str; 8] {
         "diff",
         "--no-ext-diff",
         "--no-textconv",
+        // A move must leave two records: both deletion and addition need scope.
         "--no-renames",
         "--name-only",
         "-z",
@@ -86,11 +87,18 @@ pub(crate) fn parse_touched_paths(output: Output) -> Result<Vec<String>, GitErro
 
     let raw = std::str::from_utf8(&output.stdout)
         .map_err(|_| GitError::Invalid("non-Unicode path in diff"))?;
-    Ok(raw
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect())
+    if !raw.is_empty() && !raw.ends_with('\0') {
+        return Err(GitError::Invalid("incomplete path record in diff"));
+    }
+    raw.split_terminator('\0')
+        .map(|path| {
+            if path.is_empty() {
+                Err(GitError::Invalid("empty path record in diff"))
+            } else {
+                Ok(path.to_owned())
+            }
+        })
+        .collect()
 }
 
 /// Validate a list of changed paths against `touched_paths` glob/prefix rules.
@@ -98,22 +106,36 @@ pub fn validate_touched_paths(
     changed_paths: &[String],
     touched_paths: &[String],
 ) -> ScopeCheckResult {
+    let rules: Vec<_> = touched_paths
+        .iter()
+        .map(|rule| normalize_rule(rule))
+        .collect();
     let mut violations = Vec::new();
     for path in changed_paths {
-        let allowed = touched_paths
-            .iter()
-            .any(|rule| matches_touched_rule(path, rule));
+        let allowed = is_literal_path(path) && rules.iter().any(|rule| matches_rule(path, rule));
         if !allowed {
             violations.push(path.clone());
         }
     }
     ScopeCheckResult {
-        allowed: violations.is_empty(),
+        allowed: !changed_paths.is_empty() && violations.is_empty(),
         violations,
     }
 }
 
-fn normalize_rel_path(raw: &str) -> String {
+// Git -z reports literal, repository-relative names. Keep the broker's portable
+// path boundary at review too; never turn a literal backslash into a directory.
+pub(crate) fn is_literal_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\\', '\0', ':'])
+        && path.split('/').all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+        && Path::new(path).components().all(|component| {
+            matches!(component, Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))
+        })
+}
+
+// Only policy syntax accepts separator and leading-prefix aliases.
+fn normalize_rule(raw: &str) -> String {
     let replaced = raw.replace('\\', "/");
     replaced
         .strip_prefix("./")
@@ -182,7 +204,7 @@ pub fn extract_out_of_scope_instruction_paths(
 
 pub fn rules_overlap(rule_a: &str, rule_b: &str) -> bool {
     fn prefix(rule: &str) -> String {
-        let rule = normalize_rel_path(rule);
+        let rule = normalize_rule(rule);
         let rule = rule
             .strip_suffix("/**")
             .or_else(|| rule.strip_suffix("/*"))
@@ -190,8 +212,8 @@ pub fn rules_overlap(rule_a: &str, rule_b: &str) -> bool {
             .unwrap_or(&rule);
         rule.trim_end_matches('/').to_owned()
     }
-    let norm_a = normalize_rel_path(rule_a);
-    let norm_b = normalize_rel_path(rule_b);
+    let norm_a = normalize_rule(rule_a);
+    let norm_b = normalize_rule(rule_b);
     let norm_a = norm_a.trim_end_matches('/');
     let norm_b = norm_b.trim_end_matches('/');
     if ["*", "**"].contains(&norm_a) || ["*", "**"].contains(&norm_b) {
@@ -212,113 +234,101 @@ pub fn rules_overlap(rule_a: &str, rule_b: &str) -> bool {
 }
 
 pub(crate) fn matches_touched_rule(path: &str, rule: &str) -> bool {
-    let path = normalize_rel_path(path);
-    let rule = normalize_rel_path(rule);
-    if rule.is_empty() || path.is_empty() {
+    is_literal_path(path) && matches_rule(path, &normalize_rule(rule))
+}
+
+fn matches_rule(path: &str, rule: &str) -> bool {
+    if rule.is_empty() {
         return false;
     }
-
     if !rule.contains(['*', '?', '[']) {
-        if rule.ends_with('/') {
-            return path.starts_with(&rule);
-        }
-        return path == rule || path.starts_with(&format!("{rule}/"));
+        return path
+            .strip_prefix(rule)
+            .is_some_and(|rest| rest.is_empty() || rule.ends_with('/') || rest.starts_with('/'));
     }
 
-    glob_match(rule.as_bytes(), path.as_bytes())
+    // State i means the current pattern prefix matches the first i components.
+    // Keep a single row, not a recursive stack or a path × pattern matrix.
+    let components: Vec<_> = path.split('/').collect();
+    let mut state = vec![false; components.len() + 1];
+    state[0] = true;
+    let mut parts = rule.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part == "**" {
+            if parts.peek().is_none() {
+                // A trailing dir/** needs at least one child, not a file named dir.
+                return state[..components.len()].contains(&true);
+            }
+            match_many(&mut state);
+        } else {
+            match_one(&mut state, &components, |name| matches_name(name, part));
+        }
+    }
+    state[components.len()]
 }
 
-fn glob_match(pat: &[u8], text: &[u8]) -> bool {
-    let mut memo = vec![None; (pat.len() + 1) * (text.len() + 1)];
-    glob_match_dp(pat, text, 0, 0, text.len() + 1, &mut memo)
+// A wildcard consumes zero or more whole units: components for **, chars for *.
+fn match_many(state: &mut [bool]) {
+    for i in 1..state.len() {
+        state[i] |= state[i - 1];
+    }
 }
 
-fn glob_match_dp(
-    pat: &[u8],
-    text: &[u8],
-    p: usize,
-    t: usize,
-    stride: usize,
-    memo: &mut [Option<bool>],
-) -> bool {
-    let idx = p * stride + t;
-    if let Some(cached) = memo[idx] {
-        return cached;
+fn match_one<T>(state: &mut [bool], input: &[T], accepts: impl Fn(&T) -> bool) {
+    for i in (0..input.len()).rev() {
+        state[i + 1] = state[i] && accepts(&input[i]);
     }
-
-    let res = if p == pat.len() {
-        t == text.len()
-    } else if pat[p] == b'*' {
-        if p + 1 < pat.len() && pat[p + 1] == b'*' {
-            // `**` matches zero or more characters including `/`
-            let mut next_p = p + 2;
-            if next_p < pat.len() && pat[next_p] == b'/' {
-                next_p += 1;
-            }
-            // Either `**/` matches empty (skip `**/`) or `**` consumes one char of `text`
-            glob_match_dp(pat, text, next_p, t, stride, memo)
-                || (t < text.len() && glob_match_dp(pat, text, p, t + 1, stride, memo))
-        } else {
-            // Single `*` matches zero or more non-`/` characters
-            glob_match_dp(pat, text, p + 1, t, stride, memo)
-                || (t < text.len()
-                    && text[t] != b'/'
-                    && glob_match_dp(pat, text, p, t + 1, stride, memo))
-        }
-    } else if pat[p] == b'?' {
-        t < text.len() && text[t] != b'/' && glob_match_dp(pat, text, p + 1, t + 1, stride, memo)
-    } else if pat[p] == b'[' {
-        if let Some((matched, next_p)) = t.checked_sub(0).and_then(|_| {
-            if t < text.len() {
-                match_char_class(&pat[p..], text[t])
-            } else {
-                None
-            }
-        }) {
-            matched && glob_match_dp(pat, text, p + next_p, t + 1, stride, memo)
-        } else {
-            false
-        }
-    } else {
-        t < text.len() && pat[p] == text[t] && glob_match_dp(pat, text, p + 1, t + 1, stride, memo)
-    };
-
-    memo[idx] = Some(res);
-    res
+    state[0] = false;
 }
 
-fn match_char_class(pat: &[u8], ch: u8) -> Option<(bool, usize)> {
-    if ch == b'/' || pat.len() < 2 || pat[0] != b'[' {
-        return None;
+fn matches_name(name: &str, pattern: &str) -> bool {
+    if !pattern.contains(['*', '?', '[']) {
+        return pattern == name;
     }
-    let mut i = 1usize;
-    let negated = if i < pat.len() && (pat[i] == b'!' || pat[i] == b'^') {
-        i += 1;
-        true
-    } else {
-        false
-    };
+    let chars: Vec<_> = name.chars().collect();
+    let mut state = vec![false; chars.len() + 1];
+    state[0] = true;
+    let pattern: Vec<_> = pattern.chars().collect();
+    let mut rest = pattern.as_slice();
+    while let Some((&token, tail)) = rest.split_first() {
+        rest = tail;
+        match token {
+            '*' => match_many(&mut state),
+            '?' => match_one(&mut state, &chars, |_| true),
+            '[' => {
+                let negated = matches!(rest.first(), Some('!' | '^'));
+                if negated {
+                    rest = &rest[1..];
+                }
+                // A leading ] inside the class is a literal.
+                let Some(end) = (1..rest.len()).find(|&i| rest[i] == ']') else {
+                    return false;
+                };
+                let class = &rest[..end];
+                match_one(&mut state, &chars, |ch| in_class(class, *ch) != negated);
+                rest = &rest[end + 1..];
+            }
+            literal => match_one(&mut state, &chars, |ch| *ch == literal),
+        }
+    }
+    state[chars.len()]
+}
 
-    let mut matched = false;
-    let mut first = true;
-    while i < pat.len() {
-        if pat[i] == b']' && !first {
-            return Some((if negated { !matched } else { matched }, i + 1));
-        }
-        first = false;
-        if i + 2 < pat.len() && pat[i + 1] == b'-' && pat[i + 2] != b']' {
-            if ch >= pat[i] && ch <= pat[i + 2] {
-                matched = true;
+fn in_class(mut class: &[char], ch: char) -> bool {
+    while let Some((&first, tail)) = class.split_first() {
+        if let ['-', last, rest @ ..] = tail {
+            if (first..=*last).contains(&ch) {
+                return true;
             }
-            i += 3;
+            class = rest;
         } else {
-            if ch == pat[i] {
-                matched = true;
+            if first == ch {
+                return true;
             }
-            i += 1;
+            class = tail;
         }
     }
-    None
+    false
 }
 
 #[cfg(test)]
@@ -379,3 +389,6 @@ mod dispatch_warning_tests {
         assert_eq!(extract_out_of_scope_instruction_paths(repo, "'./DESIGN.md:42:7', DESIGN.md; https://example.com/a.rs ../DESIGN.md /DESIGN.md -DESIGN.md foo\\bar.rs", &allowed), vec!["DESIGN.md"]);
     }
 }
+
+#[cfg(test)]
+mod tests;
