@@ -569,7 +569,7 @@ async fn resolve(
     // auth::require supplies the device, or authenticated the local client.
     // Neither credential tells us which person or agent is behind it.
     let actor = match device {
-        Some(Extension(device)) => ResolutionActor::Device(device.0),
+        Some(Extension(device)) => ResolutionActor::Device(device.0.device.id),
         None => ResolutionActor::LocalClient,
     };
     Ok(Json(json!(

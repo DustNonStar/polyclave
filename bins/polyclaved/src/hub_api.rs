@@ -2112,6 +2112,8 @@ impl Hub {
                 let runs = self.runs.clone();
                 let store = self.store.clone();
                 let snapshot = gate.clone();
+                let job_branch_for_merge = job_branch.clone();
+                let base_branch_for_merge = base_branch.clone();
                 blocking(move || {
                     runs.store.ensure_writable().map_err(|_| Error::Store)?;
                     admit()?;
@@ -2120,8 +2122,8 @@ impl Hub {
                             FsPath::new(&run.repo_cwd),
                             FsPath::new(&mirror),
                             polyclave_core::mirror::LocalMerge {
-                                base_branch: &base_branch,
-                                job_branch: &job_branch,
+                                base_branch: &base_branch_for_merge,
+                                job_branch: &job_branch_for_merge,
                                 expected_base_sha: &expected_base_sha,
                                 head_sha: &head,
                             },
@@ -2131,8 +2133,8 @@ impl Hub {
                                 }
                                 let delivery = polyclave_store::Delivery::LocalJob {
                                     repo: run.repo_cwd.clone(),
-                                    job: job_branch.clone(),
-                                    target: base_branch.clone(),
+                                    job: job_branch_for_merge.clone(),
+                                    target: base_branch_for_merge.clone(),
                                     old_job: verified_job,
                                 };
                                 let progress = polyclave_store::GateSettlement::new(&snapshot, delivery, hub_session_id);

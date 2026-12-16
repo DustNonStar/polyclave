@@ -1611,7 +1611,7 @@ async fn approve_pr_gate(
     }
     hub.store.ensure_writable()?;
     let actor = match device {
-        Some(axum::Extension(device)) => ApprovalActor::Device(device.0),
+        Some(axum::Extension(device)) => ApprovalActor::Device(device.0.device.id),
         None => ApprovalActor::LocalClient,
     };
     let gate = hub

@@ -147,9 +147,13 @@ async fn mesh_policy_change_before_commit_rolls_back_the_whole_reservation() {
             store.revoke_mesh_node("node-win").unwrap();
         },
         |store| {
-            store
-                .update_mesh_node_status("node-win", polyclave_proto::MeshNodeStatus::Offline)
+            let probe = store
+                .mesh_probe_targets()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.node.id == "node-win")
                 .unwrap();
+            store.update_mesh_node_status(probe, false).unwrap();
         },
         |store| {
             let repo = store.get_mesh_node("node-win").unwrap().allowed_repos[0].clone();
