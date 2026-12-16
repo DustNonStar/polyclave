@@ -593,11 +593,21 @@ impl SupervisedCli {
             // Never write or keep a token-bearing MCP file in the isolated home.
             let _ = std::fs::remove_file(self.home.join("mcp_config.json"));
         } else if self.vendor == Vendor::Dsh {
-            let yaml = polyclave_adapters::render_dsh_patch_yaml(
+            let user_patch = polyclave_adapters::dsh_user_headless_patch();
+            let yaml = polyclave_adapters::render_dsh_patch_yaml_for_profile(
                 Some((&self.mcp_url, claim.turn_credential())),
                 polyclave_adapters::dsh_model_override(Some(&claim.model)),
+                conversation.reasoning_effort,
+                user_patch.as_deref(),
             )
-            .map_err(|_| Error::Profile)?;
+            .map_err(|error| match error {
+                polyclave_adapters::Error::UnsupportedReasoningEffort { .. }
+                | polyclave_adapters::Error::DshProfileUnreadable
+                | polyclave_adapters::Error::DshModelConfigUnresolved => {
+                    Error::Refused(error.to_string())
+                }
+                _ => Error::Profile,
+            })?;
             polyclave_os::write_private_file(&config, yaml.as_bytes())
                 .map_err(|_| Error::NotStarted)?;
         }

@@ -130,6 +130,7 @@ pub struct TurnRunner {
     claude: PathBuf,
     agy: PathBuf,
     dsh: PathBuf,
+    dsh_user_home: Option<PathBuf>,
     mcode: PathBuf,
     confinement: Option<Arc<dyn WorkerIsolation>>,
     active: Arc<Mutex<Active>>,
@@ -163,6 +164,7 @@ impl TurnRunner {
             claude: "unused".into(),
             agy: "unused".into(),
             dsh: "unused".into(),
+            dsh_user_home: None,
             mcode: "unused".into(),
             confinement: None,
             active: Arc::new(Mutex::new(HashMap::new())),
@@ -230,6 +232,7 @@ impl TurnRunner {
             claude: config.claude,
             agy: PathBuf::from("agy"),
             dsh: PathBuf::from("dsh"),
+            dsh_user_home: None,
             mcode: PathBuf::from("mcode"),
             confinement: config.worker_isolation,
             active: Arc::new(Mutex::new(HashMap::new())),
@@ -319,6 +322,13 @@ impl TurnRunner {
 
     pub fn with_dsh(mut self, path: PathBuf) -> Self {
         self.dsh = path;
+        self
+    }
+
+    /// Use an explicit user DSH home for headless-profile preservation instead
+    /// of reading the ambient DSH_HOME/HOME environment.
+    pub fn with_dsh_user_home(mut self, home: PathBuf) -> Self {
+        self.dsh_user_home = Some(home);
         self
     }
 
@@ -674,7 +684,10 @@ impl TurnRunner {
                 | polyclave_adapters::Error::ResumeIncomplete
                 | polyclave_adapters::Error::PrivateHome
                 | polyclave_adapters::Error::LoginNeedsRelink
-                | polyclave_adapters::Error::LoginUnavailable),
+                | polyclave_adapters::Error::LoginUnavailable
+                | polyclave_adapters::Error::UnsupportedReasoningEffort { .. }
+                | polyclave_adapters::Error::DshProfileUnreadable
+                | polyclave_adapters::Error::DshModelConfigUnresolved),
             ) => {
                 return Exit::error(err.to_string());
             }
@@ -1001,7 +1014,10 @@ impl TurnRunner {
             // The ACP bridge is this daemon's own executable, the same one that
             // supervises Workers.
             Vendor::Agy => agy_acp_worker(&ctx, &self.supervisor, isolation),
-            Vendor::Dsh => dsh_worker(&ctx, isolation),
+            Vendor::Dsh => match self.dsh_user_home.as_deref() {
+                Some(home) => polyclave_adapters::dsh_worker_from(&ctx, isolation, Some(home)),
+                None => dsh_worker(&ctx, isolation),
+            },
             Vendor::Mcode => {
                 if work.review_only {
                     mcode_acp_reviewer(&ctx, &self.supervisor, isolation)
@@ -1293,10 +1309,16 @@ pub(crate) fn load_turn(db: &Connection, id: i64) -> Result<TurnDto> {
 }
 
 fn worker_effort(vendor: Vendor, effort: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
-    if polyclave_adapters::vendor_capabilities(vendor).supports_reasoning_effort {
-        Some(effort.unwrap_or(ReasoningEffort::Medium))
-    } else {
-        None
+    match vendor {
+        // DSH has no runner-imposed default: omission must leave the user's
+        // profile and the provider's native default in force. Explicit values
+        // are preserved here and checked against the selected model by the
+        // DSH adapter, which owns the native value domain.
+        Vendor::Dsh => effort,
+        _ if polyclave_adapters::vendor_capabilities(vendor).supports_reasoning_effort => {
+            Some(effort.unwrap_or(ReasoningEffort::Medium))
+        }
+        _ => None,
     }
 }
 
@@ -1371,16 +1393,28 @@ mod tests {
     fn worker_reasoning_effort_defaults_to_medium_for_supported_vendors() {
         use super::{worker_effort, ReasoningEffort, Vendor};
 
-        for vendor in [Vendor::Codex, Vendor::Claude] {
+        for vendor in [Vendor::Codex, Vendor::Claude, Vendor::Mcode] {
             assert_eq!(worker_effort(vendor, None), Some(ReasoningEffort::Medium));
             assert_eq!(
                 worker_effort(vendor, Some(ReasoningEffort::Max)),
                 Some(ReasoningEffort::Max)
             );
         }
-        for vendor in [Vendor::Dsh, Vendor::Agy] {
-            assert_eq!(worker_effort(vendor, None), None);
+        // DSH supports effort but its provider native default stays in force
+        // when the caller did not ask for a level. Explicit values pass through
+        // to the adapter, which rejects what the selected model cannot accept.
+        assert_eq!(worker_effort(Vendor::Dsh, None), None);
+        for effort in [
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ] {
+            assert_eq!(worker_effort(Vendor::Dsh, Some(effort)), Some(effort));
         }
+        assert_eq!(worker_effort(Vendor::Agy, None), None);
+        assert_eq!(worker_effort(Vendor::Agy, Some(ReasoningEffort::Max)), None);
     }
 
     #[test]

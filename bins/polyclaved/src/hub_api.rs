@@ -695,12 +695,28 @@ impl OneShotCliModelProvider {
                 };
             }
             let scratch = one_shot::Scratch::create(&isolated_home)?;
+            // The overlay and the child slot belong to this side of the call, so
+            // cancelling the future can take both of them down.
+            let user_patch = if vendor == Vendor::Dsh {
+                polyclave_adapters::dsh_user_headless_patch()
+            } else {
+                None
+            };
             let patch_path = if vendor == Vendor::Dsh {
-                let yaml = polyclave_adapters::render_dsh_patch_yaml(
+                let yaml = polyclave_adapters::render_dsh_patch_yaml_for_profile(
                     None,
                     polyclave_adapters::dsh_model_override(Some(&model)),
+                    reasoning_effort,
+                    user_patch.as_deref(),
                 )
-                .map_err(|_| Error::Profile)?;
+                .map_err(|error| match error {
+                    polyclave_adapters::Error::UnsupportedReasoningEffort { .. }
+                    | polyclave_adapters::Error::DshProfileUnreadable
+                    | polyclave_adapters::Error::DshModelConfigUnresolved => {
+                        Error::Refused(error.to_string())
+                    }
+                    _ => Error::Profile,
+                })?;
                 // `prepare_hub_home` lays homes out as
                 // `<state>/hub-homes/<vendor>`; private per-run files
                 // belong in `<state>/tmp`.
@@ -727,11 +743,12 @@ impl OneShotCliModelProvider {
             let prepare = move |scratch: &one_shot::Scratch| {
                 let resolved =
                     polyclave_os::resolve_cli_binary(&executable).map_err(|_| Error::NotStarted)?;
-                let args = one_shot_cli_args_with_patch(
+                let args = one_shot_cli_args_with_patch_and_profile(
                     vendor,
                     &model,
                     reasoning_effort,
                     patch_path.as_deref(),
+                    user_patch.as_deref(),
                 )?;
                 let mut env = one_shot::environment(vendor, &isolated_home, &scratch.0)?;
                 env.push((
@@ -761,11 +778,33 @@ fn one_shot_cli_args(
     one_shot_cli_args_with_patch(vendor, model, reasoning_effort, None)
 }
 
+#[cfg(test)]
 fn one_shot_cli_args_with_patch(
     vendor: Vendor,
     model: &str,
     reasoning_effort: Option<ReasoningEffort>,
     patch_path: Option<&FsPath>,
+) -> HubResult<Vec<std::ffi::OsString>> {
+    let user_patch = if vendor == Vendor::Dsh {
+        polyclave_adapters::dsh_user_headless_patch()
+    } else {
+        None
+    };
+    one_shot_cli_args_with_patch_and_profile(
+        vendor,
+        model,
+        reasoning_effort,
+        patch_path,
+        user_patch.as_deref(),
+    )
+}
+
+fn one_shot_cli_args_with_patch_and_profile(
+    vendor: Vendor,
+    model: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+    patch_path: Option<&FsPath>,
+    user_patch: Option<&FsPath>,
 ) -> HubResult<Vec<std::ffi::OsString>> {
     let mut args: Vec<std::ffi::OsString> = Vec::new();
     match vendor {
@@ -815,11 +854,14 @@ fn one_shot_cli_args_with_patch(
             }
         }
         Vendor::Dsh => {
+            if reasoning_effort.is_some() && patch_path.is_none() {
+                return Err(Error::Profile);
+            }
             args.push("--profile".into());
             args.push("headless".into());
-            if let Some(user_patch) = polyclave_adapters::dsh_user_headless_patch() {
+            if let Some(user_patch) = user_patch {
                 args.push("--patch".into());
-                args.push(user_patch.into_os_string());
+                args.push(user_patch.as_os_str().to_owned());
             }
             if let Some(patch) = patch_path {
                 args.push("--patch".into());
@@ -5691,6 +5733,86 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"
             assert!(captured.contains("- id: credentials\n  disabled: false\n"));
             assert!(captured.contains("provider: nvidia\n"));
             assert!(captured.contains("model: \"z-ai/glm-5.3-flash\"\n"));
+        }
+
+        for (effort, expected) in [
+            (
+                polyclave_proto::ReasoningEffort::Max,
+                "    reasoningEffort: max\n",
+            ),
+            (
+                polyclave_proto::ReasoningEffort::High,
+                "    reasoningEffort: high\n",
+            ),
+            (
+                polyclave_proto::ReasoningEffort::Low,
+                "    reasoningEffort: low\n",
+            ),
+        ] {
+            let (tx, _) = broadcast::channel(16);
+            let reply = provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-official/deepseek-flash".into(),
+                        reasoning_effort: Some(effort),
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.reasoning, "dsh thoughts");
+            assert!(tmp.read_dir().unwrap().next().is_none());
+            #[cfg(unix)]
+            {
+                let captured = std::fs::read_to_string(&patch_capture).unwrap();
+                assert!(captured.contains("- id: credentials\n  disabled: false\n"));
+                assert!(captured.contains("provider: deepseek-official\n"));
+                assert!(captured.contains("model: \"deepseek-flash\"\n"));
+                assert!(captured.contains(expected), "{captured}");
+                assert!(!captured.contains("mcp-polyclave"));
+            }
+        }
+
+        for (effort, label) in [
+            (polyclave_proto::ReasoningEffort::Medium, "medium"),
+            (polyclave_proto::ReasoningEffort::Xhigh, "xhigh"),
+        ] {
+            #[cfg(unix)]
+            let calls_before = std::fs::read_to_string(&args_log).unwrap();
+            #[cfg(unix)]
+            let patch_before = std::fs::read_to_string(&patch_capture).unwrap();
+            let (tx, _) = broadcast::channel(16);
+            let error = provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-official/deepseek-flash".into(),
+                        reasoning_effort: Some(effort),
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await
+                .unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("deepseek-official/deepseek-flash"),
+                "{message}"
+            );
+            assert!(message.contains(label), "{message}");
+            assert!(message.contains("off, low, high, max"), "{message}");
+            assert!(message.contains("low, high, max"), "{message}");
+            assert!(tmp.read_dir().unwrap().next().is_none());
+            #[cfg(unix)]
+            {
+                assert_eq!(std::fs::read_to_string(&args_log).unwrap(), calls_before);
+                assert_eq!(
+                    std::fs::read_to_string(&patch_capture).unwrap(),
+                    patch_before
+                );
+            }
         }
 
         let default_args = one_shot_cli_args(Vendor::Dsh, "default", None).unwrap();

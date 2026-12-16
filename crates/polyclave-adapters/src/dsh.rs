@@ -1,10 +1,10 @@
 use crate::{
-    apply_temp_dir_env, base_environment, dsh_user_home, prepare_isolated_home_from,
+    apply_temp_dir_env, base_environment, dsh_user_home, effort_level, prepare_isolated_home_from,
     prepare_staging_tmp_dir, prepare_worker_scratch_dir, push_option, roots, tmp_dsh_patch_path,
     Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{resolve_cli_binary, write_private_file};
-use polyclave_proto::{AgentEvent, Vendor};
+use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::Value;
 use std::{
     ffi::OsString,
@@ -65,6 +65,331 @@ pub fn dsh_user_headless_patch() -> Option<PathBuf> {
     dsh_user_headless_patch_from(dsh_user_home().as_deref())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DshModelSelection {
+    provider: String,
+    model: String,
+    reasoning_effort: Option<String>,
+}
+
+enum DshModelPatch {
+    NotTarget,
+    NoConfig,
+    Config(Option<DshModelSelection>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExistingDshSelection {
+    Absent,
+    Resolved(DshModelSelection),
+    Unresolved,
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|byte| *byte == b' ').count()
+}
+
+fn top_level_item_content(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('-')?;
+    match rest.chars().next() {
+        Some(ch) if ch.is_whitespace() || ch == '{' => Some(rest.trim_start()),
+        _ => None,
+    }
+}
+
+fn strip_yaml_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if open == b'"' && escaped {
+                escaped = false;
+            } else if open == b'"' && byte == b'\\' {
+                escaped = true;
+            } else if byte == open {
+                if open == b'\'' && index + 1 < bytes.len() && bytes[index + 1] == b'\'' {
+                    index += 2;
+                    continue;
+                }
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'#' && (index == 0 || bytes[index - 1].is_ascii_whitespace()) {
+            return &raw[..index];
+        }
+        index += 1;
+    }
+    raw
+}
+
+fn parse_yaml_scalar(raw: &str) -> Option<String> {
+    let raw = strip_yaml_comment(raw).trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.starts_with('"') {
+        let value: String = serde_json::from_str(raw).ok()?;
+        return (!value.is_empty()).then_some(value);
+    }
+    if raw.starts_with('\'') {
+        let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+        let value = inner.replace("''", "'");
+        return (!value.is_empty()).then_some(value);
+    }
+    if matches!(
+        raw.chars().next(),
+        Some('{' | '[' | '&' | '*' | '!' | '|' | '>')
+    ) {
+        return None;
+    }
+    (!raw.is_empty()).then(|| raw.to_owned())
+}
+
+fn split_flow_mapping(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in raw.char_indices() {
+        if let Some(open) = quote {
+            if open == '"' && escaped {
+                escaped = false;
+            } else if open == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == open {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == ',' {
+            parts.push(&raw[start..index]);
+            start = index + 1;
+        }
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+fn fill_model_field(
+    provider: &mut Option<String>,
+    model: &mut Option<String>,
+    reasoning_effort: &mut Option<String>,
+    content: &str,
+) -> bool {
+    if let Some(value) = content.strip_prefix("provider:") {
+        let Some(value) = parse_yaml_scalar(value) else {
+            return false;
+        };
+        *provider = Some(value);
+    } else if let Some(value) = content.strip_prefix("model:") {
+        let Some(value) = parse_yaml_scalar(value) else {
+            return false;
+        };
+        *model = Some(value);
+    } else if let Some(value) = content.strip_prefix("reasoningEffort:") {
+        let Some(value) = parse_yaml_scalar(value) else {
+            return false;
+        };
+        *reasoning_effort = Some(value);
+    }
+    true
+}
+
+fn parse_agent_default_model_patch(block: &[&str]) -> DshModelPatch {
+    let Some(first) = block.first() else {
+        return DshModelPatch::NotTarget;
+    };
+    let Some(first_content) = top_level_item_content(first.trim_end_matches('\r')) else {
+        return DshModelPatch::NotTarget;
+    };
+    if first_content.starts_with('{') {
+        return if first_content.contains("agent-default-model") {
+            DshModelPatch::Config(None)
+        } else {
+            DshModelPatch::NotTarget
+        };
+    }
+    let mut id = None;
+    let mut config = None;
+    for (index, raw_line) in block.iter().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        let (indent, content) = if index == 0 {
+            (2, first_content)
+        } else {
+            let indent = leading_spaces(line);
+            (indent, &line[indent..])
+        };
+        if indent != 2 || content.trim().is_empty() || content.trim_start().starts_with('#') {
+            continue;
+        }
+        if let Some(value) = content.strip_prefix("id:") {
+            id = parse_yaml_scalar(value);
+        } else if let Some(value) = content.strip_prefix("config:") {
+            config = Some((index, value));
+        }
+    }
+    if id.as_deref() != Some("agent-default-model") {
+        return DshModelPatch::NotTarget;
+    }
+    let Some((config_index, inline)) = config else {
+        return DshModelPatch::NoConfig;
+    };
+    let inline = strip_yaml_comment(inline).trim();
+    if matches!(inline, "null" | "~") {
+        return DshModelPatch::Config(None);
+    }
+
+    let mut provider = None;
+    let mut model = None;
+    let mut reasoning_effort = None;
+    let mut unresolved = false;
+    if !inline.is_empty() {
+        if inline == "{}" {
+            return DshModelPatch::Config(None);
+        }
+        let Some(inner) = inline.strip_prefix('{').and_then(|v| v.strip_suffix('}')) else {
+            // YAML expressions and other dynamic config values are left to the
+            // user's layer; this best-effort reader only restates literal data.
+            return DshModelPatch::Config(None);
+        };
+        for entry in split_flow_mapping(inner) {
+            let Some((key, value)) = entry.split_once(':') else {
+                continue;
+            };
+            unresolved |= !fill_model_field(
+                &mut provider,
+                &mut model,
+                &mut reasoning_effort,
+                &format!("{}:{value}", key.trim()),
+            );
+        }
+    } else {
+        for raw_line in &block[config_index + 1..] {
+            let line = raw_line.trim_end_matches('\r');
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            let indent = leading_spaces(line);
+            if indent <= 2 {
+                break;
+            }
+            if indent != 4 {
+                continue;
+            }
+            unresolved |= !fill_model_field(
+                &mut provider,
+                &mut model,
+                &mut reasoning_effort,
+                &line[indent..],
+            );
+        }
+    }
+    let selection = (!unresolved).then_some(()).and_then(|_| {
+        provider
+            .zip(model)
+            .map(|(provider, model)| DshModelSelection {
+                provider,
+                model,
+                reasoning_effort,
+            })
+    });
+    DshModelPatch::Config(selection)
+}
+
+fn parse_existing_dsh_model_selection(raw: &str) -> ExistingDshSelection {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut current = ExistingDshSelection::Absent;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index].trim_end_matches('\r');
+        if top_level_item_content(line).is_none() {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        while index < lines.len() {
+            let next = lines[index].trim_end_matches('\r');
+            if top_level_item_content(next).is_some() || next == "---" || next == "..." {
+                break;
+            }
+            index += 1;
+        }
+        match parse_agent_default_model_patch(&lines[start..index]) {
+            DshModelPatch::NotTarget | DshModelPatch::NoConfig => {}
+            DshModelPatch::Config(Some(selection)) => {
+                current = ExistingDshSelection::Resolved(selection)
+            }
+            DshModelPatch::Config(None) => current = ExistingDshSelection::Unresolved,
+        }
+    }
+    current
+}
+
+fn preserved_dsh_reasoning_effort(selection: &DshModelSelection) -> Result<Option<String>, Error> {
+    let Some(raw) = selection.reasoning_effort.as_deref() else {
+        return Ok(None);
+    };
+    let effort = raw.trim();
+    if effort.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if is_native_deepseek_provider(&selection.provider) {
+        if matches!(effort, "off" | "low" | "high" | "max") {
+            return Ok(Some(effort.to_owned()));
+        }
+        return Err(Error::UnsupportedReasoningEffort {
+            model: format!("{}/{}", selection.provider, selection.model),
+            requested: effort.to_owned(),
+        });
+    }
+    if effort.chars().any(char::is_control) {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(effort.to_owned()))
+}
+
+fn is_native_deepseek_provider(provider: &str) -> bool {
+    matches!(provider, "deepseek-official" | "deepseek-account")
+}
+
+fn dsh_effort_level(
+    provider: &str,
+    model: &str,
+    effort: ReasoningEffort,
+) -> Result<&'static str, Error> {
+    let level = effort_level(effort);
+    if is_native_deepseek_provider(provider) {
+        match effort {
+            ReasoningEffort::Low | ReasoningEffort::High | ReasoningEffort::Max => Ok(level),
+            ReasoningEffort::Medium | ReasoningEffort::Xhigh => {
+                Err(Error::UnsupportedReasoningEffort {
+                    model: format!("{provider}/{model}"),
+                    requested: level.to_owned(),
+                })
+            }
+        }
+    } else {
+        Ok(level)
+    }
+}
+
+fn yaml_effort(value: &str) -> Result<String, Error> {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        Ok(value.to_owned())
+    } else {
+        yaml_quote(value)
+    }
+}
+
 /// Renders a `--patch` YAML overlay for `dsh --profile headless`.
 ///
 /// Always re-enables the `credentials` plugin (which `headless` disables) so
@@ -75,17 +400,85 @@ pub fn render_dsh_patch_yaml(
     mcp: Option<(&str, &str)>,
     model: Option<&str>,
 ) -> Result<String, Error> {
+    render_dsh_patch_yaml_for_profile(mcp, model, None, None)
+}
+
+/// Renders the overlay while carrying an explicit Polyclave reasoning effort.
+///
+/// DeepSeek's installed adapter accepts `off`, `low`, `high`, and `max`; the
+/// Polyclave request enum exposes `low`, `high`, and `max` without downgrading
+/// `medium` or `xhigh`. Unspecified effort leaves the field out so the native
+/// default remains in force.
+pub fn render_dsh_patch_yaml_with_effort(
+    mcp: Option<(&str, &str)>,
+    model: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> Result<String, Error> {
+    render_dsh_patch_yaml_for_profile(mcp, model, reasoning_effort, None)
+}
+
+/// Profile-aware overlay renderer. DSH replaces a patched row's `config`
+/// wholesale, so when a requested model is restated the renderer copies a
+/// literal reasoning effort from the user's earlier headless patch only when
+/// it belongs to the same provider. An unsupported stored DeepSeek level or an
+/// unresolved dynamic config fails closed instead of being dropped. Other rows
+/// (provider catalogs, MCP services, plugins) stay untouched in the user's
+/// file and earlier layer.
+pub fn render_dsh_patch_yaml_for_profile(
+    mcp: Option<(&str, &str)>,
+    model: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
+    user_patch: Option<&Path>,
+) -> Result<String, Error> {
     let mut out = String::from("- id: credentials\n  disabled: false\n");
-    if let Some(model) = model {
+    let existing = match user_patch {
+        None => ExistingDshSelection::Absent,
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(raw) => parse_existing_dsh_model_selection(&raw),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ExistingDshSelection::Absent
+            }
+            Err(_) => return Err(Error::DshProfileUnreadable),
+        },
+    };
+    let requested = if let Some(model) = model {
         let Some((provider, model_id)) = dsh_split_provider_model(model) else {
             return Err(Error::Invalid);
         };
-        let rendered_provider = yaml_provider(provider)?;
-        let quoted_model = yaml_quote(model_id)?;
+        Some((provider.to_owned(), model_id.to_owned()))
+    } else if reasoning_effort.is_some() {
+        match &existing {
+            ExistingDshSelection::Resolved(selection) => {
+                Some((selection.provider.clone(), selection.model.clone()))
+            }
+            ExistingDshSelection::Absent => {
+                Some(("deepseek-official".to_owned(), "deepseek-flash".to_owned()))
+            }
+            ExistingDshSelection::Unresolved => return Err(Error::DshModelConfigUnresolved),
+        }
+    } else {
+        None
+    };
+    if let Some((provider, model_id)) = requested {
+        let effort = match reasoning_effort {
+            Some(effort) => Some(dsh_effort_level(&provider, &model_id, effort)?.to_owned()),
+            None => match &existing {
+                ExistingDshSelection::Unresolved => return Err(Error::DshModelConfigUnresolved),
+                ExistingDshSelection::Resolved(selection) if selection.provider == provider => {
+                    preserved_dsh_reasoning_effort(selection)?
+                }
+                ExistingDshSelection::Absent | ExistingDshSelection::Resolved(_) => None,
+            },
+        };
+        let rendered_provider = yaml_provider(&provider)?;
+        let quoted_model = yaml_quote(&model_id)?;
         out.push_str("- id: agent-default-model\n");
         out.push_str("  config:\n");
         out.push_str(&format!("    provider: {rendered_provider}\n"));
         out.push_str(&format!("    model: {quoted_model}\n"));
+        if let Some(effort) = effort {
+            out.push_str(&format!("    reasoningEffort: {}\n", yaml_effort(&effort)?));
+        }
     }
     if let Some((url, token)) = mcp {
         let url = url.trim();
@@ -170,17 +563,19 @@ pub fn dsh_worker_from(
 ) -> Result<WorkerCommand, Error> {
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Dsh))?;
     let paths = roots(ctx)?;
-    let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
-    let yaml = render_dsh_patch_yaml(
+    let user_patch = dsh_user_headless_patch_from(user_dsh_home);
+    let yaml = render_dsh_patch_yaml_for_profile(
         Some((ctx.mcp_url, ctx.token)),
         dsh_model_override(ctx.model),
+        ctx.reasoning_effort,
+        user_patch.as_deref(),
     )?;
+    let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let executable = resolve_cli_binary(ctx.executable)?;
     let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
     let patch = tmp_dsh_patch_path(ctx.state_dir, ctx.turn_id);
     // The user's own headless profile layer (model and provider definitions,
     // key names only) goes before Polyclave's overlay, so the overlay wins.
-    let user_patch = dsh_user_headless_patch_from(user_dsh_home);
     let mut patches: Vec<&Path> = Vec::new();
     if let Some(ref user_patch) = user_patch {
         patches.push(user_patch.as_path());

@@ -2,10 +2,11 @@ use polyclave_adapters::{
     agy_acp_worker, claude_args, claude_worker, codex_args, codex_worker, dsh_args,
     dsh_args_with_patch, dsh_args_with_patches, dsh_split_provider_model, dsh_worker,
     dsh_worker_from, parse_agy, parse_claude, parse_codex, parse_dsh, prepare_hub_home_from,
-    prepare_isolated_home_from, render_dsh_patch_yaml, tmp_dsh_patch_path, vendor_capabilities,
-    Error, McpInjection, WorkerContext, WorkerIsolation, ALL_VENDORS,
+    prepare_isolated_home_from, render_dsh_patch_yaml, render_dsh_patch_yaml_for_profile,
+    render_dsh_patch_yaml_with_effort, tmp_dsh_patch_path, vendor_capabilities, Error,
+    McpInjection, WorkerContext, WorkerIsolation, ALL_VENDORS,
 };
-use polyclave_proto::{AgentEvent, Vendor};
+use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -1524,7 +1525,7 @@ fn vendor_capabilities_matrix_covers_all_four_vendors() {
             "dsh_cli",
             true,
             McpInjection::DshPatchOverlay,
-            false,
+            true,
             true,
         ),
     ];
@@ -1677,6 +1678,525 @@ fn dsh_patch_yaml_escapes_special_chars_and_rejects_control_chars() {
         ["--profile", "headless", "--patch", "/tmp/overlay.yml"]
     );
     assert_real_dsh_headless_flags(&patched_strs);
+}
+
+struct DshFixture {
+    _dir: tempfile::TempDir,
+    state: PathBuf,
+    work: PathBuf,
+    stage: PathBuf,
+    primary: PathBuf,
+    mirror: PathBuf,
+    fake_cli: PathBuf,
+}
+
+impl DshFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let work = dir.path().join("work");
+        let stage = dir.path().join("stage");
+        let primary = dir.path().join("primary");
+        let mirror = dir.path().join("mirror");
+        for path in [&state, &work, &stage, &primary, &mirror] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let fake_cli = dir.path().join(if cfg!(windows) {
+            "fake-dsh.cmd"
+        } else {
+            "fake-dsh"
+        });
+        std::fs::write(
+            &fake_cli,
+            if cfg!(windows) {
+                "@echo off\r\nexit /b 0\r\n"
+            } else {
+                "#!/bin/sh\nexit 0\n"
+            },
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Self {
+            _dir: dir,
+            state,
+            work,
+            stage,
+            primary,
+            mirror,
+            fake_cli,
+        }
+    }
+
+    fn ctx<'a>(
+        &'a self,
+        model: Option<&'a str>,
+        reasoning_effort: Option<ReasoningEffort>,
+        turn_id: i64,
+    ) -> WorkerContext<'a> {
+        WorkerContext {
+            executable: &self.fake_cli,
+            state_dir: &self.state,
+            worktree: &self.work,
+            staging: &self.stage,
+            primary_repo: &self.primary,
+            final_mirror: &self.mirror,
+            mcp_url: "http://127.0.0.1:4310/mcp",
+            turn_id,
+            token: "fixture-turn-key",
+            model,
+            reasoning_effort,
+            codex_service_tier: None,
+            thread: None,
+        }
+    }
+}
+
+#[test]
+fn dsh_deepseek_flash_renders_supported_reasoning_efforts_and_defaults_to_unset() {
+    let f = DshFixture::new();
+    for (turn_id, effort, expected) in [
+        (70, ReasoningEffort::Max, Some("max")),
+        (71, ReasoningEffort::High, Some("high")),
+        (72, ReasoningEffort::Low, Some("low")),
+        (73, ReasoningEffort::High, None),
+    ] {
+        let ctx = f.ctx(
+            Some("deepseek-official/deepseek-flash"),
+            (turn_id != 73).then_some(effort),
+            turn_id,
+        );
+        dsh_worker_from(&ctx, Some(&MockWorkerIsolation), None).unwrap();
+        let body = std::fs::read_to_string(tmp_dsh_patch_path(&f.state, turn_id)).unwrap();
+        assert!(body.contains("    provider: deepseek-official\n"), "{body}");
+        assert!(body.contains("    model: \"deepseek-flash\"\n"), "{body}");
+        match expected {
+            Some(level) => assert!(
+                body.contains(&format!("    reasoningEffort: {level}\n")),
+                "{body}"
+            ),
+            None => assert!(!body.contains("reasoningEffort"), "{body}"),
+        }
+        std::fs::remove_file(tmp_dsh_patch_path(&f.state, turn_id)).unwrap();
+    }
+
+    let direct = render_dsh_patch_yaml_with_effort(
+        None,
+        Some("deepseek-official/deepseek-v4-pro"),
+        Some(ReasoningEffort::Max),
+    )
+    .unwrap();
+    assert!(direct.contains("    provider: deepseek-official\n"));
+    assert!(direct.contains("    model: \"deepseek-v4-pro\"\n"));
+    assert!(direct.contains("    reasoningEffort: max\n"), "{direct}");
+
+    let account = render_dsh_patch_yaml_with_effort(
+        None,
+        Some("deepseek-account/deepseek-flash"),
+        Some(ReasoningEffort::Max),
+    )
+    .unwrap();
+    assert!(account.contains("    provider: deepseek-account\n"));
+    assert!(account.contains("    reasoningEffort: max\n"), "{account}");
+
+    let defaulted =
+        render_dsh_patch_yaml_with_effort(None, None, Some(ReasoningEffort::Max)).unwrap();
+    assert!(defaulted.contains("    provider: deepseek-official\n"));
+    assert!(defaulted.contains("    model: \"deepseek-flash\"\n"));
+    assert!(
+        defaulted.contains("    reasoningEffort: max\n"),
+        "{defaulted}"
+    );
+}
+
+#[test]
+fn dsh_rejects_unsupported_deepseek_efforts_without_writing_an_overlay() {
+    let f = DshFixture::new();
+    for (turn_id, effort, label) in [
+        (80, ReasoningEffort::Medium, "medium"),
+        (81, ReasoningEffort::Xhigh, "xhigh"),
+    ] {
+        let ctx = f.ctx(
+            Some("deepseek-official/deepseek-flash"),
+            Some(effort),
+            turn_id,
+        );
+        let error = match dsh_worker_from(&ctx, Some(&MockWorkerIsolation), None) {
+            Ok(_) => panic!("unsupported effort must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, Error::UnsupportedReasoningEffort { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("deepseek-official/deepseek-flash"),
+            "{message}"
+        );
+        assert!(message.contains(label), "{message}");
+        assert!(message.contains("off, low, high, max"), "{message}");
+        assert!(message.contains("low, high, max"), "{message}");
+        assert!(!tmp_dsh_patch_path(&f.state, turn_id).exists());
+    }
+
+    // Non-DeepSeek routes keep the cross-vendor values for their own adapters.
+    let passthrough = render_dsh_patch_yaml_with_effort(
+        None,
+        Some("nvidia/z-ai/glm-5.3-flash"),
+        Some(ReasoningEffort::Medium),
+    )
+    .unwrap();
+    assert!(
+        passthrough.contains("    reasoningEffort: medium\n"),
+        "{passthrough}"
+    );
+
+    let account = match render_dsh_patch_yaml_with_effort(
+        None,
+        Some("deepseek-account/deepseek-flash"),
+        Some(ReasoningEffort::Xhigh),
+    ) {
+        Ok(_) => panic!("deepseek account route must reject xhigh"),
+        Err(error) => error,
+    };
+    assert!(account
+        .to_string()
+        .contains("deepseek-account/deepseek-flash"));
+}
+
+#[test]
+fn dsh_profile_overlay_preserves_user_model_config_and_unrelated_mcp_rows() {
+    let f = DshFixture::new();
+    let user_dsh = f._dir.path().join("user-dsh");
+    let headless = user_dsh.join("profiles/headless");
+    std::fs::create_dir_all(&headless).unwrap();
+    let user_patch = headless.join("cordis.patch.yml");
+    let original = "\
+- id: llm-pi-ai
+  config:
+    providers:
+      local-fixture:
+        api: openai-completions
+        baseURL: http://127.0.0.1:1/v1
+- insert:
+    - id: mcp-existing-user-service
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        serverName: existing-user-service
+        url: http://127.0.0.1:2/mcp
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: low
+";
+    std::fs::write(&user_patch, original).unwrap();
+
+    // No explicit effort: restating the same requested model keeps the user's
+    // existing reasoningEffort instead of resetting it to the vendor default.
+    let ctx = f.ctx(Some("deepseek-official/deepseek-flash"), None, 90);
+    let command = dsh_worker_from(&ctx, Some(&MockWorkerIsolation), Some(&user_dsh)).unwrap();
+    let overlay = tmp_dsh_patch_path(&f.state, 90);
+    let body = std::fs::read_to_string(&overlay).unwrap();
+    assert!(body.contains("    provider: deepseek-official\n"), "{body}");
+    assert!(body.contains("    model: \"deepseek-flash\"\n"), "{body}");
+    assert!(body.contains("    reasoningEffort: low\n"), "{body}");
+    assert!(!body.contains("mcp-existing-user-service"), "{body}");
+    assert!(!body.contains("local-fixture"), "{body}");
+    let args: Vec<_> = command
+        .args
+        .iter()
+        .map(|arg| arg.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        &args[..6],
+        [
+            "--profile",
+            "headless",
+            "--patch",
+            user_patch.to_str().unwrap(),
+            "--patch",
+            overlay.to_str().unwrap(),
+        ]
+    );
+    assert_eq!(std::fs::read_to_string(&user_patch).unwrap(), original);
+    assert!(!std::fs::read_to_string(&overlay)
+        .unwrap()
+        .contains("http://127.0.0.1:2/mcp"));
+
+    // Explicit max replaces the user's low value in the later overlay.
+    let ctx = f.ctx(
+        Some("deepseek-official/deepseek-flash"),
+        Some(ReasoningEffort::Max),
+        91,
+    );
+    dsh_worker_from(&ctx, Some(&MockWorkerIsolation), Some(&user_dsh)).unwrap();
+    let body = std::fs::read_to_string(tmp_dsh_patch_path(&f.state, 91)).unwrap();
+    assert!(body.contains("    reasoningEffort: max\n"), "{body}");
+    assert!(!body.contains("reasoningEffort: low"), "{body}");
+
+    // A different model on the same provider keeps the user's configured
+    // effort; a different provider leaves its native default in force.
+    let ctx = f.ctx(Some("deepseek-official/deepseek-v4-pro"), None, 92);
+    dsh_worker_from(&ctx, Some(&MockWorkerIsolation), Some(&user_dsh)).unwrap();
+    let body = std::fs::read_to_string(tmp_dsh_patch_path(&f.state, 92)).unwrap();
+    assert!(body.contains("    model: \"deepseek-v4-pro\"\n"), "{body}");
+    assert!(body.contains("    reasoningEffort: low\n"), "{body}");
+
+    let ctx = f.ctx(Some("nvidia/z-ai/glm-5.3-flash"), None, 94);
+    dsh_worker_from(&ctx, Some(&MockWorkerIsolation), Some(&user_dsh)).unwrap();
+    let body = std::fs::read_to_string(tmp_dsh_patch_path(&f.state, 94)).unwrap();
+    assert!(body.contains("    provider: nvidia\n"), "{body}");
+    assert!(!body.contains("reasoningEffort"), "{body}");
+    assert_eq!(std::fs::read_to_string(&user_patch).unwrap(), original);
+
+    // An effort-only request keeps the provider/model selected by the user's
+    // profile and applies the explicit level to that model.
+    let ctx = f.ctx(None, Some(ReasoningEffort::Max), 93);
+    dsh_worker_from(&ctx, Some(&MockWorkerIsolation), Some(&user_dsh)).unwrap();
+    let body = std::fs::read_to_string(tmp_dsh_patch_path(&f.state, 93)).unwrap();
+    assert!(body.contains("    provider: deepseek-official\n"), "{body}");
+    assert!(body.contains("    model: \"deepseek-flash\"\n"), "{body}");
+    assert!(body.contains("    reasoningEffort: max\n"), "{body}");
+    assert_eq!(std::fs::read_to_string(&user_patch).unwrap(), original);
+
+    // The renderer also preserves an explicit native "off" while unspecified.
+    let off_patch = f._dir.path().join("off-profile.yml");
+    std::fs::write(
+        &off_patch,
+        "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: deepseek-flash\n    reasoningEffort: \"off\"\n",
+    )
+    .unwrap();
+    let rendered = render_dsh_patch_yaml_for_profile(
+        None,
+        Some("deepseek-official/deepseek-flash"),
+        None,
+        Some(&off_patch),
+    )
+    .unwrap();
+    assert!(
+        rendered.contains("    reasoningEffort: off\n"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn dsh_profile_reader_handles_quotes_comments_and_last_model_patch_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("cordis.patch.yml");
+    std::fs::write(
+        &profile,
+        "\
+- id: agent-default-model
+  config:
+    provider: \"deepseek-official\" # quoted route
+    model: 'deepseek-flash'
+    reasoningEffort: low # earlier selection
+- id: credentials
+  disabled: false
+- id: agent-default-model
+  config: {provider: deepseek-official, model: deepseek-v4-pro, reasoningEffort: \"max\"}
+",
+    )
+    .unwrap();
+    let rendered = render_dsh_patch_yaml_for_profile(
+        None,
+        Some("deepseek-official/deepseek-v4-pro"),
+        None,
+        Some(&profile),
+    )
+    .unwrap();
+    assert!(rendered.contains("    provider: deepseek-official\n"));
+    assert!(rendered.contains("    model: \"deepseek-v4-pro\"\n"));
+    assert!(
+        rendered.contains("    reasoningEffort: max\n"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn dsh_profile_unsupported_and_unresolved_effort_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, value) in [("medium", "medium"), ("xhigh", "xhigh")] {
+        let profile = dir.path().join(format!("profile-{label}.yml"));
+        std::fs::write(
+            &profile,
+            format!(
+                "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: deepseek-flash\n    reasoningEffort: {value}\n"
+            ),
+        )
+        .unwrap();
+        let error = match render_dsh_patch_yaml_for_profile(
+            None,
+            Some("deepseek-official/deepseek-flash"),
+            None,
+            Some(&profile),
+        ) {
+            Ok(_) => panic!("stored unsupported effort {label} must fail closed"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, Error::UnsupportedReasoningEffort { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(label), "{message}");
+        assert!(message.contains("off, low, high, max"), "{message}");
+
+        // An explicit, fully specified request intentionally replaces all
+        // three schema fields instead of inheriting the legacy invalid value.
+        let overridden = render_dsh_patch_yaml_for_profile(
+            None,
+            Some("deepseek-official/deepseek-flash"),
+            Some(ReasoningEffort::Max),
+            Some(&profile),
+        )
+        .unwrap();
+        assert!(overridden.contains("    reasoningEffort: max\n"));
+        assert!(!overridden.contains(label), "{overridden}");
+    }
+
+    let dynamic = dir.path().join("profile-dynamic.yml");
+    std::fs::write(
+        &dynamic,
+        "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: deepseek-flash\n    reasoningEffort: !!js \"context.reasoning ?? 'high'\"\n",
+    )
+    .unwrap();
+    for (model, effort) in [
+        (Some("deepseek-official/deepseek-flash"), None),
+        (None, Some(ReasoningEffort::Max)),
+    ] {
+        let error = match render_dsh_patch_yaml_for_profile(None, model, effort, Some(&dynamic)) {
+            Ok(_) => panic!("unresolved user model config must fail closed"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, Error::DshModelConfigUnresolved),
+            "{error:?}"
+        );
+    }
+    // With both requested model and effort explicit, every field that DSH's
+    // schema accepts is restated intentionally.
+    let explicit = render_dsh_patch_yaml_for_profile(
+        None,
+        Some("deepseek-official/deepseek-flash"),
+        Some(ReasoningEffort::Max),
+        Some(&dynamic),
+    )
+    .unwrap();
+    assert!(
+        explicit.contains("    reasoningEffort: max\n"),
+        "{explicit}"
+    );
+
+    let not_a_file = dir.path().join("profile-directory");
+    std::fs::create_dir(&not_a_file).unwrap();
+    let error = match render_dsh_patch_yaml_for_profile(
+        None,
+        Some("deepseek-official/deepseek-flash"),
+        None,
+        Some(&not_a_file),
+    ) {
+        Ok(_) => panic!("unreadable user profile must fail closed"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::DshProfileUnreadable), "{error:?}");
+
+    let spaced_dash = dir.path().join("profile-spaced-dash.yml");
+    std::fs::write(
+        &spaced_dash,
+        "-   id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: deepseek-flash\n    reasoningEffort: low\n",
+    )
+    .unwrap();
+    let preserved = render_dsh_patch_yaml_for_profile(
+        None,
+        Some("deepseek-official/deepseek-flash"),
+        None,
+        Some(&spaced_dash),
+    )
+    .unwrap();
+    assert!(
+        preserved.contains("    reasoningEffort: low\n"),
+        "{preserved}"
+    );
+
+    let flow = dir.path().join("profile-flow.yml");
+    std::fs::write(
+        &flow,
+        "- {id: agent-default-model, config: {provider: deepseek-official, model: deepseek-flash, reasoningEffort: low}}\n",
+    )
+    .unwrap();
+    let error = match render_dsh_patch_yaml_for_profile(
+        None,
+        Some("deepseek-official/deepseek-flash"),
+        None,
+        Some(&flow),
+    ) {
+        Ok(_) => panic!("unrecognized flow patch for the target row must fail closed"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, Error::DshModelConfigUnresolved),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn concurrent_dsh_worker_overlays_keep_distinct_efforts_and_clean_up() {
+    use std::sync::{Arc, Barrier};
+
+    let f = DshFixture::new();
+    let barrier = Arc::new(Barrier::new(3));
+    let cases = [
+        (101, Some(ReasoningEffort::Max), Some("max")),
+        (102, Some(ReasoningEffort::High), Some("high")),
+        (103, None, None),
+    ];
+    let patches: Vec<PathBuf> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(turn_id, effort, _)| {
+                let barrier = barrier.clone();
+                let fixture = &f;
+                scope.spawn(move || {
+                    let ctx =
+                        fixture.ctx(Some("deepseek-official/deepseek-flash"), effort, turn_id);
+                    barrier.wait();
+                    dsh_worker_from(&ctx, Some(&MockWorkerIsolation), None).unwrap();
+                    tmp_dsh_patch_path(&fixture.state, turn_id)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for ((_, _, expected), path) in cases.into_iter().zip(&patches) {
+        let body = std::fs::read_to_string(path).unwrap();
+        match expected {
+            Some(level) => assert!(
+                body.contains(&format!("    reasoningEffort: {level}\n")),
+                "{path:?}: {body}"
+            ),
+            None => assert!(!body.contains("reasoningEffort"), "{path:?}: {body}"),
+        }
+    }
+    assert_ne!(patches[0], patches[1]);
+    assert_ne!(patches[1], patches[2]);
+    assert_ne!(patches[0], patches[2]);
+    for path in patches {
+        std::fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+    }
+    let leftovers: Vec<_> = std::fs::read_dir(f.state.join("tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("dsh-patch-turn-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]

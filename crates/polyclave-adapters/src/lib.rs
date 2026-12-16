@@ -22,6 +22,7 @@ pub use dsh::{
     dsh_args, dsh_args_with_patch, dsh_args_with_patches, dsh_final_completed,
     dsh_final_failure_text, dsh_model_override, dsh_split_provider_model, dsh_user_headless_patch,
     dsh_user_headless_patch_from, dsh_worker, dsh_worker_from, parse_dsh, render_dsh_patch_yaml,
+    render_dsh_patch_yaml_for_profile, render_dsh_patch_yaml_with_effort,
 };
 pub use mcode::{
     is_mcode_signed_in, mcode_acp_reviewer, mcode_acp_worker, mcode_active_dir, mcode_data_dir,
@@ -95,7 +96,7 @@ pub const fn vendor_capabilities(vendor: Vendor) -> VendorCapabilities {
             hub_provider_kind: "dsh_cli",
             uses_host_staging: true,
             mcp_injection: McpInjection::DshPatchOverlay,
-            supports_reasoning_effort: false,
+            supports_reasoning_effort: true,
             requires_external_isolation: true,
         },
         Vendor::Mcode => VendorCapabilities {
@@ -136,6 +137,12 @@ pub enum Error {
     LoginNeedsRelink,
     #[error("configured login source unavailable; retry when its directory is readable")]
     LoginUnavailable,
+    #[error("dsh model '{model}' does not support reasoning effort '{requested}'; DeepSeek natively supports off, low, high, max and Polyclave accepts requesting low, high, max")]
+    UnsupportedReasoningEffort { model: String, requested: String },
+    #[error("dsh headless profile could not be read while preserving its agent-default-model configuration")]
+    DshProfileUnreadable,
+    #[error("dsh could not safely preserve the user's agent-default-model configuration; use literal provider/model/reasoningEffort values or pass both model and reasoning_effort explicitly")]
+    DshModelConfigUnresolved,
     #[error("worker setup failed")]
     Io(#[from] std::io::Error),
 }

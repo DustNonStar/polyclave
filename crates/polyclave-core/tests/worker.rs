@@ -1659,6 +1659,8 @@ async fn dsh_worker_end_to_end_stages_and_submits_with_strict_fake() {
     use std::os::unix::fs::PermissionsExt;
 
     let mut f = fixture().await;
+    let empty_user_dsh = f._temp.path().join("empty-user-dsh");
+    std::fs::create_dir_all(&empty_user_dsh).unwrap();
     let fake_dsh = f._temp.path().join("strict-e2e-dsh");
     let script = r#"#!/usr/bin/env python3
 import json, os, re, stat, sys, urllib.request
@@ -1685,6 +1687,7 @@ assert stat.S_IMODE(os.stat(patch_path).st_mode) == 0o600
 patch_text = open(patch_path, "r", encoding="utf-8").read()
 assert "- id: credentials\n  disabled: false\n" in patch_text, patch_text
 assert "- id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: \"deepseek-reasoner\"" in patch_text, patch_text
+assert "    reasoningEffort: max\n" in patch_text, patch_text
 assert "- insert:\n    - id: mcp-polyclave\n      name: '@deepseek-ai/dsh-mcp-client'" in patch_text, patch_text
 
 url = json.loads(re.search(r'^\s+url:\s+(".*")$', patch_text, re.M).group(1))
@@ -1732,6 +1735,7 @@ print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": {"ki
         .runner
         .clone()
         .with_dsh(fake_dsh)
+        .with_dsh_user_home(empty_user_dsh)
         .with_isolation(Some(Arc::new(PassThroughIsolation)));
 
     let msg = f
@@ -1760,6 +1764,7 @@ print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": {"ki
     req.request_id = "dsh-e2e-r1".into();
     req.vendor = polyclave_proto::Vendor::Dsh;
     req.model = Some("deepseek-reasoner".into());
+    req.reasoning_effort = Some(polyclave_proto::ReasoningEffort::Max);
     req.instructions = "edit allowed.txt".into();
     req.ticket_id = Some(ticket.id);
     let (admitted, _) = f.manager.accept(req).unwrap();
@@ -1819,6 +1824,387 @@ print(json.dumps({"type": "final", "sessionId": "dsh-e2e-thread", "reason": {"ki
         .next()
         .is_none());
     assert!(f._temp.path().join("state/isolated-homes/dsh").is_dir());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dsh_review_only_runner_passes_max_to_its_reviewer_overlay() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = fixture().await;
+    let fake_dsh = f._temp.path().join("review-only-dsh");
+    let script = r#"#!/usr/bin/env python3
+import json, os, re, sys, urllib.request
+
+argv = sys.argv[1:]
+assert argv[:3] == ["--profile", "headless", "--patch"], argv
+idx = 2
+patch_path = None
+while idx < len(argv) and argv[idx] == "--patch":
+    patch_path = argv[idx + 1]
+    idx += 2
+assert patch_path is not None, argv
+rest = argv[idx:]
+assert rest[:5] == ["--json", "--permission-mode", "workspace-write", "--approval-policy", "never"], rest
+assert rest[-1] == "-", rest
+
+patch_text = open(patch_path, "r", encoding="utf-8").read()
+assert "    provider: deepseek-official\n" in patch_text, patch_text
+assert "    model: \"deepseek-flash\"\n" in patch_text, patch_text
+assert "    reasoningEffort: max\n" in patch_text, patch_text
+
+url = json.loads(re.search(r'^\s+url:\s+(".*")$', patch_text, re.M).group(1))
+auth = json.loads(re.search(r'^\s+Authorization:\s+(".*")$', patch_text, re.M).group(1))
+prompt = sys.stdin.read()
+assert "This is a review-only Run" in prompt, prompt
+assert "commit_and_stage" not in prompt.splitlines()[2], prompt
+run_id = next(l[len("Run: "):] for l in prompt.splitlines() if l.startswith("Run: "))
+branch = next(l[len("Attempt branch: "):] for l in prompt.splitlines() if l.startswith("Attempt branch: "))
+
+payload = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+        "name": "submit_result",
+        "arguments": {
+            "run_id": run_id,
+            "branch": branch,
+            "complete": True,
+            "report": "VERDICT: APPROVE\nReview-only launch carried max.",
+        },
+    },
+}
+request = urllib.request.Request(
+    url,
+    data=json.dumps(payload).encode(),
+    headers={"Authorization": auth, "Content-Type": "application/json"},
+)
+with urllib.request.urlopen(request) as response:
+    assert response.status == 200
+    receipt = json.loads(response.read().decode())
+assert receipt["result"]["isError"] is False, receipt
+
+print(json.dumps({"type": "session", "sessionId": "dsh-review-max"}), flush=True)
+print(json.dumps({"type": "text", "text": "VERDICT: APPROVE"}), flush=True)
+print(json.dumps({
+    "type": "final",
+    "sessionId": "dsh-review-max",
+    "reason": {"kind": "completed"},
+    "text": "VERDICT: APPROVE",
+}), flush=True)
+"#;
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.runner = f
+        .runner
+        .clone()
+        .with_dsh(fake_dsh)
+        .with_isolation(Some(Arc::new(PassThroughIsolation)));
+
+    let msg = f
+        .manager
+        .store
+        .hub_enqueue("hub", "m-dsh-review-max", "review allowed.txt")
+        .unwrap();
+    let ticket = f
+        .manager
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "DSH review-only max",
+            json!({
+                "goal": "review allowed.txt",
+                "allowed_paths": ["allowed.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": ["report verdict"]
+            }),
+            2,
+        )
+        .unwrap();
+    let mut req = f.request.clone();
+    req.request_id = "dsh-review-max".into();
+    req.vendor = polyclave_proto::Vendor::Dsh;
+    req.model = Some("deepseek-official/deepseek-flash".into());
+    req.reasoning_effort = Some(polyclave_proto::ReasoningEffort::Max);
+    req.instructions = "Review only: inspect allowed.txt".into();
+    req.ticket_id = Some(ticket.id);
+    req.review_only = true;
+    let (admitted, _) = f.manager.accept(req).unwrap();
+    let job = f
+        .runner
+        .schedule(
+            &admitted.id,
+            TurnMode::Start,
+            "Review only: inspect allowed.txt".into(),
+        )
+        .unwrap();
+    let result = finished(job).await;
+    assert_eq!(result.status, RunStatus::Done, "{result:?}");
+    assert!(f
+        ._temp
+        .path()
+        .join("state/tmp")
+        .read_dir()
+        .unwrap()
+        .next()
+        .is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dsh_legacy_medium_effort_fails_loudly_before_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = fixture().await;
+    let fake_dsh = f._temp.path().join("unsupported-effort-dsh");
+    let marker = f._temp.path().join("unsupported-dsh-spawned");
+    let script = format!(
+        "#!/bin/sh\nprintf launched > '{}'\nexit 0\n",
+        marker.display()
+    );
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.runner = f
+        .runner
+        .clone()
+        .with_dsh(fake_dsh)
+        .with_isolation(Some(Arc::new(PassThroughIsolation)));
+
+    let mut req = f.request.clone();
+    req.request_id = "dsh-legacy-medium".into();
+    req.vendor = polyclave_proto::Vendor::Dsh;
+    req.model = Some("deepseek-official/deepseek-flash".into());
+    req.reasoning_effort = Some(polyclave_proto::ReasoningEffort::Medium);
+    req.instructions = "legacy stored medium".into();
+    let (admitted, _) = f.manager.accept(req).unwrap();
+    let job = f
+        .runner
+        .schedule(&admitted.id, TurnMode::Start, "legacy stored medium".into())
+        .unwrap();
+    let result = finished(job).await;
+    assert_eq!(result.status, RunStatus::Interrupted, "{result:?}");
+    let detail = result.detail.unwrap_or_default();
+    assert!(
+        detail.contains("deepseek-official/deepseek-flash"),
+        "{detail}"
+    );
+    assert!(detail.contains("reasoning effort 'medium'"), "{detail}");
+    assert!(detail.contains("off, low, high, max"), "{detail}");
+    assert!(detail.contains("low, high, max"), "{detail}");
+    assert!(!marker.exists(), "unsupported effort launched dsh");
+    let leftovers: Vec<_> = std::fs::read_dir(f._temp.path().join("state/tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("dsh-patch-turn-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_dsh_runs_keep_distinct_effort_overlays() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut f = fixture().await;
+    let empty_user_dsh = f._temp.path().join("empty-user-dsh");
+    std::fs::create_dir_all(&empty_user_dsh).unwrap();
+    let capture_dir = f._temp.path().join("dsh-effort-captures");
+    std::fs::create_dir_all(&capture_dir).unwrap();
+    let fake_dsh = f._temp.path().join("concurrent-dsh");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+argv = sys.argv[1:]
+assert argv[:2] == ["--profile", "headless"], argv
+i = 2
+patches = []
+while i < len(argv) and argv[i] == "--patch":
+    patches.append(argv[i + 1])
+    i += 2
+assert patches, argv
+prompt = sys.stdin.read()
+run_id = next(line[len("Run: "):] for line in prompt.splitlines() if line.startswith("Run: "))
+ready_dir = os.path.join({capture_dir:?}, "ready")
+os.makedirs(ready_dir, exist_ok=True)
+with open(os.path.join(ready_dir, run_id), "w", encoding="utf-8") as ready:
+    ready.write(patches[-1])
+release = os.path.join({capture_dir:?}, "release")
+deadline = time.monotonic() + 20
+while not os.path.exists(release):
+    if time.monotonic() > deadline:
+        raise RuntimeError("concurrent overlay barrier timed out")
+    time.sleep(0.01)
+overlay = open(patches[-1], "r", encoding="utf-8").read()
+name = f"{{run_id}}-{{time.time_ns()}}.yml"
+with open(os.path.join({capture_dir:?}, name), "w", encoding="utf-8") as out:
+    out.write(overlay)
+print(json.dumps({{"type": "session", "sessionId": "dsh-concurrent"}}), flush=True)
+print(json.dumps({{
+    "type": "final",
+    "sessionId": "dsh-concurrent",
+    "reason": {{"kind": "completed"}},
+    "text": "done",
+}}), flush=True)
+"#,
+        capture_dir = capture_dir.to_string_lossy()
+    );
+    std::fs::write(&fake_dsh, script).unwrap();
+    std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.runner = f
+        .runner
+        .clone()
+        .with_dsh(fake_dsh)
+        .with_dsh_user_home(empty_user_dsh)
+        .with_isolation(Some(Arc::new(PassThroughIsolation)));
+
+    let cases = [
+        (
+            "a",
+            Some(polyclave_proto::ReasoningEffort::Max),
+            Some("max"),
+        ),
+        (
+            "b",
+            Some(polyclave_proto::ReasoningEffort::High),
+            Some("high"),
+        ),
+        ("c", None, None),
+    ];
+    let mut admitted = Vec::new();
+    for (label, effort, _) in cases {
+        let mut req = f.request.clone();
+        req.request_id = format!("dsh-concurrent-{label}");
+        req.vendor = polyclave_proto::Vendor::Dsh;
+        req.model = Some("deepseek-official/deepseek-flash".into());
+        req.reasoning_effort = effort;
+        req.instructions = format!("concurrent DSH run {label}");
+        let (run, _) = f.manager.accept(req).unwrap();
+        admitted.push(run.id);
+    }
+    let jobs: Vec<_> = admitted
+        .iter()
+        .map(|run_id| {
+            f.runner
+                .schedule(run_id, TurnMode::Start, format!("concurrent run {run_id}"))
+                .unwrap()
+        })
+        .collect();
+    // Hold all three real worker processes until every Run has published its
+    // own overlay path. The test reads the live files before releasing them,
+    // proving the three configurations coexist rather than merely working when
+    // created one at a time.
+    let ready_dir = capture_dir.join("ready");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let ready = std::fs::read_dir(&ready_dir)
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0);
+        if ready >= admitted.len() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "only {ready} of {} concurrent DSH workers reached the overlay barrier",
+            admitted.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut live_patches = Vec::new();
+    for entry in std::fs::read_dir(&ready_dir).unwrap() {
+        let entry = entry.unwrap();
+        let run_id = entry.file_name().to_string_lossy().into_owned();
+        let patch = std::fs::read_to_string(entry.path()).unwrap();
+        let overlay = std::fs::read_to_string(&patch).unwrap();
+        live_patches.push((run_id, patch, overlay));
+    }
+    assert_eq!(live_patches.len(), admitted.len());
+    assert_eq!(
+        live_patches
+            .iter()
+            .map(|(_, patch, _)| patch)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        admitted.len(),
+        "concurrent Runs shared an overlay path: {live_patches:?}"
+    );
+    for ((_, _, expected), run_id) in cases.iter().zip(admitted.iter()) {
+        let found = live_patches
+            .iter()
+            .find(|(ready_run, _, _)| ready_run == run_id)
+            .unwrap_or_else(|| panic!("Run {run_id} is missing at the live barrier"));
+        match expected {
+            Some(level) => assert!(
+                found.2.contains(&format!("    reasoningEffort: {level}\n")),
+                "{}: {}",
+                found.1,
+                found.2
+            ),
+            None => assert!(!found.2.contains("reasoningEffort"), "{}", found.2),
+        }
+    }
+    std::fs::write(capture_dir.join("release"), b"go").unwrap();
+    for job in jobs {
+        let settled = finished(job).await;
+        assert_eq!(
+            settled.status,
+            RunStatus::Failed,
+            "fake worker exits without a receipt after its launch assertion: {settled:?}"
+        );
+    }
+
+    let mut captured: Vec<(String, String)> = std::fs::read_dir(&capture_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (entry.file_type().unwrap().is_file() && name.ends_with(".yml"))
+                .then(|| (name, std::fs::read_to_string(entry.path()).unwrap()))
+        })
+        .collect();
+    captured.sort();
+    for ((_label, _effort, expected), run_id) in cases.into_iter().zip(admitted.iter()) {
+        let files: Vec<_> = captured
+            .iter()
+            .filter(|(name, _)| name.starts_with(&format!("{run_id}-")))
+            .collect();
+        assert!(
+            !files.is_empty(),
+            "Run {run_id} never launched its DSH worker: {captured:?}"
+        );
+        for (name, overlay) in files {
+            assert!(
+                overlay.contains("    provider: deepseek-official\n")
+                    && overlay.contains("    model: \"deepseek-flash\"\n"),
+                "{name}: {overlay}"
+            );
+            match expected {
+                Some(level) => assert!(
+                    overlay.contains(&format!("    reasoningEffort: {level}\n")),
+                    "{name}: {overlay}"
+                ),
+                None => assert!(!overlay.contains("reasoningEffort"), "{name}: {overlay}"),
+            }
+        }
+    }
+    assert_eq!(
+        captured
+            .iter()
+            .filter(|(name, _)| admitted
+                .iter()
+                .any(|run_id| name.starts_with(run_id.as_str())))
+            .count(),
+        captured.len(),
+        "capture from an unexpected launch: {captured:?}"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(f._temp.path().join("state/tmp"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("dsh-patch-turn-") || name.starts_with("mcp-turn-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 /// A turn that fails during finalization must not leave the token-bearing
