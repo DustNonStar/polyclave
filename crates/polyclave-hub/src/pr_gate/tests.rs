@@ -9632,6 +9632,9 @@ fn formal_verdict_only_counts_one_unquoted_trailing_line() {
         "\tVERDICT: APPROVE",
     ] {
         assert!(report_verdict(invalid).is_err(), "{invalid}");
+    }
+}
+
 fn r54_git_fixture() -> GitFixture {
     let fix = setup_git_and_store();
     let project = fix._dir.path().join("work").to_string_lossy().into_owned();

@@ -290,6 +290,7 @@ struct CallParts {
     arguments: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Finish {
     Stop,
     ToolCalls,
