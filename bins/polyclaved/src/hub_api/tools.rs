@@ -684,28 +684,16 @@ impl Hub {
                 other => Error::Refused(format!("ticket update failed: {other}")),
             });
         }
-        // Only the explicit user input claimed by this turn can authorize a new budget.
-        let basis: i64 = self
-            .store
-            .read(|db| {
-                Ok(db.query_row(
-                    "SELECT m.id FROM messages m JOIN turns t ON t.id=m.turn_id
-             WHERE t.id=?1 AND t.status='running' AND t.phase='authorized' AND t.mcp_revoked=0
-             AND m.session_id=?2 AND m.source='user'",
-                    params![caller.turn, caller.session],
-                    |r| r.get(0),
-                )?)
-            })
-            .map_err(|_| Error::Policy)?;
-        if req.message_id.is_some_and(|id| id != basis) {
-            return Err(Error::Refused("message not found in this session".into()));
-        }
         if req.status.as_deref().is_some_and(|s| s != "active") {
             return Err(Error::Refused("new tickets must have active status".into()));
         }
-        let ticket = self.triage.explicit(
+        let ticket = self.triage.explicit_with_basis(
             &caller.session,
-            basis,
+            polyclave_store::TicketBasis::Turn {
+                id: caller.turn,
+                repo: caller.repo.clone(),
+                message: req.message_id,
+            },
             &req.title
                 .ok_or_else(|| Error::Refused("title is required".into()))?,
             req.mandate
@@ -899,7 +887,7 @@ pub(super) fn tool_list(hub: bool) -> Vec<Value> {
         let mandate = json!({"type":"object","properties":{"goal":string,"allowed_paths":strings,"forbidden_actions":strings,"acceptance_criteria":strings},
             "required":["goal","allowed_paths","forbidden_actions","acceptance_criteria"],"additionalProperties":false});
         tools.extend([
-            tool("create_or_update_ticket","Create a ticket from this turn's explicit user request with title and mandate. Supply ticket_id to update its title or close it within its original budget.",
+            tool("create_or_update_ticket","Create a ticket only from this turn's explicit user request. For batched inputs provide message_id and the exact user-approved ticket scope; otherwise ask for confirmation. Supply ticket_id to update its title or close it within its original budget.",
                 json!({"ticket_id":string,"message_id":line,"title":string,"mandate":mandate,"max_runs":{"type":"integer","minimum":1,"maximum":polyclave_store::MAX_TICKET_RUNS},
                     "status":{"enum":["active","blocked_on_user","done","cancelled"]}}),&[]),
             tool("dispatch_task","Dispatch only under an approved Ticket",json!({"ticket_id":string,"hub_session_id":string,"request_id":string,"vendor":string,

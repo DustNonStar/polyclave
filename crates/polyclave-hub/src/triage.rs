@@ -32,6 +32,14 @@ impl Mandate {
             })
     }
 }
+/// A retry of the same Lead action should not mint another basis or budget.
+/// Callers can supply a distinct request ID for a later, independent action.
+pub fn lead_action_key(scope: &serde_json::Value, text: &str, origin: Option<i64>) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(json!([scope, text, origin]).to_string().as_bytes());
+    format!("lead-action-{digest:x}")
+}
+
 /// The admission rule for an actor the host observed, given the policy row for
 /// that repository: `(mode, bot_actors, human_actors)`.
 ///
@@ -73,12 +81,18 @@ impl Triage {
         mandate: Mandate,
         max: u32,
     ) -> Result<TicketIntent> {
-        self.explicit_inner(hub, message, title, mandate, max)
+        self.explicit_with_basis(
+            hub,
+            polyclave_store::TicketBasis::Message(message),
+            title,
+            mandate,
+            max,
+        )
     }
-    fn explicit_inner(
+    pub fn explicit_with_basis(
         &self,
         hub: &str,
-        message: i64,
+        message: polyclave_store::TicketBasis,
         title: &str,
         mandate: Mandate,
         max: u32,
@@ -93,7 +107,7 @@ impl Triage {
         }
         let result = self
             .store
-            .hub_ticket_precise(hub, message, title, json!(mandate), max);
+            .hub_ticket_with_basis(hub, message, title, json!(mandate), max);
         result.map_err(|err| match err {
             polyclave_store::Error::TicketMessageNotFound => {
                 Error::Refused("message not found in this session".into())

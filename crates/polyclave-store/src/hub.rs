@@ -128,6 +128,15 @@ impl Store {
         })
     }
     pub fn hub_enqueue(&self, session: &str, intent: &str, text: &str) -> Result<HubMessage> {
+        // The legacy Council producer uses this reserved observation key.
+        // Only demote here; request names and displayed text never grant access.
+        if let Some(id) = intent
+            .strip_prefix("council:")
+            .and_then(|v| v.strip_suffix(":awaiting"))
+        {
+            let metadata = json!({"kind":HOST_OBSERVATION_KIND,"sender":"council","council_id":id});
+            return self.enqueue_hub_message("host", Some(metadata), session, intent, text, true);
+        }
         self.enqueue_hub_message("user", None, session, intent, text, true)
     }
 
@@ -138,20 +147,68 @@ impl Store {
         text: &str,
         metadata: Option<Value>,
     ) -> Result<HubMessage> {
-        self.enqueue_hub_message("user", metadata, session, intent, text, true)
+        let item =
+            self.enqueue_hub_message("user", metadata.clone(), session, intent, text, true)?;
+        if item.source != "user" || item.metadata != metadata {
+            return Err(Error::ConflictError);
+        }
+        Ok(item)
     }
 
-    /// Records a user-authored basis message for a Ticket without queuing it
-    /// for Hub execution, so creating a Ticket never interrupts or starts a Hub turn.
+    /// A relay by itself is a non-dispatching observation, not a human action.
     pub fn hub_record_basis(&self, session: &str, intent: &str, text: &str) -> Result<HubMessage> {
-        self.enqueue_hub_message("user", None, session, intent, text, false)
+        self.record_unqueued_observation(
+            session,
+            intent,
+            text,
+            json!({"kind":HOST_OBSERVATION_KIND,"sender":"lead"}),
+        )
+    }
+
+    /// Called only by the local owner endpoint. Retain the Lead's own summary
+    /// separately from any original input and bind this action to one exact scope.
+    pub fn hub_record_lead_action(
+        &self,
+        session: &str,
+        intent: &str,
+        text: &str,
+        scope: Value,
+        origin: Option<i64>,
+    ) -> Result<HubMessage> {
+        if scope.to_string().len() > 18_432 || !scope.is_object() {
+            return Err(Error::Invalid("invalid ticket scope"));
+        }
+        if let Some(id) = origin {
+            self.read(|db| user_basis(ticket_input(db, session, id)?, &scope, false).map(|_| ()))?;
+        }
+        let metadata = json!({"kind":HOST_OBSERVATION_KIND,"sender":"lead",
+            "ticket_scope":scope,"origin_message_id":origin});
+        self.record_unqueued_observation(session, intent, text, metadata)
+    }
+
+    fn record_unqueued_observation(
+        &self,
+        session: &str,
+        intent: &str,
+        text: &str,
+        metadata: Value,
+    ) -> Result<HubMessage> {
+        let item =
+            self.enqueue_hub_message("host", Some(metadata.clone()), session, intent, text, false)?;
+        if item.source != "host"
+            || item.queued
+            || item.turn_id.is_some()
+            || item.metadata.as_ref() != Some(&metadata)
+        {
+            return Err(Error::ConflictError);
+        }
+        Ok(item)
     }
 
     /// Queues something the host observed — an external PR comment, a review, a
     /// CI failure — rather than something the person wrote. It is stored with
     /// `source='host'`, so the Hub still reads it but it can never pass for the
-    /// user's own words, and it can never stand as a Ticket's basis message
-    /// (`hub_ticket` accepts only `source='user'`).
+    /// user's own words or stand as a Ticket's basis message.
     pub fn hub_enqueue_external(
         &self,
         session: &str,
@@ -567,6 +624,102 @@ impl Store {
     }
 }
 
+/// HTTP supplies an explicit action. A Hub tool can use only its own active turn.
+pub enum TicketBasis {
+    Message(i64),
+    Turn {
+        id: i64,
+        repo: String,
+        message: Option<i64>,
+    },
+}
+
+fn ticket_input(db: &Connection, hub: &str, id: i64) -> Result<HubMessage> {
+    // Pre-fix Council summaries and synthetic Lead rows were marked as "user".
+    // Keep their history, but never mint a new budget from those legacy keys.
+    db.query_row(
+        &format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages m
+        JOIN hub_input_requests i ON i.message_id=m.id AND i.session_id=m.session_id
+        WHERE m.session_id=?1 AND m.id=?2 AND i.request_id NOT GLOB 'council:*:awaiting'
+          AND NOT (m.source='user' AND i.request_id GLOB 'lead-ticket-*')"
+        ),
+        params![hub, id],
+        row,
+    )
+    .optional()?
+    .ok_or(Error::TicketMessageNotFound)
+}
+
+fn user_basis(m: HubMessage, scope: &Value, scoped: bool) -> Result<HubMessage> {
+    if m.source != "user" {
+        return Err(Error::TicketMessageNotFound);
+    }
+    // Only the authenticated user and the local reviewer have user authority.
+    let meta = m.metadata.as_ref();
+    if let Some(metadata) = meta {
+        let fields = metadata.as_object().ok_or(Error::TicketMessageNotFound)?;
+        for (key, value) in fields {
+            match key.as_str() {
+                "sender" if value == "reviewer" => (),
+                "ticket_scope" if value == scope => (),
+                _ => return Err(Error::TicketMessageNotFound),
+            }
+        }
+    }
+    if scoped && meta.is_none_or(|v| v.get("ticket_scope").is_none()) {
+        return Err(Error::TicketMessageNotFound);
+    }
+    Ok(m)
+}
+
+fn resolve_basis(db: &Connection, hub: &str, basis: TicketBasis, scope: &Value) -> Result<i64> {
+    match basis {
+        TicketBasis::Message(id) => {
+            let m = ticket_input(db, hub, id)?;
+            if m.source == "host" && !m.queued && m.turn_id.is_none() {
+                let meta = m.metadata.ok_or(Error::TicketMessageNotFound)?;
+                if meta["sender"] != "lead" || meta.get("ticket_scope") != Some(scope) {
+                    return Err(Error::TicketMessageNotFound);
+                }
+                // The authenticated Lead may also issue a scoped local action
+                // without an in-app original. Its text is never user-authored.
+                return match meta.get("origin_message_id") {
+                    Some(Value::Null) => Ok(id),
+                    Some(v) => {
+                        let original = v.as_i64().ok_or(Error::TicketMessageNotFound)?;
+                        user_basis(ticket_input(db, hub, original)?, scope, false).map(|m| m.id)
+                    }
+                    None => Err(Error::TicketMessageNotFound),
+                };
+            }
+            user_basis(m, scope, false).map(|m| m.id)
+        }
+        TicketBasis::Turn { id, repo, message } => {
+            // Check revocation, membership, scope and creation in the same writer
+            // transaction. A coalesced turn cannot authorize from arbitrary prose.
+            let (count, first): (i64, Option<i64>) = db.query_row(
+                "SELECT count(*),min(m.id) FROM turns t JOIN sessions s ON s.id=t.session_id
+                 JOIN messages m ON m.turn_id=t.id AND m.session_id=s.id
+                 WHERE t.id=?1 AND s.id=?2 AND s.repo_cwd=?3 AND t.mode='hub'
+                   AND t.status='running' AND t.phase='authorized' AND t.mcp_revoked=0",
+                params![id, hub, repo],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let chosen = match (count, message) {
+                (1, None) => first.ok_or(Error::TicketMessageNotFound)?,
+                (n, Some(mid)) if n > 0 => mid,
+                _ => return Err(Error::TicketMessageNotFound),
+            };
+            let m = user_basis(ticket_input(db, hub, chosen)?, scope, count > 1)?;
+            if m.turn_id != Some(id) {
+                return Err(Error::TicketMessageNotFound);
+            }
+            Ok(chosen)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TicketIntent {
     pub id: String,
@@ -645,12 +798,12 @@ impl Store {
         mandate: Value,
         max: u32,
     ) -> Result<TicketIntent> {
-        self.hub_ticket_inner(hub, source, title, mandate, max)
+        self.hub_ticket_with_basis(hub, TicketBasis::Message(source), title, mandate, max)
     }
-    fn hub_ticket_inner(
+    pub fn hub_ticket_with_basis(
         &self,
         hub: &str,
-        source: i64,
+        basis: TicketBasis,
         title: &str,
         mandate: Value,
         max: u32,
@@ -664,8 +817,9 @@ impl Store {
         }
         let (hub, title) = (hub.to_owned(), title.to_owned());
         self.write(move|db|{
-            let repo:String=db.query_row("SELECT s.repo_cwd FROM sessions s JOIN messages m ON m.session_id=s.id
-                WHERE s.id=?1 AND s.role='hub' AND m.id=?2 AND m.source='user'",params![hub,source],|r|r.get(0)).optional()?.ok_or(Error::TicketMessageNotFound)?;
+            let repo:String=db.query_row("SELECT repo_cwd FROM sessions WHERE id=?1 AND role='hub'",
+                [&hub],|r|r.get(0)).optional()?.ok_or(Error::TicketMessageNotFound)?;
+            let source = resolve_basis(db, &hub, basis, &json!({"title":title,"mandate":mandate,"max_runs":max}))?;
             let existing:Option<(String,String,String,u32)>=db.query_row("SELECT id,title,mandate_json,max_runs FROM tickets WHERE basis_msg_id=?1",
                 [source],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             let data=mandate.to_string();
@@ -1178,5 +1332,41 @@ mod turn_end_tests {
             .unwrap();
         assert_eq!(turn_id, Some(turn.id));
         assert_eq!(queued, 0);
+    }
+}
+
+#[cfg(test)]
+mod ticket_authority_tests {
+    use super::*;
+
+    #[test]
+    fn a_withdrawn_original_cannot_be_replaced_by_the_lead_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let (hub, _) = store.project_hub("/repo", "Hub").unwrap();
+        let original = store.hub_enqueue(&hub, "request", "Fix README").unwrap();
+        let target = json!({"title":"Fix","mandate":{"goal":"Fix README"},"max_runs":1});
+        let relay = store
+            .hub_record_lead_action(&hub, "relay", "Summary", target.clone(), Some(original.id))
+            .unwrap();
+        assert!(store.hub_record_basis(&hub, "relay", "Summary").is_err());
+        assert!(store
+            .hub_record_basis(&hub, "request", "Fix README")
+            .is_err());
+        store.hub_withdraw_message(&hub, original.id).unwrap();
+        let create = |id| store.hub_ticket(&hub, id, "Fix", target["mandate"].clone(), 1);
+        assert!(create(relay.id).is_err());
+        let historical = store
+            .hub_enqueue_with_metadata(&hub, "lead-ticket-legacy", "Summary", None)
+            .unwrap();
+        assert!(create(historical.id).is_err());
+        assert!(store.hub_tickets().unwrap().is_empty());
+        // The request key can be reused after withdrawal, not the withdrawn identity.
+        let fresh = store.hub_enqueue(&hub, "request", "Fix README").unwrap();
+        assert_ne!(fresh.id, original.id);
+        assert!(create(relay.id).is_err());
+        let ticket = create(fresh.id).unwrap();
+        assert_eq!(create(fresh.id).unwrap().id, ticket.id);
+        assert_eq!(store.hub_tickets().unwrap().len(), 1);
     }
 }

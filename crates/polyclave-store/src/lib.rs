@@ -12,7 +12,7 @@ pub mod role_presets;
 mod scm_cursors;
 pub mod test_results;
 pub use hub::{
-    ApiHistoryRow, HubCompletion, HubMessage, HubTurn, ThreadDelta, TicketIntent,
+    ApiHistoryRow, HubCompletion, HubMessage, HubTurn, ThreadDelta, TicketBasis, TicketIntent,
     HOST_OBSERVATION_KIND,
 };
 pub use project_delete::{DeletedProject, LiveWork};

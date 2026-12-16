@@ -164,16 +164,29 @@ pub fn is_host_observation(message: &polyclave_store::HubMessage) -> bool {
 /// The text this message contributes to the prompt. A host observation is
 /// prefixed; the person's own words are left exactly as written.
 pub fn prompt_text(message: &polyclave_store::HubMessage) -> String {
-    if message.source == "user"
-        && message
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("sender"))
-            .and_then(|v| v.as_str())
-            == Some("reviewer")
-    {
+    let metadata = message.metadata.as_ref();
+    let sender = metadata
+        .and_then(|m| m.get("sender"))
+        .and_then(Value::as_str);
+    if message.source == "user" {
+        let reviewer = sender == Some("reviewer");
+        if let Some(scope) = metadata.and_then(|m| m.get("ticket_scope")) {
+            let author = if reviewer { "merge reviewer" } else { "user" };
+            return format!(
+                "[{author} input, message_id={}, ticket_scope={scope}]\n{}",
+                message.id, message.text
+            );
+        }
+        if reviewer {
+            return format!(
+                "[Message from the merge reviewer, relayed by the user]\n{}",
+                message.text
+            );
+        }
+    }
+    if message.source == "host" && sender == Some("lead") {
         format!(
-            "[Message from the merge reviewer, relayed by the user]\n{}",
+            "{HOST_OBSERVATION_PREFIX}[Lead summary, not a new request] {}",
             message.text
         )
     } else if is_host_observation(message) {

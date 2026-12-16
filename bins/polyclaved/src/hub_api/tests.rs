@@ -773,6 +773,248 @@ async fn manual_ticket_close_refuses_missing_and_closed_tickets() {
     hub.close().await;
 }
 
+mod ticket_provenance {
+    use super::*;
+
+    fn scope() -> Value {
+        json!({"title":"Doc fix","mandate":{"goal":"Fix README","allowed_paths":["README.md"],
+            "forbidden_actions":[],"acceptance_criteria":[]},"max_runs":1})
+    }
+
+    async fn post(hub: &Hub, action: &str, body: Value) -> (StatusCode, Value) {
+        let response = router(hub.clone())
+            .oneshot(
+                Request::post(format!("/sessions/hub/{action}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (code, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn mixed_turn_cannot_borrow_authority_from_another_input() {
+        let (_dir, hub, _rx) = test_hub().await;
+        let chat = hub
+            .store
+            .hub_enqueue("hub", "chat", "What changed?")
+            .unwrap();
+        let notice = hub
+            .store
+            .hub_enqueue_external("hub", "notice", "CI result")
+            .unwrap();
+        let auth = hub
+            .store
+            .hub_enqueue_with_metadata(
+                "hub",
+                "apply",
+                "Fix README",
+                Some(json!({"ticket_scope":scope()})),
+            )
+            .unwrap();
+        let (other, _) = hub.store.project_hub("/other", "other").unwrap();
+        let foreign = hub
+            .store
+            .hub_enqueue(&other, "apply", "Fix README")
+            .unwrap();
+        let claim = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.inputs.len(), 3);
+        hub.store.hub_authorize(claim.id, None).unwrap();
+        let caller = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+        let create = |v| hub.tool(&caller, "create_or_update_ticket", v);
+        assert!(create(scope()).is_err());
+        let mut request = scope();
+        for id in [chat.id, notice.id, foreign.id] {
+            request["message_id"] = json!(id);
+            assert!(create(request.clone()).is_err());
+        }
+        request["message_id"] = json!(auth.id);
+        let mut broader = request.clone();
+        broader["mandate"]["allowed_paths"] = json!(["src"]);
+        assert!(create(broader).is_err());
+        let mut more = request.clone();
+        more["max_runs"] = json!(2);
+        assert!(create(more).is_err());
+        assert!(hub
+            .tool(
+                &ToolScope::new(claim.id, "hub", "hub", "/other"),
+                "create_or_update_ticket",
+                request.clone()
+            )
+            .is_err());
+        let id = create(request.clone()).unwrap()["id"].clone();
+        assert_eq!(create(request.clone()).unwrap()["id"], id);
+        assert_eq!(post(&hub, "tickets", request.clone()).await.1["id"], id);
+        let recorded: i64 = hub
+            .store
+            .read(|db| Ok(db.query_row("SELECT basis_msg_id FROM tickets", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(recorded, auth.id);
+        hub.store.hub_end_without_reply(claim.id, "cancel").unwrap();
+        assert!(create(request).is_err());
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn council_and_unlinked_rows_never_authorize_http_or_tools() {
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.store
+            .set_review_policy(
+                ReviewMode::DailyHeterogeneous,
+                vec![],
+                3,
+                polyclave_proto::ScmPolicy::Strict,
+            )
+            .unwrap();
+        hub.set_council_participants(vec![CouncilParticipant {
+            reasoning_effort: None,
+            vendor: Vendor::Codex,
+            model: "fixture".into(),
+            provider: Arc::new(MockCouncilProvider {
+                summary: "Plan A".into(),
+                vendor_leak_check: "fixture-only-marker".into(),
+            }),
+        }]);
+        hub.store
+            .hub_enqueue("hub", "discuss", "Compare A and B")
+            .unwrap();
+        let discussion = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        hub.store.hub_authorize(discussion.id, None).unwrap();
+        let council = hub
+            .call_tool(
+                &ToolScope::new(discussion.id, "hub", "hub", &discussion.repo),
+                "start_council",
+                json!({"prompt":"Compare A and B","level":"direction"}),
+            )
+            .await
+            .unwrap();
+        hub.store
+            .hub_end_without_reply(discussion.id, "exit")
+            .unwrap();
+        let observation = hub
+            .store
+            .hub_messages("hub")
+            .unwrap()
+            .into_iter()
+            .find(|m| m.queued)
+            .unwrap();
+        assert_eq!(observation.source, "host");
+        assert!(observation.text.contains("Plan A"));
+        assert_eq!(observation.metadata.unwrap()["council_id"], council["id"]);
+        let only = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        hub.store.hub_authorize(only.id, None).unwrap();
+        assert!(hub
+            .tool(
+                &ToolScope::new(only.id, "hub", "hub", &only.repo),
+                "create_or_update_ticket",
+                scope()
+            )
+            .is_err());
+        hub.store.hub_end_without_reply(only.id, "exit").unwrap();
+        let old = hub
+            .store
+            .hub_enqueue_with_metadata("hub", "council:old:awaiting", "Earlier proposal", None)
+            .unwrap();
+        let missing: i64 = hub.store.write(|db| {
+            db.execute("INSERT INTO messages(session_id,source,text,queued,created_at) VALUES('hub','user','No origin',1,'now')",[])?;
+            Ok(db.last_insert_rowid())
+        }).unwrap();
+        let unverified = hub
+            .store
+            .hub_record_basis("hub", "relay", "Forwarded text")
+            .unwrap();
+        let claim = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        hub.store.hub_authorize(claim.id, None).unwrap();
+        let caller = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+        for id in [observation.id, old.id, missing, unverified.id] {
+            let mut request = scope();
+            request["message_id"] = json!(id);
+            assert!(!post(&hub, "tickets", request.clone()).await.0.is_success());
+            assert!(hub
+                .tool(&caller, "create_or_update_ticket", request)
+                .is_err());
+        }
+        hub.store.hub_end_without_reply(claim.id, "exit").unwrap();
+        let reviewer = hub
+            .store
+            .hub_enqueue_with_metadata(
+                "hub",
+                "reviewer",
+                "Fix README",
+                Some(json!({"sender":"reviewer"})),
+            )
+            .unwrap();
+        let mut request = scope();
+        request["message_id"] = json!(reviewer.id);
+        assert!(post(&hub, "tickets", request).await.0.is_success());
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn lead_forward_links_original_and_never_grants_a_second_budget() {
+        let (_dir, hub, _rx) = test_hub().await;
+        let original = hub
+            .store
+            .hub_enqueue("hub", "direct", "Fix README")
+            .unwrap();
+        let body = json!({"request_id":"action-1","basis_only":true,"text":"Agent summary",
+            "ticket_scope":scope(),"origin_message_id":original.id});
+        let (status, msg) = post(&hub, "messages", body.clone()).await;
+        assert!(status.is_success(), "{msg}");
+        assert_eq!(msg["source"], "host");
+        assert_eq!(msg["metadata"]["sender"], "lead");
+        assert_eq!(msg["metadata"]["origin_message_id"], original.id);
+        assert_eq!(msg["queued"], false);
+        assert_eq!(
+            post(&hub, "messages", body.clone()).await.1["id"],
+            msg["id"]
+        );
+        let mut changed = body.clone();
+        changed["ticket_scope"]["max_runs"] = json!(2);
+        assert!(!post(&hub, "messages", changed).await.0.is_success());
+        let mut request = scope();
+        request["message_id"] = msg["id"].clone();
+        let (status, ticket) = post(&hub, "tickets", request.clone()).await;
+        assert!(status.is_success(), "{ticket}");
+        let mut more = request.clone();
+        more["max_runs"] = json!(2);
+        assert!(!post(&hub, "tickets", more).await.0.is_success());
+        request["message_id"] = json!(original.id);
+        assert_eq!(post(&hub, "tickets", request).await.1["id"], ticket["id"]);
+        let (other, _) = hub.store.project_hub("/other", "other").unwrap();
+        let outside = hub
+            .store
+            .hub_enqueue(&other, "original", "Fix README")
+            .unwrap();
+        let mut invalid = body;
+        invalid["request_id"] = json!("action-2");
+        invalid["origin_message_id"] = json!(outside.id);
+        assert!(!post(&hub, "messages", invalid).await.0.is_success());
+        assert_eq!(hub.store.hub_messages("hub").unwrap()[0].text, "Fix README");
+        hub.close().await;
+    }
+}
+
 #[tokio::test]
 async fn ticket_tool_mcp_reports_missing_title() {
     let (_dir, hub, _rx) = test_hub().await;
