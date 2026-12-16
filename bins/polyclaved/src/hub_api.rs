@@ -2296,6 +2296,11 @@ impl Hub {
                 Err(_) => return Err(Error::Store),
             };
             let existing_repo_cwd = match self.runs.get(&existing.run_id) {
+                Ok(run) if run.hub_session_id != req_run.hub_session_id => {
+                    return Err(Error::Refused(
+                        "cannot resume a gate for another Hub or repo_cwd".into(),
+                    ));
+                }
                 Ok(run) => run.repo_cwd,
                 Err(polyclave_store::Error::NotFound) => {
                     return Err(Error::Refused(format!(
@@ -2996,6 +3001,10 @@ impl Hub {
                 Err(_) => return Err(PrGatePrepError::Internal),
             }
         };
+        // The optional caller ID is an assertion, never a routing override.
+        // Check it after resolving a Run, Ticket or gate, before any gate work.
+        let hub_session_id =
+            gate_notice_owner(&self.store, &run, inputs.hub_session_id.as_deref())?;
         if let Some(req_repo) = inputs.repo_cwd.as_deref() {
             let same_project = match (
                 polyclave_os::canonical_real_path(FsPath::new(&run.repo_cwd)),
@@ -3317,9 +3326,6 @@ impl Hub {
         } else {
             self.resolve_gate_reviewers(&run, mode, inputs.reviewers, &policy)?
         };
-        let hub_session_id = inputs
-            .hub_session_id
-            .or_else(|| Some(run.hub_session_id.clone()));
         let deps = self
             .pr_gate_deps(
                 kind == polyclave_proto::PrGateKind::JobBranch
@@ -3339,7 +3345,7 @@ impl Hub {
             review_mode: Some(mode),
             max_revise_rounds: Some(policy.max_revise_rounds),
             run_id: run.id.clone(),
-            hub_session_id,
+            hub_session_id: Some(hub_session_id),
             repo_cwd,
             cargo_target_dir,
             mirror_path: PathBuf::from(mirror_remote),
@@ -4024,6 +4030,35 @@ pub(crate) struct PrGateRunInputs {
     pub reviewers: Option<Vec<ReviewerSpec>>,
     pub review_mode: Option<ReviewMode>,
     pub work_list: Option<String>,
+}
+
+fn gate_notice_owner(
+    store: &Store,
+    run: &polyclave_proto::RunDto,
+    supplied: Option<&str>,
+) -> Result<String, PrGatePrepError> {
+    const MISMATCH: &str = "gate notification session does not match the Run owner and repo_cwd";
+    if supplied.is_some_and(|id| id != run.hub_session_id) {
+        return Err(PrGatePrepError::Invalid(MISMATCH));
+    }
+    let (role, repo, _) = store
+        .hub_scope(&run.hub_session_id)
+        .map_err(|err| match err {
+            polyclave_store::Error::NotFound => PrGatePrepError::Invalid(MISMATCH),
+            _ => PrGatePrepError::Internal,
+        })?;
+    let same_project = repo == run.repo_cwd
+        || matches!(
+            (
+                polyclave_os::canonical_real_path(FsPath::new(&repo)),
+                polyclave_os::canonical_real_path(FsPath::new(&run.repo_cwd)),
+            ),
+            (Ok(a), Ok(b)) if a == b
+        );
+    if role != "hub" || !same_project {
+        return Err(PrGatePrepError::Invalid(MISMATCH));
+    }
+    Ok(run.hub_session_id.clone())
 }
 
 fn derive_job_work_list(store: &Store, ticket_id: &str, repo_cwd: &str) -> String {

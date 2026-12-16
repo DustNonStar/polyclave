@@ -971,6 +971,123 @@ async fn ticket_tool_refusals_explain_invalid_inputs_and_updates() {
 }
 
 #[tokio::test]
+async fn gate_notices_follow_the_run_owner_on_http_retry_with_or_without_a_hint() {
+    for explicit in [false, true] {
+        let (dir, hub, _rx) = test_hub().await;
+        let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+        hub.store
+            .set_review_policy(
+                ReviewMode::Off,
+                vec![],
+                3,
+                polyclave_proto::ScmPolicy::LocalOnly,
+            )
+            .unwrap();
+        // A second project, a historical Hub alias for the same checkout,
+        // and a non-Hub session must never become the notification destination.
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let other = other.to_str().unwrap().to_owned();
+        let alias = dir
+            .path()
+            .join("repo")
+            .join(".")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        hub.store.write(move |db| {
+            for (id, repo) in [("another-project", other), ("another-hub", alias)] {
+                db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                       VALUES(?1,'Hub','hub',?2,'api','m1','now')", params![id,repo])?;
+            }
+            Ok(())
+        }).unwrap();
+        let app = daemon_router(&hub);
+        let path = format!("/api/pr-gates/{run_id}/run");
+        for wrong in ["another-project", "another-hub", "w-gate", "missing", ""] {
+            let res = app
+                .clone()
+                .oneshot(authed_post(&path, json!({"hub_session_id": wrong})))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{wrong}");
+        }
+        assert!(hub.store.list_pr_gates().unwrap().is_empty());
+        assert!(hub.lifecycle.sessions.lock().unwrap().is_empty());
+
+        // Correcting the hint, or omitting it, must still allow exactly one
+        // admission and one actual awaiting-human notice in the owner's inbox.
+        let input = if explicit {
+            json!({"hub_session_id":"hub"})
+        } else {
+            json!({})
+        };
+        let res = app
+            .clone()
+            .oneshot(authed_post(&path, input))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let gate: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let id = gate["id"].as_str().unwrap();
+        hub.wait_pr_gate(id).await;
+        assert_eq!(
+            hub.store.pr_gate(id).unwrap().status,
+            polyclave_proto::PrGateStatus::AwaitingHumanApproval
+        );
+        let res = app
+            .oneshot(authed_post(
+                &format!("/api/pr-gates/{id}/run"),
+                json!({"hub_session_id":"another-project"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let notices = hub.store.hub_messages("hub").unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].source, "host");
+        assert!(notices[0].queued && notices[0].text.contains(id));
+        assert_eq!(hub.store.list_pr_gates().unwrap().len(), 1);
+        for other in ["another-project", "another-hub", "w-gate"] {
+            assert!(hub.store.hub_messages(other).unwrap().is_empty());
+        }
+        hub.close().await;
+    }
+}
+
+#[tokio::test]
+async fn gate_notices_require_the_run_owner_to_still_represent_its_project() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (_run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    hub.store
+        .set_review_policy(
+            ReviewMode::Off,
+            vec![],
+            3,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE sessions SET repo_cwd='moved' WHERE id='hub'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let res = daemon_router(&hub)
+        .oneshot(authed_post(
+            "/api/pr-gates/t-gate/run",
+            json!({"hub_session_id":"hub"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    assert!(hub.store.hub_messages("hub").unwrap().is_empty());
+    hub.close().await;
+}
+
+#[tokio::test]
 async fn async_gate_failure_persists_sanitized_notice_and_detail() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
