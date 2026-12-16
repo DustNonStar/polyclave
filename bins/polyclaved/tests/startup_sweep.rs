@@ -23,12 +23,15 @@ fn startup_sweeps_failed_worktree_but_keeps_recent_and_review_caches() {
             INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at) VALUES('t','hub','/repo','Test','{}','explicit_user','active','now','now');")?;
         for (id, status) in [("r00000001", "failed"), ("r00000002", "done"), ("r00000003", "needs_review")] {
             let path = worktrees.join(format!("{id}-a1"));
-            std::fs::create_dir_all(path.join("target")).unwrap();
-            std::fs::write(path.join("target/data"), b"cache").unwrap();
+            std::fs::create_dir_all(&path).unwrap();
+            polyclave_core::worktree::create_build_cache(worktrees.parent().unwrap(),&path,&path.join("target"),&[("data",b"cache")]).unwrap();
+            std::fs::create_dir(path.join("dist")).unwrap();
+            std::fs::write(path.join("dist/only-result"),b"keep").unwrap();
             db.execute("INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at) VALUES(?1,'Worker','worker','/repo','p','default','now')", [id])?;
             db.execute("INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,created_at,updated_at) VALUES(?1,'t','hub',?1,?1,'/repo','codex','do','/mirror','main','base',?2,'now','now')", rusqlite::params![id, status])?;
             db.execute("INSERT INTO attempts(run_id,attempt_no,branch,worktree_path,status,created_at) VALUES(?1,1,'agent/run/a1',?2,'completed','now')", rusqlite::params![id, path.to_str().unwrap()])?;
         }
+        db.execute("UPDATE runs SET updated_at='2001-01-01' WHERE id IN ('r00000001','r00000003')",[])?;
         Ok(())
     }).unwrap();
     drop(store);
@@ -71,6 +74,10 @@ fn startup_sweeps_failed_worktree_but_keeps_recent_and_review_caches() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("background sweep timed out");
     assert!(!state.path().join("worktrees/r00000001-a1/target").exists());
+    assert_eq!(
+        std::fs::read(state.path().join("worktrees/r00000001-a1/dist/only-result")).unwrap(),
+        b"keep"
+    );
     assert!(state.path().join("worktrees/r00000002-a1/target").exists());
     assert!(state.path().join("worktrees/r00000003-a1/target").exists());
 }

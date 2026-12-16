@@ -1029,7 +1029,7 @@ impl TurnRunner {
             if end == EndReason::NeverStarted && writer == WriterCheck::Excluded {
                 reservation::release_unstarted(db, &r)?;
             }
-            change(db,ChangeTopic::Run,&id,&r)?;
+            crate::runs::record_settlement(db, &r)?;
             Ok(Some(r))
         })
     }

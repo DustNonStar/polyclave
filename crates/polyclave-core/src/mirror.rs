@@ -512,7 +512,8 @@ impl MirrorManager {
                 return Err(GitError::Invalid("mirror tip changed since the result"));
             }
             let dest = format!("refs/heads/polyclave/{}", a.run.id);
-            self.fetch(repo, &a.run.mirror, &format!("{r}:{dest}"))?;
+            // Do not re-resolve a mutable source between the check and pullback.
+            self.fetch(repo, &a.run.mirror, &format!("{result}:{dest}"))?;
             if self.ref_tip(repo, &dest)?.as_deref() != Some(result) {
                 return Err(GitError::Invalid(
                     "local result ref differs from verified tip",
