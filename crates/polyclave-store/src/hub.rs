@@ -165,6 +165,22 @@ impl Store {
         )
     }
 
+    /// A reference is available as history to the next actual request. It
+    /// never queues work, wakes a provider, or acts as a user instruction.
+    pub fn hub_record_reference(
+        &self,
+        session: &str,
+        intent: &str,
+        text: &str,
+    ) -> Result<HubMessage> {
+        self.record_unqueued_observation(
+            session,
+            intent,
+            text,
+            json!({"kind":"user_reference","sender":"user"}),
+        )
+    }
+
     /// Called only by the local owner endpoint. Retain the Lead's own summary
     /// separately from any original input and bind this action to one exact scope.
     pub fn hub_record_lead_action(
@@ -1368,5 +1384,41 @@ mod ticket_authority_tests {
         let ticket = create(fresh.id).unwrap();
         assert_eq!(create(fresh.id).unwrap().id, ticket.id);
         assert_eq!(store.hub_tickets().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn references_are_idempotent_but_never_interchangeable_with_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let (hub, _) = store.project_hub("/repo", "Hub").unwrap();
+        let item = store.hub_record_reference(&hub, "ref", "Article").unwrap();
+        assert_eq!(
+            store.hub_record_reference(&hub, "ref", "Article").unwrap(),
+            item
+        );
+        assert!(!item.queued);
+        assert!(store.hub_record_reference(&hub, "ref", "Changed").is_err());
+        assert!(store
+            .hub_enqueue_with_metadata(&hub, "ref", "Article", None)
+            .is_err());
+        assert!(store.hub_record_basis(&hub, "ref", "Article").is_err());
+        assert!(store
+            .hub_ticket(&hub, item.id, "Do it", json!({}), 1)
+            .is_err());
+        assert!(store.hub_claim(&hub, "host", "boot").unwrap().is_none());
+        let request = store
+            .hub_enqueue_with_metadata(&hub, "ask", "Summarize this", None)
+            .unwrap();
+        assert!(store
+            .hub_record_reference(&hub, "ask", "Summarize this")
+            .is_err());
+        let claim = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+        assert_eq!(claim.inputs.len(), 1);
+        assert_eq!(claim.input.id, request.id);
+        assert!(store
+            .hub_delta(&claim, true)
+            .unwrap()
+            .messages
+            .contains(&item));
     }
 }

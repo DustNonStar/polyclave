@@ -696,6 +696,8 @@ struct Input {
     text: String,
     #[serde(default)]
     basis_only: bool,
+    #[serde(default)]
+    reference_only: bool,
     metadata: Option<Value>,
     ticket_scope: Option<TicketScope>,
     origin_message_id: Option<i64>,
@@ -712,6 +714,26 @@ async fn enqueue(
             "unavailable",
             "Hub is shutting down",
         ));
+    }
+    if input.reference_only {
+        if input.basis_only
+            || input.metadata.is_some()
+            || input.ticket_scope.is_some()
+            || input.origin_message_id.is_some()
+        {
+            return Err(HttpError(
+                StatusCode::BAD_REQUEST,
+                "invalid_reference",
+                "Reference material cannot be an authorization",
+            ));
+        }
+        let msg = run_blocking(move || {
+            hub.store
+                .hub_record_reference(&id, &input.request_id, &input.text)
+                .map_err(HttpError::from)
+        })
+        .await?;
+        return Ok(Json(json!(msg)));
     }
     if let Some(metadata) = &input.metadata {
         if metadata.as_object().is_none_or(|m| {

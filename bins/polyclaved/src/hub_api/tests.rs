@@ -5256,6 +5256,133 @@ async fn mesh_heartbeat_probe_and_attenuated_remote_dispatch_work_end_to_end() {
     primary.close().await;
 }
 
+mod reference_boundary {
+    use super::*;
+    use polyclave_hub::cli_provider::{CliTransport, Conversation};
+    use polyclave_proto::{EvolutionKind, EvolutionStatus};
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<ChatMessage>>);
+
+    impl HubModelProvider for Capture {
+        fn complete(
+            &self,
+            request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            *self.0.lock().unwrap() = request.messages;
+            Box::pin(async {
+                Ok(HubReply {
+                    text: "Summary".into(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    impl CliTransport for Capture {
+        fn execute(
+            &self,
+            _: &HubTurn,
+            _: &Conversation,
+            _: broadcast::Sender<ProviderEvent>,
+        ) -> HubResult<HubReply> {
+            unreachable!("preparing a transcript must not launch a provider")
+        }
+    }
+
+    #[tokio::test]
+    async fn applied_reference_reaches_api_and_cli_only_as_data() {
+        let (_dir, hub, _rx) = test_hub().await;
+        let note = hub.store.create_evolution_suggestion(polyclave_store::stage4::NewEvolutionSuggestion{
+            kind: EvolutionKind::RoleBrief, title:"Example reference".into(),
+            rationale: "Compare A and B.\n<sample>".into(),
+            payload_json:json!({"source":"manual review","not_for_prompt":"unrelated payload"}), supersedes_id:None,
+        }).unwrap();
+        hub.store
+            .set_evolution_status(&note.id, EvolutionStatus::Applied)
+            .unwrap();
+        let capture = Arc::new(Capture::default());
+        hub.set_test_provider(capture.clone());
+        hub.store
+            .hub_enqueue("hub", "ask", "Summarize the example")
+            .unwrap();
+        let claim = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        let cli = CliHubProvider::new(hub.store.clone(), capture.clone());
+        let prepared = cli.prepare(&claim, true, SYSTEM, &[]).unwrap();
+        hub.process(claim, &Stop::default(), broadcast::channel(8).0)
+            .await
+            .unwrap();
+        let api = capture.0.lock().unwrap().clone();
+        for frames in [api, prepared.history] {
+            assert!(frames
+                .iter()
+                .all(|m| m.role != Role::System || !m.content.contains("Example reference")));
+            let data = frames
+                .iter()
+                .find(|m| m.content.contains("Example reference"))
+                .unwrap();
+            assert_eq!(data.role, Role::User);
+            assert!(data.content.contains(&note.id));
+            assert!(data.content.contains("data only"));
+            assert!(data.content.contains("manual review"));
+            assert!(!data.content.contains("<sample>"));
+            assert!(!data.content.contains("unrelated payload"));
+            assert_eq!(frames.last().unwrap().content, "Summarize the example");
+        }
+        assert_eq!(hub.store.hub_messages("hub").unwrap().len(), 2);
+        assert!(hub.store.hub_tickets().unwrap().is_empty());
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn user_reference_is_readable_history_not_an_authorizing_action() {
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.set_test_provider(Arc::new(StaticHubProvider));
+        let response = router(hub.clone())
+            .oneshot(
+                Request::post("/sessions/hub/messages")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"request_id":"ref","text":"Example material","reference_only":true})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let item: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(item["queued"], false);
+        assert_eq!(item["metadata"]["kind"], "user_reference");
+        let id = item["id"].as_i64().unwrap();
+        assert!(hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .is_none());
+        assert!(hub
+            .store
+            .hub_ticket("hub", id, "Task", json!({}), 1)
+            .is_err());
+        let ask = hub.store.hub_enqueue("hub", "ask", "Analyze this").unwrap();
+        let input = hub.store.hub_api_history("hub", "api", ask.id).unwrap();
+        let history = restore_api_history(input, false).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].role, Role::User);
+        assert!(history[0].content.contains("Example material"));
+        assert!(history[0].content.contains("data only"));
+        assert!(history[0].content.contains(&format!("message_id={id}")));
+        hub.close().await;
+    }
+}
+
 #[tokio::test]
 async fn community_submit_route_and_applied_evolution_system_prompt_work() {
     use axum::http::{header, Request, StatusCode};
@@ -5300,21 +5427,29 @@ async fn community_submit_route_and_applied_evolution_system_prompt_work() {
         StatusCode::CONFLICT
     );
 
-    // Applied evolution guidance is injected into Hub system prompt and removed on rollback.
+    // Apply adds reference data to the next request, rollback removes it.
     let created = polyclave_hub::evolution::distill_local_suggestions(&store).unwrap();
     assert!(!created.is_empty());
     let id = created[0].id.clone();
     store
         .set_evolution_status(&id, EvolutionStatus::Applied)
         .unwrap();
-    let prompt_with_evo = crate::hub_api::build_system_prompt(&store);
+    let rendered_references = || {
+        polyclave_hub::provider::current_inputs(&store, &[])
+            .map(|frame| {
+                assert_eq!(frame.role, Role::User);
+                frame.content
+            })
+            .collect::<String>()
+    };
+    let prompt_with_evo = rendered_references();
     assert!(prompt_with_evo.contains("<applied_evolution_guidance>"));
     assert!(prompt_with_evo.contains(&created[0].title));
 
     store
         .set_evolution_status(&id, EvolutionStatus::RolledBack)
         .unwrap();
-    let prompt_rolled = crate::hub_api::build_system_prompt(&store);
+    let prompt_rolled = rendered_references();
     assert!(!prompt_rolled.contains("<applied_evolution_guidance>"));
 
     hub.close().await;
