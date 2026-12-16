@@ -1648,3 +1648,36 @@ Not done: full host gate, full workspace tests, UI checks, nested sandbox-exec m
 - In its sandbox M4 compiled and ran cargo test (the worktree target dir is writable); fmt was clean. Refused writes it reported: /private/tmp (tempdir_in in the sandbox test fixture, as for every vendor, so nested sandbox tests stay host-only) and a content search under ~/.minimax (denied as intended). No refusal blocked its task.
 - Its change (the review's nit 3: staging tmp and scratch writes in the Worker sandbox probe) passes on the host; landed on main with MiniMax-M4 named in the body.
 - Task 4 passed. mcode may be used as a Worker.
+
+## m00-mcode-hub — MiniMax-M4 as Hub, Manager, PR Gate reviewer and council seat
+
+Commits (result branch polyclave/r6610cc2c @ 57de70d, based on main 3c15edb):
+2790fa4 feat(hub): run mcode as a CLI Hub through the ACP bridge (Task 1, Run rdaab2273)
+847d884 feat(hub): offer mcode as PR Gate reviewer, council seat and role choice (Task 2 partial, Run rcad1ba32, accepted to continue)
+57de70d fix(hub): finish the mcode Task 2 store schema, migration and checks (Task 2 continuation, Run r6610cc2c)
+
+Changes:
+- Task 1: SupervisedCli::prepare_launch drives mcode Hub and Manager turns through the ACP bridge with AcpAgent::Mcode, data dir hub-homes/mcode, scratch cwd, PermissionPolicy::HostToolsOnly, host MCP server only via session/new, model from claim unless empty/default, strict_resume with native thread; env sets MINIMAX_DATA_DIR and POLYCLAVE_MCP_TOKEN and strips MAVIS_DATA_DIR/MINIMAX_PROFILE/MAVIS_PROFILE; refuses scratch .mcp.json; unsigned Hub home error names `MINIMAX_DATA_DIR=<home> mcode login --region cn`; builtin-mcode (kind mcode_cli) seeded and role presets accept mcode for every role without making it default; Hub::process dispatches mcode_cli; fake-mcode Hub test through the supervisor covers single host MCP server, host tool permission allowed and other cancelled, reply text in session, second turn session/load resume without session/new, Manager turn, and cancel reaping runtime+helper.
+- Task 2: one-shot mcode PR Gate reviewer via generalized run_acp_one_shot/run_mcode_one_shot with DenyAll, Hub home, same timeout/cancel/outcome parsing; fake-mcode review outcome test plus stalled-fake timeout/group-reap test; council mcode seat; UI adds mcode/MiniMax to settings.ts role-preset vendor list and flows.ts Worker vendor and reviewer vendor lists; browser test role-presets-review-modes.mjs selects MiniMax, checks saved values, dispatch POST vendor mcode, and no horizontal overflow at 1440 and 375; stage2 council_proposals.vendor and pr_reviews.reviewer_vendor CHECKs gain mcode in create statements and rebuild near line 2534; writer.rs adds idempotent table-rebuild migrations upgrade_council_proposals_vendor and upgrade_pr_reviews_vendor preserving all rows; store.rs migration test opens old CHECKs+rows, keeps rows and foreign keys, accepts mcode, and reopening is idempotent; PLAN-ISSUES entry for rcad1ba32 marked resolved (main 1b8b092).
+
+Tests: Review sandbox: cargo fmt --check clean; clippy --workspace --all-targets -- -D warnings clean; polyclave-store 27 passed/0 failed plus smaller test binaries (1, 8, 1 passed); polyclave-hub --lib mcode/council 9/0; polyclave-hub full 178 passed/64 failed (loopback/git/sandbox tests only); polyclaved mcode 4 passed/2 failed (both fake-mcode dispatch tests on loopback EPERM only); scripts/privacy-scan.sh 3c15edb clean; hub_api test files under 400 KB (tests.rs ~277 KB, gate_and_vendor_tests.rs ~151 KB). Worker sandbox Task 2 continuation: fmt/clippy clean, store tests including migration test passed, PLAN-ISSUES resolved. Host-only pending: full polyclaved suite and workspace tests, UI tsc/build/test:browser, loopback and nested sandbox-exec tests, and Task 3 real Hub turn + one-shot PR Gate review with hub-homes/mcode login.
+
+Review: r35431040 (claude / claude-sonnet-5-5 / medium, review_only, valid_review true) over 3c15edb..57de70d: APPROVE WITH NITS, no blockers. Follow-ups: infer_vendor maps profile id/base URL containing minimax/mcode to Vendor::Mcode (unrequested heuristic; affects labelling and stored proposal/review vendor only; drop the heuristic and keep explicit vendor column mapping if desired); PR Gate reviewer vendor list gains mcode without a browser assertion; two fake-mcode dispatch tests, loopback tests and UI checks are host-only; PLAN-ISSUES prose says pr_gate_reviews while the table is pr_reviews.
+
+Issues: rcad1ba32 stopped on stage2 CHECK constraints outside allowed paths; allowed paths were extended on main 1b8b092, partial result 847d884 accepted, and Task 2 continued in 57de70d. Old ticket t20f8600e closed cancelled; ticket tf1f41ea4 has one spare Run.
+
+Cleanup: lead started no processes; Workers ran in sandboxes and never ran real mcode; merge reviewer must build lead/m00-mcode-hub from polyclave/r6610cc2c @ 57de70d because the lead shell is read-only.
+
+Privacy scan: clean (scripts/privacy-scan.sh 3c15edb, reviewer).
+
+Not done: full host gate and workspace tests, UI checks (hand check at 1440 and 375 is the merge reviewer's), loopback/nested sandbox-exec tests, Task 3 real mcode Hub turn and PR Gate review.
+
+### Merge review (Claude, 2026-12-16): merged
+
+- Rebased onto main 1b8b092 (docs only since 3c15edb) by cherry-pick; code identical to polyclave/r6610cc2c @ 57de70d. All three commits carry the Gemini co-author trailer.
+- Host: cargo fmt --check clean; clippy --workspace --all-targets -D warnings clean; workspace --no-fail-fast 842 passed, 0 failed, including every mcode Hub, one-shot reviewer, council and migration test; generated proto.ts unchanged; UI tsc --noEmit and npm run build pass; privacy scan clean. npm run test:browser did not run (no Playwright browser on this host); the browser hand check below covers the changed controls.
+- Early check of Task 1 (2790fa4) on the host: 837 passed. Mutation: switching the mcode Hub to PermissionPolicy::Worker fails mcode_hub_prepare_launch_uses_acp_bridge_for_hub_and_manager and the supervisor end-to-end test (the latter only at its 305 s deadline; follow-up: fail fast).
+- Migration on a backup copy of the live database: council_proposals and pr_reviews rebuilt with mcode in their CHECKs; runs 546, sessions 547, councils and pr_gates unchanged; integrity_check ok; foreign_key_check clean; a second open is a no-op. The live tables match the rebuilt column lists and have no indexes; both are empty today.
+- Hand check in the browser on a scratch daemon (port 4391, state under /tmp/polyclave-hc/mcode-hub, its own test token): at 1440 px every role preset vendor list shows MiniMax; saving Hub = MiniMax stored role_presets hub|mcode and survived a reload. At 375 × 812 the settings form shows MiniMax with no overflow (the settings nav scrolls sideways by design). The Dispatch Worker vendor control wraps its five options onto two lines inside the dialog with no overflow, and MiniMax becomes the checked option when clicked. Scratch daemon stopped.
+- Review nit on infer_vendor (ids or URLs containing minimax map to mcode) accepted: it follows the existing deepseek → dsh rule.
+- Fast-forwarded main; deleted lead/m00-mcode-hub and polyclave/rdaab2273, rcad1ba32, r6610cc2c. Task 3 (real Hub turn and PR Gate review) follows.
