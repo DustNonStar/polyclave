@@ -1858,6 +1858,8 @@ mod tests {
             .contains("not found"));
     }
 
+    mod scheduling;
+
     fn test_manager() -> (tempfile::TempDir, Store, RunManager) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db")).unwrap();

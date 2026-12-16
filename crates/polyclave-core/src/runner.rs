@@ -359,27 +359,38 @@ impl TurnRunner {
         Ok(())
     }
 
-    /// Claims the local slot before returning. The database also enforces the
-    /// running-turn lock; this registration covers the scheduling gap.
+    /// Reserve only the Run ID under the activity lock. Disk checks, Git,
+    /// and the admission/deletion gate can all block. Cancellation and idle
+    /// tracking must see the reservation throughout that work.
+    fn reserve(&self, id: &str) -> Result<Arc<Slot>> {
+        let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
+        if jobs.contains_key(id) {
+            return Err(Error::BusyError);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        jobs.insert(id.into(), cancel.clone());
+        Ok(Arc::new(Slot {
+            active: self.active.clone(),
+            idle: self.idle.clone(),
+            id: id.into(),
+            cancel,
+        }))
+    }
+
     pub fn schedule(
         &self,
         id: &str,
         mode: TurnMode,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+        let slot = self.reserve(id)?;
         self.check_free_space()?;
-        let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
-        if jobs.contains_key(id) {
-            return Err(Error::BusyError);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
         let work = self.runs.begin(id, mode)?;
-        jobs.insert(id.into(), cancel.clone());
         let allow_correction = matches!(
             mode,
             TurnMode::Start | TurnMode::Retry | TurnMode::Correction
         );
-        self.spawn_turn(&mut jobs, work, mode, text, cancel, allow_correction)
+        self.spawn_turn(slot, work, mode, text, allow_correction)
     }
 
     /// A PR-gate revision: the new Attempt is created from the previous
@@ -389,50 +400,38 @@ impl TurnRunner {
         id: &str,
         text: String,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
+        let slot = self.reserve(id)?;
         self.check_free_space()?;
-        let mut jobs = self.active.lock().map_err(|_| Error::Closed)?;
-        if jobs.contains_key(id) {
-            return Err(Error::BusyError);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
         let work = self.runs.begin_revision(id)?;
-        jobs.insert(id.into(), cancel.clone());
-        self.spawn_turn(&mut jobs, work, TurnMode::WorkerChat, text, cancel, true)
+        self.spawn_turn(slot, work, TurnMode::WorkerChat, text, true)
     }
 
     fn spawn_turn(
         &self,
-        jobs: &mut Active,
+        slot: Arc<Slot>,
         work: RunWork,
         mode: TurnMode,
         text: String,
-        cancel: Arc<AtomicBool>,
         allow_correction: bool,
     ) -> Result<std::thread::JoinHandle<Result<RunDto>>> {
         let runner = self.clone();
-        let run_id = work.run.id.clone();
-        let owned = run_id.clone();
+        let rid = work.run.id.clone();
+        let number = work.attempt.attempt_no;
+        // Retain our reference through spawn-error compensation. The last
+        // owner releases the reservation exactly once on every exit path.
+        let worker = slot.clone();
         match std::thread::Builder::new()
             .name("polyclave-turn".into())
-            .spawn(move || {
-                let _slot = Slot {
-                    active: runner.active.clone(),
-                    idle: runner.idle.clone(),
-                    id: owned.clone(),
-                };
-                runner.execute(work, mode, text, &cancel, allow_correction)
-            }) {
+            .spawn(move || runner.execute(work, mode, text, &worker.cancel, allow_correction))
+        {
             Ok(thread) => Ok(thread),
             Err(_) => {
-                jobs.remove(&run_id);
-                self.idle.notify_all();
-                let rid = run_id;
                 let _ = self.runs.store.write(move |db| {
                     let changed = db.execute(
                         "UPDATE runs SET status='interrupted',detail='failed to spawn worker thread',updated_at=?2
-                         WHERE id=?1 AND status='running'
+                         WHERE id=?1 AND status='running' AND current_attempt=?3
                          AND NOT EXISTS (SELECT 1 FROM turns WHERE run_id=?1 AND status='running')",
-                        params![rid, now(db)?],
+                        params![rid, now(db)?, number],
                     )?;
                     if changed > 0 {
                         change(db, ChangeTopic::Run, &rid, &load_run(db, &rid)?)?;
@@ -581,12 +580,17 @@ impl TurnRunner {
         let number = work.attempt.attempt_no;
         self.runs.store.write(move|db|{
             let r=load_run(db,&id)?;
-            if matches!(r.status,RunStatus::Done|RunStatus::Failed)|| r.current_attempt!=number{return Err(Error::ConflictError);}
+            if r.status!=RunStatus::Running || r.current_attempt!=number{return Err(Error::ConflictError);}
+            let claimed = db.execute(
+                "UPDATE attempts SET status='running',ended_at=NULL
+                 WHERE id=?1 AND run_id=?2 AND attempt_no=?3 AND status IN ('prepared','running','interrupted')",
+                params![aid,id,number],
+            )?;
+            if claimed != 1 {return Err(Error::ConflictError);}
             db.execute("INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
                 VALUES(?1,?2,?3,?4,'running','prepared',?5,?6,?7,?8)",
                 params![session,id,aid,enum_value(mode)?,instance,boot,token,now(db)?])?;
             let turn=db.last_insert_rowid();
-            db.execute("UPDATE attempts SET status='running',ended_at=NULL WHERE id=?1",[aid])?;
             change(db,ChangeTopic::Attempt,&aid.to_string(),&load_attempt(db,aid)?)?;
             change(db,ChangeTopic::Turn,&turn.to_string(),&load_turn(db,turn)?)?;
             Ok(turn)
@@ -642,6 +646,10 @@ impl TurnRunner {
             env,
             released: self.marker(turn),
         };
+        // Configuration (including the isolation adapter) can also block.
+        if cancel.load(Ordering::Acquire) {
+            return Exit::cancelled();
+        }
         let mut wrapper = match spawn_supervised(&spec) {
             Ok(s) => s,
             Err(_) => return Exit::error("worker supervisor did not become ready"),
@@ -650,7 +658,10 @@ impl TurnRunner {
         let authorized = self.runs.store.write(move |db| {
             let changed = db.execute(
                 "UPDATE turns SET phase='authorized',os_proc_id=?2,proc_started_at=?3
-                WHERE id=?1 AND phase='prepared' AND status='running'",
+                WHERE id=?1 AND phase='prepared' AND status='running' AND mcp_revoked=0
+                  AND EXISTS(SELECT 1 FROM attempts a JOIN runs r ON r.id=a.run_id
+                     WHERE a.id=turns.attempt_id AND r.id=turns.run_id AND a.attempt_no=r.current_attempt
+                       AND a.status='running' AND r.status='running')",
                 params![turn, identity.pid.to_string(), identity.started_at],
             )?;
             if changed != 1 {
@@ -1021,6 +1032,7 @@ struct Slot {
     active: Arc<Mutex<Active>>,
     idle: Arc<Condvar>,
     id: String,
+    cancel: Arc<AtomicBool>,
 }
 impl Drop for Slot {
     fn drop(&mut self) {
