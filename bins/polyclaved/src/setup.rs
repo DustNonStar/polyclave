@@ -60,99 +60,413 @@ fn home() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("{key} is not set"))
 }
 
-fn read(path: &Path, missing: &str) -> Result<String, String> {
-    match fs::read_to_string(path) {
-        Ok(s) => Ok(s),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(missing.into()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }
-}
-
-fn claude_config(input: &str, config: &Value) -> Result<String, String> {
-    let mut value: Value =
-        serde_json::from_str(input).map_err(|e| format!("invalid Claude JSON: {e}"))?;
-    let root = value
-        .as_object_mut()
-        .ok_or("Claude JSON must be an object")?;
-    let servers = root
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("Claude mcpServers must be an object")?;
-    servers.insert("polyclave".into(), config.clone());
-    Ok(format!(
-        "{}\n",
-        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-    ))
-}
-
-fn codex_config(input: &str, config: &Value) -> String {
-    let mut result = String::new();
-    let mut skip = false;
-    let mut multiline = None;
-    for line in input.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if multiline.is_none() && trimmed.starts_with('[') && !trimmed.starts_with("[[") {
-            if let Some(end) = trimmed.find(']') {
-                let parts: Vec<_> = trimmed[1..end]
-                    .split('.')
-                    .map(|s| s.trim().trim_matches('"').trim_matches('\''))
-                    .collect();
-                skip = parts == ["mcp_servers", "polyclave"]
-                    || parts == ["mcp_servers", "polyclave", "env"];
-            }
-        } else if multiline.is_none() && trimmed.starts_with("[[") {
-            skip = false;
-        }
-        multiline = multiline_state(line, multiline);
-        if !skip || trimmed.starts_with('#') {
-            result.push_str(line);
-        }
-    }
-    if !result.is_empty() && !result.ends_with('\n') {
-        result.push('\n');
-    }
-    let quote = |s: &str| serde_json::to_string(s).expect("string serialization");
-    result.push_str(&format!("[mcp_servers.polyclave]\ncommand = {}\nargs = [\"mcp-lead\"]\n\n[mcp_servers.polyclave.env]\n", quote(config["command"].as_str().unwrap())));
-    for (key, value) in config["env"].as_object().unwrap() {
-        result.push_str(&format!("{key} = {}\n", quote(value.as_str().unwrap())));
-    }
-    result
-}
-
-fn multiline_state(line: &str, mut multi: Option<u8>) -> Option<u8> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut single = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && (multi == Some(b'"') || single == Some(b'"')) {
-            i += 2;
+fn read(path: &Path) -> Result<Option<String>, String> {
+    let blocked = || {
+        format!(
+            "{}: expected a regular, privately owned config, not a link",
+            path.display()
+        )
+    };
+    for parent in path.ancestors().skip(1) {
+        // macOS exposes its system temp directories through these two aliases.
+        #[cfg(target_os = "macos")]
+        if parent == Path::new("/tmp") || parent == Path::new("/var") {
             continue;
         }
-        if let Some(quote) = multi {
-            if bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
-                multi = None;
-                i += 3;
-                continue;
+        if parent.is_symlink() {
+            return Err(blocked());
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() || !polyclave_os::is_owned_by_current_user(&meta) {
+                return Err(blocked());
             }
-        } else if let Some(quote) = single {
-            if b == quote {
-                single = None;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() != 1 {
+                    return Err(blocked());
+                }
             }
-        } else if b == b'#' {
-            break;
-        } else if b == b'"' || b == b'\'' {
-            if bytes.get(i..i + 3) == Some(&[b, b, b]) {
-                multi = Some(b);
-                i += 3;
-                continue;
+            fs::read_to_string(path)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+const CONFLICT: &str =
+    "existing Polyclave entry is not an unmodified setup entry; original preserved";
+const BAD_JSON: &str = "invalid or ambiguous Claude JSON; original preserved";
+const BAD_TOML: &str = "invalid or unsupported Codex TOML; original preserved";
+
+// Find just the member's byte range. Never round-trip unrelated user values
+// through serde_json::Value (e.g. large integers can lose precision).
+fn json_member<'a>(input: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+    let mut rest = input.trim().strip_prefix('{').ok_or(BAD_JSON)?.trim_start();
+    let mut found = None;
+    while !rest.starts_with('}') {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let name = keys.next().ok_or(BAD_JSON)?.map_err(|_| BAD_JSON)?;
+        rest = rest[keys.byte_offset()..]
+            .trim_start()
+            .strip_prefix(':')
+            .ok_or(BAD_JSON)?
+            .trim_start();
+        let mut values =
+            serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+        values.next().ok_or(BAD_JSON)?.map_err(|_| BAD_JSON)?;
+        if name == key && found.replace(&rest[..values.byte_offset()]).is_some() {
+            return Err(BAD_JSON.into());
+        }
+        rest = rest[values.byte_offset()..].trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+        }
+    }
+    Ok(found)
+}
+
+fn json_insert(input: &str, object: &str, key: &str, value: &Value) -> String {
+    let start = object.as_ptr() as usize - input.as_ptr() as usize + object.find('{').unwrap() + 1;
+    let comma = if input[start..].trim_start().starts_with('}') {
+        ""
+    } else {
+        ","
+    };
+    let mut output = input.to_owned();
+    output.insert_str(start, &format!("\"{key}\":{value}{comma}"));
+    output
+}
+
+fn claude_config(input: &str, config: &Value) -> Result<Edit, String> {
+    serde_json::from_str::<serde::de::IgnoredAny>(input).map_err(|_| BAD_JSON)?;
+    let Some(servers) = json_member(input, "mcpServers")? else {
+        return Ok(Edit::new(json_insert(
+            input,
+            input,
+            "mcpServers",
+            &json!({"polyclave":config}),
+        )));
+    };
+    let Some(entry) = json_member(servers, "polyclave")? else {
+        return Ok(Edit::new(json_insert(input, servers, "polyclave", config)));
+    };
+    let old: Value = serde_json::from_str(entry).map_err(|_| BAD_JSON)?;
+    // Refuse ambiguous/edited entries, including duplicated or custom keys.
+    let canonical = serde_json::to_string_pretty(&old).map_err(|_| BAD_JSON)?;
+    let compact = old.to_string();
+    if entry != compact
+        && !entry
+            .lines()
+            .map(str::trim_start)
+            .eq(canonical.lines().map(str::trim_start))
+    {
+        return Err(CONFLICT.into());
+    }
+    let start = entry.as_ptr() as usize - input.as_ptr() as usize;
+    replace_managed(
+        input,
+        start..start + entry.len(),
+        &old,
+        config,
+        Value::to_string,
+    )
+}
+
+fn codex_block(config: &Value) -> String {
+    let mut block = format!("[mcp_servers.polyclave]\ncommand = {}\nargs = [\"mcp-lead\"]\n\n[mcp_servers.polyclave.env]\n", config["command"]);
+    for (key, value) in config["env"].as_object().unwrap() {
+        block.push_str(&format!("{key} = {value}\n"));
+    }
+    block
+}
+
+struct Edit {
+    output: String,
+    existing: Option<String>,
+}
+
+impl Edit {
+    fn new(output: String) -> Self {
+        Self {
+            output,
+            existing: None,
+        }
+    }
+}
+
+// Structure alone is not proof of ownership. The caller additionally checks
+// the old device against the selected store before authorizing any rewrite.
+fn replace_managed(
+    input: &str,
+    range: std::ops::Range<usize>,
+    old: &Value,
+    config: &Value,
+    render: fn(&Value) -> String,
+) -> Result<Edit, String> {
+    let env = &old["env"];
+    let token = env["POLYCLAVE_TOKEN"].as_str().ok_or(CONFLICT)?;
+    let command = old["command"].as_str().ok_or(CONFLICT)?;
+    let expected = crate::lead_mcp::mcp_setup_config(
+        command,
+        token,
+        env["POLYCLAVE_PORT"].as_str(),
+        env["POLYCLAVE_STATE_DIR"].as_str(),
+    );
+    if old != &expected || env["POLYCLAVE_STATE_DIR"] != config["env"]["POLYCLAVE_STATE_DIR"] {
+        return Err(CONFLICT.into());
+    }
+    let mut desired = config.clone();
+    desired["env"]["POLYCLAVE_TOKEN"] = json!(token);
+    let mut output = input.to_owned();
+    if old != &desired {
+        if !matches!(
+            Path::new(command).file_stem().and_then(|s| s.to_str()),
+            Some("polyclaved")
+        ) || token.len() != 64
+            || !token.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(CONFLICT.into());
+        }
+        output.replace_range(range, &render(&desired));
+    }
+    Ok(Edit {
+        output,
+        existing: Some(token.to_owned()),
+    })
+}
+
+// JSON is only a subset check for simple literals. Escaped slashes and
+// surrogate pairs are valid JSON but invalid TOML string escapes.
+fn check_escapes(s: &str) -> Result<(), String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let tail = &bytes[i + 1..];
+            if matches!(tail, [b'/', ..] | [b'u', b'd'|b'D', b'8'..=b'9' | b'A'..=b'F' | b'a'..=b'f', ..])
+            {
+                return Err(BAD_TOML.into());
             }
-            single = Some(b);
+            i += 1;
         }
         i += 1;
     }
-    multi
+    Ok(())
+}
+
+// Deliberately bounded subset: a standalone assignment per line, simple
+// multiline strings, and table headers. Reject ambiguous shapes before writing
+// rather than deleting a section by scanning for its end.
+fn key_path(mut rest: &str) -> Result<(Vec<String>, &str), String> {
+    let mut keys = vec![];
+    loop {
+        rest = rest.trim_start();
+        let key = if let Some(s) = rest.strip_prefix('\'') {
+            let (key, tail) = s.split_once('\'').ok_or(BAD_TOML)?;
+            rest = tail;
+            key.to_string()
+        } else if rest.starts_with('"') {
+            let mut strings = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let key = strings.next().ok_or(BAD_TOML)?.map_err(|_| BAD_TOML)?;
+            check_escapes(&rest[..strings.byte_offset()])?;
+            rest = &rest[strings.byte_offset()..];
+            key
+        } else {
+            let len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || b"_-".contains(b))
+                .count();
+            if len == 0 {
+                return Err(BAD_TOML.into());
+            }
+            let key = rest[..len].to_owned();
+            rest = &rest[len..];
+            key
+        };
+        keys.push(key);
+        rest = rest.trim_start();
+        match rest.strip_prefix('.') {
+            Some(s) => rest = s,
+            None => return Ok((keys, rest)),
+        }
+    }
+}
+
+fn end_line(rest: &str) -> Result<(), String> {
+    if rest.trim().is_empty() || rest.trim_start().starts_with('#') {
+        Ok(())
+    } else {
+        Err(BAD_TOML.into())
+    }
+}
+
+fn codex_entry(input: &str) -> Result<Option<(usize, Value)>, String> {
+    use std::collections::HashSet;
+    let mut tables = HashSet::<Vec<String>>::new();
+    let mut arrays = HashSet::<Vec<String>>::new();
+    let mut keys = HashSet::<Vec<String>>::new();
+    let mut scope = vec![];
+    let mut entry = json!({"env":{}});
+    let mut start = None;
+    let mut multiline: Option<&str> = None;
+    let mut pos = 0;
+    for raw in input.split_inclusive('\n') {
+        let offset = pos;
+        pos += raw.len();
+        if raw
+            .trim_end_matches(['\n', '\r'])
+            .bytes()
+            .any(|b| b < b' ' && b != b'\t' || b == 0x7f)
+        {
+            return Err(BAD_TOML.into());
+        }
+        let line = raw.trim();
+        if let Some(quote) = multiline {
+            if quote.starts_with('"') && raw.contains('\\') {
+                return Err(BAD_TOML.into());
+            }
+            if let Some((_, tail)) = raw.split_once(quote) {
+                end_line(tail)?;
+                multiline = None;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let array = line.starts_with("[[");
+            let (path, rest) = key_path(&line[if array { 2 } else { 1 }..])?;
+            end_line(
+                rest.strip_prefix(if array { "]]" } else { "]" })
+                    .ok_or(BAD_TOML)?,
+            )?;
+            if path[0] == "mcp_servers"
+                && (path.len() == 1 && array || path.get(1).is_some_and(|s| s == "polyclave"))
+            {
+                if array {
+                    return Err(CONFLICT.into());
+                }
+                match line {
+                    "[mcp_servers.polyclave]" => start = Some(offset),
+                    "[mcp_servers.polyclave.env]" if start.is_some() => {}
+                    _ => return Err(CONFLICT.into()),
+                }
+            }
+            if (1..=path.len()).any(|n| keys.contains(&path[..n])) || tables.contains(&path) {
+                return Err(BAD_TOML.into());
+            }
+            if array {
+                if !arrays.contains(&path)
+                    && tables.iter().chain(&arrays).any(|t| t.starts_with(&path))
+                {
+                    return Err(BAD_TOML.into());
+                }
+                arrays.insert(path.clone());
+                keys.retain(|key| !key.starts_with(&path));
+                tables.retain(|key| !key.starts_with(&path));
+            } else if arrays.contains(&path) || !tables.insert(path.clone()) {
+                return Err(BAD_TOML.into());
+            }
+            scope = path;
+            continue;
+        }
+        let (parts, rest) = key_path(line)?;
+        if parts.len() != 1 {
+            return Err(BAD_TOML.into());
+        }
+        let key = &parts[0];
+        let mut path = scope.clone();
+        path.push(key.clone());
+        if path == ["mcp_servers"]
+            || path == ["mcp_servers", "polyclave"]
+            || tables.iter().chain(&arrays).any(|t| t.starts_with(&path))
+            || !keys.insert(path)
+        {
+            return Err(BAD_TOML.into());
+        }
+        let value = rest.strip_prefix('=').ok_or(BAD_TOML)?.trim_start();
+        let target =
+            scope == ["mcp_servers", "polyclave"] || scope == ["mcp_servers", "polyclave", "env"];
+        if !target && matches!(value, "\"\"\"" | "'''") {
+            multiline = Some(value);
+            continue;
+        }
+        if !target {
+            if let Some(quoted) = value.strip_prefix('\'') {
+                let (_, tail) = quoted.split_once('\'').ok_or(BAD_TOML)?;
+                end_line(tail)?;
+                continue;
+            }
+        }
+        let mut values = serde_json::Deserializer::from_str(value).into_iter::<Value>();
+        let item = values.next().ok_or(BAD_TOML)?.map_err(|_| BAD_TOML)?;
+        end_line(&value[values.byte_offset()..])?;
+        check_escapes(&value[..values.byte_offset()])?;
+        if item.is_number()
+            && !item.is_i64()
+            && !value[..values.byte_offset()].contains(['.', 'E', 'e'])
+        {
+            return Err(BAD_TOML.into());
+        }
+        if item.is_null()
+            || item.is_object()
+            || (item.is_array() && !item.as_array().unwrap().iter().all(Value::is_string))
+        {
+            return Err(BAD_TOML.into());
+        }
+        if target {
+            if scope.len() == 2 {
+                entry[key] = item;
+            } else {
+                entry["env"][key] = item;
+            }
+        }
+    }
+    if multiline.is_some() {
+        return Err(BAD_TOML.into());
+    }
+    Ok(start.map(|offset| (offset, entry)))
+}
+
+fn codex_config(input: &str, config: &Value) -> Result<Edit, String> {
+    let edit = if let Some((start, old)) = codex_entry(input)? {
+        if !old["env"].is_object() {
+            return Err(CONFLICT.into());
+        }
+        let original = codex_block(&old);
+        if !input[start..].starts_with(&original) {
+            return Err(CONFLICT.into());
+        }
+        replace_managed(
+            input,
+            start..start + original.len(),
+            &old,
+            config,
+            codex_block,
+        )?
+    } else {
+        let separator = if input.is_empty() || input.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        Edit::new(format!("{input}{separator}{}", codex_block(config)))
+    };
+    let (_, check) = codex_entry(&edit.output)?.ok_or(BAD_TOML)?;
+    let mut expected = config.clone();
+    if let Some(existing) = &edit.existing {
+        expected["env"]["POLYCLAVE_TOKEN"] = json!(existing);
+    }
+    if check != expected {
+        return Err(BAD_TOML.into());
+    }
+    Ok(edit)
 }
 
 fn private_parents(path: &Path) -> io::Result<()> {
@@ -208,8 +522,6 @@ fn run(args: &[OsString]) -> Result<(), String> {
     if claude.is_some() && claude == codex {
         return Err("config paths must differ".into());
     }
-    let c = claude.as_deref().map(|p| read(p, "{}")).transpose()?;
-    let d = codex.as_deref().map(|p| read(p, "")).transpose()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let port = std::env::var("POLYCLAVE_PORT").ok();
     let state = std::env::var("POLYCLAVE_STATE_DIR").ok();
@@ -222,24 +534,40 @@ fn run(args: &[OsString]) -> Result<(), String> {
         )
     };
     let preview = make("<redacted>");
-    if let (Some(path), Some(input)) = (&claude, &c) {
-        claude_config(input, &preview)?;
+    let mut plans = vec![];
+    for (path, is_codex) in [(claude, false), (codex, true)] {
+        let Some(path) = path else { continue };
+        let original = read(&path)?;
+        let empty = if is_codex { "" } else { "{}" };
+        let input = original.as_deref().unwrap_or(empty);
+        let render = if is_codex {
+            codex_config
+        } else {
+            claude_config
+        };
+        let edit = render(input, &preview).map_err(|msg| format!("{}: {msg}", path.display()))?;
+        if edit.output == input {
+            println!("{}: Polyclave entry unchanged", path.display());
+            continue;
+        }
+        let action = if edit.existing.is_some() {
+            "update (pending ownership check)"
+        } else {
+            "add"
+        };
+        let shown = if is_codex {
+            codex_block(&preview)
+        } else {
+            format!("mcpServers.polyclave: {preview}")
+        };
         println!(
-            "--- {}\n+++ {}\n+ mcpServers.polyclave: {}",
+            "--- {}\n+++ {}\n+ {action}: {shown}",
             path.display(),
-            path.display(),
-            preview
+            path.display()
         );
+        plans.push((path, original, render, edit, empty));
     }
-    if let Some(path) = &codex {
-        println!(
-            "--- {}\n+++ {}\n+ [mcp_servers.polyclave]\n+ {}",
-            path.display(),
-            path.display(),
-            preview
-        );
-    }
-    if o.dry {
+    if o.dry || plans.is_empty() {
         return Ok(());
     }
     if !o.yes {
@@ -253,32 +581,92 @@ fn run(args: &[OsString]) -> Result<(), String> {
             return Err("changes declined".into());
         }
     }
-    if let (Some(path), Some(original)) = (&claude, &c) {
-        if read(path, "{}")? != *original {
+    let unchanged = |path: &Path, original: &Option<String>| {
+        if read(path)? != *original {
             return Err(format!("{} changed during setup", path.display()));
         }
-    }
-    if let (Some(path), Some(original)) = (&codex, &d) {
-        if read(path, "")? != *original {
-            return Err(format!("{} changed during setup", path.display()));
-        }
+        Ok(())
+    };
+    for (path, original, _, _, _) in &plans {
+        unchanged(path, original)?;
     }
     let state_path = crate::state_dir().map_err(|e| e.to_string())?;
     let store = polyclave_store::Store::open(state_path.join("polyclave.sqlite"))
         .map_err(|e| e.to_string())?;
-    let (_, token) = store
-        .issue_local_cli_device_token(&o.label)
+    for (_, _, _, edit, _) in &plans {
+        if let Some(token) = &edit.existing {
+            if !store
+                .verify_device_token(token, None)
+                .map_err(|e| e.to_string())?
+                .is_some_and(|d| {
+                    d.client_kind == polyclave_proto::ClientKind::Cli && d.label == o.label.trim()
+                })
+            {
+                return Err(CONFLICT.into());
+            }
+        }
+    }
+    // A new target gets a fresh credential. A verified update retains its own.
+    let issued = plans
+        .iter()
+        .any(|(_, _, _, edit, _)| edit.existing.is_none())
+        .then(|| store.issue_local_cli_device_token(&o.label))
+        .transpose()
         .map_err(|e| e.to_string())?;
-    let config = make(&token);
-    if let (Some(path), Some(input)) = (&claude, &c) {
-        atomic_write(path, &claude_config(input, &config)?)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+    let apply = || -> Result<(), String> {
+        let mut outputs = vec![];
+        for (path, original, render, edit, empty) in &plans {
+            let data = if edit.existing.is_some() {
+                edit.output.clone()
+            } else {
+                let config = make(&issued.as_ref().unwrap().1);
+                render(original.as_deref().unwrap_or(empty), &config)?.output
+            };
+            if *empty == "{}" {
+                serde_json::from_str::<serde::de::IgnoredAny>(&data).map_err(|_| BAD_JSON)?;
+            }
+            outputs.push((path, original, data));
+        }
+        for (path, original, _) in &outputs {
+            if let Some(previous) = original {
+                let backup =
+                    path.with_file_name(format!(".polyclave-{}.bak", uuid::Uuid::new_v4()));
+                polyclave_os::write_private_file(&backup, previous.as_bytes())
+                    .map_err(|e| format!("{}: backup failed: {e}", path.display()))?;
+                println!("{}: backup {}", path.display(), backup.display());
+            }
+        }
+        for (index, (path, original, data)) in outputs.iter().enumerate() {
+            let write = unchanged(path, original)
+                .and_then(|()| atomic_write(path, data).map_err(|e| e.to_string()));
+            if let Err(e) = write {
+                for (done, before, after) in outputs[..index].iter().rev() {
+                    let restored = read(done).is_ok_and(|s| s.as_ref() == Some(after))
+                        && match before {
+                            Some(old) => atomic_write(done, old),
+                            None => fs::remove_file(done),
+                        }
+                        .is_ok();
+                    if !restored {
+                        eprintln!(
+                            "{}: could not roll back safely; check the backup",
+                            done.display()
+                        );
+                    }
+                }
+                return Err(format!("{}: {e}", path.display()));
+            }
+            println!("{}: applied", path.display());
+        }
+        Ok(())
+    };
+    let result = apply();
+    if let (Err(_), Some((device, _))) = (&result, issued) {
+        if store.revoke_paired_device(&device.id).is_err() {
+            eprintln!("could not revoke the new CLI device; check paired devices");
+        }
     }
-    if let (Some(path), Some(input)) = (&codex, &d) {
-        atomic_write(path, &codex_config(input, &config))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
+    result
 }
 
 pub fn command(args: &[OsString]) -> i32 {
@@ -303,10 +691,10 @@ mod tests {
             None,
         );
         let input = "# hello\n[mcp_servers.other]\ncommand = \"unchanged\"\n";
-        let first = codex_config(input, &config);
+        let first = codex_config(input, &config).unwrap().output;
         assert!(first.starts_with(input));
         assert!(first.contains(r#"C:\\Program Files\\\"tool\""#));
-        assert_eq!(first, codex_config(&first, &config));
+        assert_eq!(first, codex_config(&first, &config).unwrap().output);
     }
     #[test]
     fn claude_rejects_bad_input() {
@@ -318,6 +706,9 @@ mod tests {
     fn codex_preserves_header_like_text_inside_multiline_strings() {
         let input = "notes = \"\"\"\n[mcp_servers.polyclave]\nkeep me\n\"\"\"\n";
         let config = crate::lead_mcp::mcp_setup_config("tool", "placeholder", None, None);
-        assert!(codex_config(input, &config).starts_with(input));
+        assert!(codex_config(input, &config)
+            .unwrap()
+            .output
+            .starts_with(input));
     }
 }
