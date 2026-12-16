@@ -16,8 +16,8 @@ use polyclave_proto::{
     ReviewCoverageDto, ReviewCoverageExcludedDto, ReviewMode, ReviewVerdict, ScmPolicy, Vendor,
 };
 use polyclave_store::{
-    host_check_sandbox_available as store_host_check_sandbox_available, NewJobBranchPrGate,
-    NewPrGate, NewPrGateCheck, NewPrReview, Store,
+    host_check_sandbox_available as store_host_check_sandbox_available, ApprovalActor,
+    NewJobBranchPrGate, NewPrGate, NewPrGateCheck, NewPrReview, Store,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -5536,7 +5536,7 @@ pub(crate) async fn auto_merge_checked_gate(
         scm,
         &gate.id,
         &gate.head_sha,
-        (PrGateStatus::AwaitingChecks, "host:auto"),
+        ApprovalActor::HostAuto,
         hub.as_deref(),
         allow_empty && details.check_runs.is_empty(),
     )
@@ -5594,24 +5594,40 @@ async fn request_designated_review(
     Ok(())
 }
 
-/// Arms and enables auto-merge for a gate a person approved.
-///
-/// `expected_head_sha` is the SHA the person saw: the approval is recorded only if
-/// the gate still carries it and the remote branch is still there, and the same
-/// SHA is what GitHub is asked to arm. Called by the approval endpoint, never by
-/// `run_pr_gate`.
+/// Compatibility path for callers without an authenticated request.
 pub async fn approve_pr_gate(
     deps: &PrGateDeps,
     gate_id: &str,
     expected_head_sha: &str,
     hub_session_id: Option<&str>,
 ) -> Result<PrGateDto> {
+    approve_pr_gate_by(
+        deps,
+        gate_id,
+        expected_head_sha,
+        hub_session_id,
+        ApprovalActor::Internal,
+    )
+    .await
+}
+
+/// Explicit approval is separate from the host policy's automatic path.
+pub async fn approve_pr_gate_by(
+    deps: &PrGateDeps,
+    gate_id: &str,
+    expected_head_sha: &str,
+    hub_session_id: Option<&str>,
+    actor: ApprovalActor,
+) -> Result<PrGateDto> {
+    if actor == ApprovalActor::HostAuto {
+        return Err(Error::Policy);
+    }
     merge_or_arm_approved_gate(
         &deps.store,
         deps.scm.as_ref(),
         gate_id,
         expected_head_sha,
-        (PrGateStatus::AwaitingHumanApproval, "user"),
+        actor,
         hub_session_id,
         false,
     )
@@ -5628,17 +5644,12 @@ pub(crate) async fn merge_or_arm_approved_gate(
     scm: &dyn ScmClient,
     gate_id: &str,
     expected_head_sha: &str,
-    approval: (PrGateStatus, &str),
+    actor: ApprovalActor,
     hub_session_id: Option<&str>,
     no_checks: bool,
 ) -> Result<PrGateDto> {
-    let (allowed_status, actor) = approval;
-    if !matches!(
-        (allowed_status, actor),
-        (PrGateStatus::AwaitingChecks, "host:auto") | (PrGateStatus::AwaitingHumanApproval, "user")
-    ) {
-        return Err(Error::Policy);
-    }
+    let allowed_status = actor.required_status();
+    let automatic = actor == ApprovalActor::HostAuto;
     let deps = MergeDeps { store, scm };
     let waiting = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
     if waiting.kind == PrGateKind::JobBranch {
@@ -5664,7 +5675,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
     }
     let guard = auto_merge_locks().lock(gate_id).await;
     let waiting_gate = deps.store.pr_gate(gate_id).map_err(map_store_err)?;
-    if actor == "host:auto" {
+    if automatic {
         let reviews: Vec<_> = waiting_gate
             .reviews
             .iter()
@@ -5738,7 +5749,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
         }
         let gate = deps
             .store
-            .set_pr_gate_status(gate_id, PrGateStatus::AwaitingMerger)
+            .approve_pr_gate_by(gate_id, expected_head_sha, actor)
             .map_err(map_store_err)?;
         enqueue_hub_notice(
             deps.store,
@@ -5800,7 +5811,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
         }
         let gate = deps
             .store
-            .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
+            .approve_pr_gate_by(gate_id, expected_head_sha, actor)
             .map_err(map_store_err)?;
         return merge_immediately(
             &deps,
@@ -5815,20 +5826,8 @@ pub(crate) async fn merge_or_arm_approved_gate(
     // Atomic against the ledger: the gate must still be waiting for this SHA.
     let gate = deps
         .store
-        .approve_pr_gate_from(gate_id, expected_head_sha, allowed_status)
+        .approve_pr_gate_by(gate_id, expected_head_sha, actor)
         .map_err(map_store_err)?;
-    if allowed_status == PrGateStatus::AwaitingChecks {
-        let audit_gate = gate_id.to_owned();
-        let audit_sha = expected_head_sha.to_owned();
-        let audit_actor = actor.to_owned();
-        if let Err(error) = deps.store.write(move |db| {
-            Store::append_change(db, polyclave_proto::ChangeTopic::PrGate, &audit_gate,
-                &serde_json::json!({"kind": "approval", "actor": audit_actor, "head_sha": audit_sha}))
-        }) {
-            let _ = deps.store.set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval);
-            return Err(map_store_err(error));
-        }
-    }
     let Some(pr_number) = gate.pr_number else {
         drop(guard);
         return Err(Error::Policy);
@@ -5904,7 +5903,7 @@ pub(crate) async fn merge_or_arm_approved_gate(
             merge_state.as_deref(),
         )
         .await;
-        if actor == "host:auto" {
+        if automatic {
             let waiting = deps
                 .store
                 .await_human_approval_with_detail(&gate.id, expected_head_sha, Some(&detail))

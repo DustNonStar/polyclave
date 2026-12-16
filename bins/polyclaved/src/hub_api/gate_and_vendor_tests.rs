@@ -4327,3 +4327,136 @@ async fn mcode_one_shot_review_with_no_json_escalates_with_vendor_and_model_deta
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn gate_approval_records_the_authenticated_http_or_lead_principal() {
+    use polyclave_proto::{PrGateStatus, ScmPolicy};
+    use std::sync::atomic::AtomicBool;
+    // Only synthetic fixture credentials may reach the loopback test server.
+    assert!(std::env::var_os("POLYCLAVE_TOKEN").is_none());
+    for lead in [false, true] {
+        let (dir, hub, _rx) = test_hub().await;
+        let (run_id, base, head) = setup_git_run_fixture(dir.path(), &hub);
+        let gate = hub
+            .store
+            .create_pr_gate_with_policy(
+                polyclave_store::NewPrGate {
+                    branch: format!("polyclave/{run_id}"),
+                    run_id,
+                    repo_slug: "org/repo".into(),
+                    base_sha: base.clone(),
+                    head_sha: head.clone(),
+                    touched_paths: vec![],
+                },
+                Some("off".into()),
+                Some(ScmPolicy::LocalOnly),
+                None,
+            )
+            .unwrap();
+        hub.store
+            .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+            .unwrap();
+        let path = format!("/api/pr-gates/{}/approve", gate.id);
+        let ui = daemon_router(&hub);
+        let forged = ui
+            .clone()
+            .oneshot(authed_post(
+                &path,
+                json!({
+                    "expected_sha":head, "actor":"host:auto"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(forged.status().is_client_error());
+        let stale = ui
+            .clone()
+            .oneshot(authed_post(&path, json!({"expected_sha":base})))
+            .await
+            .unwrap();
+        assert!(stale.status().is_client_error());
+        let (actor, source) = if lead {
+            let (device, synthetic) = hub.store.issue_local_cli_device_token("fixture").unwrap();
+            std::fs::write(crate::local_auth_path(dir.path()), synthetic).unwrap();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let app = crate::routes::router(
+                crate::routes::App {
+                    store: hub.store.clone(),
+                    runs: hub.runs.clone(),
+                    runner: hub.runner.clone(),
+                    stream: hub.stream.clone(),
+                    hub: Some(hub.clone()),
+                },
+                crate::auth::LocalAuth::with_store(
+                    "fixture-owner".into(),
+                    port,
+                    Some(hub.store.clone()),
+                ),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let config = crate::lead_mcp::LeadMcpConfig {
+                port,
+                state_dir: dir.path().to_path_buf(),
+            };
+            let args = json!({"gate_id":gate.id, "expected_sha":head, "hub_session_id":"hub"});
+            let result = tokio::task::spawn_blocking(move || {
+                crate::lead_mcp_tools::dispatch_tool_with_cancel(
+                    &config,
+                    "approve_pr_gate",
+                    &args,
+                    &AtomicBool::new(false),
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result["status"], "merged");
+            server.abort();
+            (format!("device:{}", device.id), "paired_device")
+        } else {
+            let reply = ui
+                .clone()
+                .oneshot(authed_post(&path, json!({"seen_sha":head})))
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            ("local_client".to_owned(), "local_auth")
+        };
+        // A retry from another caller does not acquire the original approval.
+        let replay = ui
+            .oneshot(authed_post(&path, json!({"expected_sha":head})))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let audit: Vec<String> = hub
+            .store
+            .read(|db| {
+                let mut query = db.prepare(
+                    "SELECT payload_json FROM change_log
+                WHERE entity_id=?1 AND json_extract(payload_json, '$.kind')='approval'",
+                )?;
+                let rows = query.query_map([&gate.id], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(audit.len(), 1);
+        let receipt: Value = serde_json::from_str(&audit[0]).unwrap();
+        assert_eq!(receipt["actor"], actor);
+        assert_eq!(receipt["source"], source);
+        if lead {
+            assert_eq!(receipt["client_kind"], "cli");
+        }
+        assert_eq!(receipt["head_sha"], head);
+        assert_eq!(receipt["base_sha"], base);
+        assert_eq!(receipt["base_branch"], "main");
+        assert_eq!(receipt["from_status"], "awaiting_human_approval");
+        assert_eq!(receipt["status"], "merged");
+        assert_eq!(receipt["action"], "result_published");
+        let settled = hub.store.pr_gate(&gate.id).unwrap();
+        assert!(settled.approved_at.is_some() && settled.merged_sha.is_none());
+        hub.close().await;
+    }
+}

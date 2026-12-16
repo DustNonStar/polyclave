@@ -1437,11 +1437,12 @@ struct ApprovePrGateBody {
     hub_session_id: Option<String>,
 }
 
-/// A person approving one exact SHA. Nothing is armed before this call, and this
-/// call arms only that SHA.
+/// Both UI and Lead MCP reach this authenticated route. A device credential
+/// identifies its registered device; local-auth only identifies a local client.
 async fn approve_pr_gate(
     State(hub): State<Hub>,
     Path(id): Path<String>,
+    device: Option<axum::Extension<crate::auth::AuthenticatedDeviceId>>,
     Json(body): Json<ApprovePrGateBody>,
 ) -> Reply {
     if body.expected_sha.len() != 40
@@ -1456,8 +1457,12 @@ async fn approve_pr_gate(
             "expected_sha must be a full commit id",
         ));
     }
+    let actor = match device {
+        Some(axum::Extension(device)) => ApprovalActor::Device(device.0),
+        None => ApprovalActor::LocalClient,
+    };
     let gate = hub
-        .approve_pr_gate(&id, &body.expected_sha, body.hub_session_id)
+        .approve_pr_gate_by(&id, &body.expected_sha, body.hub_session_id, actor)
         .await
         .map_err(map_page_err)?;
     Ok(Json(json!(gate)))

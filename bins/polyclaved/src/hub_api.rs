@@ -39,7 +39,7 @@ use polyclave_proto::{
     MemoryKind, PauseStateDto, PrGateDto, ReasoningEffort, ReviewMode, ReviewVerdict,
     RolePresetDto, TurnMode, Vendor,
 };
-use polyclave_store::{now, Curator, HubCompletion, HubTurn, MemoryFilter, Store};
+use polyclave_store::{now, ApprovalActor, Curator, HubCompletion, HubTurn, MemoryFilter, Store};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1896,13 +1896,30 @@ impl Hub {
         })
     }
 
-    /// Records a person's approval of exactly `expected_sha` and only then arms
-    /// auto-merge for that same SHA, or merges locally for `local_only` gates.
+    #[cfg(test)]
     pub async fn approve_pr_gate(
         &self,
         gate_id: &str,
         expected_sha: &str,
         hub_session_id: Option<String>,
+    ) -> HubResult<polyclave_proto::PrGateDto> {
+        self.approve_pr_gate_by(
+            gate_id,
+            expected_sha,
+            hub_session_id,
+            ApprovalActor::Internal,
+        )
+        .await
+    }
+
+    /// The principal comes from authentication, never from a model-supplied
+    /// session ID (which is only the notification destination).
+    async fn approve_pr_gate_by(
+        &self,
+        gate_id: &str,
+        expected_sha: &str,
+        hub_session_id: Option<String>,
+        actor: ApprovalActor,
     ) -> HubResult<polyclave_proto::PrGateDto> {
         let gate = self.store.pr_gate(gate_id).ok();
         let local = gate
@@ -1920,18 +1937,19 @@ impl Hub {
         }
         if local {
             return self
-                .approve_local_pr_gate(gate_id, expected_sha, hub_session_id)
+                .approve_local_pr_gate(gate_id, expected_sha, hub_session_id, actor)
                 .await;
         }
         let deps = self.pr_gate_deps(local).map_err(|err| match err {
             Error::Credential => Error::Credential,
             _ => Error::Store,
         })?;
-        polyclave_hub::pr_gate::approve_pr_gate(
+        polyclave_hub::pr_gate::approve_pr_gate_by(
             &deps,
             gate_id,
             expected_sha,
             hub_session_id.as_deref(),
+            actor,
         )
         .await
     }
@@ -1944,6 +1962,7 @@ impl Hub {
         gate_id: &str,
         expected_sha: &str,
         hub_session_id: Option<String>,
+        actor: ApprovalActor,
     ) -> HubResult<polyclave_proto::PrGateDto> {
         use polyclave_proto::{PrGateKind, PrGateStatus, ReviewMode, ReviewVerdict};
         let _guard = polyclave_hub::pr_gate::auto_merge_locks()
@@ -1982,7 +2001,7 @@ impl Hub {
                 .await?;
                 let merged = self
                     .store
-                    .set_pr_gate_status(gate_id, PrGateStatus::Merged)
+                    .record_local_result_published_by(gate_id, expected_sha, actor)
                     .map_err(|_| Error::Store)?;
                 polyclave_hub::pr_gate::close_settled_ticket(&self.store, &merged)?;
                 if let Some(hub) = hub_session_id.as_deref() {
@@ -2152,7 +2171,13 @@ impl Hub {
                 };
                 let merged = self
                     .store
-                    .record_local_job_branch_merged(gate_id, expected_sha, &gate.head_sha, &detail)
+                    .record_local_job_branch_merged_by(
+                        gate_id,
+                        expected_sha,
+                        &gate.head_sha,
+                        &detail,
+                        actor,
+                    )
                     .map_err(|err| match err {
                         polyclave_store::Error::ConflictError => Error::Policy,
                         _ => Error::Store,
