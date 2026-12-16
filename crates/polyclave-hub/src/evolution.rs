@@ -35,11 +35,7 @@ pub fn distill_local_suggestions(store: &Store) -> Result<Vec<EvolutionSuggestio
                       OR created_at > (SELECT MAX(created_at) FROM evolution_suggestions))",
                 [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-            let mems: i64 = db.query_row(
-                "SELECT COUNT(*) FROM memory_items WHERE status='verified'",
-                [],
-                |r| r.get(0),
-            )?;
+            let mems = Store::verified_memory_count(db)?;
             Ok((settled, failed, review, mems))
         })
         .map_err(|_| Error::Store)?;
