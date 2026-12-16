@@ -281,7 +281,7 @@ type OneShotIsolationOverrides =
 #[cfg(test)]
 static ONE_SHOT_ISOLATION_OVERRIDES: Mutex<Option<OneShotIsolationOverrides>> = Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_one_shot_isolation_for_tests(
     state: &FsPath,
     isolation: Option<Arc<dyn polyclave_adapters::acp::OneShotIsolation>>,
@@ -296,10 +296,10 @@ fn set_one_shot_isolation_for_tests(
 
 /// Test-only confinement that starts the agent directly, as the one-shot did
 /// before it ran under the host's isolation.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 struct PassThroughOneShotIsolation;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl polyclave_adapters::acp::OneShotIsolation for PassThroughOneShotIsolation {
     fn verified_one_shot_command(
         &self,

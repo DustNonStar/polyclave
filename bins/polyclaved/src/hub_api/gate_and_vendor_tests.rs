@@ -3120,6 +3120,7 @@ async fn local_only_job_branch_approve_refuses_when_main_moves_after_approval_re
     hub.close().await;
 }
 
+#[cfg(unix)]
 async fn mcode_dispatch_call(
     hub: &Hub,
     credential: &str,
@@ -3164,8 +3165,10 @@ async fn mcode_dispatch_call(
     serde_json::from_slice(&bytes).unwrap()
 }
 
+#[cfg(unix)]
 struct PassThroughMcodeIsolation;
 
+#[cfg(unix)]
 impl polyclave_adapters::WorkerIsolation for PassThroughMcodeIsolation {
     fn verified_command(
         &self,
@@ -3177,6 +3180,7 @@ impl polyclave_adapters::WorkerIsolation for PassThroughMcodeIsolation {
     }
 }
 
+#[cfg(unix)]
 fn build_polyclaved_bin() -> PathBuf {
     let output = std::process::Command::new(env!("CARGO"))
         .args([
@@ -3208,10 +3212,12 @@ fn build_polyclaved_bin() -> PathBuf {
         .unwrap()
 }
 
+#[cfg(unix)]
 fn sh_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn mcode_non_review_dispatch_runs_worker_and_lands_result_commit() {
     use polyclave_adapters::mcode_data_dir;
@@ -3412,6 +3418,7 @@ async fn mcode_non_review_dispatch_runs_worker_and_lands_result_commit() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), hub.close()).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdict() {
     use polyclave_adapters::mcode_data_dir;
@@ -3865,6 +3872,7 @@ fn mcode_hub_turn_through_supervisor_enforces_mcp_permissions_resume_and_cancel_
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn mcode_one_shot_reviewer_uses_acp_bridge_deny_all_and_parses_outcome() {
     use std::os::unix::fs::PermissionsExt;
@@ -4206,6 +4214,7 @@ async fn resolve_council_participants_seats_builtin_mcode() {
     );
 }
 
+#[cfg(unix)]
 fn write_fake_mcode_reviewer_script(
     path: &std::path::Path,
     log_path: &std::path::Path,
@@ -4271,6 +4280,7 @@ for line in sys.stdin:
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
     let (dir, hub, _rx) = test_hub().await;
@@ -4350,6 +4360,7 @@ async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
     hub.close().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn mcode_one_shot_review_with_no_json_escalates_with_vendor_and_model_detail() {
     let (dir, hub, _rx) = test_hub().await;

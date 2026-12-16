@@ -3790,6 +3790,7 @@ for i in range(12):
         );
     }
 
+    #[cfg(unix)]
     fn mcode_hub_fixture(signed_in: bool) -> (tempfile::TempDir, Store, SupervisedCli, HubTurn) {
         use std::os::unix::fs::PermissionsExt;
 
