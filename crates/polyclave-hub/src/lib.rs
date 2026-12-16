@@ -14,6 +14,7 @@ pub mod repo_tools;
 pub mod routing;
 pub mod scm;
 pub mod scm_observer;
+pub mod settlement;
 pub mod triage;
 pub mod usage;
 

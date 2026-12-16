@@ -13,6 +13,15 @@ type Result<T> = std::result::Result<T, GitError>;
 type RepoLocks = HashMap<PathBuf, Arc<Mutex<()>>>;
 type GitOutput = dyn Fn(Command) -> Result<Output> + Send + Sync;
 
+/// A local delivery always refers to two named refs and one reviewed range.
+#[derive(Clone, Copy)]
+pub struct LocalMerge<'a> {
+    pub base_branch: &'a str,
+    pub job_branch: &'a str,
+    pub expected_base_sha: &'a str,
+    pub head_sha: &'a str,
+}
+
 pub struct MirrorManager {
     pub(crate) root: PathBuf,
     git: PathBuf,
@@ -983,15 +992,63 @@ impl MirrorManager {
         expected_base_sha: &str,
         head_sha: &str,
     ) -> Result<()> {
-        self.with_repo(repo, |repo| {
-            self.merge_local_job_branch_inner(
-                repo,
-                mirror,
+        self.merge_local_job_branch_guarded(
+            repo,
+            mirror,
+            LocalMerge {
                 base_branch,
                 job_branch,
                 expected_base_sha,
                 head_sha,
-            )
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// Reconciliation is read-only. Both retained tips must have reached the
+    /// approved commit. A partial advance or an ambiguous checkout is not proof.
+    pub fn verify_local_job_delivery(
+        &self,
+        repo: &Path,
+        range: LocalMerge<'_>,
+        old_job: &str,
+    ) -> Result<()> {
+        self.with_repo(repo, |repo| {
+            for old in [range.expected_base_sha, old_job] {
+                validate_oid(old)?;
+                validate_oid(range.head_sha)?;
+                self.verify_is_ancestor(
+                    repo,
+                    old,
+                    range.head_sha,
+                    "delivery ancestry changed",
+                    "verify local delivery",
+                )?;
+            }
+            for branch in [range.job_branch, range.base_branch] {
+                let name = format!("refs/heads/{branch}");
+                if self.ref_tip(repo, &name)?.as_deref() != Some(range.head_sha) {
+                    return Err(GitError::Invalid(
+                        "local delivery is incomplete or refs have moved",
+                    ));
+                }
+                self.checked_out_clean_worktree(repo, &name, "delivery checkout is dirty")?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The host callback durably binds the observed previous job tip to
+    /// the approval before the first change to either delivery ref.
+    pub fn merge_local_job_branch_guarded(
+        &self,
+        repo: &Path,
+        mirror: &Path,
+        range: LocalMerge<'_>,
+        before_apply: impl FnOnce(Option<&str>) -> Result<()>,
+    ) -> Result<()> {
+        self.with_repo(repo, |repo| {
+            self.merge_local_job_branch_inner(repo, mirror, range, before_apply)
         })
     }
 
@@ -999,11 +1056,15 @@ impl MirrorManager {
         &self,
         repo: &Path,
         mirror: &Path,
-        base_branch: &str,
-        job_branch: &str,
-        expected_base_sha: &str,
-        head_sha: &str,
+        range: LocalMerge<'_>,
+        before_apply: impl FnOnce(Option<&str>) -> Result<()>,
     ) -> Result<()> {
+        let LocalMerge {
+            base_branch,
+            job_branch,
+            expected_base_sha,
+            head_sha,
+        } = range;
         if !job_branch.starts_with("lead/") {
             return Err(GitError::Invalid("job branch must start with lead/"));
         }
@@ -1086,6 +1147,7 @@ impl MirrorManager {
                 "base branch is checked out in a dirty worktree",
             )?;
 
+            before_apply(job_tip.as_deref())?;
             if move_job {
                 let old_job = job_tip
                     .as_deref()

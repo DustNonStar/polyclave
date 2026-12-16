@@ -1,7 +1,9 @@
 //! Stage 2 durable state: blind councils, PR gates, SCM observer cursors and
 //! the global Pause flag. Every mutation runs on the single writer and appends
 //! its public projection to `change_log` in the same transaction.
+mod settlement;
 use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
+pub use settlement::{Delivery, GateSettlement, SettlementStep};
 
 /// Adds `pr_gates.remote_intent` to a ledger written before it existed.
 ///
@@ -76,6 +78,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "base_branch",
         "approved_at",
         "merged_sha",
+        "settlement_json",
     ] {
         let present: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pr_gates') WHERE name=?1)",
@@ -230,15 +233,16 @@ fn rebuild_pr_gates(db: &Connection) -> Result<()> {
            escalation_route_json TEXT,
            base_branch           TEXT,
            approved_at           TEXT,
-           merged_sha            TEXT);
+           merged_sha            TEXT,
+           settlement_json       TEXT);
          INSERT INTO pr_gates_rebuilt(id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha)
+                  base_branch,approved_at,merged_sha,settlement_json)
            SELECT id,run_id,ticket_id,kind,job_branch,repo_slug,branch,base_sha,head_sha,pr_number,pr_url,status,
                   touched_paths_json,scope_violations_json,revise_rounds,auto_merge_armed,remote_intent,
                   created_at,updated_at,review_mode,scm_policy,merger_login,merger_comment_sha,status_detail,escalation_report_json,escalation_route_json,
-                  base_branch,approved_at,merged_sha
+                  base_branch,approved_at,merged_sha,settlement_json
            FROM pr_gates;
          CREATE TEMP TABLE pr_reviews_parked AS SELECT * FROM pr_reviews;
          DELETE FROM pr_reviews;
@@ -1799,6 +1803,12 @@ impl Store {
             }
             if armed || head != expected || status != PrGateStatus::AwaitingHumanApproval {
                 return Err(Error::ConflictError);
+            }
+            if let Some(row) = settlement::journal(db, &gate_id)? {
+                row.check(db, &load_pr_gate(db, &gate_id)?)?;
+                if !matches!(row.delivery, Delivery::LocalJob { .. }) || merged_sha != expected {
+                    return Err(Error::ConflictError);
+                }
             }
             let at = now(db)?;
             db.execute(

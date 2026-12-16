@@ -2039,3 +2039,131 @@ async fn local_job_branch_approval_prunes_mirror_refs_bases_and_keeps_unmerged_a
     );
     hub.close().await;
 }
+
+async fn settlement_fixture(dir: &FsPath, hub: &Hub) -> (PathBuf, String, String) {
+    let branch = "lead/restart";
+    let (repo, _, run_id, _, _, head) = setup_two_run_job_branch_fixture(dir, hub, branch);
+    hub.store
+        .set_job_branch_host_checks_enabled(repo.to_str().unwrap(), false)
+        .unwrap();
+    hub.store
+        .set_review_policy(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    hub.set_reviewer(Arc::new(ApprovingB2Reviewer));
+    let response = daemon_router(hub)
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({"branch": branch}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let gate: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = gate["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&id).await;
+    assert_eq!(
+        hub.store.pr_gate(&id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    (repo, id, head)
+}
+
+fn settlement_sql(hub: &Hub, sql: &'static str) {
+    hub.store
+        .write(move |db| {
+            db.execute_batch(sql)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn settlement_counts(hub: &Hub) -> (String, i64, i64, i64) {
+    hub.store.read(|db| {
+        Ok(db.query_row(
+            "SELECT status,
+                 (SELECT count(*) FROM messages WHERE source='host' AND text LIKE 'Ticket t-b2 closed:%'),
+                 (SELECT count(*) FROM messages WHERE source='host' AND text LIKE 'PR gate % approved locally:%'),
+                 (SELECT count(*) FROM merge_branch_cleanups)
+             FROM tickets WHERE id='t-b2'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
+    }).unwrap()
+}
+
+#[tokio::test]
+async fn settlement_recovers_committed_git_without_remerging_and_holds_drift() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+    settlement_sql(
+        &hub,
+        "CREATE TRIGGER gap BEFORE UPDATE OF status ON pr_gates
+        WHEN NEW.status='merged' BEGIN SELECT RAISE(ABORT, 'git-before-db'); END;",
+    );
+    assert!(hub
+        .approve_pr_gate(&id, &head, Some("hub".into()))
+        .await
+        .is_err());
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), head);
+    assert_eq!(
+        hub.store.pr_gate(&id).unwrap().status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval
+    );
+    settlement_sql(&hub, "DROP TRIGGER gap");
+    // Missing evidence for exactly the approved job branch is not permission to
+    // recreate it, close a ticket, or clean anything, even with main at HEAD.
+    git_cmd(&repo, &["branch", "-m", "lead/restart", "lead/moved"]);
+    hub.recover_job_branch_gates().await;
+    assert_eq!(settlement_counts(&hub), ("active".to_owned(), 0, 0, 0));
+    git_cmd(&repo, &["branch", "-m", "lead/moved", "lead/restart"]);
+    let before = git_cmd(&repo, &["reflog", "show", "main"]);
+    hub.recover_job_branch_gates().await;
+    let merged = hub.store.pr_gate(&id).unwrap();
+    assert_eq!(merged.status, polyclave_proto::PrGateStatus::Merged);
+    assert_eq!(merged.merged_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 1));
+    hub.recover_job_branch_gates().await;
+    assert_eq!(git_cmd(&repo, &["reflog", "show", "main"]), before);
+    assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 1));
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn settlement_resumes_only_unfinished_steps_after_merge() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (repo, id, head) = settlement_fixture(dir.path(), &hub).await;
+    settlement_sql(
+        &hub,
+        "CREATE TRIGGER gap BEFORE UPDATE OF status ON tickets
+        WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT, 'ticket'); END;",
+    );
+    assert!(hub
+        .approve_pr_gate(&id, &head, Some("hub".into()))
+        .await
+        .is_err());
+    assert_eq!(
+        hub.store.pr_gate(&id).unwrap().status,
+        polyclave_proto::PrGateStatus::Merged
+    );
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]), head);
+    assert_eq!(settlement_counts(&hub), ("active".to_owned(), 0, 0, 0));
+    settlement_sql(&hub, "DROP TRIGGER gap;
+        CREATE TRIGGER gap BEFORE INSERT ON messages WHEN NEW.text LIKE 'PR gate % approved locally:%'
+        BEGIN SELECT RAISE(ABORT, 'notice'); END;");
+    hub.recover_job_branch_gates().await;
+    assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 0, 0));
+    settlement_sql(&hub, "DROP TRIGGER gap;
+        CREATE TRIGGER gap BEFORE INSERT ON merge_branch_cleanups BEGIN SELECT RAISE(ABORT, 'cleanup'); END;");
+    hub.recover_job_branch_gates().await;
+    assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 0));
+    settlement_sql(&hub, "DROP TRIGGER gap");
+    hub.recover_job_branch_gates().await;
+    assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 1));
+    hub.close().await;
+}

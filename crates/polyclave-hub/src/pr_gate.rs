@@ -5870,20 +5870,8 @@ async fn merge_immediately(
             .await
     } {
         Ok(()) => {
-            let merged = deps
-                .store
-                .set_pr_gate_status(&gate.id, PrGateStatus::Merged)
-                .map_err(map_store_err)?;
-            close_settled_ticket(deps.store, &merged)?;
-            let cleanup_store = deps.store.clone();
-            let cleanup_gate = merged.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                crate::branch_cleanup::cleanup_after_confirmed_merge(&cleanup_store, &cleanup_gate);
-            })
-            .await
-            {
-                eprintln!("branch cleanup task failed for gate {}: {err}", merged.id);
-            }
+            let merged = crate::settlement::checkpoint_hosted(deps.store, &gate, false)?;
+            crate::settlement::settle(deps.store, &merged, None, || Err(Error::Policy)).await?;
             drop(guard);
             Ok(merged)
         }
