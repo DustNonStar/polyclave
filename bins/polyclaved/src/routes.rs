@@ -502,11 +502,8 @@ async fn exchange_pairing(
 ) -> Reply {
     // Only the identity the trusted proxy sets. `X-AgentMesh-Node` is a routing
     // label any client can send, so it can never stand as a pairing identity.
-    let peer = headers
-        .get("tailscale-user-login")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let peer = auth::peer_identity(&headers)
+        .map_err(|status| HttpError(status, "forbidden", "Pairing request refused"))?
         .map(str::to_owned);
     let host = if headers.get_all(axum::http::header::HOST).iter().count() == 1 {
         headers
@@ -550,7 +547,16 @@ async fn exchange_pairing(
     Ok(Json(json!({ "device": device, "token": token })))
 }
 
-async fn sessions(State(app): State<App>) -> Reply {
+async fn sessions(
+    State(app): State<App>,
+    device: Option<Extension<auth::AuthenticatedDeviceId>>,
+) -> Reply {
+    let projects = match device.map(|Extension(d)| d.0.access) {
+        Some(polyclave_store::stage3::DeviceAccess::ReadOnly { project_ids }) => {
+            Some(json!(project_ids).to_string())
+        }
+        _ => None,
+    };
     let store = app.store.clone();
     Ok(Json(json!(blocking(move || app.store.read(|db| {
         let mut q = db.prepare(
@@ -561,9 +567,10 @@ async fn sessions(State(app): State<App>) -> Reply {
              FROM sessions s
              LEFT JOIN turns t
                ON t.session_id = s.id AND t.status = 'running' AND t.run_id IS NULL AND t.mode != 'consult'
+             WHERE ?1 IS NULL OR (s.role='hub' AND s.id IN (SELECT value FROM json_each(?1)))
              ORDER BY s.id",
         )?;
-        let list = q.query_map([], |r| {
+        let list = q.query_map([projects], |r| {
             let live_turn = match r.get::<_, Option<i64>>(10)? {
                 Some(turn_id) => {
                     let started_at: String = r.get(11)?;
@@ -599,7 +606,7 @@ async fn events(
     headers: HeaderMap,
     device: Option<Extension<auth::AuthenticatedDeviceId>>,
 ) -> Result<Response, HttpError> {
-    let device_id = device.map(|Extension(d)| d.0);
+    let device_id = device.map(|Extension(d)| d.0.device.id);
     let mut cursor =
         match headers.get("last-event-id") {
             None => None,

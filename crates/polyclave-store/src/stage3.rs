@@ -6,6 +6,7 @@ use polyclave_proto::{
     NotificationChannelKind, PairedDeviceDto, PairingTicketDto,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Additive, idempotent Stage 3 schema.
@@ -50,6 +51,62 @@ CREATE TABLE IF NOT EXISTS notification_channels (
   created_at TEXT NOT NULL
 );
 ";
+
+/// Unclassified tickets and devices keep their existing project access, not
+/// the new owner default. Only an invitation can grant a device owner rights.
+pub(crate) fn upgrade_device_access(db: &Connection) -> Result<()> {
+    for table in ["pairing_tickets", "paired_devices"] {
+        let present: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='access_json')",
+            [table],
+            |row| row.get(0),
+        )?;
+        if !present {
+            db.execute_batch(&format!(
+                r#"ALTER TABLE {table} ADD COLUMN access_json TEXT NOT NULL DEFAULT '{{"role":"legacy"}}';"#
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// A host-issued capability, independent of the device label, platform and
+/// connection. Project IDs name existing Hub sessions, never caller paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DeviceAccess {
+    Owner,
+    LocalCli,
+    Legacy,
+    ReadOnly { project_ids: Vec<String> },
+}
+
+impl DeviceAccess {
+    fn validate(&self, db: &Connection) -> Result<()> {
+        if let Self::ReadOnly { project_ids } = self {
+            if project_ids.is_empty() {
+                return Err(Error::Invalid("select at least one project"));
+            }
+            for id in project_ids {
+                let registered: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND role='hub')",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if !registered {
+                    return Err(Error::Invalid("unknown project"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceAuthorization {
+    pub device: PairedDeviceDto,
+    pub access: DeviceAccess,
+}
 
 #[derive(Clone, Debug)]
 pub struct NewMeshNode {
@@ -174,7 +231,8 @@ fn read_channel(db: &Connection, id: &str) -> Result<NotificationChannelDto> {
 
 impl Store {
     pub fn issue_local_cli_device_token(&self, label: &str) -> Result<(PairedDeviceDto, String)> {
-        let (_, secret) = self.create_pairing_ticket(ClientKind::Cli, label, 60)?;
+        let (_, secret) =
+            self.issue_pairing_ticket(ClientKind::Cli, label, 60, DeviceAccess::LocalCli)?;
         self.exchange_pairing_ticket(&secret, None)
     }
 
@@ -185,6 +243,29 @@ impl Store {
         client_kind: ClientKind,
         device_label: impl Into<String>,
         ttl_secs: i64,
+    ) -> Result<(PairingTicketDto, String)> {
+        self.issue_pairing_ticket(client_kind, device_label, ttl_secs, DeviceAccess::Legacy)
+    }
+
+    pub fn create_device_invite(
+        &self,
+        client_kind: ClientKind,
+        device_label: String,
+        ttl_secs: i64,
+        access: DeviceAccess,
+    ) -> Result<(PairingTicketDto, String)> {
+        if !matches!(access, DeviceAccess::Owner | DeviceAccess::ReadOnly { .. }) {
+            return Err(Error::Invalid("unsupported pairing role"));
+        }
+        self.issue_pairing_ticket(client_kind, device_label, ttl_secs, access)
+    }
+
+    fn issue_pairing_ticket(
+        &self,
+        client_kind: ClientKind,
+        device_label: impl Into<String>,
+        ttl_secs: i64,
+        access: DeviceAccess,
     ) -> Result<(PairingTicketDto, String)> {
         let label = device_label.into();
         if label.trim().is_empty() {
@@ -197,15 +278,16 @@ impl Store {
         let kind_str = enum_value(client_kind)?;
         let dto = self.write(move |db| {
             let ts = now(db)?;
+            access.validate(db)?;
             let expires: String = db.query_row(
                 "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
                 [format!("+{ttl} seconds")],
                 |r| r.get(0),
             )?;
             db.execute(
-                "INSERT INTO pairing_tickets (id, ticket_hash, client_kind, device_label, expires_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, ticket_hash, kind_str, label.trim(), expires, ts],
+                "INSERT INTO pairing_tickets (id, ticket_hash, client_kind, device_label, expires_at, created_at, access_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, ticket_hash, kind_str, label.trim(), expires, ts, serde_json::to_string(&access)?],
             )?;
             read_ticket(db, &id)
         })?;
@@ -278,10 +360,19 @@ impl Store {
             let peer = peer_identity
                 .map(|p| p.trim().to_owned())
                 .filter(|p| !p.is_empty());
+            let access: DeviceAccess = db.query_row(
+                "SELECT access_json FROM pairing_tickets WHERE id=?1",
+                [&ticket_id],
+                |r| parse_json(r.get(0)?, 0),
+            )?;
+            access.validate(db)?;
+            if access == DeviceAccess::LocalCli && peer.is_some() {
+                return Err(Error::ConflictError);
+            }
             db.execute(
-                "INSERT INTO paired_devices (id, label, client_kind, peer_identity, token_hash, last_seen_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                params![device_id, label, kind_str, peer, token_hash, ts],
+                "INSERT INTO paired_devices (id, label, client_kind, peer_identity, token_hash, last_seen_at, created_at, access_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                params![device_id, label, kind_str, peer, token_hash, ts, serde_json::to_string(&access)?],
             )?;
             let dto = read_device(db, &device_id)?;
             Store::append_change(
@@ -308,6 +399,17 @@ impl Store {
         token: &str,
         peer_identity: Option<&str>,
     ) -> Result<Option<PairedDeviceDto>> {
+        Ok(self
+            .authenticate_device(token, peer_identity)?
+            .map(|auth| auth.device))
+    }
+
+    /// Resolve the current grant in the same transaction as the identity check.
+    pub fn authenticate_device(
+        &self,
+        token: &str,
+        peer_identity: Option<&str>,
+    ) -> Result<Option<DeviceAuthorization>> {
         let token_hash = hash_secret(token);
         let peer_owned = peer_identity.map(str::to_owned);
         self.write(move |db| {
@@ -332,7 +434,15 @@ impl Store {
                 "UPDATE paired_devices SET last_seen_at=?1 WHERE id=?2",
                 params![ts, id],
             )?;
-            Ok(Some(read_device(db, &id)?))
+            let access = db.query_row(
+                "SELECT access_json FROM paired_devices WHERE id=?1",
+                [&id],
+                |r| parse_json(r.get(0)?, 0),
+            )?;
+            Ok(Some(DeviceAuthorization {
+                device: read_device(db, &id)?,
+                access,
+            }))
         })
     }
 
@@ -583,5 +693,57 @@ impl Store {
             )?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod device_access_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_grants_do_not_inherit_owner_and_scoped_invites_survive_restart() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO paired_devices(id,label,client_kind,token_hash,created_at)
+             VALUES ('old','old','cli','fixture','now');
+             INSERT INTO pairing_tickets(id,ticket_hash,client_kind,device_label,expires_at,created_at)
+             VALUES ('invite','fixture','ios','old','later','now');",
+        )
+        .unwrap();
+        upgrade_device_access(&db).unwrap();
+        upgrade_device_access(&db).unwrap();
+        for table in ["paired_devices", "pairing_tickets"] {
+            let access: DeviceAccess = db
+                .query_row(&format!("SELECT access_json FROM {table}"), [], |r| {
+                    parse_json(r.get(0)?, 0)
+                })
+                .unwrap();
+            assert_eq!(access, DeviceAccess::Legacy);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let (hub, _) = store.project_hub("fixture", "fixture").unwrap();
+        let grant = DeviceAccess::ReadOnly {
+            project_ids: vec![hub],
+        };
+        let (_, secret) = store
+            .create_device_invite(ClientKind::Cli, "reader".into(), 60, grant.clone())
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let (_, token) = store.exchange_pairing_ticket(&secret, None).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store
+                .authenticate_device(&token, None)
+                .unwrap()
+                .unwrap()
+                .access,
+            grant
+        );
     }
 }
