@@ -178,6 +178,13 @@ pub enum Resolution {
     ConfirmFailed,
 }
 
+/// Audit identity only, never an authorization or a claim of human approval.
+pub enum ResolutionActor {
+    LocalClient,
+    Device(String),
+    Unknown,
+}
+
 #[derive(Clone)]
 pub struct RunWork {
     pub run: RunDto,
@@ -1372,6 +1379,22 @@ impl RunManager {
         note: &str,
         seen_sha: Option<&str>,
     ) -> Result<RunDto> {
+        self.resolve_seen_by(id, decision, note, seen_sha, ResolutionActor::Unknown)
+    }
+
+    pub fn resolve_seen_by(
+        &self,
+        id: &str,
+        decision: Resolution,
+        note: &str,
+        seen_sha: Option<&str>,
+        actor: ResolutionActor,
+    ) -> Result<RunDto> {
+        let actor = match actor {
+            ResolutionActor::LocalClient => "local_client".to_owned(),
+            ResolutionActor::Device(id) => format!("device:{id}"),
+            ResolutionActor::Unknown => "unknown".to_owned(),
+        };
         if note.len() > 4096 || note.trim().is_empty() {
             return Err(Error::Invalid("resolution requires a note"));
         }
@@ -1403,7 +1426,7 @@ impl RunManager {
         let note = note.to_owned();
         let completed=self.store.write(move|db|{
             let r=load_run(db,&id)?;
-            if !resolution_allowed(&r, decision) {
+            if r.current_attempt != run.current_attempt || !resolution_allowed(&r, decision) {
                 return Err(Error::ConflictError);
             }
             let stamp=now(db)?;
@@ -1441,9 +1464,9 @@ impl RunManager {
                 db.execute("UPDATE runs SET status=?2,result_sha=?3,result_source=?4,resolution=?5,accepted_attempt_id=COALESCE(?6,accepted_attempt_id),detail=NULL,updated_at=?7 WHERE id=?1",
                     params![id,status,tip,source,resolution,accepted_id,stamp])?;
             }
-            Store::record_run_memory(db,&id,&r.repo_cwd,&note,tip.as_deref())?;
             let result=load_run(db,&id)?;
-            record_settlement(db,&result)?;
+            Store::record_run_resolution(db, &r, &result, attempt.as_ref().map(|a| a.id), &actor, &note)?;
+            record_settlement(db, &result)?;
             Ok(result)
         })?;
         if !matches!(decision, Resolution::ConfirmFailed) {
@@ -1511,7 +1534,7 @@ impl RunManager {
                     db,
                     ChangeTopic::HubReceipt,
                     &id,
-                    &json!({"warning":"verified result could not be pulled back; resync is safe"}),
+                    &json!({"warning":"result could not be pulled back; resync is safe"}),
                 )
             })?;
         }
@@ -2393,6 +2416,30 @@ mod tests {
         runs.sweep_build_caches_with_hook(std::time::SystemTime::now(), &[], Some(&jobs), || {})
             .unwrap();
         assert!(path.join("target").exists());
+    }
+
+    #[test]
+    fn manual_resolution_notes_never_become_verified_on_other_decision_paths() {
+        let (_dir, store, runs) = test_manager();
+        for (id, status, decision) in [
+            ("r00000001", "failed", Resolution::ConfirmFailed),
+            ("r00000002", "needs_review", Resolution::Fail),
+            ("r00000003", "interrupted", Resolution::AllowRetry),
+        ] {
+            seed_run(&store, id, status, None);
+            let result = runs.resolve(id, decision, "manual reason").unwrap();
+            assert!(store.find_memory(Default::default()).unwrap().is_empty());
+            store.read(|db| {
+                let (actor, resolution, sha): (String,String,Option<String>) = db.query_row(
+                    "SELECT created_by, json_extract(evidence_json,'$.resolution'), json_extract(evidence_json,'$.seen_sha')
+                     FROM memory_items WHERE source_run_id=?1 AND content='manual reason' AND status='archived'",
+                    [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+                assert_eq!(actor, "unknown");
+                assert_eq!(Some(resolution), result.resolution);
+                assert_eq!(sha, None);
+                Ok(())
+            }).unwrap();
+        }
     }
 
     #[test]

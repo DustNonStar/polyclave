@@ -515,11 +515,27 @@ struct Resolve {
     note: String,
     seen_sha: Option<String>,
 }
-async fn resolve(State(app): State<App>, Path(id): Path<String>, Json(r): Json<Resolve>) -> Reply {
+async fn resolve(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    device: Option<Extension<auth::AuthenticatedDeviceId>>,
+    Json(r): Json<Resolve>,
+) -> Reply {
+    use polyclave_core::runs::ResolutionActor;
+    // auth::require supplies the device, or authenticated the local client.
+    // Neither credential tells us which person or agent is behind it.
+    let actor = match device {
+        Some(Extension(device)) => ResolutionActor::Device(device.0),
+        None => ResolutionActor::LocalClient,
+    };
     Ok(Json(json!(
-        blocking(move || app
-            .runs
-            .resolve_seen(&id, r.decision, &r.note, r.seen_sha.as_deref()))
+        blocking(move || app.runs.resolve_seen_by(
+            &id,
+            r.decision,
+            &r.note,
+            r.seen_sha.as_deref(),
+            actor
+        ))
         .await?
     )))
 }

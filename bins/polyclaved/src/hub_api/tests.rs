@@ -3909,6 +3909,103 @@ async fn pr_gate_refuses_a_caller_that_tries_to_widen_the_reviewed_scope() {
     hub.close().await;
 }
 
+#[tokio::test]
+async fn manual_resolution_records_the_authenticated_principal_not_a_verified_fact() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (verified, base, head) = setup_git_run_fixture(dir.path(), &hub);
+    let (device, credential) = hub.store.issue_local_cli_device_token("lead").unwrap();
+    let app = crate::routes::router(
+        crate::routes::App {
+            store: hub.store.clone(),
+            runs: hub.runs.clone(),
+            runner: hub.runner.clone(),
+            stream: hub.stream.clone(),
+            hub: Some(hub.clone()),
+        },
+        crate::auth::LocalAuth::with_store("owner".into(), 4310, Some(hub.store.clone())),
+    );
+    let note = "  Keep this version pending review.\nReason: inspect separately.  ";
+    for (run, attempt, auth, actor) in [
+        (
+            "ra0000ad3",
+            72,
+            credential.as_str(),
+            format!("device:{}", device.id),
+        ),
+        ("ra0000ad4", 73, "owner", "local_client".to_owned()),
+    ] {
+        let tip = setup_unreceipted_run(dir.path(), &hub, run, attempt);
+        for (seen, expected) in [
+            (&base, StatusCode::CONFLICT),
+            (&tip, StatusCode::OK),
+            (&tip, StatusCode::CONFLICT),
+        ] {
+            let req = Request::post(format!("/api/runs/{run}/resolve"))
+                .header("host", "127.0.0.1:4310")
+                .header("authorization", format!("Bearer {auth}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"decision":"accept","note":note,"seen_sha":seen}).to_string(),
+                ))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+        }
+        let result = hub.runs.get(run).unwrap();
+        assert_eq!(result.status, polyclave_proto::RunStatus::Done);
+        assert_eq!(result.resolution.as_deref(), Some("accept"));
+        assert_eq!(result.result_sha, Some(tip.clone()));
+        assert_eq!(
+            result.result_source,
+            Some(polyclave_proto::ResultSource::User)
+        );
+        assert_eq!(hub.runs.r1_verified_sha(&result).unwrap(), None);
+        assert!(hub
+            .store
+            .find_memory(Default::default())
+            .unwrap()
+            .is_empty());
+        hub.store
+            .read(|db| {
+                let mut q = db.prepare(
+                    "SELECT created_by,content,evidence_json FROM memory_items
+                WHERE source_run_id=?1 AND scope='run' AND kind='decision' AND status='archived'",
+                )?;
+                let mut rows = q.query([run])?;
+                let row = rows.next()?.expect("manual history is durable");
+                assert_eq!(row.get::<_, String>(0)?, actor);
+                assert_eq!(row.get::<_, String>(1)?, note);
+                let fact: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+                assert_eq!(fact["source"], "manual_resolution");
+                assert_eq!(fact["resolution"], "accept");
+                assert_eq!(fact["run_id"], run);
+                assert_eq!(fact["attempt_no"], 1);
+                assert_eq!(fact["attempt_id"], attempt);
+                assert_eq!(fact["seen_sha"], tip);
+                assert_eq!(fact["prior_status"], "needs_review");
+                assert!(rows.next()?.is_none());
+                assert_eq!(
+                    db.query_row("SELECT COUNT(*) FROM results WHERE run_id=?1", [run], |r| r
+                        .get::<_, i64>(0))?,
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert!(hub.store.list_pr_gates().unwrap().is_empty());
+    assert_eq!(
+        git_cmd(&dir.path().join("repo"), &["rev-parse", "main"]),
+        base
+    );
+    assert_eq!(
+        hub.runs
+            .r1_verified_sha(&hub.runs.get(&verified).unwrap())
+            .unwrap(),
+        Some(head)
+    );
+    hub.close().await;
+}
+
 /// Item 2.1: a person may still accept a tip by hand, but that accept stores no
 /// receipt, so it can never authorize review, push or auto-merge.
 #[tokio::test]

@@ -393,13 +393,14 @@ impl Store {
     ) -> Result<Vec<(MemoryItemDto, f32)>> {
         let q = query_vec.to_vec();
         self.read(move |db| {
-            let mut stmt = db.prepare(
+            let mut stmt = db.prepare(&format!(
                 "SELECT id, scope, repo_cwd, kind, title, content, tags_json, evidence_json,
                         status, supersedes_id, created_by, source_run_id, source_turn_id,
                         created_at, updated_at, embedding_blob
-                 FROM memory_items
-                 WHERE status='verified' AND embedding_blob IS NOT NULL",
-            )?;
+                 FROM memory_items m
+                 WHERE {} AND embedding_blob IS NOT NULL",
+                crate::memory::VERIFIED_MEMORY,
+            ))?;
             let rows = stmt.query_map([], |r| {
                 let scope: String = r.get(1)?;
                 let kind: String = r.get(3)?;

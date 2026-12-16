@@ -1,6 +1,6 @@
 use crate::stage4::{cosine, decode_f32_le, local_embedding, memory_embedding_blob};
 use crate::{decode_enum, enum_value, new_id, now, parse_json, Error, Result, Store};
-use polyclave_proto::{ChangeTopic, MemoryItemDto, MemoryKind, MemoryScope};
+use polyclave_proto::{ChangeTopic, MemoryItemDto, MemoryKind, MemoryScope, RunDto};
 use rusqlite::{named_params, params, Connection};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -23,6 +23,26 @@ pub struct MemoryFilter<'a> {
 }
 
 const COLUMNS: &str = "m.id,m.scope,m.repo_cwd,m.kind,m.title,m.content,m.tags_json,m.evidence_json,m.status,m.supersedes_id,m.created_by,m.source_run_id,m.source_turn_id,m.created_at,m.updated_at";
+
+// Old ledgers used the same host/verified/receipt shape for arbitrary
+// resolution notes and real verdicts. Do not rewrite that history or infer
+// authorship from prose. Only retrieve an untagged receipt backed by R1 for
+// this very Run and SHA, even after retry clears the Run's resolution.
+pub(crate) const VERIFIED_MEMORY: &str = "m.status='verified' AND (
+    m.scope!='run' OR m.kind!='receipt' OR (
+        m.created_by='host' AND (
+            json_extract(m.evidence_json,'$.source')='host_fact' OR EXISTS (
+                SELECT 1 FROM runs r JOIN results x
+                  ON x.run_id=r.id AND x.attempt_id=r.accepted_attempt_id AND x.accepted=1
+                WHERE r.id=m.source_run_id AND r.repo_cwd=m.repo_cwd AND r.status='done'
+                  AND r.result_source='agent' AND r.detail IS NULL AND r.resolution IS NULL
+                  AND r.result_sha!='' AND r.result_sha=json_extract(x.payload_json,'$.sha')
+                  AND r.id=json_extract(m.evidence_json,'$.run_id')
+                  AND r.result_sha=json_extract(m.evidence_json,'$.sha')
+            )
+        )
+    )
+)";
 
 fn read_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItemDto> {
     Ok(MemoryItemDto {
@@ -90,7 +110,7 @@ impl Store {
         let blob = memory_embedding_blob(title, title, &[]);
         db.execute("INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,evidence_json,status,created_by,
            source_run_id,embedding_blob,created_at,updated_at) VALUES(?1,'run',?2,'receipt',?3,?3,?4,'verified','host',?5,?6,?7,?7)",
-           params![id,repo,title,json!({"run_id":run,"sha":sha}).to_string(),run,blob,now(db)?])?;
+           params![id,repo,title,json!({"source":"host_fact","run_id":run,"sha":sha}).to_string(),run,blob,now(db)?])?;
         let record = db.query_row(
             &format!("SELECT {COLUMNS} FROM memory_items m WHERE m.id=?1"),
             [&id],
@@ -98,6 +118,57 @@ impl Store {
         )?;
         Store::append_change(db, ChangeTopic::Memory, &id, &serde_json::to_value(record)?)?;
         Ok(())
+    }
+
+    /// Keep the authenticated actor's note verbatim as history, never a
+    /// promotable candidate or technical receipt. The Run itself records the
+    /// disposition; archive both in the same transaction before any pullback.
+    pub fn record_run_resolution(
+        db: &Connection,
+        prior: &RunDto,
+        resolved: &RunDto,
+        attempt_id: Option<i64>,
+        actor: &str,
+        note: &str,
+    ) -> Result<()> {
+        let id = new_id('m');
+        let resolution = resolved.resolution.as_deref().ok_or(Error::ConflictError)?;
+        let evidence = json!({
+            "source": "manual_resolution",
+            "run_id": prior.id,
+            "attempt_id": attempt_id,
+            "attempt_no": prior.current_attempt,
+            "prior_status": prior.status,
+            "prior_detail": prior.detail,
+            "observed_sha": prior.observed_sha,
+            "resolution": resolution,
+            "seen_sha": resolved.result_sha.as_ref().filter(|_| resolution == "accept"),
+        });
+        db.execute(
+            "INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,evidence_json,status,
+                 created_by,source_run_id,created_at,updated_at)
+             VALUES(?1,'run',?2,'decision',?3,?4,?5,'archived',?6,?7,?8,?8)",
+            params![
+                id,
+                prior.repo_cwd,
+                format!("Manual run resolution: {resolution}"),
+                note,
+                evidence.to_string(),
+                actor,
+                prior.id,
+                resolved.updated_at
+            ],
+        )?;
+        publish_memory(db, &id)?;
+        Ok(())
+    }
+
+    pub fn verified_memory_count(db: &Connection) -> Result<i64> {
+        Ok(db.query_row(
+            &format!("SELECT COUNT(*) FROM memory_items m WHERE {VERIFIED_MEMORY}"),
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn find_memory(&self, filter: MemoryFilter<'_>) -> Result<Vec<MemoryItemDto>> {
@@ -124,7 +195,7 @@ impl Store {
         self.read(|db|{
             let Some(fts_query) = query.as_deref() else {
                 let mut stmt=db.prepare(&format!("SELECT {COLUMNS} FROM memory_items m
-                      WHERE m.status='verified' AND (:scope IS NULL OR m.scope=:scope)
+                      WHERE {VERIFIED_MEMORY} AND (:scope IS NULL OR m.scope=:scope)
                       AND (:repo IS NULL OR m.repo_cwd=:repo OR m.scope='global')
                       AND (:kinds='[]' OR m.kind IN (SELECT value FROM json_each(:kinds)))
                       ORDER BY m.updated_at DESC,m.id LIMIT :limit"))?;
@@ -135,7 +206,7 @@ impl Store {
 
             let fetch_limit = (limit * 2).min(200);
             let mut stmt=db.prepare(&format!("SELECT {COLUMNS} FROM memory_items m JOIN memory_items_fts ON memory_items_fts.rowid=m.rowid
-                  WHERE m.status='verified' AND (:scope IS NULL OR m.scope=:scope)
+                  WHERE {VERIFIED_MEMORY} AND (:scope IS NULL OR m.scope=:scope)
                   AND (:repo IS NULL OR m.repo_cwd=:repo OR m.scope='global')
                   AND (:kinds='[]' OR m.kind IN (SELECT value FROM json_each(:kinds))) AND memory_items_fts MATCH :query
                   ORDER BY m.updated_at DESC,m.id LIMIT :limit"))?;
@@ -144,7 +215,7 @@ impl Store {
 
             let q_vec = local_embedding(&raw_query);
             let mut sem_stmt = db.prepare(&format!("SELECT {COLUMNS}, m.embedding_blob FROM memory_items m
-                  WHERE m.status='verified' AND m.embedding_blob IS NOT NULL
+                  WHERE {VERIFIED_MEMORY} AND m.embedding_blob IS NOT NULL
                   AND (:scope IS NULL OR m.scope=:scope)
                   AND (:repo IS NULL OR m.repo_cwd=:repo OR m.scope='global')
                   AND (:kinds='[]' OR m.kind IN (SELECT value FROM json_each(:kinds)))"))?;

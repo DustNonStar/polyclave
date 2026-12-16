@@ -936,6 +936,67 @@ fn search(store: &Store, query: &str) -> Vec<String> {
 }
 
 #[test]
+fn legacy_manual_receipts_stay_historical_without_rewriting_source_or_notes() {
+    for source in [Some("user"), None, Some("agent")] {
+        let (dir, store) = fixture();
+        store.write(move |db| {
+            worker(db, 0)?;
+            db.execute_batch("
+                UPDATE turns SET status='completed';
+                UPDATE attempts SET status='completed';
+                INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                    VALUES('run',1,1,1,'{\"sha\":\"candidate\"}','old');
+                INSERT INTO memory_items(id,scope,repo_cwd,kind,title,content,evidence_json,status,created_by,source_run_id,created_at,updated_at)
+                    VALUES('old','run','repo','receipt','historical','historical','{\"run_id\":\"run\",\"sha\":\"candidate\"}','verified','host','run','old','old'),
+                          ('retry','run','repo','receipt','retryreason','retryreason','{\"run_id\":\"run\",\"sha\":null}','verified','host','run','old','old');
+            ")?;
+            db.execute("UPDATE runs SET status='done',accepted_attempt_id=1,result_source=?1,
+                  resolution=CASE WHEN ?1='user' THEN 'accept' END,result_sha='candidate'", [source])?;
+            Ok(())
+        }).unwrap();
+        for id in ["old", "retry"] {
+            store
+                .store_memory_embedding(id, &polyclave_store::local_embedding("historical"))
+                .unwrap();
+        }
+        drop(store);
+        let store = Store::open(dir.path().join("state.sqlite")).unwrap();
+        let expected = if source == Some("agent") {
+            vec!["old"]
+        } else {
+            vec![]
+        };
+        let visible = store.find_memory(Default::default()).unwrap();
+        assert_eq!(
+            store.read(Store::verified_memory_count).unwrap(),
+            expected.len() as i64
+        );
+        assert_eq!(
+            visible.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(search(&store, "historical"), expected);
+        let vector = store
+            .hybrid_search_memory(&polyclave_store::local_embedding("historical"), 10)
+            .unwrap();
+        assert_eq!(
+            vector
+                .iter()
+                .map(|(m, _)| m.id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        store.read(|db| {
+            let preserved: i64 = db.query_row("SELECT COUNT(*) FROM memory_items
+                WHERE status='verified' AND created_by='host' AND content IN ('historical','retryreason')
+                AND updated_at='old' AND source_run_id='run'", [], |r|r.get(0))?;
+            assert_eq!(preserved, 2);
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
 fn fts5_syncs_insert_update_and_delete_and_candidate_never_becomes_visible() {
     let (_dir, store) = fixture();
     let turn = store
