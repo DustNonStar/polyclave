@@ -364,9 +364,9 @@ impl ScmObserver {
             {
                 continue;
             }
-            let Some(pr_number) = gate.pr_number else {
+            if gate.pr_number.is_none() {
                 continue;
-            };
+            }
 
             let (observed_gate, observed_intent) = self
                 .store

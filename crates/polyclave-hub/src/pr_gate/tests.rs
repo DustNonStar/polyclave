@@ -1226,6 +1226,9 @@ struct RacingState {
     lose_disable: AtomicBool,
     /// The head this stand-in reports for the PR.
     head: Mutex<String>,
+    /// When set, the PR head is this bare repository's ref (falling back to
+    /// `head`), so a published revision moves the head as on GitHub.
+    head_from: Mutex<Option<(std::path::PathBuf, String)>>,
     merge_status: Mutex<Option<String>>,
     hold_state: AtomicBool,
     hold_merge: AtomicBool,
@@ -1458,7 +1461,18 @@ impl ScmClient for RacingScm {
         let closed = self.state.closed.load(Ordering::SeqCst);
         let merged = self.state.merged.load(Ordering::SeqCst);
         let enabled = *self.state.enabled.lock().unwrap();
-        let head = self.state.head.lock().unwrap().clone();
+        let mut head = self.state.head.lock().unwrap().clone();
+        if let Some((repo, git_ref)) = self.state.head_from.lock().unwrap().clone() {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "--verify", "--quiet", &git_ref])
+                .output()
+                .unwrap();
+            if out.status.success() {
+                head = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+            }
+        }
         let merge_status = self.state.merge_status.lock().unwrap().clone();
         let unreadable = self
             .state
@@ -2766,6 +2780,8 @@ async fn per_run_revision_must_extend_the_last_published_head_not_just_its_base(
         );
         let scm = RacingScm::new(EnableAnswer::Armed);
         scm.set_head(&fix.good_head_sha);
+        *scm.state.head_from.lock().unwrap() =
+            Some((remote.clone(), "refs/heads/feat/revise".into()));
         *scm.state.enabled.lock().unwrap() = true;
         let mut deps = arming_deps(&fix, scm.clone()).await;
         deps.pusher = Arc::new(GitMirrorPusher::with_local_base(&github));
@@ -3945,6 +3961,7 @@ async fn designated_merger_review_request_failure_is_a_notice() {
     req.merger_login = Some("reviewer".into());
     req.hub_session_id = Some("hub".into());
     let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&head);
     scm.state.fail_request.store(true, Ordering::SeqCst);
     let deps = arming_deps(&fix, scm).await;
     let gate = run_pr_gate(&deps, req).await.unwrap();
@@ -10256,12 +10273,20 @@ async fn stale_observer_readback_before_pause_intent_does_not_clear_it() {
         scm.state.hold_state.store(false, Ordering::SeqCst);
         *scm.state.enabled.lock().unwrap() = true;
         scm.state.lose_disable.store(true, Ordering::SeqCst);
-        assert!(pause_all(&fix.store, scm.as_ref(), None).await.unwrap().paused);
+        assert!(
+            pause_all(&fix.store, scm.as_ref(), None)
+                .await
+                .unwrap()
+                .paused
+        );
         let after_pause = fix.store.pr_gate(&armed.id).unwrap();
         assert!(after_pause.auto_merge_armed);
         assert_eq!(after_pause.status, PrGateStatus::AutoMergeArmed);
         assert_eq!(
-            fix.store.pr_gate_remote_intent(&armed.id).unwrap().as_deref(),
+            fix.store
+                .pr_gate_remote_intent(&armed.id)
+                .unwrap()
+                .as_deref(),
             Some("disable")
         );
 
@@ -10273,7 +10298,10 @@ async fn stale_observer_readback_before_pause_intent_does_not_clear_it() {
     assert!(after_stale.auto_merge_armed);
     assert_eq!(after_stale.status, PrGateStatus::AutoMergeArmed);
     assert_eq!(
-        fix.store.pr_gate_remote_intent(&armed.id).unwrap().as_deref(),
+        fix.store
+            .pr_gate_remote_intent(&armed.id)
+            .unwrap()
+            .as_deref(),
         Some("disable")
     );
 
@@ -10311,11 +10339,7 @@ fn fake_check_run(id: u64, sha: &str, name: &str, conclusion: Option<&str>) -> V
 async fn spawn_ci_recheck_fake_github(
     head_sha: String,
     base_sha: String,
-) -> (
-    String,
-    Arc<CiRecheckFakeGh>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (String, Arc<CiRecheckFakeGh>, tokio::task::JoinHandle<()>) {
     let gh = Arc::new(CiRecheckFakeGh {
         head_sha,
         base_sha,
@@ -10466,13 +10490,21 @@ async fn armed_gate_disarms_when_late_required_check_arrives() {
         spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
     let scm = Arc::new(
         GitHubScmClient::new(
-            GitHubConfig::new(SecretToken::new("bot-tok"), Some(SecretToken::new("rev-tok")))
-                .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            GitHubConfig::new(
+                SecretToken::new("bot-tok"),
+                Some(SecretToken::new("rev-tok")),
+            )
+            .with_base_urls(&base_url, format!("{base_url}/graphql")),
         )
         .unwrap(),
     );
 
-    *gh.runs.lock().unwrap() = vec![fake_check_run(1, &fix.good_head_sha, "build", Some("success"))];
+    *gh.runs.lock().unwrap() = vec![fake_check_run(
+        1,
+        &fix.good_head_sha,
+        "build",
+        Some("success"),
+    )];
     *gh.merge_state.lock().unwrap() = "BLOCKED";
     let armed = merge_or_arm_approved_gate(
         &fix.store,
@@ -10513,19 +10545,32 @@ async fn successful_rerun_replaces_historical_failure_and_merges() {
         spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
     let scm = Arc::new(
         GitHubScmClient::new(
-            GitHubConfig::new(SecretToken::new("bot-tok"), Some(SecretToken::new("rev-tok")))
-                .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            GitHubConfig::new(
+                SecretToken::new("bot-tok"),
+                Some(SecretToken::new("rev-tok")),
+            )
+            .with_base_urls(&base_url, format!("{base_url}/graphql")),
         )
         .unwrap(),
     );
     let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm);
 
     // Poll 1 records a historical failure for check id 1.
-    *gh.runs.lock().unwrap() = vec![fake_check_run(1, &fix.good_head_sha, "build", Some("failure"))];
+    *gh.runs.lock().unwrap() = vec![fake_check_run(
+        1,
+        &fix.good_head_sha,
+        "build",
+        Some("failure"),
+    )];
     observer.poll_once().await.unwrap();
 
     // A rerun of the same check (new check_run id 2) passes on the same SHA.
-    *gh.runs.lock().unwrap() = vec![fake_check_run(2, &fix.good_head_sha, "build", Some("success"))];
+    *gh.runs.lock().unwrap() = vec![fake_check_run(
+        2,
+        &fix.good_head_sha,
+        "build",
+        Some("success"),
+    )];
     *gh.merge_state.lock().unwrap() = "CLEAN";
     fix.store
         .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
@@ -10557,8 +10602,11 @@ async fn optional_check_does_not_block_armed_or_default_approval() {
         spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
     let scm = Arc::new(
         GitHubScmClient::new(
-            GitHubConfig::new(SecretToken::new("bot-tok"), Some(SecretToken::new("rev-tok")))
-                .with_base_urls(&base_url, format!("{base_url}/graphql")),
+            GitHubConfig::new(
+                SecretToken::new("bot-tok"),
+                Some(SecretToken::new("rev-tok")),
+            )
+            .with_base_urls(&base_url, format!("{base_url}/graphql")),
         )
         .unwrap(),
     );
@@ -10586,20 +10634,9 @@ async fn optional_check_does_not_block_armed_or_default_approval() {
     observer.poll_once().await.unwrap();
     assert!(gh.armed.load(Ordering::SeqCst));
     assert!(fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
-
-    // A missing declared required check still disarms the armed gate.
-    set_ci_policy(
-        &fix.store,
-        polyclave_store::RepoCiPolicy {
-            mode: polyclave_store::CiMode::Required,
-            required: vec!["build".into(), "late-req".into()],
-            optional: vec!["lint".into()],
-            no_remote_ci: false,
-        },
-    );
-    observer.poll_once().await.unwrap();
-    assert!(!gh.armed.load(Ordering::SeqCst));
-    assert!(!fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
+    // The store refuses a CI contract change under an armed gate, so the
+    // late-required-check disarm is covered by
+    // armed_gate_disarms_when_late_required_check_arrives.
     server.abort();
 }
 
@@ -10748,10 +10785,18 @@ async fn pr_head_moving_or_closing_before_review_submit_refuses_stale_review() {
         moved_head: None,
         close_pr: true,
     });
-    let mut req_closed = range_request(&fix_closed, &fix_closed.good_head_sha, "feat/closed-before-review");
+    let mut req_closed = range_request(
+        &fix_closed,
+        &fix_closed.good_head_sha,
+        "feat/closed-before-review",
+    );
     req_closed.hub_session_id = Some("hub".into());
     let gate_closed = run_pr_gate(&deps_closed, req_closed).await.unwrap();
-    assert_eq!(gate_closed.status, PrGateStatus::Escalated, "{gate_closed:?}");
+    assert_eq!(
+        gate_closed.status,
+        PrGateStatus::Escalated,
+        "{gate_closed:?}"
+    );
     assert!(
         inner_closed.state.reviews.lock().unwrap().is_empty(),
         "stale review must not be submitted when PR is closed"

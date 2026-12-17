@@ -2551,7 +2551,8 @@ async fn restart_with_newly_required_reviewer_seat_stops_without_model_run() {
             None,
         )
         .unwrap();
-    let plan = polyclave_hub::pr_gate::review_plan(&repo_a, &gate.base_sha, &gate.head_sha).unwrap();
+    let plan =
+        polyclave_hub::pr_gate::review_plan(&repo_a, &gate.base_sha, &gate.head_sha).unwrap();
     let proof = polyclave_hub::pr_gate::coverage(&plan, &gate.base_sha, &gate.head_sha).unwrap();
     hub.store
         .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Reviewing)
@@ -2580,7 +2581,7 @@ async fn restart_with_newly_required_reviewer_seat_stops_without_model_run() {
             ReviewMode::TokenSaverBlind,
             vec![
                 seat(Vendor::Claude, "claude-sonnet-4-6"),
-                seat(Vendor::Gemini, "gemini-3-pro"),
+                seat(Vendor::Agy, "gemini-4-hydrogen-medium"),
             ],
             2,
             polyclave_proto::ScmPolicy::LocalOnly,

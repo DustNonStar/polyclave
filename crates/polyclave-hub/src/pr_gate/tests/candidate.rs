@@ -366,15 +366,15 @@ async fn added_required_blind_seat_prevents_reusing_old_receipt_on_restart() {
             ReviewMode::TokenSaverBlind,
             vec![
                 preset(Vendor::Claude, "claude-sonnet-4-6"),
-                preset(Vendor::Gemini, "gemini-3-pro"),
+                preset(Vendor::Agy, "gemini-4-hydrogen-medium"),
             ],
             2,
             ScmPolicy::LocalOnly,
         )
         .unwrap();
     req.reviewers.push(ReviewerSpec {
-        vendor: Vendor::Gemini,
-        model: "gemini-3-pro".into(),
+        vendor: Vendor::Agy,
+        model: "gemini-4-hydrogen-medium".into(),
         reasoning_effort: None,
     });
 
