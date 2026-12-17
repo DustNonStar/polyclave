@@ -52,3 +52,13 @@ Fix: add both to agy's `credential_entries`, so they are linked into the agy hom
 ### Merge review verdict — agy-unified-login (merge reviewer, 2026-12-16): MERGED
 
 main fast-forwarded to 14b204c. CI at 14b204c (check run 49802280434): macOS success, privacy-scan success, Windows failure with only the same 12 test-code compile errors (windows-ci, review pending).
+
+## windows-ci — gate the Unix-only tests so Windows compiles (Worker dsh, review agy hydrogen; merge reviewer, 2026-12-16)
+
+Commits: 9aafead fix(tests): gate Unix-only tests so Windows CI compiles (Worker DeepSeek, cherry-picked from the Run mirror ref, lead ready line message 2444); 52cabae fix(polyclaved): gate the council seat test constructor to Unix (merge reviewer: the constructor became dead code on Windows once its two callers were Unix-only, which failed clippy -D warnings).
+Review: Run rb46efcef, agy `gemini-4-hydrogen-medium`, review_only: APPROVE. The Worker's reasoning_effort was dropped (dsh does not support it on main), so max was not exercised.
+Tests: only `#[cfg(unix)]` / `#[cfg(all(test, unix))]` gates; no test deleted, no assertion changed; every gated test is named in the commit body. Host: fmt, clippy -D warnings, workspace tests clean.
+
+### Merge review verdict — windows-ci (merge reviewer, 2026-12-16): MERGED
+
+main fast-forwarded to 52cabae. CI at 52cabae (check run 49899080500): macOS success, privacy-scan success, Windows: fmt and clippy pass for the first time since 12-09; `cargo test` fails in polyclave-adapters lib on `copied_login_requires_identity_and_content_and_only_revokes_the_copy` (pre-existing in main from 1afdb2e, not introduced here). Merged because the branch removes every compile error and adds no failure; the Windows test failures are the follow-up Task.

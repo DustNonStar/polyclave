@@ -76,26 +76,17 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - integration-batch1-6 — origin/main merged into the A-class batch 1–6 integration branch (with its two merge-review fixes and verdict)
 - agy-legacy-login — adopt agy login links in an open nested folder (with its verdict)
 - agy-unified-login — the agy Worker sandbox lets agy read its unified login (with its verdict)
+- windows-ci — gate the Unix-only tests so Windows compiles (with its verdict)
 
 ## Current state (2026-12-16)
 
-- **Active:** windows-tests (lead/windows-tests): Worker dsh `deepseek-official/deepseek-flash` max, review mcode `MiniMax-M4` max review_only (user, 2026-12-16). dsh-reasoning-effort merged (below), so dsh now applies an explicit effort.
-- **Next:** Windows test failures, as a follow-up Task of windows-ci. The first one is `managed_login::tests::copied_login_requires_identity_and_content_and_only_revokes_the_copy` (from 1afdb2e): `Dir::ensure` on a Windows temp dir returns PermissionDenied "private entry changed or is unsafe". `cargo test` stops at the first failing crate, so the rest of the Windows suite (earlier mmx_text and `concurrent_mcp_leads_share_one_daemon` failures) is still unknown. macOS is green.
-- **Dispatch models (user, 2026-12-16):** Worker `agy` / `gemini-4-hydrogen-medium` / medium; review `claude` / `claude-sonnet-5-5` / medium, `review_only`. mcode/MiniMax stays supported but is no longer the default Worker.
+- **Active:** none. windows-tests merged (below): main is green on macOS and Windows for the first time since 12-09.
+- **Next:** none queued by the user.
+- **Dispatch models (user, 2026-12-16):** default Worker `agy` / `gemini-4-hydrogen-medium` / medium; review `claude` / `claude-sonnet-5-5` / medium, `review_only`. For windows-ci and windows-tests the user chose Worker `dsh` / `deepseek-official/deepseek-flash` / max with review agy hydrogen (windows-ci) and mcode `MiniMax-M4` / max (windows-tests). mcode/MiniMax stays supported.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user. dsh effort now works (dsh-reasoning-effort); DeepSeek native routes accept only low, high, max or none, and an explicit medium/xhigh is refused before launch.
 - **Open follow-ups:** mcode model "default" is M3.1-Flash, not M4; mmx 300 s non-stream limit; check whether an agy Hub needs the same unified-login entries; mcode depends on Homebrew Node; hub supervisor test slow failure (305 s); PR Gate list browser assertion; Seatbelt audit of the codex/claude/dsh one-shots (they rely on vendor flags only).
 
 ## Recent jobs
-
-## windows-ci — gate the Unix-only tests so Windows compiles (Worker dsh, review agy hydrogen; merge reviewer, 2026-12-16)
-
-Commits: 9aafead fix(tests): gate Unix-only tests so Windows CI compiles (Worker DeepSeek, cherry-picked from the Run mirror ref, lead ready line message 2444); 52cabae fix(polyclaved): gate the council seat test constructor to Unix (merge reviewer: the constructor became dead code on Windows once its two callers were Unix-only, which failed clippy -D warnings).
-Review: Run rb46efcef, agy `gemini-4-hydrogen-medium`, review_only: APPROVE. The Worker's reasoning_effort was dropped (dsh does not support it on main), so max was not exercised.
-Tests: only `#[cfg(unix)]` / `#[cfg(all(test, unix))]` gates; no test deleted, no assertion changed; every gated test is named in the commit body. Host: fmt, clippy -D warnings, workspace tests clean.
-
-### Merge review verdict — windows-ci (merge reviewer, 2026-12-16): MERGED
-
-main fast-forwarded to 52cabae. CI at 52cabae (check run 49899080500): macOS success, privacy-scan success, Windows: fmt and clippy pass for the first time since 12-09; `cargo test` fails in polyclave-adapters lib on `copied_login_requires_identity_and_content_and_only_revokes_the_copy` (pre-existing in main from 1afdb2e, not introduced here). Merged because the branch removes every compile error and adds no failure; the Windows test failures are the follow-up Task.
 
 ## dsh-reasoning-effort — pass an explicit reasoning effort to DSH DeepSeek models (Codex-dispatched Worker DeepSeek; ported by the merge reviewer, 2026-12-16)
 
@@ -106,3 +97,14 @@ Tests: new tests only (dsh_hub_effort.rs, adapters and core worker tests, hub_ap
 ### Merge review verdict — dsh-reasoning-effort (merge reviewer, 2026-12-16): MERGED
 
 main fast-forwarded to 5a1c2b2. CI at 5a1c2b2 (check run 49911799751): macOS success, privacy-scan success, Windows fmt and clippy pass; `cargo test` stops at the known `copied_login_requires_identity_and_content_and_only_revokes_the_copy` failure (from 1afdb2e; windows-tests follow-up). Risk to watch: if the user's dsh headless `agent-default-model` config is not literal, dsh launches now fail closed with DshModelConfigUnresolved; the first windows-tests dispatch will show it. The old local branch lead/dsh-reasoning-effort and its worktree stay until Codex or the user removes them.
+
+## windows-tests — make the workspace test suite pass on Windows (Worker dsh deepseek-flash max, review mcode MiniMax-M4 max; merge reviewer, 2026-12-17)
+
+Commits: f82a4c9 fix(windows): make the workspace test suite pass on Windows; 6dedebf ci: run all workspace test binaries with --no-fail-fast (diagnosis only); 13a16a8 style(os): rustfmt the Windows token helpers (merge reviewer); febb9ea fix(adapters): record published copy identity across NTFS tunneling; 1a78277 fix(tests): make two Windows test fixtures path-portable; dfaa411 fix(polyclaved): encode Claude project dirs safely in project cleanup; fad5618 revert: drop --no-fail-fast from the workspace test command; a899cec style(os): rustfmt the Windows file key helper (merge reviewer). Runs rf5bf4f2c and rdeb7e67e (dsh, effort max applied: the overlay carried `reasoningEffort: max`), ticket t7ef7fb8a 4/4.
+Changes: the Windows private-entry check accepts the token's default owner (TokenOwner, Administrators when elevated) as well as the user, with the private DACL check unchanged; write_private_file shares read/write/delete (fixes concurrent daemon start ERROR_SHARING_VIOLATION); the login ledger records the published copy's identity, and on Windows compares copies by volume serial + file index because NTFS tunneling rewrites creation time (relink check unchanged); project cleanup uses Claude's current dir encoding and skips any name that is not one ordinary component (containment kept); mmx_text gated `#![cfg(unix)]` (POSIX shell fakes); two test fixtures made path-portable; a Python fake uses `python` on Windows.
+Review: re5659017 (mcode M4 max, review_only) on 6dedebf: REQUEST CHANGES with the single blocker fmt (fixed in 13a16a8); it accepted the TokenOwner and share-mode changes as not weakening security. Marked valid_review false (missing report sections). The fix Run rdeb7e67e had no review Run (budget used); the merge reviewer read it.
+Tests: no assertion in main weakened; gated and changed tests named in their commit bodies. The diagnosis run with --no-fail-fast (check run 49933840074) listed 9 Windows failures, all addressed. Host: fmt, clippy -D warnings, workspace tests clean (61 suites).
+
+### Merge review verdict — windows-tests (merge reviewer, 2026-12-17): MERGED
+
+main fast-forwarded to a899cec. CI at a899cec (check run 49940178327): Windows success, privacy-scan success; macOS first attempt timed out in the offline browser test (offline-browser.mjs:167, no UI change on the branch), rerun success. Known flakes seen: that browser test and `dsh_supervised_cli_hub_runs_read_only_with_mcp_overlay_and_real_jsonl` (macOS, passed 3/3 on the host). Not verified on a real Windows machine; CI only.
