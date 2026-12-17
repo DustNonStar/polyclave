@@ -1,5 +1,8 @@
+use super::tests::{authed_post, daemon_router, setup_git_run_fixture, test_hub};
 use super::*;
+use http_body_util::BodyExt;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+use tower::ServiceExt;
 
 fn executable(path: &FsPath, contents: &str) {
     fs::write(path, contents).unwrap();
@@ -283,4 +286,348 @@ async fn one_shot_drop_after_stdout_closes_reaps_wrapper_and_helper() {
 #[tokio::test]
 async fn one_shot_deadline_after_stdout_closes_reaps_wrapper_and_helper() {
     stalled_after_stdout(false).await;
+}
+
+fn claude_wrapper(root: &FsPath, name: &str, script: &str) -> PathBuf {
+    let py = root.join(format!("{name}.py"));
+    let wrapper = root.join(name);
+    fs::write(&py, script).unwrap();
+    executable(
+        &wrapper,
+        &format!("#!/bin/sh\nexec python3 -u '{}'\n", py.display()),
+    );
+    wrapper
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_redacts_launch_secrets_across_pr_gate_council_and_cancel() {
+    const SYNTHETIC_TOKEN: &str = "syn-r31-oneshot-marker-987654";
+    let prefix = &SYNTHETIC_TOKEN[..12];
+
+    // Isolate the synthetic credential in a child copy of this test process so
+    // we never mutate global env or touch a real user login or keychain.
+    if std::env::var_os("R31_ONE_SHOT_FIXTURE") != std::env::var_os("HOME")
+        || std::env::var_os("R31_ONE_SHOT_FIXTURE").is_none()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path_env = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hub_api::one_shot_tests::one_shot_redacts_launch_secrets_across_pr_gate_council_and_cancel",
+            ])
+            .env_clear()
+            .env("PATH", path_env)
+            .env("HOME", dir.path())
+            .env("TMPDIR", dir.path())
+            .env("POLYCLAVE_NO_KEYCHAIN", "1")
+            .env("R31_ONE_SHOT_FIXTURE", dir.path())
+            .env("CLAUDE_CODE_OAUTH_TOKEN", SYNTHETIC_TOKEN)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(dir.path().join("verified").is_file());
+        return;
+    }
+
+    let root = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let state = root.join("state");
+    let work = root.join("work");
+    polyclave_os::create_private_dir(&state).unwrap();
+    polyclave_os::create_private_dir(&work).unwrap();
+
+    // 1. Direct one-shot streaming + reply: whole token, split across lines,
+    // and split across stdout chunks in both text and reasoning.
+    let stream_cli = claude_wrapper(
+        &root,
+        "fake-claude-stream",
+        r#"
+import json, os, sys
+sys.stdin.read()
+tok = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+mid = len(tok) // 2
+def emit(delta_type, key, value):
+    ev = {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": delta_type, key: value}}}
+    sys.stdout.write(json.dumps(ev) + "\n")
+    sys.stdout.flush()
+emit("thinking_delta", "thinking", f"reason whole={tok} split={tok[:mid]}")
+emit("thinking_delta", "thinking", f"{tok[mid:]} done")
+emit("text_delta", "text", f"normal review whole={tok}\nsplit={tok[:mid]}")
+emit("text_delta", "text", f"{tok[mid:]}\n")
+chunk_line = json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": f"chunked={tok} ok"}}}) + "\n"
+cut = len(chunk_line) // 2
+sys.stdout.write(chunk_line[:cut])
+sys.stdout.flush()
+sys.stdout.write(chunk_line[cut:])
+sys.stdout.flush()
+sys.stdout.write(json.dumps({"type": "result", "is_error": False, "subtype": "success"}) + "\n")
+sys.stdout.flush()
+"#,
+    );
+    let stream_provider =
+        OneShotCliModelProvider::from_vendor_with_bin(Vendor::Claude, &stream_cli, &state, &work)
+            .unwrap();
+    let (stream_tx, mut stream_rx) = broadcast::channel(64);
+    let reply = stream_provider
+        .complete(request("review"), stream_tx)
+        .await
+        .unwrap();
+    let mut streamed_text = String::new();
+    let mut streamed_reasoning = String::new();
+    while let Ok(ev) = stream_rx.try_recv() {
+        match ev {
+            ProviderEvent::Text(s) => {
+                assert!(!s.contains(SYNTHETIC_TOKEN));
+                assert!(!s.contains(prefix));
+                streamed_text.push_str(&s);
+            }
+            ProviderEvent::Reasoning(s) => {
+                assert!(!s.contains(SYNTHETIC_TOKEN));
+                assert!(!s.contains(prefix));
+                streamed_reasoning.push_str(&s);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(streamed_text, reply.text);
+    assert_eq!(streamed_reasoning, reply.reasoning);
+    assert_eq!(reply.text.matches("[redacted]").count(), 3, "{}", reply.text);
+    assert_eq!(
+        reply.reasoning.matches("[redacted]").count(),
+        2,
+        "{}",
+        reply.reasoning
+    );
+    assert!(reply.text.contains("normal review"));
+    assert!(!reply.text.contains(SYNTHETIC_TOKEN));
+    assert!(!reply.text.contains(prefix));
+    assert!(!reply.reasoning.contains(SYNTHETIC_TOKEN));
+    assert!(!reply.reasoning.contains(prefix));
+
+    // 2. PR Gate one-shot reviewer through the daemon's real gate path.
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
+    let gate_cli = claude_wrapper(
+        &root,
+        "fake-claude-gate",
+        r#"
+import json, os, sys
+sys.stdin.read()
+tok = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+mid = len(tok) // 2
+payload = json.dumps({
+    "verdict": "approve",
+    "comments": (
+        f"## Callers\nChecked whole={tok}.\n\n"
+        f"## Safety constraints\nChecked split={tok}.\n\n"
+        "## Frequency claims\nChecked.\n\n"
+        "VERDICT: APPROVE"
+    ),
+    "files": ["src/lib.rs"],
+})
+pos = payload.rfind(tok) + mid
+for part in (payload[:pos], payload[pos:]):
+    line = json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}}) + "\n"
+    cut = len(line) // 2
+    sys.stdout.write(line[:cut])
+    sys.stdout.flush()
+    sys.stdout.write(line[cut:])
+    sys.stdout.flush()
+sys.stdout.write(json.dumps({"type": "result", "is_error": False, "subtype": "success"}) + "\n")
+sys.stdout.flush()
+"#,
+    );
+    let executor = HostReviewerExecutor {
+        store: hub.store.clone(),
+        state: dir.path().to_path_buf(),
+        cli_overrides: vec![(Vendor::Claude, gate_cli)],
+    };
+    hub.set_reviewer(Arc::new(executor));
+    hub.store
+        .set_review_policy_with_auto_gate(
+            ReviewMode::DailyHeterogeneous,
+            vec![],
+            1,
+            polyclave_proto::ScmPolicy::LocalOnly,
+            false,
+        )
+        .unwrap();
+    hub.set_default_reviewers(vec![ReviewerSpec {
+        reasoning_effort: None,
+        vendor: Vendor::Claude,
+        model: "claude-sonnet-4-6".into(),
+    }]);
+
+    let app = daemon_router(&hub);
+    let res = app
+        .oneshot(authed_post(&format!("/api/pr-gates/{run_id}/run"), json!({})))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let gate_json: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let gate_id = gate_json["id"].as_str().unwrap().to_owned();
+    hub.wait_pr_gate(&gate_id).await;
+
+    let settled = hub.store.pr_gate(&gate_id).unwrap();
+    assert_eq!(
+        settled.status,
+        polyclave_proto::PrGateStatus::AwaitingHumanApproval,
+        "{settled:?}"
+    );
+    assert_eq!(settled.reviews.len(), 1, "{settled:?}");
+    assert_eq!(settled.reviews[0].verdict, ReviewVerdict::Approve);
+    assert!(settled.reviews[0].comments.contains("VERDICT: APPROVE"));
+    assert_eq!(
+        settled.reviews[0].comments.matches("[redacted]").count(),
+        2,
+        "{}",
+        settled.reviews[0].comments
+    );
+    assert!(!settled.reviews[0].comments.contains(SYNTHETIC_TOKEN));
+    assert!(!settled.reviews[0].comments.contains(prefix));
+
+    // 3. Council seat through OneShotCliModelProvider::for_council_seat_with_bin.
+    let council_cli = claude_wrapper(
+        &root,
+        "fake-claude-council",
+        r#"
+import json, os, sys
+sys.stdin.read()
+tok = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+mid = len(tok) // 2
+payload = json.dumps({
+    "summary": f"Seat plan whole={tok}",
+    "approach": f"Check split={tok} safely",
+    "touched_paths": ["src/lib.rs"],
+    "public_interface_changes": False,
+    "new_dependencies": [],
+    "security_sensitive": False,
+    "beyond_request": False,
+    "open_questions": [],
+    "pros": ["clean"],
+    "cons": [],
+})
+pos = payload.rfind(tok) + mid
+for part in (payload[:pos], payload[pos:]):
+    line = json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": part}}}) + "\n"
+    sys.stdout.write(line)
+    sys.stdout.flush()
+sys.stdout.write(json.dumps({"type": "result", "is_error": False, "subtype": "success"}) + "\n")
+sys.stdout.flush()
+"#,
+    );
+    let repo = dir.path().join("repo");
+    let council_provider = OneShotCliModelProvider::for_council_seat_with_bin(
+        Vendor::Claude,
+        &council_cli,
+        dir.path(),
+        &repo,
+    )
+    .unwrap();
+    let council = polyclave_hub::council::start_council(
+        &hub.store,
+        polyclave_hub::council::StartCouncilRequest {
+            review_mode: None,
+            council_id: None,
+            hub_session_id: None,
+            ticket_id: None,
+            repo_cwd: repo.to_str().unwrap().to_owned(),
+            level: Some(polyclave_proto::CouncilLevel::Detail),
+            preference: polyclave_proto::PlanningPreference::Balanced,
+            prompt: "plan the work".into(),
+            participants: vec![CouncilParticipant {
+                reasoning_effort: None,
+                vendor: Vendor::Claude,
+                model: "claude-sonnet-4-6".into(),
+                provider: Arc::new(council_provider),
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let stored_council = hub.store.council(&council.id).unwrap();
+    assert_eq!(stored_council.proposals.len(), 1, "{stored_council:?}");
+    let stored_json = serde_json::to_string(&stored_council).unwrap();
+    assert_eq!(stored_json.matches("[redacted]").count(), 2, "{stored_json}");
+    assert!(!stored_json.contains(SYNTHETIC_TOKEN));
+    assert!(!stored_json.contains(prefix));
+
+    // 4. Cancelled one-shot drops the held prefix from both text and reasoning.
+    let cancel_cli = claude_wrapper(
+        &root,
+        "fake-claude-cancel",
+        r#"
+import json, os, signal, sys
+sys.stdin.read()
+tok = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
+prefix = tok[:12]
+for delta_type, key, value in (
+    ("text_delta", "text", f"ready: {prefix}"),
+    ("thinking_delta", "thinking", f"thought: {prefix}"),
+):
+    ev = {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": delta_type, key: value}}}
+    sys.stdout.write(json.dumps(ev) + "\n")
+    sys.stdout.flush()
+signal.pause()
+"#,
+    );
+    let cancel_provider =
+        OneShotCliModelProvider::from_vendor_with_bin(Vendor::Claude, &cancel_cli, &state, &work)
+            .unwrap();
+    let (cancel_tx, mut cancel_rx) = broadcast::channel(64);
+    let cancel_task = tokio::spawn(async move {
+        cancel_provider
+            .complete_with_timeout(request("cancel"), cancel_tx, Duration::from_secs(30))
+            .await
+    });
+    let mut saw_ready = false;
+    let mut saw_thought = false;
+    while !(saw_ready && saw_thought) {
+        let ev = tokio::time::timeout(Duration::from_secs(10), cancel_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            ProviderEvent::Text(s) => {
+                assert!(!s.contains(SYNTHETIC_TOKEN));
+                assert!(!s.contains(prefix));
+                if s.contains("ready: ") {
+                    saw_ready = true;
+                }
+            }
+            ProviderEvent::Reasoning(s) => {
+                assert!(!s.contains(SYNTHETIC_TOKEN));
+                assert!(!s.contains(prefix));
+                if s.contains("thought: ") {
+                    saw_thought = true;
+                }
+            }
+            ProviderEvent::Finished => panic!("cancelled one-shot cannot finish"),
+            _ => {}
+        }
+    }
+    cancel_task.abort();
+    let cancel_res = tokio::time::timeout(Duration::from_secs(15), cancel_task)
+        .await
+        .unwrap();
+    assert!(cancel_res.is_err_and(|e| e.is_cancelled()));
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), cancel_rx.recv())
+            .await
+            .unwrap()
+        {
+            Ok(ProviderEvent::Text(s) | ProviderEvent::Reasoning(s)) => {
+                assert!(!s.contains(SYNTHETIC_TOKEN));
+                assert!(!s.contains(prefix));
+            }
+            Ok(ProviderEvent::Finished) => panic!("cancelled one-shot cannot emit Finished"),
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Closed) => break,
+            Err(broadcast::error::RecvError::Lagged(n)) => panic!("unexpected lag: {n}"),
+        }
+    }
+
+    hub.close().await;
+    fs::write(root.join("verified"), "ok").unwrap();
 }

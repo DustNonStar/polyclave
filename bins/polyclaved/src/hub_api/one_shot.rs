@@ -1,5 +1,6 @@
 //! Per-invocation files and launch policy for non-ACP, one-shot CLIs.
 use super::*;
+use polyclave_adapters::output::{env_launch_secrets, Redactor};
 use std::{
     ffi::OsString,
     io::{self, BufRead},
@@ -142,6 +143,7 @@ impl Review {
         deadline: Instant,
         cancelled: &mpsc::Receiver<()>,
     ) -> HubResult<HubReply> {
+        let secrets = env_launch_secrets(&spec.env).ok_or(Error::Credential)?;
         check_start(deadline, cancelled)?;
         let mut child = polyclave_os::spawn_supervised(spec).map_err(|_| Error::NotStarted)?;
         let stdout = child.take_stdout().ok_or(Error::NotStarted)?;
@@ -149,7 +151,7 @@ impl Review {
         std::thread::scope(|scope| {
             // The wrapper receives the full frame before starting the CLI.
             // Its dedicated input pump writes concurrently with both drains.
-            let reader = scope.spawn(|| self.read_output(stdout));
+            let reader = scope.spawn(|| self.read_output(stdout, &secrets));
             let drain = scope.spawn(move || io::copy(&mut stderr, &mut io::sink()));
             let start = check_start(deadline, cancelled).and_then(|_| {
                 child
@@ -172,17 +174,17 @@ impl Review {
                 .join()
                 .map_err(|_| Error::Transport)?
                 .map_err(|_| Error::Transport)?;
-            let reply = reader.join().map_err(|_| Error::Transport)??;
+            let output = reader.join().map_err(|_| Error::Transport)??;
+            let reply = output.finish(&secrets, &self.events);
             let _ = self.events.send(ProviderEvent::Finished);
             Ok(reply)
         })
     }
 
-    fn read_output(&self, stdout: impl BufRead) -> HubResult<HubReply> {
+    fn read_output(&self, stdout: impl BufRead, secrets: &[String]) -> HubResult<OneShotOutput> {
         let vendor = self.vendor;
         let events = &self.events;
-        let mut text = String::new();
-        let mut reasoning = String::new();
+        let mut output = OneShotOutput::default();
         let mut saw_error = false;
         let mut saw_final_success = false;
         for line in stdout.lines() {
@@ -201,20 +203,17 @@ impl Review {
             if let Some(ev) = ev {
                 match ev {
                     AgentEvent::TextDelta { text: t } => {
-                        text.push_str(&t);
-                        let _ = events.send(ProviderEvent::Text(t));
+                        output.push_text(&t, secrets, events);
                     }
                     AgentEvent::ReasoningDelta { text: r } => {
-                        reasoning.push_str(&r);
-                        let _ = events.send(ProviderEvent::Reasoning(r));
+                        output.push_reasoning(&r, secrets, events);
                     }
                     AgentEvent::Finished { success: true } => {
                         saw_final_success = true;
-                        if text.is_empty() {
+                        if output.text.is_empty() && !output.text_redactor.has_pending() {
                             if let Some(fallback) = dsh_final_text.filter(|s| !s.trim().is_empty())
                             {
-                                text.push_str(&fallback);
-                                let _ = events.send(ProviderEvent::Text(fallback));
+                                output.push_text(&fallback, secrets, events);
                             }
                         }
                     }
@@ -228,11 +227,61 @@ impl Review {
         if saw_error || (vendor == Vendor::Dsh && !saw_final_success) {
             return Err(Error::Transport);
         }
-        Ok(HubReply {
-            text,
-            reasoning,
+        Ok(output)
+    }
+}
+
+#[derive(Default)]
+struct OneShotOutput {
+    text: String,
+    reasoning: String,
+    text_redactor: Redactor,
+    reasoning_redactor: Redactor,
+}
+
+impl OneShotOutput {
+    fn push_text(
+        &mut self,
+        chunk: &str,
+        secrets: &[String],
+        events: &broadcast::Sender<ProviderEvent>,
+    ) {
+        let safe = self.text_redactor.push(chunk, secrets);
+        if !safe.is_empty() {
+            self.text.push_str(&safe);
+            let _ = events.send(ProviderEvent::Text(safe));
+        }
+    }
+
+    fn push_reasoning(
+        &mut self,
+        chunk: &str,
+        secrets: &[String],
+        events: &broadcast::Sender<ProviderEvent>,
+    ) {
+        let safe = self.reasoning_redactor.push(chunk, secrets);
+        if !safe.is_empty() {
+            self.reasoning.push_str(&safe);
+            let _ = events.send(ProviderEvent::Reasoning(safe));
+        }
+    }
+
+    fn finish(mut self, secrets: &[String], events: &broadcast::Sender<ProviderEvent>) -> HubReply {
+        let text_tail = self.text_redactor.finish(secrets);
+        if !text_tail.is_empty() {
+            self.text.push_str(&text_tail);
+            let _ = events.send(ProviderEvent::Text(text_tail));
+        }
+        let reasoning_tail = self.reasoning_redactor.finish(secrets);
+        if !reasoning_tail.is_empty() {
+            self.reasoning.push_str(&reasoning_tail);
+            let _ = events.send(ProviderEvent::Reasoning(reasoning_tail));
+        }
+        HubReply {
+            text: self.text,
+            reasoning: self.reasoning,
             ..Default::default()
-        })
+        }
     }
 }
 

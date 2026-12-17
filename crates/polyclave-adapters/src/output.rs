@@ -6,18 +6,35 @@ use std::{ffi::OsString, sync::Arc};
 const MASK: &str = "[redacted]";
 pub const MAX_SECRET_BYTES: usize = 16 * 1024;
 
-/// Both CLI collectors and their MCP endpoint protect the same launch values.
-pub fn launch_secrets(token: &str, env: &[(OsString, OsString)]) -> Option<Arc<[String]>> {
-    let mut values = vec![token.to_owned()];
+fn env_secret_values(env: &[(OsString, OsString)], values: &mut Vec<String>) -> Option<()> {
     for (name, value) in env {
         if (name == "ANTHROPIC_API_KEY" || name == "CLAUDE_CODE_OAUTH_TOKEN") && !value.is_empty() {
-            values.push(value.to_str()?.to_owned());
+            let secret = value.to_str()?;
+            if secret.len() > MAX_SECRET_BYTES {
+                return None;
+            }
+            values.push(secret.to_owned());
         }
     }
-    values
-        .iter()
-        .all(|v| !v.is_empty() && v.len() <= MAX_SECRET_BYTES)
-        .then(|| values.into())
+    Some(())
+}
+
+/// Both CLI collectors and their MCP endpoint protect the same launch values.
+pub fn launch_secrets(token: &str, env: &[(OsString, OsString)]) -> Option<Arc<[String]>> {
+    if token.is_empty() || token.len() > MAX_SECRET_BYTES {
+        return None;
+    }
+    let mut values = vec![token.to_owned()];
+    env_secret_values(env, &mut values)?;
+    Some(values.into())
+}
+
+/// One-shot CLIs have no MCP turn token, but still protect any launch
+/// credentials passed in their environment.
+pub fn env_launch_secrets(env: &[(OsString, OsString)]) -> Option<Arc<[String]>> {
+    let mut values = Vec::new();
+    env_secret_values(env, &mut values)?;
+    Some(values.into())
 }
 
 pub fn contains_secret(value: &Value, secrets: &[impl AsRef<str>]) -> bool {
@@ -179,5 +196,25 @@ mod tests {
         let mut stream = Redactor::default();
         assert_eq!(stream.push("synthetic-雪", &secrets), "");
         assert_eq!(stream.finish(&secrets), "[redacted]");
+    }
+
+    #[test]
+    fn r31_env_launch_secrets_extracts_launch_credentials_and_rejects_oversized() {
+        assert!(env_launch_secrets(&[]).unwrap().is_empty());
+        assert_eq!(
+            env_launch_secrets(&[
+                ("HOME".into(), "/tmp/fixture".into()),
+                ("CLAUDE_CODE_OAUTH_TOKEN".into(), "syn-oauth".into()),
+                ("ANTHROPIC_API_KEY".into(), "syn-api".into()),
+            ])
+            .unwrap()
+            .as_ref(),
+            &["syn-oauth".to_owned(), "syn-api".to_owned()]
+        );
+        assert!(env_launch_secrets(&[(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            "x".repeat(MAX_SECRET_BYTES + 1).into()
+        )])
+        .is_none());
     }
 }
