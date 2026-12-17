@@ -22,8 +22,17 @@ const freshGate = () => ({
   ],
 });
 let gate = freshGate();
+let localGates = null;
 const measurements = [];
 let state = { approvals: [], enabled: false, diffRequests: 0 };
+
+const localRun = (id) => ({
+  id, ticket_id: 't1', hub_session_id: 'sfixture', worker_session_id: 'w1', request_id: 'q_' + id,
+  repo_cwd: 'fixture', vendor: 'codex', model: 'gpt-5', instructions: 'local work', context_refs_json: null,
+  base_branch: 'main', base_sha: 'c'.repeat(40), status: 'done', current_attempt: 1, max_attempts: 5,
+  accepted_attempt_id: 1, detail: null, result_sha: shaB, observed_sha: shaB, result_source: 'agent',
+  resolution: null, created_at: '2026-11-28T00:00:00Z', updated_at: '2026-11-28T00:00:00Z',
+});
 
 async function handle(route) {
   const url = new URL(route.request().url());
@@ -32,7 +41,7 @@ async function handle(route) {
   if (path.startsWith('/api/')) {
     if (route.request().headers()['authorization'] !== 'Bearer ' + 'f'.repeat(32)) return json({}, 401);
     if (path === '/api/events') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': ready\n\n' });
-    if (path === '/api/pr-gates') return json([gate]);
+    if (path === '/api/pr-gates') return json(localGates ?? [gate]);
     if (path === '/api/pr-gates/g1/diff') {
       state.diffRequests += 1;
       return json({
@@ -49,6 +58,31 @@ async function handle(route) {
       state.enabled = true;
       Object.assign(gate, { status: 'auto_merge_armed', auto_merge_armed: true });
       return json(gate);
+    }
+    if (localGates) {
+      const pubMatch = path.match(/^\/api\/pr-gates\/(g_local_pub|g_local_merge)\/approve$/);
+      if (pubMatch && route.request().method() === 'POST') {
+        const body = JSON.parse(route.request().postData() ?? '{}');
+        const target = localGates.find(g => g.id === pubMatch[1]);
+        if (!target || body.expected_sha !== target.head_sha) return json({ message: 'the gate moved' }, 409);
+        if (target.id === 'g_local_pub') {
+          Object.assign(target, {
+            status: 'merged',
+            merged_sha: null,
+            status_detail: 'Published polyclave/r_pub at ' + shaB + '; not integrated',
+          });
+        } else {
+          Object.assign(target, {
+            status: 'merged',
+            merged_sha: shaB,
+            status_detail: 'Merged job branch polyclave/job-1 into main at ' + shaB,
+          });
+        }
+        return json(target);
+      }
+      if (path === '/api/runs/r_pub' || path === '/api/runs/r_merge') {
+        return json({ run: localRun(path.split('/').pop()), commit: null, evidence: null });
+      }
     }
     if (path === '/api/sessions') return json([session]);
     if (path === '/api/runs/r1') {
@@ -146,6 +180,72 @@ try {
     console.log('pr gate approval ' + width + 'x' + height + ' ok');
     await page.close();
   }
+  for (const [width, height] of [[1440, 900], [375, 812]]) {
+    localGates = [
+      {
+        id: 'g_local_merge', run_id: 'r_merge', ticket_id: 't1', kind: 'job_branch',
+        job_branch: 'polyclave/job-1', base_branch: 'main', repo_slug: 'local/repo',
+        branch: 'polyclave/job-1', base_sha: 'c'.repeat(40), head_sha: shaB,
+        pr_number: null, pr_url: null, status: 'awaiting_human_approval', status_detail: null,
+        scope_violations: [], revise_rounds: 0, auto_merge_armed: false,
+        review_mode: 'ai', scm_policy: 'local_only', merger_login: null,
+        escalation_report: null, escalation_route: null, reviews: [], host_checks: [],
+        approved_at: null, merged_sha: null, updated_at: '2026-11-28T00:00:00Z',
+      },
+      {
+        id: 'g_local_pub', run_id: 'r_pub', ticket_id: 't1', kind: 'per_run',
+        job_branch: null, base_branch: 'main', repo_slug: 'local/repo',
+        branch: 'polyclave/r_pub', base_sha: 'c'.repeat(40), head_sha: shaB,
+        pr_number: null, pr_url: null, status: 'awaiting_human_approval', status_detail: null,
+        scope_violations: [], revise_rounds: 0, auto_merge_armed: false,
+        review_mode: 'ai', scm_policy: 'local_only', merger_login: null,
+        escalation_report: null, escalation_route: null, reviews: [], host_checks: [],
+        approved_at: null, merged_sha: null, updated_at: '2026-11-28T00:00:01Z',
+      },
+    ];
+    const page = await browser.newPage({ viewport: { width, height } });
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    await page.route('**/*', handle);
+    await page.addInitScript(() => { try { sessionStorage.setItem('pc-session', 'f'.repeat(32)); } catch { /* ignore */ } });
+    await page.goto('http://127.0.0.1:4310/?visit=1');
+    await page.waitForFunction(() => document.getElementById('connection')?.textContent === 'Local daemon connected', null, { timeout: 5000 });
+    await page.waitForFunction(() => document.getElementById('needs-count')?.textContent === '2', null, { timeout: 5000 });
+    if (width === 375) {
+      await page.getByRole('button', { name: 'Inspect', exact: true }).click();
+      await page.locator('#tab-review').click();
+      await page.locator('[data-focus-key="rev-sub-pr_gates"]').click({ timeout: 5000 });
+    } else {
+      await page.locator('#needs-you').click();
+    }
+    await page.locator('.pr-gate-card').waitFor({ state: 'visible', timeout: 5000 });
+
+    // Local-only PerRun publish must not be labelled as merged.
+    await page.locator('[data-focus-key="pr-gate-picker"]').selectOption('g_local_pub');
+    await page.locator('[data-focus-key="approve-pr-gate"]').click();
+    await page.waitForFunction(() => document.querySelector('.pr-gate-card .pill-tag')?.textContent === 'published (not merged)');
+    assert.equal(await page.locator('.pr-gate-card').getAttribute('data-tone'), 'review');
+    assert.match(await page.locator('.pr-gate-card').textContent(), /not integrated/);
+    const pubOption = await page.locator('[data-focus-key="pr-gate-picker"] option[value="g_local_pub"]').textContent();
+    assert.match(pubOption, /published \(not merged\)/);
+    assert.doesNotMatch(pubOption, /· merged ·/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, 'no horizontal overflow after local publish');
+
+    // Real local JobBranch merge still shows as merged.
+    await page.locator('[data-focus-key="pr-gate-picker"]').selectOption('g_local_merge');
+    await page.locator('[data-focus-key="approve-pr-gate"]').click();
+    await page.waitForFunction(() => document.querySelector('.pr-gate-card .pill-tag')?.textContent === 'merged');
+    assert.equal(await page.locator('.pr-gate-card').getAttribute('data-tone'), 'done');
+    assert.match(await page.locator('.pr-gate-card').textContent(), /Merged job branch/);
+    const mergeOption = await page.locator('[data-focus-key="pr-gate-picker"] option[value="g_local_merge"]').textContent();
+    assert.match(mergeOption, /g_local_merge · merged ·/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, 'no horizontal overflow after local merge');
+
+    assert.deepEqual(errors, []);
+    console.log('local publish vs merge ' + width + 'x' + height + ' ok');
+    await page.close();
+  }
+  localGates = null;
   if (shots) console.log(JSON.stringify(measurements, null, 1));
 } finally {
   await browser.close();

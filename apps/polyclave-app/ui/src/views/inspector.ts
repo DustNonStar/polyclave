@@ -286,6 +286,14 @@ function councilTone(status: CouncilDto['status']): string {
   }
 }
 
+function isLocalOnlyPublish(gate: PrGateDto): boolean {
+  return gate.status === 'merged' && gate.scm_policy === 'local_only' && !gate.merged_sha;
+}
+
+function displayGateStatus(gate: PrGateDto): string {
+  return isLocalOnlyPublish(gate) ? t('inspector.status.published_local') : displayStatus(gate.status);
+}
+
 function prGateTone(status: PrGateDto['status']): string {
   switch (status) {
     case 'reviewing': return 'run';
@@ -295,6 +303,10 @@ function prGateTone(status: PrGateDto['status']): string {
     case 'failed': return 'fail';
     default: return 'idle';
   }
+}
+
+function prGateCardTone(gate: PrGateDto): string {
+  return isLocalOnlyPublish(gate) ? 'review' : prGateTone(gate.status);
 }
 
 function councilSection(api: Api, act: Actions): Node[] {
@@ -480,7 +492,7 @@ function prGatesSection(api: Api, act: Actions): Node[] {
   if (list.length > 1) {
     const picker = h('select', { class: 'field run-picker', 'aria-label': t('inspector.prGate'), 'data-focus-key': 'pr-gate-picker' });
     for (const g of list.slice().reverse()) {
-      picker.add(new Option(g.id + ' · ' + displayStatus(g.status) + ' · ' + g.repo_slug, g.id));
+      picker.add(new Option(g.id + ' · ' + displayGateStatus(g) + ' · ' + g.repo_slug, g.id));
     }
     picker.value = active.id;
     picker.addEventListener('change', () => { S.activePrGate = picker.value; void renderInspector(api, act); });
@@ -493,11 +505,12 @@ function prGatesSection(api: Api, act: Actions): Node[] {
     || active.status === 'scope_violation'
     || active.status === 'paused'
   );
-  const gateCard = h('section', { class: 'card pr-gate-card', 'data-tone': prGateTone(active.status) },
+  const cardTone = prGateCardTone(active);
+  const gateCard = h('section', { class: 'card pr-gate-card', 'data-tone': cardTone },
     h('div', { class: 'row' },
       h('span', { class: 'card-title grow', text: active.repo_slug + (active.pr_number ? ' #' + active.pr_number : '') }),
       safePr ? h('a', { href: safePr, target: '_blank', rel: 'noopener noreferrer', class: 'pill-tag', 'data-pr-link': 'true', text: t('inspector.githubPr') }) : null,
-      h('span', { class: 'pill-tag', 'data-tone': prGateTone(active.status), text: displayStatus(active.status) })),
+      h('span', { class: 'pill-tag', 'data-tone': cardTone, text: displayGateStatus(active) })),
     h('div', { class: 'chips' },
       h('span', { class: 'sha' }, h('b', { text: t('inspector.branch') }), active.branch),
       h('span', { class: 'sha' }, h('b', { text: t('inspector.base') }), short(active.base_sha)),
@@ -511,7 +524,11 @@ function prGatesSection(api: Api, act: Actions): Node[] {
       : null,
     active.status === 'awaiting_merger' ? h('p', { class: 'field-hint', text: t('inspector.waitingMerger', { login: active.merger_login ?? '' }) }) : null,
     active.status === 'awaiting_checks' ? h('p', { class: 'field-hint', text: t('inspector.waitingChecks') }) : null,
-    active.status_detail ? h('p', { class: 'field-hint', text: active.status_detail }) : null,
+    active.status_detail
+      ? h('p', { class: 'field-hint', text: active.status_detail })
+      : isLocalOnlyPublish(active)
+        ? h('p', { class: 'field-hint', text: t('inspector.localPublishHint') })
+        : null,
     prGateEvidenceSlot(active),
     // Exactly the SHA a person is being asked to approve, and what it contains.
     active.status === 'awaiting_human_approval'
