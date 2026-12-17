@@ -1,0 +1,3621 @@
+{
+ "slice": "slice-2-hub-gate-scm",
+ "baseline": "b33f4cd",
+ "reports_present": [
+  "codex-gpt-6.2-sol.md",
+  "claude-opus-5.5.md",
+  "minimax-m4.md",
+  "dsh-deepseek-4.1-flash.md",
+  "agy-gemini-4-neon.md"
+ ],
+ "reports_missing": [],
+ "clusters": [
+  {
+   "id": "S2-C01",
+   "title": "清理可能丢失合并提交独有内容",
+   "final_severity": "P0",
+   "status": "confirmed",
+   "evidence": "test-evidenced",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F1",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:247-285; crates/polyclave-hub/src/branch_cleanup.rs:541-569; crates/polyclave-hub/src/branch_cleanup.rs:629-640; crates/polyclave-hub/src/branch_cleanup.rs:1259; crates/polyclave-hub/src/branch_cleanup.rs:1630-1640; crates/polyclave-core/src/mirror.rs:440-474",
+   "summary": "R1 校验祖先与提交说明，没有保证线性。临时 Git 样本中 cherry 为空但合并树仍含独有文件。风险限于按补丁等价清理的路径。",
+   "action": "对未被目标包含的合并提交保留引用。用独有合并结果覆盖项目与镜像清理，同时保留线性等价和 CAS 校验。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C02",
+   "title": "宿主准备 UI 依赖时未证明路径全程在工作树内",
+   "final_severity": "P0",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F2",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P0"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:1095-1142; crates/polyclave-hub/src/pr_gate.rs:1866; crates/polyclave-hub/src/pr_gate.rs:1933; crates/polyclave-core/src/worktree.rs:407-434",
+   "summary": "宿主先读取锁文件、准备依赖链接，再构造沙箱命令。末级检查不足以证明所有父目录均受控。按潜在隔离越界保留 P0，未证实真实越界写入。",
+   "action": "将准备动作纳入隔离边界，逐级验证目录并拒绝不确定路径。用临时目录验证外部内容不变及正常离线复用。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "5a/5b · macOS、Windows",
+    "baseline_command": "cargo test --offline --locked -p polyclave-hub ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_stale",
+    "remaining": "将准备动作纳入隔离边界，逐级验证目录并拒绝不确定路径。用临时目录验证外部内容不变及正常离线复用。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C03",
+   "title": "拒绝撤销被记为已解除远端自动合并",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:2823-2834; crates/polyclave-hub/src/pr_gate.rs:5970-5982; crates/polyclave-hub/src/pr_gate.rs:6047-6076",
+   "summary": "部分 HTTP 或 GraphQL 错误会走本地解除分支。撤销请求被拒绝不能证明远端已关闭。",
+   "action": "保持撤销意图，重新读取远端状态后才清除。覆盖拒绝、断线及重启。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C04",
+   "title": "撤销未确认时缺少运行中周期对账",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:5937-6000; crates/polyclave-hub/src/pr_gate.rs:6007-6091; bins/polyclaved/src/hub_api.rs:1470; crates/polyclave-hub/src/scm_observer.rs:247-524",
+   "summary": "不确定错误可保留 armed，启动时有对账。观察器没有周期重试撤销的对应分支。",
+   "action": "在暂停期间持续有界重试，确认远端关闭后停止。验证不用重启即可恢复。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C05",
+   "title": "GraphQL 成功外壳不足以证明实际合并",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:639-654; crates/polyclave-hub/src/scm.rs:1496-1556; crates/polyclave-hub/src/scm.rs:1583-1590; crates/polyclave-hub/src/pr_gate.rs:5805-5819",
+   "summary": "无 errors 时允许空 data，合并包装层丢弃操作结果。本地可据此写入 Merged。",
+   "action": "校验具体返回对象、merged 和预期对象身份。缺字段、空值或否定结果保持待确认。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C06",
+   "title": "暂停与立即合并的时序存在空隙",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:5464-5477; crates/polyclave-hub/src/pr_gate.rs:5605-5616; crates/polyclave-hub/src/pr_gate.rs:5690-5701; crates/polyclave-hub/src/pr_gate.rs:5937-5954; crates/polyclave-store/src/stage2.rs:1749-1774",
+   "summary": "人工路径在获取门禁锁前检查暂停，自动路径有二次检查。立即合并与写入待启用意图的路径不同，实际并发结果需复核。",
+   "action": "用同步屏障覆盖等待锁与远端调用之间的暂停，明确不可撤销点，协调观察器结算。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C07",
+   "title": "等待中的门禁缺少拒绝或替代动作",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:5184-5211; bins/polyclaved/src/hub_api.rs:2256-2285; bins/polyclaved/src/hub_api.rs:3177-3185; crates/polyclave-store/src/stage2.rs:1103-1120; crates/polyclave-store/src/project_delete.rs:25; crates/polyclave-store/src/hub.rs:119-124",
+   "summary": "失败后旧 head 才能恢复，同仓同分支已有活动门禁时新建被拒。普通等待状态会阻塞删除。escalated 已被删除检查排除。",
+   "action": "为旧 SHA 提供有审计记录的终止或替代操作，先核实远端未挂起。验证修复后的新 head 可重新开门禁。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C08",
+   "title": "解除全局暂停不会恢复 Paused 门禁",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3082-3133; crates/polyclave-hub/src/pr_gate.rs:6095-6097; crates/polyclave-proto/src/attention.rs:29",
+   "summary": "清除全局标志不会重启已暂停门禁。恢复入口只接收指定的其他状态。",
+   "action": "逐门禁重核 head、授权和远端状态，允许恢复或结束，不能自动沿用过期批准。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C09",
+   "title": "普通 PR 未合入关闭时部分状态滞留",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:452-524",
+   "summary": "AwaitingChecks 提前继续，关闭处理仅覆盖审查返工和部分指定合并人状态。",
+   "action": "按关闭原因分别处理，验证普通等待批准和检查中关闭均可结案。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C10",
+   "title": "已批准未挂起时崩溃可能留下孤立状态",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3082-3133; crates/polyclave-hub/src/pr_gate.rs:5618-5639; crates/polyclave-store/src/stage2.rs:1749-1774",
+   "summary": "Approved 已持久化而远端意图尚未写入，常规恢复集合不含该状态。观察器仍可能发现外部合并。",
+   "action": "在状态写入边界模拟重启，读取远端事实再恢复或退回人工确认。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C11",
+   "title": "作业分支没有 GitHub 发布与 CI 闭环",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:4272-5248; crates/polyclave-hub/src/pr_gate.rs:5446-5455; bins/polyclaved/src/hub_api.rs:1830-1843",
+   "summary": "非本地作业分支批准返回 409。与 S1-C01 为同一缺陷。",
+   "action": "串联审查、发布、同 SHA CI、批准与清理。保留纯本地快进路径。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": "S1-C01"
+  },
+  {
+   "id": "S2-C12",
+   "title": "完整测试被跳过而缺少自动接手者",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:809-816; crates/polyclave-hub/src/pr_gate.rs:897-899; crates/polyclave-hub/src/pr_gate.rs:4944-4999; crates/polyclave-hub/src/pr_gate.rs:5068-5085; crates/polyclave-hub/src/pr_gate.rs:5243",
+   "summary": "工作区及浏览器套件标为 skipped 且 passed。其余适用检查仍可运行。与 S1-C02 合并计数。",
+   "action": "分别呈现跳过和通过。无沙箱时明确待人工验证。完整结果须绑定同一 SHA。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": "S1-C02"
+  },
+  {
+   "id": "S2-C13",
+   "title": "单 Run 路径在异构审查前发布",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3378-3429; crates/polyclave-hub/src/pr_gate.rs:3466-3489; docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md:226-230",
+   "summary": "单 Run 发布在审查循环前，偏离决策 43 的顺序。",
+   "action": "审查批准后才发布，验证拒绝时无发布动作。保留人工模式与暂停检查。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C14",
+   "title": "本地结果分支发布与主线集成语义混淆",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1884-1915; crates/polyclave-hub/src/pr_gate.rs:214-225; crates/polyclave-hub/src/pr_gate.rs:3924-3934",
+   "summary": "本地单 Run 发布可标 Merged，作业分支才快进目标。本地不自动合并是现有保守边界。",
+   "action": "区分已发布与已集成。校正文档，保留本地人工确认。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C15",
+   "title": "单个 PR 读取失败中止整轮观察",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F2",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:247-285; crates/polyclave-hub/src/scm_observer.rs:710-727; crates/polyclave-store/src/stage2.rs:1942",
+   "summary": "状态或首屏读取错误向上传播，后台循环忽略返回值。后续门禁可能反复得不到处理。",
+   "action": "每个门禁独立处理错误并记录重试。首个失败时后续 PR 仍应被观察和结算。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C16",
+   "title": "关键 SCM 请求缺少显式截止时间",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:431; crates/polyclave-hub/src/scm.rs:488; crates/polyclave-hub/src/scm.rs:537-655; crates/polyclave-hub/src/pr_gate.rs:5963-5970",
+   "summary": "只读工具部分请求有 20 秒限制，关键 REST 和 GraphQL 客户端没有同等显式限制。等待会占用门禁或暂停流程。",
+   "action": "统一连接、响应和整轮预算。超时写操作先对账，避免重复提交。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C17",
+   "title": "宿主检查缺少任务级截止和回收机制",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F11",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:1948-2009; crates/polyclave-hub/src/pr_gate.rs:5124-5159; bins/polyclaved/src/hub_api.rs:2278-2285",
+   "summary": "读取输出及等待子进程期间无任务级截止，活动任务会阻止恢复。",
+   "action": "采用受监督执行与取消，验证持有输出管道的子进程退出后工作树可释放、同一任务可重试。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C18",
+   "title": "批准未绑定远端当前目标分支",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F7",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:195-207; crates/polyclave-hub/src/scm.rs:1655-1666; crates/polyclave-hub/src/pr_gate.rs:5521-5528; crates/polyclave-hub/src/pr_gate.rs:5657-5688; crates/polyclave-hub/src/scm_observer.rs:300-341",
+   "summary": "远端状态包含 head，未包含当前 base。只比较 head 无法核实审查目标是否改变。",
+   "action": "记录目标分支与审查基线，批准和结算时复核。覆盖相同 head 改目标，区分目标正常前进。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C19",
+   "title": "指定合并人校验晚于结算",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:341-419",
+   "summary": "已获批准的门禁先记 Merged 并尝试关闭 Ticket，随后才比对账号。账号不符可阻止清理，却未阻止结算。",
+   "action": "先核对批准、head、目标和账号。未知或不符时保留引用并记录待核实的外部合并。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C20",
+   "title": "空检查列表可能被当成完成",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:4006-4019; crates/polyclave-hub/src/scm_observer.rs:452-468; crates/polyclave-hub/src/scm_observer.rs:820; crates/polyclave-hub/src/pr_gate.rs:5319-5345; crates/polyclave-hub/src/pr_gate.rs:5470-5499",
+   "summary": "首次执行拒绝空列表，观察器允许完整空列表。其他审批条件和历史失败仍可能阻止合并。尚未证明真实 GitHub 提早合并。",
+   "action": "区分明确无 CI 与尚未上报。模拟空、排队、失败、通过四次观测。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C21",
+   "title": "CI 覆盖未包含传统提交状态",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1678-1742; crates/polyclave-hub/src/pr_gate.rs:5777-5783; crates/polyclave-hub/src/pr_gate.rs:5680-5699",
+   "summary": "读取 check runs，没有合并传统提交状态，立即合并接受 UNSTABLE。实际结果取决于远端规则和其他门槛。",
+   "action": "汇总两类同 SHA 证据，未完成或失败时不自动批准。用两类状态相反的样本验证。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C22",
+   "title": "混合差异的排除文件未进入风险判定",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:432-456; crates/polyclave-hub/src/pr_gate.rs:2774; crates/polyclave-hub/src/pr_gate.rs:2838-2917; crates/polyclave-hub/src/pr_gate.rs:3935-3984",
+   "summary": "部分锁文件、生成物及二进制只显示名称。后续风险计算仅取路径，未传递排除原因。全排除会升级，混合差异仍可能通过。",
+   "action": "将未覆盖内容列为需人工处理的证据缺口。按合并模式测试混合、全排除和全可见三类差异。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C23",
+   "title": "结构化批准可能与报告结论相反",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:661-680; crates/polyclave-hub/src/pr_gate.rs:142-156; crates/polyclave-hub/src/pr_gate.rs:197-212; crates/polyclave-hub/src/pr_gate.rs:3591; crates/polyclave-hub/src/pr_gate.rs:5296-5304",
+   "summary": "解析采用 JSON verdict，章节校验没有比对末行。正文要求修改时仍可能保留批准。",
+   "action": "两条门禁共用严格解析。缺失、多个或矛盾结论一律退回，覆盖代码块内的伪结论。",
+   "invariant": 5,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C24",
+   "title": "人工批准缺少与自动批准等价的执行者记录",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:5405-5421; crates/polyclave-hub/src/pr_gate.rs:5618-5633; crates/polyclave-store/src/stage2.rs:1749-1774",
+   "summary": "普通人工批准可写 approved_at，带 actor 的专用事件仅在 AwaitingChecks 分支追加。补充 S1-C22，未排除其他日志。",
+   "action": "把执行主体、授权来源、SHA 与状态变更原子记录，复核各策略及 UI、Lead MCP 两种调用。",
+   "invariant": 4,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": "S1-C22"
+  },
+  {
+   "id": "S2-C25",
+   "title": "部分清理失败仍可标为完成",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F7",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:1510-1513; crates/polyclave-hub/src/branch_cleanup.rs:1748-1754",
+   "summary": "只有全失败且没有删除时直接返回。混合结果会落完成记录。与 S1-C27 去重。",
+   "action": "持久化未完成引用，重试前重读归属和 tip。混合结果第二轮只处理未完成项。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": "S1-C27"
+  },
+  {
+   "id": "S2-C26",
+   "title": "门禁已经合并后下游收尾失败缺少恢复",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:5805-5819; crates/polyclave-hub/src/scm_observer.rs:251-254; crates/polyclave-hub/src/scm_observer.rs:387-419",
+   "summary": "Merged 先于关单和清理，后续观察跳过该状态。单次失败可能遗留未完成收尾。",
+   "action": "单独持久化关单和清理进度，模拟每个边界重启，确保幂等。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C27",
+   "title": "保留 Attempt 时可能提前删除不可变基线",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F9",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:420-459; crates/polyclave-hub/src/branch_cleanup.rs:507-536; crates/polyclave-hub/src/branch_cleanup.rs:1132-1159; crates/polyclave-hub/src/branch_cleanup.rs:661-676; crates/polyclave-core/src/mirror.rs:291-301",
+   "summary": "项目引用已删除时跳过剩余 Attempt 检查。镜像删除失败或引用仍被占用时可能失去基线。",
+   "action": "删除基线前一律重列 Attempt。占用、tip 变化和读取失败时必须保留。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C28",
+   "title": "启动清理的跨仓 Run 归属校验不一致",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F9",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:1555-1594; crates/polyclave-hub/src/branch_cleanup.rs:1701-1714; crates/polyclave-hub/src/branch_cleanup.rs:1848",
+   "summary": "按全局 ID 回查后可使用返回的镜像路径，缺少另一条路径的同仓判断。实际影响取决于其他清理条件。",
+   "action": "要求规范化仓库身份一致。在两个临时仓库中验证引用同名也不会跨仓处理。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C29",
+   "title": "Interrupted 仍可重试却被纳入清理",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:1204-1207; crates/polyclave-hub/src/branch_cleanup.rs:1630-1635; crates/polyclave-hub/src/branch_cleanup.rs:1716-1729; crates/polyclave-core/src/runs.rs:833-835; crates/polyclave-core/src/runs.rs:1329-1335; crates/polyclave-core/src/mirror.rs:291-301",
+   "summary": "允许重试的 Run 可被当作终态候选，若补丁等价检查通过则可能失去重试基线。",
+   "action": "显式保护可重试状态。验证允许重试后经过维护再重试仍能读取原基线。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C30",
+   "title": "清理固定使用当前 main",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:373-378; crates/polyclave-hub/src/branch_cleanup.rs:905-928; crates/polyclave-hub/src/branch_cleanup.rs:1531",
+   "summary": "作业清理和初始化扫描依赖 main，不能表达其他目标分支或已批准目标快照。",
+   "action": "传入核实过的目标引用与 SHA，无目标时保留。覆盖非 main 和目标移动。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C31",
+   "title": "结果仅在镜像时预检可能保守失败",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:547-552; crates/polyclave-hub/src/branch_cleanup.rs:289-333",
+   "summary": "result_sha 在项目仓库中验证，Attempt 检查另有对象库处理。前者可能无法读取镜像独有对象。",
+   "action": "统一对象可见性并保留无法证明时的拒删行为。用仅镜像存在的提交验证。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C32",
+   "title": "单 Run 返工发布缺少相对上次 head 的快进证明",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:2366-2456; crates/polyclave-hub/src/pr_gate.rs:3864-3874; crates/polyclave-hub/src/pr_gate.rs:4830; crates/polyclave-core/src/mirror.rs:440-474",
+   "summary": "租约核对远端旧值，R1 核对不可变基线，两者都不保证新 tip 包含上次发布的 head。作业分支有严格快进检查。",
+   "action": "发布前要求旧 head 为祖先，保留旧值比较和禁止改写历史的规则，验证同基线分叉被拒。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C33",
+   "title": "错误消息先截断再脱敏",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:657-679; crates/polyclave-hub/src/scm.rs:518-522",
+   "summary": "精确替换发生在截断之后，边界可能保留部分敏感内容。未观察到真实凭据泄漏。",
+   "action": "先脱敏后限长，二次过滤输出。仅用合成占位符测试各条展示路径。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C34",
+   "title": "发布凭据隔离需宿主验证",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:2221-2229; crates/polyclave-hub/src/pr_gate.rs:2301-2332; crates/polyclave-core/src/mirror.rs:133-134",
+   "summary": "子进程环境传递凭据属实。不同厂商的隔离与镜像配置写权限尚未验证。未证实泄漏，镜像配置另见 C69。",
+   "action": "限制凭据作用域与存续期，统一受控 Git 配置。在离线假凭据环境验证发布结束后无残留及日志无敏感信息。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "5b · 发布凭据",
+    "baseline_command": "cargo test --offline --locked -p polyclave-hub publish_token_never_reaches_argv_stderr_errors_events_or_the_database",
+    "remaining": "限制凭据作用域与存续期，统一受控 Git 配置。在离线假凭据环境验证发布结束后无残留及日志无敏感信息。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C35",
+   "title": "查找 PR 时未编码分支查询参数",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1354-1357; crates/polyclave-hub/src/scm.rs:1803-1805",
+   "summary": "查找请求直接拼接两个分支名，其他接口已有编码函数。",
+   "action": "使用 URL 参数构造器，对含保留字符的合法分支做往返测试。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C36",
+   "title": "部分路径参数缺少统一验证",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1049; crates/polyclave-hub/src/scm.rs:1678",
+   "summary": "账号与提交标识在构造请求时直接使用。上游是否已限制所有来源尚未证明。",
+   "action": "在 SCM 接口统一按类型校验，覆盖非法输入和正常账号。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C37",
+   "title": "通知和观察文本缺少统一脱敏出口",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:5851; crates/polyclave-hub/src/pr_gate.rs:5995; crates/polyclave-hub/src/pr_gate.rs:6066; crates/polyclave-hub/src/scm_observer.rs:558-619; crates/polyclave-hub/src/scm.rs:1755-1777",
+   "summary": "部分错误已在 SCM 层脱敏，仍有直接格式化错误、转发外部正文的路径。没有证据证明每条通知都泄漏。",
+   "action": "统一展示层过滤与长度限制。对正常消息、错误消息分别断言。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C38",
+   "title": "外部评论直接进入 Hub 并逐条唤醒",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:138-164; crates/polyclave-hub/src/scm_observer.rs:572-619; crates/polyclave-hub/src/triage.rs:41-55",
+   "summary": "存在策略过滤与 host 来源标识。允许的正文没有就地总量限制，可能增加上下文成本。无提权证据。",
+   "action": "限制单条及单轮预算、合并唤醒。验证外部消息永远不能充当用户授权。",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C39",
+   "title": "审查提示的数据区界限不清",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F10",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:38-50; crates/polyclave-hub/src/pr_gate.rs:62-110; crates/polyclave-hub/src/pr_gate.rs:4530-4536",
+   "summary": "已有不可信数据规则和首轮身份脱敏，但工作清单、路径、补丁及摘要仍拼在同一消息。",
+   "action": "结构化封装各段并保留系统规则，验证嵌套文本不改变职责。切片 3 复核模型工具权限。",
+   "invariant": 5,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C40",
+   "title": "依正文标记过滤自评",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:254-256; crates/polyclave-hub/src/scm_observer.rs:558-562; crates/polyclave-hub/src/scm_observer.rs:591",
+   "summary": "显示标记参与抑制事件，正文无法证明作者身份。",
+   "action": "用已记录的提交回执和账号关联自评。普通评论包含相同显示标记仍应入账。",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C41",
+   "title": "评论和审查只读取一页",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1688-1742",
+   "summary": "Check Runs 有分页和完整性标记，评论与审查各请求一次，不能将检查项也描述为固定 30 条。",
+   "action": "分别分页并保存独立游标，第二页失败时重试不得越过未读记录。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C42",
+   "title": "等待检查时提前跳过评论处理",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:452-468; crates/polyclave-hub/src/scm_observer.rs:548-619",
+   "summary": "本轮读到的评论在该状态下未进入后续事件循环，是否永久丢失取决于后续状态与分页。",
+   "action": "将评论消费与合并判定分离，验证等待期间的评论只投递一次。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C43",
+   "title": "冲突消失后去重标志未清空",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:526-547",
+   "summary": "首次冲突设置游标，未见恢复清洁状态时复位。",
+   "action": "验证冲突、恢复、再冲突产生两次独立事件。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C44",
+   "title": "普通失败可能被诊断为沙箱拒绝",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "C6",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C6",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:1271-1310; crates/polyclave-hub/src/pr_gate.rs:2064-2073; crates/polyclave-hub/src/pr_gate.rs:5168-5211; crates/polyclave-hub/src/pr_gate/tests.rs:8683",
+   "summary": "静默退出的通用消息本身会命中启发式规则。检查仍失败，受影响的是归因。",
+   "action": "区分包装器证据与子进程输出，不改变失败状态。保留既有测试，先核准诊断契约再调整。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C45",
+   "title": "返工预算与决策 22 不一致",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3459-3463; crates/polyclave-hub/src/pr_gate.rs:4441-4444; crates/polyclave-store/src/role_presets.rs:153-159; bins/polyclaved/src/hub_api/http.rs:627; bins/polyclaved/src/hub_api/http.rs:663; bins/polyclaved/src/lead_mcp_tools.rs:35; bins/polyclaved/src/hub_api/tests.rs:7238; docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md:113-116",
+   "summary": "默认两轮，存储允许一至十轮。工具 schema 较宽，但存储拒绝 0 和 100，不能说两者必然被截到边界。",
+   "action": "由负责人确认硬上限或可配置默认值，统一工具、存储和执行端并固定准入快照。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C46",
+   "title": "审查席位与最终风险计算时点不同",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:2919-2960; crates/polyclave-hub/src/pr_gate.rs:3012; crates/polyclave-hub/src/pr_gate.rs:3935-3984",
+   "summary": "入场选择席位在最终路径风险判定之前，风险变化是否需补席取决于策略。",
+   "action": "对返工导致风险升级的 head 复核审查门槛，缺证据时转人工。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C47",
+   "title": "升级报告没有完整 manager 修正闭环",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3724-3754; crates/polyclave-hub/src/pr_gate.rs:4716-4749; crates/polyclave-hub/src/routing.rs:7-17; docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md:113-116; docs/superpowers/specs/2026-11-26-polyclave-v5-rust-design.md:226-230",
+   "summary": "升级路由没有候选 manager。决策 22 与后续直接交主控的决策 43 需要协调。",
+   "action": "先确认职责。若启用 manager，持久化一次修正机会并验证重启后不重复派发。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C48",
+   "title": "恢复时报告历史可能不完整",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:4445; crates/polyclave-hub/src/pr_gate.rs:4692-4749",
+   "summary": "本轮历史向量从空开始，不能由此推断数据库审查记录丢失。",
+   "action": "按门禁和 SHA 重建摘要，比较中断与不中断的升级报告。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C49",
+   "title": "UI 依赖复用要求锁文件一致",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:1095-1123; crates/polyclave-hub/src/pr_gate.rs:1866",
+   "summary": "依赖锁不一致会拒绝复用。保守拒绝合理，缺少合法依赖更新的替代检查说明。",
+   "action": "明确人工或隔离重建路径。禁止直接复用不匹配依赖。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C50",
+   "title": "自动操作失败后转人工的原因不统一",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:5640-5652; crates/polyclave-hub/src/pr_gate.rs:5709-5721; crates/polyclave-hub/src/pr_gate.rs:5830-5851",
+   "summary": "部分错误退回人工等待，另有分支已写明细和通知。不能概括为所有分支静默。",
+   "action": "按结果确定性区分可重试和需人工核实，验证每次转换都有原因。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C51",
+   "title": "Strict 与单账号预检能力不一致",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1181-1220; crates/polyclave-hub/src/scm.rs:1292-1323; crates/polyclave-hub/src/scm.rs:1487; crates/polyclave-hub/src/scm.rs:1550",
+   "summary": "两条路径读取的保护规则与允许的合并方法不同。是否应支持同一组合仍待策略确认。",
+   "action": "用规则集与传统保护的独立样本验证，保留严格模式现有下限。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C52",
+   "title": "S0 将文件中段的测试条件当成测试模块起点",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "docs/superpowers/audits/batch8-9/fact-pack.md:36; docs/superpowers/audits/batch8-9/fact-pack.md:38; crates/polyclave-hub/src/pr_gate.rs:1029; crates/polyclave-hub/src/pr_gate.rs:6099-6100; crates/polyclave-hub/src/branch_cleanup.rs:128; crates/polyclave-hub/src/branch_cleanup.rs:1970-1971",
+   "summary": "两文件后续仍有生产函数。不能直接使用 S0 的 1028 与 127 作为生产行数，也不能把测试模块前全部行都当生产代码。",
+   "action": "统计时识别条件作用域，单列混合和外置测试。复核其他切片统计脚本。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C53",
+   "title": "未合并观察反复查询清理记录",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "test-evidenced",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "C2 + F9",
+     "orig_severity": "Cut/P2",
+     "sources": [
+      {
+       "finding_id": "C2",
+       "orig_severity": "Cut"
+      },
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F11",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:446-451; crates/polyclave-hub/src/branch_cleanup.rs:761-788; crates/polyclave-hub/src/branch_cleanup.rs:802-835; crates/polyclave-hub/src/branch_cleanup.rs:2012",
+   "summary": "相同原因命中已有记录会提前返回。原因变化或没有记录才可能重做。每轮都写完整报告的说法不成立。",
+   "action": "保留异常与维护报告，统计相同原因连续轮询的查询和写入次数。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C54",
+   "title": "两种门禁重复构建审查与升级流程",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F10",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F18",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F11 + F12",
+     "orig_severity": "Cut/P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut"
+      },
+      {
+       "finding_id": "F12",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3466-3780; crates/polyclave-hub/src/pr_gate.rs:4447-4798; crates/polyclave-hub/src/pr_gate.rs:4297; crates/polyclave-hub/src/pr_gate.rs:4328",
+   "summary": "两条路径分别组织分块、交叉审查和升级，失败明细存在差异。未复算重复百分比。",
+   "action": "先共用不可变审查输入和结果验证，分开保留发布、快进及状态恢复。两条路径运行相同的审查样本。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C55",
+   "title": "按门禁分配的锁未回收",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "C5",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C5",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:2798-2817",
+   "summary": "进程级表按 ID 持有锁，未见回收。增长取决于进程寿命和门禁数量。",
+   "action": "确认等待者全部释放后才可回收，用并发屏障验证同一 ID 永远互斥。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C56",
+   "title": "风险评估重复生成审查计划",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3935-3941",
+   "summary": "风险计算重新生成计划取文件名，实际性能影响未测。",
+   "action": "按已核实的 base 和 head 复用文件清单，验证返工后缓存失效。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C57",
+   "title": "生产检查列表未使用路径前缀开关",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F16",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:710; crates/polyclave-hub/src/pr_gate.rs:731-801; crates/polyclave-hub/src/pr_gate.rs:2092-2103; crates/polyclave-hub/src/pr_gate/tests.rs:6377",
+   "summary": "生产配置均未指定前缀，测试夹具仍使用。",
+   "action": "先隔离夹具逻辑，保留缺失前置条件时的失败判定。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "14–20",
+   "cut_reachability": "生产配置均未指定前缀，测试夹具仍使用。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C58",
+   "title": "合并请求可共享严格 head 的操作实现",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F17",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1525-1590",
+   "summary": "两个方法发送相同操作，但方法选择和不可用时的处理不同。",
+   "action": "共用发送与返回值校验，保留 expectedHeadOid、方法顺序和拒绝行为。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "10–20",
+   "cut_reachability": "两个方法发送相同操作，但方法选择和不可用时的处理不同。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C59",
+   "title": "跳过原因兼容层主要供测试使用",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "C1",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C1",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "C1",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C1",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:931-937; crates/polyclave-hub/src/pr_gate.rs:973-989; crates/polyclave-hub/src/pr_gate.rs:2108-2131; crates/polyclave-hub/src/pr_gate/tests.rs:7580; crates/polyclave-hub/src/pr_gate/tests.rs:7648",
+   "summary": "生产 runner 覆写 check_disposition，默认 trait 与测试仍可走兼容层。",
+   "action": "先迁移假 runner，保持所有跳过、失败和恢复断言。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "待测",
+   "cut_reachability": "生产 runner 覆写 check_disposition，默认 trait 与测试仍可走兼容层。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C60",
+   "title": "dir_or_git 是恒等包装",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "C5",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C5",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F11",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:340; crates/polyclave-hub/src/branch_cleanup.rs:347-349",
+   "summary": "仅在祖先判断中返回传入的 Git 路径。",
+   "action": "内联该调用并保留命令和错误处理。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "4",
+   "cut_reachability": "仅在祖先判断中返回传入的 Git 路径。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C61",
+   "title": "镜像预检与删除循环重复计算",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "C4",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C4",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F7 + F11",
+     "orig_severity": "P1/Cut",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P1"
+      },
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F18",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:541-582; crates/polyclave-hub/src/branch_cleanup.rs:1240; crates/polyclave-hub/src/branch_cleanup.rs:1341; crates/polyclave-hub/src/branch_cleanup.rs:1375",
+   "summary": "多层入口重复读取，次数依路径和引用数量变化。删除前复核有并发保护价值。",
+   "action": "只复用同一不可变快照的计算。删除前重读 tip、占用状态和归属并保留 CAS。",
+   "invariant": 1,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": "约15",
+   "cut_reachability": "多层入口重复读取，次数依路径和引用数量变化。删除前复核有并发保护价值。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C62",
+   "title": "历史镜像清理回填尚不能删除",
+   "final_severity": "Cut",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "C3",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C3",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F11",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/branch_cleanup.rs:1486-1529",
+   "summary": "是否仍有旧版本项目需要回填不能从当前仓库判断。",
+   "action": "只读检查旧版本迁移样本和支持范围。单机零行不足以批准删除。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "5a · 迁移样本",
+    "baseline_command": "cargo test --offline --locked -p polyclave-hub error_only_cleanup_retries_and_clean_project_is_recorded_once",
+    "remaining": "只读检查旧版本迁移样本和支持范围。单机零行不足以批准删除。",
+    "read_only_sql": "SELECT count(*) FROM project_branch_cleanups WHERE json_extract(report_json,'$.mirror_bases_pruned') IS NOT 1"
+   },
+   "cut_loc": "约45",
+   "cut_reachability": "是否仍有旧版本项目需要回填不能从当前仓库判断。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C63",
+   "title": "检查执行器测试接口与遗留字段",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "C1",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C1",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:1000-1067; crates/polyclave-hub/src/pr_gate.rs:1180-1189; crates/polyclave-hub/src/pr_gate.rs:1798; crates/polyclave-hub/src/pr_gate.rs:2144-2156; crates/polyclave-hub/src/pr_gate.rs:3136",
+   "summary": "生产和测试使用不同入口。公开 API、环境白名单及 state_dir 需分别查调用方，整组未证明可删。",
+   "action": "逐符号核查外部调用与条件编译，保留环境隔离和上下文参数。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "待测",
+   "cut_reachability": "生产和测试使用不同入口。公开 API、环境白名单及 state_dir 需分别查调用方，整组未证明可删。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C64",
+   "title": "浏览器执行分支目前默认被跳过",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:809-816; crates/polyclave-hub/src/pr_gate.rs:1313-1356; crates/polyclave-hub/src/pr_gate.rs:1876-1890; crates/polyclave-hub/src/pr_gate.rs:2049-2063; crates/polyclave-hub/src/pr_gate/tests.rs:6662",
+   "summary": "默认检查策略跳过浏览器，存在测试与未来完整宿主检查需求。",
+   "action": "先决定完整测试执行位置，替代能力通过验收前保留。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约130",
+   "cut_reachability": "默认检查策略跳过浏览器，存在测试与未来完整宿主检查需求。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C65",
+   "title": "LocalOnlyScm 占位实现",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F11",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1104-1165; crates/polyclave-hub/src/pr_gate.rs:5446-5455",
+   "summary": "本地模式使用拒绝式占位客户端。它仍提供防误调用边界。",
+   "action": "仅在类型层已隔离本地与远端能力后考虑替代，测试本地零远端调用。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约60",
+   "cut_reachability": "本地模式使用拒绝式占位客户端。它仍提供防误调用边界。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C66",
+   "title": "生产 REST 状态缺少合并状态字段",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "C3",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C3",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1655-1665; crates/polyclave-hub/src/pr_gate.rs:5576-5589; crates/polyclave-hub/src/pr_gate.rs:5680-5689",
+   "summary": "当前 REST 实现返回 None，其他实现和夹具仍可能返回 Some。",
+   "action": "先确定客户端契约，不能移除状态复核。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "待测",
+   "cut_reachability": "当前 REST 实现返回 None，其他实现和夹具仍可能返回 Some。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C67",
+   "title": "两个模块的错误映射相似但语义不同",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "C4",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C4",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:2569-2600; crates/polyclave-hub/src/scm_observer.rs:71-92",
+   "summary": "策略错误和存储错误的分类不同，不能直接删除任一映射。",
+   "action": "建立错误矩阵后抽取公共部分，验证调用者仍能区分失败类型。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "待测",
+   "cut_reachability": "策略错误和存储错误的分类不同，不能直接删除任一映射。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C68",
+   "title": "ScopeViolation 并非未写入状态",
+   "final_severity": "Cut",
+   "status": "refuted",
+   "evidence": "test-evidenced",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "C2",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "C2",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3285; crates/polyclave-hub/src/pr_gate.rs:4321; crates/polyclave-store/src/stage2.rs:1588-1610; crates/polyclave-store/tests/store.rs:1248-1251",
+   "summary": "门禁调用 record_scope_violations，存储层在非空时写入该状态，既有测试明确断言。",
+   "action": "驳回删除建议，保留协议、状态和注意事项映射。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "0",
+   "cut_reachability": "门禁调用 record_scope_violations，存储层在非空时写入该状态，既有测试明确断言。",
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C69",
+   "title": "发布 Git 配置边界有待验证",
+   "final_severity": "P2",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:2301-2332; crates/polyclave-core/src/mirror.rs:133-134",
+   "summary": "发布与核心镜像操作的 Git 配置约束存在差异。其他厂商及审查进程对配置的实际权限未验证。",
+   "action": "在隔离夹具内验证发布配置固定、非授权进程不能变更配置。仅使用合成凭据。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "5b · Git 配置",
+    "baseline_command": "cargo test --offline --locked -p polyclave-hub publish_credential_helper_answers_with_the_token_and_drops_other_helpers",
+    "remaining": "在隔离夹具内验证发布配置固定、非授权进程不能变更配置。仅使用合成凭据。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C70",
+   "title": "编码说明出现在截断函数之前",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1785-1791",
+   "summary": "分支路径编码的文档注释放在字符串截断函数上方。",
+   "action": "将说明移到对应编码函数，确认截断与编码测试保持独立。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S2-C71",
+   "title": "观察器结算与暂停并发缺少统一快照",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm_observer.rs:387-419; crates/polyclave-hub/src/pr_gate.rs:5937-5979",
+   "summary": "观察器和暂停路径分别读取并写入门禁。仍需验证并发结果是否被存储层保护。",
+   "action": "以屏障交错远端确认、暂停、结算，保证终态不回退，不重复收尾。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  }
+ ],
+ "anchor_accuracy": {
+  "minimax": {
+   "exact": 38,
+   "range_mismatch": 2
+  },
+  "minimax_rows": [
+   {
+    "finding_id": "F1",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "809-816",
+    "grade": "exact",
+    "corrected": "809-816"
+   },
+   {
+    "finding_id": "F1",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "897-899",
+    "grade": "exact",
+    "corrected": "897-899"
+   },
+   {
+    "finding_id": "F1",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "4272-5347",
+    "grade": "range_mismatch",
+    "corrected": "4272-5248"
+   },
+   {
+    "finding_id": "F1",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "5446-5455",
+    "grade": "exact",
+    "corrected": "5446-5455"
+   },
+   {
+    "finding_id": "F2",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "5937-6000",
+    "grade": "exact",
+    "corrected": "5937-6000"
+   },
+   {
+    "finding_id": "F2",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "6007-6091",
+    "grade": "exact",
+    "corrected": "6007-6091"
+   },
+   {
+    "finding_id": "F2",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1470",
+    "grade": "exact",
+    "corrected": "1470"
+   },
+   {
+    "finding_id": "F2",
+    "path": "crates/polyclave-hub/src/scm_observer.rs",
+    "cited": "247-529",
+    "grade": "range_mismatch",
+    "corrected": "247-707"
+   },
+   {
+    "finding_id": "F3",
+    "path": "crates/polyclave-store/src/stage2.rs",
+    "cited": "374-397",
+    "grade": "exact",
+    "corrected": "374-397"
+   },
+   {
+    "finding_id": "F3",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "207",
+    "grade": "exact",
+    "corrected": "207"
+   },
+   {
+    "finding_id": "F3",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "3174",
+    "grade": "exact",
+    "corrected": "3174"
+   },
+   {
+    "finding_id": "F3",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "3181",
+    "grade": "exact",
+    "corrected": "3181"
+   },
+   {
+    "finding_id": "F4",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "5405-5421",
+    "grade": "exact",
+    "corrected": "5405-5421"
+   },
+   {
+    "finding_id": "F4",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "5618-5633",
+    "grade": "exact",
+    "corrected": "5618-5633"
+   },
+   {
+    "finding_id": "F4",
+    "path": "crates/polyclave-store/src/stage2.rs",
+    "cited": "374-397",
+    "grade": "exact",
+    "corrected": "374-397"
+   },
+   {
+    "finding_id": "F5",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "2326-2332",
+    "grade": "exact",
+    "corrected": "2326-2332"
+   },
+   {
+    "finding_id": "F5",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "2225-2229",
+    "grade": "exact",
+    "corrected": "2225-2229"
+   },
+   {
+    "finding_id": "F6",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "4441-4444",
+    "grade": "exact",
+    "corrected": "4441-4444"
+   },
+   {
+    "finding_id": "F6",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "627",
+    "grade": "exact",
+    "corrected": "627"
+   },
+   {
+    "finding_id": "F6",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "663",
+    "grade": "exact",
+    "corrected": "663"
+   },
+   {
+    "finding_id": "F6",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "35",
+    "grade": "exact",
+    "corrected": "35"
+   },
+   {
+    "finding_id": "F6",
+    "path": "bins/polyclaved/src/hub_api/tests.rs",
+    "cited": "7238",
+    "grade": "exact",
+    "corrected": "7238"
+   },
+   {
+    "finding_id": "F7",
+    "path": "crates/polyclave-hub/src/branch_cleanup.rs",
+    "cited": "247-285",
+    "grade": "exact",
+    "corrected": "247-285"
+   },
+   {
+    "finding_id": "F7",
+    "path": "crates/polyclave-hub/src/branch_cleanup.rs",
+    "cited": "289-333",
+    "grade": "exact",
+    "corrected": "289-333"
+   },
+   {
+    "finding_id": "F8",
+    "path": "crates/polyclave-hub/src/branch_cleanup.rs",
+    "cited": "541-569",
+    "grade": "exact",
+    "corrected": "541-569"
+   },
+   {
+    "finding_id": "F8",
+    "path": "crates/polyclave-hub/src/branch_cleanup.rs",
+    "cited": "571-660",
+    "grade": "exact",
+    "corrected": "571-660"
+   },
+   {
+    "finding_id": "F8",
+    "path": "crates/polyclave-hub/src/branch_cleanup.rs",
+    "cited": "581",
+    "grade": "exact",
+    "corrected": "581"
+   },
+   {
+    "finding_id": "F9",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "1271-1310",
+    "grade": "exact",
+    "corrected": "1271-1310"
+   },
+   {
+    "finding_id": "F9",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "2064-2073",
+    "grade": "exact",
+    "corrected": "2064-2073"
+   },
+   {
+    "finding_id": "F9",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "5168-5211",
+    "grade": "exact",
+    "corrected": "5168-5211"
+   },
+   {
+    "finding_id": "F10",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "38-50",
+    "grade": "exact",
+    "corrected": "38-50"
+   },
+   {
+    "finding_id": "F10",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "62-110",
+    "grade": "exact",
+    "corrected": "62-110"
+   },
+   {
+    "finding_id": "F10",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "4530-4536",
+    "grade": "exact",
+    "corrected": "4530-4536"
+   },
+   {
+    "finding_id": "F11",
+    "path": "docs/superpowers/audits/batch8-9/fact-pack.md",
+    "cited": "36",
+    "grade": "exact",
+    "corrected": "36"
+   },
+   {
+    "finding_id": "F11",
+    "path": "docs/superpowers/audits/batch8-9/fact-pack.md",
+    "cited": "38",
+    "grade": "exact",
+    "corrected": "38"
+   },
+   {
+    "finding_id": "F12",
+    "path": "crates/polyclave-hub/src/branch_cleanup.rs",
+    "cited": "347-349",
+    "grade": "exact",
+    "corrected": "347-349"
+   },
+   {
+    "finding_id": "F12",
+    "path": "crates/polyclave-hub/src/branch_cleanup.rs",
+    "cited": "340",
+    "grade": "exact",
+    "corrected": "340"
+   },
+   {
+    "finding_id": "F12",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "931-937",
+    "grade": "exact",
+    "corrected": "931-937"
+   },
+   {
+    "finding_id": "F12",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "973-979",
+    "grade": "exact",
+    "corrected": "973-979"
+   },
+   {
+    "finding_id": "F12",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "2108-2118",
+    "grade": "exact",
+    "corrected": "2108-2118"
+   }
+  ],
+  "method": "Location 中按每条发现的显式数字行号或范围计数，包含补充行号。精确仅代表引用对象存在，宽范围和否定命题均另核实。"
+ },
+ "batch9_seams": [
+  "审查输入、分块、终局判定共用。ReviewerExecutor 保持单次隔离，常驻 manager 不复用盲审上下文。C23、C39、C54。",
+  "模型席位与返工策略在准入时持久化。按同一 head 重核风险，升级通过 route_problem 交接。C45–C48。",
+  "隔离依赖准备、宿主检查执行和同 SHA 证据。暂停与远端操作结果独立持久化。C02–C06、C12、C17。",
+  "按引用证明、合并收尾、启动回填拆分清理路径。保留不可变基线、最后一次归属检查与 CAS。C01、C25–C31、C61。"
+ ],
+ "host_checks": [
+  {
+   "id": "S2-C02",
+   "owner": "5a/5b · macOS、Windows",
+   "baseline_command": "cargo test --offline --locked -p polyclave-hub ui_host_checks_reuse_matching_node_modules_and_fail_when_missing_or_stale",
+   "remaining": "将准备动作纳入隔离边界，逐级验证目录并拒绝不确定路径。用临时目录验证外部内容不变及正常离线复用。"
+  },
+  {
+   "id": "S2-C34",
+   "owner": "5b · 发布凭据",
+   "baseline_command": "cargo test --offline --locked -p polyclave-hub publish_token_never_reaches_argv_stderr_errors_events_or_the_database",
+   "remaining": "限制凭据作用域与存续期，统一受控 Git 配置。在离线假凭据环境验证发布结束后无残留及日志无敏感信息。"
+  },
+  {
+   "id": "S2-C62",
+   "owner": "5a · 迁移样本",
+   "baseline_command": "cargo test --offline --locked -p polyclave-hub error_only_cleanup_retries_and_clean_project_is_recorded_once",
+   "remaining": "只读检查旧版本迁移样本和支持范围。单机零行不足以批准删除。",
+   "read_only_sql": "SELECT count(*) FROM project_branch_cleanups WHERE json_extract(report_json,'$.mirror_bases_pruned') IS NOT 1"
+  },
+  {
+   "id": "S2-C69",
+   "owner": "5b · Git 配置",
+   "baseline_command": "cargo test --offline --locked -p polyclave-hub publish_credential_helper_answers_with_the_token_and_drops_other_helpers",
+   "remaining": "在隔离夹具内验证发布配置固定、非授权进程不能变更配置。仅使用合成凭据。"
+  }
+ ],
+ "not_reviewed": [
+  "真实 GitHub 各策略、真实厂商、Windows、宿主迁移数据、前端呈现均未现场验证。",
+  "M4 仅检索部分生产代码，包括单 Run 主循环、作业门禁后段、SCM 写路径与清理后半段。详见各报告 Not Checked。"
+ ],
+ "coverage": {
+  "read-no-findings": [],
+  "not-read": [
+   "切片外完整模块及全部测试正文。只定向核对调用点与断言。"
+  ],
+  "sandbox-limited": [],
+  "interpretation": "未列明不代表无发现。主动延期与沙箱阻断分开。"
+ },
+ "verdicts": {
+  "codex": "REQUEST CHANGES",
+  "claude": "REQUEST CHANGES",
+  "minimax": "REQUEST CHANGES",
+  "dsh": "REQUEST CHANGES",
+  "agy": "REQUEST CHANGES"
+ },
+ "agreement_rule": "Distinct reporting models per mechanism. Preserve multiple source IDs from one report but count that model once. Agreement does not imply equal severity or verification.",
+ "source_map": {
+  "codex": {
+   "F1": [
+    "S2-C01"
+   ],
+   "F2": [
+    "S2-C02"
+   ],
+   "F3": [
+    "S2-C03",
+    "S2-C05",
+    "S2-C71"
+   ],
+   "F4": [
+    "S2-C07",
+    "S2-C08",
+    "S2-C09",
+    "S2-C10"
+   ],
+   "F5": [
+    "S2-C11",
+    "S2-C12",
+    "S2-C13",
+    "S2-C14"
+   ],
+   "F6": [
+    "S2-C15",
+    "S2-C41",
+    "S2-C42"
+   ],
+   "F7": [
+    "S2-C18"
+   ],
+   "F8": [
+    "S2-C25",
+    "S2-C26",
+    "S2-C30"
+   ],
+   "F9": [
+    "S2-C27",
+    "S2-C28"
+   ],
+   "F10": [
+    "S2-C23",
+    "S2-C39"
+   ],
+   "F11": [
+    "S2-C17"
+   ],
+   "F12": [
+    "S2-C19"
+   ],
+   "F13": [
+    "S2-C33",
+    "S2-C37",
+    "S2-C40"
+   ],
+   "F14": [
+    "S2-C44"
+   ],
+   "F15": [
+    "S2-C45",
+    "S2-C46",
+    "S2-C47"
+   ],
+   "F16": [
+    "S2-C57"
+   ],
+   "F17": [
+    "S2-C58"
+   ],
+   "F18": [
+    "S2-C54",
+    "S2-C61"
+   ]
+  },
+  "claude": {
+   "F1": [
+    "S2-C07",
+    "S2-C08"
+   ],
+   "F2": [
+    "S2-C15"
+   ],
+   "F3": [
+    "S2-C16",
+    "S2-C17"
+   ],
+   "F4": [
+    "S2-C22"
+   ],
+   "F5": [
+    "S2-C23",
+    "S2-C39"
+   ],
+   "F6": [
+    "S2-C38"
+   ],
+   "F7": [
+    "S2-C69"
+   ],
+   "F8": [
+    "S2-C32"
+   ],
+   "F9": [
+    "S2-C01",
+    "S2-C25",
+    "S2-C29",
+    "S2-C53"
+   ],
+   "F10": [
+    "S2-C54"
+   ],
+   "F11": [
+    "S2-C12",
+    "S2-C35",
+    "S2-C41",
+    "S2-C43",
+    "S2-C55",
+    "S2-C70"
+   ],
+   "C1": [
+    "S2-C59",
+    "S2-C63"
+   ],
+   "C2": [
+    "S2-C53"
+   ],
+   "C3": [
+    "S2-C62"
+   ],
+   "C4": [
+    "S2-C61"
+   ],
+   "C5": [
+    "S2-C60"
+   ],
+   "C6": [
+    "S2-C44"
+   ]
+  },
+  "minimax": {
+   "F1": [
+    "S2-C11",
+    "S2-C12"
+   ],
+   "F2": [
+    "S2-C04"
+   ],
+   "F3": [
+    "S2-C07"
+   ],
+   "F4": [
+    "S2-C24"
+   ],
+   "F5": [
+    "S2-C34"
+   ],
+   "F6": [
+    "S2-C45"
+   ],
+   "F7": [
+    "S2-C01"
+   ],
+   "F8": [
+    "S2-C61"
+   ],
+   "F9": [
+    "S2-C44"
+   ],
+   "F10": [
+    "S2-C39"
+   ],
+   "F11": [
+    "S2-C52"
+   ],
+   "F12": [
+    "S2-C59",
+    "S2-C60"
+   ]
+  },
+  "dsh": {
+   "F1": [
+    "S2-C16"
+   ],
+   "F2": [
+    "S2-C15"
+   ],
+   "F3": [
+    "S2-C23"
+   ],
+   "F4": [
+    "S2-C54"
+   ],
+   "F5": [
+    "S2-C08"
+   ],
+   "F6": [
+    "S2-C40"
+   ],
+   "F7": [
+    "S2-C52"
+   ],
+   "F8": [
+    "S2-C35"
+   ],
+   "F9": [
+    "S2-C53"
+   ],
+   "C1": [
+    "S2-C59"
+   ],
+   "C2": [
+    "S2-C68"
+   ],
+   "C3": [
+    "S2-C66"
+   ],
+   "C4": [
+    "S2-C67"
+   ],
+   "C5": [
+    "S2-C55"
+   ]
+  },
+  "agy": {
+   "F1": [
+    "S2-C07",
+    "S2-C08",
+    "S2-C09"
+   ],
+   "F2": [
+    "S2-C20",
+    "S2-C21"
+   ],
+   "F3": [
+    "S2-C15",
+    "S2-C16",
+    "S2-C41"
+   ],
+   "F4": [
+    "S2-C33",
+    "S2-C35",
+    "S2-C36",
+    "S2-C37"
+   ],
+   "F5": [
+    "S2-C38",
+    "S2-C39"
+   ],
+   "F6": [
+    "S2-C01",
+    "S2-C27",
+    "S2-C30",
+    "S2-C31"
+   ],
+   "F7": [
+    "S2-C25",
+    "S2-C61"
+   ],
+   "F8": [
+    "S2-C11",
+    "S2-C12",
+    "S2-C13",
+    "S2-C14",
+    "S2-C17",
+    "S2-C47",
+    "S2-C49",
+    "S2-C50"
+   ],
+   "F9": [
+    "S2-C06",
+    "S2-C44",
+    "S2-C48",
+    "S2-C51",
+    "S2-C55",
+    "S2-C56"
+   ],
+   "F10": [
+    "S2-C57",
+    "S2-C59",
+    "S2-C63",
+    "S2-C64"
+   ],
+   "F11": [
+    "S2-C53",
+    "S2-C54",
+    "S2-C60",
+    "S2-C61",
+    "S2-C62",
+    "S2-C65"
+   ],
+   "F12": [
+    "S2-C54"
+   ]
+  }
+ },
+ "counts": {
+  "severity_excluding_refuted": {
+   "P0": 2,
+   "P1": 31,
+   "P2": 26,
+   "Cut": 11
+  },
+  "status": {
+   "confirmed": 47,
+   "pending-host-verification": 4,
+   "partial": 19,
+   "refuted": 1
+  }
+ },
+ "related_checks": {
+  "S1-C19": "bins/polyclaved/src/lead_mcp_tools.rs:594-634 分两次请求。静态复核未见跨请求事务，故障重试的实际结果交给 daemon 切片 4 验证。",
+  "S1-C22": "见 S2-C24。人工批准写入时间与门禁状态，没有同等专用 actor 事件。"
+ },
+ "verification": {
+  "S2-C01": "临时 Git 仓库中两个分支使用相同父提交形成不同合并树。git cherry main candidate 输出 0 行，git rev-list --count main..candidate 返回 1，git diff --name-status main candidate 返回 A resolution。未执行真实项目引用删除。",
+  "S2-C53": "unchanged_unconfirmed_reason_preserves_report_and_changed_reason_updates_it 通过。",
+  "S2-C68": "pr_gate_auto_merge_ledger_and_pause_flag_persist_across_reopen 通过，store.rs:1248-1251 断言非空触发 ScopeViolation。"
+ }
+}

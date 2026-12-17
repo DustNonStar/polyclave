@@ -1,0 +1,5952 @@
+{
+ "slice": "slice-4-daemon-auth-mesh",
+ "baseline": "b33f4cd",
+ "reports_present": [
+  "codex-gpt-6.2-sol.md",
+  "claude-opus-5.5.md",
+  "minimax-m4.md",
+  "dsh-deepseek-4.1-flash.md",
+  "agy-gemini-4-neon.md"
+ ],
+ "reports_missing": [],
+ "clusters": [
+  {
+   "id": "S4-C01",
+   "title": "设备可扩大项目读取范围",
+   "final_severity": "P0",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F01",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F01",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F22",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F22",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/routes.rs:468-482; bins/polyclaved/src/hub_api/http.rs:1134-1159; crates/polyclave-store/src/hub.rs:99-112",
+   "summary": "注册只做路径规范化等检查，文件读取信任已登记根。已有相对路径限制无法替代根目录授权。",
+   "action": "新增根须由所有者批准。验证设备只读获授权项目，注册失败不留会话。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C02",
+   "title": "撤销与事件订阅存在空档",
+   "final_severity": "P0",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F02",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F02",
+       "orig_severity": "P0"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/auth.rs:119-171; bins/polyclaved/src/hub_api/http.rs:1700-1706; bins/polyclaved/src/routes.rs:614; bins/polyclaved/src/routes.rs:641-653",
+   "summary": "认证先于订阅，撤销依赖瞬时事件，订阅后未再次核实设备。已有滞后断流保护。",
+   "action": "订阅后复核有效性并绑定撤销版本，用屏障覆盖订阅前后撤销。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C03",
+   "title": "上游错误可能进入会话记录",
+   "final_severity": "P0",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F04",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F04",
+       "orig_severity": "P0"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/api_provider.rs:239-246; crates/polyclave-hub/src/api_provider.rs:332-339; bins/polyclaved/src/hub_api.rs:3882-3900",
+   "summary": "流式错误缺少与普通 HTTP 错误一致的凭据过滤，持久化和事件为潜在下游。复用 S3-C03。",
+   "action": "合成标记覆盖消息、日志与事件，不重复计入总账。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C04",
+   "title": "一次性审查继承守护进程环境",
+   "final_severity": "P0",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F5",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F47",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F47",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:449-484; bins/polyclaved/src/hub_api.rs:376-415",
+   "summary": "非 AGY 分支直接启动，部分环境覆盖未实现默认隔离。确认继承机制，未见真实凭据外传证据。",
+   "action": "最小环境加独立工作目录与监督，假厂商只见允许项，实际权限接 S3-C27。",
+   "invariant": 3,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C05",
+   "title": "Mesh 身份和传输不能独立证明对端",
+   "final_severity": "P0",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F6 + F7 + F36",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F36",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1234-1252; crates/polyclave-mesh/src/lib.rs:34; crates/polyclave-mesh/src/lib.rs:91-122; crates/polyclave-mesh/src/lib.rs:164-185; crates/polyclave-mesh/src/lib.rs:367-378",
+   "summary": "每机默认生成密钥，可配置共享根，使用自定义认证链并允许明文传输。保留潜在令牌暴露等级，未证明实际联邦或密钥泄露。",
+   "action": "未满足身份与加密通道要求前默认停用，保留历史和拒绝策略。隔离双节点验证身份不符时拒绝。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C06",
+   "title": "配对和设备管理未区分授权层级",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F03",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F03",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F2",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/auth.rs:144-171; bins/polyclaved/src/hub_api/http.rs:1664-1692; bins/polyclaved/src/daemon.rs:56-66; bins/polyclaved/src/hub_api/http.rs:335-345",
+   "summary": "配对签发与关机、删除项目采用不同身份判断，设备凭证和所有者能力未集中定义。",
+   "action": "制定按操作划分的授权矩阵，覆盖所有者、CLI、配对设备、撤销态，防止设备自行扩权。",
+   "invariant": 4,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C07",
+   "title": "远端标记与设备身份混用",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F03",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F03",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/auth.rs:119-171; crates/polyclave-store/src/stage3.rs:306-335; bins/polyclaved/src/hub_api/http.rs:785-826; bins/polyclaved/src/hub_api/http.rs:710-721",
+   "summary": "关票与扩预算按连接来源判断，审核者身份按是否为设备判断。拒绝提示与实际规则不一致。",
+   "action": "显式声明各操作所需能力，分别验证本地 CLI 和绑定远端身份的设备，不假定凭证可跨入口使用。",
+   "invariant": 4,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C08",
+   "title": "控制面设置的授权边界不清",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F49 + F77",
+     "orig_severity": "P1/P2",
+     "sources": [
+      {
+       "finding_id": "F49",
+       "orig_severity": "P1"
+      },
+      {
+       "finding_id": "F77",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F03",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F03",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:432-535; bins/polyclaved/src/hub_api/http.rs:630-670; bins/polyclaved/src/lead_mcp_tools.rs:38; bins/polyclaved/src/lead_mcp_tools.rs:1191; bins/polyclaved/src/lead_mcp_tools.rs:1256",
+   "summary": "设备认证后可到达策略写入，Lead 暴露相关工具。未见所有设置均须所有者的统一规定。",
+   "action": "把改变审批、合并及全局配置的能力独立授权，工具元数据反映副作用，保留授权 CLI。",
+   "invariant": 4,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C09",
+   "title": "混合回合中的建票依据过宽",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F28",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F28",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/hub.rs:281-297; bins/polyclaved/src/hub_api/tools.rs:688-715",
+   "summary": "同一回合可合并多条来源，查询仍要求 user，只有 host 时不能单独授权。混合输入未绑定具体意图。",
+   "action": "强制绑定明确用户消息并校验范围。覆盖仅 host、多用户、混合来源，与 S3-C01 分开。",
+   "invariant": 5,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C10",
+   "title": "工具关票未使用统一约束",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F28",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F28",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/tools.rs:657-686; crates/polyclave-store/src/hub.rs:580-600",
+   "summary": "直接改状态绕开常规关闭对运行中和远端预留的检查。Ticket 完成与 Run 核验是不同状态。",
+   "action": "共用事务内关闭逻辑，验证进行中和预留工作均拒绝。",
+   "invariant": 1,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C11",
+   "title": "单 Run 审查模式可偏离策略",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F43",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F43",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/tools.rs:766; bins/polyclaved/src/hub_api/tools.rs:939; bins/polyclaved/src/lead_mcp_tools.rs:525-527; bins/polyclaved/src/hub_api.rs:3090-3103; bins/polyclaved/src/hub_api.rs:3227-3235; crates/polyclave-hub/src/pr_gate.rs:2931-2936; crates/polyclave-hub/src/pr_gate.rs:5557-5572",
+   "summary": "工具声明与运行时取值不一致。单 Run 可不选审查者，JobBranch 明拒，仍有人工批准和 SHA 检查，未证明错误 done。",
+   "action": "由宿主决定可降级范围，验证两类门禁和各入口均遵守已存策略。",
+   "invariant": 1,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C12",
+   "title": "更新部分策略重置其他字段",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:1175-1192; bins/polyclaved/src/hub_api/http.rs:617-630; bins/polyclaved/src/hub_api/http.rs:650-670",
+   "summary": "auto_gate_on_done 缺省沿用旧值，SCM 策略与返工次数却回到默认值及 2。",
+   "action": "事务内合并显式字段，预置非默认策略后仅更新 mode 并核对余项。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C13",
+   "title": "归属拒绝泄露其他项目详情",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F58",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F58",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/tools.rs:159-195; bins/polyclaved/src/hub_api.rs:2924-2961; bins/polyclaved/src/hub_api.rs:2245-2254",
+   "summary": "准备请求先构造含路径、票据的错误，再检查调用会话。未见成功跨项目启动。",
+   "action": "先限定会话与项目，越界和不存在返回同样的安全摘要。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C14",
+   "title": "工具取消与参数处理分叉",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:61-120; bins/polyclaved/src/hub_api/tools.rs:11-47",
+   "summary": "HTTP MCP 直接调用工具，未与带 stop 的执行器共用取消检查。空参数行为也需统一。",
+   "action": "共用入口，验证取消后不再准入新工作，空参数按 schema 处理。",
+   "invariant": 4,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C15",
+   "title": "Mesh 校验与准入分离",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F16",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P0"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:2034-2054; bins/polyclaved/src/hub_api/http.rs:2119-2164; crates/polyclave-store/src/mesh_limits.rs:46-84",
+   "summary": "接收方请求未绑定本地 Ticket，最初查询节点与暂停状态，串行准入侧只重核容量等局部条件。",
+   "action": "将授权版本纳入同一准入事务，撤销和暂停与准入并发时保持拒绝。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C16",
+   "title": "仓库授权与重试作用域不一致",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F16",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-mesh/src/lib.rs:230-242; bins/polyclaved/src/hub_api/http.rs:2060-2080; bins/polyclaved/src/hub_api/http.rs:2119-2164; bins/polyclaved/src/hub_api/http.rs:2230-2245; crates/polyclave-core/src/runs.rs:663-697",
+   "summary": "策略使用字符串，执行时规范化路径。状态读取按仓库判断，已有请求去重，未证明跨节点身份与载荷均绑定。",
+   "action": "绑定节点、规范仓库、动作与请求摘要，验证同一请求重放和同号异参。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C17",
+   "title": "令牌有效期与重复使用约束不完整",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F16",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-mesh/src/lib.rs:130-185; bins/polyclaved/src/hub_api/http.rs:2034-2054",
+   "summary": "有过期与逐层收窄检查，接收侧未统一限定最长期限及一次性语义。",
+   "action": "定义各动作的重试规则与有效期上限，保证已完成动作不重复生效。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C18",
+   "title": "无效 Mesh 状态阻塞启动",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F19",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1234-1252; bins/polyclaved/src/main.rs:155-161",
+   "summary": "短密钥未被采用，原路径仍存在，排他创建可失败。显式有效配置为另一分支。",
+   "action": "停用时避免依赖联邦初始化，启用时报告可恢复错误，不自动覆盖旧身份。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C19",
+   "title": "Windows 首次启动锁竞争",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F05",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F05",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/main.rs:301-327; crates/polyclave-os/src/windows.rs:1243-1259; bins/polyclaved/src/daemon.rs:96-118",
+   "summary": "首次私有创建与再次打开分离，独占写句柄存在竞争窗口。尚不能据此确定历史错误唯一根因。",
+   "action": "Windows 新状态目录并发启动多个 Lead，核对共享单个 PID、退出与重启，无共享冲突。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "5b · Windows",
+    "baseline_command": "cargo test --offline --locked -p polyclaved concurrent_mcp_leads_share_one_daemon",
+    "remaining": "Windows 新状态目录并发启动多个 Lead，核对共享单个 PID、退出与重启，无共享冲突。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C20",
+   "title": "认证材料发布与客户端就绪判定不同步",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F06",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F06",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F1 + F8",
+     "orig_severity": "P1/P2",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1"
+      },
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F27",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F27",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/main.rs:219-237; bins/polyclaved/src/lead_http.rs:21-25; bins/polyclaved/src/lead_http.rs:112-129; bins/polyclaved/src/lead_http.rs:175-193; bins/polyclaved/src/daemon.rs:172-200",
+   "summary": "直接替换文件与分次检查可能看到不同状态。首次连接失败有按需启动分支，不能概括为从不重试。",
+   "action": "原子发布并联合核对启动标识、端口与就绪状态。区分轮换、停止和真实撤销。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C21",
+   "title": "关闭期间仍有等待与准入窗口",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F07",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F07",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F7",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/main.rs:183-190; bins/polyclaved/src/hub_api.rs:3409-3450; bins/polyclaved/src/routes.rs:315-334; bins/polyclaved/src/routes.rs:362-373",
+   "summary": "先等待 Hub 关闭，长轮询只识别通道关闭，Shutdown 事件未使其立即返回。",
+   "action": "先封闭准入、唤醒等待再排空，验证关机期间拒绝新增且长轮询及时结束。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C22",
+   "title": "多 Run 等待可能遗漏后续批次",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F21",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F21",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:853-930; bins/polyclaved/src/routes.rs:315-325",
+   "summary": "服务端任一结束即返回，Lead 再循环，首批最多 64 个可耗尽总期限。",
+   "action": "轮转批次并注明任一与全部语义，验证第 65 个已结束或缺失时可见。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C23",
+   "title": "客户端配置覆盖与格式冲突",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F08",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F08",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/setup.rs:71-121; bins/polyclaved/src/setup.rs:172-184; bins/polyclaved/src/setup.rs:211-224",
+   "summary": "Claude 同名配置被替换，Codex 仅识别部分 TOML 结构。逐文件 rename 不能保证链接和其他表示形式保留。",
+   "action": "写前解析并核对目标身份、展示脱敏差异，测试已有条目、点键和链接，冲突时原样保留。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C24",
+   "title": "重复安装累积有效凭证",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F09",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F09",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F4 + F39",
+     "orig_severity": "P2/Cut",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F39",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/setup.rs:266-280; bins/polyclaved/src/lead_mcp.rs:62-91; crates/polyclave-store/src/stage3.rs:176-179; bins/polyclaved/src/service.rs:83-100",
+   "summary": "两个入口均可新发设备凭证。多客户端写入非原子，卸载服务不等于撤销客户端。",
+   "action": "按安装归属记录凭证，失败补偿，验证部分更新不会撤销其他客户端仍用的凭证。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C25",
+   "title": "服务安装不能可靠刷新",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F28",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F28",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/service.rs:58-100; bins/polyclaved/src/setup.rs:211-224",
+   "summary": "保存当前可执行路径，私有文件排他创建，版本变动后再次安装不能直接修复。",
+   "action": "稳定路径、原子更新与加载失败回滚，测试重复安装、升级和卸载。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C26",
+   "title": "停滞门禁长期阻止项目删除",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/project_delete.rs:21-38; crates/polyclave-store/src/hub.rs:115-122; bins/polyclaved/src/hub_api/http.rs:179-183; bins/polyclaved/src/hub_api.rs:2256-2264",
+   "summary": "删除与自动关票对范围违规等状态的终态判断不一致，未见通用放弃流程。",
+   "action": "统一终态，显式放弃需核实无在途合并，禁止略过活跃门禁。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C27",
+   "title": "删除检查遗漏 manager 回合",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F11",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/project_delete.rs:21-28; crates/polyclave-store/src/hub.rs:275-281; bins/polyclaved/src/hub_api/http.rs:346-376",
+   "summary": "检查只覆盖 hub 角色的活动回合，manager 同样可以领取输入。",
+   "action": "原子停止新领取并等所有角色退出，活动 manager 时拒删且文件不变。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C28",
+   "title": "清理失败缺持久重试清单",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F20",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F20",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F11",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:346-376; bins/polyclaved/src/hub_api/project_cleanup.rs:7-38",
+   "summary": "先提交删除再清磁盘，进程中断可能丢失清单。",
+   "action": "事务内保存受限待办，逐项确认并可重启恢复，不扩大删除范围。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C29",
+   "title": "隔离目录和只读文件清理",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F11",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/project_cleanup.rs:7-38; bins/polyclaved/src/hub_api/project_cleanup.rs:78-90",
+   "summary": "Claude 路径只替换部分字符。真实目录命名与 Windows 只读对象清理结果未复现。",
+   "action": "在临时双项目夹具核对含空格的实际目录、只读对象和链接，保留相邻项目及原仓库。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "Daemon · 清理",
+    "baseline_command": "cargo test --offline --locked -p polyclaved deletes_one_project_without_touching_the_other_or_repository",
+    "remaining": "在临时双项目夹具核对含空格的实际目录、只读对象和链接，保留相邻项目及原仓库。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C30",
+   "title": "Windows 项目路径键不统一",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F25",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F25",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F26",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F26",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/stage2.rs:1449-1510; crates/polyclave-store/src/stage2.rs:2324-2332; bins/polyclaved/src/routes.rs:468-482; crates/polyclave-store/src/project_delete.rs:21-28",
+   "summary": "设置查询考虑多种表示，其他路径按单值比对，遗留行影响需迁移样本。",
+   "action": "Windows 用等价路径注册、改设置、读取并清理临时项目，核对只命中同一身份。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "5a · 存储",
+    "baseline_command": "cargo test --offline --locked -p polyclave-store deletes_a_registered_project_and_keeps_the_other",
+    "remaining": "Windows 用等价路径注册、改设置、读取并清理临时项目，核对只命中同一身份。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C31",
+   "title": "既有 Run 重新激活未统一检查上限",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F13",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/routes.rs:387-445; crates/polyclave-core/src/runs.rs:709-713; crates/polyclave-core/src/runs.rs:812-912; crates/polyclave-core/src/runs.rs:991-1029",
+   "summary": "新建有容量检查，重试、聊天或修订的非活动转活动路径缺少同等限制。",
+   "action": "把容量约束放到状态迁移事务，满额时不创建额外 Attempt，保留原有重放。",
+   "invariant": 1,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C32",
+   "title": "准入成功后调度失败缺补偿",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F14",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/routes.rs:362-373; bins/polyclaved/src/hub_api/tools.rs:625-640; bins/polyclaved/src/hub_api.rs:991-1019",
+   "summary": "先持久化后调度，入口直接传播失败。作业返工也未统一预检。是否长期卡住取决于失败阶段。",
+   "action": "注入调度失败，核对可恢复状态、资源预检和同号重试只启动一次。",
+   "invariant": 1,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C33",
+   "title": "本地快进与门禁记录分两步",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F44",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F44",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:2035-2079",
+   "summary": "Git 成功后再记录合并，中断会留下不一致窗口。未证实永久不可恢复。",
+   "action": "写入合并意图，恢复时核对已审核 SHA 和现有引用；只补账，不盲目再合并。",
+   "invariant": 2,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C34",
+   "title": "门禁自动、手动与恢复互斥不一致",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F67 + F55",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F67",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F55",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:2138-2148; bins/polyclaved/src/hub_api.rs:2187-2189; bins/polyclaved/src/hub_api.rs:2363-2373; bins/polyclaved/src/hub_api.rs:2602-2610; bins/polyclaved/src/hub_api.rs:2683-2709",
+   "summary": "自动按 Run 锁，手动按作业分支锁，启动恢复先查任务。替换句柄不终止旧任务，未证实一定重复合并。",
+   "action": "按项目和门禁身份统一准入，三路并发验证只有一个执行者。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C35",
+   "title": "一次性进程等待与取消不完整",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F18",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F45 + F46",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F45",
+       "orig_severity": "P1"
+      },
+      {
+       "finding_id": "F46",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:314-339; bins/polyclaved/src/hub_api.rs:482-504; bins/polyclaved/src/hub_api.rs:536-545; bins/polyclaved/src/hub_api.rs:886-934",
+   "summary": "非 AGY 路径先写后读，等待时取走子进程句柄，取消不能确保回收整棵进程树。",
+   "action": "受监督并发读写，覆盖包装器、繁忙子进程、静默及 stdout 先关，取消后均回收。",
+   "invariant": 3,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C36",
+   "title": "会话驱动异常退出后缺少恢复",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F48",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F48",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3491-3517; bins/polyclaved/src/hub_api.rs:3569-3618; bins/polyclaved/src/main.rs:155-157",
+   "summary": "正常退出清表，panic 可跳过。claim 失败有并发 kick 保护，不能断言所有失败均失驱。",
+   "action": "作用域清理加受限重试，验证并发唤醒、终结写失败及异常退出后无双驱动。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C37",
+   "title": "隐私扫描不能识别无效基线",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F19",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "scripts/privacy-scan.sh:10-29",
+   "summary": "多个 Git 命令位于管道或命令替换内，失败可能当作无匹配。",
+   "action": "先校验基线和取数结果，缺失基线、读取失败必须非零退出。",
+   "invariant": 6,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C38",
+   "title": "打包验收与真实产物不一致",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F20",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F20",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F29",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F29",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "scripts/package-cli.sh:30-42; bins/polyclaved/tests/cli_setup_and_package.rs:331-345; packaging/homebrew/polyclave.rb:5-8",
+   "summary": "Windows 测试直接复制程序，公式仍为占位，未验证发布包实际布局。",
+   "action": "Windows 从正式归档解压并用干净 HOME 完成 setup 和离线启动，macOS 对照公式核实目录。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": {
+    "owner": "CLI · 发行",
+    "baseline_command": "cargo test --offline --locked -p polyclaved packaged_setup_clean_home_dispatches_over_stdio",
+    "remaining": "Windows 从正式归档解压并用干净 HOME 完成 setup 和离线启动，macOS 对照公式核实目录。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C39",
+   "title": "取消操作有独立语义",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F21",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F21",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/routes.rs:387-418",
+   "summary": "代码明确要求用户停止不受 Lead 校验限制，不能据此认定缺陷。",
+   "action": "文档区分人工与代理能力，保留紧急停止并检查审计记录。",
+   "invariant": 4,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C40",
+   "title": "健康接口暴露实例信息",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/routes.rs:66-70; bins/polyclaved/src/hub_api/http.rs:2016-2028",
+   "summary": "健康路由独立于 API 认证，返回实例标识。未证明可从公网访问或授权执行动作。",
+   "action": "最小化健康响应，另行认证身份与就绪度。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C41",
+   "title": "心跳不能证明对端身份",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F10",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1533-1553",
+   "summary": "成功响应即更新状态，未见与初始节点快照做版本核对。",
+   "action": "校验身份与记录版本，撤销后迟到的响应不得恢复在线。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C42",
+   "title": "节点动作配置缺少类型约束",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:1714-1749; bins/polyclaved/src/hub_api/http.rs:2054-2080",
+   "summary": "配置接受字符串列表，执行仍有动作分派。",
+   "action": "保存时核对已知集合，未知动作继续拒绝。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C43",
+   "title": "自定义认证链维护负担",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F36",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F36",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-mesh/src/lib.rs:91-122",
+   "summary": "实现使用自定义摘要组合，仅凭实现形式不能推断可伪造。",
+   "action": "若恢复联邦，采用经评审的标准协议，保留衰减与撤销测试。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C44",
+   "title": "社区提交目的地依赖默认值",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F13 + F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:1996-2013; crates/polyclave-hub/src/evolution.rs:361-424",
+   "summary": "服务地址可由环境指定，缺省仓库固定。实际外发需要功能启用及凭据。",
+   "action": "配置可信目标并在提交前确认，缺省拒绝外发。用替身核对目标与凭据范围。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C45",
+   "title": "回合凭证以原值持久化",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/schema.sql:129; crates/polyclave-store/src/hub.rs:281-289; bins/polyclaved/src/hub_api/http.rs:61-88",
+   "summary": "存储有原值字段，认证仍检查回合状态，未验证时序风险。",
+   "action": "只保存可校验摘要，保留失效、重启及历史迁移验证。",
+   "invariant": 3,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C46",
+   "title": "审查上下文边界不一致",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P0"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:376-415; bins/polyclaved/src/hub_api.rs:810-816",
+   "summary": "一次性 CLI 展平角色，升级请求有不可信提示但多段输入仍靠文本分隔。",
+   "action": "统一结构化分段与长度预算，测试伪角色文本作为数据处理。",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C47",
+   "title": "演进建议提升为系统提示",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F5",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P0"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F12",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F16",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:4105-4110; crates/polyclave-hub/src/evolution.rs:291-314",
+   "summary": "仅已应用建议进入系统角色，不能推断任意原始输入自动生效。",
+   "action": "保留显式采纳，记录出处并将资料从高权限指令中分离。",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C48",
+   "title": "Lead 工具说明与参数约束不齐",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F18 + F75",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F75",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:29-327; bins/polyclaved/src/lead_mcp_tools.rs:544; bins/polyclaved/src/lead_mcp_tools.rs:1369-1380",
+   "summary": "部分参数检查只约束格式，工具描述缺少统一的不可信数据提示。",
+   "action": "复用结构校验，补齐未知字段、模型和标识边界测试。",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C49",
+   "title": "通知会话来源",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F74",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F74",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3245-3247; bins/polyclaved/src/hub_api.rs:3267",
+   "summary": "通知会话优先采用请求值，未证明其他会话能读取 Run 内容。",
+   "action": "绑定 Run 所属会话，验证异项目不能接收通知。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C50",
+   "title": "工作清单缺少读取上限",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F68",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F68",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3996-4055",
+   "summary": "计划文件全文进入审查提示，可能放大输入和进程压力。",
+   "action": "读入时限定大小，标注内容来源，超出时提供分段与完整性提示。",
+   "invariant": 5,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C51",
+   "title": "授权说明读取错误变成审查材料",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F70",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F70",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:855-871",
+   "summary": "读取失败时可继续审查并附带宿主错误。",
+   "action": "缺少必需依据时停止并可恢复，诊断仅保留安全原因。",
+   "invariant": 1,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C52",
+   "title": "评审厂商依赖推断",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F83",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F83",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:728-755; bins/polyclaved/src/hub_api.rs:4079-4104",
+   "summary": "API 厂商存在字符串推断兜底。",
+   "action": "使用显式席位标识，未知厂商拒绝自动补位。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C53",
+   "title": "审查错误缺少阶段信息",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F62",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F62",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:453-464; bins/polyclaved/src/hub_api.rs:540-554; bins/polyclaved/src/hub_api.rs:1012-1016",
+   "summary": "多个故障归为 NotStarted，标准错误丢弃。",
+   "action": "记录脱敏分类，区分启动、执行、解析和取消。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C54",
+   "title": "API 工具轮次耗尽信息不足",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F50",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F50",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3789-3793; bins/polyclaved/src/hub_api.rs:3857",
+   "summary": "八轮后返回 Limit，上限本身是资源保护。复用 S3-C33，未确认需要与 CLI 等值。",
+   "action": "保留上限，区分耗尽与输入限制，验证恢复建议。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C55",
+   "title": "工具失败统一为拒绝",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F71",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F71",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3838-3848",
+   "summary": "API 模型不能区分策略与暂时错误。复用 S3-C32。",
+   "action": "提供安全错误类别，工具结果保留数据角色。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C56",
+   "title": "HTTP 错误映射不一致",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F12",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:1185-1212; bins/polyclaved/src/hub_api/http.rs:1398-1420; bins/polyclaved/src/routes.rs:176-185",
+   "summary": "错误映射按入口分叉，部分失败归为通用内部错误。",
+   "action": "统一安全错误类别，内部日志使用关联号。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C57",
+   "title": "等待附加信息可能静默缺失或阻塞",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F21",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F21",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F76",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F76",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:746-765; bins/polyclaved/src/lead_mcp_tools.rs:815-846",
+   "summary": "门禁读取失败退化为空，系统通知同步执行。",
+   "action": "分别呈现不可用与无提醒，通知可取消且不延长总期限。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C58",
+   "title": "正常关机会取消活动 Run",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F10",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F34",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F34",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3441-3450",
+   "summary": "Pending 与 Running 均发出取消，现有测试明确覆盖该行为。",
+   "action": "展示影响并区分重启与永久停止，保留已有取消保证，变更语义先确认。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C59",
+   "title": "日志增长与健康诊断",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F26",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F26",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F23",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F23",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/daemon.rs:53-55; bins/polyclaved/src/daemon.rs:117-139; bins/polyclaved/src/daemon.rs:194-256",
+   "summary": "按需启动追加日志，健康与状态信息难区分恢复阶段。",
+   "action": "限制轮转大小，报告安全的启动、就绪、排空状态。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C60",
+   "title": "已停服务的退出码不直观",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F37",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F37",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/daemon.rs:230-239",
+   "summary": "停止操作对已停状态也返回 1，文本仅表述已停止。",
+   "action": "分开约定 status 与 stop 语义，验证命令行与 JSON 一致。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C61",
+   "title": "静态页查找依赖工作目录",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/routes.rs:95-118; bins/polyclaved/src/daemon.rs:117-171",
+   "summary": "显式指定目录优先，随后检查相对 dist，实际是否生效取决于启动目录。",
+   "action": "发行模式限定到可信安装目录，开发路径显式启用。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C62",
+   "title": "高频写入与阻塞操作",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F16",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F11 + F51",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F51",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/stage3.rs:306-337; bins/polyclaved/src/routes.rs:614-620; bins/polyclaved/src/hub_api/http.rs:2034-2054; bins/polyclaved/src/hub_api.rs:2458; bins/polyclaved/src/hub_api.rs:2702",
+   "summary": "设备认证涉及写操作，轮询、Mesh 和恢复在异步路径同步读库或运行 Git。未量化负载。",
+   "action": "合并非关键时间戳、隔离阻塞工作，测空闲写入和并发延迟，撤销仍立即生效。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C63",
+   "title": "后台任务归属不一致",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F60 + F61",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F60",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F61",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1331-1338; bins/polyclaved/src/hub_api.rs:1443-1446; bins/polyclaved/src/hub_api.rs:1477-1481",
+   "summary": "完成回调派生任务，替换观察器和通知器时持锁等待。",
+   "action": "登记任务并在锁外收尾，关机验收无遗留任务。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C64",
+   "title": "门禁错误被当作缺省结果",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F52 + F56 + F57",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F52",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F56",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F57",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:2397; bins/polyclaved/src/hub_api.rs:1826; bins/polyclaved/src/hub_api.rs:1740-1780",
+   "summary": "部分恢复错误直接跳过，查询失败可变成空门禁或默认评审席位。",
+   "action": "单列未配置、缺记录、存储故障。查询失败时不放宽评审。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C65",
+   "title": "恢复时基线与 head 校验不对称",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F53",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F53",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:2256-2266; bins/polyclaved/src/hub_api.rs:2455-2478; bins/polyclaved/src/hub_api.rs:3157-3194",
+   "summary": "手动路径重算区间并明确比较 head，启动恢复另有已存基线检查。未证明可跳过审查。",
+   "action": "固定两个端点，基线漂移时记录差异并重新核验。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C66",
+   "title": "本地批准的暂停语义",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F54",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F54",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1861-2106; crates/polyclave-hub/src/pr_gate.rs:5464",
+   "summary": "本地路径缺同等暂停检查。是否允许显式人工例外需定策。",
+   "action": "统一暂停规则与冲突提示，保留 SHA 比对和人工批准。",
+   "invariant": 2,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C67",
+   "title": "观察器凭据刷新不明确",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F59",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F59",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1455-1475",
+   "summary": "启动时读取并构建客户端，未确认运行中所有凭据更新入口均能刷新。",
+   "action": "模拟轮换并确认旧客户端停用，保留恢复对账。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C68",
+   "title": "配对来源只做字符串检查",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F64",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F64",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1217-1232",
+   "summary": "协议和部分字符受限，主机与端口语义未完整解析。",
+   "action": "使用结构化 URL 校验，覆盖缺少主机和无效端口。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C69",
+   "title": "线程迁移按厂商汇集",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F65",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F65",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:4130-4147",
+   "summary": "查询粒度为厂商，无法仅据此判断会发生跨账户复用。",
+   "action": "绑定账户、配置与会话，测试同厂商多账户隔离。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C70",
+   "title": "已有私有目录只检查类型",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F72",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F72",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3917-3930",
+   "summary": "局部函数接受已存在目录，父目录和平台保护仍需纳入评估。",
+   "action": "验证所有权与权限，不合规时拒绝继续并提示修复。",
+   "invariant": 6,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C71",
+   "title": "模型发现无共享缓存",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F29",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F29",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F25",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F25",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:1013-1069",
+   "summary": "配置读取可触发外部探测，失败静默使用后备值。",
+   "action": "按安装版本缓存，显示来源和过期时间，保留手动刷新。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C72",
+   "title": "技能状态与磁盘更新非原子",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F30",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F30",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:1907-1937; crates/polyclave-hub/src/evolution.rs:91-159",
+   "summary": "端点确认了 S3-C12 的先后顺序。",
+   "action": "沿用待同步清单和重启收敛验证。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C73",
+   "title": "隐私扫描覆盖不足",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F13",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F10",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F30",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F30",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "scripts/privacy-scan.sh:10-29",
+   "summary": "主要匹配新增文本，文件名按空白切分，提交说明、合并和二进制缺少独立检查。",
+   "action": "文件列表使用安全分隔，提交元数据与非文本单列验证，用合成样本验收。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C74",
+   "title": "CI 触发与资源预算",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F13",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P1"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F16",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F31",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F31",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": ".github/workflows/privacy-scan.yml:1-7; .github/workflows/check.yml:23-66",
+   "summary": "隐私任务未显式监听 PR，工作区与浏览器共享运行预算。未证明必然超时。",
+   "action": "核对推送与 PR 对应的比较基线，按分支管理并发并记录各阶段耗时。",
+   "invariant": 6,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C75",
+   "title": "事实包低估生产代码与接口",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F33",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F33",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "docs/superpowers/audits/batch8-9/fact-pack.md:37-45; docs/superpowers/audits/batch8-9/fact-pack.md:55-114; bins/polyclaved/src/hub_api.rs:67-72; bins/polyclaved/src/hub_api/http.rs:122-232",
+   "summary": "首个测试属性后仍有大量生产逻辑，路由与工具提取未完整覆盖多行声明。",
+   "action": "按语法和注册表重新统计，分开列路由、方法与实际工具。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C76",
+   "title": "Hub 职责集中",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F27",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F27",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F35",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F35",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1192; bins/polyclaved/src/hub_api.rs:3491; bins/polyclaved/src/hub_api.rs:3789; bins/polyclaved/src/hub_api/http.rs:122-232",
+   "summary": "生命周期、权限、传输与门禁编排集中在少量模块。",
+   "action": "按会话监督、门禁协调、能力校验与传输拆分，保持外部协议一致。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C77",
+   "title": "门禁分支说明与输入不同",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F73",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F73",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:246; bins/polyclaved/src/lead_mcp_tools.rs:516-524; bins/polyclaved/src/hub_api.rs:3075-3090",
+   "summary": "声明称分支由宿主派生，工具也允许传入分支。基线仍取自 Run。",
+   "action": "统一说明和可覆盖集合，拒绝更改已核验基线。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C78",
+   "title": "发布文案缺统一检查",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F69",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F69",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:3219-3223",
+   "summary": "准备阶段接收调用方文本，不能据此推断所有外发路径都没有限制。",
+   "action": "外发前校验正文长度、来源与敏感内容，测试异常时不发布。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C79",
+   "title": "审查程序路径依赖宿主配置",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F78",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F78",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:361-364; bins/polyclaved/src/hub_api.rs:452-453",
+   "summary": "运行前解析厂商程序，具体选择受环境影响。",
+   "action": "核对安装来源并固定受信路径，更新后显式重新解析。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C80",
+   "title": "分块重试缺少针对性反馈",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F63",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F63",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:886-934",
+   "summary": "重试使用原提示，缺少可见进度。",
+   "action": "记录失败类别、轮次和停止原因，只重试可恢复错误。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C81",
+   "title": "测试通知丢失部分投递结果",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:1840-1855",
+   "summary": "首个错误立即返回，先前成功数未呈现。",
+   "action": "按通道收集结果，验证成功与失败并存时能逐项定位。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C82",
+   "title": "过期审核提交提示不足",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F66",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F66",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1872-1874",
+   "summary": "过期 SHA 已拒绝，通用冲突缺少刷新建议。",
+   "action": "保留严格比对，为授权调用者提示重新加载，旧审批无效。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null,
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C83",
+   "title": "默认冻结 Mesh 运行入口",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F22",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F22",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F16",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F11",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F38",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F38",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/main.rs:160; bins/polyclaved/src/hub_api.rs:1234-1252; bins/polyclaved/src/hub_api.rs:1554-1582; bins/polyclaved/src/routes.rs:66-70; bins/polyclaved/src/hub_api/tools.rs:203-374; bins/polyclaved/src/hub_api/http.rs:2016-2246",
+   "summary": "启动、心跳、路由、工具与存储仍相连，测试存在。不能断言无使用者。",
+   "action": "先关闭默认激活，共同门控入站与出站，保留迁移、历史、授权、容量及撤销测试。",
+   "invariant": null,
+   "batch9_seam": true,
+   "host_check": null,
+   "cut_loc": "约 900–1220 行涉及面，冻结不等于删除",
+   "cut_reachability": "启动、心跳、路由、工具与存储仍相连，测试存在。不能断言无使用者。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C84",
+   "title": "简化 Mesh 策略持有方式",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F24",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F24",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1205; bins/polyclaved/src/hub_api.rs:1525-1532",
+   "summary": "可变替换仅见测试 setter。",
+   "action": "初始化注入，保留测试可替换能力，不能移除策略。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 5 行",
+   "cut_reachability": "可变替换仅见测试 setter。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C85",
+   "title": "共享私有端点验证",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-mesh/src/lib.rs:19-57; crates/polyclave-hub/src/notify.rs:58-80",
+   "summary": "实现相似但调用上下文不同，通知还有最终地址问题。",
+   "action": "先建立等价拒绝用例，再提取公共部分，接 S3-C05。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 20 行",
+   "cut_reachability": "实现相似但调用上下文不同，通知还有最终地址问题。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C86",
+   "title": "替换手写 HTTP 解析",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F22",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F22",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_http.rs:230-695",
+   "summary": "生产仍使用，涉及取消、限长、分块和超时。",
+   "action": "先证明替代客户端保留回环限制、取消、无代理与限长，逐项等价后迁移。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 415–465 行涉及面",
+   "cut_reachability": "生产仍使用，涉及取消、限长、分块和超时。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C87",
+   "title": "旧版等待回退",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F24",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F24",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:734-746; bins/polyclaved/src/lead_mcp_tools.rs:937-1043",
+   "summary": "同版本通常走长轮询，但版本混用及 404 回退都有测试意义。",
+   "action": "明确最低服务版本后再退役，保留取消和缺失 ID 覆盖。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 107 行",
+   "cut_reachability": "同版本通常走长轮询，但版本混用及 404 回退都有测试意义。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C88",
+   "title": "退役旧等待脚本",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F23",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F23",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F20",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F20",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F24 + F25",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F24",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F25",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "scripts/lead/wait.sh:1-9",
+   "summary": "硬编码目录与端口，令牌经参数传递，超时仍成功退出。",
+   "action": "迁移手工使用者到 wait_runs，验证超时可识别且参数无凭据。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "9 行",
+   "cut_reachability": "硬编码目录与端口，令牌经参数传递，超时仍成功退出。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C89",
+   "title": "整理手工门禁脚本",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F23",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F23",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F24 + F32",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F24",
+       "orig_severity": "P2"
+      },
+      {
+       "finding_id": "F32",
+       "orig_severity": "P2"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "scripts/lead/gate.sh:1-23",
+   "summary": "串联命令可能掩盖失败，临时产物需手工管理，禁用密钥链。",
+   "action": "先核实人工流程替代，必须保留完整主机检查和失败退出码。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "23 行",
+   "cut_reachability": "串联命令可能掩盖失败，临时产物需手工管理，禁用密钥链。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C90",
+   "title": "统一地址参数",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F21",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F21",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp.rs:138-163; bins/polyclaved/src/lead_mcp.rs:191-220",
+   "summary": "两种配置最后都解析为回环端口，旧调用者仍可能依赖 URL。",
+   "action": "先统计兼容需求并提供弃用提示，保留回环限制。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 30 行",
+   "cut_reachability": "两种配置最后都解析为回环端口，旧调用者仍可能依赖 URL。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C91",
+   "title": "收拢重复策略校验",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F24",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F24",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F23",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F23",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:19-27; bins/polyclaved/src/lead_mcp_tools.rs:1175-1192; bins/polyclaved/src/hub_api/http.rs:630-670",
+   "summary": "工具与守护进程重复枚举和字段检查。",
+   "action": "共享类型与测试，守护进程仍负责最终拒绝。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 15–30 行",
+   "cut_reachability": "工具与守护进程重复枚举和字段检查。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C92",
+   "title": "合并安装发证流程",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F39",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F39",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp.rs:62-105; bins/polyclaved/src/setup.rs:266-280",
+   "summary": "输出配置与直接安装是两种可达模式。",
+   "action": "共用发证与补偿，保留已有输出契约。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 15 行",
+   "cut_reachability": "输出配置与直接安装是两种可达模式。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C93",
+   "title": "通用阻塞包装与错误转换",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F40",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F40",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:673-684; bins/polyclaved/src/routes.rs:186-196; bins/polyclaved/src/hub_api/http.rs:1185-1212; bins/polyclaved/src/hub_api/http.rs:1398-1420",
+   "summary": "包装和映射相似，错误类型与公开信息有差异。",
+   "action": "共享调度层，按入口保留安全错误映射。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 30 行",
+   "cut_reachability": "包装和映射相似，错误类型与公开信息有差异。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C94",
+   "title": "复用仓库名校验",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F40",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F40",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:538-550; crates/polyclave-hub/src/evolution.rs:344-360",
+   "summary": "同类 slug 规则跨模块维护。",
+   "action": "同一组合法与非法输入通过后再共享。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 12 行",
+   "cut_reachability": "同类 slug 规则跨模块维护。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C95",
+   "title": "测试字段带来生产运行负担",
+   "final_severity": "Cut",
+   "status": "refuted",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F41",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F41",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:129-143; bins/polyclaved/src/hub_api.rs:1345-1348; bins/polyclaved/src/hub_api.rs:1528-1532; bins/polyclaved/src/lead_http.rs:72-88",
+   "summary": "所举 claim_fault、api_provider、测试 setter 和读取钩子已有条件编译，驳回其计入生产布局的说法。",
+   "action": "仅整理源码位置，另查生产签名中的测试参数，保留测试注入。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "当前 0 行",
+   "cut_reachability": "所举 claim_fault、api_provider、测试 setter 和读取钩子已有条件编译，驳回其计入生产布局的说法。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C96",
+   "title": "限制开发输出开关",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F42",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F42",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/main.rs:203-209; bins/polyclaved/src/daemon.rs:152",
+   "summary": "按需启动显式移除开关，手动启用仍能输出凭据。",
+   "action": "服务场景禁止敏感输出，回归只显示路径。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 5 行",
+   "cut_reachability": "按需启动显式移除开关，手动启用仍能输出凭据。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C97",
+   "title": "专属设置与平台提示",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F42",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F42",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:239-253; bins/polyclaved/src/service.rs:4-8",
+   "summary": "设置端点可读写，非 macOS 提示仍有用途。",
+   "action": "核对界面与支持矩阵，仅合并重复提示。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "当前 0 行",
+   "cut_reachability": "设置端点可读写，非 macOS 提示仍有用途。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C98",
+   "title": "精简本地 SCM 占位实现",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F79",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F79",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1104-1161; bins/polyclaved/src/hub_api.rs:1614",
+   "summary": "本地模式仍需要依赖对象，各方法统一拒绝远端操作。",
+   "action": "改成显式本地能力前保留拒绝行为，验证不产生网络调用。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 58 行",
+   "cut_reachability": "本地模式仍需要依赖对象，各方法统一拒绝远端操作。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C99",
+   "title": "审查桥接与 UI 路径兜底",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:173-232; bins/polyclaved/src/routes.rs:95-118",
+   "summary": "AGY 事件转换与开发目录回退均有可达路径。",
+   "action": "分开验证与通用适配器等价性及发行路径，暂不整删。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 84 行涉及面",
+   "cut_reachability": "AGY 事件转换与开发目录回退均有可达路径。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C100",
+   "title": "合并恢复错误分支",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F80",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F80",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:2375-2397",
+   "summary": "两个分支都升级并通知，但消息所有权不同，并非字节完全相同。",
+   "action": "复用处理函数，分别测试两种错误都保留详情。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 10 行",
+   "cut_reachability": "两个分支都升级并通知，但消息所有权不同，并非字节完全相同。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C101",
+   "title": "作业分支仓库路径可选性",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F81",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F81",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:2287-2304; bins/polyclaved/src/hub_api.rs:2487; bins/polyclaved/src/hub_api.rs:3209-3214",
+   "summary": "作业分支生产构造会填路径，单 Run 允许空。条件内包含关键归属校验。",
+   "action": "将路径改为该类型必填，仅消除可选分支，保留校验。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 2 行",
+   "cut_reachability": "作业分支生产构造会填路径，单 Run 允许空。条件内包含关键归属校验。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C102",
+   "title": "合并门禁重复守卫",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F82",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F82",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:1830-1845; bins/polyclaved/src/hub_api.rs:2492; bins/polyclaved/src/hub_api.rs:3249-3251; crates/polyclave-hub/src/pr_gate.rs:5440-5451",
+   "summary": "该批准点已提前分出本地路径，其他调用仍需要本地依赖。",
+   "action": "仅收窄局部参数，保留底层对不支持发布的拒绝。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 5 行",
+   "cut_reachability": "该批准点已提前分出本地路径，其他调用仍需要本地依赖。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C103",
+   "title": "厂商名称返回类型冗余",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F82",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F82",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:769-790",
+   "summary": "四个分支全返回 Some，当前末尾错误不可达。",
+   "action": "使用穷尽匹配，保留执行文件找不到时的失败。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 4 行",
+   "cut_reachability": "四个分支全返回 Some，当前末尾错误不可达。",
+   "related_slice1": null
+  },
+  {
+   "id": "S4-C104",
+   "title": "暂停功能的守护进程接线",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api/http.rs:1214-1350; bins/polyclaved/src/hub_api/http.rs:1857-2014; bins/polyclaved/src/hub_api.rs:1583-1613",
+   "summary": "Council 和演进仍有端点及调度，涉及历史访问。",
+   "action": "与 S3-C48、S3-C49 一起评估，保留只读和共享脱敏能力。",
+   "invariant": null,
+   "batch9_seam": false,
+   "host_check": null,
+   "cut_loc": "约 320 行涉及面，不跨片相加",
+   "cut_reachability": "Council 和演进仍有端点及调度，涉及历史访问。",
+   "related_slice1": null
+  }
+ ],
+ "anchor_accuracy": {
+  "minimax": {
+   "exact": 104,
+   "range_mismatch": 12
+  },
+  "minimax_rows": [
+   {
+    "finding_id": "F1",
+    "path": "bins/polyclaved/src/main.rs",
+    "cited": "301-329",
+    "grade": "exact",
+    "corrected": "301-329"
+   },
+   {
+    "finding_id": "F2",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "1664-1692",
+    "grade": "exact",
+    "corrected": "1664-1692"
+   },
+   {
+    "finding_id": "F3",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "785-826",
+    "grade": "exact",
+    "corrected": "785-826"
+   },
+   {
+    "finding_id": "F4",
+    "path": "bins/polyclaved/src/setup.rs",
+    "cited": "249-256",
+    "grade": "range_mismatch",
+    "corrected": "266-271"
+   },
+   {
+    "finding_id": "F5",
+    "path": "bins/polyclaved/src/setup.rs",
+    "cited": "70-86",
+    "grade": "exact",
+    "corrected": "70-86"
+   },
+   {
+    "finding_id": "F6",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1234-1252",
+    "grade": "exact",
+    "corrected": "1234-1252"
+   },
+   {
+    "finding_id": "F7",
+    "path": "crates/polyclave-mesh/src/lib.rs",
+    "cited": "130-185",
+    "grade": "exact",
+    "corrected": "130-185"
+   },
+   {
+    "finding_id": "F8",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "2060-2080",
+    "grade": "exact",
+    "corrected": "2060-2080"
+   },
+   {
+    "finding_id": "F9",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "2016-2028",
+    "grade": "exact",
+    "corrected": "2016-2028"
+   },
+   {
+    "finding_id": "F10",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1533-1553",
+    "grade": "exact",
+    "corrected": "1533-1553"
+   },
+   {
+    "finding_id": "F11",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "2034-2054",
+    "grade": "exact",
+    "corrected": "2034-2054"
+   },
+   {
+    "finding_id": "F12",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "1185-1212",
+    "grade": "exact",
+    "corrected": "1185-1212"
+   },
+   {
+    "finding_id": "F13",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "1996-2013",
+    "grade": "exact",
+    "corrected": "1996-2013"
+   },
+   {
+    "finding_id": "F14",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "2003-2005",
+    "grade": "exact",
+    "corrected": "2003-2005"
+   },
+   {
+    "finding_id": "F15",
+    "path": "crates/polyclave-store/src/schema.sql",
+    "cited": "129",
+    "grade": "exact",
+    "corrected": "129"
+   },
+   {
+    "finding_id": "F16",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "4105-4110",
+    "grade": "exact",
+    "corrected": "4105-4110"
+   },
+   {
+    "finding_id": "F17",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "810-816",
+    "grade": "exact",
+    "corrected": "810-816"
+   },
+   {
+    "finding_id": "F18",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "29-327",
+    "grade": "exact",
+    "corrected": "29-327"
+   },
+   {
+    "finding_id": "F19",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1234-1252",
+    "grade": "exact",
+    "corrected": "1234-1252"
+   },
+   {
+    "finding_id": "F20",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "346-376",
+    "grade": "exact",
+    "corrected": "346-376"
+   },
+   {
+    "finding_id": "F21",
+    "path": "bins/polyclaved/src/routes.rs",
+    "cited": "401-411",
+    "grade": "exact",
+    "corrected": "401-411"
+   },
+   {
+    "finding_id": "F22",
+    "path": "bins/polyclaved/src/routes.rs",
+    "cited": "472-495",
+    "grade": "exact",
+    "corrected": "472-495"
+   },
+   {
+    "finding_id": "F23",
+    "path": "bins/polyclaved/src/daemon.rs",
+    "cited": "117-139",
+    "grade": "exact",
+    "corrected": "117-139"
+   },
+   {
+    "finding_id": "F25",
+    "path": "scripts/lead/wait.sh",
+    "cited": "4-6",
+    "grade": "exact",
+    "corrected": "4-6"
+   },
+   {
+    "finding_id": "F26",
+    "path": "crates/polyclave-store/src/stage2.rs",
+    "cited": "1449-1510",
+    "grade": "exact",
+    "corrected": "1449-1510"
+   },
+   {
+    "finding_id": "F27",
+    "path": "bins/polyclaved/src/lead_http.rs",
+    "cited": "366-369",
+    "grade": "range_mismatch",
+    "corrected": "364-366"
+   },
+   {
+    "finding_id": "F28",
+    "path": "bins/polyclaved/src/service.rs",
+    "cited": "74-101",
+    "grade": "exact",
+    "corrected": "74-101"
+   },
+   {
+    "finding_id": "F29",
+    "path": "packaging/homebrew/polyclave.rb",
+    "cited": "5-8",
+    "grade": "exact",
+    "corrected": "5-8"
+   },
+   {
+    "finding_id": "F30",
+    "path": "scripts/privacy-scan.sh",
+    "cited": "13-29",
+    "grade": "exact",
+    "corrected": "13-29"
+   },
+   {
+    "finding_id": "F31",
+    "path": ".github/workflows/check.yml",
+    "cited": "23-66",
+    "grade": "exact",
+    "corrected": "23-66"
+   },
+   {
+    "finding_id": "F32",
+    "path": "scripts/lead/gate.sh",
+    "cited": "11-24",
+    "grade": "range_mismatch",
+    "corrected": "11-23"
+   },
+   {
+    "finding_id": "F33",
+    "path": "docs/superpowers/audits/batch8-9/fact-pack.md",
+    "cited": "55-114",
+    "grade": "exact",
+    "corrected": "55-114"
+   },
+   {
+    "finding_id": "F34",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3441-3450",
+    "grade": "exact",
+    "corrected": "3441-3450"
+   },
+   {
+    "finding_id": "F35",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "67-4147",
+    "grade": "exact",
+    "corrected": "67-4147"
+   },
+   {
+    "finding_id": "F36",
+    "path": "crates/polyclave-mesh/src/lib.rs",
+    "cited": "91-122",
+    "grade": "exact",
+    "corrected": "91-122"
+   },
+   {
+    "finding_id": "F37",
+    "path": "bins/polyclaved/src/daemon.rs",
+    "cited": "243-256",
+    "grade": "range_mismatch",
+    "corrected": "230-239"
+   },
+   {
+    "finding_id": "F39",
+    "path": "bins/polyclaved/src/lead_mcp.rs",
+    "cited": "63-105",
+    "grade": "exact",
+    "corrected": "63-105"
+   },
+   {
+    "finding_id": "F40",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "673-684",
+    "grade": "exact",
+    "corrected": "673-684"
+   },
+   {
+    "finding_id": "F41",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "129-140",
+    "grade": "exact",
+    "corrected": "129-140"
+   },
+   {
+    "finding_id": "F42",
+    "path": "bins/polyclaved/src/main.rs",
+    "cited": "203-209",
+    "grade": "exact",
+    "corrected": "203-209"
+   },
+   {
+    "finding_id": "F43",
+    "path": "crates/polyclave-hub/src/pr_gate.rs",
+    "cited": "2919-2936",
+    "grade": "exact",
+    "corrected": "2919-2936"
+   },
+   {
+    "finding_id": "F44",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2035-2079",
+    "grade": "exact",
+    "corrected": "2035-2079"
+   },
+   {
+    "finding_id": "F45",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "886-934",
+    "grade": "exact",
+    "corrected": "886-934"
+   },
+   {
+    "finding_id": "F46",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "332-339",
+    "grade": "exact",
+    "corrected": "332-339"
+   },
+   {
+    "finding_id": "F46",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "536-545",
+    "grade": "exact",
+    "corrected": "536-545"
+   },
+   {
+    "finding_id": "F47",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "449-481",
+    "grade": "exact",
+    "corrected": "449-481"
+   },
+   {
+    "finding_id": "F48",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3491-3618",
+    "grade": "exact",
+    "corrected": "3491-3618"
+   },
+   {
+    "finding_id": "F49",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "432-535",
+    "grade": "exact",
+    "corrected": "432-535"
+   },
+   {
+    "finding_id": "F49",
+    "path": "bins/polyclaved/src/hub_api/http.rs",
+    "cited": "630",
+    "grade": "exact",
+    "corrected": "630"
+   },
+   {
+    "finding_id": "F50",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3793",
+    "grade": "range_mismatch",
+    "corrected": "3789"
+   },
+   {
+    "finding_id": "F50",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3857",
+    "grade": "exact",
+    "corrected": "3857"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "968-982",
+    "grade": "exact",
+    "corrected": "968-982"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1871",
+    "grade": "exact",
+    "corrected": "1871"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1885",
+    "grade": "exact",
+    "corrected": "1885"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1902",
+    "grade": "exact",
+    "corrected": "1902"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1958-1968",
+    "grade": "exact",
+    "corrected": "1958-1968"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2072",
+    "grade": "exact",
+    "corrected": "2072"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2162",
+    "grade": "exact",
+    "corrected": "2162"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2176",
+    "grade": "exact",
+    "corrected": "2176"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2373",
+    "grade": "exact",
+    "corrected": "2373"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2458",
+    "grade": "exact",
+    "corrected": "2458"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2468",
+    "grade": "exact",
+    "corrected": "2468"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2476",
+    "grade": "exact",
+    "corrected": "2476"
+   },
+   {
+    "finding_id": "F51",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2702",
+    "grade": "exact",
+    "corrected": "2702"
+   },
+   {
+    "finding_id": "F52",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2397",
+    "grade": "exact",
+    "corrected": "2397"
+   },
+   {
+    "finding_id": "F53",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2256-2266",
+    "grade": "exact",
+    "corrected": "2256-2266"
+   },
+   {
+    "finding_id": "F53",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3157-3194",
+    "grade": "exact",
+    "corrected": "3157-3194"
+   },
+   {
+    "finding_id": "F54",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1861-2106",
+    "grade": "exact",
+    "corrected": "1861-2106"
+   },
+   {
+    "finding_id": "F55",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2187-2189",
+    "grade": "exact",
+    "corrected": "2187-2189"
+   },
+   {
+    "finding_id": "F56",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1826",
+    "grade": "exact",
+    "corrected": "1826"
+   },
+   {
+    "finding_id": "F57",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1740-1780",
+    "grade": "exact",
+    "corrected": "1740-1780"
+   },
+   {
+    "finding_id": "F58",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2245-2249",
+    "grade": "exact",
+    "corrected": "2245-2249"
+   },
+   {
+    "finding_id": "F59",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1455-1475",
+    "grade": "exact",
+    "corrected": "1455-1475"
+   },
+   {
+    "finding_id": "F60",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1331-1334",
+    "grade": "exact",
+    "corrected": "1331-1334"
+   },
+   {
+    "finding_id": "F61",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1443-1446",
+    "grade": "exact",
+    "corrected": "1443-1446"
+   },
+   {
+    "finding_id": "F61",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1477-1481",
+    "grade": "exact",
+    "corrected": "1477-1481"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "455",
+    "grade": "range_mismatch",
+    "corrected": "464"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "461",
+    "grade": "range_mismatch",
+    "corrected": "453"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "467",
+    "grade": "range_mismatch",
+    "corrected": "483"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "537",
+    "grade": "range_mismatch",
+    "corrected": "540-543"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "544-547",
+    "grade": "range_mismatch",
+    "corrected": "551-557"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "715",
+    "grade": "exact",
+    "corrected": "715"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1012-1016",
+    "grade": "exact",
+    "corrected": "1012-1016"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1055-1059",
+    "grade": "exact",
+    "corrected": "1055-1059"
+   },
+   {
+    "finding_id": "F62",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1078-1082",
+    "grade": "exact",
+    "corrected": "1078-1082"
+   },
+   {
+    "finding_id": "F63",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "886-934",
+    "grade": "exact",
+    "corrected": "886-934"
+   },
+   {
+    "finding_id": "F64",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1217-1232",
+    "grade": "exact",
+    "corrected": "1217-1232"
+   },
+   {
+    "finding_id": "F65",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "4130-4147",
+    "grade": "exact",
+    "corrected": "4130-4147"
+   },
+   {
+    "finding_id": "F66",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1872-1874",
+    "grade": "exact",
+    "corrected": "1872-1874"
+   },
+   {
+    "finding_id": "F67",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2363-2373",
+    "grade": "exact",
+    "corrected": "2363-2373"
+   },
+   {
+    "finding_id": "F68",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3996-4052",
+    "grade": "exact",
+    "corrected": "3996-4052"
+   },
+   {
+    "finding_id": "F69",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3219-3223",
+    "grade": "exact",
+    "corrected": "3219-3223"
+   },
+   {
+    "finding_id": "F70",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "855-871",
+    "grade": "exact",
+    "corrected": "855-871"
+   },
+   {
+    "finding_id": "F71",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3838-3848",
+    "grade": "exact",
+    "corrected": "3838-3848"
+   },
+   {
+    "finding_id": "F72",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3917-3930",
+    "grade": "exact",
+    "corrected": "3917-3930"
+   },
+   {
+    "finding_id": "F73",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "246",
+    "grade": "exact",
+    "corrected": "246"
+   },
+   {
+    "finding_id": "F73",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "516-524",
+    "grade": "exact",
+    "corrected": "516-524"
+   },
+   {
+    "finding_id": "F74",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3245-3247",
+    "grade": "exact",
+    "corrected": "3245-3247"
+   },
+   {
+    "finding_id": "F74",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "3267",
+    "grade": "exact",
+    "corrected": "3267"
+   },
+   {
+    "finding_id": "F75",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "156-171",
+    "grade": "exact",
+    "corrected": "156-171"
+   },
+   {
+    "finding_id": "F75",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "199-222",
+    "grade": "exact",
+    "corrected": "199-222"
+   },
+   {
+    "finding_id": "F75",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "544",
+    "grade": "exact",
+    "corrected": "544"
+   },
+   {
+    "finding_id": "F75",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "1369-1380",
+    "grade": "exact",
+    "corrected": "1369-1380"
+   },
+   {
+    "finding_id": "F76",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "815-846",
+    "grade": "exact",
+    "corrected": "815-846"
+   },
+   {
+    "finding_id": "F77",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "38",
+    "grade": "exact",
+    "corrected": "38"
+   },
+   {
+    "finding_id": "F77",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "1191",
+    "grade": "exact",
+    "corrected": "1191"
+   },
+   {
+    "finding_id": "F77",
+    "path": "bins/polyclaved/src/lead_mcp_tools.rs",
+    "cited": "1256",
+    "grade": "exact",
+    "corrected": "1256"
+   },
+   {
+    "finding_id": "F78",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "361-364",
+    "grade": "exact",
+    "corrected": "361-364"
+   },
+   {
+    "finding_id": "F79",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1104-1161",
+    "grade": "exact",
+    "corrected": "1104-1161"
+   },
+   {
+    "finding_id": "F80",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2377-2396",
+    "grade": "range_mismatch",
+    "corrected": "2375-2396"
+   },
+   {
+    "finding_id": "F81",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "2287",
+    "grade": "exact",
+    "corrected": "2287"
+   },
+   {
+    "finding_id": "F82",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "778",
+    "grade": "range_mismatch",
+    "corrected": "779"
+   },
+   {
+    "finding_id": "F82",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1830-1839",
+    "grade": "exact",
+    "corrected": "1830-1839"
+   },
+   {
+    "finding_id": "F82",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "1845",
+    "grade": "exact",
+    "corrected": "1845"
+   },
+   {
+    "finding_id": "F83",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "4079-4104",
+    "grade": "exact",
+    "corrected": "4079-4104"
+   },
+   {
+    "finding_id": "F83",
+    "path": "bins/polyclaved/src/hub_api.rs",
+    "cited": "728-755",
+    "grade": "exact",
+    "corrected": "728-755"
+   }
+  ],
+  "method": "只计 M4 索引数字位置。范围算一次，命中所引操作或符号记 exact，错行或范围不完整单列。F62 以相邻实际错误处理位置校准。",
+  "non_numeric": [
+   "F24",
+   "F38"
+  ]
+ },
+ "batch9_seams": [
+  "统一设备身份与操作能力校验，工具和 HTTP 共用票据状态迁移。C01、C02、C06–14。",
+  "分开管理常驻会话、一次性审查和进程监督，议程 #22 不复用盲审的身份或历史。C04、C27、C35–36，接 S2-C39、S3-C27。",
+  "把任务准入、关机排空、门禁互斥与中断恢复作为独立生命周期处理。C21、C31–34。",
+  "将 Mesh 的启动与存储迁移解耦，冻结期间不改变本地设备配对和撤销。C05、C15–18、C83。"
+ ],
+ "host_checks": [
+  {
+   "id": "S4-C19",
+   "owner": "5b · Windows",
+   "baseline_command": "cargo test --offline --locked -p polyclaved concurrent_mcp_leads_share_one_daemon",
+   "remaining": "Windows 新状态目录并发启动多个 Lead，核对共享单个 PID、退出与重启，无共享冲突。"
+  },
+  {
+   "id": "S4-C29",
+   "owner": "Daemon · 清理",
+   "baseline_command": "cargo test --offline --locked -p polyclaved deletes_one_project_without_touching_the_other_or_repository",
+   "remaining": "在临时双项目夹具核对含空格的实际目录、只读对象和链接，保留相邻项目及原仓库。"
+  },
+  {
+   "id": "S4-C30",
+   "owner": "5a · 存储",
+   "baseline_command": "cargo test --offline --locked -p polyclave-store deletes_a_registered_project_and_keeps_the_other",
+   "remaining": "Windows 用等价路径注册、改设置、读取并清理临时项目，核对只命中同一身份。"
+  },
+  {
+   "id": "S4-C38",
+   "owner": "CLI · 发行",
+   "baseline_command": "cargo test --offline --locked -p polyclaved packaged_setup_clean_home_dispatches_over_stdio",
+   "remaining": "Windows 从正式归档解压并用干净 HOME 完成 setup 和离线启动，macOS 对照公式核实目录。"
+  }
+ ],
+ "not_reviewed": [
+  "Windows、真实厂商、UI 与历史安装数据未实测。",
+  "未做真实 GitHub、手机配对、Tailscale、双机 Mesh 或实际服务升级。"
+ ],
+ "coverage": {
+  "read-no-findings": [],
+  "not-read": [
+   "未通读切片外源码和测试，仅核对相关调用点。各模型范围见各自 Not Checked。"
+  ],
+  "sandbox-limited": [
+   "普通沙箱内回环与嵌套 Seatbelt 测试受限，已在同一临时导出上重跑通过。"
+  ],
+  "interpretation": "未列出不等于审过无发现。真机延期单列。"
+ },
+ "verdicts": {
+  "codex": "REQUEST CHANGES",
+  "claude": "REQUEST CHANGES",
+  "minimax": "REQUEST CHANGES",
+  "dsh": "REQUEST CHANGES",
+  "agy": "REQUEST CHANGES"
+ },
+ "agreement_rule": "Distinct reporting models per mechanism. Preserve multiple source IDs from one report but count that model once. Agreement does not imply equal severity or verification.",
+ "source_map": {
+  "codex": {
+   "F01": [
+    "S4-C01"
+   ],
+   "F02": [
+    "S4-C02"
+   ],
+   "F03": [
+    "S4-C06",
+    "S4-C07",
+    "S4-C08"
+   ],
+   "F04": [
+    "S4-C03"
+   ],
+   "F05": [
+    "S4-C19"
+   ],
+   "F06": [
+    "S4-C20"
+   ],
+   "F07": [
+    "S4-C21"
+   ],
+   "F08": [
+    "S4-C23"
+   ],
+   "F09": [
+    "S4-C24"
+   ],
+   "F10": [
+    "S4-C26"
+   ],
+   "F11": [
+    "S4-C27"
+   ],
+   "F12": [
+    "S4-C28"
+   ],
+   "F13": [
+    "S4-C31"
+   ],
+   "F14": [
+    "S4-C32"
+   ],
+   "F15": [
+    "S4-C05"
+   ],
+   "F16": [
+    "S4-C15",
+    "S4-C16",
+    "S4-C17"
+   ],
+   "F17": [
+    "S4-C41"
+   ],
+   "F18": [
+    "S4-C35"
+   ],
+   "F19": [
+    "S4-C37"
+   ],
+   "F20": [
+    "S4-C38"
+   ],
+   "F21": [
+    "S4-C22",
+    "S4-C57"
+   ],
+   "F22": [
+    "S4-C83"
+   ],
+   "F23": [
+    "S4-C88",
+    "S4-C89"
+   ],
+   "F24": [
+    "S4-C87",
+    "S4-C91"
+   ],
+   "F25": [
+    "S4-C30"
+   ],
+   "F26": [
+    "S4-C59"
+   ],
+   "F27": [
+    "S4-C76"
+   ],
+   "F28": [
+    "S4-C09",
+    "S4-C10"
+   ],
+   "F29": [
+    "S4-C71"
+   ],
+   "F30": [
+    "S4-C72"
+   ]
+  },
+  "claude": {
+   "F1": [
+    "S4-C06",
+    "S4-C08"
+   ],
+   "F2": [
+    "S4-C19"
+   ],
+   "F3": [
+    "S4-C04"
+   ],
+   "F4": [
+    "S4-C18"
+   ],
+   "F5": [
+    "S4-C29"
+   ],
+   "F6": [
+    "S4-C24"
+   ],
+   "F7": [
+    "S4-C25"
+   ],
+   "F8": [
+    "S4-C07"
+   ],
+   "F9": [
+    "S4-C56",
+    "S4-C59",
+    "S4-C64"
+   ],
+   "F10": [
+    "S4-C58"
+   ],
+   "F11": [
+    "S4-C46"
+   ],
+   "F12": [
+    "S4-C47"
+   ],
+   "F13": [
+    "S4-C61"
+   ],
+   "F14": [
+    "S4-C73"
+   ],
+   "F15": [
+    "S4-C74"
+   ],
+   "F16": [
+    "S4-C62"
+   ],
+   "F17": [
+    "S4-C55"
+   ],
+   "F18": [
+    "S4-C83"
+   ],
+   "F19": [
+    "S4-C87"
+   ],
+   "F20": [
+    "S4-C88"
+   ],
+   "F21": [
+    "S4-C90"
+   ],
+   "F22": [
+    "S4-C86"
+   ],
+   "F23": [
+    "S4-C91"
+   ],
+   "F24": [
+    "S4-C84"
+   ],
+   "F25": [
+    "S4-C71"
+   ]
+  },
+  "minimax": {
+   "F1": [
+    "S4-C19"
+   ],
+   "F2": [
+    "S4-C06"
+   ],
+   "F3": [
+    "S4-C07"
+   ],
+   "F4": [
+    "S4-C24"
+   ],
+   "F5": [
+    "S4-C23"
+   ],
+   "F6": [
+    "S4-C05"
+   ],
+   "F7": [
+    "S4-C05",
+    "S4-C17"
+   ],
+   "F8": [
+    "S4-C16"
+   ],
+   "F9": [
+    "S4-C40"
+   ],
+   "F10": [
+    "S4-C41"
+   ],
+   "F11": [
+    "S4-C15",
+    "S4-C62"
+   ],
+   "F12": [
+    "S4-C56"
+   ],
+   "F13": [
+    "S4-C44"
+   ],
+   "F14": [
+    "S4-C44"
+   ],
+   "F15": [
+    "S4-C45"
+   ],
+   "F16": [
+    "S4-C47"
+   ],
+   "F17": [
+    "S4-C46"
+   ],
+   "F18": [
+    "S4-C48"
+   ],
+   "F19": [
+    "S4-C18"
+   ],
+   "F20": [
+    "S4-C28"
+   ],
+   "F21": [
+    "S4-C39"
+   ],
+   "F22": [
+    "S4-C01"
+   ],
+   "F23": [
+    "S4-C59"
+   ],
+   "F24": [
+    "S4-C88",
+    "S4-C89"
+   ],
+   "F25": [
+    "S4-C88"
+   ],
+   "F26": [
+    "S4-C30"
+   ],
+   "F27": [
+    "S4-C20"
+   ],
+   "F28": [
+    "S4-C25"
+   ],
+   "F29": [
+    "S4-C38"
+   ],
+   "F30": [
+    "S4-C73"
+   ],
+   "F31": [
+    "S4-C74"
+   ],
+   "F32": [
+    "S4-C89"
+   ],
+   "F33": [
+    "S4-C75"
+   ],
+   "F34": [
+    "S4-C58"
+   ],
+   "F35": [
+    "S4-C76"
+   ],
+   "F36": [
+    "S4-C05",
+    "S4-C43"
+   ],
+   "F37": [
+    "S4-C60"
+   ],
+   "F38": [
+    "S4-C83"
+   ],
+   "F39": [
+    "S4-C24",
+    "S4-C92"
+   ],
+   "F40": [
+    "S4-C93",
+    "S4-C94"
+   ],
+   "F41": [
+    "S4-C95"
+   ],
+   "F42": [
+    "S4-C96",
+    "S4-C97"
+   ],
+   "F43": [
+    "S4-C11"
+   ],
+   "F44": [
+    "S4-C33"
+   ],
+   "F45": [
+    "S4-C35"
+   ],
+   "F46": [
+    "S4-C35"
+   ],
+   "F47": [
+    "S4-C04"
+   ],
+   "F48": [
+    "S4-C36"
+   ],
+   "F49": [
+    "S4-C08"
+   ],
+   "F50": [
+    "S4-C54"
+   ],
+   "F51": [
+    "S4-C62"
+   ],
+   "F52": [
+    "S4-C64"
+   ],
+   "F53": [
+    "S4-C65"
+   ],
+   "F54": [
+    "S4-C66"
+   ],
+   "F55": [
+    "S4-C34"
+   ],
+   "F56": [
+    "S4-C64"
+   ],
+   "F57": [
+    "S4-C64"
+   ],
+   "F58": [
+    "S4-C13"
+   ],
+   "F59": [
+    "S4-C67"
+   ],
+   "F60": [
+    "S4-C63"
+   ],
+   "F61": [
+    "S4-C63"
+   ],
+   "F62": [
+    "S4-C53"
+   ],
+   "F63": [
+    "S4-C80"
+   ],
+   "F64": [
+    "S4-C68"
+   ],
+   "F65": [
+    "S4-C69"
+   ],
+   "F66": [
+    "S4-C82"
+   ],
+   "F67": [
+    "S4-C34"
+   ],
+   "F68": [
+    "S4-C50"
+   ],
+   "F69": [
+    "S4-C78"
+   ],
+   "F70": [
+    "S4-C51"
+   ],
+   "F71": [
+    "S4-C55"
+   ],
+   "F72": [
+    "S4-C70"
+   ],
+   "F73": [
+    "S4-C77"
+   ],
+   "F74": [
+    "S4-C49"
+   ],
+   "F75": [
+    "S4-C48"
+   ],
+   "F76": [
+    "S4-C57"
+   ],
+   "F77": [
+    "S4-C08"
+   ],
+   "F78": [
+    "S4-C79"
+   ],
+   "F79": [
+    "S4-C98"
+   ],
+   "F80": [
+    "S4-C100"
+   ],
+   "F81": [
+    "S4-C101"
+   ],
+   "F82": [
+    "S4-C102",
+    "S4-C103"
+   ],
+   "F83": [
+    "S4-C52"
+   ]
+  },
+  "dsh": {
+   "F1": [
+    "S4-C19",
+    "S4-C20"
+   ],
+   "F2": [
+    "S4-C12"
+   ],
+   "F3": [
+    "S4-C06",
+    "S4-C07"
+   ],
+   "F4": [
+    "S4-C25"
+   ],
+   "F5": [
+    "S4-C24"
+   ],
+   "F6": [
+    "S4-C22"
+   ],
+   "F7": [
+    "S4-C05",
+    "S4-C17",
+    "S4-C40"
+   ],
+   "F8": [
+    "S4-C20",
+    "S4-C59"
+   ],
+   "F9": [
+    "S4-C75"
+   ],
+   "F10": [
+    "S4-C73"
+   ],
+   "F11": [
+    "S4-C83"
+   ],
+   "F12": [
+    "S4-C61",
+    "S4-C86",
+    "S4-C98",
+    "S4-C99"
+   ],
+   "F13": [
+    "S4-C47"
+   ],
+   "F14": [
+    "S4-C54",
+    "S4-C81"
+   ],
+   "F15": [
+    "S4-C88",
+    "S4-C89"
+   ],
+   "F16": [
+    "S4-C74"
+   ],
+   "F17": [
+    "S4-C42"
+   ]
+  },
+  "agy": {
+   "F1": [
+    "S4-C01",
+    "S4-C06",
+    "S4-C07",
+    "S4-C08"
+   ],
+   "F2": [
+    "S4-C09"
+   ],
+   "F3": [
+    "S4-C11"
+   ],
+   "F4": [
+    "S4-C05",
+    "S4-C15",
+    "S4-C17",
+    "S4-C40"
+   ],
+   "F5": [
+    "S4-C04",
+    "S4-C46",
+    "S4-C47"
+   ],
+   "F6": [
+    "S4-C19"
+   ],
+   "F7": [
+    "S4-C21"
+   ],
+   "F8": [
+    "S4-C35",
+    "S4-C50",
+    "S4-C53"
+   ],
+   "F9": [
+    "S4-C32",
+    "S4-C34"
+   ],
+   "F10": [
+    "S4-C18",
+    "S4-C23",
+    "S4-C24",
+    "S4-C25"
+   ],
+   "F11": [
+    "S4-C28",
+    "S4-C29"
+   ],
+   "F12": [
+    "S4-C13",
+    "S4-C14"
+   ],
+   "F13": [
+    "S4-C73",
+    "S4-C74"
+   ],
+   "F14": [
+    "S4-C62"
+   ],
+   "F15": [
+    "S4-C76"
+   ],
+   "F16": [
+    "S4-C83"
+   ],
+   "F17": [
+    "S4-C85",
+    "S4-C86",
+    "S4-C87"
+   ],
+   "F18": [
+    "S4-C88",
+    "S4-C89",
+    "S4-C92",
+    "S4-C104"
+   ]
+  }
+ },
+ "counts": {
+  "severity_excluding_refuted": {
+   "P0": 5,
+   "P1": 33,
+   "P2": 44,
+   "Cut": 21
+  },
+  "status": {
+   "confirmed": 65,
+   "partial": 34,
+   "pending-host-verification": 4,
+   "refuted": 1
+  }
+ },
+ "related_checks": {
+  "S1-C19": {
+   "anchor": "bins/polyclaved/src/lead_mcp_tools.rs:594-634",
+   "evidence": "test-evidenced",
+   "summary": "真实 mcp-lead 连接临时回环 HTTP 替身，首次依据消息成功、建票返回 503。同参重试产生不同 request_id，第二次引用消息 3 而非 1。未验证真实数据库重复建票。",
+   "action": "使用贯穿两次写入的稳定意图 ID，或合并为原子建票操作，验证响应丢失后的重试。"
+  }
+ }
+}

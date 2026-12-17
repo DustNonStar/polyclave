@@ -1,0 +1,1817 @@
+{
+ "slice": "slice-7-benchmarks-ai",
+ "baseline": "b33f4cd",
+ "reports_present": [
+  "codex-gpt-6.2-sol.md",
+  "claude-opus-5.5.md",
+  "dsh-deepseek-4.1-flash.md",
+  "agy-gemini-4-neon.md",
+  "minimax-m4.md"
+ ],
+ "reports_missing": [],
+ "clusters": [
+  {
+   "id": "S7-C01",
+   "title": "结构化批准与正文裁决冲突",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "test-evidenced",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:197-212; crates/polyclave-hub/src/pr_gate.rs:38-46; bins/polyclaved/src/hub_api.rs:661-681; bins/polyclaved/src/hub_api.rs:913-934",
+   "summary": "校验覆盖文件和章节，却不比较正文裁决。隔离实验中，要求修改和缺少结论都保留了批准。",
+   "action": "使用唯一裁决来源，迁移期拒绝缺失、冲突和多重裁决。通过真实 Gate 加模拟评审器验证，保留文件覆盖和 SHA 绑定。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C02",
+   "title": "报告长度上限无法兑现",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/mcp.rs:807-811; crates/polyclave-adapters/src/mcp.rs:197-239; bins/polyclaved/src/main.rs:92-103",
+   "summary": "整个 HTTP 请求限 65536 字节，解码后的报告却允许 128 KiB，尚未进入存储就可能被拒绝。",
+   "action": "分别限制编码包和解码字段，路由测试覆盖转义字符、边界长度、超限无回执和导出一致性。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C03",
+   "title": "通知先于自动 Gate 落库",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/hub_api.rs:2571-2589; bins/polyclaved/src/hub_api.rs:2663-2709",
+   "summary": "已写通知而尚未启动 Gate 时中断，恢复查询会排除已通知的 Run。一天窗口另有避免历史回填的用途。",
+   "action": "持久化独立待办，以 Run、Attempt 和已验证 SHA 幂等消费。注入两次写入间的中断，保留历史排除与人工处理。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C04",
+   "title": "只读报告格式错误发现过晚",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/mcp.rs:218-239; crates/polyclave-core/src/classify.rs:109-116; crates/polyclave-hub/src/repo_tools.rs:249-279; crates/polyclave-core/src/runner.rs:1135-1156",
+   "summary": "只读结算接受无分支、无 SHA 的非空报告，读取详情才计算 valid_review。任务完成不能代替审查通过。",
+   "action": "首次提交即反馈缺项，限次原轮修正。保留通用只读任务与正式评审的不同要求。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C05",
+   "title": "Worker 缺少可复用的 UI 依赖",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F2",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/worktree.rs:247-258; crates/polyclave-core/src/worktree.rs:95-101; crates/polyclave-hub/src/pr_gate.rs:1095-1141; HANDOFF.md:1134; HANDOFF.md:1254",
+   "summary": "独立检出未复用 Gate 的依赖准备流程，8.2 两个 UI 工作均记录无法本地验证。",
+   "action": "以锁文件和平台标识准备隔离只读缓存，验证过期拒用、不可反写主检出，禁止任意仓库钩子。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C06",
+   "title": "完成与验证能力混同",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference + doc-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F4",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runner.rs:1135-1156; HANDOFF.md:1229; HANDOFF.md:1253-1255; crates/polyclave-adapters/src/mcp.rs:740-754",
+   "summary": "两个 Run 因无法执行检查自报未完成。提示区分未交付和冲突，却未编码环境受限。",
+   "action": "分别报告工作完成度、缺失检查和原因。检查空缺保持待验，不能直接授予 R1。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C07",
+   "title": "Lead 与 Hub 无运行中取消工具",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runs.rs:1249-1261; bins/polyclaved/src/lead_mcp_tools.rs:29-327; bins/polyclaved/src/hub_api/tools.rs:822-965; bins/polyclaved/src/routes.rs:407-417",
+   "summary": "工具清单没有取消，人工 HTTP 取消有独立路径。已有保护函数不等于代理获得权限。",
+   "action": "如开放，绑定当前 Attempt、作用域和操作者，验证与提交并发、重复请求及过期拒绝。保留人工停止。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C08",
+   "title": "Worker 缺少对等静默处理",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/cli_provider.rs:742-749; crates/polyclave-hub/src/cli_provider.rs:1000-1008; crates/polyclave-core/src/runner.rs:325-343",
+   "summary": "Hub 有活动检测，Worker 可显式取消，未找到同等静默判定。静默不一定代表卡死。",
+   "action": "先显示最后活动与可恢复状态，用长编译和真正挂起区分误停，再决定超时策略。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C09",
+   "title": "额度耗尽后交接依赖人工",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "HANDOFF.md:1302-1309; HANDOFF.md:1496; crates/polyclave-hub/src/cli_provider.rs:582-605",
+   "summary": "一次评审交接和一次 Lead 耗尽发生在不同角色，原生线程句柄不能替代可核验任务记录。",
+   "action": "由宿主生成只读交接，附最新提交、预算、待验项和恢复条件。换厂商或追加费用须有授权。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C10",
+   "title": "zsh 临时文件未随工作区重定向",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:974-990; crates/polyclave-adapters/src/codex.rs:91-105; HANDOFF.md:1458",
+   "summary": "配置了三个临时目录变量，未配置 TMPPREFIX。Claude 报告同一沙箱前后对照，交接另记一次 heredoc EPERM。未重跑真实厂商。",
+   "action": "将前缀指向 Attempt 私有临时目录，分别验证 here-doc 和 here-string，无须扩大可写范围。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C11",
+   "title": "TOML 数组表与新表冲突",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "test-evidenced",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/setup.rs:89-123",
+   "summary": "数组表分支停止跳过，随后再追加同名普通表。合成输入解析失败，未验证厂商是否接受原数组形状。",
+   "action": "写前解析并识别不支持形状，输出回读失败则保持原文件。覆盖注释、多行字符串和重复执行。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C12",
+   "title": "Lead 详情缺报告",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp_tools.rs:392-402; bins/polyclaved/src/routes.rs:335-345; crates/polyclave-hub/src/repo_tools.rs:249-279",
+   "summary": "Lead 使用普通 Run 路由，仅返回 Run、提交和证据。Hub 另有报告及截断标记。",
+   "action": "按已有权限共享脱敏报告读取，区分未提交、截断和无效。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C13",
+   "title": "同一 Attempt 续问能力未对齐",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runs.rs:851-868; bins/polyclaved/src/hub_api/tools.rs:822-965; bins/polyclaved/src/lead_mcp_tools.rs:29-327",
+   "summary": "WorkerChat 只在特定状态和历史条件下续用，未见 Lead 等价工具，不能推断所有 blocked 都能继续。",
+   "action": "仅对可安全恢复的回合展示入口，校验代际及写者状态，否则新建 Attempt。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C14",
+   "title": "咨询接口忽略问题",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F4",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runs.rs:1552-1559; crates/polyclave-adapters/src/mcp.rs:764-770",
+   "summary": "描述为只读顾问，实际只返回 Run、基线与 Attempt。",
+   "action": "先改为事实查询或隐藏，接入真实顾问需限制成本、递归和作用域。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C15",
+   "title": "处置备注被当作宿主验证记忆",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runs.rs:1342; crates/polyclave-store/src/memory.rs:82-95; crates/polyclave-store/src/memory.rs:127-139",
+   "summary": "调用者备注写入 verified/host 回执，文字来源和宿主观测没有分开。未证明文字能获得操作权限。",
+   "action": "保留结构化处置事实，备注单列来源和信任级别，验证检索不会自动提升为规则。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C16",
+   "title": "派发后才发现跨层约束",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "HANDOFF.md:1368; HANDOFF.md:1458",
+   "summary": "两次 D1 与三次 O1 阻塞中有权限、协议和测试约束，也有临时目录失败。不能将五次都算作预检可省。",
+   "action": "按固定基线检查允许路径、协议消费者、断言和必需能力。只提示矛盾，不自动改范围。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C17",
+   "title": "修复提交缺少独立复审",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2",
+       "orig_evidence": "doc-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "HANDOFF.md:1169; HANDOFF.md:1177; HANDOFF.md:1251; HANDOFF.md:1264; HANDOFF.md:1453",
+   "summary": "两组共四个提交没有第二次 Run，但合并评审人看过差异。8.4b 有带建议通过的反例，不能说每项都被要求修改。",
+   "action": "显示上次审查 SHA 和后续改动，预算内预留复审，超额先交人决定。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C18",
+   "title": "宿主检查结果分散",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference + doc-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:731-809; scripts/lead/gate.sh:12-21; crates/polyclave-store/src/test_results.rs:1-9",
+   "summary": "脚本与 Gate 分别定义检查，Run 的 host_run 来源有保留位，Gate 检查已有独立记录。",
+   "action": "共享检查清单和结果结构，按执行者、环境、目标 SHA 关联，保留跳过和缺证据。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C19",
+   "title": "Windows 路径和共享锁反复出错",
+   "final_severity": "P2",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F4",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/daemon.rs:114-124; bins/polyclaved/tests/cli_daemon_lifecycle.rs:151; bins/polyclaved/tests/cli_daemon_lifecycle.rs:184; crates/polyclave-store/src/stage2.rs:1451; HANDOFF.md:1384; HANDOFF.md:1429; HANDOFF.md:1492; docs/superpowers/audits/batch8-9/fact-pack.md:9",
+   "summary": "记录包含路径前缀及共享冲突两类。错误包装和测试断言是症状位置，历史修复未证明当前间歇失败同因。",
+   "action": "在 Windows 独立目录循环运行并发启动测试 20 次，记录失败调用和文件归属，另跑 Store 路径测试覆盖扩展前缀。",
+   "host_check": {
+    "owner": "7 · Windows 守护进程与 Store",
+    "baseline_command": "cargo test --offline --locked -p polyclaved concurrent_mcp_leads_share_one_daemon",
+    "remaining": "在 Windows 独立目录循环运行并发启动测试 20 次，记录失败调用和文件归属，另跑 Store 路径测试覆盖扩展前缀。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C20",
+   "title": "摘要字段没有形成压缩恢复链",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference + doc-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-store/src/schema.sql:20; crates/polyclave-store/src/hub.rs:110; crates/polyclave-store/src/hub.rs:323-338; crates/polyclave-proto/src/dto.rs:294; bins/polyclaved/src/routes.rs:477",
+   "summary": "创建时摘要为空，重建清除同步状态并读取全部非排队消息，普通增量仍有确认记录。",
+   "action": "按会话保存摘要、截止消息和未处理输入，崩溃后校验无丢失、重复执行或跨项目串联。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C21",
+   "title": "常驻管理会话与盲审独立性",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F10",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "docs/superpowers/plans/2026-12-08-pre-batch9-audit-agenda.md:70; crates/polyclave-core/src/runner.rs:1135-1156",
+   "summary": "复用同一线程可能带入其他模型意见或上一轮结论，尚属设计风险。",
+   "action": "仅复用经授权的公共事实，盲审按席位和任务隔离，写入型 Worker 继续按 Attempt 独立。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C22",
+   "title": "Batch 9 计划引用旧路径",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "docs/superpowers/plans/2026-12-04-polyclave-v5-batch9.md:95; bins/polyclaved/src/hub_api/tools.rs:822",
+   "summary": "工作清单指向不存在的 Hub tools.rs，实际工具清单在 daemon。",
+   "action": "执行前校正路径，并按真实调用链重新审视允许范围。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C23",
+   "title": "AGY 恢复仍接收历史重放",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:1107-1115; crates/polyclave-adapters/src/acp.rs:1428-1458",
+   "summary": "load 期间抑制展示不代表消除接收和解析成本。未测计费。",
+   "action": "记录重放字节与首条新增事件延迟，保留去重和失败重建。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C24",
+   "title": "厂商能力和版本证据不足",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:796-815; crates/polyclave-adapters/src/codex.rs:40-43; crates/polyclave-hub/src/cli_provider.rs:78-80",
+   "summary": "恢复错误依赖代码及文本，Codex 逐轮 exec。未证明常驻服务更省或各版本支持相同参数。",
+   "action": "按厂商和版本保存脱敏协议样本，量化启动、取消和恢复后再评估常驻连接。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C25",
+   "title": "历史联网描述偏窄",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:422-431; crates/polyclave-adapters/src/claude.rs:602-618",
+   "summary": "启用网络的配置除 DNS 与 HTTPS 还包含 TCP 80。静态允许范围不能证明实际使用。",
+   "action": "按平台和角色记录允许范围与观察结果，分列自报及独立验证。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C26",
+   "title": "评审文本解析重复",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:112-150; crates/polyclave-store/src/attempts.rs:101-137; bins/polyclaved/src/hub_api.rs:886-934",
+   "summary": "两处维护围栏扫描，JSON 封装和 Markdown 结论各自解析。",
+   "action": "共享样例和规范化结果，保留章节与回执不同的校验职责。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C27",
+   "title": "宿主检查绑定本仓库布局",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:731-809; crates/polyclave-hub/src/pr_gate.rs:1095-1141",
+   "summary": "默认检查依赖 Rust 与固定 UI 路径，通用项目未必适用。",
+   "action": "以宿主批准的项目配置选检查，无匹配时明确缺口，避免执行任意脚本。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C28",
+   "title": "S0 生产行数被低估",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F1",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "docs/superpowers/audits/batch8-9/fact-pack.md:14; docs/superpowers/audits/batch8-9/fact-pack.md:36-37; bins/polyclaved/src/hub_api.rs:67-76; bins/polyclaved/src/hub_api.rs:2571; crates/polyclave-hub/src/pr_gate.rs:1029; crates/polyclave-hub/src/pr_gate.rs:6007",
+   "summary": "首个测试属性后仍有生产函数。不同模型的全库修正估计不一致，不拿它们计算删除比例。",
+   "action": "按条件编译作用域重新生成，分列外置测试、模块和局部属性，保留原始版本。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C29",
+   "title": "S0 工具清单漏计",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "test-evidenced",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F2",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "docs/superpowers/audits/batch8-9/fact-pack.md:112-113; bins/polyclaved/src/hub_api/tools.rs:822-965; crates/polyclave-adapters/src/mcp.rs:703-779; bins/polyclaved/src/lead_mcp_tools.rs:29-327",
+   "summary": "Agent 非 Hub 12 项，Hub 共 20 项，Lead 另有 20 项。Worker 依运行权限返回 2、7 或 8 项。",
+   "action": "按角色调用定义函数生成快照，验证工具名与真实分派匹配，避免跨角色相加。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C30",
+   "title": "交接目录缺干预统计",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "docs/superpowers/audits/batch8-9/fact-pack.md:182-190; HANDOFF.md:1229; HANDOFF.md:1368; HANDOFF.md:1458",
+   "summary": "S0 只列工作标题，未区分未交付、未能验证、人工接受和复审。",
+   "action": "按 Run、提交、工作分别计数，记录分母和重叠，见下方角色记录。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C31",
+   "title": "双 Gate 路径耦合",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/pr_gate.rs:3373-3426; bins/polyclaved/src/hub_api.rs:2680-2703; crates/polyclave-proto/src/dto.rs:44-49",
+   "summary": "按 Run 和按作业的发布时点及输入不同。文件总行数无法归因于单一分支。",
+   "action": "先分离目标构造与共享策略，回归旧 Gate 恢复、发布授权及精确 SHA。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S7-C32",
+   "title": "手写 HTTP 客户端",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_http.rs:229-695",
+   "summary": "Lead 调用实际依赖取消、期限、分块和大小限制。reqwest 已间接引入，替换所需特性仍须核对。",
+   "action": "优先做等价性对照，保留取消与脱敏，净减达标才考虑替换。",
+   "host_check": null,
+   "cut_loc": "涉及 467 行，新增最多 167 行才达 300 行门槛",
+   "cut_reachability": "Lead 调用实际依赖取消、期限、分块和大小限制。reqwest 已间接引入，替换所需特性仍须核对。"
+  },
+  {
+   "id": "S7-C33",
+   "title": "MCP 传输与参数校验",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F5",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "bins/polyclaved/src/lead_mcp.rs:221-610; crates/polyclave-adapters/src/mcp.rs:97-155; crates/polyclave-adapters/src/mcp.rs:787-825; bins/polyclaved/src/hub_api/http.rs:84-120; bins/polyclaved/src/lead_mcp_tools.rs:329-485",
+   "summary": "多个服务可共享协议处理，但作用域、收据和业务拒绝仍独立。",
+   "action": "先抽公共错误和格式规则，验证握手、取消及角色差异，禁止把授权计为可删。",
+   "host_check": null,
+   "cut_loc": "传输范围约 525 行，净减未证",
+   "cut_reachability": "多个服务可共享协议处理，但作用域、收据和业务拒绝仍独立。"
+  },
+  {
+   "id": "S7-C34",
+   "title": "远程 Mesh",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "Cut",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-mesh/src/lib.rs:1-391; bins/polyclaved/src/hub_api/tools.rs:945-964",
+   "summary": "有远程派发工具和持久状态，近期未见使用不足以证明不可达。",
+   "action": "先按能力停载，保留撤销、审计、已有数据迁移与离线兼容。",
+   "host_check": null,
+   "cut_loc": "模块测试前 391 行",
+   "cut_reachability": "有远程派发工具和持久状态，近期未见使用不足以证明不可达。"
+  },
+  {
+   "id": "S7-C35",
+   "title": "盲议会",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "Cut",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/council.rs:1-563; bins/polyclaved/src/hub_api/tools.rs:908-928",
+   "summary": "仍可调用，议会与强制 PR 评审职责不同。",
+   "action": "按需挂载，保留待决事项与人工方向决策。",
+   "host_check": null,
+   "cut_loc": "模块测试前 563 行",
+   "cut_reachability": "仍可调用，议会与强制 PR 评审职责不同。"
+  },
+  {
+   "id": "S7-C36",
+   "title": "演进、技能及社区",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "Cut",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/evolution.rs:1-417; bins/polyclaved/src/hub_api/http.rs:214-218",
+   "summary": "仍有路由与用户状态，影响设置、回滚和授权。",
+   "action": "先保证撤销和导出，再裁定保留范围，与 S6 合并估算。",
+   "host_check": null,
+   "cut_loc": "演进模块测试前 417 行",
+   "cut_reachability": "仍有路由与用户状态，影响设置、回滚和授权。"
+  },
+  {
+   "id": "S7-C37",
+   "title": "分诊与记忆治理",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "Cut",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/triage.rs:41-170; crates/polyclave-hub/src/curation.rs:11-38",
+   "summary": "存在显式派发和记忆变更方法，不能因低频删除整块。",
+   "action": "逐调用核对，保留权限与记忆版本链，仅隔离无消费者的推断入口。",
+   "host_check": null,
+   "cut_loc": "两模块测试前 219 与 44 行",
+   "cut_reachability": "存在显式派发和记忆变更方法，不能因低频删除整块。"
+  },
+  {
+   "id": "S7-C38",
+   "title": "合并评审模式",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F8",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-proto/src/dto.rs:44-49; crates/polyclave-hub/src/pr_gate.rs:319-352",
+   "summary": "四种枚举参与协议和审查汇总，席位、轮次及策略含义不能简单压平。",
+   "action": "先以历史配置做等价映射，保留盲审、异构和用户指定模式。",
+   "host_check": null,
+   "cut_loc": "枚举 6 行，策略净减待测",
+   "cut_reachability": "四种枚举参与协议和审查汇总，席位、轮次及策略含义不能简单压平。"
+  },
+  {
+   "id": "S7-C39",
+   "title": "界面动效",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "apps/polyclave-app/ui/src/motion/index.ts:20-25; apps/polyclave-app/ui/src/motion/pet-stage.ts:88",
+   "summary": "启动即挂载，切片 6 已核对实际使用。",
+   "action": "与 S6-C71 合并，先验证关闭和按需加载，不重复计入节省。",
+   "host_check": null,
+   "cut_loc": "宠物模块 437 行",
+   "cut_reachability": "启动即挂载，切片 6 已核对实际使用。"
+  },
+  {
+   "id": "S7-C40",
+   "title": "小型解析辅助函数",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-hub/src/scm.rs:1807-1889; bins/polyclaved/src/setup.rs:89-156",
+   "summary": "手写编解码、时间和配置处理仍在使用，替换可为正确性服务。",
+   "action": "分别做兼容样例，不合并无关工具凑门槛。",
+   "host_check": null,
+   "cut_loc": "两段共 151 行上限",
+   "cut_reachability": "手写编解码、时间和配置处理仍在使用，替换可为正确性服务。"
+  }
+ ],
+ "anchor_accuracy": {
+  "minimax": {
+   "exact": 7
+  },
+  "minimax_rows": [
+   {
+    "finding_id": "F1",
+    "path": "crates/polyclave-core/src/runner.rs",
+    "cited": "1135",
+    "corrected": "1135",
+    "corrected_path": "crates/polyclave-core/src/runner.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F2",
+    "path": "bins/polyclaved/src/hub_api/tools.rs",
+    "cited": "822",
+    "corrected": "822",
+    "corrected_path": "bins/polyclaved/src/hub_api/tools.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F4",
+    "path": "bins/polyclaved/src/daemon.rs",
+    "cited": "114",
+    "corrected": "114",
+    "corrected_path": "bins/polyclaved/src/daemon.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F4",
+    "path": "bins/polyclaved/tests/cli_daemon_lifecycle.rs",
+    "cited": "151",
+    "corrected": "151",
+    "corrected_path": "bins/polyclaved/tests/cli_daemon_lifecycle.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F5",
+    "path": "crates/polyclave-proto/src/dto.rs",
+    "cited": "294",
+    "corrected": "294",
+    "corrected_path": "crates/polyclave-proto/src/dto.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F5",
+    "path": "bins/polyclaved/src/routes.rs",
+    "cited": "477",
+    "corrected": "477",
+    "corrected_path": "bins/polyclaved/src/routes.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F6",
+    "path": "bins/polyclaved/src/setup.rs",
+    "cited": "104",
+    "corrected": "104",
+    "corrected_path": "bins/polyclaved/src/setup.rs",
+    "grade": "exact"
+   }
+  ],
+  "method": "仅计 M4 索引的数字位置，一段范围计一次。核对所指符号或操作，文件名与正文补充位置不计。"
+ },
+ "batch9_seams": [
+  "先统一提交、报告校验与 Gate 判定，分开审查格式、审批和交付状态。C01–04、C26。",
+  "从派发到宿主验证保留目标版本与失败原因，跨片核对 S6 的界面限制。C05–06、C16–19。",
+  "议程 #22 先建立可恢复的只读状态，再试验会话复用。C09、C20–24。"
+ ],
+ "host_checks": [
+  {
+   "id": "S7-C19",
+   "owner": "7 · Windows 守护进程与 Store",
+   "baseline_command": "cargo test --offline --locked -p polyclaved concurrent_mcp_leads_share_one_daemon",
+   "remaining": "在 Windows 独立目录循环运行并发启动测试 20 次，记录失败调用和文件归属，另跑 Store 路径测试覆盖扩展前缀。"
+  }
+ ],
+ "not_reviewed": [
+  "Windows、实际厂商、外部生态现状和依赖替换净差未验证。"
+ ],
+ "coverage": {
+  "read-no-findings": [],
+  "not-read": [
+   "切片外只追相关调用，未通读全部测试。各模型未覆盖范围见 Not Checked。"
+  ],
+  "sandbox-limited": [],
+  "interpretation": "未列出不表示审过无发现。宿主延期与沙箱受限分开。"
+ },
+ "verdicts": {
+  "codex": "REQUEST CHANGES",
+  "claude": "REQUEST CHANGES",
+  "dsh": "APPROVE WITH NITS",
+  "agy": "REQUEST CHANGES",
+  "minimax": "REQUEST CHANGES"
+ },
+ "verification": "四份报告要求修改，DSH 为 APPROVE WITH NITS。优先修复审查裁决冲突、报告入口上限和自动 Gate 恢复。C01–03 均来自单一模型。没有验证到错误交付、越权或实际自动合并，故本片未新增 P0。裁决只针对本片，不降低其他切片的等级。\n\n**独立复核。** C01 在临时程序中提取原始 parse_review_outcome 和 enforce_review_sections 及相关函数，三个章节均有正文，JSON 为 approve。文末分别写 REQUEST CHANGES、留空和 APPROVE，三次均返回 Approve。仅覆盖解析和章节校验，未执行完整合并。C11 提取 codex_config 与 multiline_state，合成同名数组表后再生成配置，Python tomllib 在第 3 行报告重复声明。未读写用户配置。\n\n**事实包勘误。** C28–30 保留原始 S0。pr_gate.rs 第 1029 行的测试属性只修饰字段，第 6007 行仍有生产函数。不能沿用 29,773 作为全库生产行数分母，也不把不同估算法当作精确重算。C29 在临时程序直接编译三组工具定义及 MAX_TICKET_RUNS 常量，按参数输出清单长度。Worker 的 2 项只用于 consult，7 项不含暂存，8 项含暂存。这些是工具定义数量，不代表请求能通过权限检查。",
+ "benchmarks_and_wishlist": "## 8a · 五份历史材料的增量结论\n\n| 冻结材料与机制 | 当前差距与取舍 | 删除边界 |\n|---|---|---|\n| [早期调研](../../../research/2026-11-24-prior-art-and-direction.md#L37) 的精确提交复核 | 保留宿主镜像、独立 R1 和精确 head。借鉴逐次确认，修复 C03 的动作恢复缺口。 | 不删交付校验，可替代通知存在即已办的推断。 |\n| [T3 探针](../../../research/2026-11-24-t3-probe-results.md#L85) 的限次纠错和可恢复步骤 | 借鉴一次提交内的错误反馈、幂等续办。审查格式失败可最多纠正两次，不能借重试改变反对结论。 | C01、C04、C26 合并重复解析，保留历史报告读取。 |\n| [Orca 对照](../../../research/2026-11-25-orca-comparison.md#L51) 的进程身份与单次结算 | 保留宿主监管。拒绝用终端空闲或文本提示代替退出、回执和分支验证。 | 不删监管代码，C08 只复用活动信号。 |\n| [Paseo 对照](../../../reviews/2026-11-29-competitor-review/deepseek.md#L103) 的工作区准备 | 借鉴显式依赖清单。共享可写目录或运行仓库自带安装钩子会扩大权限，故不采纳。 | C05、C18 合并重复准备步骤，保留平台检查。 |\n| [凭据与隔离调研](../../../research/2026-12-02-agent-credential-and-isolation-comparison.md) 的原生协议与授权 | 保留宿主授权和独立工作区，按版本验证原生能力。厂商计划模式不能替代只读隔离。 | C23–26 可简化兼容解析，不删沙箱和来源校验。 |\n\n**厂商能力。** Codex 已用 exec/resume，常驻服务先测重启、取消和计费。Claude 可复用原生会话，结构化输出仍由宿主验收。AGY 的 ACP load 会重放历史，应分别测传输量和展示去重。DSH 保留受控配置与只读核验，先用版本化样本检验最终事件。四者的原生工作区、评审或恢复能力都不能替代 Attempt 身份、镜像和回执。新参数、版本支持与节省额度均未在线核实。\n\n**依赖裁决。** 本次没有候选被证明达到净删 300 行。C32 的 reqwest 0.12 已出现在 daemon 依赖树，不能由此推断无需修改直接依赖和特性。C33 的 rmcp 或 schema 方案要扣除权限、兼容和取消代码。ACP、Git、SCM 也没有满足门槛的净差证据。C11 的 TOML 正确性应单独修复。比较同一基线下的生产代码差异，加入替代代码、适配层和仍保留的分支，禁止把测试删除或多个无关模块相加。C34–37 合计 1,634 行仅为五个模块各自测试区之前的范围。\n\n## 8b · 联网边界\n\n本片没有 external-landscape.md 冻结快照。AGY、Codex、DSH、MiniMax 自报 no，Claude 自报 yes (unused)，指网络能力可用但未调用。五份均未报告联网检索，本次也只核对本地材料。没有流量审计，不能据此宣称强制断网。见 C25。依赖维护活跃度及厂商最新功能待单独核验。\n\n## D9 · AI 第一人称共创\n\n| 角色 | 我遇到的阻碍 | 压缩和恢复后必须保留 |\n|---|---|---|\n| Worker | 我在 r1c899001、r8c6c3309 的记录中看到，无法验证被填成了未完成。另有 D1 两次、O1 三次无改动阻塞，成因不同。见 HANDOFF.md 1229、1368、1458。 | Ticket 授权路径、不可变 base、Attempt、已交付 SHA、缺项、检查来源和环境限制。 |\n| Reviewer | 我不能仅凭旧批准判断修复提交。两组四个提交有人工读差异记录，缺少新一轮独立 Run。见 1177、1264。 | 目标和已审 SHA、文件覆盖、席位隔离、未决意见、有效裁决和剩余轮数。 |\n| Hub | 我在评审方和 Lead 分别遇到额度交接时，需要知道哪个动作只发了通知。见 1302、1496。 | 会话与项目范围、消息确认位置、待办幂等键、预算、人工批准及过期条件。恢复时重查实时状态，不重放授权。 |\n\n### 建议优先级\n\n按发生频率、可能省下的 Run 和实现成本定性排序。历史样本不足以计算节省率，排名不代表已批准开工。\n\n| 顺序 | 能力与收益依据 | 同时简化的机制 | 验收 |\n|---|---|---|---|\n| 1 | 提交时统一裁决并反馈格式错误。每次审查都经过，改动集中。 | 两套围栏扫描、事后人工追问 | 冲突拒绝，格式修正不新开 Run。 |\n| 2 | 派发前核对基线和依赖。D1 与 O1 重复阻塞，部分可提前发现。 | 手工核对路径、临时依赖准备 | 缺权限或依赖时明确原因，不消耗执行预算。 |\n| 3 | 分离交付与宿主验证。两次 UI 误报，涉及多层。 | 单一完成标志、两套检查清单 | 受限检查进入待验，结果绑定确切提交。 |\n| 4 | 按 SHA 记录待办与复审范围。两组修复缺独立复审，另有崩溃窗口。 | 通知推断完成、人工拼接差异 | 重启只续办一次，旧批准不跨提交。 |\n| 5 | 只读交接和版本化恢复。额度事件有记录，收益与成本需实测。 | 手写上下文复述、全部历史重放 | 换会话不丢待办，盲审不串意见，写入权限不继承。 |\n\n**反向清单。** 不自动改变产品方向、退役平台、删除项目或改写历史。不自动批准合并、放宽隔离、提高预算或付费档位、跨厂商发送上下文。不得把人工备注、缺失证据、模型自报或静默状态提升为验证成功。",
+ "source_map": {
+  "codex": {
+   "F1": [
+    "S7-C02"
+   ],
+   "F2": [
+    "S7-C03"
+   ],
+   "F3": [
+    "S7-C01"
+   ],
+   "F4": [
+    "S7-C06"
+   ],
+   "F5": [
+    "S7-C16"
+   ],
+   "F6": [
+    "S7-C23"
+   ],
+   "F7": [
+    "S7-C25"
+   ]
+  },
+  "claude": {
+   "F1": [
+    "S7-C10"
+   ],
+   "F2": [
+    "S7-C07",
+    "S7-C08"
+   ],
+   "F3": [
+    "S7-C13"
+   ],
+   "F4": [
+    "S7-C14"
+   ],
+   "F5": [
+    "S7-C04"
+   ],
+   "F6": [
+    "S7-C28",
+    "S7-C29",
+    "S7-C30"
+   ],
+   "F7": [
+    "S7-C19"
+   ],
+   "F8": [
+    "S7-C15"
+   ],
+   "F9": [
+    "S7-C24"
+   ],
+   "F10": [
+    "S7-C21"
+   ],
+   "F11": [
+    "S7-C22"
+   ],
+   "F12": [
+    "S7-C32"
+   ],
+   "F13": [
+    "S7-C34",
+    "S7-C35",
+    "S7-C36",
+    "S7-C38"
+   ]
+  },
+  "dsh": {
+   "F1": [
+    "S7-C28"
+   ],
+   "F2": [
+    "S7-C05"
+   ],
+   "F3": [
+    "S7-C04"
+   ],
+   "F4": [
+    "S7-C34",
+    "S7-C35",
+    "S7-C36",
+    "S7-C37"
+   ],
+   "F5": [
+    "S7-C20"
+   ],
+   "F6": [
+    "S7-C18"
+   ],
+   "F7": [
+    "S7-C19"
+   ],
+   "F8": [
+    "S7-C38"
+   ]
+  },
+  "agy": {
+   "F1": [
+    "S7-C05",
+    "S7-C06"
+   ],
+   "F2": [
+    "S7-C04",
+    "S7-C07",
+    "S7-C12",
+    "S7-C15",
+    "S7-C18"
+   ],
+   "F3": [
+    "S7-C09",
+    "S7-C21"
+   ],
+   "F4": [
+    "S7-C32"
+   ],
+   "F5": [
+    "S7-C33"
+   ],
+   "F6": [
+    "S7-C34",
+    "S7-C35",
+    "S7-C36",
+    "S7-C39"
+   ],
+   "F7": [
+    "S7-C26",
+    "S7-C27"
+   ],
+   "F8": [
+    "S7-C24",
+    "S7-C25",
+    "S7-C40"
+   ],
+   "F9": [
+    "S7-C31",
+    "S7-C38"
+   ]
+  },
+  "minimax": {
+   "F1": [
+    "S7-C06",
+    "S7-C18"
+   ],
+   "F2": [
+    "S7-C29"
+   ],
+   "F3": [
+    "S7-C17"
+   ],
+   "F4": [
+    "S7-C19"
+   ],
+   "F5": [
+    "S7-C20"
+   ],
+   "F6": [
+    "S7-C11"
+   ],
+   "F7": [
+    "S7-C34",
+    "S7-C35",
+    "S7-C36",
+    "S7-C37"
+   ]
+  }
+ },
+ "counts": {
+  "severity_excluding_refuted": {
+   "P1": 11,
+   "P2": 20,
+   "Cut": 9
+  },
+  "status": {
+   "confirmed": 23,
+   "partial": 16,
+   "pending-host-verification": 1
+  }
+ }
+}

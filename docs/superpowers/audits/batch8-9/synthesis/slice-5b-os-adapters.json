@@ -1,0 +1,3344 @@
+{
+ "slice": "slice-5b-os-adapters",
+ "baseline": "b33f4cd",
+ "reports_present": [
+  "codex-gpt-6.2-sol.md",
+  "claude-opus-5.5.md",
+  "dsh-deepseek-4.1-flash.md",
+  "agy-gemini-4-neon.md",
+  "minimax-m4.md"
+ ],
+ "reports_missing": [],
+ "clusters": [
+  {
+   "id": "S5b-C01",
+   "title": "宿主复制会话记录时信任可写目录",
+   "final_severity": "P0",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F2",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P0",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:382-384; crates/polyclave-adapters/src/claude.rs:794-831; crates/polyclave-core/src/runner.rs:862-870",
+   "summary": "源和目标位于 Worker 可写项目树，检查与复制分开，未见完整的链接及目录归属约束。确认边界缺口，未验证实际越界读写。",
+   "action": "仅从受信清单复制，拒绝链接及不明归属，使用私有原子写入，异常时保留源与目标。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C02",
+   "title": "厂商凭据根与隔离规则不一致",
+   "final_severity": "P0",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F3",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P0",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F12",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:207-223; crates/polyclave-adapters/src/claude.rs:129-156; crates/polyclave-adapters/src/claude.rs:546-584; crates/polyclave-adapters/src/claude.rs:631-647",
+   "summary": "初始化支持自定义来源，隔离规则主要按默认路径表生成。确认配置不一致，不推断凭据已外泄。",
+   "action": "从同一规范化来源生成权限清单，未知根拒绝启动。合成文件验证四厂商默认与自定义配置。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C03",
+   "title": "进程环境中的敏感材料",
+   "final_severity": "P0",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F1",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P0",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:923-954; crates/polyclave-adapters/src/claude.rs:862-879; crates/polyclave-core/src/runner.rs:605-628",
+   "summary": "存在通过环境提供认证材料的路径。原报告标注测试证据，本轮未独立验证实际设备上其他进程的可见范围。",
+   "action": "macOS 专用测试账户仅用合成标记，核对受监督进程及无关子任务的凭据隔离，诊断不得含原值。",
+   "host_check": {
+    "owner": "5b · 进程环境",
+    "baseline_command": "cargo test --offline --locked -p polyclave-adapters each_vendor_reads_only_its_own_credential_and_keeps_package_configs_readable",
+    "remaining": "macOS 专用测试账户仅用合成标记，核对受监督进程及无关子任务的凭据隔离，诊断不得含原值。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C04",
+   "title": "系统凭据服务授权边界",
+   "final_severity": "P0",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F1",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P0",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F2",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P0",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:23-45; crates/polyclave-adapters/src/claude.rs:427-436; crates/polyclave-adapters/src/claude.rs:546-562; crates/polyclave-os/src/lib.rs:515-530",
+   "summary": "特定厂商豁免与系统授权共同决定可见范围。已有测试验证必要能力，不能证明其他凭据可读。",
+   "action": "隔离账户和临时凭据库中验证仅本厂商授权成功，其他服务拒绝，无真实密钥参与。",
+   "host_check": {
+    "owner": "5b · macOS",
+    "baseline_command": "cargo test --offline --locked -p polyclave-adapters macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopback_and_keychain",
+    "remaining": "隔离账户和临时凭据库中验证仅本厂商授权成功，其他服务拒绝，无真实密钥参与。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C05",
+   "title": "同厂商配置豁免范围过大",
+   "final_severity": "P0",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F2",
+     "orig_severity": "P0",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P0",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:23-45; crates/polyclave-adapters/src/claude.rs:383-395; crates/polyclave-adapters/src/claude.rs:546-562; bins/polyclaved/src/setup.rs:71-86",
+   "summary": "同厂商配置可能混存 Lead 设置和登录材料。配置共存不等于 Worker 已取得有效授权。",
+   "action": "将登录所需材料与管理配置分开，只挂载最小集合。用虚构配置核对管理字段不可见。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C06",
+   "title": "工具结果预算与请求信封不匹配",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F3",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F3",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F3",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/mcp.rs:213-224; crates/polyclave-adapters/src/mcp.rs:807-811",
+   "summary": "解码报告允许 128 KiB，整个编码请求仅 64 KiB。较大合法内容在业务校验前即被拒绝。确认 S3-C18。",
+   "action": "统一以编码字节计算并保留资源上限。测试边界、转义、多字节与超限错误。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C07",
+   "title": "Windows 私有文件首次创建竞争",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 5,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F7",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P1",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F1",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F1",
+       "orig_severity": "P1",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/windows.rs:1243-1259; bins/polyclaved/src/main.rs:301-327; bins/polyclaved/src/daemon.rs:96-118",
+   "summary": "独占创建、随后打开为不同操作。共享冲突窗口存在，历史错误归因仍需实测。接 S4-C19。",
+   "action": "Windows 全新临时目录并发启动 Lead，分别确认锁、认证文件与日志发布的错误源，最终只保留一个实例。",
+   "host_check": {
+    "owner": "Daemon · Windows",
+    "baseline_command": "cargo test --offline --locked -p polyclaved concurrent_mcp_leads_share_one_daemon",
+    "remaining": "Windows 全新临时目录并发启动 Lead，分别确认锁、认证文件与日志发布的错误源，最终只保留一个实例。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C08",
+   "title": "Windows 进程采样可能选错 Job",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F6",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F4",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/windows.rs:947-984; crates/polyclave-os/src/windows.rs:1000-1017",
+   "summary": "scope_subtree 从存活项中选首项，root_pid 只用于过滤。scope_children 按 marker 查找，不能把两者一概而论。",
+   "action": "按所属回合定位 Job，两个并发任务分别忙碌与静默时验证采样互不影响。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C09",
+   "title": "Windows Worker 回收完成性",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F7 + F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P1",
+       "orig_evidence": "needs-host-verification"
+      },
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/windows.rs:629-675; crates/polyclave-core/src/runner.rs:469-484",
+   "summary": "取消和等待分支撤销登记并关闭 Job，未见与受控命令相同的清空确认。是否存在残余写入者需真机验证。",
+   "action": "Windows 通过真实监督入口运行包装器和长寿命帮助进程，取消及自然结束均须证明回收，不确定时隔离旧代。",
+   "host_check": {
+    "owner": "OS · Windows",
+    "baseline_command": "cargo test --offline --locked -p polyclave-os closing_the_control_handle_stops_a_released_worker",
+    "remaining": "Windows 通过真实监督入口运行包装器和长寿命帮助进程，取消及自然结束均须证明回收，不确定时隔离旧代。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C10",
+   "title": "Windows 受控命令收尾可终止宿主",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/windows.rs:463-519; crates/polyclave-os/src/lib.rs:195-208",
+   "summary": "清空循环无自身期限，Drop 遇错直接终止宿主。该保护意在阻止继续使用未知写入状态。",
+   "action": "设置受控期限，持久标记不可复用状态后隔离失败任务。验证失败时不能继续核验或合并。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C11",
+   "title": "Unix 受控命令成功后放弃进程组",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F13",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/unix.rs:184-213; crates/polyclave-os/src/lib.rs:195-208",
+   "summary": "根进程结束时清空句柄，Drop 对该路径不再清理后代。与 Worker 监督路径不同。",
+   "action": "以进程组回收作为完成条件，测试根进程先退出、帮助进程仍在和主动取消。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C12",
+   "title": "输入泵收尾可能无限等待",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/lib.rs:404-419; crates/polyclave-os/src/unix.rs:514-565; crates/polyclave-os/src/windows.rs:646-655",
+   "summary": "主进程退出后仍 join 输入线程。Unix 有组清理，不能由此证明所有平台和继承管道均能退出。",
+   "action": "写入可取消并限时，长输入、提前退出和未读管道均要有终态。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C13",
+   "title": "失败路径等待 stderr 无独立期限",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/src/runner.rs:722-738; crates/polyclave-core/src/runner.rs:754-785; crates/polyclave-os/src/unix.rs:423-445",
+   "summary": "stdout 设收尾预算，失败诊断等待线程退出，管道由后代持有时可能卡住。与 S5a-C14 同一项。",
+   "action": "在监督层统一排空与回收，失败时保留限长脱敏尾部，测试退出不依赖管道自然关闭。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C14",
+   "title": "取消和启动失败缺最终回收保证",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F2",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F12",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/lib.rs:334-338; crates/polyclave-os/src/unix.rs:225-276; crates/polyclave-os/src/unix.rs:490-530; crates/polyclave-core/src/runner.rs:739-759",
+   "summary": "Unix 依赖关闭控制管道通知监督器，取消方法本身不发送额外动作。异步回收不保证故障监督器及时退出。",
+   "action": "覆盖就绪前故障和控制端消失，使用退出事件和期限，回收未知时按可能写入处理。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C15",
+   "title": "崩溃恢复缺持久进程范围证据",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/lib.rs:299-349; crates/polyclave-core/src/runner.rs:621-628; crates/polyclave-core/src/recovery.rs:40-49; crates/polyclave-os/src/unix.rs:1124-1142",
+   "summary": "运行时有回合标记，恢复主要依据监督器身份。不能据此断言每次崩溃都会遗留后代。",
+   "action": "持久化可核对的范围身份，重启重核代际和进程归属，保留对其他任务的保护。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C16",
+   "title": "测试超时后阻塞接收仍存活",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F8",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F4",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F9",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-core/tests/worker.rs:228-236; crates/polyclave-core/tests/worker.rs:445-497; tests/fixtures/fake_agent.rs:194-223",
+   "summary": "阻塞 accept 在子进程未到达屏障时可继续等待，外层异步超时不能自动回收阻塞调用。本次正常路径通过。",
+   "action": "用可取消的屏障并同时观察子进程退出，模拟提前失败后运行时可退出，不削弱原断言。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C17",
+   "title": "共享厂商目录并发刷新",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F5",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P1",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F2",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:355-401; crates/polyclave-adapters/src/lib.rs:798-831; crates/polyclave-os/src/windows.rs:1261-1270",
+   "summary": "读取、移除和重新创建分离，Windows 文件副本无法命中符号链接快路径。并发失败频率未测。",
+   "action": "按目标序列化并使用私有原子替换，校验链接目标标准化后幂等，双启动互不影响。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C18",
+   "title": "来源删除后凭据副本可能残留",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F20",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F20",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F2",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:798-815; crates/polyclave-os/src/windows.rs:1261-1270",
+   "summary": "来源缺失分支只移除链接，Windows 普通文件副本属于另一种表示。",
+   "action": "记录受管副本来源，撤销后只移除可证明归属的副本，无关数据保留。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C19",
+   "title": "空线程清单也会完成一次性迁移",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F11",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F13",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F14",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F16",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:275-292; crates/polyclave-adapters/src/lib.rs:406-449; crates/polyclave-adapters/src/lib.rs:554-640; bins/polyclaved/src/hub_api.rs:366; bins/polyclaved/src/hub_api.rs:3668",
+   "summary": "一次性审查与 Hub 入口传入不同清单，未复制文件也可能写完成标记。厂商筛选方式不同。",
+   "action": "只有权威清单完整才迁移并记录版本，验证先审查后恢复、重复及并发启动。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C20",
+   "title": "迁移标记并发写入",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F13",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F11",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:415-449; crates/polyclave-adapters/src/lib.rs:707-712",
+   "summary": "先检查再排他创建，两个初始化者可能竞争。文件已存在不代表整次迁移完成。",
+   "action": "按厂商串行化并核验完成记录，失败时可恢复，不能无条件吞掉冲突。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C21",
+   "title": "DSH 开发端口未同步传入",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F14",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F10",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F4",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F4",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/dsh.rs:203-214; crates/polyclave-adapters/src/lib.rs:1040-1048; crates/polyclave-core/src/runner.rs:1148-1156",
+   "summary": "Worker 提示包含端口，DSH 环境构造未调用共享导出逻辑。",
+   "action": "按同一工作树计算并传递，实际启动夹具核对提示、环境和隔离规则。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C22",
+   "title": "Claude 项目目录命名兼容性",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F11",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:794-830; crates/polyclave-core/src/runner.rs:862-870",
+   "summary": "只替换几类字符，含空格或盘符时是否匹配所安装版本尚未核实。接 S4-C29。",
+   "action": "授权的干净测试账户中核对真实目录命名、重试续接和清理，覆盖空格、Unicode 及 Windows 盘符。",
+   "host_check": {
+    "owner": "Adapters · Claude",
+    "baseline_command": "cargo test --offline --locked -p polyclave-adapters hub_home_migration_copies_only_hub_claude_project_and_skips_worker_projects",
+    "remaining": "授权的干净测试账户中核对真实目录命名、重试续接和清理，覆盖空格、Unicode 及 Windows 盘符。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C23",
+   "title": "ACP 排队和单帧读取缺总预算",
+   "final_severity": "P1",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F16",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:1086-1156; crates/polyclave-adapters/src/acp.rs:1333-1371",
+   "summary": "双向队列和读取存在无界增长风险。已有超时检查不能限制一条过长输入。",
+   "action": "限制帧与队列，压力下仍可取消和接收控制消息，避免双向等待。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C24",
+   "title": "静默 ACP 桥接缺默认完成期限",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F16",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:1110-1142; crates/polyclave-adapters/src/acp.rs:1507-1538",
+   "summary": "循环支持显式期限，但 Worker 默认控制对象与受限调用不同。轮询本身不保证结束。",
+   "action": "独立跟踪进展、取消与总预算，测试静默和持续有效进展，接 S5a-C68。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C25",
+   "title": "编辑权限对路径证据的处理不统一",
+   "final_severity": "P1",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F16",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:537-617",
+   "summary": "候选路径为空时逐项判定无法证明范围；额外临时目录与主工作树策略也可能不符。外层隔离仍有效。",
+   "action": "变更类请求必须提供完整可解析范围，临时目录显式授权，测试缺路径与多目标拒绝。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C26",
+   "title": "主机工具身份判定分叉",
+   "final_severity": "P1",
+   "status": "pending-host-verification",
+   "evidence": "needs-host-verification",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F17",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:225-261; crates/polyclave-adapters/src/acp.rs:276-422; crates/polyclave-adapters/src/acp.rs:595-617",
+   "summary": "专用与通用请求识别使用不同字段，真实厂商事件形态待核。",
+   "action": "统一解析后校验所有权，冲突信息拒绝。保留派生夹具，真实脱敏样本验证后再收窄。",
+   "host_check": {
+    "owner": "Adapters · AGY",
+    "baseline_command": "cargo test --offline --locked -p polyclave-adapters permission_policies_enforce_host_tools_only_and_deny_all",
+    "remaining": "统一解析后校验所有权，冲突信息拒绝。保留派生夹具，真实脱敏样本验证后再收窄。"
+   },
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C27",
+   "title": "回环夹具重试与超时",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F13",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "tests/fixtures/fake_agent.rs:194-241; crates/polyclave-core/tests/worker.rs:837-864",
+   "summary": "两处快速失败后让出线程并重试，最终分支又使用无显式期限的连接。",
+   "action": "共享受总期限约束的连接与读写逻辑，断开时及时报告，不用固定睡眠。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C28",
+   "title": "测试环境白名单与端口键不一致",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "tests/fixtures/fake_agent.rs:23-39; crates/polyclave-adapters/src/lib.rs:1040-1048",
+   "summary": "通用假进程拒绝部分内部键，是否收到端口变量取决于具体启动入口。",
+   "action": "按真实入口断言非敏感端口元数据，继续拒绝宿主凭据。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C29",
+   "title": "开发端口范围可能重叠",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F10",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F9",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:995-1035",
+   "summary": "按 Run 散列分配，无并发占用登记。确定性不保证唯一。",
+   "action": "记录冲突并提供可重试分配，验证重复与并行启动。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C30",
+   "title": "回环监听与端口提示范围不同",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F5",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F5",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:596-601; crates/polyclave-adapters/src/lib.rs:995-1035",
+   "summary": "监听与入站规则范围大于推荐的开发窗口，出站另有约束。",
+   "action": "区分推荐与强制规则，验证实际厂商启动需求后缩小例外。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C31",
+   "title": "代理目标与准入规则精度不同",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F7",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F7",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:225-247; crates/polyclave-adapters/src/claude.rs:427-436",
+   "summary": "非本机代理生成的规则没有保留全部目标身份，实际路由依赖系统配置。",
+   "action": "显式约束受信目的地，以隔离代理替身校验授权范围。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C32",
+   "title": "联网策略缺少每次运行的显式选择",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "dsh",
+     "finding_id": "F8",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F8",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:427-436; crates/polyclave-adapters/src/claude.rs:596-601",
+   "summary": "当前厂商构造使用统一联网配置，不能从端口窗口推断完全离线。",
+   "action": "将必要能力显式化，保留隔离失败拒绝，验证脱网与授权联网。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C33",
+   "title": "共享临时区与厂商目录",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F6",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F6",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:383-395; crates/polyclave-adapters/src/claude.rs:717-728",
+   "summary": "部分路径以厂商或系统账户共享，尚无实际跨回合读写证据。",
+   "action": "按回合区分可写状态，双任务验证临时数据和迁移范围。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C34",
+   "title": "系统服务和用户文件例外偏宽",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2",
+       "orig_evidence": "needs-host-verification"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F2 + F12",
+     "orig_severity": "P0/P2",
+     "sources": [
+      {
+       "finding_id": "F2",
+       "orig_severity": "P0",
+       "orig_evidence": "needs-host-verification"
+      },
+      {
+       "finding_id": "F12",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:48-74; crates/polyclave-adapters/src/claude.rs:546-584; crates/polyclave-adapters/src/claude.rs:617-647",
+   "summary": "现有规则覆盖部分敏感目录，系统服务调用可见性仍需按系统版本核验。",
+   "action": "按必要能力收窄，使用虚构资料做权限回归，保留正常登录与网络配置。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C35",
+   "title": "隔离可用性探测延迟",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F18",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/claude.rs:129-133; crates/polyclave-adapters/src/claude.rs:748-758",
+   "summary": "检测阶段先看程序文件，运行时仍可能失败，未证明失败会自动放开权限。",
+   "action": "复用受限能力自检，区分缺失与不可执行，禁止静默降级。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C36",
+   "title": "脱敏材料和输出通道不一致",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F19",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F16",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F13",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:886-899; crates/polyclave-core/src/runner.rs:605-616; crates/polyclave-adapters/src/mcp.rs:578-584; crates/polyclave-os/src/unix.rs:32; crates/polyclave-adapters/src/acp.rs:724-794",
+   "summary": "代理设置、认证环境及工具输入覆盖范围不同。桥接 stderr 是否另受保护取决于外层接收者。",
+   "action": "集中构造敏感字段清单，使用合成标记分别检查工具、输出和日志，禁止记录原值。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C37",
+   "title": "工具返回拒绝原因过于笼统",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/mcp.rs:387-409; crates/polyclave-adapters/src/mcp.rs:578-584",
+   "summary": "敏感内容与无效文本均可能得到参数错误。拒绝本身仍需保留。",
+   "action": "提供安全错误类别，测试不会回显敏感字段。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C38",
+   "title": "迁移副本权限缺显式约束",
+   "final_severity": "P2",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F14",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:707-712",
+   "summary": "普通复制可能保留源权限，不能据此判断最终父目录可访问性。",
+   "action": "私有创建并验证最终权限，覆盖宽权限源和中途失败。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C39",
+   "title": "Claude 存储配置缺省语义",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F15",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:231-235; crates/polyclave-adapters/src/claude.rs:868-872",
+   "summary": "来源缺省返回空值，启动时仍导出，和完全省略是否等价依赖厂商。",
+   "action": "离线比较未设、空值与显式值，保留已有登录兼容。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C40",
+   "title": "进程组枚举失败处理不一致",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "minimax",
+     "finding_id": "F18",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/unix.rs:514-566; crates/polyclave-os/src/unix.rs:568-653",
+   "summary": "空列表和查询失败在不同平台可能表现为过早完成或长时间等待。",
+   "action": "明确区分空、仍活跃、未知，模拟枚举失败后禁止误报安全回收。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C41",
+   "title": "其他 Unix 目标条件编译",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/unix.rs:655-710",
+   "summary": "备用分支引用仅在特定平台声明的局部变量，未在额外目标编译。",
+   "action": "按支持矩阵检查条件编译，不扩大正式平台承诺。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C42",
+   "title": "Windows 启动参数和环境合并",
+   "final_severity": "P2",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": true,
+   "agreed": 1,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/windows.rs:425-444; crates/polyclave-os/src/windows.rs:798-801; crates/polyclave-os/src/windows.rs:835-840",
+   "summary": "不同入口的程序解析、环境键去重及启动失败清理不一致。",
+   "action": "规范化目标和环境，验证大小写重复键及部分启动失败的回收。",
+   "host_check": null,
+   "cut_loc": null,
+   "cut_reachability": null
+  },
+  {
+   "id": "S5b-C43",
+   "title": "未消费的注入元数据",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F21",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F21",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F10",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:30-90",
+   "summary": "能力表声明注入方式，未见生产读取该字段；实际注入仍由各适配器执行。",
+   "action": "先查对外使用，删冗余字段或由其驱动校验，不删认证路径。",
+   "host_check": null,
+   "cut_loc": "约 10–20 行",
+   "cut_reachability": "能力表声明注入方式，未见生产读取该字段；实际注入仍由各适配器执行。"
+  },
+  {
+   "id": "S5b-C44",
+   "title": "固定的暂存能力",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F10",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:50-85; crates/polyclave-core/src/runs.rs:1564-1566; crates/polyclave-core/src/runner.rs:1135-1146",
+   "summary": "四家都启用宿主暂存，能力值仍有生产读取，不能连同权限检查删除。",
+   "action": "接 S5a-C70，仅收窄不可达分支，保留票据和只读校验。",
+   "host_check": null,
+   "cut_loc": "约 7 行，与 5a 重叠",
+   "cut_reachability": "四家都启用宿主暂存，能力值仍有生产读取，不能连同权限检查删除。"
+  },
+  {
+   "id": "S5b-C45",
+   "title": "Codex 临时目录准备重复",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F22",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F22",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F13",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/codex.rs:91-105; crates/polyclave-adapters/src/lib.rs:193-200; crates/polyclave-adapters/src/claude.rs:862-864",
+   "summary": "临时目录创建和环境设置可复用，保留厂商特有项。",
+   "action": "共用私有目录逻辑，比较实际环境和权限，已有文件异常仍拒绝。",
+   "host_check": null,
+   "cut_loc": "约 12 行",
+   "cut_reachability": "临时目录创建和环境设置可复用，保留厂商特有项。"
+  },
+  {
+   "id": "S5b-C46",
+   "title": "Windows 环境块重复",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "codex",
+     "finding_id": "F23",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F23",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/windows.rs:203-236; crates/polyclave-os/src/windows.rs:425-444",
+   "summary": "两个命令入口都从宿主构造环境并应用增删。",
+   "action": "共享实现并核对忽略大小写的覆盖和移除。",
+   "host_check": null,
+   "cut_loc": "约 15 行",
+   "cut_reachability": "两个命令入口都从宿主构造环境并应用增删。"
+  },
+  {
+   "id": "S5b-C47",
+   "title": "桌面空闲时间接口",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F9",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F12",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/lib.rs:31; crates/polyclave-os/src/unix.rs:1261-1301; crates/polyclave-os/src/windows.rs:1272-1296",
+   "summary": "仓库内仅见空闲时间自测和导出。",
+   "action": "核实外部消费者后收窄，保留相应平台行为覆盖。",
+   "host_check": null,
+   "cut_loc": "约 60 行",
+   "cut_reachability": "仓库内仅见空闲时间自测和导出。"
+  },
+  {
+   "id": "S5b-C48",
+   "title": "带范围的便捷构造器",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F9",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F11",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-os/src/lib.rs:133-153; crates/polyclave-os/src/unix.rs:1520-1527",
+   "summary": "一个构造器仅由测试使用，另一个未见调用；底层范围清理仍在生产使用。",
+   "action": "先迁移测试，再缩小接口，保留范围标记与跨任务隔离。",
+   "host_check": null,
+   "cut_loc": "约 16 行",
+   "cut_reachability": "一个构造器仅由测试使用，另一个未见调用；底层范围清理仍在生产使用。"
+  },
+  {
+   "id": "S5b-C49",
+   "title": "过宽的公开包装",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F9",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F13",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:620-628; crates/polyclave-adapters/src/dsh.rs:114-127; crates/polyclave-adapters/src/codex.rs:12-19; crates/polyclave-adapters/src/mcp.rs:703-705; crates/polyclave-os/src/lib.rs:109; crates/polyclave-os/src/lib.rs:351; crates/polyclave-os/src/lib.rs:434",
+   "summary": "多个包装主要供集成测试使用。进程名称规范化、进程树终止在 OS 内部仍有生产调用。",
+   "action": "只收窄可见性或复用底层入口，先处理跨 crate 测试。",
+   "host_check": null,
+   "cut_loc": "约 30–45 行涉及面",
+   "cut_reachability": "多个包装主要供集成测试使用。进程名称规范化、进程树终止在 OS 内部仍有生产调用。"
+  },
+  {
+   "id": "S5b-C50",
+   "title": "ACP 更新转换重复",
+   "final_severity": "Cut",
+   "status": "confirmed",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F9",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F9",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:169-176; crates/polyclave-adapters/src/acp.rs:1215-1244",
+   "summary": "公开转换函数与实际会话事件处理功能重叠。",
+   "action": "统一转换并验证历史回放不作为新输出。",
+   "host_check": null,
+   "cut_loc": "约 8 行",
+   "cut_reachability": "公开转换函数与实际会话事件处理功能重叠。"
+  },
+  {
+   "id": "S5b-C51",
+   "title": "旧版事件解析",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F15",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F15",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F10",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F10",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/agy.rs:71-181; crates/polyclave-adapters/src/dsh.rs:269-319; bins/polyclaved/src/hub_api.rs:196; crates/polyclave-core/src/runner.rs:708",
+   "summary": "parse_agy 仍有生产调用，部分旧格式分支未见当前桥接产生，DSH 兼容性未实测。",
+   "action": "仅在版本矩阵和回放覆盖后退役旧格式，保留最终状态判定。",
+   "host_check": null,
+   "cut_loc": "约 80–135 行涉及面",
+   "cut_reachability": "parse_agy 仍有生产调用，部分旧格式分支未见当前桥接产生，DSH 兼容性未实测。"
+  },
+  {
+   "id": "S5b-C52",
+   "title": "缺失会话分类器",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F16",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "dsh",
+     "finding_id": "F12",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F12",
+       "orig_severity": "P2",
+       "orig_evidence": "test-evidenced"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:796-1037",
+   "summary": "生产恢复依赖该判断，过宽或过窄均影响历史重建。",
+   "action": "用授权脱敏样本固定错误码和结构，瞬时故障不能触发重建。",
+   "host_check": null,
+   "cut_loc": "约 200 行涉及面",
+   "cut_reachability": "生产恢复依赖该判断，过宽或过窄均影响历史重建。"
+  },
+  {
+   "id": "S5b-C53",
+   "title": "通用工具识别分支",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 3,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F17",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F17",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F17",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/acp.rs:231-261; crates/polyclave-adapters/src/acp.rs:276-422",
+   "summary": "新旧请求路径仍共存，当前权限夹具为派生样本。",
+   "action": "先完成 C26 的真实样本验证，不减弱含混输入拒绝。",
+   "host_check": null,
+   "cut_loc": "约 120 行涉及面",
+   "cut_reachability": "新旧请求路径仍共存，当前权限夹具为派生样本。"
+  },
+  {
+   "id": "S5b-C54",
+   "title": "一次性迁移退役条件",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 4,
+   "models": [
+    {
+     "model": "claude",
+     "finding_id": "F14",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F14",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "minimax",
+     "finding_id": "F16",
+     "orig_severity": "P2",
+     "sources": [
+      {
+       "finding_id": "F16",
+       "orig_severity": "P2",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "agy",
+     "finding_id": "F13",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F13",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "codex",
+     "finding_id": "F11",
+     "orig_severity": "P1",
+     "sources": [
+      {
+       "finding_id": "F11",
+       "orig_severity": "P1",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:404-738; bins/polyclaved/src/hub_api.rs:366; bins/polyclaved/src/hub_api.rs:3668",
+   "summary": "老安装可能尚未完成迁移，空清单问题尚存。",
+   "action": "先修 C19–20，再核实存量和兼容期，不能删历史数据与回归测试。",
+   "host_check": null,
+   "cut_loc": "约 335 行涉及面",
+   "cut_reachability": "老安装可能尚未完成迁移，空清单问题尚存。"
+  },
+  {
+   "id": "S5b-C55",
+   "title": "隔离接口拆分",
+   "final_severity": "Cut",
+   "status": "partial",
+   "evidence": "static-inference",
+   "single_source": false,
+   "agreed": 2,
+   "models": [
+    {
+     "model": "agy",
+     "finding_id": "F19",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F19",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    },
+    {
+     "model": "claude",
+     "finding_id": "F18",
+     "orig_severity": "Cut",
+     "sources": [
+      {
+       "finding_id": "F18",
+       "orig_severity": "Cut",
+       "orig_evidence": "static-inference"
+      }
+     ]
+    }
+   ],
+   "verified_anchor": "crates/polyclave-adapters/src/lib.rs:113-143; crates/polyclave-adapters/src/claude.rs:312-323; crates/polyclave-adapters/src/claude.rs:688-708",
+   "summary": "生产使用带厂商与工作区的入口，部分简化包装服务于测试。",
+   "action": "测试改走等价生产入口后再收窄，保留拒绝缺失隔离的行为。",
+   "host_check": null,
+   "cut_loc": "约 20 行涉及面",
+   "cut_reachability": "生产使用带厂商与工作区的入口，部分简化包装服务于测试。"
+  }
+ ],
+ "anchor_accuracy": {
+  "minimax": {
+   "exact": 30,
+   "file_mismatch": 1
+  },
+  "minimax_rows": [
+   {
+    "finding_id": "F1",
+    "path": "crates/polyclave-os/src/windows.rs",
+    "cited": "1243-1259",
+    "corrected": "1243-1259",
+    "corrected_path": "crates/polyclave-os/src/windows.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F2",
+    "path": "crates/polyclave-os/src/windows.rs",
+    "cited": "1261-1270",
+    "corrected": "1261-1270",
+    "corrected_path": "crates/polyclave-os/src/windows.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F2",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "755-815",
+    "corrected": "755-815",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F3",
+    "path": "crates/polyclave-adapters/src/mcp.rs",
+    "cited": "807",
+    "corrected": "807",
+    "corrected_path": "crates/polyclave-adapters/src/mcp.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F3",
+    "path": "crates/polyclave-adapters/src/mcp.rs",
+    "cited": "222",
+    "corrected": "222",
+    "corrected_path": "crates/polyclave-adapters/src/mcp.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F4",
+    "path": "crates/polyclave-adapters/src/dsh.rs",
+    "cited": "203-208",
+    "corrected": "203-208",
+    "corrected_path": "crates/polyclave-adapters/src/dsh.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F5",
+    "path": "crates/polyclave-adapters/src/claude.rs",
+    "cited": "596-601",
+    "corrected": "596-601",
+    "corrected_path": "crates/polyclave-adapters/src/claude.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F6",
+    "path": "crates/polyclave-adapters/src/claude.rs",
+    "cited": "23-45",
+    "corrected": "23-45",
+    "corrected_path": "crates/polyclave-adapters/src/claude.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F6",
+    "path": "crates/polyclave-adapters/src/claude.rs",
+    "cited": "549-562",
+    "corrected": "549-562",
+    "corrected_path": "crates/polyclave-adapters/src/claude.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F7",
+    "path": "crates/polyclave-os/src/lib.rs",
+    "cited": "299-349",
+    "corrected": "299-349",
+    "corrected_path": "crates/polyclave-os/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F7",
+    "path": "crates/polyclave-core/src/recovery.rs",
+    "cited": "44-49",
+    "corrected": "44-49",
+    "corrected_path": "crates/polyclave-core/src/recovery.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F8",
+    "path": "crates/polyclave-os/src/unix.rs",
+    "cited": "423-445",
+    "corrected": "423-445",
+    "corrected_path": "crates/polyclave-os/src/unix.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F8",
+    "path": "crates/polyclave-core/src/runner.rs",
+    "cited": "767-775",
+    "corrected": "767-775",
+    "corrected_path": "crates/polyclave-core/src/runner.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F9",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "995-1035",
+    "corrected": "995-1035",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F10",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "33-46",
+    "corrected": "33-46",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F10",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "51-90",
+    "corrected": "51-90",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F11",
+    "path": "crates/polyclave-os/src/lib.rs",
+    "cited": "133-153",
+    "corrected": "133-153",
+    "corrected_path": "crates/polyclave-os/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F12",
+    "path": "crates/polyclave-os/src/unix.rs",
+    "cited": "1261-1289",
+    "corrected": "1261-1289",
+    "corrected_path": "crates/polyclave-os/src/unix.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F12",
+    "path": "crates/polyclave-os/src/windows.rs",
+    "cited": "1272-1296",
+    "corrected": "1272-1296",
+    "corrected_path": "crates/polyclave-os/src/windows.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F13",
+    "path": "crates/polyclave-os/src/lib.rs",
+    "cited": "18-21",
+    "corrected": "18-21",
+    "corrected_path": "crates/polyclave-os/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F13",
+    "path": "crates/polyclave-os/src/lib.rs",
+    "cited": "109",
+    "corrected": "109",
+    "corrected_path": "crates/polyclave-os/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F13",
+    "path": "crates/polyclave-os/src/lib.rs",
+    "cited": "351",
+    "corrected": "351",
+    "corrected_path": "crates/polyclave-os/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F14",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "707-712",
+    "corrected": "707-712",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F15",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "231-235",
+    "corrected": "231-235",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F15",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "868-871",
+    "corrected": "868-871",
+    "corrected_path": "crates/polyclave-adapters/src/claude.rs",
+    "grade": "file_mismatch"
+   },
+   {
+    "finding_id": "F16",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "275-277",
+    "corrected": "275-277",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F16",
+    "path": "crates/polyclave-adapters/src/lib.rs",
+    "cited": "554-640",
+    "corrected": "554-640",
+    "corrected_path": "crates/polyclave-adapters/src/lib.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F17",
+    "path": "crates/polyclave-adapters/src/mcp.rs",
+    "cited": "387-409",
+    "corrected": "387-409",
+    "corrected_path": "crates/polyclave-adapters/src/mcp.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F17",
+    "path": "crates/polyclave-adapters/src/mcp.rs",
+    "cited": "578-584",
+    "corrected": "578-584",
+    "corrected_path": "crates/polyclave-adapters/src/mcp.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F18",
+    "path": "crates/polyclave-os/src/unix.rs",
+    "cited": "514-566",
+    "corrected": "514-566",
+    "corrected_path": "crates/polyclave-os/src/unix.rs",
+    "grade": "exact"
+   },
+   {
+    "finding_id": "F18",
+    "path": "crates/polyclave-os/src/unix.rs",
+    "cited": "568-653",
+    "corrected": "568-653",
+    "corrected_path": "crates/polyclave-os/src/unix.rs",
+    "grade": "exact"
+   }
+  ],
+  "method": "仅计 M4 索引的数字位置，一段范围计一次。核对所指符号或操作，文件名与正文补充位置不计。"
+ },
+ "batch9_seams": [
+  "按平台区分 Worker 监督、受控命令与一次性审查，复用可取消的管道和退出确认。S4-C35、C08–15。",
+  "将凭据来源、厂商配置、私有路径和会话迁移分开管理。常驻 manager 不与 Worker、临时审查共享历史。C01–05、C17–22。",
+  "适配器统一工具预算、权限解析和厂商能力，保留宿主对票据范围和结果的最终校验。C06、C23–26、C43–45。"
+ ],
+ "host_checks": [
+  {
+   "id": "S5b-C03",
+   "owner": "5b · 进程环境",
+   "baseline_command": "cargo test --offline --locked -p polyclave-adapters each_vendor_reads_only_its_own_credential_and_keeps_package_configs_readable",
+   "remaining": "macOS 专用测试账户仅用合成标记，核对受监督进程及无关子任务的凭据隔离，诊断不得含原值。"
+  },
+  {
+   "id": "S5b-C04",
+   "owner": "5b · macOS",
+   "baseline_command": "cargo test --offline --locked -p polyclave-adapters macos_seatbelt_lets_confined_workers_stat_state_ancestors_and_agy_use_loopback_and_keychain",
+   "remaining": "隔离账户和临时凭据库中验证仅本厂商授权成功，其他服务拒绝，无真实密钥参与。"
+  },
+  {
+   "id": "S5b-C07",
+   "owner": "Daemon · Windows",
+   "baseline_command": "cargo test --offline --locked -p polyclaved concurrent_mcp_leads_share_one_daemon",
+   "remaining": "Windows 全新临时目录并发启动 Lead，分别确认锁、认证文件与日志发布的错误源，最终只保留一个实例。"
+  },
+  {
+   "id": "S5b-C09",
+   "owner": "OS · Windows",
+   "baseline_command": "cargo test --offline --locked -p polyclave-os closing_the_control_handle_stops_a_released_worker",
+   "remaining": "Windows 通过真实监督入口运行包装器和长寿命帮助进程，取消及自然结束均须证明回收，不确定时隔离旧代。"
+  },
+  {
+   "id": "S5b-C22",
+   "owner": "Adapters · Claude",
+   "baseline_command": "cargo test --offline --locked -p polyclave-adapters hub_home_migration_copies_only_hub_claude_project_and_skips_worker_projects",
+   "remaining": "授权的干净测试账户中核对真实目录命名、重试续接和清理，覆盖空格、Unicode 及 Windows 盘符。"
+  },
+  {
+   "id": "S5b-C26",
+   "owner": "Adapters · AGY",
+   "baseline_command": "cargo test --offline --locked -p polyclave-adapters permission_policies_enforce_host_tools_only_and_deny_all",
+   "remaining": "统一解析后校验所有权，冲突信息拒绝。保留派生夹具，真实脱敏样本验证后再收窄。"
+  }
+ ],
+ "not_reviewed": [
+  "Windows、真实厂商、用户安装及历史库未现场验证。"
+ ],
+ "coverage": {
+  "read-no-findings": [],
+  "not-read": [
+   "切片外只追相关调用，未通读全部测试。各模型未覆盖范围见 Not Checked。"
+  ],
+  "sandbox-limited": [],
+  "interpretation": "未列出不表示审过无发现。宿主延期与沙箱受限分开。"
+ },
+ "verdicts": {
+  "codex": "REQUEST CHANGES",
+  "claude": "REQUEST CHANGES",
+  "dsh": "REQUEST CHANGES",
+  "agy": "REQUEST CHANGES",
+  "minimax": "REQUEST CHANGES"
+ },
+ "verification": "五份报告均为 REQUEST CHANGES。优先收紧会话文件复制与凭据隔离，随后统一 Worker、受控命令和一次性审查的收尾规则。\n\n**P0 的证据边界。** C01、C02 已核实宿主复制和配置生成逻辑。C03、C04 等待专用账户验证。C05 取决于本机是否混用管理与厂商配置。本轮只使用现有离线夹具，没有测试真实凭据或厂商账户，也没有证据表明已经发生凭据泄漏。\n\n**与前片的分工。** C06 确认 S3-C18 的两处限制仍是 64 KiB 和 128 KiB。C07 与 S4-C19 共用 Windows 验收。C08 中按标记查询的路径使用正确映射，另一条按根进程采样的路径缺少对应关系。C10 的终止分支由静态代码确认。Windows 补充基线为 `cargo test --offline --locked -p polyclave-os --test command_tree_windows cancelling_broker_waits_for_git_like_descendant`，只覆盖受控命令取消，不能代替 C09 的 Worker 验收，本轮未在 Windows 执行。C13 与 S5a-C14 同源。C26 的 AGY 夹具仍是派生样本，沿用 PLAN-ISSUES.md 的待核项。",
+ "source_map": {
+  "codex": {
+   "F1": [
+    "S5b-C06"
+   ],
+   "F2": [
+    "S5b-C01"
+   ],
+   "F3": [
+    "S5b-C02"
+   ],
+   "F4": [
+    "S5b-C12"
+   ],
+   "F5": [
+    "S5b-C13"
+   ],
+   "F6": [
+    "S5b-C08"
+   ],
+   "F7": [
+    "S5b-C07"
+   ],
+   "F8": [
+    "S5b-C16"
+   ],
+   "F9": [
+    "S5b-C27"
+   ],
+   "F10": [
+    "S5b-C17"
+   ],
+   "F11": [
+    "S5b-C19",
+    "S5b-C54"
+   ],
+   "F12": [
+    "S5b-C10"
+   ],
+   "F13": [
+    "S5b-C11"
+   ],
+   "F14": [
+    "S5b-C21"
+   ],
+   "F15": [
+    "S5b-C29",
+    "S5b-C30",
+    "S5b-C31",
+    "S5b-C32"
+   ],
+   "F16": [
+    "S5b-C23",
+    "S5b-C24"
+   ],
+   "F17": [
+    "S5b-C25",
+    "S5b-C26",
+    "S5b-C53"
+   ],
+   "F18": [
+    "S5b-C35"
+   ],
+   "F19": [
+    "S5b-C36"
+   ],
+   "F20": [
+    "S5b-C18"
+   ],
+   "F21": [
+    "S5b-C43"
+   ],
+   "F22": [
+    "S5b-C45"
+   ],
+   "F23": [
+    "S5b-C46"
+   ]
+  },
+  "claude": {
+   "F1": [
+    "S5b-C03"
+   ],
+   "F2": [
+    "S5b-C04",
+    "S5b-C34"
+   ],
+   "F3": [
+    "S5b-C06"
+   ],
+   "F4": [
+    "S5b-C16"
+   ],
+   "F5": [
+    "S5b-C07"
+   ],
+   "F6": [
+    "S5b-C05",
+    "S5b-C33"
+   ],
+   "F7": [
+    "S5b-C15"
+   ],
+   "F8": [
+    "S5b-C10",
+    "S5b-C12",
+    "S5b-C13",
+    "S5b-C14"
+   ],
+   "F9": [
+    "S5b-C08"
+   ],
+   "F10": [
+    "S5b-C29"
+   ],
+   "F11": [
+    "S5b-C17"
+   ],
+   "F12": [
+    "S5b-C02",
+    "S5b-C34"
+   ],
+   "F13": [
+    "S5b-C21",
+    "S5b-C25",
+    "S5b-C36"
+   ],
+   "F14": [
+    "S5b-C19",
+    "S5b-C54"
+   ],
+   "F15": [
+    "S5b-C51"
+   ],
+   "F16": [
+    "S5b-C52"
+   ],
+   "F17": [
+    "S5b-C26",
+    "S5b-C53"
+   ],
+   "F18": [
+    "S5b-C46",
+    "S5b-C47",
+    "S5b-C48",
+    "S5b-C49",
+    "S5b-C55"
+   ]
+  },
+  "dsh": {
+   "F1": [
+    "S5b-C07"
+   ],
+   "F2": [
+    "S5b-C14"
+   ],
+   "F3": [
+    "S5b-C06"
+   ],
+   "F4": [
+    "S5b-C08"
+   ],
+   "F5": [
+    "S5b-C10"
+   ],
+   "F6": [
+    "S5b-C30"
+   ],
+   "F7": [
+    "S5b-C31"
+   ],
+   "F8": [
+    "S5b-C32"
+   ],
+   "F9": [
+    "S5b-C47",
+    "S5b-C48",
+    "S5b-C49",
+    "S5b-C50"
+   ],
+   "F10": [
+    "S5b-C51"
+   ],
+   "F11": [
+    "S5b-C20"
+   ],
+   "F12": [
+    "S5b-C52"
+   ],
+   "F13": [
+    "S5b-C33"
+   ]
+  },
+  "agy": {
+   "F1": [
+    "S5b-C04"
+   ],
+   "F2": [
+    "S5b-C05"
+   ],
+   "F3": [
+    "S5b-C06"
+   ],
+   "F4": [
+    "S5b-C07"
+   ],
+   "F5": [
+    "S5b-C17"
+   ],
+   "F6": [
+    "S5b-C08"
+   ],
+   "F7": [
+    "S5b-C09"
+   ],
+   "F8": [
+    "S5b-C10"
+   ],
+   "F9": [
+    "S5b-C16"
+   ],
+   "F10": [
+    "S5b-C21"
+   ],
+   "F11": [
+    "S5b-C22"
+   ],
+   "F12": [
+    "S5b-C09",
+    "S5b-C12",
+    "S5b-C13",
+    "S5b-C14"
+   ],
+   "F13": [
+    "S5b-C19",
+    "S5b-C20",
+    "S5b-C54"
+   ],
+   "F14": [
+    "S5b-C31",
+    "S5b-C32",
+    "S5b-C34"
+   ],
+   "F15": [
+    "S5b-C27",
+    "S5b-C28"
+   ],
+   "F16": [
+    "S5b-C25",
+    "S5b-C36"
+   ],
+   "F17": [
+    "S5b-C15",
+    "S5b-C35",
+    "S5b-C41",
+    "S5b-C42",
+    "S5b-C46"
+   ],
+   "F18": [
+    "S5b-C47",
+    "S5b-C48"
+   ],
+   "F19": [
+    "S5b-C43",
+    "S5b-C44",
+    "S5b-C45",
+    "S5b-C49",
+    "S5b-C50",
+    "S5b-C51",
+    "S5b-C52",
+    "S5b-C53",
+    "S5b-C55"
+   ]
+  },
+  "minimax": {
+   "F1": [
+    "S5b-C07"
+   ],
+   "F2": [
+    "S5b-C17",
+    "S5b-C18"
+   ],
+   "F3": [
+    "S5b-C06"
+   ],
+   "F4": [
+    "S5b-C21"
+   ],
+   "F5": [
+    "S5b-C30"
+   ],
+   "F6": [
+    "S5b-C05",
+    "S5b-C33"
+   ],
+   "F7": [
+    "S5b-C15"
+   ],
+   "F8": [
+    "S5b-C13"
+   ],
+   "F9": [
+    "S5b-C29"
+   ],
+   "F10": [
+    "S5b-C43",
+    "S5b-C44"
+   ],
+   "F11": [
+    "S5b-C48"
+   ],
+   "F12": [
+    "S5b-C47"
+   ],
+   "F13": [
+    "S5b-C27",
+    "S5b-C45",
+    "S5b-C49"
+   ],
+   "F14": [
+    "S5b-C38"
+   ],
+   "F15": [
+    "S5b-C39"
+   ],
+   "F16": [
+    "S5b-C19",
+    "S5b-C54"
+   ],
+   "F17": [
+    "S5b-C37"
+   ],
+   "F18": [
+    "S5b-C40"
+   ]
+  }
+ },
+ "counts": {
+  "severity_excluding_refuted": {
+   "P0": 5,
+   "P1": 21,
+   "P2": 16,
+   "Cut": 13
+  },
+  "status": {
+   "confirmed": 25,
+   "pending-host-verification": 6,
+   "partial": 24
+  }
+ }
+}
