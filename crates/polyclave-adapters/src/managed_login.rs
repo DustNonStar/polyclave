@@ -103,6 +103,70 @@ fn copy_key(path: &Path) -> Result<String, Error> {
     Ok(polyclave_os::private_fs::file_key(&file)?)
 }
 
+fn is_refreshing(entry: &str) -> bool {
+    matches!(
+        entry,
+        "antigravity-unified-session" | "antigravity-cli/antigravity-oauth-token-unified"
+    )
+}
+
+fn single_link(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.number_of_links() == Some(1)
+    }
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+fn metadata_identity(meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{:?}", meta.dev(), meta.ino(), meta.created().ok())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        format!(
+            "{:?}:{:?}:{}",
+            meta.volume_serial_number(),
+            meta.file_index(),
+            meta.creation_time()
+        )
+    }
+}
+
+/// A refreshed destination is discardable only when it is an ordinary,
+/// single-link file owned by this user. `owned` is separate so the
+/// ownership gate can be tested without chown privileges.
+fn discardable_identity(meta: &fs::Metadata, owned: bool) -> Option<String> {
+    if !meta.is_file() || is_reparse_or_symlink(meta) || !owned || !single_link(meta) {
+        return None;
+    }
+    Some(metadata_identity(meta))
+}
+
+fn discardable_at(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    discardable_identity(&meta, polyclave_os::is_owned_by_current_user(&meta))
+}
+
 struct Ledger {
     dir: Dir,
     path: PathBuf,
@@ -136,6 +200,28 @@ impl Ledger {
         let held = self.withdraw(parent, dst, old)?;
         fs::remove_file(self.path.join(key))?;
         fs::remove_file(self.path.join(held))?;
+        Ok(())
+    }
+
+    /// A vendor refresh replaces the managed entry with a new regular file.
+    /// Quarantine it in the host-only registry without opening it, verify the
+    /// moved object is still the same regular single-link file owned by this
+    /// user, then delete it. A failed check restores it and refuses.
+    fn discard_refreshed(&self, parent: &Dir, dst: &Path, before: &str) -> Result<(), Error> {
+        let name = dst.file_name().ok_or(Error::Invalid)?;
+        if discardable_at(dst).as_deref() != Some(before) {
+            return Err(Error::LoginNeedsRelink);
+        }
+        let held = temporary();
+        parent
+            .move_new(name, &self.dir, held.as_ref())
+            .map_err(|_| Error::LoginNeedsRelink)?;
+        let moved = self.path.join(&held);
+        if discardable_at(&moved).as_deref() != Some(before) {
+            let _ = self.dir.move_new(held.as_ref(), parent, name);
+            return Err(Error::LoginNeedsRelink);
+        }
+        fs::remove_file(moved)?;
         Ok(())
     }
 
@@ -208,12 +294,20 @@ impl Ledger {
         if exists(&dst)? != old.is_some() {
             return Err(Error::LoginNeedsRelink);
         }
+        let mut refreshed = None;
         let prior_parent = if let Some(record) = &old {
-            let parent = Dir::private(parent_path)?;
-            if record.destination_parent != parent.identity()
-                || version(&dst, &record.source, self.copy).ok().as_ref() != Some(&record.version)
-            {
+            let parent = Dir::private(parent_path).map_err(|_| Error::LoginNeedsRelink)?;
+            if record.destination_parent != parent.identity() {
                 return Err(Error::LoginNeedsRelink);
+            }
+            if version(&dst, &record.source, self.copy).ok().as_ref() != Some(&record.version) {
+                if !is_refreshing(entry) {
+                    return Err(Error::LoginNeedsRelink);
+                }
+                let Some(identity) = discardable_at(&dst) else {
+                    return Err(Error::LoginNeedsRelink);
+                };
+                refreshed = Some(identity);
             }
             Some(parent)
         } else {
@@ -274,10 +368,10 @@ impl Ledger {
             .copy
             .then(|| polyclave_store::private_copy_digest(&file))
             .transpose()?;
-        if old
+        let unchanged = old
             .as_ref()
-            .is_some_and(|r| r.source == canonical && r.version.digest == digest)
-        {
+            .is_some_and(|r| r.source == canonical && r.version.digest == digest);
+        if refreshed.is_none() && unchanged {
             root.verify()?;
             return Ok(());
         }
@@ -304,10 +398,15 @@ impl Ledger {
         }
         let staged_key = self.copy.then(|| copy_key(&staged)).transpose()?;
         root.verify()?;
-        let held = old
-            .as_ref()
-            .map(|r| self.withdraw(&parent, &dst, r))
-            .transpose()?;
+        let held = if let Some(identity) = refreshed.as_deref() {
+            parent.verify().map_err(|_| Error::LoginNeedsRelink)?;
+            self.discard_refreshed(&parent, &dst, identity)?;
+            None
+        } else if let Some(record) = &old {
+            Some(self.withdraw(&parent, &dst, record)?)
+        } else {
+            None
+        };
         if let Err(e) = self.dir.move_new(pending.as_ref(), &parent, name) {
             if let Some(held) = held {
                 let _ = self.dir.move_new(held.as_ref(), &parent, name);
@@ -436,5 +535,35 @@ mod tests {
             }
             assert_eq!(fs::read(src).unwrap(), b"fixture2");
         }
+    }
+
+    #[test]
+    fn discardable_refresh_requires_regular_single_link_owned_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("token");
+        fs::write(&file, b"fixture").unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        assert!(discardable_identity(&meta, true).is_some());
+        assert!(discardable_identity(&meta, false).is_none());
+
+        let hard = dir.path().join("token-hard");
+        fs::hard_link(&file, &hard).unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        assert!(!single_link(&meta));
+        assert!(discardable_identity(&meta, true).is_none());
+        fs::remove_file(&hard).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("token-link");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(discardable_identity(&meta, true).is_none());
+        }
+
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let meta = fs::symlink_metadata(&folder).unwrap();
+        assert!(discardable_identity(&meta, true).is_none());
     }
 }
