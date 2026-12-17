@@ -10,7 +10,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | Batch 8, Hub infrastructure and the gate pipeline | 2026-12-04 – 12-08 | [batch8-hub-gate-pipeline-2026-12-04_12-08.md](docs/handoff/batch8-hub-gate-pipeline-2026-12-04_12-08.md) |
 | 8.2 Hub chat, agy ACP, 8.3 project delete, 8.4 CLI edition | 2026-12-08 – 12-09 | [hub-chat-agy-acp-cli-2026-12-08_12-09.md](docs/handoff/hub-chat-agy-acp-cli-2026-12-08_12-09.md) |
 | M00: pre-Batch-9 docs and MiniMax onboarding (mmx, mcode ACP/Worker/Hub/perm) | 2026-12-14 – 12-16 | [m00-docs-minimax-2026-12-14_12-16.md](docs/handoff/m00-docs-minimax-2026-12-14_12-16.md) |
-| A-class batch 1–6 integration and agy login fixes | 2026-12-16 | [integration-a-class-2026-12-16.md](docs/handoff/integration-a-class-2026-12-16.md) |
+| A-class batch 1–6 integration, agy login fixes, Windows CI and tests, dsh effort | 2026-12-16 – 12-17 | [integration-a-class-2026-12-16_12-17.md](docs/handoff/integration-a-class-2026-12-16_12-17.md) |
 
 ### Sections by file
 
@@ -72,39 +72,32 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - m00-oneshot-sandbox — agy and mcode one-shot reviewers and council seats under Seatbelt (with its merge review)
 - m00-oneshot-sandbox Task 3 — real mcode PR Gate review and council under Seatbelt
 
-**[integration-a-class-2026-12-16.md](docs/handoff/integration-a-class-2026-12-16.md)**
+**[integration-a-class-2026-12-16_12-17.md](docs/handoff/integration-a-class-2026-12-16_12-17.md)**
 - integration-batch1-6 — origin/main merged into the A-class batch 1–6 integration branch (with its two merge-review fixes and verdict)
 - agy-legacy-login — adopt agy login links in an open nested folder (with its verdict)
 - agy-unified-login — the agy Worker sandbox lets agy read its unified login (with its verdict)
 - windows-ci — gate the Unix-only tests so Windows compiles (with its verdict)
+- dsh-reasoning-effort — pass an explicit reasoning effort to DSH DeepSeek models (with its verdict)
+- windows-tests — make the workspace test suite pass on Windows (with its verdict)
 
-## Current state (2026-12-16)
+## Current state (2026-12-17)
 
-- **Active:** none. windows-tests merged (below): main is green on macOS and Windows for the first time since 12-09.
-- **Next:** none queued by the user.
-- **Dispatch models (user, 2026-12-16):** default Worker `agy` / `gemini-4-hydrogen-medium` / medium; review `claude` / `claude-sonnet-5-5` / medium, `review_only`. For windows-ci and windows-tests the user chose Worker `dsh` / `deepseek-official/deepseek-flash` / max with review agy hydrogen (windows-ci) and mcode `MiniMax-M4` / max (windows-tests). mcode/MiniMax stays supported.
+- **Active:** none. a-delivery-close merged (below), the first A-class follow-up group from the astra review (docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md).
+- **Next:** the remaining A-class follow-up groups (gate remote state; stop evidence and retention; read-only review and output; recovery and UX), each dispatched only after the user picks it. After them: Workers run host checks while coding (the host gate stays independent).
+- **Dispatch models (user, 2026-12-17):** default Worker `agy` / `gemini-4-hydrogen-medium` / medium; review `mcode` / `MiniMax-M4` (explicit model) / high, `review_only`. For windows-ci and windows-tests the user chose Worker `dsh` / `deepseek-official/deepseek-flash` / max with review agy hydrogen (windows-ci) and mcode `MiniMax-M4` / max (windows-tests). mcode/MiniMax stays supported.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user. dsh effort now works (dsh-reasoning-effort); DeepSeek native routes accept only low, high, max or none, and an explicit medium/xhigh is refused before launch.
 - **Open follow-ups:** mcode model "default" is M3.1-Flash, not M4; mmx 300 s non-stream limit; check whether an agy Hub needs the same unified-login entries; mcode depends on Homebrew Node; hub supervisor test slow failure (305 s); PR Gate list browser assertion; Seatbelt audit of the codex/claude/dsh one-shots (they rely on vendor flags only).
 
 ## Recent jobs
 
-## dsh-reasoning-effort — pass an explicit reasoning effort to DSH DeepSeek models (Codex-dispatched Worker DeepSeek; ported by the merge reviewer, 2026-12-16)
+## a-delivery-close — atomic settlement, ticket close and delivered state (Workers agy hydrogen-medium, review mcode MiniMax-M4 high; merge reviewer, 2026-12-17)
 
-Commits: bce0ed0 fix(adapters): pass reasoning effort to DSH DeepSeek models (DeepSeek, from the unpushed local branch lead/dsh-reasoning-effort @ 0bc42a9, ported onto main bde7834; conflicts in hub_api.rs, adapters lib.rs and runner.rs resolved by keeping main's one-shot Scratch path and login errors and adding the three DSH errors); 5a1c2b2 fix(polyclaved): use the dsh effort expectation on Windows too (merge reviewer; Windows clippy unused variable in the new test).
-Behavior: dsh `supports_reasoning_effort` true; explicit low/high/max is written into the `agent-default-model` overlay for Worker, review_only, Hub, Manager and one-shot paths; no effort leaves the user's profile and native default (no runner default of medium for dsh); DeepSeek native routes refuse explicit medium/xhigh before launch; an unreadable profile or a non-literal `agent-default-model` config fails closed.
-Tests: new tests only (dsh_hub_effort.rs, adapters and core worker tests, hub_api one-shot test). Host: fmt, clippy -D warnings, workspace tests clean (61 suites ok).
+Work list: docs/superpowers/plans/2026-12-17-polyclave-v5-a-delivery-close.md (the first A-class follow-up group, "delivery and ticket close", from the astra review). Ticket tf0499dc1, 5/5 Runs: Workers r36623616, r9cd592f3, r53c742b0; review rcbe4eeeb; fix r253f4e98.
+Commits: 610e154 docs(plans): add a-delivery-close work list; ca42bb7 fix(hub): make gate settlement and recovery atomic and idempotent (R57); 67f5d3c fix(hub): unify ticket close with delivered members and merger exceptions (R58/S2-C19); 7994f00 fix(ui): show local branch publication and integration truthfully (R56); 3b0b368 fix(hub): make the a-delivery-close branch compile and rustfmt clean (merge reviewer: `actor` moved into the blocking closure, MirrorManager built with a root, rustfmt); cd3718a fix(hub): finish settlement recovery and repair the local recovery test (fix Run: fixture repo paths and gate status Approved before the approval call); 877b1ef fix(hub): create the test MirrorManager root before use (merge reviewer, fixing 3b0b368).
+Changes: one `checkpoint_hosted` settlement path for the PR Gate immediate merge and the SCM observer poll, with the approver frozen at approval and recovery that never merges twice; `ensure_ticket_close` closes on delivered members and records merger anomalies; the inspector labels a local-only per-run publish "published (not merged)" (review tone) and keeps "merged" for a real local job-branch merge.
+Review: rcbe4eeeb (mcode M4 high, review_only, valid) on 7994f00: APPROVE WITH NITS. It could not run cargo, so it did not see that 7994f00 did not compile. Nits left open: `record_remote_merge` is still pub with no production caller; the `ensure_ticket_close` join widened to `r.ticket_id = g.ticket_id` needs a negative test; `localPublishHint` is unreachable; `LocalResult` still writes in two steps (out of scope); the pr-gate-approval.mjs change is not named in its commit body (it only adds a block; existing assertions unchanged).
+Tests: new tests only, plus the added block in pr-gate-approval.mjs. The acceptance test `hosted_approval_interrupt_between_landing_and_settlement_recovers_without_second_merge` fails with hub pr_gate.rs, scm_observer.rs and settlement.rs restored to main's versions. Host at 877b1ef: fmt, clippy -D warnings, workspace tests (61 suites ok), UI typecheck, build and test:browser all clean.
 
-### Merge review verdict — dsh-reasoning-effort (merge reviewer, 2026-12-16): MERGED
+### Merge review verdict — a-delivery-close (merge reviewer, 2026-12-17): MERGED
 
-main fast-forwarded to 5a1c2b2. CI at 5a1c2b2 (check run 49911799751): macOS success, privacy-scan success, Windows fmt and clippy pass; `cargo test` stops at the known `copied_login_requires_identity_and_content_and_only_revokes_the_copy` failure (from 1afdb2e; windows-tests follow-up). Risk to watch: if the user's dsh headless `agent-default-model` config is not literal, dsh launches now fail closed with DshModelConfigUnresolved; the first windows-tests dispatch will show it. The old local branch lead/dsh-reasoning-effort and its worktree stay until Codex or the user removes them.
-
-## windows-tests — make the workspace test suite pass on Windows (Worker dsh deepseek-flash max, review mcode MiniMax-M4 max; merge reviewer, 2026-12-17)
-
-Commits: f82a4c9 fix(windows): make the workspace test suite pass on Windows; 6dedebf ci: run all workspace test binaries with --no-fail-fast (diagnosis only); 13a16a8 style(os): rustfmt the Windows token helpers (merge reviewer); febb9ea fix(adapters): record published copy identity across NTFS tunneling; 1a78277 fix(tests): make two Windows test fixtures path-portable; dfaa411 fix(polyclaved): encode Claude project dirs safely in project cleanup; fad5618 revert: drop --no-fail-fast from the workspace test command; a899cec style(os): rustfmt the Windows file key helper (merge reviewer). Runs rf5bf4f2c and rdeb7e67e (dsh, effort max applied: the overlay carried `reasoningEffort: max`), ticket t7ef7fb8a 4/4.
-Changes: the Windows private-entry check accepts the token's default owner (TokenOwner, Administrators when elevated) as well as the user, with the private DACL check unchanged; write_private_file shares read/write/delete (fixes concurrent daemon start ERROR_SHARING_VIOLATION); the login ledger records the published copy's identity, and on Windows compares copies by volume serial + file index because NTFS tunneling rewrites creation time (relink check unchanged); project cleanup uses Claude's current dir encoding and skips any name that is not one ordinary component (containment kept); mmx_text gated `#![cfg(unix)]` (POSIX shell fakes); two test fixtures made path-portable; a Python fake uses `python` on Windows.
-Review: re5659017 (mcode M4 max, review_only) on 6dedebf: REQUEST CHANGES with the single blocker fmt (fixed in 13a16a8); it accepted the TokenOwner and share-mode changes as not weakening security. Marked valid_review false (missing report sections). The fix Run rdeb7e67e had no review Run (budget used); the merge reviewer read it.
-Tests: no assertion in main weakened; gated and changed tests named in their commit bodies. The diagnosis run with --no-fail-fast (check run 49933840074) listed 9 Windows failures, all addressed. Host: fmt, clippy -D warnings, workspace tests clean (61 suites).
-
-### Merge review verdict — windows-tests (merge reviewer, 2026-12-17): MERGED
-
-main fast-forwarded to a899cec. CI at a899cec (check run 49940178327): Windows success, privacy-scan success; macOS first attempt timed out in the offline browser test (offline-browser.mjs:167, no UI change on the branch), rerun success. Known flakes seen: that browser test and `dsh_supervised_cli_hub_runs_read_only_with_mcp_overlay_and_real_jsonl` (macOS, passed 3/3 on the host). Not verified on a real Windows machine; CI only.
+main fast-forwarded to 877b1ef. CI at 877b1ef (check run 49972142765): macOS success, Windows success; privacy-scan success. Hand check at 1440x900 and 375x812 through the pr-gate-approval fixture in Chrome: the local publish card shows an orange "published (not merged)" pill with "not integrated" in its detail, the picker option reads "g_local_pub · published (not merged) · local/repo"; the local job-branch merge shows a blue "merged" pill; no horizontal overflow at 375. Screenshots were looked at and not committed. The review nits above stay open as follow-ups.
