@@ -9958,6 +9958,21 @@ async fn immediate_merge_requires_a_pinned_receipt_or_a_single_matching_readback
 #[tokio::test]
 async fn hosted_approval_interrupt_between_landing_and_settlement_recovers_without_second_merge() {
     let fix = setup_git_and_store();
+    let project = polyclave_os::canonical_real_path(&fix._dir.path().join("work"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mirror = fix.mirror.to_string_lossy().into_owned();
+    fix.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE runs SET repo_cwd=?1, mirror_remote=?2 WHERE id='run1'",
+                [&project, &mirror],
+            )?;
+            db.execute("UPDATE tickets SET repo_cwd=?1 WHERE id='t1'", [&project])?;
+            Ok(())
+        })
+        .unwrap();
     let scm = RacingScm::new(EnableAnswer::Armed);
     scm.set_head(&fix.good_head_sha);
     *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
@@ -10084,6 +10099,7 @@ async fn local_job_merge_recovery_freezes_original_approver_and_candidate() {
                     "UPDATE runs SET repo_cwd=?1, base_sha=?2 WHERE id='run1'",
                     [&repo, &base],
                 )?;
+                db.execute("UPDATE tickets SET repo_cwd=?1 WHERE id='t1'", [&repo])?;
                 Ok(())
             }
         })
@@ -10106,6 +10122,9 @@ async fn local_job_merge_recovery_freezes_original_approver_and_candidate() {
             Some(ScmPolicy::LocalOnly),
             None,
         )
+        .unwrap();
+    fix.store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
         .unwrap();
     let gate = fix.store.await_human_approval(&gate.id, &head_sha).unwrap();
 
