@@ -12,8 +12,8 @@ pub mod role_presets;
 mod scm_cursors;
 pub mod test_results;
 pub use hub::{
-    ApiHistoryRow, HubCompletion, HubMessage, HubTurn, ThreadDelta, TicketBasis, TicketIntent,
-    HOST_OBSERVATION_KIND,
+    ApiHistoryRow, HubCompletion, HubMessage, HubTurn, LeadMergeRunEvidence, LeadMergeSettlement,
+    ThreadDelta, TicketBasis, TicketIntent, HOST_OBSERVATION_KIND,
 };
 pub use project_delete::{DeletedProject, LiveWork};
 pub use publish::{insert_run_origin_snapshot, OriginSnapshot};

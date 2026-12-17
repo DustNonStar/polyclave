@@ -4232,3 +4232,95 @@ fn close_ticket_refuses_designated_merger_anomaly() {
 
     assert_completion_blocked(&store);
 }
+
+#[test]
+fn lead_merge_settlement_settles_close_and_keeps_anomaly_and_unresolved_blocked() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "UPDATE runs SET status='done', result_sha='sha1', result_source='agent' WHERE id='run';
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w2','w2','worker','repo','profile','test','now'),
+                           ('w3','w3','worker','repo','profile','test','now');
+                 INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                     mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,created_at,updated_at)
+                     VALUES('r_accept','ticket','hub','w2','req2','repo','codex','task2','mirror','main','base','sha2','done','user','accept','now','now'),
+                           ('r_fail','ticket','hub','w3','req3','repo','codex','task3','mirror','main','base',NULL,'failed','user','confirm_failed','now','now');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    assert_completion_blocked(&store);
+    let (_, _, candidates) = store.lead_merge_candidates("ticket").unwrap();
+    assert_eq!(candidates.len(), 2);
+
+    let merged_sha = "0123456789abcdef0123456789abcdef01234567";
+    let settled = store
+        .record_lead_merge_settlement("ticket", merged_sha, "merge-reviewer", &candidates)
+        .unwrap();
+    assert_eq!(settled.merged_sha, merged_sha);
+    assert_eq!(settled.merger, "merge-reviewer");
+    assert_eq!(settled.runs.len(), 2);
+
+    // Idempotent for identical evidence.
+    let again = store
+        .record_lead_merge_settlement("ticket", merged_sha, "merge-reviewer", &candidates)
+        .unwrap();
+    assert_eq!(again, settled);
+
+    // Conflicting merged_sha or merger is refused.
+    assert!(store
+        .record_lead_merge_settlement(
+            "ticket",
+            "ffffffffffffffffffffffffffffffffffffffff",
+            "merge-reviewer",
+            &candidates,
+        )
+        .is_err());
+    assert!(store
+        .record_lead_merge_settlement("ticket", merged_sha, "other-merger", &candidates)
+        .is_err());
+
+    // A gate with merger_anomaly still blocks close even with lead-merge settlement.
+    let gate = store
+        .create_pr_gate_with_policy(
+            NewPrGate {
+                run_id: "run".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feature/run".into(),
+                base_sha: "base".into(),
+                head_sha: "sha1".into(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(polyclave_proto::ScmPolicy::DesignatedMerger),
+            Some("designated-bot".into()),
+        )
+        .unwrap();
+    store
+        .record_pr_opened(&gate.id, 43, "https://github.com/org/repo/pull/43")
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+        .unwrap();
+    store.await_human_approval(&gate.id, "sha1").unwrap();
+    let awaiting = store.approve_pr_gate(&gate.id, "sha1").unwrap();
+    store.record_merger_comment(&gate.id, "sha1").unwrap();
+    let (_, anomaly) = store
+        .record_remote_merge(&awaiting, "sha1", Some("impostor"))
+        .unwrap();
+    assert_eq!(anomaly, Some("designated merger does not match"));
+    assert_completion_blocked(&store);
+
+    // Removing the anomaly gate allows close with the recorded lead-merge evidence.
+    store
+        .write(|db| {
+            db.execute("DELETE FROM pr_gates WHERE id=?1", [&gate.id])?;
+            Ok(())
+        })
+        .unwrap();
+    let closed = store.close_ticket("ticket", "done").unwrap();
+    assert_eq!(closed.status, "done");
+}

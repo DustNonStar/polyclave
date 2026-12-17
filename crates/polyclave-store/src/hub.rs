@@ -17,7 +17,15 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             session_id TEXT NOT NULL,profile_id TEXT NOT NULL,
             handle TEXT NOT NULL, model TEXT NOT NULL, digests_json TEXT NOT NULL,
             PRIMARY KEY(session_id,profile_id),
-            FOREIGN KEY(session_id,profile_id) REFERENCES hub_provider_threads(session_id,profile_id) ON DELETE CASCADE);",
+            FOREIGN KEY(session_id,profile_id) REFERENCES hub_provider_threads(session_id,profile_id) ON DELETE CASCADE);
+         CREATE TABLE IF NOT EXISTS ticket_lead_merges(
+            ticket_id   TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+            run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            result_sha  TEXT NOT NULL,
+            merged_sha  TEXT NOT NULL,
+            merger      TEXT NOT NULL,
+            verified_at TEXT NOT NULL,
+            PRIMARY KEY(ticket_id, run_id));",
     )?;
     Ok(())
 }
@@ -137,6 +145,21 @@ fn insert_hub_input(
 /// The `metadata_json.kind` the host writes on a message it observed rather than
 /// received from the person: an external PR comment, a review, a CI result.
 pub const HOST_OBSERVATION_KIND: &str = "scm_observation";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeRunEvidence {
+    pub run_id: String,
+    pub result_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeSettlement {
+    pub ticket_id: String,
+    pub merged_sha: String,
+    pub merger: String,
+    pub verified_at: String,
+    pub runs: Vec<LeadMergeRunEvidence>,
+}
 
 impl Store {
     pub fn project_hub(&self, repo_cwd: &str, name_if_new: &str) -> Result<(String, bool)> {
@@ -839,6 +862,21 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeRunEvidence {
+    pub run_id: String,
+    pub result_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeSettlement {
+    pub ticket_id: String,
+    pub merged_sha: String,
+    pub merger: String,
+    pub verified_at: String,
+    pub runs: Vec<LeadMergeRunEvidence>,
+}
+
 impl Store {
     pub fn register_manager(
         &self,
@@ -981,6 +1019,21 @@ pub struct TicketIntent {
     pub limit: u32,
     pub status: String,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeRunEvidence {
+    pub run_id: String,
+    pub result_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeSettlement {
+    pub ticket_id: String,
+    pub merged_sha: String,
+    pub merger: String,
+    pub verified_at: String,
+    pub runs: Vec<LeadMergeRunEvidence>,
+}
+
 impl Store {
     /// Call in the transaction changing the ticket, including a tool's combined
     /// title/status edit. Cancellation stops admissions; it never certifies delivery.
@@ -1023,20 +1076,39 @@ impl Store {
                   AND prev.id != s.run_id
             )
             SELECT EXISTS(SELECT 1 FROM runs r WHERE r.ticket_id=?1 AND (
-                r.status!='done' OR r.result_source='user' OR r.resolution='accept'
-                OR (r.review_only=0 AND r.result_sha IS NOT NULL AND (
-                    r.result_source IS NOT 'agent' OR NOT (
-                        EXISTS (
-                            SELECT 1 FROM pr_gates g WHERE g.ticket_id=r.ticket_id
-                            AND g.status='merged' AND g.merger_anomaly IS NULL
-                            AND g.head_sha=r.result_sha
-                            AND g.kind='per_run' AND g.run_id=r.id AND g.base_sha=r.base_sha
-                        )
-                        OR EXISTS (
-                            SELECT 1 FROM settled_job_runs s WHERE s.run_id=r.id
-                        )
+                (r.status!='done' AND r.resolution IS NULL)
+                OR (
+                    r.status='done' AND (
+                        (r.review_only=1 AND (r.result_source='user' OR r.resolution='accept'))
+                        OR (r.review_only=0 AND r.result_sha IS NULL AND (r.result_source='user' OR r.resolution='accept'))
+                        OR (r.review_only=0 AND r.result_sha IS NOT NULL AND NOT (
+                            (
+                                r.result_source='agent'
+                                AND (r.resolution IS NULL OR r.resolution!='accept')
+                                AND (
+                                    EXISTS (
+                                        SELECT 1 FROM pr_gates g WHERE g.ticket_id=r.ticket_id
+                                        AND g.status='merged' AND g.merger_anomaly IS NULL
+                                        AND g.head_sha=r.result_sha
+                                        AND g.kind='per_run' AND g.run_id=r.id AND g.base_sha=r.base_sha
+                                    )
+                                    OR EXISTS (
+                                        SELECT 1 FROM settled_job_runs s WHERE s.run_id=r.id
+                                    )
+                                )
+                            )
+                            OR (
+                                (r.result_source='agent' OR (r.result_source='user' AND r.resolution='accept'))
+                                AND EXISTS (
+                                    SELECT 1 FROM ticket_lead_merges m
+                                    WHERE m.ticket_id=r.ticket_id
+                                      AND m.run_id=r.id
+                                      AND m.result_sha=r.result_sha
+                                )
+                            )
+                        ))
                     )
-                ))))",
+                )))",
             [ticket],
             |r| r.get(0),
         )?;
@@ -1107,6 +1179,163 @@ impl Store {
                 params![ticket, status, now(db)?],
             )?;
             publish_ticket(db, &ticket)
+        })
+    }
+
+    pub fn lead_merge_candidates(
+        &self,
+        ticket: &str,
+    ) -> Result<(String, String, Vec<LeadMergeRunEvidence>)> {
+        let ticket = ticket.to_owned();
+        self.read(move |db| {
+            let t = load_ticket(db, &ticket).map_err(|e| match e {
+                Error::NotFound => Error::Missing("ticket not found".into()),
+                other => other,
+            })?;
+            if t.status == "cancelled" {
+                return Err(Error::Refused("this ticket is already cancelled".into()));
+            }
+            let runs = query_lead_merge_runs(db, &ticket)?;
+            if runs.is_empty() {
+                return Err(Error::Refused(
+                    "this ticket has no delivered worker runs to settle".into(),
+                ));
+            }
+            Ok((t.repo, t.status, runs))
+        })
+    }
+
+    pub fn record_lead_merge_settlement(
+        &self,
+        ticket: &str,
+        merged_sha: &str,
+        merger: &str,
+        expected_runs: &[LeadMergeRunEvidence],
+    ) -> Result<LeadMergeSettlement> {
+        let ticket = ticket.to_owned();
+        let merged_sha = merged_sha.to_owned();
+        let merger = merger.to_owned();
+        let expected_runs = expected_runs.to_vec();
+        self.write(move |db| {
+            let t = load_ticket(db, &ticket).map_err(|e| match e {
+                Error::NotFound => Error::Missing("ticket not found".into()),
+                other => other,
+            })?;
+            if t.status == "cancelled" {
+                return Err(Error::Refused("this ticket is already cancelled".into()));
+            }
+            let current_runs = query_lead_merge_runs(db, &ticket)?;
+            if current_runs != expected_runs {
+                return Err(Error::Refused(
+                    "ticket delivered runs changed during verification; retry".into(),
+                ));
+            }
+            if current_runs.is_empty() {
+                return Err(Error::Refused(
+                    "this ticket has no delivered worker runs to settle".into(),
+                ));
+            }
+
+            let mut existing_stmt = db.prepare(
+                "SELECT run_id, result_sha, merged_sha, merger, verified_at
+                 FROM ticket_lead_merges
+                 WHERE ticket_id=?1
+                 ORDER BY run_id ASC",
+            )?;
+            let existing: Vec<(String, String, String, String, String)> = existing_stmt
+                .query_map([&ticket], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut existing_by_run = std::collections::HashMap::new();
+            let mut existing_verified_at: Option<String> = None;
+            for (run_id, result_sha, prev_merged_sha, prev_merger, verified_at) in existing {
+                if prev_merged_sha != merged_sha || prev_merger != merger {
+                    return Err(Error::Refused(
+                        "conflicting lead-merge settlement already recorded for this ticket".into(),
+                    ));
+                }
+                if existing_verified_at.is_none() {
+                    existing_verified_at = Some(verified_at.clone());
+                }
+                existing_by_run.insert(run_id, result_sha);
+            }
+
+            let mut all_present = true;
+            for run in &current_runs {
+                match existing_by_run.get(&run.run_id) {
+                    Some(prev_result_sha) if prev_result_sha != &run.result_sha => {
+                        return Err(Error::Refused(format!(
+                            "conflicting result_sha already recorded for run {}",
+                            run.run_id
+                        )));
+                    }
+                    Some(_) => {}
+                    None => all_present = false,
+                }
+            }
+
+            if t.status == "done" && !all_present {
+                return Err(Error::Refused("this ticket is already done".into()));
+            }
+
+            let verified_at = if all_present {
+                match existing_verified_at {
+                    Some(ts) => ts,
+                    None => now(db)?,
+                }
+            } else {
+                let stamp = now(db)?;
+                for run in &current_runs {
+                    db.execute(
+                        "INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(ticket_id, run_id) DO NOTHING",
+                        params![ticket, run.run_id, run.result_sha, merged_sha, merger, stamp],
+                    )?;
+                }
+                stamp
+            };
+
+            Ok(LeadMergeSettlement {
+                ticket_id: ticket,
+                merged_sha,
+                merger,
+                verified_at,
+                runs: current_runs,
+            })
+        })
+    }
+
+    pub fn lead_merge_settlement(&self, ticket: &str) -> Result<Option<LeadMergeSettlement>> {
+        let ticket = ticket.to_owned();
+        self.read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT run_id, result_sha, merged_sha, merger, verified_at
+                 FROM ticket_lead_merges
+                 WHERE ticket_id=?1
+                 ORDER BY run_id ASC",
+            )?;
+            let rows: Vec<(String, String, String, String, String)> = stmt
+                .query_map([&ticket], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let Some((_, _, merged_sha, merger, verified_at)) = rows.first().cloned() else {
+                return Ok(None);
+            };
+            let runs = rows
+                .into_iter()
+                .map(|(run_id, result_sha, _, _, _)| LeadMergeRunEvidence { run_id, result_sha })
+                .collect();
+            Ok(Some(LeadMergeSettlement {
+                ticket_id: ticket,
+                merged_sha,
+                merger,
+                verified_at,
+                runs,
+            }))
         })
     }
     pub fn extend_ticket_budget(&self, ticket: &str, add: u32) -> Result<TicketIntent> {
@@ -1371,10 +1600,45 @@ fn load_ticket(db: &Connection, id: &str) -> Result<TicketIntent> {
     .optional()?
     .ok_or(Error::NotFound)
 }
+fn query_lead_merge_runs(db: &Connection, ticket: &str) -> Result<Vec<LeadMergeRunEvidence>> {
+    let mut stmt = db.prepare(
+        "SELECT id, result_sha FROM runs
+         WHERE ticket_id=?1
+           AND status='done'
+           AND review_only=0
+           AND result_sha IS NOT NULL
+           AND (result_source='agent' OR (result_source='user' AND resolution='accept'))
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let runs = stmt
+        .query_map([ticket], |r| {
+            Ok(LeadMergeRunEvidence {
+                run_id: r.get(0)?,
+                result_sha: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(runs)
+}
 pub(crate) fn publish_ticket(db: &Connection, id: &str) -> Result<TicketIntent> {
     let t = load_ticket(db, id)?;
     Store::append_change(db, ChangeTopic::Ticket, id, &serde_json::to_value(&t)?)?;
     Ok(t)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeRunEvidence {
+    pub run_id: String,
+    pub result_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeSettlement {
+    pub ticket_id: String,
+    pub merged_sha: String,
+    pub merger: String,
+    pub verified_at: String,
+    pub runs: Vec<LeadMergeRunEvidence>,
 }
 
 impl Store {
@@ -1444,6 +1708,21 @@ impl Store {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeRunEvidence {
+    pub run_id: String,
+    pub result_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeSettlement {
+    pub ticket_id: String,
+    pub merged_sha: String,
+    pub merger: String,
+    pub verified_at: String,
+    pub runs: Vec<LeadMergeRunEvidence>,
+}
+
 impl Store {
     pub fn hub_tickets(&self) -> Result<Vec<TicketIntent>> {
         self.read(|db| {
@@ -1455,6 +1734,21 @@ impl Store {
         })
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeRunEvidence {
+    pub run_id: String,
+    pub result_sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadMergeSettlement {
+    pub ticket_id: String,
+    pub merged_sha: String,
+    pub merger: String,
+    pub verified_at: String,
+    pub runs: Vec<LeadMergeRunEvidence>,
+}
+
 impl Store {
     pub fn hub_local_usage(&self) -> Result<Vec<Value>> {
         self.read(|db|{

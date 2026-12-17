@@ -213,6 +213,7 @@ pub fn router(hub: Hub) -> Router {
         .route("/tickets", axum::routing::get(tickets))
         .route("/tickets/{id}/extend", post(extend_ticket))
         .route("/tickets/{id}/close", post(close_ticket))
+        .route("/tickets/{id}/settle-lead-merge", post(settle_lead_merge))
         .route("/profiles", axum::routing::get(profiles))
         .route("/sessions/{id}/profile", post(profile))
         .route("/sessions/{id}/messages", post(enqueue).get(messages))
@@ -953,6 +954,32 @@ async fn close_ticket(
     })
     .await?;
     Ok(Json(json!(ticket)))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettleLeadMerge {
+    merged_sha: String,
+    merger: String,
+}
+async fn settle_lead_merge(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    Path(id): Path<String>,
+    Json(req): Json<SettleLeadMerge>,
+) -> Reply {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner token required",
+        ));
+    }
+    let settled = run_blocking(move || {
+        hub.settle_lead_merge(&id, &req.merged_sha, &req.merger)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(settled)))
 }
 async fn extend_ticket(
     State(hub): State<Hub>,

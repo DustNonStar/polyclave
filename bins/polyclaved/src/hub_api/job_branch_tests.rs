@@ -2621,3 +2621,317 @@ async fn restart_with_newly_required_reviewer_seat_stops_without_model_run() {
 
     hub.close().await;
 }
+
+fn init_real_git_repo(repo: &std::path::Path) -> String {
+    git_cmd(repo, &["init", "-b", "main"]);
+    git_cmd(repo, &["config", "user.name", "Test User"]);
+    git_cmd(repo, &["config", "user.email", "test@example.invalid"]);
+    git_cmd(repo, &["add", "."]);
+    git_cmd(repo, &["commit", "-m", "base"]);
+    git_cmd(repo, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_closes_hand_merged_lead_branch_through_http_and_refuses_invalid_ancestry() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Create a lead branch with two Worker result commits, then fast-forward main.
+    git_cmd(&repo, &["checkout", "-b", "lead/a-ticket-close"]);
+    std::fs::write(repo.join("one.txt"), "one\n").unwrap();
+    git_cmd(&repo, &["add", "one.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit 1"]);
+    let c1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    std::fs::write(repo.join("two.txt"), "two\n").unwrap();
+    git_cmd(&repo, &["add", "two.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit 2"]);
+    let c2_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Create an unmerged side branch commit not in main.
+    git_cmd(&repo, &["checkout", "-b", "side/unmerged", &base_sha]);
+    std::fs::write(repo.join("side.txt"), "side\n").unwrap();
+    git_cmd(&repo, &["add", "side.txt"]);
+    git_cmd(&repo, &["commit", "-m", "unmerged side commit"]);
+    let unmerged_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Fast-forward main to c2_sha.
+    git_cmd(&repo, &["checkout", "main"]);
+    git_cmd(&repo, &["merge", "--ff-only", "lead/a-ticket-close"]);
+    assert_eq!(git_cmd(&repo, &["rev-parse", "main"]).trim(), c2_sha);
+
+    let ticket_id = "t-hand-merge";
+    insert_ticket(&hub.store, ticket_id, "hub", &repo_str, 4, "active");
+    let c1_db = c1_sha.clone();
+    let c2_db = c2_sha.clone();
+    let base_db = base_sha.clone();
+    let repo_db = repo_str.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-hm-1','W1','worker',?1,'api','m1','now'),
+                       ('w-hm-2','W2','worker',?1,'api','m1','now'),
+                       ('w-hm-3','W3','worker',?1,'api','m1','now'),
+                       ('w-hm-4','W4','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                 VALUES('r-hm-1',?1,'hub','w-hm-1','req-hm-1',?2,'agy','task1','mirror','main',?3,?4,'done','agent',NULL,0,'2026-12-17T00:00:01Z','2026-12-17T00:00:01Z'),
+                       ('r-hm-2',?1,'hub','w-hm-2','req-hm-2',?2,'agy','task2','mirror','lead/a-ticket-close',?4,?5,'done','user','accept',0,'2026-12-17T00:00:02Z','2026-12-17T00:00:02Z'),
+                       ('r-hm-fail',?1,'hub','w-hm-3','req-hm-3',?2,'agy','task3','mirror','main',?3,NULL,'failed','user','confirm_failed',0,'2026-12-17T00:00:03Z','2026-12-17T00:00:03Z'),
+                       ('r-hm-rev',?1,'hub','w-hm-4','req-hm-4',?2,'mcode','review','mirror','main',?3,NULL,'done','agent',NULL,1,'2026-12-17T00:00:04Z','2026-12-17T00:00:04Z')",
+                params![ticket_id, repo_db, base_db, c1_db, c2_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+    let settle_uri = format!("/api/tickets/{ticket_id}/settle-lead-merge");
+    let close_uri = format!("/api/tickets/{ticket_id}/close");
+
+    // 1. A merged SHA not in main is refused.
+    let not_in_main = app
+        .clone()
+        .oneshot(authed_post(
+            &settle_uri,
+            json!({ "merged_sha": unmerged_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(not_in_main.status(), StatusCode::CONFLICT);
+
+    // 2. A merged SHA in main where a result commit is not an ancestor is refused.
+    let not_ancestor = app
+        .clone()
+        .oneshot(authed_post(
+            &settle_uri,
+            json!({ "merged_sha": base_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(not_ancestor.status(), StatusCode::CONFLICT);
+
+    // 3. Before verified settlement, normal close is refused.
+    let pre_close = app
+        .clone()
+        .oneshot(authed_post(&close_uri, json!({ "status": "done" })))
+        .await
+        .unwrap();
+    assert_eq!(pre_close.status(), StatusCode::CONFLICT);
+
+    // 4. Verified settlement succeeds and persists evidence.
+    let settled = app
+        .clone()
+        .oneshot(authed_post(
+            &settle_uri,
+            json!({ "merged_sha": c2_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settled.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(settled.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let settled_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(settled_json["ticket_id"], ticket_id);
+    assert_eq!(settled_json["merged_sha"], c2_sha);
+    assert_eq!(settled_json["merger"], "merge-reviewer");
+    assert_eq!(settled_json["runs"].as_array().unwrap().len(), 2);
+    assert!(hub
+        .store
+        .lead_merge_settlement(ticket_id)
+        .unwrap()
+        .is_some());
+
+    // 5. Idempotent for the same evidence, conflicting for different evidence.
+    let repeat = app
+        .clone()
+        .oneshot(authed_post(
+            &settle_uri,
+            json!({ "merged_sha": c2_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(repeat.status(), StatusCode::OK);
+
+    let conflict = app
+        .clone()
+        .oneshot(authed_post(
+            &settle_uri,
+            json!({ "merged_sha": c2_sha, "merger": "other-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // 6. Normal close succeeds and marks the ticket done.
+    let closed = app
+        .oneshot(authed_post(&close_uri, json!({ "status": "done" })))
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), StatusCode::OK);
+    assert_eq!(
+        hub.store.hub_ticket_mandate(ticket_id).unwrap().0.status,
+        "done"
+    );
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_still_blocks_pending_unresolved_and_merger_anomaly() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    git_cmd(&repo, &["checkout", "-b", "lead/t-block"]);
+    std::fs::write(repo.join("work.txt"), "work\n").unwrap();
+    git_cmd(&repo, &["add", "work.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit"]);
+    let c1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    git_cmd(&repo, &["checkout", "main"]);
+    git_cmd(&repo, &["merge", "--ff-only", "lead/t-block"]);
+
+    // Case A: unresolved failed run, then pending run, still block close after settlement.
+    insert_ticket(&hub.store, "t-block-run", "hub", &repo_str, 4, "active");
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let c1_db = c1_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-br-1','W1','worker',?1,'api','m1','now'),
+                       ('w-br-2','W2','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                 VALUES('r-br-1','t-block-run','hub','w-br-1','req-br-1',?1,'agy','done-work','mirror','main',?2,?3,'done','agent','now','now'),
+                       ('r-br-2','t-block-run','hub','w-br-2','req-br-2',?1,'agy','unresolved','mirror','main',?2,NULL,'failed',NULL,'now','now')",
+                params![repo_db, base_db, c1_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+    let settle_a = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-block-run/settle-lead-merge",
+            json!({ "merged_sha": c1_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settle_a.status(), StatusCode::OK);
+
+    let close_unresolved = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-block-run/close",
+            json!({ "status": "done" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(close_unresolved.status(), StatusCode::CONFLICT);
+
+    hub.store
+        .write(|db| {
+            db.execute("UPDATE runs SET status='pending' WHERE id='r-br-2'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let close_pending = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-block-run/close",
+            json!({ "status": "done" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(close_pending.status(), StatusCode::CONFLICT);
+
+    // Case B: a gate with merger_anomaly still blocks close after settlement.
+    insert_ticket(&hub.store, "t-block-anom", "hub", &repo_str, 4, "active");
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let c1_db = c1_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-ba-1','W1','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                 VALUES('r-ba-1','t-block-anom','hub','w-ba-1','req-ba-1',?1,'agy','work','mirror','main',?2,?3,'done','agent','now','now')",
+                params![repo_db, base_db, c1_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let gate = hub
+        .store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id: "r-ba-1".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feature/ba".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c1_sha.clone(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(polyclave_proto::ScmPolicy::DesignatedMerger),
+            Some("designated-bot".into()),
+        )
+        .unwrap();
+    hub.store
+        .record_pr_opened(&gate.id, 99, "https://github.com/org/repo/pull/99")
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    hub.store.await_human_approval(&gate.id, &c1_sha).unwrap();
+    let awaiting = hub.store.approve_pr_gate(&gate.id, &c1_sha).unwrap();
+    hub.store.record_merger_comment(&gate.id, &c1_sha).unwrap();
+    let (_, anomaly) = hub
+        .store
+        .record_remote_merge(&awaiting, &c1_sha, Some("impostor"))
+        .unwrap();
+    assert_eq!(anomaly, Some("designated merger does not match"));
+
+    let settle_b = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-block-anom/settle-lead-merge",
+            json!({ "merged_sha": c1_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settle_b.status(), StatusCode::OK);
+
+    let close_anom = app
+        .oneshot(authed_post(
+            "/api/tickets/t-block-anom/close",
+            json!({ "status": "done" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(close_anom.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        hub.store.hub_ticket_mandate("t-block-anom").unwrap().0.status,
+        "active"
+    );
+
+    hub.close().await;
+}

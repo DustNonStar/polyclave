@@ -121,6 +121,16 @@ async fn grants_not_transport_control_ticket_management_and_project_registration
             Some(json!({"status":"done"})),
         )
         .await;
+    legacy
+        .denied(
+            &app,
+            "/api/tickets/budget/settle-lead-merge",
+            Some(json!({
+                "merged_sha": "0123456789abcdef0123456789abcdef01234567",
+                "merger": "merge-reviewer"
+            })),
+        )
+        .await;
     assert_eq!(
         legacy
             .json(&app, "/api/sessions", None)

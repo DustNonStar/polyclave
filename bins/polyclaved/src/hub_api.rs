@@ -490,10 +490,7 @@ async fn run_seat_one_shot_in_snapshot(
     }
 }
 
-/// The commit `repo` has checked out: the commit a council seat snapshot is
-/// detached at. `Err` names why there is none, so the seat is refused instead
-/// of falling back to the live checkout.
-fn repo_head_commit(repo: &FsPath) -> Result<String, String> {
+fn run_clean_git(repo: &FsPath, args: &[&str]) -> Result<std::process::Output, String> {
     let git = polyclave_os::resolve_cli_binary(FsPath::new("git"))
         .map_err(|_| "git was not found on PATH".to_owned())?;
     let mut cmd = std::process::Command::new(git);
@@ -506,8 +503,7 @@ fn repo_head_commit(repo: &FsPath) -> Result<String, String> {
             cmd.env_remove(key);
         }
     }
-    let out = cmd
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -515,9 +511,20 @@ fn repo_head_commit(repo: &FsPath) -> Result<String, String> {
         .stdin(std::process::Stdio::null())
         .arg("-C")
         .arg(repo)
-        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .args(args)
         .output()
-        .map_err(|err| format!("could not run git in `{}`: {err}", repo.display()))?;
+        .map_err(|err| format!("could not run git in `{}`: {err}", repo.display()))
+}
+
+fn is_full_commit_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The commit `repo` has checked out: the commit a council seat snapshot is
+/// detached at. `Err` names why there is none, so the seat is refused instead
+/// of falling back to the live checkout.
+fn repo_head_commit(repo: &FsPath) -> Result<String, String> {
+    let out = run_clean_git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     if !out.status.success() {
         return Err(format!(
             "`{}` has no commit at HEAD: {}",
@@ -1523,6 +1530,87 @@ fn local_repo_slug(repo_cwd: &str) -> String {
 }
 
 impl Hub {
+    pub fn settle_lead_merge(
+        &self,
+        ticket_id: &str,
+        merged_sha: &str,
+        merger: &str,
+    ) -> polyclave_store::Result<polyclave_store::LeadMergeSettlement> {
+        let merged_sha = merged_sha.trim();
+        if !is_full_commit_sha(merged_sha) {
+            return Err(polyclave_store::Error::Invalid(
+                "merged_sha must be a 40-character hex commit SHA",
+            ));
+        }
+        let merged_sha = merged_sha.to_ascii_lowercase();
+        let merger = merger.trim();
+        if merger.is_empty() || merger.len() > 256 {
+            return Err(polyclave_store::Error::Invalid(
+                "merger must be a non-empty identity",
+            ));
+        }
+
+        let (repo_cwd, _status, runs) = self.store.lead_merge_candidates(ticket_id)?;
+        let repo_path = FsPath::new(&repo_cwd);
+        let commit_ref = format!("{merged_sha}^{{commit}}");
+        let resolved = run_clean_git(repo_path, &["rev-parse", "--verify", "--end-of-options", &commit_ref])
+            .map_err(polyclave_store::Error::Refused)?;
+        if !resolved.status.success()
+            || !String::from_utf8_lossy(&resolved.stdout)
+                .trim()
+                .eq_ignore_ascii_case(&merged_sha)
+        {
+            return Err(polyclave_store::Error::Refused(format!(
+                "merged_sha {merged_sha} is not a commit in `{repo_cwd}`"
+            )));
+        }
+        let in_main = run_clean_git(
+            repo_path,
+            &["merge-base", "--is-ancestor", &merged_sha, "refs/heads/main"],
+        )
+        .map_err(polyclave_store::Error::Refused)?;
+        if !in_main.status.success() {
+            return Err(polyclave_store::Error::Refused(format!(
+                "merged_sha {merged_sha} is not in main"
+            )));
+        }
+
+        for run in &runs {
+            if !is_full_commit_sha(&run.result_sha) {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha `{}` is not a valid commit SHA",
+                    run.run_id, run.result_sha
+                )));
+            }
+            let result_ref = format!("{}^{{commit}}", run.result_sha);
+            let run_commit = run_clean_git(
+                repo_path,
+                &["rev-parse", "--verify", "--end-of-options", &result_ref],
+            )
+            .map_err(polyclave_store::Error::Refused)?;
+            if !run_commit.status.success() {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not a commit in `{repo_cwd}`",
+                    run.run_id, run.result_sha
+                )));
+            }
+            let ancestor = run_clean_git(
+                repo_path,
+                &["merge-base", "--is-ancestor", &run.result_sha, &merged_sha],
+            )
+            .map_err(polyclave_store::Error::Refused)?;
+            if !ancestor.status.success() {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha}",
+                    run.run_id, run.result_sha
+                )));
+            }
+        }
+
+        self.store
+            .record_lead_merge_settlement(ticket_id, &merged_sha, merger, &runs)
+    }
+
     pub async fn new(
         store: Store,
         runs: RunManager,
