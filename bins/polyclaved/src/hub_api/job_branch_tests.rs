@@ -2632,7 +2632,8 @@ fn init_real_git_repo(repo: &std::path::Path) -> String {
 }
 
 #[tokio::test]
-async fn lead_merge_settlement_closes_hand_merged_lead_branch_through_http_and_refuses_invalid_ancestry() {
+async fn lead_merge_settlement_closes_hand_merged_lead_branch_through_http_and_refuses_invalid_ancestry(
+) {
     let (dir, hub, _rx) = test_hub().await;
     let repo = dir.path().join("repo");
     let base_sha = init_real_git_repo(&repo);
@@ -2929,7 +2930,11 @@ async fn lead_merge_settlement_still_blocks_pending_unresolved_and_merger_anomal
         .unwrap();
     assert_eq!(close_anom.status(), StatusCode::CONFLICT);
     assert_eq!(
-        hub.store.hub_ticket_mandate("t-block-anom").unwrap().0.status,
+        hub.store
+            .hub_ticket_mandate("t-block-anom")
+            .unwrap()
+            .0
+            .status,
         "active"
     );
 

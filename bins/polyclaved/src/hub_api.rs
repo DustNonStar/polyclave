@@ -1553,8 +1553,11 @@ impl Hub {
         let (repo_cwd, _status, runs) = self.store.lead_merge_candidates(ticket_id)?;
         let repo_path = FsPath::new(&repo_cwd);
         let commit_ref = format!("{merged_sha}^{{commit}}");
-        let resolved = run_clean_git(repo_path, &["rev-parse", "--verify", "--end-of-options", &commit_ref])
-            .map_err(polyclave_store::Error::Refused)?;
+        let resolved = run_clean_git(
+            repo_path,
+            &["rev-parse", "--verify", "--end-of-options", &commit_ref],
+        )
+        .map_err(polyclave_store::Error::Refused)?;
         if !resolved.status.success()
             || !String::from_utf8_lossy(&resolved.stdout)
                 .trim()
@@ -1566,7 +1569,12 @@ impl Hub {
         }
         let in_main = run_clean_git(
             repo_path,
-            &["merge-base", "--is-ancestor", &merged_sha, "refs/heads/main"],
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &merged_sha,
+                "refs/heads/main",
+            ],
         )
         .map_err(polyclave_store::Error::Refused)?;
         if !in_main.status.success() {

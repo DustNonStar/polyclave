@@ -4315,9 +4315,10 @@ fn lead_merge_settlement_settles_close_and_keeps_anomaly_and_unresolved_blocked(
     assert_completion_blocked(&store);
 
     // Removing the anomaly gate allows close with the recorded lead-merge evidence.
+    let gate_id = gate.id.clone();
     store
-        .write(|db| {
-            db.execute("DELETE FROM pr_gates WHERE id=?1", [&gate.id])?;
+        .write(move |db| {
+            db.execute("DELETE FROM pr_gates WHERE id=?1", [&gate_id])?;
             Ok(())
         })
         .unwrap();

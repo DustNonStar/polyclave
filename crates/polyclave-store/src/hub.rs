@@ -862,21 +862,6 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
     Ok(())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeRunEvidence {
-    pub run_id: String,
-    pub result_sha: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeSettlement {
-    pub ticket_id: String,
-    pub merged_sha: String,
-    pub merger: String,
-    pub verified_at: String,
-    pub runs: Vec<LeadMergeRunEvidence>,
-}
-
 impl Store {
     pub fn register_manager(
         &self,
@@ -1019,21 +1004,6 @@ pub struct TicketIntent {
     pub limit: u32,
     pub status: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeRunEvidence {
-    pub run_id: String,
-    pub result_sha: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeSettlement {
-    pub ticket_id: String,
-    pub merged_sha: String,
-    pub merger: String,
-    pub verified_at: String,
-    pub runs: Vec<LeadMergeRunEvidence>,
-}
-
 impl Store {
     /// Call in the transaction changing the ticket, including a tool's combined
     /// title/status edit. Cancellation stops admissions; it never certifies delivery.
@@ -1626,21 +1596,6 @@ pub(crate) fn publish_ticket(db: &Connection, id: &str) -> Result<TicketIntent> 
     Ok(t)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeRunEvidence {
-    pub run_id: String,
-    pub result_sha: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeSettlement {
-    pub ticket_id: String,
-    pub merged_sha: String,
-    pub merger: String,
-    pub verified_at: String,
-    pub runs: Vec<LeadMergeRunEvidence>,
-}
-
 impl Store {
     pub fn builtin_profiles(&self) -> Result<()> {
         self.write(|db|{
@@ -1708,21 +1663,6 @@ impl Store {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeRunEvidence {
-    pub run_id: String,
-    pub result_sha: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeSettlement {
-    pub ticket_id: String,
-    pub merged_sha: String,
-    pub merger: String,
-    pub verified_at: String,
-    pub runs: Vec<LeadMergeRunEvidence>,
-}
-
 impl Store {
     pub fn hub_tickets(&self) -> Result<Vec<TicketIntent>> {
         self.read(|db| {
@@ -1734,21 +1674,6 @@ impl Store {
         })
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeRunEvidence {
-    pub run_id: String,
-    pub result_sha: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LeadMergeSettlement {
-    pub ticket_id: String,
-    pub merged_sha: String,
-    pub merger: String,
-    pub verified_at: String,
-    pub runs: Vec<LeadMergeRunEvidence>,
-}
-
 impl Store {
     pub fn hub_local_usage(&self) -> Result<Vec<Value>> {
         self.read(|db|{
