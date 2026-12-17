@@ -5717,6 +5717,7 @@ pub(crate) async fn auto_merge_checked_gate(
     let results = store
         .test_results_for_sha(&gate.run_id, &gate.head_sha)
         .map_err(map_store_err)?;
+    let check_runs = ci::latest_checks_per_name(&details.check_runs);
     let failure = if remote_head != gate.head_sha {
         Some("the PR head changed after review")
     } else if !gate.scope_violations.is_empty() {
@@ -5726,11 +5727,10 @@ pub(crate) async fn auto_merge_checked_gate(
             && row.status == TestStatus::Failed
             && (row.name == crate::scm_observer::INCOMPLETE_CHECKS_NAME
                 || (!ci::optional(&policy, &row.name)
-                    && !details
-                        .check_runs
+                    && !check_runs
                         .iter()
                         .any(|c| c.name.eq_ignore_ascii_case(&row.name))))
-    }) || details.check_runs.iter().any(|check| {
+    }) || check_runs.iter().any(|check| {
         crate::scm_observer::check_status(check) == TestStatus::Failed
             && !ci::optional(&policy, &check.name)
     }) {
@@ -5780,8 +5780,8 @@ pub(crate) async fn auto_merge_checked_gate(
         return Ok(waiting);
     }
     let complete = details.checks_complete
-        && (policy.no_remote_ci || !details.check_runs.is_empty())
-        && details.check_runs.iter().all(|check| {
+        && (policy.no_remote_ci || !check_runs.is_empty())
+        && check_runs.iter().all(|check| {
             crate::scm_observer::check_status(check) == TestStatus::Passed
                 || ci::optional(&policy, &check.name)
         });
@@ -6136,7 +6136,9 @@ pub(crate) async fn merge_or_arm_approved_gate(
     }
     // Re-read BOTH check sources and target requirements after obtaining
     // the gate lock. Previous CI, human approval and mergeability are not proof.
-    let Some((ci_policy, warnings)) = ci::check(deps.store, deps.scm, &waiting_gate).await? else {
+    let ci::CiCheckOutcome::Ready(ci_policy, warnings) =
+        ci::check(deps.store, deps.scm, &waiting_gate).await?
+    else {
         if automatic {
             return Ok(waiting_gate);
         }
@@ -6736,7 +6738,11 @@ pub(crate) async fn reconcile_arms(
         } else if enabled {
             let stale =
                 current.approved_at.is_none() || check_open_candidate(&current, &state).is_err();
-            let ci_blocked = !stale && ci::check(store, scm, &current).await?.is_none();
+            let ci_blocked = !stale
+                && matches!(
+                    ci::check(store, scm, &current).await?,
+                    ci::CiCheckOutcome::NotReady
+                );
             if stale && intent.as_deref() == Some("enable") {
                 reconciliation_notice(store, &current, "does not match the approved candidate");
                 continue;

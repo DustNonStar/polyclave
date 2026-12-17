@@ -636,10 +636,10 @@ impl ScmObserver {
                 && pr_state.auto_merge_enabled
             {
                 drop(guard);
-                if crate::pr_gate::ci::check(&self.store, self.scm.as_ref(), &gate)
-                    .await?
-                    .is_none()
-                {
+                if matches!(
+                    crate::pr_gate::ci::check(&self.store, self.scm.as_ref(), &gate).await?,
+                    crate::pr_gate::ci::CiCheckOutcome::NotReady
+                ) {
                     crate::pr_gate::reconcile_arms(
                         &self.store,
                         self.scm.as_ref(),

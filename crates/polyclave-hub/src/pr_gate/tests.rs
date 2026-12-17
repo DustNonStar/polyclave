@@ -10320,6 +10320,7 @@ struct CiRecheckFakeGh {
     base_sha: String,
     runs: Mutex<Vec<Value>>,
     protection: Mutex<Value>,
+    protection_error: AtomicBool,
     merge_state: Mutex<&'static str>,
     armed: AtomicBool,
     merges: AtomicUsize,
@@ -10345,6 +10346,7 @@ async fn spawn_ci_recheck_fake_github(
         base_sha,
         runs: Mutex::new(Vec::new()),
         protection: Mutex::new(json!({"required_status_checks":{"contexts":["build"]}})),
+        protection_error: AtomicBool::new(false),
         merge_state: Mutex::new("CLEAN"),
         armed: AtomicBool::new(false),
         merges: AtomicUsize::new(0),
@@ -10377,6 +10379,12 @@ async fn spawn_ci_recheck_fake_github(
                 } else if path == format!("/repos/org/repo/commits/{}/status", gh.head_sha) {
                     json!({"sha": gh.head_sha, "total_count": 0, "statuses": [], "state": "pending"})
                 } else if path == "/repos/org/repo/branches/main/protection" {
+                    if gh.protection_error.load(Ordering::SeqCst) {
+                        return (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({})),
+                        );
+                    }
                     gh.protection.lock().unwrap().clone()
                 } else if path == "/repos/org/repo/rules/branches/main"
                     || path.ends_with("/reviews")
@@ -10564,13 +10572,12 @@ async fn successful_rerun_replaces_historical_failure_and_merges() {
     )];
     observer.poll_once().await.unwrap();
 
-    // A rerun of the same check (new check_run id 2) passes on the same SHA.
-    *gh.runs.lock().unwrap() = vec![fake_check_run(
-        2,
-        &fix.good_head_sha,
-        "build",
-        Some("success"),
-    )];
+    // A rerun of the same check (new check_run id 2) passes on the same SHA,
+    // while GitHub still returns the superseded historical failure (id 1).
+    *gh.runs.lock().unwrap() = vec![
+        fake_check_run(1, &fix.good_head_sha, "build", Some("failure")),
+        fake_check_run(2, &fix.good_head_sha, "build", Some("success")),
+    ];
     *gh.merge_state.lock().unwrap() = "CLEAN";
     fix.store
         .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
@@ -10582,6 +10589,99 @@ async fn successful_rerun_replaces_historical_failure_and_merges() {
         fix.store.pr_gate(&gate.id).unwrap().status,
         PrGateStatus::Merged
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn historical_failure_without_rerun_still_blocks() {
+    let fix = setup_git_and_store();
+    let gate = setup_ci_recheck_gate(&fix, PrGateStatus::Reviewing);
+    let (base_url, gh, server) =
+        spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
+    let scm = Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(
+                SecretToken::new("bot-tok"),
+                Some(SecretToken::new("rev-tok")),
+            )
+            .with_base_urls(&base_url, format!("{base_url}/graphql")),
+        )
+        .unwrap(),
+    );
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm);
+
+    *gh.runs.lock().unwrap() = vec![fake_check_run(
+        1,
+        &fix.good_head_sha,
+        "build",
+        Some("failure"),
+    )];
+    observer.poll_once().await.unwrap();
+
+    *gh.merge_state.lock().unwrap() = "CLEAN";
+    fix.store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+    observer.poll_once().await.unwrap();
+
+    assert_eq!(gh.merges.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fix.store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::AwaitingHumanApproval
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn armed_gate_stays_armed_when_candidate_ci_read_fails() {
+    let fix = setup_git_and_store();
+    let gate = setup_ci_recheck_gate(&fix, PrGateStatus::AwaitingHumanApproval);
+    let (base_url, gh, server) =
+        spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
+    let scm = Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(
+                SecretToken::new("bot-tok"),
+                Some(SecretToken::new("rev-tok")),
+            )
+            .with_base_urls(&base_url, format!("{base_url}/graphql")),
+        )
+        .unwrap(),
+    );
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm.clone());
+
+    *gh.runs.lock().unwrap() = vec![fake_check_run(
+        1,
+        &fix.good_head_sha,
+        "build",
+        Some("success"),
+    )];
+    *gh.merge_state.lock().unwrap() = "BLOCKED";
+    let armed = merge_or_arm_approved_gate(
+        &fix.store,
+        scm.as_ref(),
+        &gate.id,
+        &fix.good_head_sha,
+        polyclave_store::ApprovalActor::LocalClient,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(armed.auto_merge_armed);
+    assert!(gh.armed.load(Ordering::SeqCst));
+
+    // A transient candidate_ci read failure must not disarm or write disable_auto_merge.
+    gh.protection_error.store(true, Ordering::SeqCst);
+    observer.poll_once().await.unwrap();
+    assert!(gh.armed.load(Ordering::SeqCst));
+    assert!(fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
+
+    let current = fix.store.pr_gate(&gate.id).unwrap();
+    reconcile_arms(&fix.store, scm.as_ref(), vec![current], false)
+        .await
+        .unwrap();
+    assert!(gh.armed.load(Ordering::SeqCst));
+    assert!(fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
     server.abort();
 }
 

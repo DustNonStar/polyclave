@@ -1,10 +1,44 @@
 //! Shared floor for a new hosted merge/arm and for recovery. A failed
 //! evidence read is not permission to continue, even after a human click.
 use super::*;
-use crate::scm::{CandidateCi, CheckSource};
+use crate::scm::{CandidateCi, CheckRunInfo, CheckSource};
 use crate::scm_observer::check_status;
 use polyclave_proto::{TestResultSource, TestStatus};
 use polyclave_store::{CiMode, RepoCiPolicy};
+use std::collections::HashMap;
+
+pub(crate) enum CiCheckOutcome {
+    Ready(RepoCiPolicy, Vec<String>),
+    NotReady,
+    ReadFailed,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+enum CheckKey {
+    Run { app_id: Option<u64>, name: String },
+    Status(String),
+}
+
+pub(super) fn latest_checks_per_name(checks: &[CheckRunInfo]) -> Vec<&CheckRunInfo> {
+    let mut out: Vec<&CheckRunInfo> = Vec::with_capacity(checks.len());
+    let mut index: HashMap<CheckKey, usize> = HashMap::with_capacity(checks.len());
+    for check in checks {
+        let name = check.name.to_ascii_lowercase();
+        let key = match check.source {
+            CheckSource::Run { app_id } => CheckKey::Run { app_id, name },
+            CheckSource::CommitStatus => CheckKey::Status(name),
+        };
+        if let Some(&slot) = index.get(&key) {
+            if check.id >= out[slot].id {
+                out[slot] = check;
+            }
+        } else {
+            index.insert(key, out.len());
+            out.push(check);
+        }
+    }
+    out
+}
 
 pub(super) fn optional(policy: &RepoCiPolicy, name: &str) -> bool {
     policy.mode == CiMode::Required && policy.optional.iter().any(|n| n.eq_ignore_ascii_case(name))
@@ -15,6 +49,7 @@ fn ready(
     snapshot: &CandidateCi,
     rows: &[polyclave_proto::TestResultDto],
 ) -> Option<Vec<String>> {
+    let checks = latest_checks_per_name(&snapshot.checks);
     let remote_required = |name: &str| {
         snapshot
             .required
@@ -23,7 +58,7 @@ fn ready(
     };
     let may_warn = |name: &str| optional(policy, name) && !remote_required(name);
     for req in &snapshot.required {
-        if !snapshot.checks.iter().any(|check| {
+        if !checks.iter().any(|check| {
             let matches_source = match req.app_id {
                 None | Some(-1) => true,
                 Some(id) => matches!(check.source, CheckSource::Run { app_id: Some(app) } if id > 0 && app == id as u64),
@@ -34,11 +69,7 @@ fn ready(
         }
     }
     for req in &policy.required {
-        if !snapshot
-            .checks
-            .iter()
-            .any(|c| c.name.eq_ignore_ascii_case(req))
-        {
+        if !checks.iter().any(|c| c.name.eq_ignore_ascii_case(req)) {
             return None;
         }
     }
@@ -51,8 +82,7 @@ fn ready(
                 TestResultSource::HostRun => true,
                 TestResultSource::Ci => {
                     row.name == crate::scm_observer::INCOMPLETE_CHECKS_NAME
-                        || !snapshot
-                            .checks
+                        || !checks
                             .iter()
                             .any(|c| c.name.eq_ignore_ascii_case(&row.name))
                 }
@@ -60,7 +90,7 @@ fn ready(
     }) {
         return None;
     }
-    if snapshot.checks.is_empty() && !policy.no_remote_ci {
+    if checks.is_empty() && !policy.no_remote_ci {
         return None;
     }
     if policy.no_remote_ci
@@ -71,7 +101,7 @@ fn ready(
         return None;
     }
     let mut warnings = Vec::new();
-    for check in &snapshot.checks {
+    for check in checks {
         match check_status(check) {
             TestStatus::Passed => continue,
             TestStatus::Pending
@@ -97,18 +127,18 @@ pub(crate) async fn check(
     store: &Store,
     scm: &dyn ScmClient,
     gate: &PrGateDto,
-) -> Result<Option<(RepoCiPolicy, Vec<String>)>> {
+) -> Result<CiCheckOutcome> {
     let Some(run) = store
         .run_cleanup_info(&gate.run_id)
         .map_err(map_store_err)?
     else {
-        return Ok(None);
+        return Ok(CiCheckOutcome::ReadFailed);
     };
     let Ok(snapshot) = scm
         .candidate_ci(&gate.repo_slug, &run.base_branch, &gate.head_sha)
         .await
     else {
-        return Ok(None);
+        return Ok(CiCheckOutcome::ReadFailed);
     };
     let policy = store
         .repo_ci_policy(&gate.repo_slug)
@@ -116,7 +146,10 @@ pub(crate) async fn check(
     let rows = store
         .test_results_for_sha(&gate.run_id, &gate.head_sha)
         .map_err(map_store_err)?;
-    Ok(ready(&policy, &snapshot, &rows).map(|warnings| (policy, warnings)))
+    Ok(match ready(&policy, &snapshot, &rows) {
+        Some(warnings) => CiCheckOutcome::Ready(policy, warnings),
+        None => CiCheckOutcome::NotReady,
+    })
 }
 
 pub(super) fn record_warnings(store: &Store, gate: &PrGateDto, warnings: &[String]) -> Result<()> {

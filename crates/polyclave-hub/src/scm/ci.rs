@@ -1,7 +1,7 @@
 //! SHA-bound GitHub checks. A short, failed or changing page cannot prove success.
 use super::*;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const INCOMPLETE: ScmError = ScmError::InvalidResponse { op: "candidate_ci" };
 
@@ -166,7 +166,7 @@ impl GitHubScmClient {
                     || !valid_name(&run.name)
                     || !seen.insert(run.id)
                 {
-                    return Ok((checks, false));
+                    return Ok((latest_checks_per_name(checks), false));
                 }
                 checks.push(CheckRunInfo {
                     source: CheckSource::Run {
@@ -184,7 +184,7 @@ impl GitHubScmClient {
                 // access to commit statuses. Do not mark that SHA green.
                 if let Ok(statuses) = self.list_statuses(&prefix, head).await {
                     checks.extend(statuses);
-                    return Ok((checks, true));
+                    return Ok((latest_checks_per_name(checks), true));
                 }
                 break;
             }
@@ -192,7 +192,7 @@ impl GitHubScmClient {
                 break;
             }
         }
-        Ok((checks, false))
+        Ok((latest_checks_per_name(checks), false))
     }
 
     pub(super) async fn required_ci(
@@ -299,4 +299,31 @@ fn valid_name(name: &str) -> bool {
 
 fn parse_required(value: &Value) -> Result<Vec<RequiredCheck>, ScmError> {
     serde_json::from_value(value.clone()).map_err(|_| INCOMPLETE)
+}
+
+#[derive(Hash, Eq, PartialEq)]
+enum CheckKey {
+    Run { app_id: Option<u64>, name: String },
+    Status(String),
+}
+
+fn latest_checks_per_name(checks: Vec<CheckRunInfo>) -> Vec<CheckRunInfo> {
+    let mut out: Vec<CheckRunInfo> = Vec::with_capacity(checks.len());
+    let mut index: HashMap<CheckKey, usize> = HashMap::with_capacity(checks.len());
+    for check in checks {
+        let name = check.name.to_ascii_lowercase();
+        let key = match check.source {
+            CheckSource::Run { app_id } => CheckKey::Run { app_id, name },
+            CheckSource::CommitStatus => CheckKey::Status(name),
+        };
+        if let Some(&slot) = index.get(&key) {
+            if check.id >= out[slot].id {
+                out[slot] = check;
+            }
+        } else {
+            index.insert(key, out.len());
+            out.push(check);
+        }
+    }
+    out
 }
