@@ -199,5 +199,8 @@ pub(crate) fn check(file: &File, dir: bool, private: bool) -> io::Result<String>
 
 pub(crate) fn key(file: &File) -> io::Result<String> {
     let m = info(file)?;
-    Ok(format!("{}:{}:{}", m.dwVolumeSerialNumber, m.nFileIndexHigh, m.nFileIndexLow))
+    Ok(format!(
+        "{}:{}:{}",
+        m.dwVolumeSerialNumber, m.nFileIndexHigh, m.nFileIndexLow
+    ))
 }
