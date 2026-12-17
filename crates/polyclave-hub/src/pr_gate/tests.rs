@@ -10036,11 +10036,7 @@ async fn hosted_approval_interrupt_between_landing_and_settlement_recovers_witho
         .unwrap()
         .contains(&gate.id));
     assert_eq!(
-        fix.store
-            .gate_settlement(&gate.id)
-            .unwrap()
-            .unwrap()
-            .next,
+        fix.store.gate_settlement(&gate.id).unwrap().unwrap().next,
         polyclave_store::SettlementStep::Complete
     );
 
@@ -10111,10 +10107,7 @@ async fn local_job_merge_recovery_freezes_original_approver_and_candidate() {
             None,
         )
         .unwrap();
-    let gate = fix
-        .store
-        .await_human_approval(&gate.id, &head_sha)
-        .unwrap();
+    let gate = fix.store.await_human_approval(&gate.id, &head_sha).unwrap();
 
     let delivery = polyclave_store::Delivery::LocalJob {
         repo: work_str,
@@ -10155,7 +10148,8 @@ async fn local_job_merge_recovery_freezes_original_approver_and_candidate() {
         Err(polyclave_store::Error::ConflictError)
     ));
 
-    let mgr = Arc::new(polyclave_core::mirror::MirrorManager::new());
+    let mirror_root = fix._dir.path().join("mirrors");
+    let mgr = Arc::new(polyclave_core::mirror::MirrorManager::new(&mirror_root).unwrap());
     let before_reflog = git(&work, &["reflog", "show", "main"]);
     let reconciled = crate::settlement::reconcile_local(&fix.store, mgr.clone(), &gate)
         .await

@@ -879,7 +879,10 @@ pub(super) fn remote_merge_anomaly(
             [&gate.id],
             |r| r.get(0),
         )?;
-        let expected = gate.merger_login.as_deref().filter(|s| !s.trim().is_empty());
+        let expected = gate
+            .merger_login
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
         let actual = merged_by.filter(|s| !s.trim().is_empty());
         if unapproved || invited.as_deref() != Some(gate.head_sha.as_str()) {
             Some("merged_without_host_approval: designated merger lacks approval for this head")
@@ -2165,7 +2168,8 @@ impl Store {
         self.write(move |db| {
             let (unapproved, anomaly) = remote_merge_anomaly(db, &gate, actor.as_deref())?;
             let status = if unapproved { "escalated" } else { "merged" };
-            let detail = anomaly.map(|issue| format!("Merged on GitHub; {issue}; verification required"));
+            let detail =
+                anomaly.map(|issue| format!("Merged on GitHub; {issue}; verification required"));
             let changed = db.execute(
                 "UPDATE pr_gates SET status=?10,merged_sha=?1,status_detail=?11,merger_anomaly=?12,
                      auto_merge_armed=0,remote_intent=NULL

@@ -2294,7 +2294,9 @@ async fn settlement_resumes_only_unfinished_steps_after_merge() {
 #[tokio::test]
 async fn ticket_close_accepts_local_job_branch_fast_forward_after_rework_via_http_and_tool() {
     let (_dir, hub, _rx) = test_hub().await;
-    hub.store.hub_enqueue("hub", "rework-close", "request").unwrap();
+    hub.store
+        .hub_enqueue("hub", "rework-close", "request")
+        .unwrap();
     let claim = hub
         .store
         .hub_claim("hub", "fixture-host", &hub.boot)
@@ -2402,7 +2404,10 @@ async fn ticket_close_accepts_local_job_branch_fast_forward_after_rework_via_htt
                 .unwrap();
             assert_eq!(closed["status"], "done");
         }
-        assert_eq!(hub.store.hub_ticket_mandate(ticket_id).unwrap().0.status, "done");
+        assert_eq!(
+            hub.store.hub_ticket_mandate(ticket_id).unwrap().0.status,
+            "done"
+        );
     }
 
     hub.close().await;
@@ -2411,7 +2416,9 @@ async fn ticket_close_accepts_local_job_branch_fast_forward_after_rework_via_htt
 #[tokio::test]
 async fn ticket_close_refuses_designated_merger_anomaly_via_http_and_tool() {
     let (_dir, hub, _rx) = test_hub().await;
-    hub.store.hub_enqueue("hub", "anomaly-close", "request").unwrap();
+    hub.store
+        .hub_enqueue("hub", "anomaly-close", "request")
+        .unwrap();
     let claim = hub
         .store
         .hub_claim("hub", "fixture-host", &hub.boot)

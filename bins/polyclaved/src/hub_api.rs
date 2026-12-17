@@ -2216,7 +2216,11 @@ impl Hub {
                         .gate_settlement(gate_id)
                         .map_err(|_| Error::Store)?
                     {
-                        if progress.approver.as_ref().is_some_and(|orig| *orig != actor) {
+                        if progress
+                            .approver
+                            .as_ref()
+                            .is_some_and(|orig| *orig != actor)
+                        {
                             return Err(Error::Policy);
                         }
                         if let Ok(reconciled) = polyclave_hub::settlement::reconcile_local(
@@ -2402,6 +2406,7 @@ impl Hub {
                 .await?;
                 let runs = self.runs.clone();
                 let store = self.store.clone();
+                let merge_actor = actor.clone();
                 let snapshot = gate.clone();
                 let job_branch_for_merge = job_branch.clone();
                 let base_branch_for_merge = base_branch.clone();
@@ -2429,7 +2434,7 @@ impl Hub {
                                     old_job: verified_job,
                                 };
                                 let progress = polyclave_store::GateSettlement::new(&snapshot, delivery, hub_session_id)
-                                    .with_approver(actor.clone());
+                                    .with_approver(merge_actor.clone());
                                 store.begin_local_job_merge(&snapshot, progress)
                                     .map_err(|_| polyclave_core::GitError::Invalid("could not persist matching local merge intent"))
                             },
