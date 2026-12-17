@@ -97,6 +97,12 @@ fn version(path: &Path, source: &Path, copy: bool) -> Result<Version, Error> {
     }
 }
 
+fn copy_key(path: &Path) -> Result<String, Error> {
+    let dir = Dir::private(path.parent().ok_or(Error::Invalid)?)?;
+    let file = dir.read(path.file_name().ok_or(Error::Invalid)?, true)?;
+    Ok(polyclave_os::private_fs::file_key(&file)?)
+}
+
 struct Ledger {
     dir: Dir,
     path: PathBuf,
@@ -296,21 +302,8 @@ impl Ledger {
         {
             return Err(Error::LoginUnavailable);
         }
+        let staged_key = self.copy.then(|| copy_key(&staged)).transpose()?;
         root.verify()?;
-        let record = Record {
-            configured: source.to_owned(),
-            source: canonical,
-            source_root: root.identity().to_owned(),
-            source_parent: src_parent.identity().to_owned(),
-            destination_parent: parent.identity().to_owned(),
-            version: staged_version,
-        };
-        let bytes = serde_json::to_vec(&record).map_err(|_| Error::LoginNeedsRelink)?;
-        let next = temporary();
-        self.dir
-            .write_new(next.as_ref(), temporary().as_ref(), |out| {
-                out.write_all(&bytes)
-            })?;
         let held = old
             .as_ref()
             .map(|r| self.withdraw(&parent, &dst, r))
@@ -321,9 +314,33 @@ impl Ledger {
             }
             return Err(e.into());
         }
-        if version(&dst, &record.source, self.copy)? != record.version {
+        // Record the published destination's identity, not the staged file's:
+        // on Windows the destination name may have just been vacated and NTFS
+        // tunneling can restore its previous creation time onto the new copy.
+        let published = version(&dst, &canonical, self.copy)?;
+        let published_matches = if self.copy {
+            let published_key = copy_key(&dst)?;
+            published.digest == digest && staged_key.as_deref() == Some(published_key.as_str())
+        } else {
+            published == staged_version
+        };
+        if !published_matches {
             return Err(Error::LoginNeedsRelink);
         }
+        let record = Record {
+            configured: source.to_owned(),
+            source: canonical,
+            source_root: root.identity().to_owned(),
+            source_parent: src_parent.identity().to_owned(),
+            destination_parent: parent.identity().to_owned(),
+            version: published,
+        };
+        let bytes = serde_json::to_vec(&record).map_err(|_| Error::LoginNeedsRelink)?;
+        let next = temporary();
+        self.dir
+            .write_new(next.as_ref(), temporary().as_ref(), |out| {
+                out.write_all(&bytes)
+            })?;
         self.dir.verify()?;
         fs::rename(self.path.join(next), self.path.join(key))?;
         if let Some(held) = held {

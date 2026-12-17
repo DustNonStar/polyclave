@@ -122,3 +122,7 @@ pub(super) fn check(file: &File, dir: bool, private: bool) -> io::Result<String>
     }
     Ok(format!("{}:{}:{:?}", m.dev(), m.ino(), m.created().ok()))
 }
+
+pub(super) fn key(file: &File) -> io::Result<String> {
+    check(file, false, false)
+}

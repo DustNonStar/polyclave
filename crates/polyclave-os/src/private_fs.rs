@@ -170,6 +170,13 @@ pub fn file_identity(file: &File) -> io::Result<String> {
     imp::check(file, false, false)
 }
 
+/// The part of a file identity that survives a host-owned move between
+/// directories. Windows omits creation time: NTFS file system tunneling can
+/// stamp a recently vacated destination's creation time onto the moved file.
+pub fn file_key(file: &File) -> io::Result<String> {
+    imp::key(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
