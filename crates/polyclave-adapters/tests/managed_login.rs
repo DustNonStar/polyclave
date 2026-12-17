@@ -322,6 +322,7 @@ fn assert_needs_relink(result: Result<PathBuf, Error>, context: &str) {
     }
 }
 
+#[cfg(unix)]
 fn assert_symlink_to(path: &Path, target: &Path, context: &str) {
     let meta = fs::symlink_metadata(path).unwrap();
     assert!(meta.file_type().is_symlink(), "{context}");
@@ -512,6 +513,7 @@ fn agy_external_refresh_is_discarded_and_never_copied_to_the_source() {
             let state = agy_state(&root);
             let source = root.join("user-agy");
             write_agy_unified_source(&source);
+            #[cfg(unix)]
             let canonical_source = polyclave_os::canonical_real_path(&source).unwrap();
             let source_entry = source.join(entry);
             let before_bytes = fs::read(&source_entry).unwrap();
