@@ -48,6 +48,14 @@ fn attempt_entry(name: &str, id: &str, suffix: &str) -> bool {
     !attempt.is_empty() && attempt.bytes().all(|c| c.is_ascii_digit())
 }
 
+fn single_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') || (cfg!(windows) && name.contains(':')) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
 pub(super) fn cleanup(state: &Path, mirror: &Path, deleted: &DeletedProject) -> Vec<String> {
     let root = match polyclave_os::canonical_real_path(state) {
         Ok(root) => root,
@@ -74,19 +82,25 @@ pub(super) fn cleanup(state: &Path, mirror: &Path, deleted: &DeletedProject) -> 
                 .and_then(|s| s.to_str())
                 .is_some_and(|name| deleted.run_ids.iter().any(|id| attempt_entry(name, id, "")));
         if valid {
-            // Claude groups its per-worktree session files by an encoded cwd.
-            let encoded: String = original
-                .to_string_lossy()
+            // Claude groups its per-worktree session files by an encoded cwd:
+            // every non-ASCII-alphanumeric scalar becomes '-'. The earlier
+            // encoding kept ':' and other punctuation; on Windows its drive
+            // prefix (and colon) would not name a safe child of the projects
+            // directory, so add that name only when it is one ordinary
+            // component.
+            let projects = root.join("isolated-homes/claude/projects");
+            let original_text = original.to_string_lossy();
+            let current: String = original_text
                 .chars()
-                .map(|c| {
-                    if matches!(c, '/' | '\\' | '.') {
-                        '-'
-                    } else {
-                        c
-                    }
-                })
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .collect();
-            paths.push(root.join("isolated-homes/claude/projects").join(encoded));
+            let legacy = original_text.replace(['/', '\\', '.'], "-");
+            if single_name(&current) {
+                paths.push(projects.join(&current));
+            }
+            if legacy != current && single_name(&legacy) {
+                paths.push(projects.join(&legacy));
+            }
             paths.push(path);
         } else {
             errors.push(format!("{}: unsafe worktree path", path.display()));
