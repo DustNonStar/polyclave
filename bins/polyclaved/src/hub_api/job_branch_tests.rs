@@ -2290,3 +2290,215 @@ async fn settlement_resumes_only_unfinished_steps_after_merge() {
     assert_eq!(settlement_counts(&hub), ("done".to_owned(), 1, 1, 1));
     hub.close().await;
 }
+
+#[tokio::test]
+async fn ticket_close_accepts_local_job_branch_fast_forward_after_rework_via_http_and_tool() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store.hub_enqueue("hub", "rework-close", "request").unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let app = daemon_router(&hub);
+
+    for (ticket_id, via_http) in [("t-rework-http", true), ("t-rework-tool", false)] {
+        insert_ticket(&hub.store, ticket_id, "hub", &claim.repo, 4, "active");
+        let repo = claim.repo.clone();
+        let tid = ticket_id.to_owned();
+        let r_init = format!("{ticket_id}-init");
+        let r_fix = format!("{ticket_id}-fix");
+        let w_init = format!("w-{ticket_id}-1");
+        let w_fix = format!("w-{ticket_id}-2");
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES(?1,'W1','worker',?2,'api','gpt-5','now'),
+                           (?3,'W2','worker',?2,'api','gpt-5','now')",
+                    params![w_init, repo, w_fix],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                     VALUES(?1,?2,'hub',?3,?4,?5,'codex','initial','mirror','main','base0','sha1','done','agent','now','now'),
+                           (?6,?2,'hub',?7,?8,?5,'codex','rework','mirror',?9,'sha1','sha2','done','agent','now','now')",
+                    params![
+                        r_init,
+                        tid,
+                        w_init,
+                        format!("req-{tid}-1"),
+                        repo,
+                        r_fix,
+                        w_fix,
+                        format!("req-{tid}-2"),
+                        format!("lead/{tid}")
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let gate = hub
+            .store
+            .create_job_branch_pr_gate(
+                polyclave_store::NewJobBranchPrGate {
+                    run_id: format!("{ticket_id}-init"),
+                    ticket_id: ticket_id.into(),
+                    repo_slug: "local/repo".into(),
+                    job_branch: format!("lead/{ticket_id}"),
+                    base_branch: "main".into(),
+                    base_sha: "base0".into(),
+                    head_sha: "sha1".into(),
+                    touched_paths: vec![],
+                },
+                None,
+                Some(polyclave_proto::ScmPolicy::LocalOnly),
+                None,
+            )
+            .unwrap();
+        hub.store.set_pr_head(&gate.id, "sha2").unwrap();
+        hub.store
+            .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Approved)
+            .unwrap();
+        hub.store.await_human_approval(&gate.id, "sha2").unwrap();
+        hub.store
+            .record_local_job_branch_merged(
+                &gate.id,
+                "sha2",
+                "sha2",
+                "Fast-forwarded reworked job branch onto main",
+            )
+            .unwrap();
+
+        let renamed = hub
+            .tool(
+                &scope,
+                "create_or_update_ticket",
+                json!({ "ticket_id": ticket_id, "title": "Reworked title" }),
+            )
+            .unwrap();
+        assert_eq!(renamed["title"], "Reworked title");
+        assert_eq!(renamed["status"], "active");
+
+        if via_http {
+            let response = app
+                .clone()
+                .oneshot(authed_post(
+                    &format!("/api/tickets/{ticket_id}/close"),
+                    json!({ "status": "done" }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        } else {
+            let closed = hub
+                .tool(
+                    &scope,
+                    "create_or_update_ticket",
+                    json!({ "ticket_id": ticket_id, "status": "done" }),
+                )
+                .unwrap();
+            assert_eq!(closed["status"], "done");
+        }
+        assert_eq!(hub.store.hub_ticket_mandate(ticket_id).unwrap().0.status, "done");
+    }
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn ticket_close_refuses_designated_merger_anomaly_via_http_and_tool() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store.hub_enqueue("hub", "anomaly-close", "request").unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    insert_ticket(&hub.store, "t-anomaly", "hub", &claim.repo, 2, "active");
+    let repo = claim.repo.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-anom','Worker','worker',?1,'api','gpt-5','now')",
+                [&repo],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                 VALUES('r-anom','t-anomaly','hub','w-anom','req-anom',?1,'codex','work','mirror','main','base0','sha1','done','agent','now','now')",
+                [&repo],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let gate = hub
+        .store
+        .create_pr_gate_with_policy(
+            polyclave_store::NewPrGate {
+                run_id: "r-anom".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feature/anom".into(),
+                base_sha: "base0".into(),
+                head_sha: "sha1".into(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(polyclave_proto::ScmPolicy::DesignatedMerger),
+            Some("designated-bot".into()),
+        )
+        .unwrap();
+    hub.store
+        .record_pr_opened(&gate.id, 42, "https://github.com/org/repo/pull/42")
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Approved)
+        .unwrap();
+    hub.store.await_human_approval(&gate.id, "sha1").unwrap();
+    let awaiting = hub.store.approve_pr_gate(&gate.id, "sha1").unwrap();
+    hub.store.record_merger_comment(&gate.id, "sha1").unwrap();
+    let (merged, anomaly) = hub
+        .store
+        .record_remote_merge(&awaiting, "sha1", Some("impostor"))
+        .unwrap();
+    assert_eq!(merged.status, polyclave_proto::PrGateStatus::Merged);
+    assert_eq!(anomaly, Some("designated merger does not match"));
+
+    let response = daemon_router(&hub)
+        .oneshot(authed_post(
+            "/api/tickets/t-anomaly/close",
+            json!({ "status": "done" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+
+    assert!(hub
+        .tool(
+            &scope,
+            "create_or_update_ticket",
+            json!({ "ticket_id": "t-anomaly", "status": "done", "title": "should not save" }),
+        )
+        .is_err());
+
+    let renamed = hub
+        .tool(
+            &scope,
+            "create_or_update_ticket",
+            json!({ "ticket_id": "t-anomaly", "title": "Renamed only" }),
+        )
+        .unwrap();
+    assert_eq!(renamed["title"], "Renamed only");
+    assert_eq!(renamed["status"], "active");
+    assert_eq!(
+        hub.store.hub_ticket_mandate("t-anomaly").unwrap().0.status,
+        "active"
+    );
+
+    hub.close().await;
+}

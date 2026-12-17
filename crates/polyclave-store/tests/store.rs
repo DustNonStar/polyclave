@@ -4129,3 +4129,106 @@ fn c53_reset_requires_the_failed_snapshot_and_exact_head() {
         Err(Error::ConflictError)
     ));
 }
+
+#[test]
+fn close_ticket_allows_local_job_branch_fast_forward_after_rework() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "
+                UPDATE runs SET status='done', result_sha='initial', result_source='agent' WHERE id='run';
+                INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                    VALUES('worker-fix','FixWorker','worker','repo','profile','test','now');
+                INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                    mirror_remote,base_branch,base_sha,result_sha,status,result_source,current_attempt,created_at,updated_at)
+                    VALUES('run-fix','ticket','hub','worker-fix','req-fix','repo','codex','fix',
+                           'mirror','lead/job','initial','reworked','done','agent',1,'now','now');
+                ",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let gate = store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: "run".into(),
+                ticket_id: "ticket".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/job".into(),
+                base_branch: "main".into(),
+                base_sha: "base".into(),
+                head_sha: "initial".into(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    store.set_pr_head(&gate.id, "reworked").unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+        .unwrap();
+    store.await_human_approval(&gate.id, "reworked").unwrap();
+    store
+        .record_local_job_branch_merged(
+            &gate.id,
+            "reworked",
+            "reworked",
+            "Fast-forwarded lead/job onto main",
+        )
+        .unwrap();
+
+    let closed = store.close_ticket("ticket", "done").unwrap();
+    assert_eq!(closed.status, "done");
+}
+
+#[test]
+fn close_ticket_refuses_designated_merger_anomaly() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runs SET status='done', result_sha='head', result_source='agent' WHERE id='run'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let gate = store
+        .create_pr_gate_with_policy(
+            NewPrGate {
+                run_id: "run".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feature/run".into(),
+                base_sha: "base".into(),
+                head_sha: "head".into(),
+                touched_paths: vec![],
+            },
+            None,
+            Some(polyclave_proto::ScmPolicy::DesignatedMerger),
+            Some("designated-bot".into()),
+        )
+        .unwrap();
+    store
+        .record_pr_opened(&gate.id, 42, "https://github.com/org/repo/pull/42")
+        .unwrap();
+    store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Approved)
+        .unwrap();
+    store.await_human_approval(&gate.id, "head").unwrap();
+    let awaiting = store.approve_pr_gate(&gate.id, "head").unwrap();
+    assert_eq!(awaiting.status, PrGateStatus::AwaitingMerger);
+    store.record_merger_comment(&gate.id, "head").unwrap();
+
+    let (merged, anomaly) = store
+        .record_remote_merge(&awaiting, "head", Some("impostor"))
+        .unwrap();
+    assert_eq!(merged.status, PrGateStatus::Merged);
+    assert_eq!(anomaly, Some("designated merger does not match"));
+
+    assert_completion_blocked(&store);
+}

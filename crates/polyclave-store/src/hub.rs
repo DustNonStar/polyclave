@@ -1010,8 +1010,9 @@ impl Store {
             "WITH RECURSIVE settled_job_runs(ticket_id, run_id, base_branch, job_branch, base_sha) AS (
                 SELECT g.ticket_id, r.id, g.base_branch, COALESCE(g.job_branch, g.branch), r.base_sha
                 FROM pr_gates g
-                JOIN runs r ON r.id=g.run_id AND r.ticket_id=g.ticket_id
+                JOIN runs r ON r.ticket_id=g.ticket_id
                 WHERE g.ticket_id=?1 AND g.kind='job_branch' AND g.status='merged'
+                  AND g.merger_anomaly IS NULL
                   AND g.merged_sha=g.head_sha AND r.result_sha=g.head_sha
                   AND (r.base_branch=g.base_branch OR r.base_branch=COALESCE(g.job_branch, g.branch))
                 UNION
@@ -1027,7 +1028,8 @@ impl Store {
                     r.result_source IS NOT 'agent' OR NOT (
                         EXISTS (
                             SELECT 1 FROM pr_gates g WHERE g.ticket_id=r.ticket_id
-                            AND g.status='merged' AND g.head_sha=r.result_sha
+                            AND g.status='merged' AND g.merger_anomaly IS NULL
+                            AND g.head_sha=r.result_sha
                             AND g.kind='per_run' AND g.run_id=r.id AND g.base_sha=r.base_sha
                         )
                         OR EXISTS (
@@ -1050,6 +1052,7 @@ impl Store {
         let unsettled: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pr_gates g WHERE g.ticket_id=?1 AND (
                 g.auto_merge_armed=1 OR g.remote_intent IS NOT NULL
+                OR g.merger_anomaly IS NOT NULL
                 OR (g.status='merged' AND g.scm_policy='local_only' AND (
                     g.approved_at IS NULL OR g.pr_number IS NOT NULL
                     OR (g.kind='job_branch' AND g.merged_sha IS NOT g.head_sha)
