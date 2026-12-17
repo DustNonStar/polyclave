@@ -28,6 +28,8 @@ use windows_sys::Win32::System::Threading::*;
 const FOREVER: u32 = u32::MAX;
 const WAIT_SIGNALED: u32 = 0;
 const KILL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const MEMBER_ACCESS: u32 = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+const STOP_MEMBER_ACCESS: u32 = MEMBER_ACCESS | PROCESS_TERMINATE;
 
 static SCOPE_JOBS: OnceLock<Mutex<HashMap<String, Weak<OwnedHandle>>>> = OnceLock::new();
 
@@ -41,6 +43,7 @@ pub(crate) struct Process {
     scope: Option<String>,
     pid: u32,
     cancel_deadline: Option<Instant>,
+    retained: HashMap<u32, OwnedHandle>,
 }
 
 fn raw(h: &OwnedHandle) -> HANDLE {
@@ -66,6 +69,21 @@ fn record_error(first: &mut Option<io::Error>, err: io::Error) {
     if first.is_none() {
         *first = Some(err);
     }
+}
+
+fn terminate_process_handle(handle: &OwnedHandle, first_err: &mut Option<io::Error>) {
+    if let Err(err) = ok(unsafe { TerminateProcess(raw(handle), 125) }) {
+        if err.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
+            record_error(first_err, err);
+        }
+    }
+}
+
+fn remaining_timeout_ms(deadline: Instant) -> u32 {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .min(u128::from(u32::MAX - 1)) as u32
 }
 
 fn wait_for_handle(handle: HANDLE, timeout_ms: u32) -> io::Result<()> {
@@ -106,6 +124,7 @@ pub(crate) struct ManagedChild {
     job: Option<OwnedHandle>,
     stdin: Option<File>,
     stdout: Option<File>,
+    retained: HashMap<u32, OwnedHandle>,
 }
 
 fn inheritable_stderr() -> io::Result<OwnedHandle> {
@@ -271,6 +290,7 @@ impl ManagedChild {
             job: Some(job),
             stdin: Some(File::from(stdin_host)),
             stdout: Some(File::from(stdout_host)),
+            retained: HashMap::new(),
         })
     }
 
@@ -292,6 +312,13 @@ impl ManagedChild {
 
     pub(crate) fn kill_tree(&mut self) {
         if let Some(job) = self.job.as_ref() {
+            // Retain every current member handle before the job-wide
+            // termination clears its accounting, so a later kill_and_wait
+            // waits on real process exits rather than on ActiveProcesses.
+            let (members, _) = collect_stop_members(job, None);
+            for (pid, handle) in members {
+                self.retained.entry(pid).or_insert(handle);
+            }
             let _ = ok(unsafe { TerminateJobObject(raw(job), 125) });
         }
         if let Some(child) = self.child.as_ref() {
@@ -324,53 +351,24 @@ impl ManagedChild {
         let deadline = Instant::now() + timeout;
         self.stdin.take();
         self.stdout.take();
+        let retained = std::mem::take(&mut self.retained);
+        let child = self.child.take();
+        let job = self.job.take();
         let mut first_err = None;
-        let mut descendants = Vec::new();
-        if let Some(job) = self.job.as_ref() {
-            let (members, err) = job_members_before(job, Some(deadline));
-            descendants.extend(members);
-            if let Some(err) = err {
+        if let Some(job) = job {
+            if let Some(child) = child.as_ref() {
+                terminate_process_handle(child, &mut first_err);
+            }
+            if let Err(err) = drain_job_until_with(&job, child.as_ref(), retained, deadline) {
+                let _ = ok(unsafe { TerminateJobObject(raw(&job), 125) });
                 record_error(&mut first_err, err);
             }
-            if let Err(err) = ok(unsafe { TerminateJobObject(raw(job), 125) }) {
+        } else if let Some(child) = child.as_ref() {
+            terminate_process_handle(child, &mut first_err);
+            let remaining_ms = remaining_timeout_ms(deadline);
+            if let Err(err) = wait_for_handle(raw(child), remaining_ms) {
                 record_error(&mut first_err, err);
             }
-        }
-        if let Some(child) = self.child.as_ref() {
-            // `ERROR_ACCESS_DENIED` means the child already exited, which is the
-            // outcome this call wants; every other failure is preserved below.
-            if let Err(err) = ok(unsafe { TerminateProcess(raw(child), 125) }) {
-                if err.raw_os_error() != Some(ERROR_ACCESS_DENIED as i32) {
-                    record_error(&mut first_err, err);
-                }
-            }
-        }
-        if let Some(job) = self.job.as_ref() {
-            let (more, err) = job_members_before(job, Some(deadline));
-            descendants.extend(more);
-            if let Some(err) = err {
-                record_error(&mut first_err, err);
-            }
-        }
-        for process in self.child.take().into_iter().chain(descendants) {
-            let remaining_ms = deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .min(u128::from(u32::MAX - 1)) as u32;
-            if let Err(err) = wait_for_handle(raw(&process), remaining_ms) {
-                record_error(&mut first_err, err);
-            }
-        }
-        if let Some(job) = self.job.take() {
-            if let Err(err) = ok(unsafe { TerminateJobObject(raw(&job), 125) }) {
-                record_error(&mut first_err, err);
-            }
-            if let Err(err) = super::wait_job_until(deadline, [], wait_for_handle, || {
-                query_job_active_processes(&job)
-            }) {
-                record_error(&mut first_err, err);
-            }
-            drop(job);
         }
         match first_err {
             Some(err) => Err(err),
@@ -493,16 +491,63 @@ impl Drop for CommandTree {
     }
 }
 
-fn drain_job_until(job: &OwnedHandle, child: &OwnedHandle, deadline: Instant) -> io::Result<()> {
-    let mut descendants = job_members(job, deadline)?;
+fn drain_job_until_with(
+    job: &OwnedHandle,
+    child: Option<&OwnedHandle>,
+    mut members: HashMap<u32, OwnedHandle>,
+    deadline: Instant,
+) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let mut first_err = None;
+    loop {
+        let pids = job_process_ids(job, Some(deadline))?;
+        for pid in &pids {
+            if members.contains_key(pid) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match resolve_job_member_with_access(job, *pid, STOP_MEMBER_ACCESS) {
+                Ok(Some(handle)) => {
+                    terminate_process_handle(&handle, &mut first_err);
+                    members.insert(*pid, handle);
+                }
+                Ok(None) => {}
+                Err(err) => record_error(&mut first_err, err),
+            }
+        }
+        if let Some(err) = first_err.take() {
+            return Err(err);
+        }
+        if pids.is_empty() {
+            break;
+        }
+        // Wait for every retained process handle to signal before rescanning
+        // the job; a descendant created while its parent was terminating shows
+        // up in the next snapshot.
+        for handle in members.values() {
+            wait_for_handle(raw(handle), remaining_timeout_ms(deadline))?;
+        }
+    }
+    // Keep a fail-closed safety net for a process that raced association
+    // during the last scan. Completion is proven by the retained process
+    // handles, never by ActiveProcesses alone: after TerminateJobObject the
+    // job can report zero active processes while handles are unsignaled.
     ok(unsafe { TerminateJobObject(raw(job), 125) })?;
-    descendants.extend(job_members(job, deadline)?);
-    super::wait_job_until(
-        deadline,
-        std::iter::once(child).chain(descendants.iter()).map(raw),
-        wait_for_handle,
-        || query_job_active_processes(job),
-    )
+    let mut handles: Vec<HANDLE> = members.values().map(raw).collect();
+    if let Some(child) = child {
+        handles.push(raw(child));
+    }
+    super::wait_job_until(deadline, handles, wait_for_handle, || {
+        query_job_active_processes(job)
+    })
+}
+
+fn drain_job_until(job: &OwnedHandle, child: &OwnedHandle, deadline: Instant) -> io::Result<()> {
+    drain_job_until_with(job, Some(child), HashMap::new(), deadline)
 }
 
 fn inheritable_handle(file: &File) -> io::Result<OwnedHandle> {
@@ -522,14 +567,12 @@ fn inheritable_handle(file: &File) -> io::Result<OwnedHandle> {
     owned(handle)
 }
 
-fn resolve_job_member(job: &OwnedHandle, pid: u32) -> io::Result<Option<OwnedHandle>> {
-    let handle = owned(unsafe {
-        OpenProcess(
-            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        )
-    });
+fn resolve_job_member_with_access(
+    job: &OwnedHandle,
+    pid: u32,
+    access: u32,
+) -> io::Result<Option<OwnedHandle>> {
+    let handle = owned(unsafe { OpenProcess(access, 0, pid) });
     match handle {
         Ok(handle) => {
             let mut member = 0;
@@ -539,6 +582,10 @@ fn resolve_job_member(job: &OwnedHandle, pid: u32) -> io::Result<Option<OwnedHan
         Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn resolve_job_member(job: &OwnedHandle, pid: u32) -> io::Result<Option<OwnedHandle>> {
+    resolve_job_member_with_access(job, pid, MEMBER_ACCESS)
 }
 
 fn collect_job_member_handles<F>(
@@ -564,15 +611,12 @@ fn job_members_best_effort(job: &OwnedHandle) -> (Vec<OwnedHandle>, Option<io::E
     job_members_before(job, None)
 }
 
-fn job_members_before(
-    job: &OwnedHandle,
-    deadline: Option<Instant>,
-) -> (Vec<OwnedHandle>, Option<io::Error>) {
+fn job_process_ids(job: &OwnedHandle, deadline: Option<Instant>) -> io::Result<Vec<u32>> {
     const HEADER: usize = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
     let mut buffer = vec![0usize; 16];
     loop {
         if deadline.is_some_and(|end| Instant::now() >= end) {
-            return (Vec::new(), Some(io::ErrorKind::TimedOut.into()));
+            return Err(io::ErrorKind::TimedOut.into());
         }
         let queried = ok(unsafe {
             QueryInformationJobObject(
@@ -588,7 +632,7 @@ fn job_members_before(
                 buffer.resize(buffer.len() * 2, 0);
                 continue;
             }
-            Err(error) => return (Vec::new(), Some(error)),
+            Err(error) => return Err(error),
             Ok(()) => {}
         }
         let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
@@ -598,21 +642,51 @@ fn job_members_before(
         }
         let start = HEADER / size_of::<usize>();
         let pids = &buffer[start..start + list.NumberOfProcessIdsInList as usize];
-        return collect_job_member_handles(pids, |pid| {
-            if deadline.is_some_and(|end| Instant::now() >= end) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            resolve_job_member(job, pid)
-        });
+        return Ok(pids.iter().map(|&pid| pid as u32).collect());
     }
 }
 
-fn job_members(job: &OwnedHandle, deadline: Instant) -> io::Result<Vec<OwnedHandle>> {
-    let (handles, first_err) = job_members_before(job, Some(deadline));
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(handles),
+fn collect_stop_members(
+    job: &OwnedHandle,
+    deadline: Option<Instant>,
+) -> (HashMap<u32, OwnedHandle>, Option<io::Error>) {
+    let pids = match job_process_ids(job, deadline) {
+        Ok(pids) => pids,
+        Err(err) => return (HashMap::new(), Some(err)),
+    };
+    let mut members = HashMap::new();
+    let mut first_err = None;
+    for pid in pids {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            record_error(&mut first_err, io::ErrorKind::TimedOut.into());
+            break;
+        }
+        match resolve_job_member_with_access(job, pid, STOP_MEMBER_ACCESS) {
+            Ok(Some(handle)) => {
+                members.insert(pid, handle);
+            }
+            Ok(None) => {}
+            Err(err) => record_error(&mut first_err, err),
+        }
     }
+    (members, first_err)
+}
+
+fn job_members_before(
+    job: &OwnedHandle,
+    deadline: Option<Instant>,
+) -> (Vec<OwnedHandle>, Option<io::Error>) {
+    let pids = match job_process_ids(job, deadline) {
+        Ok(pids) => pids,
+        Err(err) => return (Vec::new(), Some(err)),
+    };
+    let pids: Vec<usize> = pids.into_iter().map(|pid| pid as usize).collect();
+    collect_job_member_handles(&pids, |pid| {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        resolve_job_member(job, pid)
+    })
 }
 
 impl Process {
@@ -629,13 +703,33 @@ impl Process {
 
     pub(crate) fn cancel(&mut self) -> io::Result<()> {
         self.clear_scope_registration();
-        self.cancel_deadline
+        let deadline = *self
+            .cancel_deadline
             .get_or_insert_with(|| Instant::now() + KILL_WAIT_TIMEOUT);
-        // TerminateJobObject is asynchronous. Keep the handle for accounting.
-        if let Some(job) = self.job.as_ref() {
-            ok(unsafe { TerminateJobObject(raw(job), 125) })?;
+        let Some(job) = self.job.as_ref() else {
+            return Ok(());
+        };
+        // Capture every current member's process handle before terminating.
+        // After TerminateJobObject a job can report no active processes while
+        // the process handles are still unsignaled, so retained handles are
+        // the only positive stop evidence for wait()/kill_and_wait().
+        let (members, mut first_err) = collect_stop_members(job, Some(deadline));
+        for (pid, handle) in members {
+            self.retained.entry(pid).or_insert(handle);
         }
-        Ok(())
+        for handle in self.retained.values() {
+            terminate_process_handle(handle, &mut first_err);
+        }
+        terminate_process_handle(&self.child, &mut first_err);
+        if first_err.is_some() {
+            // The retained set may be incomplete; fall back to the job-wide
+            // kill but report the stop as unconfirmed.
+            let _ = ok(unsafe { TerminateJobObject(raw(job), 125) });
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<i32>> {
@@ -681,7 +775,8 @@ impl Process {
         let deadline = self
             .cancel_deadline
             .unwrap_or_else(|| Instant::now() + KILL_WAIT_TIMEOUT);
-        let result = drain_job_until(&job, &self.child, deadline);
+        let retained = std::mem::take(&mut self.retained);
+        let result = drain_job_until_with(&job, Some(&self.child), retained, deadline);
         if result.is_err() {
             // A failed snapshot can precede the drain's termination request.
             // Preserve kill-on-close and explicitly terminate even if a sampler
@@ -869,6 +964,7 @@ pub(crate) fn spawn(spec: &SpawnSpec) -> io::Result<Pipes> {
             scope,
             pid: pi.dwProcessId,
             cancel_deadline: None,
+            retained: HashMap::new(),
         },
         control: Box::new(File::from(input_host)),
         stdout: Box::new(File::from(output_host)),
@@ -1536,6 +1632,30 @@ mod tests {
     }
 
     #[test]
+    fn drain_waits_for_retained_member_handles_when_job_accounting_is_empty() {
+        let job = kill_on_close_job().unwrap();
+        let child = manual_reset_event(true);
+        let retained = manual_reset_event(false);
+        let err = drain_job_until_with(
+            &job,
+            Some(&child),
+            HashMap::from([(77, retained)]),
+            Instant::now() + std::time::Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let signaled = manual_reset_event(true);
+        drain_job_until_with(
+            &job,
+            Some(&child),
+            HashMap::from([(77, signaled)]),
+            Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn wait_for_handle_reports_signaled_timeout_and_invalid_handle() {
         let event = manual_reset_event(false);
         let timeout_err = wait_for_handle(raw(&event), 10).unwrap_err();
@@ -1627,6 +1747,7 @@ mod tests {
             job: None,
             stdin: None,
             stdout: None,
+            retained: HashMap::new(),
         };
         let err = managed
             .try_kill_and_wait_with_timeout(std::time::Duration::from_millis(20))
@@ -1645,6 +1766,7 @@ mod tests {
             job: Some(manual_reset_event(false)),
             stdin: None,
             stdout: None,
+            retained: HashMap::new(),
         };
         let err = managed.try_kill_and_wait().unwrap_err();
         assert!(err.raw_os_error().is_some());
@@ -1660,6 +1782,7 @@ mod tests {
             job: Some(kill_on_close_job().unwrap()),
             stdin: None,
             stdout: None,
+            retained: HashMap::new(),
         };
         managed.try_kill_and_wait().unwrap();
         assert!(managed.child.is_none());
