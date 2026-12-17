@@ -536,10 +536,13 @@ impl ScmObserver {
                     .await;
                     continue;
                 };
-                let (merged, hold) = self
-                    .store
-                    .record_remote_merge(&gate, merged_sha, pr_state.merged_by.as_deref())
-                    .map_err(map_store_err)?;
+                let (merged, hold) = crate::settlement::checkpoint_hosted(
+                    &self.store,
+                    &gate,
+                    merged_sha,
+                    pr_state.merged_by.as_deref(),
+                    true,
+                )?;
                 if let Some(issue) = hold {
                     crate::branch_cleanup::record_unconfirmed_github_merge(
                         &self.store,
@@ -562,7 +565,6 @@ impl ScmObserver {
                         events.push(ev);
                     }
                 } else {
-                    let merged = crate::settlement::attach_hosted(&self.store, &merged, true)?;
                     crate::settlement::settle(&self.store, &merged, None, || {
                         self.merge_notice(&merged, &pr_state, &mut events)
                     })

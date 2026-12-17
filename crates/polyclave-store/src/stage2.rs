@@ -300,7 +300,7 @@ use serde_json::Value;
 
 /// Only the authentication middleware identifies a client. The shared
 /// loopback credential identifies neither a particular person nor a model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ApprovalActor {
     LocalClient,
     Device(String),
@@ -862,6 +862,39 @@ fn ids(db: &Connection, sql: &str) -> Result<Vec<String>> {
     let mut stmt = db.prepare(sql)?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn remote_merge_anomaly(
+    db: &Connection,
+    gate: &PrGateDto,
+    merged_by: Option<&str>,
+) -> Result<(bool, Option<&'static str>)> {
+    let designated = gate.scm_policy == Some(polyclave_proto::ScmPolicy::DesignatedMerger);
+    let unapproved = designated && gate.status != PrGateStatus::AwaitingMerger;
+    let anomaly = if designated {
+        // The host's invitation records the exact approved head; a
+        // status by itself cannot attest approval of this revision.
+        let invited: Option<String> = db.query_row(
+            "SELECT merger_comment_sha FROM pr_gates WHERE id=?1",
+            [&gate.id],
+            |r| r.get(0),
+        )?;
+        let expected = gate.merger_login.as_deref().filter(|s| !s.trim().is_empty());
+        let actual = merged_by.filter(|s| !s.trim().is_empty());
+        if unapproved || invited.as_deref() != Some(gate.head_sha.as_str()) {
+            Some("merged_without_host_approval: designated merger lacks approval for this head")
+        } else {
+            match (expected, actual) {
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => None,
+                (Some(_), Some(_)) => Some("designated merger does not match"),
+                (None, _) => Some("designated merger account is not configured"),
+                (_, None) => Some("designated merger identity is missing"),
+            }
+        }
+    } else {
+        None
+    };
+    Ok((unapproved, anomaly))
 }
 
 impl Store {
@@ -2130,29 +2163,7 @@ impl Store {
             merged_by.map(str::to_owned),
         );
         self.write(move |db| {
-            let designated = gate.scm_policy == Some(polyclave_proto::ScmPolicy::DesignatedMerger);
-            let unapproved = designated && gate.status != PrGateStatus::AwaitingMerger;
-            let anomaly = if designated {
-                // The host's invitation records the exact approved head; a
-                // status by itself cannot attest approval of this revision.
-                let invited: Option<String> = db.query_row(
-                    "SELECT merger_comment_sha FROM pr_gates WHERE id=?1", [&gate.id], |r| r.get(0),
-                )?;
-                let expected = gate.merger_login.as_deref().filter(|s| !s.trim().is_empty());
-                let actual = actor.as_deref().filter(|s| !s.trim().is_empty());
-                if unapproved || invited.as_deref() != Some(gate.head_sha.as_str()) {
-                    Some("merged_without_host_approval: designated merger lacks approval for this head")
-                } else {
-                    match (expected, actual) {
-                        (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => None,
-                        (Some(_), Some(_)) => Some("designated merger does not match"),
-                        (None, _) => Some("designated merger account is not configured"),
-                        (_, None) => Some("designated merger identity is missing"),
-                    }
-                }
-            } else {
-                None
-            };
+            let (unapproved, anomaly) = remote_merge_anomaly(db, &gate, actor.as_deref())?;
             let status = if unapproved { "escalated" } else { "merged" };
             let detail = anomaly.map(|issue| format!("Merged on GitHub; {issue}; verification required"));
             let changed = db.execute(
@@ -2338,6 +2349,7 @@ impl Store {
                     row.check(db, &gate)?;
                     if !matches!(row.delivery, Delivery::LocalJob { .. })
                         || merged_sha.as_deref() != Some(expected.as_str())
+                        || row.approver.as_ref().is_some_and(|frozen| *frozen != actor)
                     {
                         return Err(Error::ConflictError);
                     }

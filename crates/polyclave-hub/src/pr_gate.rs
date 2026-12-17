@@ -6039,6 +6039,25 @@ pub(crate) async fn merge_or_arm_approved_gate(
             && waiting_gate.status == PrGateStatus::AwaitingMerger)
     {
         read_candidate(&deps, &waiting_gate, hub_session_id).await?;
+        if waiting_gate.status == PrGateStatus::Merged
+            && deps
+                .store
+                .gate_settlement(gate_id)
+                .map_err(map_store_err)?
+                .is_some_and(|progress| {
+                    progress.next != polyclave_store::SettlementStep::Complete
+                        && matches!(
+                            progress.delivery,
+                            polyclave_store::Delivery::Hosted {
+                                observed: false,
+                                ..
+                            }
+                        )
+                })
+        {
+            crate::settlement::settle(deps.store, &waiting_gate, None, || Err(Error::Policy))
+                .await?;
+        }
         return Ok(waiting_gate);
     }
     if waiting_gate.status != allowed_status || waiting_gate.auto_merge_armed {
@@ -6413,14 +6432,11 @@ async fn merge_immediately(
     };
     match proof {
         Ok(merged_sha) => {
-            let (merged, hold) = deps
-                .store
-                .record_remote_merge(&gate, &merged_sha, None)
-                .map_err(map_store_err)?;
+            let (merged, hold) =
+                crate::settlement::checkpoint_hosted(deps.store, &gate, &merged_sha, None, false)?;
             if hold.is_some() {
                 return Err(Error::Policy);
             }
-            let merged = crate::settlement::attach_hosted(deps.store, &merged, false)?;
             crate::settlement::settle(deps.store, &merged, None, || Err(Error::Policy)).await?;
             drop(guard);
             Ok(merged)

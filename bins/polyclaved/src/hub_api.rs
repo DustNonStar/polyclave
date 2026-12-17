@@ -2209,7 +2209,28 @@ impl Hub {
                 // A legacy status alone is not evidence to resume destructive steps.
                 return Ok(gate);
             }
-            PrGateStatus::AwaitingHumanApproval => {}
+            PrGateStatus::AwaitingHumanApproval => {
+                if gate.kind == PrGateKind::JobBranch {
+                    if let Some(progress) = self
+                        .store
+                        .gate_settlement(gate_id)
+                        .map_err(|_| Error::Store)?
+                    {
+                        if progress.approver.as_ref().is_some_and(|orig| *orig != actor) {
+                            return Err(Error::Policy);
+                        }
+                        if let Ok(reconciled) = polyclave_hub::settlement::reconcile_local(
+                            &self.store,
+                            self.runs.git.clone(),
+                            &gate,
+                        )
+                        .await
+                        {
+                            return Ok(reconciled);
+                        }
+                    }
+                }
+            }
             _ => return Err(Error::Policy),
         }
         // Capture before waiting; recheck on the blocking thread after all
@@ -2407,7 +2428,8 @@ impl Hub {
                                     target: base_branch_for_merge.clone(),
                                     old_job: verified_job,
                                 };
-                                let progress = polyclave_store::GateSettlement::new(&snapshot, delivery, hub_session_id);
+                                let progress = polyclave_store::GateSettlement::new(&snapshot, delivery, hub_session_id)
+                                    .with_approver(actor.clone());
                                 store.begin_local_job_merge(&snapshot, progress)
                                     .map_err(|_| polyclave_core::GitError::Invalid("could not persist matching local merge intent"))
                             },

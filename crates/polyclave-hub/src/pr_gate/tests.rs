@@ -9954,3 +9954,237 @@ async fn immediate_merge_requires_a_pinned_receipt_or_a_single_matching_readback
         }
     }
 }
+
+#[tokio::test]
+async fn hosted_approval_interrupt_between_landing_and_settlement_recovers_without_second_merge() {
+    let fix = setup_git_and_store();
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&fix.good_head_sha);
+    *scm.state.merge_status.lock().unwrap() = Some("CLEAN".into());
+    let deps = arming_deps(&fix, scm.clone()).await;
+    let mut request = range_request(&fix, &fix.good_head_sha, "feat/atomic-settlement");
+    authorize_review_off(&fix, request.scm_policy);
+    request.review_mode = Some(ReviewMode::Off);
+    let gate = run_pr_gate(&deps, request).await.unwrap();
+
+    fix.store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER gap BEFORE UPDATE OF status ON tickets
+                 WHEN NEW.status='done' BEGIN SELECT RAISE(ABORT, 'ticket'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let interrupted = approve_pr_gate_by(
+        &deps,
+        &gate.id,
+        &gate.head_sha,
+        None,
+        ApprovalActor::LocalClient,
+    )
+    .await;
+    assert!(interrupted.is_err());
+    assert_eq!(scm.ops(), vec!["merge"]);
+
+    let landed = fix.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(landed.status, PrGateStatus::Merged);
+    assert!(landed.merged_sha.is_some());
+    assert!(fix
+        .store
+        .pending_gate_settlements()
+        .unwrap()
+        .contains(&gate.id));
+    let ticket_status = || {
+        fix.store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT status FROM tickets WHERE id='t1'", [], |r| {
+                        r.get::<_, String>(0)
+                    })?,
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(ticket_status(), "active");
+
+    fix.store
+        .write(|db| {
+            db.execute_batch("DROP TRIGGER gap")?;
+            Ok(())
+        })
+        .unwrap();
+    scm.state.merged.store(true, Ordering::SeqCst);
+    scm.state.closed.store(true, Ordering::SeqCst);
+
+    let recovered = approve_pr_gate_by(
+        &deps,
+        &gate.id,
+        &gate.head_sha,
+        None,
+        ApprovalActor::LocalClient,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status, PrGateStatus::Merged);
+    assert_eq!(scm.ops(), vec!["merge"]);
+    assert_eq!(ticket_status(), "done");
+    assert!(!fix
+        .store
+        .pending_gate_settlements()
+        .unwrap()
+        .contains(&gate.id));
+    assert_eq!(
+        fix.store
+            .gate_settlement(&gate.id)
+            .unwrap()
+            .unwrap()
+            .next,
+        polyclave_store::SettlementStep::Complete
+    );
+
+    let again = approve_pr_gate_by(
+        &deps,
+        &gate.id,
+        &gate.head_sha,
+        None,
+        ApprovalActor::LocalClient,
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.status, PrGateStatus::Merged);
+    assert_eq!(scm.ops(), vec!["merge"]);
+}
+
+#[tokio::test]
+async fn local_job_merge_recovery_freezes_original_approver_and_candidate() {
+    let fix = setup_git_and_store();
+    let work = fix._dir.path().join("local-job-work");
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    git(&work, &["init", "-b", "main", "--template="]);
+    git(&work, &["config", "user.name", "Test"]);
+    git(&work, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(work.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "base"]);
+    let base_sha = git(&work, &["rev-parse", "HEAD"]);
+
+    git(&work, &["checkout", "-b", "lead/job"]);
+    std::fs::write(work.join("src/lib.rs"), "pub fn base() -> i32 { 2 }\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "job"]);
+    let head_sha = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["checkout", "main"]);
+
+    let work_real = polyclave_os::canonical_real_path(&work).unwrap();
+    let work_str = work_real.to_str().unwrap().to_owned();
+    fix.store
+        .write({
+            let repo = work_str.clone();
+            let base = base_sha.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE runs SET repo_cwd=?1, base_sha=?2 WHERE id='run1'",
+                    [&repo, &base],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let gate = fix
+        .store
+        .create_job_branch_pr_gate(
+            NewJobBranchPrGate {
+                run_id: "run1".into(),
+                ticket_id: "t1".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/job".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: head_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            None,
+            Some(ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    let gate = fix
+        .store
+        .await_human_approval(&gate.id, &head_sha)
+        .unwrap();
+
+    let delivery = polyclave_store::Delivery::LocalJob {
+        repo: work_str,
+        target: "main".into(),
+        job: "lead/job".into(),
+        old_job: head_sha.clone(),
+    };
+    let progress = polyclave_store::GateSettlement::new(&gate, delivery, Some("hub".into()))
+        .with_approver(ApprovalActor::LocalClient);
+    fix.store
+        .begin_local_job_merge(&gate, progress.clone())
+        .unwrap();
+
+    // Changing either the approver or the candidate must be rejected.
+    let mut wrong_actor = progress.clone();
+    wrong_actor.approver = Some(ApprovalActor::Internal);
+    assert!(matches!(
+        fix.store.begin_local_job_merge(&gate, wrong_actor),
+        Err(polyclave_store::Error::ConflictError)
+    ));
+    let mut wrong_candidate = gate.clone();
+    wrong_candidate.head_sha = "deadbeef".into();
+    assert!(matches!(
+        fix.store.begin_local_job_merge(&wrong_candidate, progress),
+        Err(polyclave_store::Error::ConflictError)
+    ));
+
+    // Simulate crash after git fast-forward but before DB terminal status write.
+    git(&work, &["merge", "--ff-only", &head_sha]);
+    assert!(matches!(
+        fix.store.record_local_job_branch_merged_by(
+            &gate.id,
+            &head_sha,
+            &head_sha,
+            "merged",
+            ApprovalActor::Internal,
+        ),
+        Err(polyclave_store::Error::ConflictError)
+    ));
+
+    let mgr = Arc::new(polyclave_core::mirror::MirrorManager::new());
+    let before_reflog = git(&work, &["reflog", "show", "main"]);
+    let reconciled = crate::settlement::reconcile_local(&fix.store, mgr.clone(), &gate)
+        .await
+        .unwrap();
+    assert_eq!(reconciled.status, PrGateStatus::Merged);
+    assert_eq!(reconciled.merged_sha.as_deref(), Some(head_sha.as_str()));
+
+    let (history, ticket_status): (String, String) = fix
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT pr_gates.approval_history_json, tickets.status
+                 FROM pr_gates JOIN tickets ON tickets.id = pr_gates.ticket_id
+                 WHERE pr_gates.id=?1",
+                [&gate.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let receipts: Vec<Value> = serde_json::from_str(&history).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0]["actor"], "local_client");
+    assert_eq!(receipts[0]["source"], "local_auth");
+    assert_eq!(receipts[0]["head_sha"], head_sha);
+    assert_eq!(ticket_status, "done");
+
+    let again = crate::settlement::reconcile_local(&fix.store, mgr, &reconciled)
+        .await
+        .unwrap();
+    assert_eq!(again.status, PrGateStatus::Merged);
+    assert_eq!(git(&work, &["reflog", "show", "main"]), before_reflog);
+}

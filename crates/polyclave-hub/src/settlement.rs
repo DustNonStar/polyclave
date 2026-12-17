@@ -6,7 +6,13 @@ use polyclave_proto::{PrGateDto, PrGateStatus};
 use polyclave_store::{Delivery, GateSettlement, SettlementStep, Store};
 use std::{path::Path, sync::Arc};
 
-pub(crate) fn attach_hosted(store: &Store, gate: &PrGateDto, observed: bool) -> Result<PrGateDto> {
+pub(crate) fn checkpoint_hosted(
+    store: &Store,
+    gate: &PrGateDto,
+    merged_sha: &str,
+    merged_by: Option<&str>,
+    observed: bool,
+) -> Result<(PrGateDto, Option<&'static str>)> {
     let delivery = Delivery::Hosted {
         repo_slug: gate.repo_slug.clone(),
         pr: gate.pr_number.ok_or(Error::Policy)?,
@@ -14,8 +20,18 @@ pub(crate) fn attach_hosted(store: &Store, gate: &PrGateDto, observed: bool) -> 
         observed,
     };
     store
-        .attach_settlement(gate, GateSettlement::new(gate, delivery, None))
-        .map_err(|_| Error::Store)
+        .checkpoint_delivery(
+            gate,
+            GateSettlement::new(gate, delivery, None),
+            Some(merged_sha),
+            merged_by,
+        )
+        .map_err(|err| match err {
+            polyclave_store::Error::ConflictError | polyclave_store::Error::Invalid(_) => {
+                Error::Policy
+            }
+            _ => Error::Store,
+        })
 }
 
 fn check_local(git: &MirrorManager, gate: &PrGateDto, delivery: &Delivery) -> Result<()> {
@@ -82,8 +98,18 @@ pub async fn reconcile_local(
                 " (host checks not run)"
             };
             let detail = format!("merged {job} into {target} at {}{suffix}", gate.head_sha);
+            let actor = progress
+                .approver
+                .clone()
+                .unwrap_or(polyclave_store::ApprovalActor::Internal);
             store
-                .record_local_job_branch_merged(&gate.id, &gate.head_sha, &gate.head_sha, &detail)
+                .record_local_job_branch_merged_by(
+                    &gate.id,
+                    &gate.head_sha,
+                    &gate.head_sha,
+                    &detail,
+                    actor,
+                )
                 .map_err(|_| Error::Store)?
         }
         (Delivery::LocalJob { .. }, PrGateStatus::Merged)

@@ -42,6 +42,8 @@ pub struct GateSettlement {
     policy: Option<ScmPolicy>,
     pub delivery: Delivery,
     pub local_notice_hub: Option<String>,
+    #[serde(default)]
+    pub approver: Option<ApprovalActor>,
     pub next: SettlementStep,
 }
 
@@ -57,8 +59,14 @@ impl GateSettlement {
             policy: gate.scm_policy,
             delivery,
             local_notice_hub,
+            approver: None,
             next: SettlementStep::Ticket,
         }
+    }
+
+    pub fn with_approver(mut self, actor: ApprovalActor) -> Self {
+        self.approver = Some(actor);
+        self
     }
 
     pub(super) fn check(&self, db: &Connection, gate: &PrGateDto) -> Result<()> {
@@ -149,6 +157,7 @@ impl Store {
             if current != snapshot
                 || current.status != PrGateStatus::AwaitingHumanApproval
                 || !matches!(progress.delivery, Delivery::LocalJob { .. })
+                || progress.approver == Some(ApprovalActor::HostAuto)
                 || progress.next != SettlementStep::Ticket
                 || journal(db, &snapshot.id)?.is_some_and(|old| old != progress)
             {
@@ -168,34 +177,91 @@ impl Store {
         &self,
         gate: &PrGateDto,
         progress: GateSettlement,
-    ) -> Result<PrGateDto> {
+        merged_sha: Option<&str>,
+        merged_by: Option<&str>,
+    ) -> Result<(PrGateDto, Option<&'static str>)> {
         let snapshot = gate.clone();
+        let sha = merged_sha.map(str::to_owned);
+        let actor = merged_by.map(str::to_owned);
+        if matches!(progress.delivery, Delivery::Hosted { .. }) {
+            ensure(
+                sha.as_deref().is_some_and(|s| !s.is_empty()) && snapshot.pr_number.is_some(),
+                "missing remote merge proof",
+            )?;
+        }
         self.write(move |db| {
             let current = load_pr_gate(db, &snapshot.id)?;
             progress.check(db, &current)?;
             if current.status != snapshot.status
                 || current.status == PrGateStatus::Merged
+                || current.status == PrGateStatus::Failed
                 || matches!(progress.delivery, Delivery::LocalJob { .. })
-                || (matches!(progress.delivery, Delivery::LocalResult { .. })
-                    && current.status != PrGateStatus::AwaitingHumanApproval)
                 || progress.next != SettlementStep::Ticket
                 || journal(db, &snapshot.id)?.is_some()
             {
                 return Err(Error::ConflictError);
             }
-            let result_published = matches!(progress.delivery, Delivery::LocalResult { .. })
-                .then_some(current.head_sha.as_str());
-            db.execute(
-                "UPDATE pr_gates SET status='merged', status_detail=NULL, auto_merge_armed=0,
-                        result_published_sha=COALESCE(?3, result_published_sha),
-                        settlement_json=?2 WHERE id=?1",
-                params![
-                    snapshot.id,
-                    serde_json::to_string(&progress)?,
-                    result_published
-                ],
-            )?;
-            publish_pr_gate(db, &snapshot.id)
+            match &progress.delivery {
+                Delivery::LocalResult { .. } => {
+                    if current.status != PrGateStatus::AwaitingHumanApproval {
+                        return Err(Error::ConflictError);
+                    }
+                    db.execute(
+                        "UPDATE pr_gates SET status='merged', status_detail=NULL, auto_merge_armed=0,
+                                result_published_sha=?3, settlement_json=?2 WHERE id=?1",
+                        params![
+                            snapshot.id,
+                            serde_json::to_string(&progress)?,
+                            current.head_sha
+                        ],
+                    )?;
+                    Ok((publish_pr_gate(db, &snapshot.id)?, None))
+                }
+                Delivery::Hosted { .. } => {
+                    if current.merged_sha.is_some() {
+                        return Err(Error::ConflictError);
+                    }
+                    let (unapproved, anomaly) =
+                        remote_merge_anomaly(db, &snapshot, actor.as_deref())?;
+                    let status = if unapproved { "escalated" } else { "merged" };
+                    let detail = anomaly
+                        .map(|issue| format!("Merged on GitHub; {issue}; verification required"));
+                    let settlement_json = if anomaly.is_none() && !unapproved {
+                        Some(serde_json::to_string(&progress)?)
+                    } else {
+                        None
+                    };
+                    let changed = db.execute(
+                        "UPDATE pr_gates SET status=?10, merged_sha=?1, status_detail=?11,
+                             merger_anomaly=?12, auto_merge_armed=0, remote_intent=NULL,
+                             settlement_json=COALESCE(?13, settlement_json)
+                         WHERE id=?2 AND head_sha=?3 AND repo_slug=?4 AND pr_number=?5
+                            AND base_branch IS ?6 AND status=?7 AND status NOT IN ('merged','failed')
+                            AND scm_policy IS ?8 AND scm_policy IS NOT 'local_only'
+                            AND merger_login IS ?9 AND merged_sha IS NULL AND settlement_json IS NULL",
+                        params![
+                            sha.as_deref().unwrap_or_default(),
+                            snapshot.id,
+                            snapshot.head_sha,
+                            snapshot.repo_slug,
+                            snapshot.pr_number,
+                            snapshot.base_branch,
+                            enum_value(snapshot.status)?,
+                            snapshot.scm_policy.map(enum_value).transpose()?,
+                            snapshot.merger_login,
+                            status,
+                            detail,
+                            anomaly,
+                            settlement_json
+                        ],
+                    )?;
+                    if changed != 1 {
+                        return Err(Error::ConflictError);
+                    }
+                    Ok((publish_pr_gate(db, &snapshot.id)?, anomaly))
+                }
+                Delivery::LocalJob { .. } => Err(Error::ConflictError),
+            }
         })
     }
 
