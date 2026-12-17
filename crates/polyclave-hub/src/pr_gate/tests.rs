@@ -10202,3 +10202,84 @@ async fn local_job_merge_recovery_freezes_original_approver_and_candidate() {
     assert_eq!(again.status, PrGateStatus::Merged);
     assert_eq!(git(&work, &["reflog", "show", "main"]), before_reflog);
 }
+
+#[tokio::test]
+async fn stale_observer_readback_before_pause_intent_does_not_clear_it() {
+    let fix = setup_git_and_store();
+    let gate = fix
+        .store
+        .create_pr_gate_with_policy(
+            NewPrGate {
+                run_id: "run1".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/stale-readback".into(),
+                base_sha: fix.base_sha.clone(),
+                head_sha: fix.good_head_sha.clone(),
+                touched_paths: vec!["src/lib.rs".into()],
+            },
+            None,
+            Some(ScmPolicy::Strict),
+            None,
+        )
+        .unwrap();
+    fix.store
+        .record_pr_opened(&gate.id, 42, "https://example.invalid/42")
+        .unwrap();
+    fix.store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingHumanApproval)
+        .unwrap();
+    let approved = fix.store.approve_pr_gate(&gate.id, &gate.head_sha).unwrap();
+    let armed = fix
+        .store
+        .arm_auto_merge(&approved.id, &approved.head_sha)
+        .unwrap()
+        .unwrap();
+    let armed = fix.store.confirm_auto_merge(&armed.id).unwrap();
+    assert_eq!(fix.store.pr_gate_remote_intent(&armed.id).unwrap(), None);
+
+    let scm = RacingScm::new(EnableAnswer::Armed);
+    scm.set_head(&armed.head_sha);
+    *scm.state.base_sha.lock().unwrap() = armed.base_sha.clone();
+    // Stale readback starts before Pause and observes auto_merge_enabled = false.
+    *scm.state.enabled.lock().unwrap() = false;
+    scm.state.hold_state.store(true, Ordering::SeqCst);
+
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm.clone());
+    let (poll_res, ()) = tokio::join!(observer.poll_once(), async {
+        scm.started.acquire().await.unwrap().forget();
+
+        // A newer Pause intent arrives while the observer's get_pr_state is in flight,
+        // and the remote disable answer is lost so revoke uncertainty must stay.
+        scm.state.hold_state.store(false, Ordering::SeqCst);
+        *scm.state.enabled.lock().unwrap() = true;
+        scm.state.lose_disable.store(true, Ordering::SeqCst);
+        assert!(pause_all(&fix.store, scm.as_ref(), None).await.unwrap().paused);
+        let after_pause = fix.store.pr_gate(&armed.id).unwrap();
+        assert!(after_pause.auto_merge_armed);
+        assert_eq!(after_pause.status, PrGateStatus::AutoMergeArmed);
+        assert_eq!(
+            fix.store.pr_gate_remote_intent(&armed.id).unwrap().as_deref(),
+            Some("disable")
+        );
+
+        scm.release.add_permits(1);
+    });
+    poll_res.unwrap();
+
+    let after_stale = fix.store.pr_gate(&armed.id).unwrap();
+    assert!(after_stale.auto_merge_armed);
+    assert_eq!(after_stale.status, PrGateStatus::AutoMergeArmed);
+    assert_eq!(
+        fix.store.pr_gate_remote_intent(&armed.id).unwrap().as_deref(),
+        Some("disable")
+    );
+
+    // A fresh readback taken under the current disable intent confirms disarm and settles.
+    *scm.state.enabled.lock().unwrap() = false;
+    observer.poll_once().await.unwrap();
+
+    let settled = fix.store.pr_gate(&armed.id).unwrap();
+    assert!(!settled.auto_merge_armed);
+    assert_eq!(settled.status, PrGateStatus::Paused);
+    assert_eq!(fix.store.pr_gate_remote_intent(&armed.id).unwrap(), None);
+}

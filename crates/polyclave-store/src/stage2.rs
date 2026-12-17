@@ -2624,6 +2624,25 @@ impl Store {
         })
     }
 
+    /// Reads the gate snapshot together with its unconfirmed `remote_intent` in
+    /// one transaction so callers can bind a remote readback to the intent
+    /// current when the read started.
+    pub fn pr_gate_with_remote_intent(&self, gate_id: &str) -> Result<(PrGateDto, Option<String>)> {
+        let gate_id = gate_id.to_owned();
+        self.read(move |db| {
+            let gate = load_pr_gate(db, &gate_id)?;
+            let intent = db
+                .query_row(
+                    "SELECT remote_intent FROM pr_gates WHERE id=?1",
+                    [&gate_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten();
+            Ok((gate, intent))
+        })
+    }
+
     /// The head SHA the gate for this PR carries: what a GitHub stand-in, or a
     /// reviewer, should see as the PR's head.
     pub fn pr_gate_head(&self, repo_slug: &str, pr_number: u32) -> Result<Option<String>> {

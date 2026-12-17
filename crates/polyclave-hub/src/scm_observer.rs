@@ -368,38 +368,58 @@ impl ScmObserver {
                 continue;
             };
 
-            let policy = self.policy_for(&gate.run_id);
+            let (observed_gate, observed_intent) = self
+                .store
+                .pr_gate_with_remote_intent(&gate.id)
+                .map_err(map_store_err)?;
+            if observed_gate.status == PrGateStatus::Merged
+                || observed_gate.status == PrGateStatus::Failed
+                || (observed_gate.status == PrGateStatus::Escalated
+                    && observed_gate.merged_sha.is_some())
+            {
+                continue;
+            }
+            let Some(pr_number) = observed_gate.pr_number else {
+                continue;
+            };
+
+            let policy = self.policy_for(&observed_gate.run_id);
             let pr_state = self
                 .scm
-                .get_pr_state(&gate.repo_slug, pr_number as u64)
+                .get_pr_state(&observed_gate.repo_slug, pr_number as u64)
                 .await
                 .map_err(map_scm_err)?;
 
-            if (pr_state.merged || gate.auto_merge_armed)
-                && !crate::pr_gate::same_pr(&gate, &pr_state)
+            if (pr_state.merged || observed_gate.auto_merge_armed)
+                && !crate::pr_gate::same_pr(&observed_gate, &pr_state)
             {
                 // An unknown identity is not a merge or revocation receipt.
                 // Keep the existing ledger (including any armed bit) intact.
                 let ev = ObservedEvent {
-                    gate_id: gate.id.clone(),
-                    run_id: gate.run_id.clone(),
-                    repo_slug: gate.repo_slug.clone(),
+                    gate_id: observed_gate.id.clone(),
+                    run_id: observed_gate.run_id.clone(),
+                    repo_slug: observed_gate.repo_slug.clone(),
                     pr_number,
                     kind: ObservedEventKind::HumanReview,
-                    summary: format!("Could not confirm PR #{pr_number} identity for {}; check the remote before proceeding", gate.repo_slug),
+                    summary: format!("Could not confirm PR #{pr_number} identity for {}; check the remote before proceeding", observed_gate.repo_slug),
                 };
                 if self.emit_event(policy.as_ref(), &ev, "identity_unknown", None) {
                     events.push(ev);
                 }
                 continue;
             }
-            if gate.auto_merge_armed
+            if observed_gate.auto_merge_armed
                 && !pr_state.merged
-                && crate::pr_gate::check_open_candidate(&gate, &pr_state).is_err()
+                && crate::pr_gate::check_open_candidate(&observed_gate, &pr_state).is_err()
             {
                 // Re-read under the per-gate lock before revoking the old arm.
-                crate::pr_gate::reconcile_arms(&self.store, self.scm.as_ref(), vec![gate], false)
-                    .await?;
+                crate::pr_gate::reconcile_arms(
+                    &self.store,
+                    self.scm.as_ref(),
+                    vec![observed_gate],
+                    false,
+                )
+                .await?;
                 continue;
             }
 
@@ -408,28 +428,37 @@ impl ScmObserver {
             // SHA, and without it the card would show "no result recorded".
             let details = self
                 .scm
-                .list_pr_checks_and_comments(&gate.repo_slug, pr_number as u64, &pr_state.head_sha)
+                .list_pr_checks_and_comments(
+                    &observed_gate.repo_slug,
+                    pr_number as u64,
+                    &pr_state.head_sha,
+                )
                 .await
                 .map_err(map_scm_err)?;
             // Keep SCM reads outside the lock. Re-read after them under the
             // same gate lock as approval, Pause and revocation. A real merge
             // of this head may settle even after a concurrent Pause, but a
             // stale open/closed snapshot cannot regress a later settlement.
-            let guard = crate::pr_gate::auto_merge_locks().lock(&gate.id).await;
-            let current = self.store.pr_gate(&gate.id).map_err(map_store_err)?;
-            if current.repo_slug != gate.repo_slug
-                || current.pr_number != gate.pr_number
-                || current.head_sha != gate.head_sha
+            let guard = crate::pr_gate::auto_merge_locks()
+                .lock(&observed_gate.id)
+                .await;
+            let (current, current_intent) = self
+                .store
+                .pr_gate_with_remote_intent(&observed_gate.id)
+                .map_err(map_store_err)?;
+            if current.repo_slug != observed_gate.repo_slug
+                || current.pr_number != observed_gate.pr_number
+                || current.head_sha != observed_gate.head_sha
                 || matches!(
                     current.status,
                     PrGateStatus::Merged | PrGateStatus::Failed | PrGateStatus::Escalated
                 )
-                || (current.status != gate.status
+                || (current.status != observed_gate.status
                     && !(pr_state.merged && current.status == PrGateStatus::Paused))
             {
                 continue;
             }
-            let gate = current;
+            let mut gate = current;
             let mut cursor = self
                 .store
                 .scm_cursor(&gate.repo_slug, pr_number)
@@ -440,23 +469,27 @@ impl ScmObserver {
                     ..Default::default()
                 });
 
-            let pending_disable = gate.auto_merge_armed
-                && self
-                    .store
-                    .pr_gate_remote_intent(&gate.id)
-                    .map_err(map_store_err)?
-                    .as_deref()
-                    == Some("disable");
+            let pending_disable = observed_gate.auto_merge_armed
+                && observed_intent.as_deref() == Some("disable")
+                && gate.auto_merge_armed
+                && current_intent.as_deref() == Some("disable")
+                && gate.updated_at == observed_gate.updated_at;
             // Resolve only an already-pending revocation from this ordinary
-            // observation. Don't poll again, retry a write or settle a merge.
+            // observation when the readback was taken under that same intent.
+            // Don't poll again, retry a write or settle a merge.
             if pending_disable
                 && !pr_state.merged
                 && !pr_state.auto_merge_enabled
                 && pr_state.number == u64::from(pr_number)
                 && !pr_state.node_id.trim().is_empty()
+                && self
+                    .store
+                    .settle_auto_merge_readback(&observed_gate, observed_intent.as_deref(), false)
+                    .map_err(map_store_err)?
             {
-                self.store
-                    .settle_auto_merge_readback(&gate, Some("disable"), false)
+                gate = self
+                    .store
+                    .pr_gate(&observed_gate.id)
                     .map_err(map_store_err)?;
             }
             let (test_changes, recorded_for_sha, marker_cleared) =

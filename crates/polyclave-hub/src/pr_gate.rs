@@ -6660,13 +6660,12 @@ pub(crate) async fn reconcile_arms(
     let mut settled = 0;
     for gate in gates {
         let _guard = auto_merge_locks().lock(&gate.id).await;
-        let mut current = store.pr_gate(&gate.id).map_err(map_store_err)?;
+        let (mut current, mut intent) = store
+            .pr_gate_with_remote_intent(&gate.id)
+            .map_err(map_store_err)?;
         if !current.auto_merge_armed || current.scm_policy == Some(ScmPolicy::LocalOnly) {
             continue;
         }
-        let mut intent = store
-            .pr_gate_remote_intent(&current.id)
-            .map_err(map_store_err)?;
         if (pausing || store.pause_state().map_err(map_store_err)?.paused)
             && intent.as_deref() != Some("disable")
         {
