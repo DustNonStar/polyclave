@@ -10283,3 +10283,319 @@ async fn stale_observer_readback_before_pause_intent_does_not_clear_it() {
     assert_eq!(settled.status, PrGateStatus::Paused);
     assert_eq!(fix.store.pr_gate_remote_intent(&armed.id).unwrap(), None);
 }
+
+struct CiRecheckFakeGh {
+    head_sha: String,
+    base_sha: String,
+    runs: Mutex<Vec<Value>>,
+    protection: Mutex<Value>,
+    merge_state: Mutex<&'static str>,
+    armed: AtomicBool,
+    merges: AtomicUsize,
+}
+
+fn fake_check_run(id: u64, sha: &str, name: &str, conclusion: Option<&str>) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "app": {"id": 45},
+        "head_sha": sha,
+        "status": if conclusion.is_some() { "completed" } else { "in_progress" },
+        "conclusion": conclusion,
+    })
+}
+
+async fn spawn_ci_recheck_fake_github(
+    head_sha: String,
+    base_sha: String,
+) -> (
+    String,
+    Arc<CiRecheckFakeGh>,
+    tokio::task::JoinHandle<()>,
+) {
+    let gh = Arc::new(CiRecheckFakeGh {
+        head_sha,
+        base_sha,
+        runs: Mutex::new(Vec::new()),
+        protection: Mutex::new(json!({"required_status_checks":{"contexts":["build"]}})),
+        merge_state: Mutex::new("CLEAN"),
+        armed: AtomicBool::new(false),
+        merges: AtomicUsize::new(0),
+    });
+    let app = Router::new()
+        .fallback(
+            |State(gh): State<Arc<CiRecheckFakeGh>>,
+             uri: axum::http::Uri,
+             bytes: axum::body::Bytes| async move {
+                let path = uri.path();
+                let auto = gh
+                    .armed
+                    .load(Ordering::SeqCst)
+                    .then(|| json!({"enabled": true}));
+                let value = if path == "/repos/org/repo/pulls/42" {
+                    json!({
+                        "number": 42,
+                        "node_id": "PR_node_42",
+                        "state": "open",
+                        "head": {"sha": gh.head_sha},
+                        "base": {"ref": "main", "sha": gh.base_sha, "repo": {"full_name": "org/repo"}},
+                        "html_url": "https://github.com/org/repo/pull/42",
+                        "merged": false,
+                        "mergeable": true,
+                        "auto_merge": auto,
+                    })
+                } else if path == format!("/repos/org/repo/commits/{}/check-runs", gh.head_sha) {
+                    let rows = gh.runs.lock().unwrap();
+                    json!({"total_count": rows.len(), "check_runs": *rows})
+                } else if path == format!("/repos/org/repo/commits/{}/status", gh.head_sha) {
+                    json!({"sha": gh.head_sha, "total_count": 0, "statuses": [], "state": "pending"})
+                } else if path == "/repos/org/repo/branches/main/protection" {
+                    gh.protection.lock().unwrap().clone()
+                } else if path == "/repos/org/repo/rules/branches/main"
+                    || path.ends_with("/reviews")
+                    || path.ends_with("/comments")
+                {
+                    json!([])
+                } else if path == "/graphql" {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    let query = body["query"].as_str().unwrap_or("");
+                    if query.contains("enablePullRequestAutoMerge") {
+                        gh.armed.store(true, Ordering::SeqCst);
+                        json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":{"id":"PR_node_42"}}}})
+                    } else if query.contains("disablePullRequestAutoMerge") {
+                        gh.armed.store(false, Ordering::SeqCst);
+                        json!({"data":{"disablePullRequestAutoMerge":{"pullRequest":{"id":"PR_node_42","merged":false,"autoMergeRequest":null}}}})
+                    } else if query.contains("mergePullRequest") {
+                        gh.merges.fetch_add(1, Ordering::SeqCst);
+                        json!({"data":{"mergePullRequest":{"pullRequest":{
+                            "id":"PR_node_42",
+                            "merged":true,
+                            "headRefOid":gh.head_sha,
+                            "number":42,
+                            "baseRefName":"main",
+                            "repository":{"nameWithOwner":"org/repo"},
+                            "mergeCommit":{"oid":"f".repeat(40)}
+                        }}}})
+                    } else {
+                        json!({"data":{"node":{"mergeStateStatus": *gh.merge_state.lock().unwrap()}}})
+                    }
+                } else {
+                    return (axum::http::StatusCode::NOT_FOUND, Json(json!({})));
+                };
+                (axum::http::StatusCode::OK, Json(value))
+            },
+        )
+        .with_state(gh.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}"), gh, handle)
+}
+
+fn setup_ci_recheck_gate(fix: &GitFixture, status: PrGateStatus) -> PrGateDto {
+    let head_sha = fix.good_head_sha.clone();
+    fix.store
+        .write(move |db| {
+            db.execute("UPDATE runs SET result_sha=?1 WHERE id='run1'", [&head_sha])?;
+            Ok(())
+        })
+        .unwrap();
+    let gate = fix
+        .store
+        .create_pr_gate_with_policy(
+            NewPrGate {
+                run_id: "run1".into(),
+                repo_slug: "org/repo".into(),
+                branch: "feat/ci-recheck".into(),
+                base_sha: fix.base_sha.clone(),
+                head_sha: fix.good_head_sha.clone(),
+                touched_paths: vec!["src/lib.rs".into()],
+            },
+            None,
+            Some(ScmPolicy::Strict),
+            None,
+        )
+        .unwrap();
+    fix.store
+        .record_pr_opened(&gate.id, 42, "https://github.com/org/repo/pull/42")
+        .unwrap();
+    fix.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: None,
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "test".into(),
+                reviewed_sha: fix.good_head_sha.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: String::new(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    fix.store.set_pr_gate_status(&gate.id, status).unwrap();
+    fix.store.pr_gate(&gate.id).unwrap()
+}
+
+fn set_ci_policy(store: &Store, policy: polyclave_store::RepoCiPolicy) {
+    store
+        .patch_repo_scm_with_ci(
+            polyclave_proto::RepoScmSettingDto {
+                repo_slug: "org/repo".into(),
+                protected_mode: None,
+                merger_login: None,
+                merge_mode: None,
+                extra_sensitive_paths: vec![],
+                updated_at: String::new(),
+            },
+            None,
+            None,
+            Some(policy),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn armed_gate_disarms_when_late_required_check_arrives() {
+    let fix = setup_git_and_store();
+    let gate = setup_ci_recheck_gate(&fix, PrGateStatus::AwaitingHumanApproval);
+    let (base_url, gh, server) =
+        spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
+    let scm = Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot-tok"), Some(SecretToken::new("rev-tok")))
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
+        )
+        .unwrap(),
+    );
+
+    *gh.runs.lock().unwrap() = vec![fake_check_run(1, &fix.good_head_sha, "build", Some("success"))];
+    *gh.merge_state.lock().unwrap() = "BLOCKED";
+    let armed = merge_or_arm_approved_gate(
+        &fix.store,
+        scm.as_ref(),
+        &gate.id,
+        &fix.good_head_sha,
+        polyclave_store::ApprovalActor::LocalClient,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(armed.auto_merge_armed);
+    assert!(gh.armed.load(Ordering::SeqCst));
+
+    // A late required check arrives on the same SHA while auto-merge is armed.
+    *gh.runs.lock().unwrap() = vec![
+        fake_check_run(1, &fix.good_head_sha, "build", Some("success")),
+        fake_check_run(2, &fix.good_head_sha, "late-required", None),
+    ];
+    crate::scm_observer::ScmObserver::new(fix.store.clone(), scm)
+        .poll_once()
+        .await
+        .unwrap();
+
+    let updated = fix.store.pr_gate(&gate.id).unwrap();
+    assert!(!gh.armed.load(Ordering::SeqCst));
+    assert!(!updated.auto_merge_armed);
+    assert_eq!(updated.status, PrGateStatus::AwaitingHumanApproval);
+    assert_eq!(gh.merges.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn successful_rerun_replaces_historical_failure_and_merges() {
+    let fix = setup_git_and_store();
+    let gate = setup_ci_recheck_gate(&fix, PrGateStatus::Reviewing);
+    let (base_url, gh, server) =
+        spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
+    let scm = Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot-tok"), Some(SecretToken::new("rev-tok")))
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
+        )
+        .unwrap(),
+    );
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm);
+
+    // Poll 1 records a historical failure for check id 1.
+    *gh.runs.lock().unwrap() = vec![fake_check_run(1, &fix.good_head_sha, "build", Some("failure"))];
+    observer.poll_once().await.unwrap();
+
+    // A rerun of the same check (new check_run id 2) passes on the same SHA.
+    *gh.runs.lock().unwrap() = vec![fake_check_run(2, &fix.good_head_sha, "build", Some("success"))];
+    *gh.merge_state.lock().unwrap() = "CLEAN";
+    fix.store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+    observer.poll_once().await.unwrap();
+
+    assert_eq!(gh.merges.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fix.store.pr_gate(&gate.id).unwrap().status,
+        PrGateStatus::Merged
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn optional_check_does_not_block_armed_or_default_approval() {
+    let fix = setup_git_and_store();
+    set_ci_policy(
+        &fix.store,
+        polyclave_store::RepoCiPolicy {
+            mode: polyclave_store::CiMode::Required,
+            required: vec!["build".into()],
+            optional: vec!["lint".into()],
+            no_remote_ci: false,
+        },
+    );
+    let gate = setup_ci_recheck_gate(&fix, PrGateStatus::AwaitingHumanApproval);
+    let (base_url, gh, server) =
+        spawn_ci_recheck_fake_github(fix.good_head_sha.clone(), fix.base_sha.clone()).await;
+    let scm = Arc::new(
+        GitHubScmClient::new(
+            GitHubConfig::new(SecretToken::new("bot-tok"), Some(SecretToken::new("rev-tok")))
+                .with_base_urls(&base_url, format!("{base_url}/graphql")),
+        )
+        .unwrap(),
+    );
+    let observer = crate::scm_observer::ScmObserver::new(fix.store.clone(), scm.clone());
+
+    // Arm with build passing and optional lint failing.
+    *gh.runs.lock().unwrap() = vec![
+        fake_check_run(1, &fix.good_head_sha, "build", Some("success")),
+        fake_check_run(2, &fix.good_head_sha, "lint", Some("failure")),
+    ];
+    *gh.merge_state.lock().unwrap() = "BLOCKED";
+    let armed = merge_or_arm_approved_gate(
+        &fix.store,
+        scm.as_ref(),
+        &gate.id,
+        &fix.good_head_sha,
+        polyclave_store::ApprovalActor::LocalClient,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(armed.auto_merge_armed);
+
+    // Optional check failure keeps auto-merge armed on observer poll.
+    observer.poll_once().await.unwrap();
+    assert!(gh.armed.load(Ordering::SeqCst));
+    assert!(fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
+
+    // A missing declared required check still disarms the armed gate.
+    set_ci_policy(
+        &fix.store,
+        polyclave_store::RepoCiPolicy {
+            mode: polyclave_store::CiMode::Required,
+            required: vec!["build".into(), "late-req".into()],
+            optional: vec!["lint".into()],
+            no_remote_ci: false,
+        },
+    );
+    observer.poll_once().await.unwrap();
+    assert!(!gh.armed.load(Ordering::SeqCst));
+    assert!(!fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
+    server.abort();
+}

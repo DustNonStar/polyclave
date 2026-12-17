@@ -631,6 +631,26 @@ impl ScmObserver {
                 self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
                 continue;
             }
+            if gate.auto_merge_armed
+                && current_intent.as_deref() != Some("disable")
+                && pr_state.auto_merge_enabled
+            {
+                drop(guard);
+                if crate::pr_gate::ci::check(&self.store, self.scm.as_ref(), &gate)
+                    .await?
+                    .is_none()
+                {
+                    crate::pr_gate::reconcile_arms(
+                        &self.store,
+                        self.scm.as_ref(),
+                        vec![gate],
+                        false,
+                    )
+                    .await?;
+                    self.store.save_scm_cursor(cursor).map_err(map_store_err)?;
+                    continue;
+                }
+            }
 
             if gate.scm_policy != Some(ScmPolicy::LocalOnly)
                 && matches!(

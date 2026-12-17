@@ -51,7 +51,6 @@ fn ready(
                 TestResultSource::HostRun => true,
                 TestResultSource::Ci => {
                     row.name == crate::scm_observer::INCOMPLETE_CHECKS_NAME
-                        || !may_warn(&row.name)
                         || !snapshot
                             .checks
                             .iter()
@@ -94,7 +93,7 @@ fn ready(
     Some(warnings)
 }
 
-pub(super) async fn check(
+pub(crate) async fn check(
     store: &Store,
     scm: &dyn ScmClient,
     gate: &PrGateDto,

@@ -28,7 +28,7 @@ use std::{
 };
 
 mod candidate;
-mod ci;
+pub(crate) mod ci;
 use candidate::{CandidateReview, ReviewAnchor};
 
 const MAX_REVISE_ROUNDS: u32 = 2;
@@ -5696,7 +5696,12 @@ pub(crate) async fn auto_merge_checked_gate(
     } else if results.iter().any(|row| {
         row.source == TestResultSource::Ci
             && row.status == TestStatus::Failed
-            && !ci::optional(&policy, &row.name)
+            && (row.name == crate::scm_observer::INCOMPLETE_CHECKS_NAME
+                || (!ci::optional(&policy, &row.name)
+                    && !details
+                        .check_runs
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(&row.name))))
     }) || details.check_runs.iter().any(|check| {
         crate::scm_observer::check_status(check) == TestStatus::Failed
             && !ci::optional(&policy, &check.name)
