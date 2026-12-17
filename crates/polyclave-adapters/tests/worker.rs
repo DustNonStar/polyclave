@@ -5342,3 +5342,306 @@ fi
     assert!(!inst.join("bin/evil").exists());
     assert!(!fake_minimax.join("evil.txt").exists());
 }
+
+#[test]
+fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() {
+    use polyclave_adapters::{agy_acp_reviewer, claude_reviewer, codex_reviewer, dsh_reviewer_from};
+    use std::sync::{Arc, Mutex};
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+
+    struct RoleRecordingIsolation {
+        roles: Arc<Mutex<Vec<(Vendor, bool)>>>,
+    }
+    impl WorkerIsolation for RoleRecordingIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+
+        fn verified_worker_command_for(
+            &self,
+            vendor: Vendor,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+            _config: Option<&Path>,
+            _mcp_url: &str,
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            self.roles.lock().unwrap().push((vendor, false));
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+
+        fn verified_reviewer_command_for(
+            &self,
+            vendor: Vendor,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+            _config: Option<&Path>,
+            _mcp_url: &str,
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            self.roles.lock().unwrap().push((vendor, true));
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let work = dir.path().join("work");
+    let stage = dir.path().join("stage");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    let dsh_home = dir.path().join("user-dsh");
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &dsh_home,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = dir
+        .path()
+        .join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 91,
+        token: "review-turn-key",
+        model: None,
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+
+    // Fail closed without external isolation for Claude, Agy, Dsh.
+    assert!(matches!(
+        claude_reviewer(&ctx, Uuid::new_v4(), None),
+        Err(Error::IsolationUnavailable(Vendor::Claude))
+    ));
+    assert!(matches!(
+        agy_acp_reviewer(&ctx, Path::new("polyclaved"), None),
+        Err(Error::IsolationUnavailable(Vendor::Agy))
+    ));
+    assert!(matches!(
+        dsh_reviewer_from(&ctx, None, Some(&dsh_home)),
+        Err(Error::IsolationUnavailable(Vendor::Dsh))
+    ));
+
+    // Codex reviewer without external isolation still uses Codex's native read-only sandbox.
+    let codex_native = codex_reviewer(&ctx, None).unwrap();
+    let codex_native_strs: Vec<_> = codex_native
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(codex_native_strs.contains(&"sandbox_mode=\"read-only\"".to_owned()));
+    assert!(!codex_native_strs
+        .iter()
+        .any(|a| a.contains("workspace-write") || a.contains("sandbox_workspace_write")));
+
+    let roles = Arc::new(Mutex::new(Vec::new()));
+    let iso = RoleRecordingIsolation { roles: roles.clone() };
+
+    // Codex reviewer with external isolation uses verified_reviewer_command_for + read-only flags.
+    let codex_rev = codex_reviewer(&ctx, Some(&iso)).unwrap();
+    let codex_strs: Vec<_> = codex_rev
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(codex_strs.contains(&"sandbox_mode=\"read-only\"".to_owned()));
+    assert!(!codex_strs
+        .iter()
+        .any(|a| a.contains("workspace-write") || a.contains("sandbox_workspace_write")));
+
+    // Claude reviewer uses plan mode + read-only tools + disallowed mutating tools, no bypassPermissions.
+    let claude_rev = claude_reviewer(&ctx, Uuid::new_v4(), Some(&iso)).unwrap();
+    let claude_strs: Vec<_> = claude_rev
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(claude_strs.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+    assert!(!claude_strs.iter().any(|a| a == "bypassPermissions"));
+    assert!(claude_strs.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
+    assert!(claude_strs
+        .windows(2)
+        .any(|w| w == ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash"]));
+    assert!(claude_strs.windows(2).any(|w| {
+        w[0] == "--allowedTools"
+            && w[1].contains("mcp__host__submit_result")
+            && !w[1].contains("commit_and_stage")
+    }));
+    assert!(!claude_rev.env.iter().any(|(k, _)| k == "POLYCLAVE_DEV_PORTS"));
+
+    // Agy reviewer uses PermissionPolicy::Reviewer, no --add-dir, no --resume.
+    let agy_rev = agy_acp_reviewer(&ctx, Path::new("polyclaved"), Some(&iso)).unwrap();
+    let agy_strs: Vec<_> = agy_rev
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(agy_strs.windows(2).any(|w| w == ["--permission-policy", "reviewer"]));
+    assert!(!agy_strs.iter().any(|a| a == "--add-dir"));
+    assert!(!agy_strs.iter().any(|a| a == "--resume"));
+
+    // Dsh reviewer uses --permission-mode read-only, DSH_PERMISSION_MODE=read-only, no --add-dir.
+    let dsh_rev = dsh_reviewer_from(&ctx, Some(&iso), Some(&dsh_home)).unwrap();
+    let dsh_strs: Vec<_> = dsh_rev
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(dsh_strs.windows(2).any(|w| w == ["--permission-mode", "read-only"]));
+    assert!(!dsh_strs.iter().any(|a| a == "workspace-write"));
+    assert!(!dsh_strs.iter().any(|a| a == "--add-dir"));
+    assert!(dsh_rev.env.iter().any(|(k, v)| k == "DSH_PERMISSION_MODE" && v == "read-only"));
+
+    assert_eq!(
+        *roles.lock().unwrap(),
+        vec![
+            (Vendor::Codex, true),
+            (Vendor::Claude, true),
+            (Vendor::Agy, true),
+            (Vendor::Dsh, true),
+        ]
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn reviewer_seatbelt_profiles_deny_worktree_and_git_writes_for_all_vendors() {
+    use polyclave_adapters::{
+        agy_acp_reviewer, claude_reviewer, codex_reviewer, dsh_reviewer_from,
+        tmp_worker_scratch_dir, MacosSeatbeltIsolation,
+    };
+    use std::process::Command;
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+
+    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let worktree = root.join("worktree");
+    let git_dir = worktree.join(".git");
+    let staging = root.join("staging");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let fake_home = root.join("fake-home");
+    let fake_dsh = fake_home.join(".dsh");
+    for d in [&state, &worktree, &git_dir, &staging, &primary, &mirror, &fake_home, &fake_dsh] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(worktree.join("README.md"), b"hello").unwrap();
+
+    let fake_cli = Path::new("/usr/bin/true");
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home)
+        .with_dsh_home(fake_dsh.clone());
+
+    let probe_script = r#"
+set -e
+cat "$1/README.md" >/dev/null
+echo ok > "$2/scratch-probe.txt"
+if (echo bad > "$1/evil.txt") 2>/dev/null; then
+  echo "worktree write unexpectedly succeeded" >&2
+  exit 1
+fi
+if (echo bad > "$1/.git/evil") 2>/dev/null; then
+  echo ".git write unexpectedly succeeded" >&2
+  exit 1
+fi
+"#;
+
+    for (turn_id, vendor) in [
+        (101, Vendor::Codex),
+        (102, Vendor::Claude),
+        (103, Vendor::Agy),
+        (104, Vendor::Dsh),
+    ] {
+        let ctx = WorkerContext {
+            executable: fake_cli,
+            state_dir: &state,
+            worktree: &worktree,
+            staging: &staging,
+            primary_repo: &primary,
+            final_mirror: &mirror,
+            turn_id,
+            mcp_url: "http://127.0.0.1:4310/mcp",
+            token: "tok",
+            model: None,
+            reasoning_effort: None,
+            codex_service_tier: None,
+            thread: None,
+        };
+        let cmd = match vendor {
+            Vendor::Codex => codex_reviewer(&ctx, Some(&iso)).unwrap(),
+            Vendor::Claude => claude_reviewer(&ctx, Uuid::new_v4(), Some(&iso)).unwrap(),
+            Vendor::Agy => agy_acp_reviewer(&ctx, fake_cli, Some(&iso)).unwrap(),
+            Vendor::Dsh => dsh_reviewer_from(&ctx, Some(&iso), Some(&fake_dsh)).unwrap(),
+            Vendor::Mcode => unreachable!(),
+        };
+        assert_eq!(cmd.executable, Path::new("/usr/bin/sandbox-exec"));
+        let profile = cmd.args[1].to_str().unwrap();
+        let write_line = profile
+            .lines()
+            .find(|line| line.starts_with("(allow file-write*"))
+            .expect("allow file-write* rule");
+        assert!(
+            !write_line.contains(&format!("(subpath \"{}\")", worktree.display())),
+            "{vendor:?} reviewer worktree must NOT be writable: {write_line}"
+        );
+        assert!(
+            profile.contains(&format!(
+                "(deny file-write* (subpath \"{}/.git\"))",
+                worktree.display()
+            )),
+            "{vendor:?} reviewer must deny .git writes: {profile}"
+        );
+        let scratch = if vendor == Vendor::Claude {
+            cmd.env
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+                .map(|(_, v)| PathBuf::from(v))
+                .unwrap()
+        } else {
+            tmp_worker_scratch_dir(&state, turn_id)
+        };
+        let out = Command::new(&cmd.executable)
+            .args(["-p", profile, "/bin/sh", "-c", probe_script, "sh"])
+            .arg(&worktree)
+            .arg(&scratch)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{vendor:?} seatbelt probe failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!worktree.join("evil.txt").exists());
+        assert!(!worktree.join(".git/evil").exists());
+        assert!(scratch.join("scratch-probe.txt").is_file());
+    }
+}

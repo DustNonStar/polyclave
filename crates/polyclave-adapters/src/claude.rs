@@ -488,7 +488,7 @@ impl MacosSeatbeltIsolation {
         config: Option<&Path>,
         mcp_port: Option<u16>,
         dev_ports: Option<(u16, u16)>,
-        mcode_worker_writable: bool,
+        first_root_read_only: bool,
     ) -> Result<String, Error> {
         self.profile_for_roots(
             vendor,
@@ -497,7 +497,7 @@ impl MacosSeatbeltIsolation {
             config,
             mcp_port,
             dev_ports,
-            vendor == Vendor::Mcode && !mcode_worker_writable,
+            first_root_read_only,
         )
     }
 
@@ -835,20 +835,9 @@ impl MacosSeatbeltIsolation {
         out.extend(args.iter().cloned());
         (self.sandbox_exec.clone(), out)
     }
-}
 
-#[cfg(target_os = "macos")]
-impl WorkerIsolation for MacosSeatbeltIsolation {
-    fn verified_command(
-        &self,
-        worker: &Path,
-        args: &[OsString],
-        roots: &[PathBuf],
-    ) -> Result<(PathBuf, Vec<OsString>), Error> {
-        Ok(self.wrap(worker, args, self.build_profile(roots)?))
-    }
-
-    fn verified_worker_command_for(
+    #[allow(clippy::too_many_arguments)]
+    fn verified_command_for(
         &self,
         vendor: Vendor,
         worker: &Path,
@@ -856,6 +845,7 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
         roots: &[PathBuf],
         config: Option<&Path>,
         mcp_url: &str,
+        first_root_read_only: bool,
     ) -> Result<(PathBuf, Vec<OsString>), Error> {
         let port = mcp_url
             .strip_prefix("http://127.0.0.1:")
@@ -902,8 +892,9 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
                 _ => return Err(Error::Invalid),
             };
             // Pass worktree first so `profile_for_vendor` keeps it read-only
-            // while allowing writes to `isolated_home`, `staging/polyclave-tmp`,
-            // `scratch` and, for the real launcher, its `.mcode-active` directory.
+            // for reviewers while allowing writes to `isolated_home`,
+            // `staging/polyclave-tmp`, `scratch` and, for the real launcher,
+            // its `.mcode-active` directory.
             let mut write = vec![
                 worktree.clone(),
                 staging.join("polyclave-tmp"),
@@ -921,18 +912,15 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
                 scratch.clone(),
             ]
         };
-        let dev_ports = crate::dev_port_range_for_worktree(&roots[0]);
-        let mcode_worker_writable = vendor == Vendor::Mcode
-            && args
-                .windows(2)
-                .any(|w| w[0] == "--permission-policy" && w[1] == "worker");
+        let dev_ports =
+            (!first_root_read_only).then(|| crate::dev_port_range_for_worktree(&roots[0]));
         let mut profile = self.profile_for_vendor(
             vendor,
             &write_roots,
             config,
             Some(port),
-            Some(dev_ports),
-            mcode_worker_writable,
+            dev_ports,
+            first_root_read_only,
         )?;
         // This path is also used by unrelated interactive sessions. Claude's
         // shell gets the private CLAUDE_CODE_TMPDIR instead of a UID-wide grant.
@@ -943,6 +931,46 @@ impl WorkerIsolation for MacosSeatbeltIsolation {
         let git = Self::escape_sbpl_path(&roots[0].join(".git"))?;
         profile.push_str(&format!("\n(deny file-write* (subpath \"{git}\"))"));
         Ok(self.wrap(worker, args, profile))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl WorkerIsolation for MacosSeatbeltIsolation {
+    fn verified_command(
+        &self,
+        worker: &Path,
+        args: &[OsString],
+        roots: &[PathBuf],
+    ) -> Result<(PathBuf, Vec<OsString>), Error> {
+        Ok(self.wrap(worker, args, self.build_profile(roots)?))
+    }
+
+    fn verified_worker_command_for(
+        &self,
+        vendor: Vendor,
+        worker: &Path,
+        args: &[OsString],
+        roots: &[PathBuf],
+        config: Option<&Path>,
+        mcp_url: &str,
+    ) -> Result<(PathBuf, Vec<OsString>), Error> {
+        let mcode_reviewer = vendor == Vendor::Mcode
+            && !args
+                .windows(2)
+                .any(|w| w[0] == "--permission-policy" && w[1] == "worker");
+        self.verified_command_for(vendor, worker, args, roots, config, mcp_url, mcode_reviewer)
+    }
+
+    fn verified_reviewer_command_for(
+        &self,
+        vendor: Vendor,
+        worker: &Path,
+        args: &[OsString],
+        roots: &[PathBuf],
+        config: Option<&Path>,
+        mcp_url: &str,
+    ) -> Result<(PathBuf, Vec<OsString>), Error> {
+        self.verified_command_for(vendor, worker, args, roots, config, mcp_url, true)
     }
 }
 
@@ -996,6 +1024,49 @@ pub fn claude_args(config: &Path, id: Uuid, resume: bool, model: Option<&str>) -
         "--strict-mcp-config",
         "--setting-sources",
         "",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    push_option(&mut args, "--mcp-config", config);
+    push_option(
+        &mut args,
+        if resume { "--resume" } else { "--session-id" },
+        id.to_string(),
+    );
+    if let Some(model) = model {
+        push_option(&mut args, "--model", model);
+    }
+    args
+}
+
+/// Arguments for a read-only Claude Reviewer Run: uses `plan` permission mode
+/// instead of `bypassPermissions`, restricts built-in tools to read-only
+/// inspection (`Read,Glob,Grep`), disallows mutating tools and shell
+/// execution, and pre-approves only those read-only tools plus the review-only
+/// host MCP reporting tools.
+pub fn claude_reviewer_args(
+    config: &Path,
+    id: Uuid,
+    resume: bool,
+    model: Option<&str>,
+) -> Vec<OsString> {
+    let mut args = [
+        "-p",
+        "--verbose",
+        "--output-format",
+        "stream-json",
+        "--include-partial-messages",
+        "--permission-mode",
+        "plan",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--tools",
+        "Read,Glob,Grep",
+        "--disallowedTools",
+        "Edit,Write,MultiEdit,NotebookEdit,Bash",
+        "--allowedTools",
+        "Read,Glob,Grep,mcp__host__submit_result,mcp__host__report_blocked,mcp__host__report_progress",
     ]
     .map(OsString::from)
     .to_vec();
@@ -1170,6 +1241,28 @@ pub fn claude_worker(
     new_id: Uuid,
     isolation: Option<&dyn WorkerIsolation>,
 ) -> Result<WorkerCommand, Error> {
+    claude_command(ctx, new_id, isolation, false)
+}
+
+/// Builds a confined read-only Claude Reviewer command.
+///
+/// Restricts Claude's own tools and permission mode via [`claude_reviewer_args`]
+/// and wraps the launch with [`WorkerIsolation::verified_reviewer_command_for`]
+/// so the worktree and `.git` stay read-only even if Claude ignores its flags.
+pub fn claude_reviewer(
+    ctx: &WorkerContext<'_>,
+    new_id: Uuid,
+    isolation: Option<&dyn WorkerIsolation>,
+) -> Result<WorkerCommand, Error> {
+    claude_command(ctx, new_id, isolation, true)
+}
+
+fn claude_command(
+    ctx: &WorkerContext<'_>,
+    new_id: Uuid,
+    isolation: Option<&dyn WorkerIsolation>,
+    review_only: bool,
+) -> Result<WorkerCommand, Error> {
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Claude))?;
     let paths = roots(ctx)?;
     let config = tmp_config_path(ctx.state_dir, ctx.turn_id);
@@ -1179,7 +1272,11 @@ pub fn claude_worker(
         .transpose()
         .map_err(|_| Error::Invalid)?
         .unwrap_or(new_id);
-    let mut args = claude_args(&config, id, ctx.thread.is_some(), ctx.model);
+    let mut args = if review_only {
+        claude_reviewer_args(&config, id, ctx.thread.is_some(), ctx.model)
+    } else {
+        claude_args(&config, id, ctx.thread.is_some(), ctx.model)
+    };
     args.extend(
         ctx.reasoning_effort
             .into_iter()
@@ -1190,15 +1287,29 @@ pub fn claude_worker(
     let home = claude_turn_home(ctx, &paths[0], call_id)?;
     let mut env = base_environment();
     apply_staging_temp_env(&paths[1], call_id, &mut env, &["CLAUDE_CODE_TMPDIR"])?;
-    let (executable, args) = isolation.verified_worker_command_for(
-        Vendor::Claude,
-        &executable,
-        &args,
-        &[paths[0].clone(), paths[1].clone(), home.clone()],
-        Some(&config),
-        ctx.mcp_url,
-    )?;
-    crate::apply_dev_ports_env(&paths[0], &mut env);
+    let isolation_roots = [paths[0].clone(), paths[1].clone(), home.clone()];
+    let (executable, args) = if review_only {
+        isolation.verified_reviewer_command_for(
+            Vendor::Claude,
+            &executable,
+            &args,
+            &isolation_roots,
+            Some(&config),
+            ctx.mcp_url,
+        )?
+    } else {
+        isolation.verified_worker_command_for(
+            Vendor::Claude,
+            &executable,
+            &args,
+            &isolation_roots,
+            Some(&config),
+            ctx.mcp_url,
+        )?
+    };
+    if !review_only {
+        crate::apply_dev_ports_env(&paths[0], &mut env);
+    }
     env.push(("CLAUDE_CONFIG_DIR".into(), home.into_os_string()));
     env.push((
         "CLAUDE_SECURESTORAGE_CONFIG_DIR".into(),

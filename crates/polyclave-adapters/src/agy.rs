@@ -20,8 +20,32 @@ pub fn agy_acp_worker(
     bridge: &Path,
     isolation: Option<&dyn WorkerIsolation>,
 ) -> Result<WorkerCommand, Error> {
+    agy_acp_command(ctx, bridge, isolation, crate::acp::PermissionPolicy::Worker)
+}
+
+/// The Antigravity Reviewer as a read-only ACP session behind the host bridge.
+///
+/// Mirrors [`crate::mcode_acp_reviewer`]: uses `PermissionPolicy::Reviewer`,
+/// omits `--add-dir` and `resume`, and wraps the bridge with
+/// [`WorkerIsolation::verified_reviewer_command_for`] so the worktree and
+/// `.git` stay read-only even if the vendor ignores ACP permissions.
+pub fn agy_acp_reviewer(
+    ctx: &WorkerContext<'_>,
+    bridge: &Path,
+    isolation: Option<&dyn WorkerIsolation>,
+) -> Result<WorkerCommand, Error> {
+    agy_acp_command(ctx, bridge, isolation, crate::acp::PermissionPolicy::Reviewer)
+}
+
+fn agy_acp_command(
+    ctx: &WorkerContext<'_>,
+    bridge: &Path,
+    isolation: Option<&dyn WorkerIsolation>,
+    permission_policy: crate::acp::PermissionPolicy,
+) -> Result<WorkerCommand, Error> {
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Agy))?;
     let paths = roots(ctx)?;
+    let is_worker = permission_policy == crate::acp::PermissionPolicy::Worker;
     let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let agy = resolve_cli_binary(ctx.executable)?;
     let isolated_home = prepare_isolated_home(ctx.state_dir, Vendor::Agy)?;
@@ -31,24 +55,43 @@ pub fn agy_acp_worker(
         agy,
         gemini_dir: isolated_home,
         cwd: paths[0].clone(),
-        add_dirs: vec![staging_tmp],
+        add_dirs: if is_worker {
+            vec![staging_tmp]
+        } else {
+            Vec::new()
+        },
         model: ctx.model.map(str::to_owned),
-        resume: ctx.thread.map(str::to_owned),
+        resume: if is_worker {
+            ctx.thread.map(str::to_owned)
+        } else {
+            None
+        },
         mcp_url: Some(ctx.mcp_url.to_owned()),
-        permission_policy: crate::acp::PermissionPolicy::Worker,
+        permission_policy,
         strict_resume: false,
     };
     let bridge_args = crate::acp::bridge_args(&opts);
     let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
     let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
-    let (executable, args) = isolation.verified_worker_command_for(
-        Vendor::Agy,
-        bridge,
-        &bridge_args,
-        &isolation_roots,
-        None,
-        ctx.mcp_url,
-    )?;
+    let (executable, args) = if is_worker {
+        isolation.verified_worker_command_for(
+            Vendor::Agy,
+            bridge,
+            &bridge_args,
+            &isolation_roots,
+            None,
+            ctx.mcp_url,
+        )?
+    } else {
+        isolation.verified_reviewer_command_for(
+            Vendor::Agy,
+            bridge,
+            &bridge_args,
+            &isolation_roots,
+            None,
+            ctx.mcp_url,
+        )?
+    };
     let mut env = base_environment();
     apply_temp_dir_env(&scratch, &mut env, &[])?;
     // `--gemini-dir` is what keeps the user's global MCP servers out (verified

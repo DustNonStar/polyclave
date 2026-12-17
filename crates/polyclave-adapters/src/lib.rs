@@ -10,17 +10,20 @@ pub mod mcp;
 pub mod minimax;
 mod private_copy;
 
-pub use agy::{agy_acp_worker, parse_agy};
+pub use agy::{agy_acp_reviewer, agy_acp_worker, parse_agy};
 pub use claude::{
-    claude_args, claude_effort_args, claude_worker, default_worker_isolation, parse_claude,
-    sync_claude_session_for_worktree,
+    claude_args, claude_effort_args, claude_reviewer, claude_reviewer_args, claude_worker,
+    default_worker_isolation, parse_claude, sync_claude_session_for_worktree,
 };
 #[cfg(target_os = "macos")]
 pub use claude::{HostCheckSandboxPaths, MacosSeatbeltIsolation};
-pub use codex::{codex_args, codex_effort_args, codex_worker, parse_codex};
+pub use codex::{
+    codex_args, codex_effort_args, codex_reviewer, codex_reviewer_args, codex_worker, parse_codex,
+};
 pub use dsh::{
     dsh_args, dsh_args_with_patch, dsh_args_with_patches, dsh_final_completed,
-    dsh_final_failure_text, dsh_model_override, dsh_split_provider_model, dsh_user_headless_patch,
+    dsh_final_failure_text, dsh_model_override, dsh_reviewer, dsh_reviewer_args_with_patches,
+    dsh_reviewer_from, dsh_split_provider_model, dsh_user_headless_patch,
     dsh_user_headless_patch_from, dsh_worker, dsh_worker_from, parse_dsh, render_dsh_patch_yaml,
     render_dsh_patch_yaml_for_profile, render_dsh_patch_yaml_with_effort,
 };
@@ -178,6 +181,18 @@ pub trait WorkerIsolation: Send + Sync {
         _mcp_url: &str,
     ) -> Result<(PathBuf, Vec<OsString>), Error> {
         self.verified_command(worker, args, roots)
+    }
+
+    fn verified_reviewer_command_for(
+        &self,
+        vendor: Vendor,
+        worker: &Path,
+        args: &[OsString],
+        roots: &[PathBuf],
+        config: Option<&Path>,
+        mcp_url: &str,
+    ) -> Result<(PathBuf, Vec<OsString>), Error> {
+        self.verified_worker_command_for(vendor, worker, args, roots, config, mcp_url)
     }
 }
 

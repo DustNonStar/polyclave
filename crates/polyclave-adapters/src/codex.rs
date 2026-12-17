@@ -1,6 +1,7 @@
 use crate::{
-    base_environment, prepare_isolated_home, push_option, roots, Error, WorkerCommand,
-    WorkerContext,
+    apply_temp_dir_env, base_environment, prepare_isolated_home, prepare_staging_tmp_dir,
+    prepare_worker_scratch_dir, push_option, roots, Error, WorkerCommand, WorkerContext,
+    WorkerIsolation,
 };
 use polyclave_os::{create_private_dir, resolve_cli_binary};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor, CODEX_SERVICE_TIERS};
@@ -16,6 +17,14 @@ pub fn codex_args(
     thread: Option<&str>,
 ) -> Result<Vec<OsString>, Error> {
     codex_args_with_effort(roots, url, model, thread, None, None)
+}
+
+pub fn codex_reviewer_args(
+    url: &str,
+    model: Option<&str>,
+    thread: Option<&str>,
+) -> Result<Vec<OsString>, Error> {
+    codex_reviewer_args_with_effort(url, model, thread, None, None)
 }
 
 pub fn codex_effort_args(effort: ReasoningEffort) -> [OsString; 2] {
@@ -86,6 +95,93 @@ fn codex_args_with_effort(
     }
     args.push("-".into());
     Ok(args)
+}
+
+fn codex_reviewer_args_with_effort(
+    url: &str,
+    model: Option<&str>,
+    thread: Option<&str>,
+    effort: Option<ReasoningEffort>,
+    service_tier: Option<&str>,
+) -> Result<Vec<OsString>, Error> {
+    let mut args = vec!["exec".into()];
+    if thread.is_some() {
+        args.push("resume".into());
+    }
+    args.extend(["--json", "--skip-git-repo-check"].map(OsString::from));
+    for conf in [
+        "approval_policy=\"never\"",
+        "sandbox_mode=\"read-only\"",
+        "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
+        "mcp_servers.host.default_tools_approval_mode=\"approve\"",
+    ] {
+        push_option(&mut args, "-c", conf);
+    }
+    push_option(
+        &mut args,
+        "-c",
+        format!(
+            "mcp_servers.host.url={}",
+            serde_json::to_string(url).map_err(|_| Error::Invalid)?
+        ),
+    );
+    if let Some(model) = model {
+        push_option(&mut args, "--model", model);
+    }
+    args.extend(effort.into_iter().flat_map(codex_effort_args));
+    if let Some(tier) = service_tier {
+        if !CODEX_SERVICE_TIERS.contains(&tier) {
+            return Err(Error::Invalid);
+        }
+        push_option(&mut args, "-c", format!("service_tier=\"{tier}\""));
+    }
+    args.push("--".into());
+    if let Some(thread) = thread {
+        args.push(thread.into());
+    }
+    args.push("-".into());
+    Ok(args)
+}
+
+pub fn codex_reviewer(
+    ctx: &WorkerContext<'_>,
+    isolation: Option<&dyn WorkerIsolation>,
+) -> Result<WorkerCommand, Error> {
+    let paths = roots(ctx)?;
+    let _staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
+    let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
+    let executable = resolve_cli_binary(ctx.executable)?;
+    let args = codex_reviewer_args_with_effort(
+        ctx.mcp_url,
+        ctx.model,
+        ctx.thread,
+        ctx.reasoning_effort,
+        ctx.codex_service_tier.as_deref(),
+    )?;
+    let (executable, args) = match isolation {
+        Some(isolation) => isolation.verified_reviewer_command_for(
+            Vendor::Codex,
+            &executable,
+            &args,
+            &[paths[0].clone(), paths[1].clone(), scratch.clone()],
+            None,
+            ctx.mcp_url,
+        )?,
+        None => (executable, args),
+    };
+    let mut env = base_environment();
+    apply_temp_dir_env(&scratch, &mut env, &[])?;
+    env.push((
+        "CODEX_HOME".into(),
+        prepare_isolated_home(ctx.state_dir, Vendor::Codex)?.into_os_string(),
+    ));
+    env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
+    Ok(WorkerCommand {
+        executable,
+        args,
+        env,
+        cwd: paths[0].clone(),
+    })
 }
 
 pub fn codex_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {

@@ -161,14 +161,25 @@ fn mcode_acp_command(
     // The real launcher writes its process marker before anything else; only
     // that marker directory of the install is writable.
     isolation_roots.extend(active_dir);
-    let (executable, args) = isolation.verified_worker_command_for(
-        Vendor::Mcode,
-        bridge,
-        &bridge_args,
-        &isolation_roots,
-        None,
-        ctx.mcp_url,
-    )?;
+    let (executable, args) = if is_worker {
+        isolation.verified_worker_command_for(
+            Vendor::Mcode,
+            bridge,
+            &bridge_args,
+            &isolation_roots,
+            None,
+            ctx.mcp_url,
+        )?
+    } else {
+        isolation.verified_reviewer_command_for(
+            Vendor::Mcode,
+            bridge,
+            &bridge_args,
+            &isolation_roots,
+            None,
+            ctx.mcp_url,
+        )?
+    };
     let mut env = base_environment();
     apply_temp_dir_env(&scratch, &mut env, &[])?;
     env.retain(|(k, _)| k != "MAVIS_DATA_DIR" && k != "MINIMAX_PROFILE" && k != "MAVIS_PROFILE");

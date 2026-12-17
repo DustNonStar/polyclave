@@ -1,9 +1,10 @@
 use crate::runs::{change, load_attempt, load_run, reservation, Result, RunManager, RunWork};
 use polyclave_adapters::output::{contains_secret, diagnostic, launch_secrets, Redactor};
 use polyclave_adapters::{
-    agy_acp_worker, claude_worker, codex_worker, dsh_worker, mcode_acp_reviewer, mcode_acp_worker,
-    parse_agy, parse_claude, parse_codex, parse_dsh, tmp_config_path, tmp_dsh_patch_path,
-    tmp_worker_scratch_dir, vendor_capabilities, WorkerCommand, WorkerContext, WorkerIsolation,
+    agy_acp_reviewer, agy_acp_worker, claude_reviewer, claude_worker, codex_reviewer, codex_worker,
+    dsh_reviewer, dsh_worker, mcode_acp_reviewer, mcode_acp_worker, parse_agy, parse_claude,
+    parse_codex, parse_dsh, tmp_config_path, tmp_dsh_patch_path, tmp_worker_scratch_dir,
+    vendor_capabilities, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{
     boot_epoch, canonical_real_path, create_private_dir, hard_stop_excludes_writers,
@@ -988,7 +989,13 @@ impl TurnRunner {
             ));
         }
         match work.run.vendor {
-            Vendor::Codex => codex_worker(&ctx),
+            Vendor::Codex => {
+                if work.review_only {
+                    codex_reviewer(&ctx, isolation)
+                } else {
+                    codex_worker(&ctx)
+                }
+            }
             Vendor::Claude => {
                 if let Some(thread_id) = work.attempt.agent_thread_id.as_deref() {
                     let previous = self.runs.store.read(|db| {
@@ -1009,14 +1016,30 @@ impl TurnRunner {
                     )
                     .map_err(|_| polyclave_adapters::Error::ResumeIncomplete)?;
                 }
-                claude_worker(&ctx, Uuid::new_v4(), isolation)
+                if work.review_only {
+                    claude_reviewer(&ctx, Uuid::new_v4(), isolation)
+                } else {
+                    claude_worker(&ctx, Uuid::new_v4(), isolation)
+                }
             }
             // The ACP bridge is this daemon's own executable, the same one that
             // supervises Workers.
-            Vendor::Agy => agy_acp_worker(&ctx, &self.supervisor, isolation),
-            Vendor::Dsh => match self.dsh_user_home.as_deref() {
-                Some(home) => polyclave_adapters::dsh_worker_from(&ctx, isolation, Some(home)),
-                None => dsh_worker(&ctx, isolation),
+            Vendor::Agy => {
+                if work.review_only {
+                    agy_acp_reviewer(&ctx, &self.supervisor, isolation)
+                } else {
+                    agy_acp_worker(&ctx, &self.supervisor, isolation)
+                }
+            }
+            Vendor::Dsh => match (work.review_only, self.dsh_user_home.as_deref()) {
+                (true, Some(home)) => {
+                    polyclave_adapters::dsh_reviewer_from(&ctx, isolation, Some(home))
+                }
+                (true, None) => dsh_reviewer(&ctx, isolation),
+                (false, Some(home)) => {
+                    polyclave_adapters::dsh_worker_from(&ctx, isolation, Some(home))
+                }
+                (false, None) => dsh_worker(&ctx, isolation),
             },
             Vendor::Mcode => {
                 if work.review_only {

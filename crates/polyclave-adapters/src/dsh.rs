@@ -524,6 +524,20 @@ pub fn dsh_args_with_patches(
     roots: &[PathBuf],
     thread: Option<&str>,
 ) -> Vec<OsString> {
+    dsh_args_with_mode(patches, roots, thread, "workspace-write")
+}
+
+/// Arguments for a read-only `dsh --profile headless` Reviewer Run.
+pub fn dsh_reviewer_args_with_patches(patches: &[&Path], thread: Option<&str>) -> Vec<OsString> {
+    dsh_args_with_mode(patches, &[], thread, "read-only")
+}
+
+fn dsh_args_with_mode(
+    patches: &[&Path],
+    roots: &[PathBuf],
+    thread: Option<&str>,
+    permission_mode: &str,
+) -> Vec<OsString> {
     let mut args = vec!["--profile".into(), "headless".into()];
     for patch in patches {
         push_option(&mut args, "--patch", patch);
@@ -532,7 +546,7 @@ pub fn dsh_args_with_patches(
         [
             "--json",
             "--permission-mode",
-            "workspace-write",
+            permission_mode,
             "--approval-policy",
             "never",
         ]
@@ -561,6 +575,32 @@ pub fn dsh_worker_from(
     isolation: Option<&dyn WorkerIsolation>,
     user_dsh_home: Option<&Path>,
 ) -> Result<WorkerCommand, Error> {
+    dsh_command_from(ctx, isolation, user_dsh_home, false)
+}
+
+/// Builds a confined read-only `dsh` Reviewer command.
+pub fn dsh_reviewer(
+    ctx: &WorkerContext<'_>,
+    isolation: Option<&dyn WorkerIsolation>,
+) -> Result<WorkerCommand, Error> {
+    dsh_reviewer_from(ctx, isolation, dsh_user_home().as_deref())
+}
+
+/// Variant of [`dsh_reviewer`] with an explicit user `DSH_HOME` for deterministic tests.
+pub fn dsh_reviewer_from(
+    ctx: &WorkerContext<'_>,
+    isolation: Option<&dyn WorkerIsolation>,
+    user_dsh_home: Option<&Path>,
+) -> Result<WorkerCommand, Error> {
+    dsh_command_from(ctx, isolation, user_dsh_home, true)
+}
+
+fn dsh_command_from(
+    ctx: &WorkerContext<'_>,
+    isolation: Option<&dyn WorkerIsolation>,
+    user_dsh_home: Option<&Path>,
+    review_only: bool,
+) -> Result<WorkerCommand, Error> {
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Dsh))?;
     let paths = roots(ctx)?;
     let user_patch = dsh_user_headless_patch_from(user_dsh_home);
@@ -581,17 +621,32 @@ pub fn dsh_worker_from(
         patches.push(user_patch.as_path());
     }
     patches.push(&patch);
-    let dsh_roots = [paths[0].clone(), staging_tmp];
-    let args = dsh_args_with_patches(&patches, &dsh_roots, ctx.thread);
+    let args = if review_only {
+        dsh_reviewer_args_with_patches(&patches, ctx.thread)
+    } else {
+        let dsh_roots = [paths[0].clone(), staging_tmp];
+        dsh_args_with_patches(&patches, &dsh_roots, ctx.thread)
+    };
     let isolation_roots = [paths[0].clone(), paths[1].clone(), scratch.clone()];
-    let (executable, args) = isolation.verified_worker_command_for(
-        Vendor::Dsh,
-        &executable,
-        &args,
-        &isolation_roots,
-        Some(&patch),
-        ctx.mcp_url,
-    )?;
+    let (executable, args) = if review_only {
+        isolation.verified_reviewer_command_for(
+            Vendor::Dsh,
+            &executable,
+            &args,
+            &isolation_roots,
+            Some(&patch),
+            ctx.mcp_url,
+        )?
+    } else {
+        isolation.verified_worker_command_for(
+            Vendor::Dsh,
+            &executable,
+            &args,
+            &isolation_roots,
+            Some(&patch),
+            ctx.mcp_url,
+        )?
+    };
     let isolated_home = prepare_isolated_home_from(ctx.state_dir, Vendor::Dsh, user_dsh_home)?;
     // Only write the token-bearing overlay once the run can actually start.
     write_private_file(&patch, yaml.as_bytes())?;
@@ -600,7 +655,12 @@ pub fn dsh_worker_from(
     env.push(("DSH_HOME".into(), isolated_home.into_os_string()));
     // `dsh` authenticates MCP through the overlay's Authorization header, so the
     // token never reaches the environment of the tools it runs.
-    env.push(("DSH_PERMISSION_MODE".into(), "workspace-write".into()));
+    let permission_mode = if review_only {
+        "read-only"
+    } else {
+        "workspace-write"
+    };
+    env.push(("DSH_PERMISSION_MODE".into(), permission_mode.into()));
     Ok(WorkerCommand {
         executable,
         args,

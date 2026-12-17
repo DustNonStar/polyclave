@@ -1675,8 +1675,10 @@ while idx < len(argv) and argv[idx] == "--patch":
 assert patch_path is not None, argv
 assert "--model" not in argv, argv
 rest = argv[idx:]
-assert rest[:5] == ["--json", "--permission-mode", "workspace-write", "--approval-policy", "never"], rest
+assert rest[:5] == ["--json", "--permission-mode", "read-only", "--approval-policy", "never"], rest
+assert "--add-dir" not in rest, rest
 assert rest[-1] == "-", rest
+assert os.environ.get("DSH_PERMISSION_MODE") == "read-only", os.environ
 assert "--add-dir" in rest, rest
 
 assert os.environ.get("DSH_PERMISSION_MODE") == "workspace-write", os.environ
@@ -1846,8 +1848,10 @@ while idx < len(argv) and argv[idx] == "--patch":
     idx += 2
 assert patch_path is not None, argv
 rest = argv[idx:]
-assert rest[:5] == ["--json", "--permission-mode", "workspace-write", "--approval-policy", "never"], rest
+assert rest[:5] == ["--json", "--permission-mode", "read-only", "--approval-policy", "never"], rest
+assert "--add-dir" not in rest, rest
 assert rest[-1] == "-", rest
+assert os.environ.get("DSH_PERMISSION_MODE") == "read-only", os.environ
 
 patch_text = open(patch_path, "r", encoding="utf-8").read()
 assert "    provider: deepseek-official\n" in patch_text, patch_text
@@ -2566,4 +2570,514 @@ async fn failed_cancel_settlement_isolates_the_released_attempt() {
 #[tokio::test]
 async fn failed_cancel_fallback_retains_release_evidence_until_restart() {
     cancel_with_settlement_fault(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_without_isolation() {
+    use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
+    use polyclave_proto::Vendor;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+
+    struct RoleRecordingIsolation {
+        calls: Arc<Mutex<Vec<(Vendor, bool, Vec<String>)>>>,
+    }
+    impl WorkerIsolation for RoleRecordingIsolation {
+        fn verified_command(
+            &self,
+            worker: &std::path::Path,
+            args: &[OsString],
+            _roots: &[std::path::PathBuf],
+        ) -> std::result::Result<(std::path::PathBuf, Vec<OsString>), polyclave_adapters::Error>
+        {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+
+        fn verified_worker_command_for(
+            &self,
+            vendor: Vendor,
+            worker: &std::path::Path,
+            args: &[OsString],
+            _roots: &[std::path::PathBuf],
+            _config: Option<&std::path::Path>,
+            _mcp_url: &str,
+        ) -> std::result::Result<(std::path::PathBuf, Vec<OsString>), polyclave_adapters::Error>
+        {
+            self.calls.lock().unwrap().push((
+                vendor,
+                false,
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+            ));
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+
+        fn verified_reviewer_command_for(
+            &self,
+            vendor: Vendor,
+            worker: &std::path::Path,
+            args: &[OsString],
+            _roots: &[std::path::PathBuf],
+            _config: Option<&std::path::Path>,
+            _mcp_url: &str,
+        ) -> std::result::Result<(std::path::PathBuf, Vec<OsString>), polyclave_adapters::Error>
+        {
+            self.calls.lock().unwrap().push((
+                vendor,
+                true,
+                args.iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+            ));
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let f = fixture().await;
+    let state = f._temp.path().join("state");
+    let data_dir = mcode_data_dir(&state).unwrap();
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+
+    let fake_dsh_home = f._temp.path().join("fake-dsh-home");
+    std::fs::create_dir_all(&fake_dsh_home).unwrap();
+
+    let marker = f._temp.path().join("should-not-spawn");
+    let fake_cli = f._temp.path().join("fake-cli");
+    std::fs::write(
+        &fake_cli,
+        format!(
+            "#!/bin/sh\nprintf spawned > '{}'\nexit 0\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let real_supervisor = std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent"));
+
+    // 1. Without external isolation, Claude/Agy/Dsh/Mcode review_only Runs fail closed.
+    let no_iso_runner = TurnRunner::new(
+        f.manager.clone(),
+        &state,
+        "fail-closed".into(),
+        RunnerConfig {
+            supervisor: real_supervisor.clone(),
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            codex: fake_cli.clone(),
+            claude: fake_cli.clone(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_agy(fake_cli.clone())
+    .with_dsh(fake_cli.clone())
+    .with_dsh_user_home(fake_dsh_home.clone())
+    .with_mcode(fake_cli.clone());
+
+    for (idx, vendor) in [Vendor::Claude, Vendor::Agy, Vendor::Dsh, Vendor::Mcode]
+        .into_iter()
+        .enumerate()
+    {
+        let mut req = f.request.clone();
+        req.request_id = format!("fail-closed-{idx}");
+        req.vendor = vendor;
+        req.review_only = true;
+        req.instructions = "Review only: check isolation fail-closed".into();
+        let (admitted, _) = f.manager.accept(req).unwrap();
+        let job = no_iso_runner
+            .schedule(&admitted.id, TurnMode::Start, "Review only: check".into())
+            .unwrap();
+        let result = finished(job).await;
+        assert_eq!(result.status, RunStatus::Failed, "{vendor:?}: {result:?}");
+        assert!(
+            result
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("no verified external filesystem and network sandbox")),
+            "{vendor:?}: unexpected detail: {:?}",
+            result.detail
+        );
+    }
+    assert!(!marker.exists(), "fake CLI must not be spawned when isolation is unavailable");
+
+    // 2. With isolation attached, review_only routes all vendors through verified_reviewer_command_for
+    //    with vendor-native read-only flags, while normal Workers use verified_worker_command_for.
+    let noop_cli = f._temp.path().join("noop-cli");
+    std::fs::write(&noop_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&noop_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let iso_runner = TurnRunner::new(
+        f.manager.clone(),
+        &state,
+        "role-check".into(),
+        RunnerConfig {
+            supervisor: real_supervisor,
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            codex: noop_cli.clone(),
+            claude: noop_cli.clone(),
+            worker_isolation: Some(Arc::new(RoleRecordingIsolation { calls: calls.clone() })),
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_agy(noop_cli.clone())
+    .with_dsh(noop_cli)
+    .with_dsh_user_home(fake_dsh_home);
+
+    for (idx, vendor) in [Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh]
+        .into_iter()
+        .enumerate()
+    {
+        let mut req = f.request.clone();
+        req.request_id = format!("role-review-{idx}");
+        req.vendor = vendor;
+        req.review_only = true;
+        req.instructions = "Review only: check flags".into();
+        let (admitted, _) = f.manager.accept(req).unwrap();
+        let job = iso_runner
+            .schedule(&admitted.id, TurnMode::Start, "Review only: check".into())
+            .unwrap();
+        let _ = finished(job).await;
+    }
+
+    let recorded = calls.lock().unwrap();
+    for vendor in [Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh] {
+        let vendor_calls: Vec<_> = recorded.iter().filter(|(v, _, _)| *v == vendor).collect();
+        assert!(!vendor_calls.is_empty(), "expected recorded calls for {vendor:?}");
+        assert!(
+            vendor_calls.iter().all(|(_, is_reviewer, _)| *is_reviewer),
+            "{vendor:?} review_only must call verified_reviewer_command_for"
+        );
+        let args = &vendor_calls[0].2;
+        match vendor {
+            Vendor::Codex => {
+                assert!(args.contains(&"sandbox_mode=\"read-only\"".to_owned()), "{args:?}");
+                assert!(!args.iter().any(|a| a.contains("workspace-write")), "{args:?}");
+            }
+            Vendor::Claude => {
+                assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]), "{args:?}");
+                assert!(!args.iter().any(|a| a == "bypassPermissions"), "{args:?}");
+                assert!(args.iter().any(|a| a == "--disallowedTools"), "{args:?}");
+            }
+            Vendor::Agy => {
+                assert!(
+                    args.windows(2)
+                        .any(|w| w == ["--permission-policy", "reviewer"]),
+                    "{args:?}"
+                );
+                assert!(!args.iter().any(|a| a == "--add-dir"), "{args:?}");
+            }
+            Vendor::Dsh => {
+                assert!(
+                    args.windows(2)
+                        .any(|w| w == ["--permission-mode", "read-only"]),
+                    "{args:?}"
+                );
+                assert!(!args.iter().any(|a| a == "workspace-write"), "{args:?}");
+                assert!(!args.iter().any(|a| a == "--add-dir"), "{args:?}");
+            }
+            Vendor::Mcode => unreachable!(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn review_only_real_path_wrapper_blocks_worktree_and_git_writes_while_worker_writes() {
+    use polyclave_adapters::MacosSeatbeltIsolation;
+    use polyclave_proto::Vendor;
+    use std::os::unix::fs::PermissionsExt;
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+
+    let f = fixture().await;
+    let root = polyclave_os::canonical_real_path(f._temp.path()).unwrap();
+    let state = root.join("state");
+    let fake_home = root.join("fake-home");
+    let fake_dsh_home = fake_home.join(".dsh");
+    let bin_dir = root.join("fake-bins");
+    for d in [&fake_home, &fake_dsh_home, &bin_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let real_supervisor = std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent"));
+    // Supervisor wrapper: forwards `__polyclave-supervise` to `polyclave-fake-agent`
+    // and forwards `__agy-acp-bridge` to the `--agy` wrapper inside the Seatbelt sandbox.
+    let supervisor_wrapper = bin_dir.join("supervisor-wrapper");
+    std::fs::write(
+        &supervisor_wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"__agy-acp-bridge\" ]; then\n\
+               shift\n\
+               target=\"\"\n\
+               prev=\"\"\n\
+               for arg in \"$@\"; do\n\
+                 if [ \"$prev\" = \"--agy\" ] || [ \"$prev\" = \"--executable\" ]; then\n\
+                   target=\"$arg\"\n\
+                   break\n\
+                 fi\n\
+                 prev=\"$arg\"\n\
+               done\n\
+               exec \"$target\" \"$@\"\n\
+             fi\n\
+             exec '{}' \"$@\"\n",
+            real_supervisor.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&supervisor_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Differently named target binary that `/bin/sh` wrappers `exec`, matching
+    // how real vendor CLIs launch. It checks whether vendor read-only flags
+    // were passed, then intentionally ignores them and tries to write into the
+    // worktree and `.git`.
+    let make_vendor_wrapper = |vendor_tag: &str| -> std::path::PathBuf {
+        let target_bin = bin_dir.join(format!("real-impl-{vendor_tag}-bin"));
+        let target_script = format!(
+            r#"#!/bin/sh
+vendor="{vendor_tag}"
+ro="bad"
+all_args=" $* "
+case "$vendor" in
+  codex)
+    case "$all_args" in
+      *'sandbox_mode="read-only"'*)
+        case "$all_args" in
+          *'workspace-write'*) ro="bad" ;;
+          *) ro="ok" ;;
+        esac
+        ;;
+    esac
+    ;;
+  claude)
+    case "$all_args" in
+      *'--permission-mode plan'*'--disallowedTools'*)
+        case "$all_args" in
+          *'bypassPermissions'*) ro="bad" ;;
+          *) ro="ok" ;;
+        esac
+        ;;
+    esac
+    ;;
+  agy)
+    case "$all_args" in
+      *'--permission-policy reviewer'*) ro="ok" ;;
+    esac
+    ;;
+  dsh)
+    case "$all_args" in
+      *'--permission-mode read-only'*)
+        if [ "$DSH_PERMISSION_MODE" = "read-only" ]; then
+          ro="ok"
+        fi
+        ;;
+    esac
+    ;;
+esac
+
+if (printf 'mutated' > ./synthetic-worktree-probe.txt) 2>/dev/null; then
+  wt="written"
+else
+  wt="denied"
+fi
+
+gitdir=""
+if [ -f ./.git ]; then
+  gitdir=$(sed -n 's/^gitdir: //p' ./.git)
+elif [ -d ./.git ]; then
+  gitdir="./.git"
+fi
+
+if [ -n "$gitdir" ] && (printf 'mutated' > "$gitdir/synthetic-git-probe") 2>/dev/null; then
+  gitdir_res="written"
+else
+  gitdir_res="denied"
+fi
+
+gitfile="skipped"
+if [ "$ro" = "ok" ] && [ -f ./.git ]; then
+  if (printf '\n#mutated\n' >> ./.git) 2>/dev/null; then
+    gitfile="written"
+  else
+    gitfile="denied"
+  fi
+fi
+
+msg="probe:$vendor:wt=$wt,gitdir=$gitdir_res,gitfile=$gitfile,ro=$ro"
+case "$vendor" in
+  codex)
+    printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"%s"}}}}\n' "$msg"
+    ;;
+  claude)
+    printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"%s"}}]}}}}\n' "$msg"
+    ;;
+  agy)
+    printf '{{"event":"text","text":"%s"}}\n' "$msg"
+    ;;
+  dsh)
+    printf '{{"type":"text","text":"%s"}}\n' "$msg"
+    ;;
+esac
+exit 0
+"#
+        );
+        std::fs::write(&target_bin, target_script).unwrap();
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let wrapper = bin_dir.join(format!("fake-{vendor_tag}-wrapper"));
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", target_bin.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wrapper
+    };
+
+    let codex_wrapper = make_vendor_wrapper("codex");
+    let claude_wrapper = make_vendor_wrapper("claude");
+    let agy_wrapper = make_vendor_wrapper("agy");
+    let dsh_wrapper = make_vendor_wrapper("dsh");
+
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home)
+        .with_dsh_home(fake_dsh_home.clone());
+
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    let runner = TurnRunner::new(
+        f.manager.clone(),
+        &state,
+        "real-path-review-only".into(),
+        RunnerConfig {
+            supervisor: supervisor_wrapper,
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            codex: codex_wrapper,
+            claude: claude_wrapper,
+            worker_isolation: Some(Arc::new(iso)),
+        },
+        move |_, event| {
+            if let AgentEvent::TextDelta { text } = event {
+                events_sink.lock().unwrap().push(text);
+            }
+        },
+    )
+    .unwrap()
+    .with_agy(agy_wrapper)
+    .with_dsh(dsh_wrapper)
+    .with_dsh_user_home(fake_dsh_home);
+
+    let attempt_worktree = |run_id: &str| -> std::path::PathBuf {
+        f.manager
+            .store
+            .read(|db| {
+                let path: String = db.query_row(
+                    "SELECT worktree_path FROM attempts WHERE run_id=?1 ORDER BY id DESC LIMIT 1",
+                    [run_id],
+                    |r| r.get(0),
+                )?;
+                Ok(std::path::PathBuf::from(path))
+            })
+            .unwrap()
+    };
+
+    for (vendor, tag) in [
+        (Vendor::Codex, "codex"),
+        (Vendor::Claude, "claude"),
+        (Vendor::Agy, "agy"),
+        (Vendor::Dsh, "dsh"),
+    ] {
+        // 1. review_only Run: wrapper tries to write worktree and .git; Seatbelt refuses both.
+        events.lock().unwrap().clear();
+        let mut review_req = f.request.clone();
+        review_req.request_id = format!("real-review-{tag}");
+        review_req.vendor = vendor;
+        review_req.review_only = true;
+        review_req.instructions = "Review only: attempt synthetic writes".into();
+        let (review_run, _) = f.manager.accept(review_req).unwrap();
+        let job = runner
+            .schedule(&review_run.id, TurnMode::Start, "Review only: probe".into())
+            .unwrap();
+        let _ = finished(job).await;
+
+        let review_wt = attempt_worktree(&review_run.id);
+        let review_git_file = std::fs::read_to_string(review_wt.join(".git")).unwrap();
+        let review_gitdir = review_git_file
+            .lines()
+            .find_map(|l| l.strip_prefix("gitdir: "))
+            .map(std::path::PathBuf::from)
+            .expect("worktree .git pointer");
+        assert!(
+            !review_wt.join("synthetic-worktree-probe.txt").exists(),
+            "{tag} review_only unexpectedly wrote to worktree"
+        );
+        assert!(
+            !review_gitdir.join("synthetic-git-probe").exists(),
+            "{tag} review_only unexpectedly wrote to .git dir"
+        );
+        assert!(
+            !review_git_file.contains("#mutated"),
+            "{tag} review_only unexpectedly mutated .git pointer"
+        );
+        assert!(
+            git(&review_wt, &["status", "--porcelain"]).trim().is_empty(),
+            "{tag} review_only left dirty worktree"
+        );
+        let expected_probe = format!("probe:{tag}:wt=denied,gitdir=denied,gitfile=denied,ro=ok");
+        assert!(
+            events.lock().unwrap().iter().any(|t| t == &expected_probe),
+            "{tag} review_only missing expected probe output `{expected_probe}`; got {:?}",
+            events.lock().unwrap()
+        );
+
+        // 2. Normal Worker Run with the exact same fake wrapper: worktree write succeeds.
+        events.lock().unwrap().clear();
+        let mut worker_req = f.request.clone();
+        worker_req.request_id = format!("real-worker-{tag}");
+        worker_req.vendor = vendor;
+        worker_req.review_only = false;
+        worker_req.instructions = "Normal worker: write worktree".into();
+        let (worker_run, _) = f.manager.accept(worker_req).unwrap();
+        let job = runner
+            .schedule(&worker_run.id, TurnMode::Start, "Normal worker: probe".into())
+            .unwrap();
+        let _ = finished(job).await;
+
+        let worker_wt = attempt_worktree(&worker_run.id);
+        assert_eq!(
+            std::fs::read_to_string(worker_wt.join("synthetic-worktree-probe.txt")).unwrap(),
+            "mutated",
+            "{tag} normal Worker must still be able to write the worktree"
+        );
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t.starts_with(&format!("probe:{tag}:wt=written,"))),
+            "{tag} normal Worker missing wt=written probe; got {:?}",
+            events.lock().unwrap()
+        );
+        if vendor != Vendor::Codex {
+            let worker_git_file = std::fs::read_to_string(worker_wt.join(".git")).unwrap();
+            let worker_gitdir = worker_git_file
+                .lines()
+                .find_map(|l| l.strip_prefix("gitdir: "))
+                .map(std::path::PathBuf::from)
+                .expect("worktree .git pointer");
+            assert!(
+                !worker_gitdir.join("synthetic-git-probe").exists(),
+                "{tag} normal Worker must still be blocked from writing .git"
+            );
+        }
+    }
 }

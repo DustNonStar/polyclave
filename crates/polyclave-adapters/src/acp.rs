@@ -1564,12 +1564,17 @@ fn spawn_with_control(
     match opts.agent {
         AcpAgent::Agy => {
             command.arg("acp").arg("--gemini-dir").arg(&opts.data_dir);
-            // A Worker (the `worker` policy) always runs under the host Seatbelt
-            // profile (decision 19). agy's own `--sandbox` cannot nest inside it and
-            // writes profiles into the user's real home, which the host profile
-            // denies, so its shell tool would fail. Hub and reviewer launches keep it;
-            // a confined one-shot is under the host profile too, so it drops it.
-            if opts.permission_policy != PermissionPolicy::Worker && launch.is_none() {
+            // A Worker (`worker`) or Reviewer (`reviewer`) Run always runs under the
+            // host Seatbelt profile (decision 19). agy's own `--sandbox` cannot nest
+            // inside it and writes profiles into the user's real home, which the host
+            // profile denies, so its shell tool would fail. Hub and unconfined
+            // one-shot launches keep it; a confined one-shot is under the host
+            // profile too, so it drops it.
+            if !matches!(
+                opts.permission_policy,
+                PermissionPolicy::Worker | PermissionPolicy::Reviewer
+            ) && launch.is_none()
+            {
                 command.arg("--sandbox");
             }
             for dir in &opts.add_dirs {
