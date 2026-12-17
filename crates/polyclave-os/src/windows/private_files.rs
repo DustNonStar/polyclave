@@ -197,6 +197,10 @@ pub(crate) fn check(file: &File, dir: bool, private: bool) -> io::Result<String>
     ))
 }
 
+pub(crate) fn link_count(file: &File) -> io::Result<u32> {
+    Ok(info(file)?.nNumberOfLinks)
+}
+
 pub(crate) fn key(file: &File) -> io::Result<String> {
     let m = info(file)?;
     Ok(format!(

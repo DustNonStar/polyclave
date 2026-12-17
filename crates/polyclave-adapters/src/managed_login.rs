@@ -110,23 +110,17 @@ fn is_refreshing(entry: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn single_link(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        meta.nlink() == 1
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.number_of_links() == Some(1)
-    }
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
 }
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
         if meta.file_attributes() & 0x400 != 0 {
             return true;
         }
@@ -134,37 +128,48 @@ fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn metadata_identity(meta: &fs::Metadata) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}:{}:{:?}", meta.dev(), meta.ino(), meta.created().ok())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        format!(
-            "{:?}:{:?}:{}",
-            meta.volume_serial_number(),
-            meta.file_index(),
-            meta.creation_time()
-        )
-    }
-}
-
 /// A refreshed destination is discardable only when it is an ordinary,
 /// single-link file owned by this user. `owned` is separate so the
 /// ownership gate can be tested without chown privileges.
+#[cfg(unix)]
 fn discardable_identity(meta: &fs::Metadata, owned: bool) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
     if !meta.is_file() || is_reparse_or_symlink(meta) || !owned || !single_link(meta) {
         return None;
     }
-    Some(metadata_identity(meta))
+    Some(format!(
+        "{}:{}:{:?}",
+        meta.dev(),
+        meta.ino(),
+        meta.created().ok()
+    ))
 }
 
+#[cfg(unix)]
 fn discardable_at(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     discardable_identity(&meta, polyclave_os::is_owned_by_current_user(&meta))
+}
+
+/// Windows: the link count and file index need an open handle (the std
+/// accessors are unstable). The file is opened for its handle only and never
+/// read; a reparse point is refused before opening, and the caller checks the
+/// moved object again.
+#[cfg(windows)]
+fn discardable_at(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file()
+        || is_reparse_or_symlink(&opened)
+        || polyclave_os::private_fs::link_count(&file).ok()? != 1
+    {
+        return None;
+    }
+    polyclave_os::private_fs::file_key(&file).ok()
 }
 
 struct Ledger {
@@ -537,6 +542,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn discardable_refresh_requires_regular_single_link_owned_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -553,13 +559,10 @@ mod tests {
         assert!(discardable_identity(&meta, true).is_none());
         fs::remove_file(&hard).unwrap();
 
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("token-link");
-            std::os::unix::fs::symlink(&file, &link).unwrap();
-            let meta = fs::symlink_metadata(&link).unwrap();
-            assert!(discardable_identity(&meta, true).is_none());
-        }
+        let link = dir.path().join("token-link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let meta = fs::symlink_metadata(&link).unwrap();
+        assert!(discardable_identity(&meta, true).is_none());
 
         let folder = dir.path().join("folder");
         fs::create_dir(&folder).unwrap();

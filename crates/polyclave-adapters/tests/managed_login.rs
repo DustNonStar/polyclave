@@ -602,7 +602,10 @@ fn agy_refresh_refuses_a_hard_linked_replacement_and_keeps_it() {
         assert_needs_relink(result, &format!("{bucket} hard link"));
         assert_regular_file(&dst, &format!("{bucket} hard link"));
         #[cfg(unix)]
-        assert_eq!(fs::symlink_metadata(&dst).unwrap().nlink(), 2);
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::symlink_metadata(&dst).unwrap().nlink(), 2);
+        }
         assert_eq!(fs::read(&source_token).unwrap(), before_bytes);
     }
 }
@@ -632,7 +635,11 @@ fn agy_refresh_refuses_a_swapped_destination_parent_and_keeps_the_file() {
         let result = provision(&state, Vendor::Agy, Some(&source));
         assert_needs_relink(result, &format!("{bucket} swapped parent"));
         assert_regular_file(&dst, bucket);
-        assert_eq!(fs::symlink_metadata(&dst).unwrap().len(), before_len, "{bucket}");
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().len(),
+            before_len,
+            "{bucket}"
+        );
         assert!(saved.join("antigravity-oauth-token-unified").exists());
         assert_eq!(fs::read(&source_token).unwrap(), before_bytes);
     }
@@ -660,7 +667,11 @@ fn agy_non_refreshing_entry_turned_into_a_regular_file_is_refused() {
         let result = provision(&state, Vendor::Agy, Some(&source));
         assert_needs_relink(result, &format!("{bucket} non-refreshing"));
         assert_regular_file(&dst, bucket);
-        assert_eq!(fs::symlink_metadata(&dst).unwrap().len(), before_len, "{bucket}");
+        assert_eq!(
+            fs::symlink_metadata(&dst).unwrap().len(),
+            before_len,
+            "{bucket}"
+        );
         assert_eq!(fs::read(&source_token).unwrap(), before_bytes);
     }
 }

@@ -177,6 +177,13 @@ pub fn file_key(file: &File) -> io::Result<String> {
     imp::key(file)
 }
 
+/// The number of hard links to an open file. Windows only: Unix callers read
+/// `nlink` from the metadata, while the std accessor on Windows is unstable.
+#[cfg(windows)]
+pub fn link_count(file: &File) -> io::Result<u32> {
+    imp::link_count(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
