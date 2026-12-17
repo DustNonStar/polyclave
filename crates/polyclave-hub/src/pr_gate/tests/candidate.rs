@@ -307,3 +307,108 @@ async fn missing_coverage_cannot_resume_checks_as_an_approval() {
     assert!(stopped.host_checks.is_empty());
     assert!(reviewer.seen.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn added_required_blind_seat_prevents_reusing_old_receipt_on_restart() {
+    let branch = "lead/added-blind-seat";
+    let fix = setup_job_branch_scratch(branch);
+    let preset = |vendor: Vendor, model: &str| polyclave_proto::RolePresetDto {
+        role: polyclave_proto::AgentRole::Reviewer,
+        vendor,
+        model: Some(model.to_owned()),
+        reasoning_effort: None,
+        updated_at: String::new(),
+    };
+    fix.store
+        .set_review_policy(
+            ReviewMode::TokenSaverBlind,
+            vec![preset(Vendor::Claude, "claude-sonnet-4-6")],
+            2,
+            ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    let mut req = job_branch_request(&fix, branch, &fix.c2_sha, ScmPolicy::LocalOnly);
+    req.review_mode = Some(ReviewMode::TokenSaverBlind);
+    req.reviewers = vec![ReviewerSpec {
+        vendor: Vendor::Claude,
+        model: "claude-sonnet-4-6".into(),
+        reasoning_effort: None,
+    }];
+    let (gate, _) = admit_pr_gate(&fix.store, &req).unwrap();
+    let plan = review_plan(&fix.mirror, &gate.base_sha, &gate.head_sha).unwrap();
+    let receipt = coverage(&plan, &gate.base_sha, &gate.head_sha).unwrap();
+    fix.store
+        .set_pr_gate_status(&gate.id, PrGateStatus::Reviewing)
+        .unwrap();
+    fix.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: Some(receipt),
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: fix.c2_sha.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: COMPLETE_REVIEW_REPORT.into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    let awaiting = fix
+        .store
+        .set_pr_gate_status(&gate.id, PrGateStatus::AwaitingChecks)
+        .unwrap();
+
+    // Add a newly required reviewer seat under the same mode before restart.
+    fix.store
+        .set_review_policy(
+            ReviewMode::TokenSaverBlind,
+            vec![
+                preset(Vendor::Claude, "claude-sonnet-4-6"),
+                preset(Vendor::Gemini, "gemini-3-pro"),
+            ],
+            2,
+            ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+    req.reviewers.push(ReviewerSpec {
+        vendor: Vendor::Gemini,
+        model: "gemini-3-pro".into(),
+        reasoning_effort: None,
+    });
+
+    struct NeverCalledReviewer;
+    impl ReviewerExecutor for NeverCalledReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> Result<()> {
+            panic!("restart must not check reviewer availability")
+        }
+        fn run_review<'a>(
+            &'a self,
+            _req: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, Result<ReviewOutcome>> {
+            panic!("restart must not re-run a model review")
+        }
+    }
+    let deps = PrGateDeps {
+        store: fix.store.clone(),
+        scm: RacingScm::new(EnableAnswer::Armed),
+        reviewer: Arc::new(NeverCalledReviewer),
+        worker_revise: None,
+        pusher: Arc::new(MockPusher {
+            pushed: Mutex::new(vec![]),
+        }),
+        check_runner: None,
+    };
+
+    let stopped = recover_and_resume_job_branch_gate(&deps, awaiting, req)
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, PrGateStatus::Escalated);
+    assert!(stopped
+        .status_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("required reviewer seat"));
+    assert!(stopped.host_checks.is_empty());
+}

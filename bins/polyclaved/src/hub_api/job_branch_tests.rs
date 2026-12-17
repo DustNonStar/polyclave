@@ -2509,3 +2509,114 @@ async fn ticket_close_refuses_designated_merger_anomaly_via_http_and_tool() {
 
     hub.close().await;
 }
+
+#[tokio::test]
+async fn restart_with_newly_required_reviewer_seat_stops_without_model_run() {
+    let (dir, hub, _rx) = test_hub().await;
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let (repo_a, _run1_id, run2_id, base_sha, _c1_sha, c2_sha) =
+        setup_two_run_job_branch_fixture(&root, &hub, "lead/new-seat");
+
+    let seat = |vendor: Vendor, model: &str| RolePresetDto {
+        role: AgentRole::Reviewer,
+        vendor,
+        model: Some(model.to_owned()),
+        reasoning_effort: None,
+        updated_at: String::new(),
+    };
+    hub.store
+        .set_review_policy(
+            ReviewMode::TokenSaverBlind,
+            vec![seat(Vendor::Claude, "claude-sonnet-4-6")],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    let gate = hub
+        .store
+        .create_job_branch_pr_gate(
+            polyclave_store::NewJobBranchPrGate {
+                run_id: run2_id,
+                ticket_id: "t-b2".into(),
+                repo_slug: "local/repo".into(),
+                job_branch: "lead/new-seat".into(),
+                base_branch: "main".into(),
+                base_sha: base_sha.clone(),
+                head_sha: c2_sha.clone(),
+                touched_paths: vec!["src/**".into()],
+            },
+            Some("token_saver_blind".into()),
+            Some(polyclave_proto::ScmPolicy::LocalOnly),
+            None,
+        )
+        .unwrap();
+    let plan = polyclave_hub::pr_gate::review_plan(&repo_a, &gate.base_sha, &gate.head_sha).unwrap();
+    let proof = polyclave_hub::pr_gate::coverage(&plan, &gate.base_sha, &gate.head_sha).unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::Reviewing)
+        .unwrap();
+    hub.store
+        .record_pr_review(
+            &gate.id,
+            polyclave_store::NewPrReview {
+                coverage: Some(proof),
+                reviewer_vendor: Vendor::Claude,
+                reviewer_model: "claude-sonnet-4-6".into(),
+                reviewed_sha: c2_sha.clone(),
+                verdict: ReviewVerdict::Approve,
+                comments: "## Callers\nNone.\n\n## Safety constraints\nSafe.\n\n## Frequency claims\nOnce.\n\nVERDICT: APPROVE".into(),
+                github_review_id: None,
+            },
+        )
+        .unwrap();
+    hub.store
+        .set_pr_gate_status(&gate.id, polyclave_proto::PrGateStatus::AwaitingChecks)
+        .unwrap();
+
+    // Add a second required reviewer seat under the same mode before restart.
+    hub.store
+        .set_review_policy(
+            ReviewMode::TokenSaverBlind,
+            vec![
+                seat(Vendor::Claude, "claude-sonnet-4-6"),
+                seat(Vendor::Gemini, "gemini-3-pro"),
+            ],
+            2,
+            polyclave_proto::ScmPolicy::LocalOnly,
+        )
+        .unwrap();
+
+    struct NeverCalledReviewer;
+    impl ReviewerExecutor for NeverCalledReviewer {
+        fn check_available(&self, _spec: &ReviewerSpec) -> HubResult<()> {
+            panic!("restart must compare receipts offline without checking reviewer availability")
+        }
+        fn run_review<'a>(
+            &'a self,
+            _req: ReviewWorktreeRequest,
+        ) -> BoxFuture<'a, HubResult<ReviewOutcome>> {
+            panic!("restart must never re-run a model review automatically")
+        }
+    }
+    hub.set_reviewer(Arc::new(NeverCalledReviewer));
+    let runs_before = hub.runs.list().unwrap().len();
+
+    hub.recover_job_branch_gates().await;
+    hub.wait_pr_gate(&gate.id).await;
+
+    let settled = hub.store.pr_gate(&gate.id).unwrap();
+    assert_eq!(settled.status, polyclave_proto::PrGateStatus::Escalated);
+    let detail = settled.status_detail.as_deref().unwrap_or("");
+    assert!(detail.contains("required reviewer seat"), "{detail}");
+    assert_eq!(hub.runs.list().unwrap().len(), runs_before);
+    assert!(settled.host_checks.is_empty());
+    assert!(hub
+        .store
+        .hub_messages("hub")
+        .unwrap()
+        .iter()
+        .any(|m| m.text.contains("required reviewer seat")));
+
+    hub.close().await;
+}

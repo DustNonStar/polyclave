@@ -146,23 +146,32 @@ impl CandidateReview {
 
 /// Never use an old admission panel or status alone as evidence after restart.
 /// Check actual recorded seats without resolving or calling a model again.
-pub(super) fn can_resume_checks(store: &Store, req: &RunPrGateRequest, gate: &PrGateDto) -> bool {
+pub(super) fn can_resume_checks(
+    store: &Store,
+    req: &RunPrGateRequest,
+    gate: &PrGateDto,
+) -> std::result::Result<(), &'static str> {
+    const COVERAGE_ERR: &str =
+        "Cannot verify independent review coverage for this head; check the candidate before resuming";
+    const MISSING_SEAT_ERR: &str =
+        "Cannot verify independent review coverage for this head: a required reviewer seat is missing from the recorded receipts; check the candidate before resuming";
+
     let Ok(plan) = review_plan(&req.mirror_path, &gate.base_sha, &gate.head_sha) else {
-        return false;
+        return Err(COVERAGE_ERR);
     };
     let Ok(receipt) = coverage(&plan, &gate.base_sha, &gate.head_sha) else {
-        return false;
+        return Err(COVERAGE_ERR);
     };
     if gate.head_sha != req.head_sha
         || gate.base_sha != req.base_sha
         || plan.too_large
         || plan.chunks.is_empty()
     {
-        return false;
+        return Err(COVERAGE_ERR);
     }
     let paths: Vec<_> = plan.files.into_iter().map(|file| file.path).collect();
     let Ok(high_risk) = risk(store, req, &paths) else {
-        return false;
+        return Err(COVERAGE_ERR);
     };
     let mut recorded = req.clone();
     recorded.reviewers.clear();
@@ -172,7 +181,7 @@ pub(super) fn can_resume_checks(store: &Store, req: &RunPrGateRequest, gate: &Pr
         .filter(|r| r.reviewed_sha == gate.head_sha)
     {
         if r.verdict != ReviewVerdict::Approve || r.coverage.as_ref() != Some(&receipt) {
-            return false;
+            return Err(COVERAGE_ERR);
         }
         recorded.reviewers.push(ReviewerSpec {
             vendor: r.reviewer_vendor,
@@ -180,8 +189,59 @@ pub(super) fn can_resume_checks(store: &Store, req: &RunPrGateRequest, gate: &Pr
             reasoning_effort: None,
         });
     }
-    !recorded.reviewers.is_empty()
-        && select_for_risk(store, &recorded, high_risk).is_ok_and(|seats| !seats.is_empty())
+    if recorded.reviewers.is_empty()
+        || !select_for_risk(store, &recorded, high_risk).is_ok_and(|seats| !seats.is_empty())
+    {
+        return Err(COVERAGE_ERR);
+    }
+
+    let Ok(policy) = store.get_review_policy() else {
+        return Err(COVERAGE_ERR);
+    };
+    let mode = req.review_mode.or(gate.review_mode).unwrap_or(policy.mode);
+    if matches!(
+        mode,
+        ReviewMode::TokenSaverBlind | ReviewMode::MilestoneCrossReview
+    ) {
+        let mut required: Vec<(Vendor, String)> = policy
+            .blind_seats
+            .iter()
+            .map(|seat| {
+                (
+                    seat.vendor,
+                    normalize_reviewer_model(seat.model.as_deref().unwrap_or_default()),
+                )
+            })
+            .collect();
+        if required.is_empty() {
+            required = req
+                .reviewers
+                .iter()
+                .map(|r| (r.vendor, normalize_reviewer_model(&r.model)))
+                .collect();
+        }
+        let mut remaining = recorded.reviewers.clone();
+        for (vendor, model) in required {
+            let Some(index) = remaining
+                .iter()
+                .position(|r| r.vendor == vendor && normalize_reviewer_model(&r.model) == model)
+            else {
+                return Err(MISSING_SEAT_ERR);
+            };
+            remaining.swap_remove(index);
+        }
+        let mut remaining_req = recorded.reviewers.clone();
+        for r in &req.reviewers {
+            let model = normalize_reviewer_model(&r.model);
+            let Some(index) = remaining_req.iter().position(|rec| {
+                rec.vendor == r.vendor && normalize_reviewer_model(&rec.model) == model
+            }) else {
+                return Err(MISSING_SEAT_ERR);
+            };
+            remaining_req.swap_remove(index);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn publication_stopped(

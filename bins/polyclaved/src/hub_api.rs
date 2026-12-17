@@ -2953,7 +2953,15 @@ impl Hub {
         )
         .map_err(PrGatePrepError::Invalid)?;
         let reviewers = if gate.status == polyclave_proto::PrGateStatus::AwaitingChecks {
-            Vec::new()
+            if matches!(
+                mode,
+                ReviewMode::TokenSaverBlind | ReviewMode::MilestoneCrossReview
+            ) && !policy.blind_seats.is_empty()
+            {
+                self.resolve_gate_reviewers(&run, mode, None, &policy)?
+            } else {
+                Vec::new()
+            }
         } else {
             self.resolve_gate_reviewers(&run, mode, None, &policy)?
         };

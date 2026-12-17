@@ -4186,6 +4186,26 @@ async fn execute_per_run_pr_gate(
             );
             let vendor = vendor_slug(review.reviewer_vendor);
             check_publication_source(&deps.store, &gate.id, &req, &current_head, Some(pr_number))?;
+            let remote_pr = deps
+                .scm
+                .get_pr_state(&req.repo_slug, pr_number)
+                .await
+                .map_err(map_scm_err)?;
+            if remote_pr.merged
+                || !remote_pr.state.eq_ignore_ascii_case("open")
+                || remote_pr.head_sha != current_head
+            {
+                return escalate(
+                    deps,
+                    &gate.id,
+                    req.hub_session_id.as_deref(),
+                    "stale_review_refused",
+                    &format!(
+                        "refusing stale review on PR #{pr_number}: remote PR state is {} (merged={}) at {}, expected open at {current_head}",
+                        remote_pr.state, remote_pr.merged, remote_pr.head_sha
+                    ),
+                );
+            }
             let mut submit_req = SubmitReviewRequest {
                 scm_policy: req.scm_policy,
                 repo_slug: req.repo_slug.clone(),
@@ -5345,8 +5365,16 @@ async fn execute_job_branch_gate(
         }
     }
 
-    if resuming_awaiting_checks && !candidate::can_resume_checks(&deps.store, &req, &gate) {
-        return escalate_job_branch_with_detail(deps, &gate.id, notice_hub.as_deref(), "review_coverage", "Cannot verify independent review coverage for this head; check the candidate before resuming");
+    if resuming_awaiting_checks {
+        if let Err(reason) = candidate::can_resume_checks(&deps.store, &req, &gate) {
+            return escalate_job_branch_with_detail(
+                deps,
+                &gate.id,
+                notice_hub.as_deref(),
+                "review_coverage",
+                reason,
+            );
+        }
     }
     // Review passed. Host checks default ON on macOS (sandboxed) and OFF on
     // platforms without a sandbox, unless explicitly disabled for the project.

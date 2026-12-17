@@ -1566,6 +1566,9 @@ async fn human_approve(
 /// step, with the given remote stand-in.
 async fn arming_deps(fix: &GitFixture, scm: Arc<RacingScm>) -> PrGateDeps {
     *scm.state.base_sha.lock().unwrap() = fix.base_sha.clone();
+    if scm.state.head.lock().unwrap().is_empty() {
+        scm.set_head(&fix.good_head_sha);
+    }
     let pusher = Arc::new(MockPusher {
         pushed: Mutex::new(Vec::new()),
     });
@@ -1923,14 +1926,14 @@ async fn an_approval_that_cannot_be_checked_leaves_the_gate_approvable_again() {
     let fix = setup_git_and_store();
     let race = RacingScm::new(EnableAnswer::Armed);
     let mut deps = arming_deps(&fix, race.clone()).await;
-    deps.scm = Arc::new(UnreadableStateScm {
-        inner: race.clone(),
-    });
     let mut request = range_request(&fix, &fix.good_head_sha, "feat/unchecked");
     request.hub_session_id = Some("hub".into());
     let gate = run_pr_gate(&deps, request).await.unwrap();
 
-    // GitHub cannot be read, so nothing is approved and nothing is armed...
+    // GitHub cannot be read when human approval arrives, so nothing is approved and nothing is armed...
+    deps.scm = Arc::new(UnreadableStateScm {
+        inner: race.clone(),
+    });
     assert!(approve_pr_gate(&deps, &gate.id, &gate.head_sha, None)
         .await
         .is_err());
@@ -10598,4 +10601,164 @@ async fn optional_check_does_not_block_armed_or_default_approval() {
     assert!(!gh.armed.load(Ordering::SeqCst));
     assert!(!fix.store.pr_gate(&gate.id).unwrap().auto_merge_armed);
     server.abort();
+}
+
+#[tokio::test]
+async fn pr_head_moving_or_closing_before_review_submit_refuses_stale_review() {
+    struct MutatePrOnOpenScm {
+        inner: Arc<RacingScm>,
+        moved_head: Option<String>,
+        close_pr: bool,
+    }
+    impl ScmClient for MutatePrOnOpenScm {
+        fn candidate_ci<'a>(
+            &'a self,
+            repo: &'a str,
+            base: &'a str,
+            head: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<crate::scm::CandidateCi, ScmError>> {
+            self.inner.candidate_ci(repo, base, head)
+        }
+        fn request_reviewers<'a>(
+            &'a self,
+            repo: &'a str,
+            number: u64,
+            logins: &'a [String],
+        ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+            self.inner.request_reviewers(repo, number, logins)
+        }
+        fn comment_on_pr<'a>(
+            &'a self,
+            repo: &'a str,
+            number: u64,
+            body: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+            self.inner.comment_on_pr(repo, number, body)
+        }
+        fn get_pr_review_decision<'a>(
+            &'a self,
+            id: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<Option<String>, ScmError>> {
+            self.inner.get_pr_review_decision(id)
+        }
+        fn preflight_repo<'a>(
+            &'a self,
+            repo: &'a str,
+            base: &'a str,
+            policy: polyclave_proto::ScmPolicy,
+        ) -> BoxFuture<'a, std::result::Result<PreflightReport, ScmError>> {
+            self.inner.preflight_repo(repo, base, policy)
+        }
+        fn open_or_find_pr<'a>(
+            &'a self,
+            req: OpenPrRequest,
+        ) -> BoxFuture<'a, std::result::Result<PullRequestInfo, ScmError>> {
+            let inner = self.inner.clone();
+            let moved_head = self.moved_head.clone();
+            let close_pr = self.close_pr;
+            Box::pin(async move {
+                let pr = inner.open_or_find_pr(req).await?;
+                if let Some(sha) = moved_head {
+                    inner.set_head(&sha);
+                }
+                if close_pr {
+                    inner.state.closed.store(true, Ordering::SeqCst);
+                }
+                Ok(pr)
+            })
+        }
+        fn submit_review<'a>(
+            &'a self,
+            req: SubmitReviewRequest,
+        ) -> BoxFuture<'a, std::result::Result<SubmittedReview, ScmError>> {
+            self.inner.submit_review(req)
+        }
+        fn enable_auto_merge<'a>(
+            &'a self,
+            node: &'a str,
+            head: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+            self.inner.enable_auto_merge(node, head)
+        }
+        fn disable_auto_merge<'a>(
+            &'a self,
+            node: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<(), ScmError>> {
+            self.inner.disable_auto_merge(node)
+        }
+        fn merge_pull_request<'a>(
+            &'a self,
+            node: &'a str,
+            head: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<crate::scm::MergeReceipt, ScmError>> {
+            self.inner.merge_pull_request(node, head)
+        }
+        fn get_pr_state<'a>(
+            &'a self,
+            repo_slug: &'a str,
+            pr_number: u64,
+        ) -> BoxFuture<'a, std::result::Result<PrState, ScmError>> {
+            self.inner.get_pr_state(repo_slug, pr_number)
+        }
+        fn list_pr_checks_and_comments<'a>(
+            &'a self,
+            repo: &'a str,
+            pr: u64,
+            head: &'a str,
+        ) -> BoxFuture<'a, std::result::Result<PrChecksAndComments, ScmError>> {
+            self.inner.list_pr_checks_and_comments(repo, pr, head)
+        }
+    }
+
+    // 1. PR head moves between open_or_find_pr and submit_review.
+    let fix = setup_git_and_store();
+    let inner = RacingScm::new(EnableAnswer::Armed);
+    let mut deps = arming_deps(&fix, inner.clone()).await;
+    deps.scm = Arc::new(MutatePrOnOpenScm {
+        inner: inner.clone(),
+        moved_head: Some("moved-remote-head".into()),
+        close_pr: false,
+    });
+    let mut request = range_request(&fix, &fix.good_head_sha, "feat/moved-before-review");
+    request.hub_session_id = Some("hub".into());
+    let gate = run_pr_gate(&deps, request).await.unwrap();
+    assert_eq!(gate.status, PrGateStatus::Escalated, "{gate:?}");
+    assert!(
+        inner.state.reviews.lock().unwrap().is_empty(),
+        "stale review must not be submitted when PR head moved"
+    );
+    assert!(gate
+        .status_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("refusing stale review"));
+    assert!(fix
+        .store
+        .hub_messages("hub")
+        .unwrap()
+        .iter()
+        .any(|m| m.text.contains("refusing stale review")));
+
+    // 2. PR closes between open_or_find_pr and submit_review.
+    let fix_closed = setup_git_and_store();
+    let inner_closed = RacingScm::new(EnableAnswer::Armed);
+    let mut deps_closed = arming_deps(&fix_closed, inner_closed.clone()).await;
+    deps_closed.scm = Arc::new(MutatePrOnOpenScm {
+        inner: inner_closed.clone(),
+        moved_head: None,
+        close_pr: true,
+    });
+    let mut req_closed = range_request(&fix_closed, &fix_closed.good_head_sha, "feat/closed-before-review");
+    req_closed.hub_session_id = Some("hub".into());
+    let gate_closed = run_pr_gate(&deps_closed, req_closed).await.unwrap();
+    assert_eq!(gate_closed.status, PrGateStatus::Escalated, "{gate_closed:?}");
+    assert!(
+        inner_closed.state.reviews.lock().unwrap().is_empty(),
+        "stale review must not be submitted when PR is closed"
+    );
+    assert!(gate_closed
+        .status_detail
+        .as_deref()
+        .unwrap_or("")
+        .contains("refusing stale review"));
 }
