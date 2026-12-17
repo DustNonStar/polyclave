@@ -34,7 +34,12 @@ pub fn agy_acp_reviewer(
     bridge: &Path,
     isolation: Option<&dyn WorkerIsolation>,
 ) -> Result<WorkerCommand, Error> {
-    agy_acp_command(ctx, bridge, isolation, crate::acp::PermissionPolicy::Reviewer)
+    agy_acp_command(
+        ctx,
+        bridge,
+        isolation,
+        crate::acp::PermissionPolicy::Reviewer,
+    )
 }
 
 fn agy_acp_command(

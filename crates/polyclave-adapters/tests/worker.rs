@@ -5345,7 +5345,9 @@ fi
 
 #[test]
 fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() {
-    use polyclave_adapters::{agy_acp_reviewer, claude_reviewer, codex_reviewer, dsh_reviewer_from};
+    use polyclave_adapters::{
+        agy_acp_reviewer, claude_reviewer, codex_reviewer, dsh_reviewer_from,
+    };
     use std::sync::{Arc, Mutex};
 
     polyclave_adapters::set_claude_keychain_disabled(true);
@@ -5460,7 +5462,9 @@ fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() 
         .any(|a| a.contains("workspace-write") || a.contains("sandbox_workspace_write")));
 
     let roles = Arc::new(Mutex::new(Vec::new()));
-    let iso = RoleRecordingIsolation { roles: roles.clone() };
+    let iso = RoleRecordingIsolation {
+        roles: roles.clone(),
+    };
 
     // Codex reviewer with external isolation uses verified_reviewer_command_for + read-only flags.
     let codex_rev = codex_reviewer(&ctx, Some(&iso)).unwrap();
@@ -5481,18 +5485,27 @@ fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() 
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    assert!(claude_strs.windows(2).any(|w| w == ["--permission-mode", "plan"]));
-    assert!(!claude_strs.iter().any(|a| a == "bypassPermissions"));
-    assert!(claude_strs.windows(2).any(|w| w == ["--tools", "Read,Glob,Grep"]));
     assert!(claude_strs
         .windows(2)
-        .any(|w| w == ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash"]));
+        .any(|w| w == ["--permission-mode", "plan"]));
+    assert!(!claude_strs.iter().any(|a| a == "bypassPermissions"));
+    assert!(claude_strs
+        .windows(2)
+        .any(|w| w == ["--tools", "Read,Glob,Grep"]));
+    assert!(claude_strs.windows(2).any(|w| w
+        == [
+            "--disallowedTools",
+            "Edit,Write,MultiEdit,NotebookEdit,Bash"
+        ]));
     assert!(claude_strs.windows(2).any(|w| {
         w[0] == "--allowedTools"
             && w[1].contains("mcp__host__submit_result")
             && !w[1].contains("commit_and_stage")
     }));
-    assert!(!claude_rev.env.iter().any(|(k, _)| k == "POLYCLAVE_DEV_PORTS"));
+    assert!(!claude_rev
+        .env
+        .iter()
+        .any(|(k, _)| k == "POLYCLAVE_DEV_PORTS"));
 
     // Agy reviewer uses PermissionPolicy::Reviewer, no --add-dir, no --resume.
     let agy_rev = agy_acp_reviewer(&ctx, Path::new("polyclaved"), Some(&iso)).unwrap();
@@ -5501,7 +5514,9 @@ fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() 
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    assert!(agy_strs.windows(2).any(|w| w == ["--permission-policy", "reviewer"]));
+    assert!(agy_strs
+        .windows(2)
+        .any(|w| w == ["--permission-policy", "reviewer"]));
     assert!(!agy_strs.iter().any(|a| a == "--add-dir"));
     assert!(!agy_strs.iter().any(|a| a == "--resume"));
 
@@ -5512,10 +5527,15 @@ fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() 
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
-    assert!(dsh_strs.windows(2).any(|w| w == ["--permission-mode", "read-only"]));
+    assert!(dsh_strs
+        .windows(2)
+        .any(|w| w == ["--permission-mode", "read-only"]));
     assert!(!dsh_strs.iter().any(|a| a == "workspace-write"));
     assert!(!dsh_strs.iter().any(|a| a == "--add-dir"));
-    assert!(dsh_rev.env.iter().any(|(k, v)| k == "DSH_PERMISSION_MODE" && v == "read-only"));
+    assert!(dsh_rev
+        .env
+        .iter()
+        .any(|(k, v)| k == "DSH_PERMISSION_MODE" && v == "read-only"));
 
     assert_eq!(
         *roles.lock().unwrap(),
@@ -5549,7 +5569,9 @@ fn reviewer_seatbelt_profiles_deny_worktree_and_git_writes_for_all_vendors() {
     let mirror = root.join("mirror");
     let fake_home = root.join("fake-home");
     let fake_dsh = fake_home.join(".dsh");
-    for d in [&state, &worktree, &git_dir, &staging, &primary, &mirror, &fake_home, &fake_dsh] {
+    for d in [
+        &state, &worktree, &git_dir, &staging, &primary, &mirror, &fake_home, &fake_dsh,
+    ] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(worktree.join("README.md"), b"hello").unwrap();

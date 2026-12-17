@@ -391,7 +391,12 @@ sys.stdout.flush()
     }
     assert_eq!(streamed_text, reply.text);
     assert_eq!(streamed_reasoning, reply.reasoning);
-    assert_eq!(reply.text.matches("[redacted]").count(), 3, "{}", reply.text);
+    assert_eq!(
+        reply.text.matches("[redacted]").count(),
+        3,
+        "{}",
+        reply.text
+    );
     assert_eq!(
         reply.reasoning.matches("[redacted]").count(),
         2,
@@ -410,7 +415,7 @@ sys.stdout.flush()
     let gate_cli = claude_wrapper(
         &root,
         "fake-claude-gate",
-        r#"
+        r###"
 import json, os, sys
 sys.stdin.read()
 tok = os.environ["CLAUDE_CODE_OAUTH_TOKEN"]
@@ -435,7 +440,7 @@ for part in (payload[:pos], payload[pos:]):
     sys.stdout.flush()
 sys.stdout.write(json.dumps({"type": "result", "is_error": False, "subtype": "success"}) + "\n")
 sys.stdout.flush()
-"#,
+"###,
     );
     let executor = HostReviewerExecutor {
         store: hub.store.clone(),
@@ -460,7 +465,10 @@ sys.stdout.flush()
 
     let app = daemon_router(&hub);
     let res = app
-        .oneshot(authed_post(&format!("/api/pr-gates/{run_id}/run"), json!({})))
+        .oneshot(authed_post(
+            &format!("/api/pr-gates/{run_id}/run"),
+            json!({}),
+        ))
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -549,7 +557,11 @@ sys.stdout.flush()
     let stored_council = hub.store.council(&council.id).unwrap();
     assert_eq!(stored_council.proposals.len(), 1, "{stored_council:?}");
     let stored_json = serde_json::to_string(&stored_council).unwrap();
-    assert_eq!(stored_json.matches("[redacted]").count(), 2, "{stored_json}");
+    assert_eq!(
+        stored_json.matches("[redacted]").count(),
+        2,
+        "{stored_json}"
+    );
     assert!(!stored_json.contains(SYNTHETIC_TOKEN));
     assert!(!stored_json.contains(prefix));
 

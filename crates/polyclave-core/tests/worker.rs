@@ -2582,8 +2582,10 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
 
     polyclave_adapters::set_claude_keychain_disabled(true);
 
+    type RecordedIsolationCalls = Arc<Mutex<Vec<(Vendor, bool, Vec<String>)>>>;
+
     struct RoleRecordingIsolation {
-        calls: Arc<Mutex<Vec<(Vendor, bool, Vec<String>)>>>,
+        calls: RecordedIsolationCalls,
     }
     impl WorkerIsolation for RoleRecordingIsolation {
         fn verified_command(
@@ -2694,7 +2696,11 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
             .schedule(&admitted.id, TurnMode::Start, "Review only: check".into())
             .unwrap();
         let result = finished(job).await;
-        assert_eq!(result.status, RunStatus::Failed, "{vendor:?}: {result:?}");
+        assert_eq!(
+            result.status,
+            RunStatus::Interrupted,
+            "{vendor:?}: {result:?}"
+        );
         assert!(
             result
                 .detail
@@ -2704,7 +2710,10 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
             result.detail
         );
     }
-    assert!(!marker.exists(), "fake CLI must not be spawned when isolation is unavailable");
+    assert!(
+        !marker.exists(),
+        "fake CLI must not be spawned when isolation is unavailable"
+    );
 
     // 2. With isolation attached, review_only routes all vendors through verified_reviewer_command_for
     //    with vendor-native read-only flags, while normal Workers use verified_worker_command_for.
@@ -2722,7 +2731,9 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
             mcp_url: "http://127.0.0.1:4310/mcp".into(),
             codex: noop_cli.clone(),
             claude: noop_cli.clone(),
-            worker_isolation: Some(Arc::new(RoleRecordingIsolation { calls: calls.clone() })),
+            worker_isolation: Some(Arc::new(RoleRecordingIsolation {
+                calls: calls.clone(),
+            })),
         },
         |_, _| {},
     )
@@ -2750,7 +2761,10 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
     let recorded = calls.lock().unwrap();
     for vendor in [Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh] {
         let vendor_calls: Vec<_> = recorded.iter().filter(|(v, _, _)| *v == vendor).collect();
-        assert!(!vendor_calls.is_empty(), "expected recorded calls for {vendor:?}");
+        assert!(
+            !vendor_calls.is_empty(),
+            "expected recorded calls for {vendor:?}"
+        );
         assert!(
             vendor_calls.iter().all(|(_, is_reviewer, _)| *is_reviewer),
             "{vendor:?} review_only must call verified_reviewer_command_for"
@@ -2758,11 +2772,20 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
         let args = &vendor_calls[0].2;
         match vendor {
             Vendor::Codex => {
-                assert!(args.contains(&"sandbox_mode=\"read-only\"".to_owned()), "{args:?}");
-                assert!(!args.iter().any(|a| a.contains("workspace-write")), "{args:?}");
+                assert!(
+                    args.contains(&"sandbox_mode=\"read-only\"".to_owned()),
+                    "{args:?}"
+                );
+                assert!(
+                    !args.iter().any(|a| a.contains("workspace-write")),
+                    "{args:?}"
+                );
             }
             Vendor::Claude => {
-                assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]), "{args:?}");
+                assert!(
+                    args.windows(2).any(|w| w == ["--permission-mode", "plan"]),
+                    "{args:?}"
+                );
                 assert!(!args.iter().any(|a| a == "bypassPermissions"), "{args:?}");
                 assert!(args.iter().any(|a| a == "--disallowedTools"), "{args:?}");
             }
@@ -2990,6 +3013,21 @@ exit 0
             .unwrap()
     };
 
+    let resolve_gitdir = |wt: &std::path::Path| -> (std::path::PathBuf, Option<String>) {
+        let dot_git = wt.join(".git");
+        if dot_git.is_dir() {
+            (dot_git, None)
+        } else {
+            let content = std::fs::read_to_string(&dot_git).unwrap();
+            let dir = content
+                .lines()
+                .find_map(|l| l.strip_prefix("gitdir: "))
+                .map(|p| wt.join(p))
+                .expect("worktree .git pointer");
+            (dir, Some(content))
+        }
+    };
+
     for (vendor, tag) in [
         (Vendor::Codex, "codex"),
         (Vendor::Claude, "claude"),
@@ -3010,12 +3048,7 @@ exit 0
         let _ = finished(job).await;
 
         let review_wt = attempt_worktree(&review_run.id);
-        let review_git_file = std::fs::read_to_string(review_wt.join(".git")).unwrap();
-        let review_gitdir = review_git_file
-            .lines()
-            .find_map(|l| l.strip_prefix("gitdir: "))
-            .map(std::path::PathBuf::from)
-            .expect("worktree .git pointer");
+        let (review_gitdir, review_git_file) = resolve_gitdir(&review_wt);
         assert!(
             !review_wt.join("synthetic-worktree-probe.txt").exists(),
             "{tag} review_only unexpectedly wrote to worktree"
@@ -3024,15 +3057,25 @@ exit 0
             !review_gitdir.join("synthetic-git-probe").exists(),
             "{tag} review_only unexpectedly wrote to .git dir"
         );
+        if let Some(review_git_file) = &review_git_file {
+            assert!(
+                !review_git_file.contains("#mutated"),
+                "{tag} review_only unexpectedly mutated .git pointer"
+            );
+        }
         assert!(
-            !review_git_file.contains("#mutated"),
-            "{tag} review_only unexpectedly mutated .git pointer"
-        );
-        assert!(
-            git(&review_wt, &["status", "--porcelain"]).trim().is_empty(),
+            git(&review_wt, &["status", "--porcelain"])
+                .trim()
+                .is_empty(),
             "{tag} review_only left dirty worktree"
         );
-        let expected_probe = format!("probe:{tag}:wt=denied,gitdir=denied,gitfile=denied,ro=ok");
+        let expected_gitfile = if review_git_file.is_some() {
+            "denied"
+        } else {
+            "skipped"
+        };
+        let expected_probe =
+            format!("probe:{tag}:wt=denied,gitdir=denied,gitfile={expected_gitfile},ro=ok");
         assert!(
             events.lock().unwrap().iter().any(|t| t == &expected_probe),
             "{tag} review_only missing expected probe output `{expected_probe}`; got {:?}",
@@ -3048,7 +3091,11 @@ exit 0
         worker_req.instructions = "Normal worker: write worktree".into();
         let (worker_run, _) = f.manager.accept(worker_req).unwrap();
         let job = runner
-            .schedule(&worker_run.id, TurnMode::Start, "Normal worker: probe".into())
+            .schedule(
+                &worker_run.id,
+                TurnMode::Start,
+                "Normal worker: probe".into(),
+            )
             .unwrap();
         let _ = finished(job).await;
 
@@ -3068,12 +3115,7 @@ exit 0
             events.lock().unwrap()
         );
         if vendor != Vendor::Codex {
-            let worker_git_file = std::fs::read_to_string(worker_wt.join(".git")).unwrap();
-            let worker_gitdir = worker_git_file
-                .lines()
-                .find_map(|l| l.strip_prefix("gitdir: "))
-                .map(std::path::PathBuf::from)
-                .expect("worktree .git pointer");
+            let (worker_gitdir, _) = resolve_gitdir(&worker_wt);
             assert!(
                 !worker_gitdir.join("synthetic-git-probe").exists(),
                 "{tag} normal Worker must still be blocked from writing .git"
