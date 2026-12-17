@@ -13,3 +13,24 @@ agy login: r2cf988b9 was refused because agy, during re99c9557, refreshed `antig
 ### Merge review verdict — a-ticket-close (merge reviewer, 2026-12-17): MERGED, with a Windows exception approved by the user
 
 main fast-forwarded to e06a13d. CI at e06a13d (check run 50050644234): macOS success on attempt 3. Attempts 1 and 2 failed in the unrelated `sidebar-cleanup.mjs:61` browser assertion, which this branch does not touch. Privacy-scan success. Windows failed in all three attempts only in `cancellation_waits_for_the_helpers_exit_before_confirming_stop` (polyclave-os). main 22d876d fails the same way (check run 50045026873), so a green Windows run is impossible until that test is fixed. The user approved merging once macOS passed. Coverage gap: on Windows, cargo stops at the first failing test binary, so polyclave-store and polyclaved tests, including this branch's new ones, did not run there. The Windows flake job (next) must show them green on Windows. No UI change, so no browser check.
+
+## windows-flake — cancellation waits for the Windows helper tree exit
+
+Commits (result branch polyclave/r911a0458 @ a9b2e0f, based on main 5ef30fc):
+28a8fe6 docs: add work list for windows-flake
+a9b2e0f fix(os): wait for Windows helper exit before confirming stop (Run r911a0458, dsh / deepseek-official/deepseek-flash, reasoning_effort max)
+
+Changes:
+- Root cause (product bug): Windows Process::cancel called TerminateJobObject before capturing the job member snapshot, and wait/drain relied on JobObjectBasicAccountingInformation ActiveProcesses and a post-termination PID snapshot. TerminateJobObject is asynchronous; Windows can report ActiveProcesses == 0 and an empty PID list while the helper process handles are still unsignaled, so host.wait() confirmed stop while process_identity(leaf_pid) still returned the same (pid, started_at).
+- Fix in crates/polyclave-os/src/windows.rs: retain real job member process handles (SYNCHRONIZE | QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE) in Process and ManagedChild; terminate through the retained handles and wait on those real handles within the existing deadline (no sleep), rescan for descendants created while parents exit, and use TerminateJobObject only as a fail-closed safety net plus active-process accounting. Process::cancel snapshots members before terminating; Process::wait/kill_and_wait and ManagedChild::try_kill_and_wait drain the retained handles; CommandTree::drain shares the helper.
+- cancellation_waits_for_the_helpers_exit_before_confirming_stop is unchanged (no sleep, no assertion weakened). Existing Windows tests changed only by adding retained: HashMap::new(), named in the commit body. New unit test drain_waits_for_retained_member_handles_when_job_accounting_is_empty.
+
+Tests (review sandbox, macOS): cargo fmt --check passed; cargo clippy --locked --offline --workspace --all-targets -- -D warnings passed; cargo test -p polyclave-os --test supervision 11 passed/0 failed; scripts/privacy-scan.sh 5ef30fc clean; cargo test -p polyclave-os 31 passed/2 failed (private_fs tests blocked by macOS sandbox Operation not permitted, unrelated to windows.rs); workspace test stopped on the same sandbox-blocked managed_login test. Windows-only compilation/unit tests and whole Windows workspace suite (including polyclave-store and polyclaved) were not runnable here. Acceptance still requires whole Windows suite green and cancellation_waits_for_the_helpers_exit_before_confirming_stop green on at least 3 consecutive Windows CI reruns at the branch head.
+
+Review: r6fcf69d7 (agy / gemini-4-hydrogen-medium / medium, review_only, valid_review true) over 5ef30fc..a9b2e0f: APPROVE, no blockers. No test weakening; only crates/polyclave-os/src/windows.rs and the work list changed.
+
+Not done: whole Windows workspace suite, 3 consecutive Windows CI reruns, unsandboxed macOS workspace tests; CI verification belongs to the merge reviewer.
+
+### Merge review verdict — windows-flake (merge reviewer, 2026-12-17): MERGED
+
+main fast-forwarded to a9b2e0f. CI at a9b2e0f (check run 50066928935) passed on three consecutive attempts, macOS and Windows each time: the cancellation test and the whole Windows workspace suite, including polyclave-store and polyclaved, which a-ticket-close had not yet run on Windows. Privacy-scan success. Host: `cargo clippy -p polyclave-os --all-targets --target x86_64-pc-windows-msvc -D warnings` clean; on macOS fmt, clippy -D warnings and workspace tests (61 suites) clean. On the same day lead/ci-cache, based on main without this fix, passed Windows once and lead/readme-credit failed it, which confirms the old failure was intermittent. The first agy Run after the manual relink (review r6fcf69d7) started normally.

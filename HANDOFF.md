@@ -11,7 +11,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | 8.2 Hub chat, agy ACP, 8.3 project delete, 8.4 CLI edition | 2026-12-08 – 12-09 | [hub-chat-agy-acp-cli-2026-12-08_12-09.md](docs/handoff/hub-chat-agy-acp-cli-2026-12-08_12-09.md) |
 | M00: pre-Batch-9 docs and MiniMax onboarding (mmx, mcode ACP/Worker/Hub/perm) | 2026-12-14 – 12-16 | [m00-docs-minimax-2026-12-14_12-16.md](docs/handoff/m00-docs-minimax-2026-12-14_12-16.md) |
 | A-class batch 1–6 integration, agy login fixes, Windows CI and tests, dsh effort | 2026-12-16 – 12-17 | [integration-a-class-2026-12-16_12-17.md](docs/handoff/integration-a-class-2026-12-16_12-17.md) |
-| A-class follow-up groups (astra review) | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
+| A-class follow-up groups (astra review), Windows cancellation flake | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
 
 ### Sections by file
 
@@ -85,34 +85,28 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - a-delivery-close — atomic settlement, ticket close and delivered state (with its verdict)
 - a-gate-remote-state — remote intent, armed-gate CI recheck and stale reviews (with its verdict)
 - a-ticket-close — settle hand-merged lead branches by verified ancestry (with its verdict and the Windows exception)
+- windows-flake — cancellation waits for the Windows helper tree exit (with its verdict)
 
 ## Current state (2026-12-17)
 
-- **Active:** none. windows-flake merged (below); Windows CI is green again. a-ticket-close is archived; its tickets were settled and closed, and t6278dbc1 and t88a6922b were cancelled (user).
-- **Next (user, 2026-12-17):** merge lead/ci-cache (Rust and npm caches in check.yml) and lead/readme-credit (drop the "co-developed by" vendor line from both READMEs), both rebased on this main. Then the agy token-refresh job (a refresh inside a Run replaced the managed-login symlink, causing LoginNeedsRelink; it was relinked by hand on 2026-12-17). Then the remaining A-class follow-up groups, each only after the user picks it, and Workers running host checks while coding.
+- **Active:** none. ci-cache-2 merged (below): check.yml now caches compiled Rust dependencies and npm downloads, and both READMEs drop the "co-developed by" vendor line. windows-flake is archived; Windows CI stays green.
+- **Next (user, 2026-12-17):** the agy token-refresh job (a refresh inside a Run replaced the managed-login symlink, causing LoginNeedsRelink; it was relinked by hand on 2026-12-17). Then the remaining A-class follow-up groups, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-17, from the Windows flake job):** Worker `dsh` / `deepseek-official/deepseek-flash` / max; review `agy` / `gemini-4-hydrogen-medium`, `review_only`. Earlier today: Worker agy hydrogen-medium with review mcode `MiniMax-M4` high. mcode/MiniMax stays supported.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
 - **Open follow-ups:** mcode model "default" is M3.1-Flash, not M4; mmx 300 s non-stream limit; check whether an agy Hub needs the same unified-login entries; mcode depends on Homebrew Node; hub supervisor test slow failure (305 s); PR Gate list browser assertion; macOS browser flakes (offline-browser.mjs:167, sidebar-cleanup.mjs:61); Seatbelt audit of the codex/claude/dsh one-shots; a-gate-remote-state review nits (no auto re-arm after a late required check, `ci::check` twice per poll, seat compare ignores reasoning_effort, no direct store test for `pr_gate_with_remote_intent`, duplicated `latest_checks_per_name`).
 
 ## Recent jobs
 
-## windows-flake — cancellation waits for the Windows helper tree exit
+## ci-cache-2 — Rust and npm caches in CI, README vendor line removed
 
-Commits (result branch polyclave/r911a0458 @ a9b2e0f, based on main 5ef30fc):
-28a8fe6 docs: add work list for windows-flake
-a9b2e0f fix(os): wait for Windows helper exit before confirming stop (Run r911a0458, dsh / deepseek-official/deepseek-flash, reasoning_effort max)
+Branch lead/ci-cache-2 @ a587762, based on main a26c76c (it carries lead/ci-cache and lead/readme-credit rebased on the windows-flake main; lead/readme-credit itself no longer exists on the remote). No Worker Run; both commits co-authored by Claude.
+Commits:
+964c83e ci: cache compiled Rust dependencies and npm downloads
+a587762 docs(readme): drop the "co-developed by" vendor line
 
-Changes:
-- Root cause (product bug): Windows Process::cancel called TerminateJobObject before capturing the job member snapshot, and wait/drain relied on JobObjectBasicAccountingInformation ActiveProcesses and a post-termination PID snapshot. TerminateJobObject is asynchronous; Windows can report ActiveProcesses == 0 and an empty PID list while the helper process handles are still unsignaled, so host.wait() confirmed stop while process_identity(leaf_pid) still returned the same (pid, started_at).
-- Fix in crates/polyclave-os/src/windows.rs: retain real job member process handles (SYNCHRONIZE | QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE) in Process and ManagedChild; terminate through the retained handles and wait on those real handles within the existing deadline (no sleep), rescan for descendants created while parents exit, and use TerminateJobObject only as a fail-closed safety net plus active-process accounting. Process::cancel snapshots members before terminating; Process::wait/kill_and_wait and ManagedChild::try_kill_and_wait drain the retained handles; CommandTree::drain shares the helper.
-- cancellation_waits_for_the_helpers_exit_before_confirming_stop is unchanged (no sleep, no assertion weakened). Existing Windows tests changed only by adding retained: HashMap::new(), named in the commit body. New unit test drain_waits_for_retained_member_handles_when_job_accounting_is_empty.
+Changes: check.yml adds Swatinem/rust-cache pinned to d1527c8f67ef9af357290475d4af4b0fab8f12e0 after the toolchain step, with `save-if` true only on refs/heads/main, and setup-node's npm cache keyed on apps/polyclave-app/ui/package-lock.json. README.md and README.en.md drop the "co-developed by" line (user, 2026-12-17); per-commit AI co-author trailers are unchanged.
 
-Tests (review sandbox, macOS): cargo fmt --check passed; cargo clippy --locked --offline --workspace --all-targets -- -D warnings passed; cargo test -p polyclave-os --test supervision 11 passed/0 failed; scripts/privacy-scan.sh 5ef30fc clean; cargo test -p polyclave-os 31 passed/2 failed (private_fs tests blocked by macOS sandbox Operation not permitted, unrelated to windows.rs); workspace test stopped on the same sandbox-blocked managed_login test. Windows-only compilation/unit tests and whole Windows workspace suite (including polyclave-store and polyclaved) were not runnable here. Acceptance still requires whole Windows suite green and cancellation_waits_for_the_helpers_exit_before_confirming_stop green on at least 3 consecutive Windows CI reruns at the branch head.
+### Merge review verdict — ci-cache-2 (merge reviewer, 2026-12-17): MERGED
 
-Review: r6fcf69d7 (agy / gemini-4-hydrogen-medium / medium, review_only, valid_review true) over 5ef30fc..a9b2e0f: APPROVE, no blockers. No test weakening; only crates/polyclave-os/src/windows.rs and the work list changed.
-
-Not done: whole Windows workspace suite, 3 consecutive Windows CI reruns, unsandboxed macOS workspace tests; CI verification belongs to the merge reviewer.
-
-### Merge review verdict — windows-flake (merge reviewer, 2026-12-17): MERGED
-
-main fast-forwarded to a9b2e0f. CI at a9b2e0f (check run 50066928935) passed on three consecutive attempts, macOS and Windows each time: the cancellation test and the whole Windows workspace suite, including polyclave-store and polyclaved, which a-ticket-close had not yet run on Windows. Privacy-scan success. Host: `cargo clippy -p polyclave-os --all-targets --target x86_64-pc-windows-msvc -D warnings` clean; on macOS fmt, clippy -D warnings and workspace tests (61 suites) clean. On the same day lead/ci-cache, based on main without this fix, passed Windows once and lead/readme-credit failed it, which confirms the old failure was intermittent. The first agy Run after the manual relink (review r6fcf69d7) started normally.
+main fast-forwarded to a587762. CI at a587762 on lead/ci-cache-2: check run 50098647705 passed on macOS (23m29s) and Windows (12m04s); privacy-scan run 50098647619 passed. Host privacy scan a26c76c..a587762 clean. The pin was checked against GitHub: annotated tag v2.9.3 of Swatinem/rust-cache points to d1527c8f67ef9af357290475d4af4b0fab8f12e0. The branch logs show `save-if: false` and "No cache found" on both runners, as intended for a lead branch before main has saved anything. No Rust or UI source changed, so host cargo checks were not rerun.
+Follow-up: the job timeout is still 25 minutes, and the cold macOS run took 23m29s. The first main run after this merge is cold and also saves the cache, so it may hit the timeout; a timed-out job saves nothing. Check that run; if it times out, raise `timeout-minutes` (for example to 40) in a small job.
