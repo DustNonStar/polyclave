@@ -4234,6 +4234,49 @@ fn close_ticket_refuses_designated_merger_anomaly() {
 }
 
 #[test]
+fn lead_merge_settlement_keeps_a_run_waiting_for_retry_blocking_close() {
+    let (_dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "UPDATE runs SET status='done', result_sha='sha1', result_source='agent' WHERE id='run';
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w2','w2','worker','repo','profile','test','now');
+                 INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                     mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,created_at,updated_at)
+                     VALUES('r_retry','ticket','hub','w2','req2','repo','codex','task2','mirror','main','base',NULL,'interrupted',NULL,'allow_retry','now','now');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, _, candidates) = store.lead_merge_candidates("ticket").unwrap();
+    assert_eq!(candidates.len(), 1);
+    store
+        .record_lead_merge_settlement(
+            "ticket",
+            "0123456789abcdef0123456789abcdef01234567",
+            "merge-reviewer",
+            &candidates,
+        )
+        .unwrap();
+
+    // allow_retry leaves the Run interrupted and waiting for its retry: still open.
+    assert_completion_blocked(&store);
+
+    // A terminal failure decision no longer holds the ticket open.
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runs SET status='failed',resolution='fail' WHERE id='r_retry'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.close_ticket("ticket", "done").unwrap().status, "done");
+}
+
+#[test]
 fn lead_merge_settlement_settles_close_and_keeps_anomaly_and_unresolved_blocked() {
     let (_dir, store) = fixture();
     store

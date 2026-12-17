@@ -1596,7 +1596,11 @@ impl Hub {
                 &["rev-parse", "--verify", "--end-of-options", &result_ref],
             )
             .map_err(polyclave_store::Error::Refused)?;
-            if !run_commit.status.success() {
+            if !run_commit.status.success()
+                || !String::from_utf8_lossy(&run_commit.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case(&run.result_sha)
+            {
                 return Err(polyclave_store::Error::Refused(format!(
                     "run {} result_sha {} is not a commit in `{repo_cwd}`",
                     run.run_id, run.result_sha

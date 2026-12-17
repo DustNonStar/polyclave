@@ -1046,7 +1046,7 @@ impl Store {
                   AND prev.id != s.run_id
             )
             SELECT EXISTS(SELECT 1 FROM runs r WHERE r.ticket_id=?1 AND (
-                (r.status!='done' AND r.resolution IS NULL)
+                (r.status!='done' AND (r.resolution IS NULL OR r.resolution NOT IN ('fail','confirm_failed')))
                 OR (
                     r.status='done' AND (
                         (r.review_only=1 AND (r.result_source='user' OR r.resolution='accept'))
