@@ -34,3 +34,17 @@ Not done: whole Windows workspace suite, 3 consecutive Windows CI reruns, unsand
 ### Merge review verdict — windows-flake (merge reviewer, 2026-12-17): MERGED
 
 main fast-forwarded to a9b2e0f. CI at a9b2e0f (check run 50066928935) passed on three consecutive attempts, macOS and Windows each time: the cancellation test and the whole Windows workspace suite, including polyclave-store and polyclaved, which a-ticket-close had not yet run on Windows. Privacy-scan success. Host: `cargo clippy -p polyclave-os --all-targets --target x86_64-pc-windows-msvc -D warnings` clean; on macOS fmt, clippy -D warnings and workspace tests (61 suites) clean. On the same day lead/ci-cache, based on main without this fix, passed Windows once and lead/readme-credit failed it, which confirms the old failure was intermittent. The first agy Run after the manual relink (review r6fcf69d7) started normally.
+
+## ci-cache-2 — Rust and npm caches in CI, README vendor line removed
+
+Branch lead/ci-cache-2 @ a587762, based on main a26c76c (it carries lead/ci-cache and lead/readme-credit rebased on the windows-flake main; lead/readme-credit itself no longer exists on the remote). No Worker Run; both commits co-authored by Claude.
+Commits:
+964c83e ci: cache compiled Rust dependencies and npm downloads
+a587762 docs(readme): drop the "co-developed by" vendor line
+
+Changes: check.yml adds Swatinem/rust-cache pinned to d1527c8f67ef9af357290475d4af4b0fab8f12e0 after the toolchain step, with `save-if` true only on refs/heads/main, and setup-node's npm cache keyed on apps/polyclave-app/ui/package-lock.json. README.md and README.en.md drop the "co-developed by" line (user, 2026-12-17); per-commit AI co-author trailers are unchanged.
+
+### Merge review verdict — ci-cache-2 (merge reviewer, 2026-12-17): MERGED
+
+main fast-forwarded to a587762. CI at a587762 on lead/ci-cache-2: check run 50098647705 passed on macOS (23m29s) and Windows (12m04s); privacy-scan run 50098647619 passed. Host privacy scan a26c76c..a587762 clean. The pin was checked against GitHub: annotated tag v2.9.3 of Swatinem/rust-cache points to d1527c8f67ef9af357290475d4af4b0fab8f12e0. The branch logs show `save-if: false` and "No cache found" on both runners, as intended for a lead branch before main has saved anything. No Rust or UI source changed, so host cargo checks were not rerun.
+Follow-up: the job timeout is still 25 minutes, and the cold macOS run took 23m29s. The first main run after this merge is cold and also saves the cache, so it may hit the timeout; a timed-out job saves nothing. Check that run; if it times out, raise `timeout-minutes` (for example to 40) in a small job.

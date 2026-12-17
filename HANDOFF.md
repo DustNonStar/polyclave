@@ -11,7 +11,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | 8.2 Hub chat, agy ACP, 8.3 project delete, 8.4 CLI edition | 2026-12-08 – 12-09 | [hub-chat-agy-acp-cli-2026-12-08_12-09.md](docs/handoff/hub-chat-agy-acp-cli-2026-12-08_12-09.md) |
 | M00: pre-Batch-9 docs and MiniMax onboarding (mmx, mcode ACP/Worker/Hub/perm) | 2026-12-14 – 12-16 | [m00-docs-minimax-2026-12-14_12-16.md](docs/handoff/m00-docs-minimax-2026-12-14_12-16.md) |
 | A-class batch 1–6 integration, agy login fixes, Windows CI and tests, dsh effort | 2026-12-16 – 12-17 | [integration-a-class-2026-12-16_12-17.md](docs/handoff/integration-a-class-2026-12-16_12-17.md) |
-| A-class follow-up groups (astra review), Windows cancellation flake | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
+| A-class follow-up groups (astra review), Windows cancellation flake, CI caches | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
 
 ### Sections by file
 
@@ -86,27 +86,35 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - a-gate-remote-state — remote intent, armed-gate CI recheck and stale reviews (with its verdict)
 - a-ticket-close — settle hand-merged lead branches by verified ancestry (with its verdict and the Windows exception)
 - windows-flake — cancellation waits for the Windows helper tree exit (with its verdict)
+- ci-cache-2 — Rust and npm caches in CI, README vendor line removed (with its verdict)
 
 ## Current state (2026-12-17)
 
-- **Active:** none. ci-cache-2 merged (below): check.yml now caches compiled Rust dependencies and npm downloads, and both READMEs drop the "co-developed by" vendor line. windows-flake is archived; Windows CI stays green.
-- **Next (user, 2026-12-17):** the agy token-refresh job (a refresh inside a Run replaced the managed-login symlink, causing LoginNeedsRelink; it was relinked by hand on 2026-12-17). Then the remaining A-class follow-up groups, each only after the user picks it, and Workers running host checks while coding.
+- **Active:** none. agy-token-refresh merged (below): a vendor token refresh inside an agy home is discarded and relinked, never written back to the user's login. ci-cache-2 is archived; the first cached main run (50107753955) passed on both OS within the 25-minute limit.
+- **Next (user, 2026-12-17):** the remaining A-class follow-up groups (astra review groups 3, 4 and 5 and the loose gaps), each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-17, from the Windows flake job):** Worker `dsh` / `deepseek-official/deepseek-flash` / max; review `agy` / `gemini-4-hydrogen-medium`, `review_only`. Earlier today: Worker agy hydrogen-medium with review mcode `MiniMax-M4` high. mcode/MiniMax stays supported.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
-- **Open follow-ups:** mcode model "default" is M3.1-Flash, not M4; mmx 300 s non-stream limit; check whether an agy Hub needs the same unified-login entries; mcode depends on Homebrew Node; hub supervisor test slow failure (305 s); PR Gate list browser assertion; macOS browser flakes (offline-browser.mjs:167, sidebar-cleanup.mjs:61); Seatbelt audit of the codex/claude/dsh one-shots; a-gate-remote-state review nits (no auto re-arm after a late required check, `ci::check` twice per poll, seat compare ignores reasoning_effort, no direct store test for `pr_gate_with_remote_intent`, duplicated `latest_checks_per_name`).
+- **Open follow-ups:** agy-token-refresh review nits (Windows discard checks the parent ACL, not the file's; `File::open` without `FILE_FLAG_OPEN_REPARSE_POINT`; quarantined-file delete error is an io error); dsh Hub test flake (`dsh_supervised_cli_hub_runs_read_only_with_mcp_overlay_and_real_jsonl`, bins/polyclaved/tests/dsh_hub.rs:174, a streamed Text event missing once on macOS CI); mcode model "default" is M3.1-Flash, not M4; mmx 300 s non-stream limit; mcode depends on Homebrew Node; hub supervisor test slow failure (305 s); PR Gate list browser assertion; macOS browser flakes (offline-browser.mjs:167, sidebar-cleanup.mjs:61); Seatbelt audit of the codex/claude/dsh one-shots; a-gate-remote-state review nits (no auto re-arm after a late required check, `ci::check` twice per poll, seat compare ignores reasoning_effort, no direct store test for `pr_gate_with_remote_intent`, duplicated `latest_checks_per_name`).
 
 ## Recent jobs
 
-## ci-cache-2 — Rust and npm caches in CI, README vendor line removed
+## agy-token-refresh — discard a refreshed agy login and relink it
 
-Branch lead/ci-cache-2 @ a587762, based on main a26c76c (it carries lead/ci-cache and lead/readme-credit rebased on the windows-flake main; lead/readme-credit itself no longer exists on the remote). No Worker Run; both commits co-authored by Claude.
+Ticket td568e210 (6 Runs: first design r74d6fba0 + fix rdcb0b6d1 with two reviews, rejected; redesign Worker r8921aa49 `dsh` / `deepseek-official/deepseek-flash` / max, review r0f5f8623 `agy` / `gemini-4-hydrogen-medium` / `review_only`). Branch lead/agy-token-refresh @ c9390c9, based on main 95dca56.
 Commits:
-964c83e ci: cache compiled Rust dependencies and npm downloads
-a587762 docs(readme): drop the "co-developed by" vendor line
+2473326 docs(plan): add the agy token-refresh work list
+3d010ca fix(adapters): discard a refreshed agy login and relink it
+9bb6c86 fix(adapters): compile the agy refresh discard on Windows and fix its test (merge reviewer)
+c9390c9 test(adapters): gate the Unix-only agy refresh helpers on Windows (merge reviewer)
 
-Changes: check.yml adds Swatinem/rust-cache pinned to d1527c8f67ef9af357290475d4af4b0fab8f12e0 after the toolchain step, with `save-if` true only on refs/heads/main, and setup-node's npm cache keyed on apps/polyclave-app/ui/package-lock.json. README.md and README.en.md drop the "co-developed by" line (user, 2026-12-17); per-commit AI co-author trailers are unchanged.
+Problem: agy refreshes `antigravity-cli/antigravity-oauth-token-unified` by writing a new file and renaming it over the managed link in `isolated-homes/agy` (and `hub-homes/agy`). The next Run saw a regular file and was refused with LoginNeedsRelink (re99c9557 then r2cf988b9, 2026-12-17).
 
-### Merge review verdict — ci-cache-2 (merge reviewer, 2026-12-17): MERGED
+User decision (2026-12-17): never write a Run home's credential back to the user's login. The first design (receipt + nonce, then writeback into `~/.gemini`) was rejected at merge review: any command a Worker runs can write that path and the bridge would receipt it, so a prompt-injected Worker could replace or corrupt the user's own agy login. The user chose discard and relink, as in the manual fix that worked earlier that day.
 
-main fast-forwarded to a587762. CI at a587762 on lead/ci-cache-2: check run 50098647705 passed on macOS (23m29s) and Windows (12m04s); privacy-scan run 50098647619 passed. Host privacy scan a26c76c..a587762 clean. The pin was checked against GitHub: annotated tag v2.9.3 of Swatinem/rust-cache points to d1527c8f67ef9af357290475d4af4b0fab8f12e0. The branch logs show `save-if: false` and "No cache found" on both runners, as intended for a lead branch before main has saved anything. No Rust or UI source changed, so host cargo checks were not rerun.
-Follow-up: the job timeout is still 25 minutes, and the cold macOS run took 23m29s. The first main run after this merge is cold and also saves the cache, so it may hit the timeout; a timed-out job saves nothing. Check that run; if it times out, raise `timeout-minutes` (for example to 40) in a small job.
+Change (`crates/polyclave-adapters/src/managed_login.rs`): link modes are unchanged (symlink on Unix, copy on Windows). Only for `antigravity-unified-session` and `antigravity-cli/antigravity-oauth-token-unified`: when a ledger record exists and the destination no longer matches it, the destination is discarded if and only if its parent has the recorded identity and it is a regular, single-link file owned by the user (not a symlink, reparse point or directory). It is moved into the host-only registry without being read, checked again, deleted, and the entry is linked or copied afresh and recorded; a failed check restores it and refuses. Every other case still returns LoginNeedsRelink, and the user's source login is never written. Windows takes the link count and file key from an open handle through the new `polyclave_os::private_fs::link_count`, because std's `windows_by_handle` accessors are unstable.
+
+Tests: `crates/polyclave-adapters/tests/managed_login.rs` adds a real-path test (a fake agy, a `/bin/sh` wrapper that execs `agy-upstream`, run through `spawn_supervised`, renames the token during the Run; the next provision relinks and the source bytes and identity are unchanged, for both homes), an outside replacement that is also discarded and never copied to the source, and refusals for a swapped symlink, a hard link, a swapped parent, a non-refreshing entry turned into a regular file and, where chown works, a file owned by another user; a unit test covers the ownership gate. The two positive tests fail on main 95dca56 (LoginNeedsRelink); the refusal tests pass on both. No existing test changed.
+
+### Merge review verdict — agy-token-refresh (merge reviewer, 2026-12-17): MERGED
+
+main fast-forwarded to c9390c9. Host at c9390c9: `cargo fmt --check` and `cargo clippy --workspace --all-targets -D warnings` clean, `cargo test --locked --workspace` 1183 passed, 0 failed. CI at c9390c9: check run 50174090217 passed on macOS and Windows; privacy-scan passed. The earlier CI at 9bb6c86 failed Windows clippy on two Unix-only test helpers (fixed in c9390c9) and macOS on the unrelated dsh Hub test flake listed in the follow-ups. Review: the design meets the user's rule (no writeback, replaced file never read, source untouched); the merge reviewer added the Windows build fix 9bb6c86, which the Worker's review could not catch because no Windows build ran. Host privacy scan 95dca56..c9390c9 clean. Real check (user approved, 2026-12-17): the daemon was rebuilt at c9390c9 and restarted with a clean environment (pid 84371). A simulated vendor refresh renamed a dummy regular file (not a token) over `isolated-homes/agy/antigravity-cli/antigravity-oauth-token-unified`; the next real agy Run r5d34f7a3 (ticket ta59606f2, `gemini-4-hydrogen-medium`, `review_only`) started without LoginNeedsRelink and finished `done`, the entry is again the managed symlink to the user's login, the user's login file is unchanged (same size and mtime), and no leftover file stayed in the registry. Its review of 95dca56..c9390c9 was APPROVE WITH NITS: on Windows the replaced file's own ACL is not checked (the private parent is) and `File::open` does not pass `FILE_FLAG_OPEN_REPARSE_POINT` (mitigated by the pre- and post-move checks); a failed delete of the quarantined file returns an io error, not LoginNeedsRelink. Both are follow-ups, not blockers.
