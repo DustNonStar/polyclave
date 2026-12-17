@@ -10167,7 +10167,8 @@ async fn local_job_merge_recovery_freezes_original_approver_and_candidate() {
         Err(polyclave_store::Error::ConflictError)
     ));
 
-    let mirror_root = fix._dir.path().join("mirrors");
+    let mirror_root = fix._dir.path().join("mirror-manager");
+    std::fs::create_dir_all(&mirror_root).unwrap();
     let mgr = Arc::new(polyclave_core::mirror::MirrorManager::new(&mirror_root).unwrap());
     let before_reflog = git(&work, &["reflog", "show", "main"]);
     let reconciled = crate::settlement::reconcile_local(&fix.store, mgr.clone(), &gate)
