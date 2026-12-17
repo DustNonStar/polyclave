@@ -1872,7 +1872,7 @@ fn dsh_rejects_unsupported_deepseek_efforts_without_writing_an_overlay() {
 fn dsh_profile_overlay_preserves_user_model_config_and_unrelated_mcp_rows() {
     let f = DshFixture::new();
     let user_dsh = f._dir.path().join("user-dsh");
-    let headless = user_dsh.join("profiles/headless");
+    let headless = user_dsh.join("profiles").join("headless");
     std::fs::create_dir_all(&headless).unwrap();
     let user_patch = headless.join("cordis.patch.yml");
     let original = "\
@@ -4978,7 +4978,7 @@ fi
 fn mcode_active_dir_follows_install_json_and_ignores_foreign_prefixes() {
     use polyclave_adapters::mcode_active_dir;
 
-    let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
 
@@ -4988,10 +4988,11 @@ fn mcode_active_dir_follows_install_json_and_ignores_foreign_prefixes() {
     std::fs::copy(&fixture, inst.join("bin/mcode")).unwrap();
     std::fs::write(
         inst.join("install.json"),
-        format!(
-            r#"{{"updateOwner":"npm-prefix","prefix":"{}"}}"#,
-            inst.display()
-        ),
+        serde_json::json!({
+            "updateOwner": "npm-prefix",
+            "prefix": inst.to_string_lossy().into_owned(),
+        })
+        .to_string(),
     )
     .unwrap();
     assert_eq!(
@@ -5007,10 +5008,11 @@ fn mcode_active_dir_follows_install_json_and_ignores_foreign_prefixes() {
     std::fs::copy(&fixture, foreign.join("bin/mcode")).unwrap();
     std::fs::write(
         foreign.join("install.json"),
-        format!(
-            r#"{{"updateOwner":"npm-prefix","prefix":"{}"}}"#,
-            root.join("elsewhere").display()
-        ),
+        serde_json::json!({
+            "updateOwner": "npm-prefix",
+            "prefix": root.join("elsewhere").to_string_lossy().into_owned(),
+        })
+        .to_string(),
     )
     .unwrap();
     assert_eq!(mcode_active_dir(&foreign.join("bin/mcode")), None);
