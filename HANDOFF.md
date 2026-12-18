@@ -11,7 +11,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | 8.2 Hub chat, agy ACP, 8.3 project delete, 8.4 CLI edition | 2026-12-08 – 12-09 | [hub-chat-agy-acp-cli-2026-12-08_12-09.md](docs/handoff/hub-chat-agy-acp-cli-2026-12-08_12-09.md) |
 | M00: pre-Batch-9 docs and MiniMax onboarding (mmx, mcode ACP/Worker/Hub/perm) | 2026-12-14 – 12-16 | [m00-docs-minimax-2026-12-14_12-16.md](docs/handoff/m00-docs-minimax-2026-12-14_12-16.md) |
 | A-class batch 1–6 integration, agy login fixes, Windows CI and tests, dsh effort | 2026-12-16 – 12-17 | [integration-a-class-2026-12-16_12-17.md](docs/handoff/integration-a-class-2026-12-16_12-17.md) |
-| A-class follow-up groups (astra review), Windows cancellation flake, CI caches, agy token refresh, read-only reviewers, ACP reviewer refusals, review correction prompt, reviewer shell and its follow-ups, rebased settlement, reviewer MCP isolation, mcode reviewer tools | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
+| A-class follow-up groups (astra review), Windows cancellation flake, CI caches, agy token refresh, read-only reviewers, ACP reviewer refusals, review correction prompt, reviewer shell and its follow-ups, rebased settlement, reviewer MCP isolation, mcode reviewer tools, dsh MCP filter for every role | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
 
 ### Sections by file
 
@@ -96,10 +96,11 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - settle-rebased — settle a hand-merged ticket whose Run commits were rebased (with its verdict and the td1783ff4 settlement)
 - reviewer-mcp — review_only Runs see only Polyclave's own MCP server plus hindsight (with its verdict, the tool-list probes and the failed mcode refusal probe)
 - mcode-reviewer-tools — mcode reviewers use a reviewer-only data dir with plugin and account tools removed (with its verdict, the squash, and the live probe)
+- dsh-all-roles-mcp — every dsh role (Worker, Hub, Manager, one-shot) filters the user's MCP servers (with its verdict and the RunPod incident note)
 
 ## Current state (2026-12-18)
 
-- **Active:** `mcode-reviewer-allowlist` (in merge review). `dsh-all-roles-mcp` merged (below); the live tool-list probes on a dsh Worker Run and a Hub turn wait for the user's OK. Queued: revise and merge the Manager acceptance design (branch `codex/manager-acceptance-docs`, 1216d16) with the merge reviewer's suggestions and the scope tiers (audio, local models).
+- **Active:** none. `mcode-reviewer-allowlist` merged (below). Three live tool-list probes (a dsh Worker Run, a dsh Hub turn, an mcode reviewer; list only, no MCP tool calls, never RunPod) wait for the user's OK. Queued: revise and merge the Manager acceptance design (branch `codex/manager-acceptance-docs`, 1216d16; it also edits `58-roadmap.md`) with the merge reviewer's suggestions and the scope tiers.
 - **Next (user, 2026-12-18; order in `NEXT.md` and the roadmap):** A-class group 3, then group 5 and the loose gaps (with the squash-settlement, Hub turn-loss and `profile_models` fixes); then the M02 tool safety floor (no user MCP by default, startup tool check); then M09 Manager base; then M10. Each job only after the user picks it; Workers run host checks while coding.
 - **Dispatch models (user, 2026-12-18):** Worker `agy` / `gemini-4-neon-medium` / medium; review `dsh` / `deepseek-official/deepseek-flash` / max, `review_only`. The mcode review red1afa40 of reviewer-shell-followups, already running, finishes on mcode. Before that (2026-12-17): review `mcode` / `MiniMax-M4` / max.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
@@ -107,33 +108,6 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Recent jobs
 
-## dsh-all-roles-mcp — every dsh role filters user MCP servers
-
-Commits (result branch polyclave/r4b26994d @ f428c1a, based on main e2a07ab):
-8e83848 fix(adapters,hub): keep the user's MCP servers out of every dsh role (Run r4b26994d, agy / gemini-4-neon-medium, reasoning_effort medium)
-f428c1a docs: dsh MCP filter for every role (Run r4b26994d)
-
-Changes:
-- Renamed REVIEWER_ALLOWED_USER_MCP_SERVERS -> ALLOWED_USER_MCP_SERVERS (["hindsight"], user decision 2026-12-18 note kept; is_allowed_user_mcp_server).
-- render_dsh_patch_yaml_for_profile now applies collect_dsh_mcp_client_ids + disable rows to every caller/role (Worker, Reviewer, Hub turn, manager turn, one-shot, council), before Polyclave's mcp-polyclave insert; disables all non-allowlisted user MCP servers (runpod, github, ...), keeps hindsight, keeps cc-switch-mcp-polyclave disabled, leaves user patch untouched and model/provider/credentials/reasoning-effort behavior intact; unparsable user patch fails closed with Error::DshProfileUnparsable; cli_provider/hub_api map it to Error::Refused; SupervisedCli resolves dsh_user_headless_patch once. mcode.rs/PermissionPolicy/Seatbelt unchanged.
-- Tests per path: Worker unparsable refusal + updated worker assertions in reviewer overlay test; Hub + manager filter/refusal test; one-shot + council filter/refusal test (fixture runpod/github/hindsight under insert; disable rows for runpod/github/polyclave, hindsight kept; user patch unchanged). Existing tests changed only to new expectations and named in commit body (rule 4; review notes two mechanical test initializer/isolation edits omitted from the body). New assertions fail on main 86e7393.
-- HANDOFF open follow-up and doc comments updated for all-role filtering.
-
-Review r0ae61290 (dsh/deepseek-official/deepseek-flash max, review_only, valid_review true): APPROVE WITH NITS, no blockers. Checks: fmt clean, workspace clippy clean, dsh unit/adapter/hub tests pass; some tests blocked by reviewer sandbox private_fs EPERM; privacy-scan clean at e2a07ab/86e7393. Nits/follow-ups: rule-4 commit-body listing for two mechanical test edits; hub_api/http.rs:1220 profile_models passes user patch to --dump-config without overlay (model discovery only, no turn/MCP context); HANDOFF wording about Refused wrapping.
-
-Checks pending: host fmt/clippy/full workspace tests/privacy scan and macOS/Windows CI. After merge + daemon restart and user OK: one dsh Worker Run lists tools and only calls submit_result, one new Hub turn lists tools; neither may show runpod/github, both keep hindsight + Polyclave server; never call any RunPod tool.
-
-### Merge review verdict — dsh-all-roles-mcp (merge reviewer, 2026-12-18): MERGED
-
-Ticket tbc1372d9 (2 of 3 Runs: Worker r4b26994d, review r0ae61290 APPROVE WITH NITS; the fix Run was not needed). Host at b8e43ca: fmt and clippy `-D warnings` clean, `cargo test --locked --workspace --no-fail-fast` 1231 passed, 0 failed. CI check 50401757681: macOS and Windows passed; privacy-scan passed.
-
-Offline check by the merge reviewer (no dsh launch, no network): `render_dsh_patch_yaml_for_profile`, which every dsh role now uses, rendered on the user's real headless patch. It disables `cc-switch-mcp-github`, `cc-switch-mcp-runpod` and `cc-switch-mcp-polyclave`, keeps `cc-switch-mcp-hindsight`, and inserts `mcp-polyclave`.
-
-Test change in main: `render_reviewer_overlay_disables_user_mcp_entries_and_keeps_polyclave_and_hindsight` dropped its check that a Worker overlay contains no `disabled: true`. That check encoded the old behaviour, which the user reversed ("Remove it now"), and the commit body names it.
-
-Review nits, not fixed: the rule-4 body omits two mechanical test-setup edits; `hub_api/http.rs` `profile_models` still passes the unfiltered patch to `dsh --dump-config` (model discovery only, no session or MCP).
-
-Context: the user found and stopped an A100 pod on their RunPod account. The merge reviewer found no RunPod tool or API call in the local records of Polyclave Runs (dsh logs from 2026-12-17), the lead's Hub session, or Claude Code sessions. Standing rule since then: no Run, Hub or check calls RunPod or a user MCP tool.
 ## mcode-reviewer-allowlist — narrow the mcode reviewer session tool allowlist
 
 Commits (result branch polyclave/r3e4990ff @ ff547ac, based on main 86e7393):
@@ -149,3 +123,11 @@ Review r0d4935f9 (dsh/deepseek-official/deepseek-flash max, review_only, valid_r
 Follow-ups: live probe must re-check whether write/edit disappear (r44ec401d previously listed them under the same agents.default.tools mechanism; writes remain blocked by Seatbelt + Reviewer policy); doc nits for get_goal/update_goal symbol mapping, kzn wording, and older space-skill citation lines.
 
 Checks pending: host fmt/clippy/full workspace tests/privacy scan and macOS/Windows CI. After merge + daemon restart and user OK: live mcode reviewer probe must show ask_user/request_feature_enable/get_goal/update_goal/deferred browser gone, write/edit absent (or record gap), mcode-browser/website_deploy/space_* absent, host submit_result works.
+
+### Merge review verdict — mcode-reviewer-allowlist (merge reviewer, 2026-12-18): MERGED
+
+Ticket ta358da7f (Worker r3e4990ff, review r0d4935f9 APPROVE WITH NITS). `lead/mcode-reviewer-allowlist` was built from polyclave/r3e4990ff on main b8e43ca; `mcode.rs` and `acp_bridge.rs` are identical to ff547ac. Host at 52700a1: fmt and clippy `-D warnings` clean, `cargo test --locked --workspace --no-fail-fast` 1233 passed, 0 failed. CI check 50404803558: macOS and Windows passed; privacy scan clean. Rebased onto main 15a49ff (HANDOFF conflict resolved by keeping both texts) to be9a9e9; the diff against 52700a1 is docs from main only, no code.
+
+Follow-ups: the live mcode reviewer probe must re-check whether `write` and `edit` disappear, since r44ec401d still listed them under the same `agents.default.tools` mechanism (writes stay blocked by Seatbelt and the Reviewer policy either way). `tool_search` and `mcp_invoke` cannot be removed through mcode config; the M02 tool safety floor (startup tool check against the grant) covers that gap.
+
+Archive repair: rotations since a-gate-remote-state had overwritten `docs/handoff/a-class-followups-2026-12-17.md` instead of appending, so only the latest section remained. This commit restores all 15 earlier sections verbatim from git history (each at its last committed text, in rotation order) and appends dsh-all-roles-mcp. No other archive file was affected (checked by size across history).
