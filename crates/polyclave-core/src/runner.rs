@@ -1,5 +1,7 @@
 use crate::runs::{change, load_attempt, load_run, reservation, Result, RunManager, RunWork};
-use polyclave_adapters::output::{contains_secret, diagnostic, launch_secrets, Redactor};
+use polyclave_adapters::output::{
+    contains_secret, diagnostic, launch_secrets, redact_complete, Redactor,
+};
 use polyclave_adapters::{
     agy_acp_reviewer, agy_acp_worker, claude_reviewer, claude_worker, codex_reviewer, codex_worker,
     dsh_reviewer, dsh_worker, mcode_acp_reviewer, mcode_acp_worker, parse_agy, parse_claude,
@@ -1284,7 +1286,7 @@ pub(crate) fn reported_denied_tool_calls(line: &str) -> Option<Vec<String>> {
 }
 
 pub(crate) fn sanitize_refused_tool_label(raw: &str, secrets: &[String]) -> String {
-    let redacted = diagnostic(raw, secrets);
+    let redacted = redact_complete(raw, secrets);
     let collapsed: String = redacted
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

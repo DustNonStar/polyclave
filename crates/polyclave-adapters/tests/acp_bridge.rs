@@ -3490,6 +3490,7 @@ for line in sys.stdin:
 #[cfg(unix)]
 #[test]
 fn cancelled_turn_after_refusal_reports_redacted_bounded_denied_tools() {
+    use polyclave_adapters::acp::run_bridge;
     use std::os::unix::fs::PermissionsExt;
 
     const TOKEN: &str = "acp-denied-secret-token";

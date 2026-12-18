@@ -721,7 +721,7 @@ fn sanitize_denied_part(raw: &str, token: Option<&str>, max_chars: usize) -> Str
         .filter(|t| !t.is_empty())
         .map(|t| vec![t.to_owned()])
         .unwrap_or_default();
-    let redacted = crate::output::diagnostic(raw, &secrets);
+    let redacted = crate::output::redact_complete(raw, &secrets);
     let collapsed: String = redacted
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })

@@ -139,6 +139,16 @@ impl Redactor {
     }
 }
 
+/// Redact a complete value, such as a short label. Unlike [`diagnostic`],
+/// a tail that only looks like the start of a secret is the end of the
+/// value, not a cut-off secret, so it is kept.
+pub fn redact_complete(raw: &str, secrets: &[String]) -> String {
+    let mut filter = Redactor::for_diagnostics();
+    let mut safe = filter.push(raw, secrets);
+    safe.push_str(&filter.finish(secrets));
+    safe
+}
+
 /// This diagnostic may have ended at a read limit, an error, or a failed
 /// process exit. Hide any unresolved tail, then apply presentation limits.
 pub fn diagnostic(raw: &str, secrets: &[String]) -> String {
@@ -153,6 +163,18 @@ pub fn diagnostic(raw: &str, secrets: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redact_complete_keeps_a_tail_that_only_starts_a_secret() {
+        let secrets = ["tok-123".to_owned()];
+        assert_eq!(
+            redact_complete("write_file (edit)", &secrets),
+            "write_file (edit)"
+        );
+        assert_eq!(redact_complete("edit", &secrets), "edit");
+        assert_eq!(redact_complete("x tok-123 y", &secrets), "x [redacted] y");
+        assert_eq!(redact_complete("ends tok-123", &secrets), "ends [redacted]");
+    }
 
     #[test]
     fn r31_diagnostics_hide_headers_across_read_and_display_limits() {
