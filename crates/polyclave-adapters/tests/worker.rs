@@ -5964,7 +5964,7 @@ fn dsh_reviewer_overlay_restates_tool_fs_reads_and_disables_mutations() {
     let primary = root.join("primary");
     let mirror = root.join("mirror");
     let dsh_home = root.join("user-dsh");
-    let headless_dir = dsh_home.join("profiles/headless");
+    let headless_dir = dsh_home.join("profiles").join("headless");
     for path in [
         &state.join("tmp"),
         &work,
