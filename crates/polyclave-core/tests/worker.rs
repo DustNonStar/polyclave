@@ -2727,7 +2727,7 @@ async fn failed_cancel_fallback_retains_release_evidence_until_restart() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_without_isolation() {
+async fn review_only_runner_routes_every_vendor_as_reviewer_and_fails_closed_without_isolation() {
     use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
     use polyclave_proto::Vendor;
     use std::ffi::OsString;
@@ -2869,7 +2869,7 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
     );
 
     // 2. With isolation attached, review_only routes all vendors through verified_reviewer_command_for
-    //    with vendor-native read-only flags, while normal Workers use verified_worker_command_for.
+    //    with vendor reviewer flags, while normal Workers use verified_worker_command_for.
     let noop_cli = f._temp.path().join("noop-cli");
     std::fs::write(&noop_cli, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&noop_cli, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -3014,7 +3014,7 @@ async fn review_only_real_path_wrapper_blocks_worktree_and_git_writes_while_work
     std::fs::set_permissions(&supervisor_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     // Differently named target binary that `/bin/sh` wrappers `exec`, matching
-    // how real vendor CLIs launch. It checks whether vendor read-only flags
+    // how real vendor CLIs launch. It checks whether vendor reviewer flags
     // were passed, then intentionally ignores them and tries to write into the
     // worktree and `.git`.
     let make_vendor_wrapper = |vendor_tag: &str| -> std::path::PathBuf {

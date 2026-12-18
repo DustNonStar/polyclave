@@ -5344,7 +5344,7 @@ fi
 }
 
 #[test]
-fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() {
+fn review_only_adapters_use_reviewer_flags_and_fail_closed_without_isolation() {
     use polyclave_adapters::{
         agy_acp_reviewer, claude_reviewer, codex_reviewer, dsh_reviewer_from,
     };

@@ -2201,7 +2201,7 @@ fn mcode_acp_bridge_args_round_trip_and_reviewer_policy_parses() {
 }
 
 #[test]
-fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_network() {
+fn reviewer_permission_policy_allows_read_shell_network_and_host_and_denies_writes() {
     let opts = json!([
         {"kind": "reject_once", "optionId": "deny"},
         {"kind": "allow_once", "optionId": "allow"}
