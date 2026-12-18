@@ -520,6 +520,36 @@ fn is_full_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GitCherryParseError {
+    EmptyRange,
+    MissingCommit(String),
+    UnexpectedLine(String),
+}
+
+fn parse_git_cherry_output(stdout: &str) -> Result<usize, GitCherryParseError> {
+    let mut matched = 0usize;
+    for line in stdout.lines() {
+        if let Some(sha) = line.strip_prefix("- ") {
+            if !is_full_commit_sha(sha) {
+                return Err(GitCherryParseError::UnexpectedLine(line.to_owned()));
+            }
+            matched += 1;
+        } else if let Some(sha) = line.strip_prefix("+ ") {
+            if !is_full_commit_sha(sha) {
+                return Err(GitCherryParseError::UnexpectedLine(line.to_owned()));
+            }
+            return Err(GitCherryParseError::MissingCommit(sha.to_owned()));
+        } else {
+            return Err(GitCherryParseError::UnexpectedLine(line.to_owned()));
+        }
+    }
+    if matched == 0 {
+        return Err(GitCherryParseError::EmptyRange);
+    }
+    Ok(matched)
+}
+
 /// The commit `repo` has checked out: the commit a council seat snapshot is
 /// detached at. `Err` names why there is none, so the seat is refused instead
 /// of falling back to the live checkout.
@@ -1550,7 +1580,8 @@ impl Hub {
             ));
         }
 
-        let (repo_cwd, _status, runs) = self.store.lead_merge_candidates(ticket_id)?;
+        let (repo_cwd, _status, candidates) =
+            self.store.lead_merge_candidates_with_base(ticket_id)?;
         let repo_path = FsPath::new(&repo_cwd);
         let commit_ref = format!("{merged_sha}^{{commit}}");
         let resolved = run_clean_git(
@@ -1583,7 +1614,8 @@ impl Hub {
             )));
         }
 
-        for run in &runs {
+        let mut verified_runs = Vec::with_capacity(candidates.len());
+        for (mut run, base_sha) in candidates {
             if !is_full_commit_sha(&run.result_sha) {
                 return Err(polyclave_store::Error::Refused(format!(
                     "run {} result_sha `{}` is not a valid commit SHA",
@@ -1611,16 +1643,80 @@ impl Hub {
                 &["merge-base", "--is-ancestor", &run.result_sha, &merged_sha],
             )
             .map_err(polyclave_store::Error::Refused)?;
-            if !ancestor.status.success() {
+            if ancestor.status.success() {
+                run.verified_by = "ancestor".to_owned();
+                verified_runs.push(run);
+                continue;
+            }
+
+            if !is_full_commit_sha(&base_sha) {
                 return Err(polyclave_store::Error::Refused(format!(
-                    "run {} result_sha {} is not an ancestor of {merged_sha}",
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and base_sha `{base_sha}` is missing or not a valid commit SHA",
                     run.run_id, run.result_sha
                 )));
+            }
+            let base_ref = format!("{base_sha}^{{commit}}");
+            let base_commit = run_clean_git(
+                repo_path,
+                &["rev-parse", "--verify", "--end-of-options", &base_ref],
+            )
+            .map_err(polyclave_store::Error::Refused)?;
+            if !base_commit.status.success()
+                || !String::from_utf8_lossy(&base_commit.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case(&base_sha)
+            {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and base_sha {base_sha} is not a commit in `{repo_cwd}`",
+                    run.run_id, run.result_sha
+                )));
+            }
+            let cherry = run_clean_git(
+                repo_path,
+                &["cherry", &merged_sha, &run.result_sha, &base_sha],
+            )
+            .map_err(polyclave_store::Error::Refused)?;
+            if !cherry.status.success() {
+                let stderr = String::from_utf8_lossy(&cherry.stderr).trim().to_owned();
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and git cherry failed: {stderr}",
+                    run.run_id, run.result_sha
+                )));
+            }
+            let stdout = std::str::from_utf8(&cherry.stdout).map_err(|_| {
+                polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and git cherry returned non-UTF-8 output",
+                    run.run_id, run.result_sha
+                ))
+            })?;
+            match parse_git_cherry_output(stdout) {
+                Ok(_) => {
+                    run.verified_by = "patch_equivalent".to_owned();
+                    verified_runs.push(run);
+                }
+                Err(GitCherryParseError::MissingCommit(missing_sha)) => {
+                    return Err(polyclave_store::Error::Refused(format!(
+                        "run {} result_sha {} is not an ancestor of {merged_sha} and commit {missing_sha} has no patch-equivalent in {merged_sha}",
+                        run.run_id, run.result_sha
+                    )));
+                }
+                Err(GitCherryParseError::EmptyRange) => {
+                    return Err(polyclave_store::Error::Refused(format!(
+                        "run {} result_sha {} is not an ancestor of {merged_sha} and commit range {base_sha}..{} is empty",
+                        run.run_id, run.result_sha, run.result_sha
+                    )));
+                }
+                Err(GitCherryParseError::UnexpectedLine(line)) => {
+                    return Err(polyclave_store::Error::Refused(format!(
+                        "run {} result_sha {} is not an ancestor of {merged_sha} and git cherry returned unexpected output `{line}`",
+                        run.run_id, run.result_sha
+                    )));
+                }
             }
         }
 
         self.store
-            .record_lead_merge_settlement(ticket_id, &merged_sha, merger, &runs)
+            .record_lead_merge_settlement(ticket_id, &merged_sha, merger, &verified_runs)
     }
 
     pub async fn new(

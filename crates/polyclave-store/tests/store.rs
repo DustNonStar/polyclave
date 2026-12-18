@@ -4368,3 +4368,84 @@ fn lead_merge_settlement_settles_close_and_keeps_anomaly_and_unresolved_blocked(
     let closed = store.close_ticket("ticket", "done").unwrap();
     assert_eq!(closed.status, "done");
 }
+
+#[test]
+fn lead_merge_settlement_reads_old_rows_and_json_as_ancestor_and_persists_verified_by() {
+    let (dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "UPDATE runs SET status='done', result_sha='sha1', result_source='agent' WHERE id='run';
+                 DROP TABLE ticket_lead_merges;
+                 CREATE TABLE ticket_lead_merges(
+                     ticket_id   TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                     run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                     result_sha  TEXT NOT NULL,
+                     merged_sha  TEXT NOT NULL,
+                     merger      TEXT NOT NULL,
+                     verified_at TEXT NOT NULL,
+                     PRIMARY KEY(ticket_id, run_id));
+                 INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at)
+                     VALUES('ticket', 'run', 'sha1', '0123456789abcdef0123456789abcdef01234567', 'merge-reviewer', '2026-12-17T00:00:00Z');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+    let migrated = reopened.lead_merge_settlement("ticket").unwrap().unwrap();
+    assert_eq!(migrated.runs.len(), 1);
+    assert_eq!(migrated.runs[0].run_id, "run");
+    assert_eq!(migrated.runs[0].result_sha, "sha1");
+    assert_eq!(migrated.runs[0].verified_by, "ancestor");
+
+    let legacy_json: polyclave_store::LeadMergeRunEvidence =
+        serde_json::from_str(r#"{"run_id":"r1","result_sha":"sha1"}"#).unwrap();
+    assert_eq!(legacy_json.verified_by, "ancestor");
+
+    // Re-recording with a conflicting verified_by is refused.
+    let mut conflicting = migrated.runs.clone();
+    conflicting[0].verified_by = "patch_equivalent".into();
+    assert!(reopened
+        .record_lead_merge_settlement(
+            "ticket",
+            "0123456789abcdef0123456789abcdef01234567",
+            "merge-reviewer",
+            &conflicting,
+        )
+        .is_err());
+
+    // Invalid verified_by values are rejected.
+    let mut invalid = migrated.runs.clone();
+    invalid[0].verified_by = "invalid".into();
+    assert!(reopened
+        .record_lead_merge_settlement(
+            "ticket",
+            "0123456789abcdef0123456789abcdef01234567",
+            "merge-reviewer",
+            &invalid,
+        )
+        .is_err());
+
+    // Fresh settlement persists patch_equivalent and reads it back.
+    reopened
+        .write(|db| {
+            db.execute("DELETE FROM ticket_lead_merges WHERE ticket_id='ticket'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, _, mut candidates) = reopened.lead_merge_candidates("ticket").unwrap();
+    candidates[0].verified_by = "patch_equivalent".into();
+    let settled = reopened
+        .record_lead_merge_settlement(
+            "ticket",
+            "0123456789abcdef0123456789abcdef01234567",
+            "merge-reviewer",
+            &candidates,
+        )
+        .unwrap();
+    assert_eq!(settled.runs[0].verified_by, "patch_equivalent");
+    let loaded = reopened.lead_merge_settlement("ticket").unwrap().unwrap();
+    assert_eq!(loaded, settled);
+}

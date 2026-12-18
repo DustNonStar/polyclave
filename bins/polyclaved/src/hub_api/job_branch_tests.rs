@@ -2940,3 +2940,417 @@ async fn lead_merge_settlement_still_blocks_pending_unresolved_and_merger_anomal
 
     hub.close().await;
 }
+
+#[test]
+fn parse_git_cherry_output_rejects_empty_missing_and_garbled_lines() {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let sha2 = "fedcba9876543210fedcba9876543210fedcba98";
+    let sha3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    assert_eq!(parse_git_cherry_output(&format!("- {sha1}\n")), Ok(1));
+    assert_eq!(
+        parse_git_cherry_output(&format!("- {sha1}\r\n- {sha2}\r\n")),
+        Ok(2)
+    );
+    assert_eq!(
+        parse_git_cherry_output(""),
+        Err(GitCherryParseError::EmptyRange)
+    );
+    assert_eq!(
+        parse_git_cherry_output("\n"),
+        Err(GitCherryParseError::UnexpectedLine(String::new()))
+    );
+    assert_eq!(
+        parse_git_cherry_output(&format!("- {sha1}\n+ {sha2}\n+ {sha3}\n")),
+        Err(GitCherryParseError::MissingCommit(sha2.to_owned()))
+    );
+    assert_eq!(
+        parse_git_cherry_output("- deadbeef\n"),
+        Err(GitCherryParseError::UnexpectedLine("- deadbeef".to_owned()))
+    );
+    assert_eq!(
+        parse_git_cherry_output(&format!("-{sha1}\n")),
+        Err(GitCherryParseError::UnexpectedLine(format!("-{sha1}")))
+    );
+    assert_eq!(
+        parse_git_cherry_output(&format!("- {sha1} extra\n")),
+        Err(GitCherryParseError::UnexpectedLine(format!(
+            "- {sha1} extra"
+        )))
+    );
+    assert_eq!(
+        parse_git_cherry_output("warning: unexpected\n"),
+        Err(GitCherryParseError::UnexpectedLine(
+            "warning: unexpected".to_owned()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_accepts_rebased_chained_runs_and_closes_ticket_done() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Two chained Worker Runs on a lead branch, second based on first's result.
+    git_cmd(&repo, &["checkout", "-b", "lead/rebased-chain"]);
+    std::fs::write(repo.join("one.txt"), "one\n").unwrap();
+    git_cmd(&repo, &["add", "one.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit 1"]);
+    let c1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    std::fs::write(repo.join("two.txt"), "two\n").unwrap();
+    git_cmd(&repo, &["add", "two.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit 2"]);
+    let c2_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Main gains an unrelated commit, then both Run commits are cherry-picked onto main,
+    // plus a later commit on top.
+    git_cmd(&repo, &["checkout", "main"]);
+    std::fs::write(repo.join("docs.txt"), "unrelated docs\n").unwrap();
+    git_cmd(&repo, &["add", "docs.txt"]);
+    git_cmd(&repo, &["commit", "-m", "unrelated main commit"]);
+    git_cmd(&repo, &["cherry-pick", &c1_sha]);
+    git_cmd(&repo, &["cherry-pick", &c2_sha]);
+    std::fs::write(repo.join("after.txt"), "later commit\n").unwrap();
+    git_cmd(&repo, &["add", "after.txt"]);
+    git_cmd(&repo, &["commit", "-m", "later commit on main"]);
+    let merged_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let ticket_id = "t-rebased-chain";
+    insert_ticket(&hub.store, ticket_id, "hub", &repo_str, 4, "active");
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let c1_db = c1_sha.clone();
+    let c2_db = c2_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-rb-1','W1','worker',?1,'api','m1','now'),
+                       ('w-rb-2','W2','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                 VALUES('r-rb-1',?1,'hub','w-rb-1','req-rb-1',?2,'agy','task1','mirror','main',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-rb-2',?1,'hub','w-rb-2','req-rb-2',?2,'agy','task2','mirror','lead/rebased-chain',?4,?5,'done','agent',NULL,0,'2026-12-18T00:00:02Z','2026-12-18T00:00:02Z')",
+                params![ticket_id, repo_db, base_db, c1_db, c2_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+    let settle_uri = format!("/api/tickets/{ticket_id}/settle-lead-merge");
+    let close_uri = format!("/api/tickets/{ticket_id}/close");
+
+    let settled = app
+        .clone()
+        .oneshot(authed_post(
+            &settle_uri,
+            json!({ "merged_sha": merged_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settled.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(settled.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let settled_json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(settled_json["ticket_id"], ticket_id);
+    assert_eq!(settled_json["merged_sha"], merged_sha);
+    assert_eq!(settled_json["merger"], "merge-reviewer");
+    let runs = settled_json["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["run_id"], "r-rb-1");
+    assert_eq!(runs[0]["result_sha"], c1_sha);
+    assert_eq!(runs[0]["verified_by"], "patch_equivalent");
+    assert_eq!(runs[1]["run_id"], "r-rb-2");
+    assert_eq!(runs[1]["result_sha"], c2_sha);
+    assert_eq!(runs[1]["verified_by"], "patch_equivalent");
+
+    let stored = hub
+        .store
+        .lead_merge_settlement(ticket_id)
+        .unwrap()
+        .expect("settlement stored");
+    assert_eq!(stored.runs.len(), 2);
+    assert!(stored
+        .runs
+        .iter()
+        .all(|r| r.verified_by == "patch_equivalent"));
+
+    let repeat = app
+        .clone()
+        .oneshot(authed_post(
+            &settle_uri,
+            json!({ "merged_sha": merged_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(repeat.status(), StatusCode::OK);
+
+    let closed = app
+        .oneshot(authed_post(&close_uri, json!({ "status": "done" })))
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), StatusCode::OK);
+    assert_eq!(
+        hub.store.hub_ticket_mandate(ticket_id).unwrap().0.status,
+        "done"
+    );
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_refuses_changed_missing_invalid_base_and_empty_range() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    git_cmd(&repo, &["checkout", "-b", "lead/rebased-bad"]);
+    std::fs::write(repo.join("one.txt"), "one\n").unwrap();
+    git_cmd(&repo, &["add", "one.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit 1"]);
+    let c1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    std::fs::write(repo.join("two.txt"), "two\n").unwrap();
+    git_cmd(&repo, &["add", "two.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit 2"]);
+    let c2_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Main gains an unrelated commit, then faithfully cherry-picks c1_sha only.
+    git_cmd(&repo, &["checkout", "main"]);
+    std::fs::write(repo.join("docs.txt"), "unrelated docs\n").unwrap();
+    git_cmd(&repo, &["add", "docs.txt"]);
+    git_cmd(&repo, &["commit", "-m", "unrelated main commit"]);
+    git_cmd(&repo, &["cherry-pick", &c1_sha]);
+    let only_c1_main_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Then main adds a commit for two.txt whose content differs from c2_sha.
+    std::fs::write(repo.join("two.txt"), "two-resolved-differently\n").unwrap();
+    git_cmd(&repo, &["add", "two.txt"]);
+    git_cmd(&repo, &["commit", "-m", "worker commit 2 changed"]);
+    let changed_main_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    for tid in [
+        "t-rebased-changed",
+        "t-rebased-missing",
+        "t-bad-base",
+        "t-empty-range",
+    ] {
+        insert_ticket(&hub.store, tid, "hub", &repo_str, 4, "active");
+    }
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let c1_db = c1_sha.clone();
+    let c2_db = c2_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-bad-1','W1','worker',?1,'api','m1','now'),
+                       ('w-bad-2','W2','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                 VALUES('r-chg-1','t-rebased-changed','hub','w-bad-1','req-chg-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-chg-2','t-rebased-changed','hub','w-bad-2','req-chg-2',?1,'agy','task2','mirror','lead/rebased-bad',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:02Z','2026-12-18T00:00:02Z'),
+                       ('r-miss-1','t-rebased-missing','hub','w-bad-1','req-miss-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-miss-2','t-rebased-missing','hub','w-bad-2','req-miss-2',?1,'agy','task2','mirror','lead/rebased-bad',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:02Z','2026-12-18T00:00:02Z'),
+                       ('r-bad-base','t-bad-base','hub','w-bad-1','req-bad-base',?1,'agy','task1','mirror','main','not-a-sha',?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-empty-range','t-empty-range','hub','w-bad-1','req-empty-range',?1,'agy','task1','mirror','main',?3,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z')",
+                params![repo_db, base_db, c1_db, c2_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+
+    // 1. Changed content in rebased commit is refused and names the changed Run and commit.
+    let changed_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-rebased-changed/settle-lead-merge",
+            json!({ "merged_sha": changed_main_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(changed_res.status(), StatusCode::CONFLICT);
+    let changed_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(changed_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let changed_msg = changed_body["message"].as_str().unwrap_or("");
+    assert!(
+        changed_msg.contains("r-chg-2") && changed_msg.contains(&c2_sha),
+        "expected r-chg-2 and {c2_sha} in {changed_body:?}"
+    );
+    assert!(
+        !changed_msg.contains("r-chg-1"),
+        "faithful r-chg-1 must not be blamed: {changed_body:?}"
+    );
+    assert!(hub
+        .store
+        .lead_merge_settlement("t-rebased-changed")
+        .unwrap()
+        .is_none());
+
+    // 2. Missing Run commit is refused and names the missing Run and commit.
+    let missing_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-rebased-missing/settle-lead-merge",
+            json!({ "merged_sha": only_c1_main_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::CONFLICT);
+    let missing_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(missing_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let missing_msg = missing_body["message"].as_str().unwrap_or("");
+    assert!(
+        missing_msg.contains("r-miss-2") && missing_msg.contains(&c2_sha),
+        "expected r-miss-2 and {c2_sha} in {missing_body:?}"
+    );
+    assert!(
+        !missing_msg.contains("r-miss-1"),
+        "faithful r-miss-1 must not be blamed: {missing_body:?}"
+    );
+    assert!(hub
+        .store
+        .lead_merge_settlement("t-rebased-missing")
+        .unwrap()
+        .is_none());
+
+    // 3. Invalid base_sha is refused and names the Run.
+    let bad_base_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-bad-base/settle-lead-merge",
+            json!({ "merged_sha": only_c1_main_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_base_res.status(), StatusCode::CONFLICT);
+    let bad_base_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(bad_base_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bad_base_msg = bad_base_body["message"].as_str().unwrap_or("");
+    assert!(
+        bad_base_msg.contains("r-bad-base") && bad_base_msg.contains("base_sha"),
+        "expected r-bad-base and base_sha in {bad_base_body:?}"
+    );
+    assert!(hub
+        .store
+        .lead_merge_settlement("t-bad-base")
+        .unwrap()
+        .is_none());
+
+    // 4. Empty range while result_sha is not an ancestor is refused and names the Run.
+    let empty_range_res = app
+        .oneshot(authed_post(
+            "/api/tickets/t-empty-range/settle-lead-merge",
+            json!({ "merged_sha": only_c1_main_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(empty_range_res.status(), StatusCode::CONFLICT);
+    let empty_range_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(empty_range_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let empty_range_msg = empty_range_body["message"].as_str().unwrap_or("");
+    assert!(
+        empty_range_msg.contains("r-empty-range") && empty_range_msg.contains("empty"),
+        "expected r-empty-range and empty in {empty_range_body:?}"
+    );
+    assert!(hub
+        .store
+        .lead_merge_settlement("t-empty-range")
+        .unwrap()
+        .is_none());
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_ancestor_run_reports_ancestor_verified_by() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    git_cmd(&repo, &["checkout", "-b", "lead/ancestor-vb"]);
+    std::fs::write(repo.join("anc.txt"), "anc\n").unwrap();
+    git_cmd(&repo, &["add", "anc.txt"]);
+    git_cmd(&repo, &["commit", "-m", "ancestor worker commit"]);
+    let c1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    git_cmd(&repo, &["checkout", "main"]);
+    git_cmd(&repo, &["merge", "--ff-only", "lead/ancestor-vb"]);
+
+    let ticket_id = "t-ancestor-vb";
+    insert_ticket(&hub.store, ticket_id, "hub", &repo_str, 2, "active");
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let c1_db = c1_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-anc-1','W1','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                 VALUES('r-anc-1',?1,'hub','w-anc-1','req-anc-1',?2,'agy','task1','mirror','main',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z')",
+                params![ticket_id, repo_db, base_db, c1_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+    let settled = app
+        .oneshot(authed_post(
+            &format!("/api/tickets/{ticket_id}/settle-lead-merge"),
+            json!({ "merged_sha": c1_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settled.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(settled.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let settled_json: Value = serde_json::from_slice(&body).unwrap();
+    let runs = settled_json["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["run_id"], "r-anc-1");
+    assert_eq!(runs[0]["verified_by"], "ancestor");
+
+    let stored = hub
+        .store
+        .lead_merge_settlement(ticket_id)
+        .unwrap()
+        .expect("settlement stored");
+    assert_eq!(stored.runs[0].verified_by, "ancestor");
+
+    hub.close().await;
+}
