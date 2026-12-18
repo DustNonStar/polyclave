@@ -97,7 +97,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-18)
 
-- **Active:** none. `reviewer-mcp` merged (below); the live tool-list probes on dsh and mcode wait for the user's OK. Queued: revise and merge the Manager acceptance design (branch `codex/manager-acceptance-docs`, 1216d16) with the merge reviewer's suggestions and the scope tiers (audio, local models).
+- **Active:** `mcode-reviewer-tools` (work list `docs/superpowers/plans/2026-12-18-polyclave-v5-mcode-reviewer-tools.md`): keep `mcode-browser`, `website_deploy` and `space_*` out of mcode review_only Runs, or refuse mcode as a reviewer. Queued after it: revise and merge the Manager acceptance design (branch `codex/manager-acceptance-docs`, 1216d16) with the merge reviewer's suggestions and the scope tiers (audio, local models).
 - **Next (user, 2026-12-17):** A-class group 3, then group 5 and the loose gaps, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-18):** Worker `agy` / `gemini-4-neon-medium` / medium; review `dsh` / `deepseek-official/deepseek-flash` / max, `review_only`. The mcode review red1afa40 of reviewer-shell-followups, already running, finishes on mcode. Before that (2026-12-17): review `mcode` / `MiniMax-M4` / max.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
