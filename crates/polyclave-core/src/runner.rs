@@ -1317,7 +1317,7 @@ pub(crate) fn correction_prompt(review_only: bool, denied_tools: &[String]) -> S
         format!(" Refused last turn: {}.", denied_tools.join(", "))
     };
     format!(
-        "The host did not see a submitted review report.{refused} A review may only read and search; any call that writes, edits, deletes, moves, runs a shell command, or fetches from the network is refused, and that refusal can end the turn. Do not retry a refused call, even if the Run's instructions ask for it. Note in your report which requested steps were skipped because they were refused, then complete the review without changing files and call submit_result with run_id, branch, complete: true, and report."
+        "The host did not see a submitted review report.{refused} A call this review refused can end your turn; do not retry a refused call, even if the instructions ask for it. Note in your report which requested steps were skipped because they were refused, then complete the review without changing files and call submit_result with run_id, branch, complete: true, and report."
     )
 }
 
@@ -1679,27 +1679,21 @@ mod tests {
             worker_expected
         );
 
+        let generic_expected = "The host did not see a submitted review report. A call this review refused can end your turn; do not retry a refused call, even if the instructions ask for it. Note in your report which requested steps were skipped because they were refused, then complete the review without changing files and call submit_result with run_id, branch, complete: true, and report.";
         let generic = correction_prompt(true, &[]);
-        for phrase in [
-            "The host did not see a submitted review report.",
-            "only read and search",
-            "writes, edits, deletes, moves, runs a shell command, or fetches from the network",
-            "refusal can end the turn",
-            "Do not retry a refused call, even if the Run's instructions ask for it.",
-            "which requested steps were skipped because they were refused",
-            "complete the review without changing files and call submit_result with run_id, branch, complete: true, and report.",
-        ] {
-            assert!(generic.contains(phrase), "missing `{phrase}` in: {generic}");
-        }
+        assert_eq!(generic, generic_expected);
         assert!(!generic.contains("Refused last turn:"));
+        assert!(!generic.contains("only read and search"));
+        assert!(!generic.contains("shell command"));
+        assert!(!generic.contains("network"));
 
         let denied = vec![
             "edit_file (edit)".to_owned(),
             "run_shell (execute)".to_owned(),
         ];
+        let named_expected = "The host did not see a submitted review report. Refused last turn: edit_file (edit), run_shell (execute). A call this review refused can end your turn; do not retry a refused call, even if the instructions ask for it. Note in your report which requested steps were skipped because they were refused, then complete the review without changing files and call submit_result with run_id, branch, complete: true, and report.";
         let named = correction_prompt(true, &denied);
-        assert!(named.contains("Refused last turn: edit_file (edit), run_shell (execute)."));
-        assert!(named.contains("Do not retry a refused call"));
+        assert_eq!(named, named_expected);
 
         let line = r#"{"event":"result","result":{"status":"ERROR","error":"agy stopped: cancelled","denied_tools":["edit_file (edit)"]}}"#;
         assert_eq!(
