@@ -47,11 +47,12 @@ pub mod output;
 
 pub const ALL_VENDORS: [Vendor; 4] = [Vendor::Codex, Vendor::Claude, Vendor::Agy, Vendor::Dsh];
 
-/// User MCP servers (matched by `serverName`) that `review_only` Runs are still
-/// allowed to load (user decision, 2026-12-18; a host setting can replace this
-/// constant later). Every other user MCP server (for example `runpod`, `github`)
-/// stays disabled or refused, and bundled plugin MCP servers (such as
-/// `mcode-browser`) remain refused.
+/// User MCP servers (matched by `serverName`) that Polyclave allows through
+/// its MCP filter: every `dsh` role (Worker, Reviewer, Hub, manager, one-shot,
+/// council) and ACP `review_only` Runs (user decision, 2026-12-18; a host
+/// setting can replace this constant later). Every other user MCP server (for
+/// example `runpod`, `github`) stays disabled or refused, and bundled plugin
+/// MCP servers (such as `mcode-browser`) remain refused.
 pub const ALLOWED_USER_MCP_SERVERS: &[&str] = &["hindsight"];
 
 pub(crate) fn is_allowed_user_mcp_server(server_name: &str) -> bool {

@@ -1349,7 +1349,8 @@ fn collect_dsh_mcp_client_ids_from_items(
 }
 
 /// Parses a `cordis.patch.yml` document and returns the `id` of every entry
-/// that must be disabled for `review_only` Runs:
+/// that must be disabled for every `dsh` role (Worker, Reviewer, Hub, manager,
+/// one-shot, council):
 /// - `@deepseek-ai/dsh-mcp-client` and `@deepseek-ai/dsh-mcp-manager/server`
 ///   entries whose `config.serverName` is not in
 ///   [`crate::ALLOWED_USER_MCP_SERVERS`] (currently `["hindsight"]`),
@@ -1404,13 +1405,18 @@ pub fn render_dsh_patch_yaml_with_effort(
     render_dsh_patch_yaml_for_profile(mcp, model, reasoning_effort, None)
 }
 
-/// Profile-aware overlay renderer. DSH replaces a patched row's `config`
-/// wholesale, so when a requested model is restated the renderer copies a
-/// literal reasoning effort from the user's earlier headless patch only when
-/// it belongs to the same provider. An unsupported stored DeepSeek level or an
-/// unresolved dynamic config fails closed instead of being dropped. Other rows
-/// (provider catalogs, MCP services, plugins) stay untouched in the user's
-/// file and earlier layer.
+/// Profile-aware overlay renderer used by every `dsh` launch path (Worker,
+/// Reviewer, Hub, manager, one-shot, council). DSH replaces a patched row's
+/// `config` wholesale, so when a requested model is restated the renderer
+/// copies a literal reasoning effort from the user's earlier headless patch
+/// only when it belongs to the same provider. An unsupported stored DeepSeek
+/// level or an unresolved dynamic config fails closed instead of being dropped.
+/// Every user MCP client/manager entry whose `serverName` is not in
+/// [`crate::ALLOWED_USER_MCP_SERVERS`] is disabled in the overlay before
+/// Polyclave's turn-scoped `mcp-polyclave` server is inserted; an unparsable
+/// user patch fails closed with [`Error::DshProfileUnparsable`]. Other rows
+/// (provider catalogs, non-MCP plugins, credentials) stay untouched in the
+/// user's file and earlier layer.
 pub fn render_dsh_patch_yaml_for_profile(
     mcp: Option<(&str, &str)>,
     model: Option<&str>,
@@ -1473,8 +1479,8 @@ pub fn render_dsh_patch_yaml_for_profile(
             out.push_str(&format!("    reasoningEffort: {}\n", yaml_effort(&effort)?));
         }
     }
-    // For review_only Runs, disable every user MCP client entry before
-    // inserting Polyclave's own turn-scoped `mcp-polyclave` server. Verified
+    // Disable every non-allowlisted user MCP client entry for every dsh role
+    // before inserting Polyclave's own turn-scoped `mcp-polyclave` server. Verified
     // against installed `@deepseek-ai/cordis-plugin-include/src/patch.ts:111-170`
     // and `@deepseek-ai/dsh-app-boot/src/profile-context.ts:75-81`: `--patch`
     // overlays are concatenated in argv order, `insert` mounts each entry by
