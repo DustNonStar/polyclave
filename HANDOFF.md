@@ -96,7 +96,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-18)
 
-- **Active:** none. `settle-rebased` merged (below); tickets td1783ff4 and tf7f062d5 settled and closed.
+- **Active (user, 2026-12-18):** `reviewer-mcp`: review_only Runs see only Polyclave's own MCP tools (dsh loads the user's runpod/hindsight servers; mcode loads the `mcode-browser` plugin). Work list: [reviewer-mcp](docs/superpowers/plans/2026-12-18-polyclave-v5-reviewer-mcp.md). Queued after it: merge the Manager acceptance design (branch `codex/manager-acceptance-docs`, 1216d16) with the merge reviewer's suggestions.
 - **Next (user, 2026-12-17):** A-class group 3, then group 5 and the loose gaps, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-18):** Worker `agy` / `gemini-4-neon-medium` / medium; review `dsh` / `deepseek-official/deepseek-flash` / max, `review_only`. The mcode review red1afa40 of reviewer-shell-followups, already running, finishes on mcode. Before that (2026-12-17): review `mcode` / `MiniMax-M4` / max.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
