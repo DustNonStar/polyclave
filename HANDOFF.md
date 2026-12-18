@@ -95,7 +95,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-18)
 
-- **Active:** none. `reviewer-shell-followups` merged (below); the real dsh check passed.
+- **Active (user, 2026-12-18):** `settle-rebased`: let settle-lead-merge accept Run commits that were rebased (patch-equivalent), so ticket td1783ff4 can close. Work list: [settle-rebased](docs/superpowers/plans/2026-12-18-polyclave-v5-settle-rebased.md). reviewer-shell-followups merged (below); the real dsh check passed.
 - **Next (user, 2026-12-17):** A-class group 3, then group 5 and the loose gaps, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-18):** Worker `agy` / `gemini-4-neon-medium` / medium; review `dsh` / `deepseek-official/deepseek-flash` / max, `review_only`. The mcode review red1afa40 of reviewer-shell-followups, already running, finishes on mcode. Before that (2026-12-17): review `mcode` / `MiniMax-M4` / max.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
