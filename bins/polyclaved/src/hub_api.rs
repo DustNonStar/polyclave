@@ -366,6 +366,14 @@ async fn run_acp_one_shot(req: AcpOneShotRequest) -> HubResult<HubReply> {
         let _scratch_guard = RemoveDirOnDrop(scratch.clone());
         let mut writable = vec![scratch.clone()];
         if agent == polyclave_adapters::acp::AcpAgent::Mcode {
+            if !polyclave_adapters::is_mcode_signed_in(&isolated_home) {
+                return Err(Error::Refused(format!(
+                    "mcode reviewer data directory is not signed in; run: MINIMAX_DATA_DIR={} mcode login",
+                    isolated_home.display()
+                )));
+            }
+            polyclave_adapters::ensure_mcode_reviewer_config(&isolated_home, Some(&resolved))
+                .map_err(|_| Error::NotStarted)?;
             // The real launcher writes its process marker before anything else;
             // only that marker directory of the install is writable.
             writable.extend(polyclave_adapters::mcode_active_dir(&resolved));
@@ -605,8 +613,11 @@ impl OneShotCliModelProvider {
         let candidate = override_executable.unwrap_or_else(|| FsPath::new(bin_name));
         let executable =
             polyclave_os::resolve_cli_binary(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-        let isolated_home =
-            polyclave_adapters::prepare_hub_home(state, vendor).map_err(|_| Error::NotStarted)?;
+        let isolated_home = if vendor == Vendor::Mcode {
+            polyclave_adapters::mcode_reviewer_data_dir(state).map_err(|_| Error::NotStarted)?
+        } else {
+            polyclave_adapters::prepare_hub_home(state, vendor).map_err(|_| Error::NotStarted)?
+        };
         Ok(Self {
             vendor,
             executable,

@@ -2018,8 +2018,14 @@ fn spawn_with_control(
                     opts.data_dir.display()
                 )));
             }
+            command.arg("acp");
+            if matches!(
+                opts.permission_policy,
+                PermissionPolicy::Reviewer | PermissionPolicy::DenyAll
+            ) {
+                command.arg("--no-ptc");
+            }
             command
-                .arg("acp")
                 .current_dir(&opts.cwd)
                 .env("MINIMAX_DATA_DIR", &opts.data_dir)
                 .env_remove("MAVIS_DATA_DIR")

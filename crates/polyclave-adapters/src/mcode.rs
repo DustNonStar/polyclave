@@ -4,11 +4,70 @@ use crate::{
     prepare_staging_tmp_dir, prepare_worker_scratch_dir, private_dir, roots, Error, WorkerCommand,
     WorkerContext, WorkerIsolation,
 };
-use polyclave_os::{canonical_real_path, resolve_cli_binary};
+use polyclave_os::{canonical_real_path, resolve_cli_binary, write_private_file};
 use polyclave_proto::Vendor;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
-/// Returns the Polyclave-owned isolated `MINIMAX_DATA_DIR` under `state_dir`.
+const STANDALONE_SKILL_DISABLED_STATE_KEY: &str = "standalone-skill-disabled-state";
+
+/// Isolated `config.yaml` written into [`mcode_reviewer_data_dir`] before
+/// every `mcode` reviewer launch (`review_only` Runs and one-shot/council
+/// reviews).
+///
+/// Verified against installed `mcode` 0.8.8 (`@minimax-ai/code`):
+/// - `plugins.forbidden: [mcode-browser]` (`chunks/chunk-4P2DW7MH.js:191`,
+///   `chunks/chunk-4MUSMSAM.js:8396`): rejects both official and local
+///   `mcode-browser` plugin loading with `FORBIDDEN_BY_CONFIG`.
+/// - `agents.default.tools` (`chunks/chunk-4P2DW7MH.js:192`,
+///   `chunks/chunk-4MUSMSAM.js:9021` `Y0i`): allowlists read, shell, search,
+///   `web_fetch` and `skill` (kept so `Q0i` fires), omitting `website_deploy`,
+///   `write`, `edit`, `ppt_preview`, `advisor` and `save_run_code_script`.
+/// - `agents.default.builtinTools: []` (`chunks/chunk-4P2DW7MH.js:192`):
+///   omits media/account built-in tools.
+/// - `agents.default.skills: []` (`chunks/chunk-4P2DW7MH.js:192`,
+///   `chunks/chunk-4MUSMSAM.js:9471` `ETe`/`X6u`): excludes `space` and
+///   deploy skills from the default agent capability list.
+/// - `agents.default.features: { mavis: false, delegation: false }`
+///   (`chunks/chunk-4P2DW7MH.js:192`, `chunks/chunk-4MUSMSAM.js:9021`
+///   `Y0i`/`riu`): removes Mavis and delegation (`task`) tool sets.
+/// - `beta.ptc: false` (`chunks/chunk-4P2DW7MH.js:195`,
+///   `chunks/chunk-4MUSMSAM.js:18210`): turns off `run_code` (PTC); paired
+///   with `--no-ptc` on `mcode acp` (`chunks/chunk-I7A3F6GJ.js:2`,
+///   `chunks/run-acp-command-5K2CPUXN.js:81`).
+pub const MCODE_REVIEWER_CONFIG_YAML: &str = "\
+# Managed by Polyclave for mcode reviewer sessions (mcode-reviewer-tools).
+plugins:
+  forbidden:
+    - mcode-browser
+agents:
+  default:
+    tools:
+      - read
+      - bash
+      - task_query
+      - task_output
+      - task_stop
+      - grep
+      - glob
+      - todowrite
+      - web_fetch
+      - workspace_semantic_search
+      - skill
+    builtinTools: []
+    skills: []
+    features:
+      mavis: false
+      delegation: false
+beta:
+  ptc: false
+";
+
+/// Returns the Polyclave-owned isolated `MINIMAX_DATA_DIR` under `state_dir`
+/// for `mcode` Worker and Hub sessions (`<state_dir>/isolated-homes/mcode`).
 ///
 /// Nothing is copied or linked from `~/.minimax`; the user signs in once with
 /// `MINIMAX_DATA_DIR=<that dir> mcode login`.
@@ -18,6 +77,246 @@ pub fn mcode_data_dir(state_dir: &Path) -> Result<PathBuf, Error> {
     private_dir(&parent)?;
     private_dir(&data_dir)?;
     Ok(canonical_real_path(&data_dir)?)
+}
+
+/// Returns the Polyclave-owned isolated `MINIMAX_DATA_DIR` under `state_dir`
+/// for `mcode` reviewer sessions (`<state_dir>/isolated-homes/mcode-reviewer`),
+/// separate from the Worker directory [`mcode_data_dir`].
+///
+/// Nothing is copied or linked from `~/.minimax` or `isolated-homes/mcode`;
+/// the user signs it in once with `MINIMAX_DATA_DIR=<that dir> mcode login`.
+pub fn mcode_reviewer_data_dir(state_dir: &Path) -> Result<PathBuf, Error> {
+    let parent = state_dir.join("isolated-homes");
+    let data_dir = parent.join("mcode-reviewer");
+    private_dir(&parent)?;
+    private_dir(&data_dir)?;
+    Ok(canonical_real_path(&data_dir)?)
+}
+
+/// Writes the reviewer-only `config.yaml` and disables the built-in `space`
+/// skill in `<data_dir>/v2/sqlite/runtime-state.sqlite`
+/// (`local_runtime_preferences` key `standalone-skill-disabled-state`,
+/// verified at `chunks/chunk-4MUSMSAM.js:543`, `:7589`, `:8467`, `:9021` `Q0i`).
+///
+/// Must only be called on a reviewer-only data directory such as
+/// [`mcode_reviewer_data_dir`], never on the shared Worker [`mcode_data_dir`].
+pub fn ensure_mcode_reviewer_config(
+    data_dir: &Path,
+    mcode_executable: Option<&Path>,
+) -> Result<(), Error> {
+    private_dir(data_dir)?;
+    let config_path = data_dir.join("config.yaml");
+    let tmp_path = data_dir.join(format!(".config.yaml.tmp-{}", Uuid::new_v4()));
+    write_private_file(&tmp_path, MCODE_REVIEWER_CONFIG_YAML.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp_path, &config_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Io(err));
+    }
+    disable_mcode_space_skill_in_runtime_state(data_dir, mcode_executable)
+}
+
+fn disable_mcode_space_skill_in_runtime_state(
+    data_dir: &Path,
+    mcode_executable: Option<&Path>,
+) -> Result<(), Error> {
+    let v2_dir = data_dir.join("v2");
+    let sqlite_dir = v2_dir.join("sqlite");
+    private_dir(&v2_dir)?;
+    private_dir(&sqlite_dir)?;
+    let db_path = sqlite_dir.join("runtime-state.sqlite");
+
+    let conn = Connection::open(&db_path).map_err(|err| {
+        Error::Io(std::io::Error::other(format!(
+            "failed to open mcode reviewer runtime-state.sqlite: {err}"
+        )))
+    })?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS local_runtime_preferences (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        );",
+    )
+    .map_err(|err| {
+        Error::Io(std::io::Error::other(format!(
+            "failed to initialize local_runtime_preferences: {err}"
+        )))
+    })?;
+
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM local_runtime_preferences WHERE key = ?1",
+            params![STANDALONE_SKILL_DISABLED_STATE_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| {
+            Error::Io(std::io::Error::other(format!(
+                "failed to read standalone-skill-disabled-state: {err}"
+            )))
+        })?;
+
+    let mut disabled_uris = BTreeSet::new();
+    if let Some(raw) = existing {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(arr) = parsed
+                .get("disabledLocationUris")
+                .and_then(|v| v.as_array())
+            {
+                for uri in arr.iter().filter_map(|v| v.as_str()) {
+                    if !uri.is_empty() {
+                        disabled_uris.insert(uri.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    for path in mcode_space_skill_candidate_paths(data_dir, mcode_executable) {
+        disabled_uris.insert(path_to_mcode_files_uri(&path));
+    }
+
+    let payload = serde_json::json!({
+        "version": 1,
+        "disabledLocationUris": disabled_uris.into_iter().collect::<Vec<_>>(),
+    });
+    let payload_json = serde_json::to_string(&payload).map_err(|err| {
+        Error::Io(std::io::Error::other(format!(
+            "failed to serialize standalone-skill-disabled-state: {err}"
+        )))
+    })?;
+    conn.execute(
+        "INSERT INTO local_runtime_preferences (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![STANDALONE_SKILL_DISABLED_STATE_KEY, payload_json],
+    )
+    .map_err(|err| {
+        Error::Io(std::io::Error::other(format!(
+            "failed to write standalone-skill-disabled-state: {err}"
+        )))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn mcode_space_skill_candidate_paths(
+    data_dir: &Path,
+    mcode_executable: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let base_data = canonical_real_path(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    paths.push(
+        base_data
+            .join(".builtin-skills")
+            .join("space")
+            .join("SKILL.md"),
+    );
+
+    if let Some(exe) = mcode_executable {
+        let mut bases = vec![exe.to_path_buf()];
+        if let Ok(canon) = canonical_real_path(exe) {
+            if canon != exe {
+                bases.push(canon);
+            }
+        }
+        for exe_path in bases {
+            if let Some(bin_dir) = exe_path.parent() {
+                let mut candidates = vec![bin_dir
+                    .join("assets")
+                    .join("skills")
+                    .join("space")
+                    .join("SKILL.md")];
+                if let Some(prefix_dir) = bin_dir.parent() {
+                    candidates.push(
+                        prefix_dir
+                            .join("lib")
+                            .join("node_modules")
+                            .join("@minimax-ai")
+                            .join("code")
+                            .join("assets")
+                            .join("skills")
+                            .join("space")
+                            .join("SKILL.md"),
+                    );
+                    candidates.push(
+                        prefix_dir
+                            .join("lib")
+                            .join("node_modules")
+                            .join("@minimax-ai")
+                            .join("code")
+                            .join("assets")
+                            .join("agents")
+                            .join("mavis")
+                            .join("skills")
+                            .join("space")
+                            .join("SKILL.md"),
+                    );
+                    candidates.push(
+                        prefix_dir
+                            .join("assets")
+                            .join("skills")
+                            .join("space")
+                            .join("SKILL.md"),
+                    );
+                }
+                for candidate in candidates {
+                    if candidate.is_file() {
+                        paths.push(canonical_real_path(&candidate).unwrap_or(candidate));
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Converts a filesystem path to the `files://` URI form produced by mcode's
+/// `pathToFileURL(path).href.replace(/^file:/u, "files:")`
+/// (`chunks/chunk-4MUSMSAM.js:592`, `:9467` `Ynr`).
+pub(crate) fn path_to_mcode_files_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('\\', "/");
+    let with_leading_slash = if normalized.starts_with('/') {
+        normalized
+    } else {
+        format!("/{normalized}")
+    };
+    let mut encoded = String::with_capacity(with_leading_slash.len() + 8);
+    encoded.push_str("files://");
+    for &b in with_leading_slash.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_'
+                    | b'.'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            );
+        if keep {
+            encoded.push(b as char);
+        } else {
+            let _ = write!(encoded, "%{b:02X}");
+        }
+    }
+    encoded
 }
 
 /// Returns whether `data_dir` holds sign-in state from `mcode login`.
@@ -68,20 +367,51 @@ pub fn mcode_active_dir(launcher: &Path) -> Option<PathBuf> {
     canonical_real_path(&active).ok()
 }
 
-/// Builds a confined read-only Reviewer command driving `mcode acp` behind the
-/// host ACP bridge.
+/// Builds a confined read-only Reviewer command driving `mcode acp --no-ptc`
+/// behind the host ACP bridge (`mcode-reviewer-tools`).
+///
+/// Live probe `rd7cb0a5b` showed that `mcode` executes MCP/plugin and account
+/// tools (`mcode-browser`, `website_deploy`, `space_*`) inside `run_code`
+/// without sending ACP `session/request_permission`, so client-side
+/// `PermissionPolicy::Reviewer` refusal alone cannot stop them.
+///
+/// Chosen mechanism (verified in installed `mcode` 0.8.8 `@minimax-ai/code`
+/// sources; applied to reviewer sessions only, leaving [`mcode_acp_worker`]
+/// byte-identical and `isolated-homes/mcode` untouched):
+/// - Dedicated reviewer-only `MINIMAX_DATA_DIR` at
+///   [`mcode_reviewer_data_dir`] (`<state_dir>/isolated-homes/mcode-reviewer`).
+///   Auth bytes are never copied or moved; if unsigned, launches fail closed
+///   asking the user to run `MINIMAX_DATA_DIR=<dir> mcode login`.
+/// - Reviewer `config.yaml` written by [`ensure_mcode_reviewer_config`]:
+///   - `plugins.forbidden: [mcode-browser]` (`chunks/chunk-4P2DW7MH.js:191`,
+///     `chunks/chunk-4MUSMSAM.js:8396` `FORBIDDEN_BY_CONFIG`) removes the
+///     `mcode-browser` plugin.
+///   - `agents.default.tools` (`chunks/chunk-4P2DW7MH.js:192`,
+///     `chunks/chunk-4MUSMSAM.js:9021` `Y0i`) allowlists read/shell/search/
+///     `web_fetch`/`skill` and omits `website_deploy`, `write`, `edit`.
+///   - `agents.default.builtinTools: []`, `agents.default.skills: []`
+///     (`chunks/chunk-4MUSMSAM.js:9471` `ETe`/`X6u`), and
+///     `agents.default.features: { mavis: false, delegation: false }` remove
+///     media/account built-ins, `space` skill loading, Mavis and delegation.
+///   - `beta.ptc: false` (`chunks/chunk-4P2DW7MH.js:195`,
+///     `chunks/chunk-4MUSMSAM.js:18210`) plus `--no-ptc` passed by the ACP
+///     bridge (`chunks/chunk-I7A3F6GJ.js:2`,
+///     `chunks/run-acp-command-5K2CPUXN.js:81`) disable `run_code` (PTC).
+/// - `<data_dir>/v2/sqlite/runtime-state.sqlite` `local_runtime_preferences`
+///   key `standalone-skill-disabled-state` (`chunks/chunk-4MUSMSAM.js:543`,
+///   `:7589`, `:8467`, `:9021` `Q0i`) disables the built-in `space` skill by
+///   `files://` location URI so `Q0i` filters out `space_*` deferred tools.
+/// - `PermissionPolicy::Reviewer` remains active in `acp.rs` as a second layer.
+///
+/// Unverified until a live host probe on the rebuilt daemon: runtime tool-list
+/// and refusal behavior of real `mcode` 0.8.8 against this reviewer data dir
+/// (specifically confirming `space_*` URI matching on live startup).
 ///
 /// Write permissions by role (enforced by the macOS Seatbelt sandbox profile
 /// in `claude.rs` alongside ACP `PermissionPolicy`):
 /// - **Reviewer** (`mcode_acp_reviewer`): the worktree is readable only (never
-///   writable); only `mcode_data_dir`, staging tmp, scratch and the launcher's
-///   `.mcode-active` marker directory are writable. ACP permission requests
-///   use `PermissionPolicy::Reviewer`, which refuses non-host MCP / plugin
-///   tool calls (including `mcode-browser`) with `reject_once_or_cancel` while
-///   keeping the Polyclave `host` MCP server and non-plugin servers in
-///   [`crate::REVIEWER_ALLOWED_USER_MCP_SERVERS`] allowed; mcode has no verified
-///   per-session ACP flag to disable bundled plugin MCP servers without
-///   mutating the shared `isolated-homes/mcode` data directory.
+///   writable); only `mcode_reviewer_data_dir`, staging tmp, scratch and the
+///   launcher's `.mcode-active` marker directory are writable.
 /// - **Worker** (`mcode_acp_worker`): the worktree is writable (with
 ///   `<worktree>/.git` denied), plus `mcode_data_dir`, staging tmp, scratch and
 ///   `.mcode-active`. ACP permission requests use `PermissionPolicy::Worker`.
@@ -99,9 +429,9 @@ pub fn mcode_acp_reviewer(
 ///
 /// Shaped like `agy_acp_worker`: uses `PermissionPolicy::Worker`, passes the
 /// staging tmp directory as an added dir and `ctx.thread` as the resume id,
-/// and shares `mcode_data_dir`, sign-in check, `.mcp.json` refusal, environment
-/// cleanup and host-MCP injection with [`mcode_acp_reviewer`]. See
-/// [`mcode_acp_reviewer`] for the per-role Seatbelt write rules.
+/// and uses `mcode_data_dir`, sign-in check, `.mcp.json` refusal, environment
+/// cleanup and host-MCP injection. See [`mcode_acp_reviewer`] for the per-role
+/// Seatbelt write rules.
 pub fn mcode_acp_worker(
     ctx: &WorkerContext<'_>,
     bridge: &Path,
@@ -129,15 +459,27 @@ fn mcode_acp_command(
     let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let mcode = resolve_cli_binary(ctx.executable)?;
     let active_dir = mcode_active_dir(&mcode);
-    let data_dir = mcode_data_dir(ctx.state_dir)?;
+    let data_dir = if is_worker {
+        mcode_data_dir(ctx.state_dir)?
+    } else {
+        mcode_reviewer_data_dir(ctx.state_dir)?
+    };
     if !is_mcode_signed_in(&data_dir) {
+        let label = if is_worker {
+            "mcode data directory"
+        } else {
+            "mcode reviewer data directory"
+        };
         return Err(Error::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!(
-                "mcode data directory is not signed in; run: MINIMAX_DATA_DIR={} mcode login",
+                "{label} is not signed in; run: MINIMAX_DATA_DIR={} mcode login",
                 data_dir.display()
             ),
         )));
+    }
+    if !is_worker {
+        ensure_mcode_reviewer_config(&data_dir, Some(&mcode))?;
     }
     let opts = AcpBridgeOptions {
         agent: AcpAgent::Mcode,

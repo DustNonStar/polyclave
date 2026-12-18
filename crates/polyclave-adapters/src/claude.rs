@@ -490,9 +490,14 @@ impl MacosSeatbeltIsolation {
         dev_ports: Option<(u16, u16)>,
         first_root_read_only: bool,
     ) -> Result<String, Error> {
+        let home = if vendor == Vendor::Mcode && first_root_read_only {
+            self.state_dir.join("isolated-homes").join("mcode-reviewer")
+        } else {
+            self.isolated_home_for(vendor)
+        };
         self.profile_for_roots(
             vendor,
-            &self.isolated_home_for(vendor),
+            &home,
             roots,
             config,
             mcp_port,

@@ -3421,12 +3421,12 @@ async fn mcode_non_review_dispatch_runs_worker_and_lands_result_commit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn mcode_review_only_run_dispatches_to_fake_mcode_and_returns_valid_verdict() {
-    use polyclave_adapters::mcode_data_dir;
+    use polyclave_adapters::mcode_reviewer_data_dir;
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    // Sign in isolated mcode_data_dir.
-    let data_dir = mcode_data_dir(dir.path()).unwrap();
+    // Sign in isolated mcode_reviewer_data_dir.
+    let data_dir = mcode_reviewer_data_dir(dir.path()).unwrap();
     std::fs::create_dir_all(data_dir.join("auth")).unwrap();
     std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
 
@@ -3882,11 +3882,8 @@ async fn mcode_one_shot_reviewer_uses_acp_bridge_deny_all_and_parses_outcome() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let work = dir.path().join("worktree");
-    let hub_homes = state.join("hub-homes");
-    let isolated_home = hub_homes.join("mcode");
     polyclave_os::create_private_dir(&state).unwrap();
-    polyclave_os::create_private_dir(&hub_homes).unwrap();
-    polyclave_os::create_private_dir(&isolated_home).unwrap();
+    let isolated_home = polyclave_adapters::mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
     // The Worker sandbox cannot nest sandbox-exec, so this protocol test runs
@@ -4025,7 +4022,11 @@ for line in sys.stdin:
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let argv: Vec<String> = serde_json::from_value(records[0]["argv"].clone()).unwrap();
-    assert_eq!(argv.first().map(String::as_str), Some("acp"));
+    assert_eq!(argv, vec!["acp", "--no-ptc"]);
+    assert!(
+        isolated_home.join("config.yaml").is_file(),
+        "one-shot mcode reviewer must write isolated reviewer config.yaml"
+    );
     assert_eq!(records[0]["token_in_env"], false);
     let canonical_work = polyclave_os::canonical_real_path(&work).unwrap();
     let recorded_cwd = polyclave_os::canonical_real_path(std::path::Path::new(
@@ -4285,7 +4286,7 @@ for line in sys.stdin:
 async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
-    let isolated_home = polyclave_adapters::prepare_hub_home(dir.path(), Vendor::Mcode).unwrap();
+    let isolated_home = polyclave_adapters::mcode_reviewer_data_dir(dir.path()).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
 
     set_one_shot_isolation_for_tests(dir.path(), Some(Arc::new(PassThroughOneShotIsolation)));
@@ -4357,6 +4358,16 @@ async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
         perm_reply["result"]["outcome"],
         json!({"outcome": "cancelled"})
     );
+    assert!(
+        isolated_home.join("config.yaml").is_file(),
+        "one-shot mcode reviewer must write isolated reviewer config.yaml"
+    );
+    assert!(
+        isolated_home
+            .join("v2/sqlite/runtime-state.sqlite")
+            .is_file(),
+        "one-shot mcode reviewer must write runtime-state.sqlite space skill disable"
+    );
     hub.close().await;
 }
 
@@ -4365,7 +4376,7 @@ async fn mcode_one_shot_review_with_narration_and_tool_call_stores_verdict() {
 async fn mcode_one_shot_review_with_no_json_escalates_with_vendor_and_model_detail() {
     let (dir, hub, _rx) = test_hub().await;
     let (run_id, _, _) = setup_git_run_fixture(dir.path(), &hub);
-    let isolated_home = polyclave_adapters::prepare_hub_home(dir.path(), Vendor::Mcode).unwrap();
+    let isolated_home = polyclave_adapters::mcode_reviewer_data_dir(dir.path()).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
 
     set_one_shot_isolation_for_tests(dir.path(), Some(Arc::new(PassThroughOneShotIsolation)));
@@ -4777,9 +4788,9 @@ fn one_shot_probe() -> OneShotProbe {
     for d in [&workdir, &fake_home.join(".minimax")] {
         std::fs::create_dir_all(d).unwrap();
     }
-    // The Hub home is provisioned only under an existing, private state dir.
+    // The reviewer home is provisioned only under an existing, private state dir.
     polyclave_os::create_private_dir(&state).unwrap();
-    let home = polyclave_adapters::prepare_hub_home(&state, Vendor::Mcode).unwrap();
+    let home = polyclave_adapters::mcode_reviewer_data_dir(&state).unwrap();
     std::fs::write(home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
     std::fs::write(workdir.join("README.md"), "hello\n").unwrap();
     let marker = fake_home.join(".minimax/marker.txt");
@@ -5289,7 +5300,7 @@ async fn council_mcode_seat_runs_in_a_detached_snapshot_of_head_and_removes_it()
     let (repo, head) = seat_repo_fixture(&state);
     let canonical_repo = polyclave_os::canonical_real_path(&repo).unwrap();
 
-    let isolated_home = polyclave_adapters::prepare_hub_home(&state, Vendor::Mcode).unwrap();
+    let isolated_home = polyclave_adapters::mcode_reviewer_data_dir(&state).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
     let log = state.join("seat.jsonl");
     let fake_mcode = state.join("fake-mcode-seat");
@@ -5411,7 +5422,7 @@ async fn cancelled_council_seat_removes_its_snapshot() {
     let (repo, _head) = seat_repo_fixture(&state);
     let canonical_repo = polyclave_os::canonical_real_path(&repo).unwrap();
 
-    let isolated_home = polyclave_adapters::prepare_hub_home(&state, Vendor::Mcode).unwrap();
+    let isolated_home = polyclave_adapters::mcode_reviewer_data_dir(&state).unwrap();
     std::fs::write(isolated_home.join("auth.json"), "{\"token\":\"ok\"}").unwrap();
     let log = state.join("cancelled-seat.jsonl");
     let pid_file = state.join("cancelled-seat.pid");

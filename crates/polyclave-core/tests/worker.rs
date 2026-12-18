@@ -2519,7 +2519,7 @@ print(json.dumps({"type": "final", "sessionId": "dsh-scratch-1", "reason": {"kin
 #[cfg(unix)]
 #[tokio::test]
 async fn mcode_non_review_run_uses_worker_policy_and_review_only_uses_reviewer_policy() {
-    use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
+    use polyclave_adapters::{mcode_data_dir, mcode_reviewer_data_dir, WorkerIsolation};
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2542,9 +2542,13 @@ async fn mcode_non_review_run_uses_worker_policy_and_review_only_uses_reviewer_p
     }
 
     let mut f = fixture().await;
-    let data_dir = mcode_data_dir(&f._temp.path().join("state")).unwrap();
+    let state = f._temp.path().join("state");
+    let data_dir = mcode_data_dir(&state).unwrap();
     std::fs::create_dir_all(data_dir.join("auth")).unwrap();
     std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+    let reviewer_dir = mcode_reviewer_data_dir(&state).unwrap();
+    std::fs::create_dir_all(reviewer_dir.join("auth")).unwrap();
+    std::fs::write(reviewer_dir.join("auth/token.json"), b"{}").unwrap();
 
     let fake_mcode = f._temp.path().join("fake-mcode");
     std::fs::write(&fake_mcode, "#!/bin/sh\nexit 0\n").unwrap();
@@ -2734,7 +2738,7 @@ async fn failed_cancel_fallback_retains_release_evidence_until_restart() {
 #[cfg(unix)]
 #[tokio::test]
 async fn review_only_runner_routes_every_vendor_as_reviewer_and_fails_closed_without_isolation() {
-    use polyclave_adapters::{mcode_data_dir, WorkerIsolation};
+    use polyclave_adapters::{mcode_reviewer_data_dir, WorkerIsolation};
     use polyclave_proto::Vendor;
     use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
@@ -2800,7 +2804,7 @@ async fn review_only_runner_routes_every_vendor_as_reviewer_and_fails_closed_wit
 
     let f = fixture().await;
     let state = f._temp.path().join("state");
-    let data_dir = mcode_data_dir(&state).unwrap();
+    let data_dir = mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(data_dir.join("auth")).unwrap();
     std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
 
@@ -3288,7 +3292,7 @@ exit 0
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn review_only_real_path_shell_allows_cargo_target_dir_and_blocks_writes_and_loopback() {
-    use polyclave_adapters::{mcode_data_dir, MacosSeatbeltIsolation};
+    use polyclave_adapters::{mcode_reviewer_data_dir, MacosSeatbeltIsolation};
     use polyclave_proto::Vendor;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
@@ -3304,7 +3308,7 @@ async fn review_only_real_path_shell_allows_cargo_target_dir_and_blocks_writes_a
     for d in [&fake_home, &fake_dsh_home, &bin_dir] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mcode_dir = mcode_data_dir(&state).unwrap();
+    let mcode_dir = mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(mcode_dir.join("auth")).unwrap();
     std::fs::write(mcode_dir.join("auth/token.json"), b"{}").unwrap();
 

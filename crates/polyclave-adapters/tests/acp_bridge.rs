@@ -2298,7 +2298,7 @@ fn reviewer_permission_policy_allows_read_shell_network_and_host_and_denies_writ
 #[test]
 fn mcode_acp_reviewer_builds_confined_command_and_refuses_mcp_json_or_unsigned_home() {
     use polyclave_adapters::{
-        mcode_acp_reviewer, mcode_data_dir, Error, WorkerContext, WorkerIsolation,
+        mcode_acp_reviewer, mcode_reviewer_data_dir, Error, WorkerContext, WorkerIsolation,
     };
     use polyclave_proto::{ReasoningEffort, Vendor};
     use std::ffi::OsString;
@@ -2352,7 +2352,7 @@ fn mcode_acp_reviewer_builds_confined_command_and_refuses_mcp_json_or_unsigned_h
         Ok(_) => panic!("unsigned data dir must fail"),
         Err(e) => e,
     };
-    let expected_dir = mcode_data_dir(&state).unwrap();
+    let expected_dir = mcode_reviewer_data_dir(&state).unwrap();
     let expected_hint = format!("MINIMAX_DATA_DIR={} mcode login", expected_dir.display());
     assert!(
         format!("{err:?}").contains(&expected_hint),
@@ -2482,7 +2482,7 @@ fn mcode_acp_bridge_end_to_end_with_fake_mcode() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     let startup = &records[0];
-    assert_eq!(startup["argv"], json!(["acp"]));
+    assert_eq!(startup["argv"], json!(["acp", "--no-ptc"]));
     assert_eq!(
         startup["minimax_data_dir"].as_str(),
         Some(data_dir.to_string_lossy().as_ref())
@@ -3900,4 +3900,268 @@ for line in sys.stdin:
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0]["name"], "host");
     assert_eq!(params["mcpServers"], host_mcp_servers(URL, TOKEN));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_reviewer_isolates_tools_in_reviewer_data_dir_without_touching_worker_dir() {
+    use polyclave_adapters::{
+        mcode_acp_reviewer, mcode_acp_worker, mcode_data_dir, mcode_reviewer_data_dir, Error,
+        WorkerContext, WorkerIsolation,
+    };
+    use polyclave_proto::ReasoningEffort;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    // Include a space in the path to verify percent-encoding (`%20`) in `files://` URIs.
+    let state = dir.path().join("Application Support/state");
+    let worktree = dir.path().join("worktree");
+    let staging = dir.path().join("staging");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    let pkg_root = dir.path().join("mcode prefix");
+    let fake_bin = pkg_root.join("bin/mcode");
+    let pkg_space_skill =
+        pkg_root.join("lib/node_modules/@minimax-ai/code/assets/skills/space/SKILL.md");
+    for d in [
+        &state,
+        &worktree,
+        &staging,
+        &primary,
+        &mirror,
+        fake_bin.parent().unwrap(),
+        pkg_space_skill.parent().unwrap(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&pkg_space_skill, "---\nname: space\n---\n").unwrap();
+
+    let bridge = dir.path().join("polyclaved");
+    std::fs::write(&bridge, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ctx = WorkerContext {
+        executable: &fake_bin,
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 77,
+        token: "turn-secret-token",
+        model: Some("MiniMax-M4"),
+        reasoning_effort: Some(ReasoningEffort::High),
+        codex_service_tier: None,
+        thread: None,
+    };
+
+    // 1. Sign in ONLY the Worker data dir (`isolated-homes/mcode`).
+    let worker_dir = mcode_data_dir(&state).unwrap();
+    std::fs::create_dir_all(worker_dir.join("auth")).unwrap();
+    std::fs::write(worker_dir.join("auth/token.json"), b"{\"worker\":true}").unwrap();
+
+    // Reviewer MUST still refuse because `isolated-homes/mcode-reviewer` is unsigned,
+    // and must never copy/move auth bytes or mutate `isolated-homes/mcode`.
+    let reviewer_dir = mcode_reviewer_data_dir(&state).unwrap();
+    assert_ne!(reviewer_dir, worker_dir);
+    assert!(reviewer_dir.ends_with("isolated-homes/mcode-reviewer"));
+    let unsigned_err = match mcode_acp_reviewer(&ctx, &bridge, Some(&PassThroughIsolation)) {
+        Ok(_) => panic!("unsigned reviewer data dir must fail even when worker dir is signed in"),
+        Err(e) => e,
+    };
+    let expected_hint = format!("MINIMAX_DATA_DIR={} mcode login", reviewer_dir.display());
+    assert!(
+        format!("{unsigned_err:?}").contains(&expected_hint),
+        "error must name `{expected_hint}`, got: {unsigned_err:?}"
+    );
+    assert!(!reviewer_dir.join("auth").exists());
+    assert!(!reviewer_dir.join("auth.json").exists());
+    assert!(!worker_dir.join("config.yaml").exists());
+    assert!(!worker_dir.join("v2").exists());
+
+    // 2. Sign in the reviewer data dir separately and pre-populate an unrelated disabled URI
+    //    to verify merging preserves existing entries.
+    std::fs::create_dir_all(reviewer_dir.join("auth")).unwrap();
+    std::fs::write(reviewer_dir.join("auth/token.json"), b"{\"reviewer\":true}").unwrap();
+    let sqlite_dir = reviewer_dir.join("v2/sqlite");
+    std::fs::create_dir_all(&sqlite_dir).unwrap();
+    let db_path = sqlite_dir.join("runtime-state.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE local_runtime_preferences (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO local_runtime_preferences (key, value_json) VALUES (?1, ?2)",
+            rusqlite::params![
+                "standalone-skill-disabled-state",
+                r#"{"version":1,"disabledLocationUris":["files:///existing/custom/SKILL.md"]}"#
+            ],
+        )
+        .unwrap();
+    }
+
+    let rev_cmd = mcode_acp_reviewer(&ctx, &bridge, Some(&PassThroughIsolation)).unwrap();
+    let rev_parsed = polyclave_adapters::acp::parse_acp_bridge_args(&rev_cmd.args[1..]).unwrap();
+    assert_eq!(rev_parsed.data_dir, reviewer_dir);
+    assert_eq!(rev_parsed.permission_policy, PermissionPolicy::Reviewer);
+    assert!(rev_cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "MINIMAX_DATA_DIR" && v == reviewer_dir.as_os_str()));
+
+    // Verify reviewer config.yaml carries every verified isolation setting.
+    let cfg = std::fs::read_to_string(reviewer_dir.join("config.yaml")).unwrap();
+    assert!(cfg.contains("forbidden:\n    - mcode-browser"), "{cfg}");
+    assert!(cfg.contains("- read\n"), "{cfg}");
+    assert!(cfg.contains("- bash\n"), "{cfg}");
+    assert!(cfg.contains("- grep\n"), "{cfg}");
+    assert!(cfg.contains("- glob\n"), "{cfg}");
+    assert!(cfg.contains("- web_fetch\n"), "{cfg}");
+    assert!(cfg.contains("- skill\n"), "{cfg}");
+    assert!(!cfg.contains("website_deploy"), "{cfg}");
+    assert!(!cfg.contains("- write\n"), "{cfg}");
+    assert!(!cfg.contains("- edit\n"), "{cfg}");
+    assert!(cfg.contains("builtinTools: []"), "{cfg}");
+    assert!(cfg.contains("skills: []"), "{cfg}");
+    assert!(cfg.contains("mavis: false"), "{cfg}");
+    assert!(cfg.contains("delegation: false"), "{cfg}");
+    assert!(cfg.contains("ptc: false"), "{cfg}");
+
+    // Verify runtime-state.sqlite disabled both seeded and package space SKILL.md URIs
+    // with `%20` percent-encoding, preserved the pre-existing URI, and did not touch migrations.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let raw: String = conn
+        .query_row(
+            "SELECT value_json FROM local_runtime_preferences WHERE key = 'standalone-skill-disabled-state'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(val["version"], 1);
+    let uris: Vec<&str> = val["disabledLocationUris"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        uris.contains(&"files:///existing/custom/SKILL.md"),
+        "existing disabled URI must be preserved: {uris:?}"
+    );
+    assert!(
+        uris.iter().any(|u| u.starts_with("files:///")
+            && u.contains("Application%20Support")
+            && u.ends_with("/isolated-homes/mcode-reviewer/.builtin-skills/space/SKILL.md")),
+        "seeded space skill URI missing or unencoded: {uris:?}"
+    );
+    assert!(
+        uris.iter().any(|u| u.starts_with("files:///")
+            && u.contains("mcode%20prefix")
+            && u.ends_with("/lib/node_modules/@minimax-ai/code/assets/skills/space/SKILL.md")),
+        "package space skill URI missing or unencoded: {uris:?}"
+    );
+    let migrations_table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'local_runtime_schema_migrations'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    assert!(
+        migrations_table.is_none(),
+        "reviewer setup must not create or alter local_runtime_schema_migrations"
+    );
+
+    // 3. Worker launch remains byte-identical: uses `isolated-homes/mcode` and leaves it untouched.
+    let worker_cmd = mcode_acp_worker(&ctx, &bridge, Some(&PassThroughIsolation)).unwrap();
+    let worker_parsed =
+        polyclave_adapters::acp::parse_acp_bridge_args(&worker_cmd.args[1..]).unwrap();
+    assert_eq!(worker_parsed.data_dir, worker_dir);
+    assert_eq!(worker_parsed.permission_policy, PermissionPolicy::Worker);
+    assert!(worker_cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "MINIMAX_DATA_DIR" && v == worker_dir.as_os_str()));
+    assert!(
+        !worker_dir.join("config.yaml").exists(),
+        "worker data dir must not receive reviewer config.yaml"
+    );
+    assert!(
+        !worker_dir.join("v2").exists(),
+        "worker data dir must not receive reviewer runtime-state.sqlite"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcode_acp_bridge_passes_no_ptc_for_reviewer_and_deny_all_but_not_worker() {
+    use polyclave_adapters::acp::{run_acp_bridge, AcpAgent, AcpBridgeOptions};
+
+    let _guard = MCODE_ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("isolated-mcode");
+    let cwd = dir.path().join("worktree");
+    std::fs::create_dir_all(data_dir.join("auth")).unwrap();
+    std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let fake_mcode = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcode/mcode");
+
+    for (policy, expected_argv) in [
+        (PermissionPolicy::Worker, json!(["acp"])),
+        (PermissionPolicy::Reviewer, json!(["acp", "--no-ptc"])),
+        (PermissionPolicy::DenyAll, json!(["acp", "--no-ptc"])),
+    ] {
+        let log_path = dir.path().join(format!("mcode-{policy:?}.jsonl"));
+        std::env::set_var("FAKE_MCODE_LOG", &log_path);
+        std::env::set_var("FAKE_MCODE_MODE", "ok");
+        let opts = AcpBridgeOptions {
+            agent: AcpAgent::Mcode,
+            executable: fake_mcode.clone(),
+            data_dir: data_dir.clone(),
+            cwd: cwd.clone(),
+            add_dirs: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            resume: None,
+            mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+            permission_policy: policy,
+            strict_resume: false,
+        };
+        let mut out = Vec::new();
+        let code = run_acp_bridge(&opts, "check", Some("turn-key"), &mut out);
+        std::env::remove_var("FAKE_MCODE_LOG");
+        std::env::remove_var("FAKE_MCODE_MODE");
+        assert_eq!(code, 0, "{policy:?}: {}", String::from_utf8_lossy(&out));
+        let first_line = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned();
+        let startup: serde_json::Value = serde_json::from_str(&first_line).unwrap();
+        assert_eq!(
+            startup["argv"], expected_argv,
+            "unexpected argv for {policy:?}: {startup}"
+        );
+    }
 }

@@ -29,7 +29,8 @@ pub use dsh::{
     render_dsh_patch_yaml_for_profile, render_dsh_patch_yaml_with_effort,
 };
 pub use mcode::{
-    is_mcode_signed_in, mcode_acp_reviewer, mcode_acp_worker, mcode_active_dir, mcode_data_dir,
+    ensure_mcode_reviewer_config, is_mcode_signed_in, mcode_acp_reviewer, mcode_acp_worker,
+    mcode_active_dir, mcode_data_dir, mcode_reviewer_data_dir, MCODE_REVIEWER_CONFIG_YAML,
 };
 pub use minimax::{run_text, MmxError, MmxMessage, MmxReply, MmxTextRequest, MmxUsage};
 

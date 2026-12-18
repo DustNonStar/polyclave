@@ -4821,7 +4821,9 @@ fn mcode_vendor_capabilities_match_reviewer_contract() {
 #[cfg(target_os = "macos")]
 #[test]
 fn mcode_reviewer_seatbelt_profile_keeps_worktree_read_only_and_data_dir_writable() {
-    use polyclave_adapters::{mcode_acp_reviewer, mcode_data_dir, MacosSeatbeltIsolation};
+    use polyclave_adapters::{
+        mcode_acp_reviewer, mcode_data_dir, mcode_reviewer_data_dir, MacosSeatbeltIsolation,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
@@ -4835,7 +4837,8 @@ fn mcode_reviewer_seatbelt_profile_keeps_worktree_read_only_and_data_dir_writabl
         std::fs::create_dir_all(d).unwrap();
     }
 
-    let data_dir = mcode_data_dir(&state).unwrap();
+    let worker_dir = mcode_data_dir(&state).unwrap();
+    let data_dir = mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(data_dir.join("auth")).unwrap();
     std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
 
@@ -4870,7 +4873,11 @@ fn mcode_reviewer_seatbelt_profile_keeps_worktree_read_only_and_data_dir_writabl
         .expect("allow file-write* rule");
     assert!(
         write_line.contains(&format!("(subpath \"{}\")", data_dir.display())),
-        "data_dir must be writable: {write_line}"
+        "reviewer data_dir must be writable: {write_line}"
+    );
+    assert!(
+        !write_line.contains(&format!("(subpath \"{}\")", worker_dir.display())),
+        "worker data_dir must NOT be writable for mcode Reviewer: {write_line}"
     );
     assert!(
         !write_line.contains(&format!("(subpath \"{}\")", worktree.display())),
@@ -4888,7 +4895,7 @@ fn mcode_reviewer_seatbelt_profile_keeps_worktree_read_only_and_data_dir_writabl
 #[cfg(target_os = "macos")]
 #[test]
 fn mcode_reviewer_seatbelt_allows_data_dir_writes_and_blocks_worktree_writes() {
-    use polyclave_adapters::{mcode_acp_reviewer, mcode_data_dir, MacosSeatbeltIsolation};
+    use polyclave_adapters::{mcode_acp_reviewer, mcode_reviewer_data_dir, MacosSeatbeltIsolation};
     use std::process::Command;
 
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -4913,7 +4920,7 @@ fn mcode_reviewer_seatbelt_allows_data_dir_writes_and_blocks_worktree_writes() {
     std::fs::write(worktree.join("README.md"), b"hello").unwrap();
     std::fs::write(fake_minimax.join("secret.json"), b"secret").unwrap();
 
-    let data_dir = mcode_data_dir(&state).unwrap();
+    let data_dir = mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(data_dir.join("auth")).unwrap();
     std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
 
@@ -5025,7 +5032,7 @@ fn mcode_active_dir_follows_install_json_and_ignores_foreign_prefixes() {
 #[cfg(target_os = "macos")]
 #[test]
 fn mcode_reviewer_seatbelt_allows_only_the_launcher_marker_dir_in_the_install() {
-    use polyclave_adapters::{mcode_acp_reviewer, mcode_data_dir, MacosSeatbeltIsolation};
+    use polyclave_adapters::{mcode_acp_reviewer, mcode_reviewer_data_dir, MacosSeatbeltIsolation};
     use std::process::Command;
 
     let dir = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -5059,7 +5066,7 @@ fn mcode_reviewer_seatbelt_allows_only_the_launcher_marker_dir_in_the_install() 
         ),
     )
     .unwrap();
-    let data_dir = mcode_data_dir(&state).unwrap();
+    let data_dir = mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(data_dir.join("auth")).unwrap();
     std::fs::write(data_dir.join("auth/token.json"), b"{}").unwrap();
 
@@ -5126,7 +5133,8 @@ fi
 #[test]
 fn mcode_worker_seatbelt_profile_makes_worktree_writable_and_keeps_git_and_minimax_denied() {
     use polyclave_adapters::{
-        mcode_acp_reviewer, mcode_acp_worker, mcode_data_dir, MacosSeatbeltIsolation,
+        mcode_acp_reviewer, mcode_acp_worker, mcode_data_dir, mcode_reviewer_data_dir,
+        MacosSeatbeltIsolation,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -5198,7 +5206,11 @@ fn mcode_worker_seatbelt_profile_makes_worktree_writable_and_keeps_git_and_minim
         "real ~/.minimax must remain in sensitive_reads denial: {worker_profile}"
     );
 
-    // Reviewer profile for the same context still keeps the worktree read-only.
+    // Reviewer profile for the same context still keeps the worktree read-only
+    // and uses the separate reviewer data dir instead of the Worker data dir.
+    let reviewer_dir = mcode_reviewer_data_dir(&state).unwrap();
+    std::fs::create_dir_all(reviewer_dir.join("auth")).unwrap();
+    std::fs::write(reviewer_dir.join("auth/token.json"), b"{}").unwrap();
     let reviewer_cmd = mcode_acp_reviewer(&ctx, fake_bridge, Some(&iso)).unwrap();
     let reviewer_profile = reviewer_cmd.args[1].to_str().unwrap();
     let reviewer_write_line = reviewer_profile
@@ -5208,6 +5220,14 @@ fn mcode_worker_seatbelt_profile_makes_worktree_writable_and_keeps_git_and_minim
     assert!(
         !reviewer_write_line.contains(&format!("(subpath \"{}\")", worktree.display())),
         "worktree must remain NOT writable for mcode Reviewer: {reviewer_write_line}"
+    );
+    assert!(
+        reviewer_write_line.contains(&format!("(subpath \"{}\")", reviewer_dir.display())),
+        "reviewer data_dir must be writable for mcode Reviewer: {reviewer_write_line}"
+    );
+    assert!(
+        !reviewer_write_line.contains(&format!("(subpath \"{}\")", data_dir.display())),
+        "worker data_dir must NOT be writable for mcode Reviewer: {reviewer_write_line}"
     );
 }
 
@@ -5682,7 +5702,7 @@ fi
 fn reviewer_adapters_set_private_cargo_target_dir_and_vendor_shell_args() {
     use polyclave_adapters::{
         agy_acp_reviewer, claude_reviewer, claude_reviewer_args, codex_reviewer, dsh_reviewer_from,
-        mcode_acp_reviewer, mcode_data_dir, tmp_worker_scratch_dir,
+        mcode_acp_reviewer, mcode_reviewer_data_dir, tmp_worker_scratch_dir,
     };
 
     polyclave_adapters::set_claude_keychain_disabled(true);
@@ -5738,7 +5758,7 @@ fn reviewer_adapters_set_private_cargo_target_dir_and_vendor_shell_args() {
     ] {
         std::fs::create_dir_all(path).unwrap();
     }
-    let mcode_dir = mcode_data_dir(&state).unwrap();
+    let mcode_dir = mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(mcode_dir.join("auth")).unwrap();
     std::fs::write(mcode_dir.join("auth/token.json"), b"{}").unwrap();
 
@@ -5838,7 +5858,7 @@ fn reviewer_seatbelt_profile_allows_outbound_443_and_denies_git_writes_and_allow
 {
     use polyclave_adapters::{
         agy_acp_reviewer, claude_reviewer, codex_reviewer, dsh_reviewer_from, mcode_acp_reviewer,
-        mcode_data_dir, MacosSeatbeltIsolation,
+        mcode_reviewer_data_dir, MacosSeatbeltIsolation,
     };
     use std::process::Command;
 
@@ -5859,7 +5879,7 @@ fn reviewer_seatbelt_profile_allows_outbound_443_and_denies_git_writes_and_allow
     ] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mcode_dir = mcode_data_dir(&state).unwrap();
+    let mcode_dir = mcode_reviewer_data_dir(&state).unwrap();
     std::fs::create_dir_all(mcode_dir.join("auth")).unwrap();
     std::fs::write(mcode_dir.join("auth/token.json"), b"{}").unwrap();
 
