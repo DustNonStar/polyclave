@@ -93,8 +93,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-17)
 
-- **Active:** none. review-correction-prompt merged (below): a review_only correction names the refused calls and tells the reviewer not to retry them. acp-reviewer-reject is archived.
-- **Open direction (user, 2026-12-17):** align the reviewer with design 24-verification §2 (a read-only review runs existing checks): allow shell and tests while the worktree and `.git` stay read-only. Whether reviewers get network (loopback only, or open like Workers per 22-worker-network) waits for the user.
+- **Active (user, 2026-12-17):** `reviewer-shell`: a read-only review may run existing checks and has the same network as Workers, while the worktree and `.git` stay read-only (spec 22 and 24, 2026-12-17). Work list: [reviewer-shell](docs/superpowers/plans/2026-12-17-polyclave-v5-reviewer-shell.md). review-correction-prompt merged (below).
 - **Next (user, 2026-12-17):** A-class group 3, then group 5 and the loose gaps, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-17, for a-blind-review):** Worker `agy` / `gemini-4-neon-medium` / medium; review `mcode` / `MiniMax-M4` / max, `review_only`. Before that: Worker `dsh` / `deepseek-official/deepseek-flash` / max with review `agy` / `gemini-4-hydrogen-medium`.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
