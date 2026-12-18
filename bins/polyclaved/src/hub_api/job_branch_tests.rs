@@ -3153,18 +3153,22 @@ async fn lead_merge_settlement_refuses_changed_missing_invalid_base_and_empty_ra
         .write(move |db| {
             db.execute(
                 "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
-                 VALUES('w-bad-1','W1','worker',?1,'api','m1','now'),
-                       ('w-bad-2','W2','worker',?1,'api','m1','now')",
+                 VALUES('w-chg-1','W1','worker',?1,'api','m1','now'),
+                       ('w-chg-2','W2','worker',?1,'api','m1','now'),
+                       ('w-miss-1','W3','worker',?1,'api','m1','now'),
+                       ('w-miss-2','W4','worker',?1,'api','m1','now'),
+                       ('w-bad-base','W5','worker',?1,'api','m1','now'),
+                       ('w-empty-range','W6','worker',?1,'api','m1','now')",
                 [&repo_db],
             )?;
             db.execute(
                 "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
-                 VALUES('r-chg-1','t-rebased-changed','hub','w-bad-1','req-chg-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
-                       ('r-chg-2','t-rebased-changed','hub','w-bad-2','req-chg-2',?1,'agy','task2','mirror','lead/rebased-bad',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:02Z','2026-12-18T00:00:02Z'),
-                       ('r-miss-1','t-rebased-missing','hub','w-bad-1','req-miss-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
-                       ('r-miss-2','t-rebased-missing','hub','w-bad-2','req-miss-2',?1,'agy','task2','mirror','lead/rebased-bad',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:02Z','2026-12-18T00:00:02Z'),
-                       ('r-bad-base','t-bad-base','hub','w-bad-1','req-bad-base',?1,'agy','task1','mirror','main','not-a-sha',?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
-                       ('r-empty-range','t-empty-range','hub','w-bad-1','req-empty-range',?1,'agy','task1','mirror','main',?3,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z')",
+                 VALUES('r-chg-1','t-rebased-changed','hub','w-chg-1','req-chg-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-chg-2','t-rebased-changed','hub','w-chg-2','req-chg-2',?1,'agy','task2','mirror','lead/rebased-bad',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:02Z','2026-12-18T00:00:02Z'),
+                       ('r-miss-1','t-rebased-missing','hub','w-miss-1','req-miss-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-miss-2','t-rebased-missing','hub','w-miss-2','req-miss-2',?1,'agy','task2','mirror','lead/rebased-bad',?3,?4,'done','agent',NULL,0,'2026-12-18T00:00:02Z','2026-12-18T00:00:02Z'),
+                       ('r-bad-base','t-bad-base','hub','w-bad-base','req-bad-base',?1,'agy','task1','mirror','main','not-a-sha',?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-empty-range','t-empty-range','hub','w-empty-range','req-empty-range',?1,'agy','task1','mirror','main',?3,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z')",
                 params![repo_db, base_db, c1_db, c2_db],
             )?;
             Ok(())
@@ -3351,6 +3355,129 @@ async fn lead_merge_settlement_ancestor_run_reports_ancestor_verified_by() {
         .unwrap()
         .expect("settlement stored");
     assert_eq!(stored.runs[0].verified_by, "ancestor");
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_refuses_merge_commit_and_non_ancestor_base_in_run_range() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Side branch with a regular commit whose patch will be cherry-picked onto main.
+    git_cmd(&repo, &["checkout", "-b", "lead/side-commit"]);
+    std::fs::write(repo.join("good.txt"), "good\n").unwrap();
+    git_cmd(&repo, &["add", "good.txt"]);
+    git_cmd(&repo, &["commit", "-m", "good change"]);
+    let good_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Run branch merges the side branch with --no-ff and introduces an extra unverified file
+    // in the merge commit itself (git cherry omits merge commits).
+    git_cmd(&repo, &["checkout", "-b", "lead/with-merge", &base_sha]);
+    git_cmd(
+        &repo,
+        &["merge", "--no-ff", "--no-commit", "lead/side-commit"],
+    );
+    std::fs::write(repo.join("evil.txt"), "evil\n").unwrap();
+    git_cmd(&repo, &["add", "evil.txt"]);
+    git_cmd(&repo, &["commit", "-m", "merge with extra file"]);
+    let merge_result_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Main advances with an unrelated commit and cherry-picks only good_sha.
+    git_cmd(&repo, &["checkout", "main"]);
+    std::fs::write(repo.join("docs.txt"), "unrelated docs\n").unwrap();
+    git_cmd(&repo, &["add", "docs.txt"]);
+    git_cmd(&repo, &["commit", "-m", "unrelated main commit"]);
+    let unrelated_main_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    git_cmd(&repo, &["cherry-pick", &good_sha]);
+    let merged_sha = git_cmd(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    for tid in ["t-merge-in-range", "t-non-ancestor-base"] {
+        insert_ticket(&hub.store, tid, "hub", &repo_str, 2, "active");
+    }
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let merge_res_db = merge_result_sha.clone();
+    let good_db = good_sha.clone();
+    let unrelated_db = unrelated_main_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-merge-1','WM','worker',?1,'api','m1','now'),
+                       ('w-nonanc-1','WN','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                 VALUES('r-merge-1','t-merge-in-range','hub','w-merge-1','req-merge-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z'),
+                       ('r-nonanc-1','t-non-ancestor-base','hub','w-nonanc-1','req-nonanc-1',?1,'agy','task1','mirror','main',?4,?5,'done','agent',NULL,0,'2026-12-18T00:00:01Z','2026-12-18T00:00:01Z')",
+                params![repo_db, base_db, merge_res_db, unrelated_db, good_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+
+    // 1. Merge commit inside <base_sha>..<result_sha> is refused and names the Run.
+    let merge_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-merge-in-range/settle-lead-merge",
+            json!({ "merged_sha": merged_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(merge_res.status(), StatusCode::CONFLICT);
+    let merge_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(merge_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let merge_msg = merge_body["message"].as_str().unwrap_or("");
+    assert!(
+        merge_msg.contains("r-merge-1")
+            && merge_msg.contains("merge commit")
+            && merge_msg.contains(&merge_result_sha),
+        "expected r-merge-1, merge commit, and {merge_result_sha} in {merge_body:?}"
+    );
+    assert!(hub
+        .store
+        .lead_merge_settlement("t-merge-in-range")
+        .unwrap()
+        .is_none());
+
+    // 2. base_sha that is not an ancestor of result_sha is refused and names the Run.
+    let nonanc_res = app
+        .oneshot(authed_post(
+            "/api/tickets/t-non-ancestor-base/settle-lead-merge",
+            json!({ "merged_sha": merged_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(nonanc_res.status(), StatusCode::CONFLICT);
+    let nonanc_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(nonanc_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let nonanc_msg = nonanc_body["message"].as_str().unwrap_or("");
+    assert!(
+        nonanc_msg.contains("r-nonanc-1")
+            && nonanc_msg.contains(&unrelated_main_sha)
+            && nonanc_msg.contains("not an ancestor"),
+        "expected r-nonanc-1, {unrelated_main_sha}, and not an ancestor in {nonanc_body:?}"
+    );
+    assert!(hub
+        .store
+        .lead_merge_settlement("t-non-ancestor-base")
+        .unwrap()
+        .is_none());
 
     hub.close().await;
 }

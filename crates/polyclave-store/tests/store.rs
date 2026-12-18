@@ -4431,7 +4431,10 @@ fn lead_merge_settlement_reads_old_rows_and_json_as_ancestor_and_persists_verifi
     // Fresh settlement persists patch_equivalent and reads it back.
     reopened
         .write(|db| {
-            db.execute("DELETE FROM ticket_lead_merges WHERE ticket_id='ticket'", [])?;
+            db.execute(
+                "DELETE FROM ticket_lead_merges WHERE ticket_id='ticket'",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();

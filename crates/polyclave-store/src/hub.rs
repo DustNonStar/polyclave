@@ -169,6 +169,12 @@ pub struct LeadMergeRunEvidence {
     pub verified_by: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeadMergeCandidate {
+    pub run: LeadMergeRunEvidence,
+    pub base_sha: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeadMergeSettlement {
     pub ticket_id: String,
@@ -1174,13 +1180,13 @@ impl Store {
         ticket: &str,
     ) -> Result<(String, String, Vec<LeadMergeRunEvidence>)> {
         let (repo, status, runs) = self.lead_merge_candidates_with_base(ticket)?;
-        Ok((repo, status, runs.into_iter().map(|(run, _)| run).collect()))
+        Ok((repo, status, runs.into_iter().map(|c| c.run).collect()))
     }
 
     pub fn lead_merge_candidates_with_base(
         &self,
         ticket: &str,
-    ) -> Result<(String, String, Vec<(LeadMergeRunEvidence, String)>)> {
+    ) -> Result<(String, String, Vec<LeadMergeCandidate>)> {
         let ticket = ticket.to_owned();
         self.read(move |db| {
             let t = load_ticket(db, &ticket).map_err(|e| match e {
@@ -1644,7 +1650,7 @@ fn query_lead_merge_rows(db: &Connection, ticket: &str) -> Result<Vec<LeadMergeR
 fn query_lead_merge_runs_with_base(
     db: &Connection,
     ticket: &str,
-) -> Result<Vec<(LeadMergeRunEvidence, String)>> {
+) -> Result<Vec<LeadMergeCandidate>> {
     let mut stmt = db.prepare(
         "SELECT id, result_sha, base_sha FROM runs
          WHERE ticket_id=?1
@@ -1656,14 +1662,14 @@ fn query_lead_merge_runs_with_base(
     )?;
     let runs = stmt
         .query_map([ticket], |r| {
-            Ok((
-                LeadMergeRunEvidence {
+            Ok(LeadMergeCandidate {
+                run: LeadMergeRunEvidence {
                     run_id: r.get(0)?,
                     result_sha: r.get(1)?,
                     verified_by: default_lead_merge_verified_by(),
                 },
-                r.get(2)?,
-            ))
+                base_sha: r.get(2)?,
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(runs)
@@ -1671,7 +1677,7 @@ fn query_lead_merge_runs_with_base(
 fn query_lead_merge_runs(db: &Connection, ticket: &str) -> Result<Vec<LeadMergeRunEvidence>> {
     Ok(query_lead_merge_runs_with_base(db, ticket)?
         .into_iter()
-        .map(|(run, _)| run)
+        .map(|c| c.run)
         .collect())
 }
 pub(crate) fn publish_ticket(db: &Connection, id: &str) -> Result<TicketIntent> {

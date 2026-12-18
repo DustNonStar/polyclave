@@ -1615,7 +1615,9 @@ impl Hub {
         }
 
         let mut verified_runs = Vec::with_capacity(candidates.len());
-        for (mut run, base_sha) in candidates {
+        for candidate in candidates {
+            let mut run = candidate.run;
+            let base_sha = candidate.base_sha;
             if !is_full_commit_sha(&run.result_sha) {
                 return Err(polyclave_store::Error::Refused(format!(
                     "run {} result_sha `{}` is not a valid commit SHA",
@@ -1671,6 +1673,36 @@ impl Hub {
                     run.run_id, run.result_sha
                 )));
             }
+            let base_is_ancestor = run_clean_git(
+                repo_path,
+                &["merge-base", "--is-ancestor", &base_sha, &run.result_sha],
+            )
+            .map_err(polyclave_store::Error::Refused)?;
+            if !base_is_ancestor.status.success() {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and base_sha {base_sha} is not an ancestor of {}",
+                    run.run_id, run.result_sha, run.result_sha
+                )));
+            }
+            let range = format!("{base_sha}..{}", run.result_sha);
+            let merges = run_clean_git(repo_path, &["rev-list", "--merges", &range])
+                .map_err(polyclave_store::Error::Refused)?;
+            if !merges.status.success() {
+                let stderr = String::from_utf8_lossy(&merges.stderr).trim().to_owned();
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and git rev-list --merges failed: {stderr}",
+                    run.run_id, run.result_sha
+                )));
+            }
+            let merges_stdout = String::from_utf8_lossy(&merges.stdout);
+            if let Some(first_merge) = merges_stdout.lines().find(|l| !l.trim().is_empty()) {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and commit range {range} contains merge commit {} which cannot be verified as patch-equivalent",
+                    run.run_id,
+                    run.result_sha,
+                    first_merge.trim()
+                )));
+            }
             let cherry = run_clean_git(
                 repo_path,
                 &["cherry", &merged_sha, &run.result_sha, &base_sha],
@@ -1689,11 +1721,8 @@ impl Hub {
                     run.run_id, run.result_sha
                 ))
             })?;
-            match parse_git_cherry_output(stdout) {
-                Ok(_) => {
-                    run.verified_by = "patch_equivalent".to_owned();
-                    verified_runs.push(run);
-                }
+            let matched = match parse_git_cherry_output(stdout) {
+                Ok(matched) => matched,
                 Err(GitCherryParseError::MissingCommit(missing_sha)) => {
                     return Err(polyclave_store::Error::Refused(format!(
                         "run {} result_sha {} is not an ancestor of {merged_sha} and commit {missing_sha} has no patch-equivalent in {merged_sha}",
@@ -1702,8 +1731,8 @@ impl Hub {
                 }
                 Err(GitCherryParseError::EmptyRange) => {
                     return Err(polyclave_store::Error::Refused(format!(
-                        "run {} result_sha {} is not an ancestor of {merged_sha} and commit range {base_sha}..{} is empty",
-                        run.run_id, run.result_sha, run.result_sha
+                        "run {} result_sha {} is not an ancestor of {merged_sha} and commit range {range} is empty",
+                        run.run_id, run.result_sha
                     )));
                 }
                 Err(GitCherryParseError::UnexpectedLine(line)) => {
@@ -1712,7 +1741,45 @@ impl Hub {
                         run.run_id, run.result_sha
                     )));
                 }
+            };
+            let unmerged_count = run_clean_git(
+                repo_path,
+                &[
+                    "rev-list",
+                    "--count",
+                    &run.result_sha,
+                    "--not",
+                    &merged_sha,
+                    &base_sha,
+                ],
+            )
+            .map_err(polyclave_store::Error::Refused)?;
+            if !unmerged_count.status.success() {
+                let stderr = String::from_utf8_lossy(&unmerged_count.stderr)
+                    .trim()
+                    .to_owned();
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and git rev-list --count failed: {stderr}",
+                    run.run_id, run.result_sha
+                )));
             }
+            let expected = String::from_utf8_lossy(&unmerged_count.stdout)
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| {
+                    polyclave_store::Error::Refused(format!(
+                        "run {} result_sha {} is not an ancestor of {merged_sha} and git rev-list --count returned invalid count",
+                        run.run_id, run.result_sha
+                    ))
+                })?;
+            if matched != expected {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "run {} result_sha {} is not an ancestor of {merged_sha} and git cherry verified only {matched} of {expected} commits in {range}",
+                    run.run_id, run.result_sha
+                )));
+            }
+            run.verified_by = "patch_equivalent".to_owned();
+            verified_runs.push(run);
         }
 
         self.store
