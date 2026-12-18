@@ -1675,10 +1675,8 @@ while idx < len(argv) and argv[idx] == "--patch":
 assert patch_path is not None, argv
 assert "--model" not in argv, argv
 rest = argv[idx:]
-assert rest[:5] == ["--json", "--permission-mode", "read-only", "--approval-policy", "never"], rest
-assert "--add-dir" not in rest, rest
+assert rest[:5] == ["--json", "--permission-mode", "workspace-write", "--approval-policy", "never"], rest
 assert rest[-1] == "-", rest
-assert os.environ.get("DSH_PERMISSION_MODE") == "read-only", os.environ
 assert "--add-dir" in rest, rest
 
 assert os.environ.get("DSH_PERMISSION_MODE") == "workspace-write", os.environ
