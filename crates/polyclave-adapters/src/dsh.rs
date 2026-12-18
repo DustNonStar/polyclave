@@ -621,10 +621,15 @@ fn dsh_command_from(
     if review_only {
         // Under Polyclave's outer host-verified Seatbelt, dsh uses
         // `danger-full-access` so its shell runs without nested `sandbox-exec`.
-        // Disable dsh's built-in file-mutation tools while outer Seatbelt keeps
-        // the worktree and `.git` read-only.
+        // Cordis `--patch` replaces `target.config` wholesale
+        // (`@deepseek-ai/cordis-plugin-include/src/patch.ts`), so restate all
+        // `tool-fs` tool switches (`@deepseek-ai/dsh-tool-fs/src/index.ts`):
+        // keep `read` and `readImage` enabled while disabling the three
+        // file-mutation tools (`write`, `edit`, `applyPatch`); schemastery
+        // supplies the numeric read-cap defaults. Outer Seatbelt remains the
+        // real write barrier for the worktree and `.git`.
         yaml.push_str(
-            "- id: tool-fs\n  config:\n    write: false\n    edit: false\n    applyPatch: false\n",
+            "- id: tool-fs\n  config:\n    read: true\n    readImage: true\n    write: false\n    edit: false\n    applyPatch: false\n",
         );
     }
     let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;

@@ -5544,7 +5544,7 @@ fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() 
     let dsh_patch = std::fs::read_to_string(polyclave_adapters::tmp_dsh_patch_path(&state, 91))
         .expect("dsh reviewer patch overlay");
     assert!(dsh_patch.contains(
-        "- id: tool-fs\n  config:\n    write: false\n    edit: false\n    applyPatch: false\n"
+        "- id: tool-fs\n  config:\n    read: true\n    readImage: true\n    write: false\n    edit: false\n    applyPatch: false\n"
     ));
 
     assert_eq!(
@@ -5937,5 +5937,219 @@ fn reviewer_seatbelt_profile_allows_outbound_443_and_denies_git_writes_and_allow
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(cargo_target.join("probe.txt").is_file());
+    }
+}
+
+#[test]
+fn dsh_reviewer_overlay_restates_tool_fs_reads_and_disables_mutations() {
+    use polyclave_adapters::{dsh_reviewer_from, tmp_dsh_patch_path};
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let dsh_home = root.join("user-dsh");
+    let headless_dir = dsh_home.join("profiles/headless");
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &headless_dir,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    // Even if a user's headless profile overrides `tool-fs`, Polyclave's
+    // reviewer overlay is applied last and restates the full `tool-fs` switches
+    // (`read: true`, `readImage: true`, mutations `false`).
+    std::fs::write(
+        headless_dir.join("cordis.patch.yml"),
+        "- id: tool-fs\n  config:\n    read: false\n    write: true\n",
+    )
+    .unwrap();
+
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let turn_id = 301;
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id,
+        token: "dsh-overlay-test-token",
+        model: None,
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+
+    let cmd = dsh_reviewer_from(&ctx, Some(&PassThroughIsolation), Some(&dsh_home)).unwrap();
+    let args: Vec<_> = cmd
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let patch_path = tmp_dsh_patch_path(&state, turn_id);
+    let user_patch_path = headless_dir.join("cordis.patch.yml");
+    let patch_args: Vec<&str> = args
+        .windows(2)
+        .filter(|w| w[0] == "--patch")
+        .map(|w| w[1].as_str())
+        .collect();
+    assert_eq!(
+        patch_args,
+        vec![
+            user_patch_path.to_str().unwrap(),
+            patch_path.to_str().unwrap(),
+        ],
+        "Polyclave reviewer overlay must follow the user's headless patch"
+    );
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--permission-mode", "danger-full-access"]));
+    assert!(!args.iter().any(|a| a == "--add-dir"));
+    assert!(cmd
+        .env
+        .iter()
+        .any(|(k, v)| k == "DSH_PERMISSION_MODE" && v == "danger-full-access"));
+
+    let overlay = std::fs::read_to_string(&patch_path).expect("dsh reviewer overlay");
+    assert!(
+        overlay.contains(
+            "- id: tool-fs\n  config:\n    read: true\n    readImage: true\n    write: false\n    edit: false\n    applyPatch: false\n"
+        ),
+        "expected full tool-fs switch restatement in dsh reviewer overlay, got:\n{overlay}"
+    );
+}
+
+#[test]
+fn codex_reviewer_keeps_read_only_sandbox_and_sets_private_build_and_temp_env() {
+    use polyclave_adapters::{codex_reviewer, codex_reviewer_args, tmp_worker_scratch_dir};
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    // Documented gap: Codex's legacy `sandbox_mode="workspace-write"` always
+    // makes `cwd` (the worktree) writable, and beta `default_permissions` does
+    // not compose with `sandbox_mode`. Keep `sandbox_mode="read-only"` so the
+    // worktree and `.git` stay unwritable with or without outer isolation.
+    let direct_args: Vec<_> = codex_reviewer_args("http://127.0.0.1:4310/mcp", None, None)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(direct_args.contains(&"sandbox_mode=\"read-only\"".to_owned()));
+    assert!(!direct_args.iter().any(|a| {
+        a.contains("workspace-write")
+            || a.contains("sandbox_workspace_write")
+            || a.contains("danger-full-access")
+            || a.contains("default_permissions")
+    }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    for path in [&state.join("tmp"), &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for (turn_id, iso) in [
+        (302_i64, None::<&dyn WorkerIsolation>),
+        (303_i64, Some(&PassThroughIsolation as &dyn WorkerIsolation)),
+    ] {
+        let ctx = WorkerContext {
+            executable: &executable,
+            state_dir: &state,
+            worktree: &work,
+            staging: &stage,
+            primary_repo: &primary,
+            final_mirror: &mirror,
+            mcp_url: "http://127.0.0.1:4310/mcp",
+            turn_id,
+            token: "codex-reviewer-token",
+            model: None,
+            reasoning_effort: None,
+            codex_service_tier: None,
+            thread: None,
+        };
+        let cmd = codex_reviewer(&ctx, iso).unwrap();
+        let args: Vec<_> = cmd
+            .args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"sandbox_mode=\"read-only\"".to_owned()));
+        assert!(!args.iter().any(|a| {
+            a.contains("workspace-write")
+                || a.contains("sandbox_workspace_write")
+                || a.contains("danger-full-access")
+                || a.contains("default_permissions")
+        }));
+
+        let scratch = tmp_worker_scratch_dir(&state, turn_id);
+        let env_val = |key: &str| -> PathBuf {
+            cmd.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| PathBuf::from(v))
+                .unwrap_or_else(|| panic!("codex reviewer missing {key}"))
+        };
+        let cargo_target = env_val("CARGO_TARGET_DIR");
+        assert_eq!(cargo_target, scratch.join("cargo-target"));
+        assert!(cargo_target.is_dir());
+        assert!(!cargo_target.starts_with(&work));
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            let tmp_dir = env_val(key);
+            assert_eq!(tmp_dir, scratch);
+            assert!(tmp_dir.is_dir());
+            assert!(!tmp_dir.starts_with(&work));
+        }
     }
 }

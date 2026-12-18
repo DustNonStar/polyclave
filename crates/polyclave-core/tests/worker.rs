@@ -1855,7 +1855,7 @@ patch_text = open(patch_path, "r", encoding="utf-8").read()
 assert "    provider: deepseek-official\n" in patch_text, patch_text
 assert "    model: \"deepseek-flash\"\n" in patch_text, patch_text
 assert "    reasoningEffort: max\n" in patch_text, patch_text
-assert "- id: tool-fs\n  config:\n    write: false\n    edit: false\n    applyPatch: false\n" in patch_text, patch_text
+assert "- id: tool-fs\n  config:\n    read: true\n    readImage: true\n    write: false\n    edit: false\n    applyPatch: false\n" in patch_text, patch_text
 
 url = json.loads(re.search(r'^\s+url:\s+(".*")$', patch_text, re.M).group(1))
 auth = json.loads(re.search(r'^\s+Authorization:\s+(".*")$', patch_text, re.M).group(1))
@@ -1959,6 +1959,155 @@ print(json.dumps({
         .unwrap()
         .next()
         .is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_review_only_runner_passes_private_cargo_target_dir_and_tmpdir() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, manager, request) = repository();
+    let host = "codex-reviewer-env-test".to_owned();
+    let (addr, _server) = Mcp::new(
+        manager.store.clone(),
+        host.clone(),
+        Arc::new(manager.clone()),
+    )
+    .listen()
+    .await
+    .unwrap();
+
+    let state = polyclave_os::canonical_real_path(&tmp.path().join("state")).unwrap();
+    let fake_codex = tmp.path().join("review-only-codex");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, urllib.request
+
+argv = sys.argv[1:]
+assert argv[:3] == ["exec", "--json", "--skip-git-repo-check"], argv
+assert 'sandbox_mode="read-only"' in argv, argv
+assert not any(
+    "workspace-write" in a or "sandbox_workspace_write" in a or "danger-full-access" in a
+    for a in argv
+), argv
+
+url = None
+for idx in range(len(argv) - 1):
+    if argv[idx] == "-c" and argv[idx + 1].startswith("mcp_servers.host.url="):
+        url = json.loads(argv[idx + 1][len("mcp_servers.host.url="):])
+assert url is not None, argv
+token = os.environ.get("POLYCLAVE_MCP_TOKEN", "")
+assert token, "missing POLYCLAVE_MCP_TOKEN"
+
+cwd = pathlib.Path(os.getcwd()).resolve()
+state_tmp = (pathlib.Path({state_dir:?}) / "tmp").resolve()
+cargo_target = pathlib.Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+tmpdir = pathlib.Path(os.environ["TMPDIR"]).resolve()
+tmp_env = pathlib.Path(os.environ["TMP"]).resolve()
+temp_env = pathlib.Path(os.environ["TEMP"]).resolve()
+
+assert cargo_target.is_dir(), cargo_target
+assert tmpdir.is_dir(), tmpdir
+assert tmpdir == tmp_env == temp_env, (tmpdir, tmp_env, temp_env)
+assert cargo_target == tmpdir / "cargo-target", (cargo_target, tmpdir)
+assert state_tmp in tmpdir.parents, (state_tmp, tmpdir)
+assert cwd not in cargo_target.parents and cargo_target != cwd, (cwd, cargo_target)
+assert cwd not in tmpdir.parents and tmpdir != cwd, (cwd, tmpdir)
+
+(cargo_target / "probe.txt").write_text("ok", encoding="utf-8")
+(tmpdir / "probe.txt").write_text("ok", encoding="utf-8")
+
+prompt = sys.stdin.read()
+assert "This is a review-only Run" in prompt, prompt
+assert "$CARGO_TARGET_DIR" in prompt.splitlines()[2], prompt
+run_id = next(l[len("Run: "):] for l in prompt.splitlines() if l.startswith("Run: "))
+branch = next(l[len("Attempt branch: "):] for l in prompt.splitlines() if l.startswith("Attempt branch: "))
+
+payload = {{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {{
+        "name": "submit_result",
+        "arguments": {{
+            "run_id": run_id,
+            "branch": branch,
+            "complete": True,
+            "report": "VERDICT: APPROVE\nCodex reviewer carried private CARGO_TARGET_DIR and TMPDIR.",
+        }},
+    }},
+}}
+req = urllib.request.Request(
+    url,
+    data=json.dumps(payload).encode(),
+    headers={{"Authorization": f"Bearer {{token}}", "Content-Type": "application/json"}},
+)
+with urllib.request.urlopen(req) as resp:
+    assert resp.status == 200
+    receipt = json.loads(resp.read().decode())
+assert receipt["result"]["isError"] is False, receipt
+
+print(json.dumps({{"type": "thread.started", "thread_id": "codex-review-env"}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "VERDICT: APPROVE"}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+"#,
+        state_dir = state.to_string_lossy()
+    );
+    std::fs::write(&fake_codex, script).unwrap();
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let runner = TurnRunner::new(
+        manager.clone(),
+        &state,
+        host,
+        RunnerConfig {
+            supervisor: std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            mcp_url: format!("http://{addr}/mcp"),
+            codex: fake_codex,
+            claude: "unavailable".into(),
+            worker_isolation: Some(Arc::new(PassThroughIsolation)),
+        },
+        |_, _| {},
+    )
+    .unwrap();
+
+    let msg = manager
+        .store
+        .hub_enqueue("hub", "m-codex-review-env", "review allowed.txt")
+        .unwrap();
+    let ticket = manager
+        .store
+        .hub_ticket(
+            "hub",
+            msg.id,
+            "Codex review-only env",
+            json!({
+                "goal": "review allowed.txt",
+                "allowed_paths": ["allowed.txt"],
+                "forbidden_actions": [],
+                "acceptance_criteria": ["report verdict"]
+            }),
+            2,
+        )
+        .unwrap();
+    let mut req = request;
+    req.request_id = "codex-review-env".into();
+    req.vendor = polyclave_proto::Vendor::Codex;
+    req.instructions = "Review only: inspect allowed.txt".into();
+    req.ticket_id = Some(ticket.id);
+    req.review_only = true;
+    let (admitted, _) = manager.accept(req).unwrap();
+    let job = runner
+        .schedule(
+            &admitted.id,
+            TurnMode::Start,
+            "Review only: inspect allowed.txt".into(),
+        )
+        .unwrap();
+    let result = finished(job).await;
+    assert_eq!(result.status, RunStatus::Done, "{result:?}");
+    assert!(state.join("tmp").read_dir().unwrap().next().is_none());
 }
 
 #[cfg(unix)]

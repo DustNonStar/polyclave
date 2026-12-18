@@ -97,6 +97,15 @@ fn codex_args_with_effort(
     Ok(args)
 }
 
+/// Builds `codex exec` arguments for a `review_only` Run.
+///
+/// Keeps `sandbox_mode="read-only"` so the worktree and `.git` remain unwritable
+/// even when no external isolation backend is active (`Vendor::Codex` has
+/// `requires_external_isolation: false`). Legacy `sandbox_mode="workspace-write"`
+/// always makes `cwd` (the worktree) writable and has no option to keep `cwd`
+/// read-only; Codex's beta `default_permissions`/`[permissions.*]` profiles do
+/// not compose with `sandbox_mode` (falling back to legacy mode if any loaded
+/// config sets `sandbox_mode`) and are not verified across installed CLIs.
 fn codex_reviewer_args_with_effort(
     url: &str,
     model: Option<&str>,
