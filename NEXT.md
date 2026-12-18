@@ -1,23 +1,23 @@
-# Documentation baseline updated · development on hold
+# Development order · 2026-12-18
 
-**Code baseline (unchanged since 2026-12-09):** All 8.x jobs through 8.4 (`cli-edition`) are merged into `main`:
-- 8.2: `hub-chat-fixes` (`91dae1b`), `hub-chat-layout` (`708fefc`)
-- 8.3: `project-delete` (`430c06d`, live UI hand check passed; `p0b3-bash`/`p0b3-gh`/`p0b4-free` deleted, clean daemon startup log)
-- 8.4a: `cli-daemon-lifecycle` (`277a961`)
-- 8.4b: `cli-onboarding-tools` (`b03f28c`)
-- 8.4c: `cli-setup-and-package` (`1ee14dc`, spec-46 clean-`HOME` packaged acceptance passed on macOS and Windows CI)
+**Code baseline:** M00 (MiniMax Code and mmx in every role) is merged. A-class batches 1–6 are merged; of the five follow-up groups from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md), groups 1, 2 and 4 are fixed. Reviewer isolation follow-ups (shell, MCP, mcode tools) are merged. Current job state is in the "Current state" block of `HANDOFF.md`.
 
-## Current handoff · 2026-12-14
+## Order (user, 2026-12-18)
 
-The [audit review](docs/superpowers/audits/batch8-9/closeout.md) and [design update](docs/superpowers/specs/v5/README.md) are complete. The product baseline remains 8.4c. No implementation or model evaluation has been authorized by this documentation update.
+The user chose to finish the A-class items first and then build feature by feature, instead of completing every module layer by layer. Full text: [roadmap, current order](docs/superpowers/plans/v5/58-roadmap.md).
 
-**Hold code dispatch and Batch 9 work lists until the user starts development.** The next priority is [MiniMax Code](docs/superpowers/specs/v5/31-minimax.md). Verify the local entry point, actual model, account and billing path before using it. Run the [historical C1 evaluation](docs/superpowers/evals/2026-12-08-c1-cleanup-bug.md) without hints before a Manager appointment. Retain existing roles while the result is unknown.
+1. **Finish A-class.** Group 3 (stop evidence and retention), then group 5 (recovery, concurrency and usability) and the loose gaps. Fix small issues found in daily use alongside: settlement cannot handle squashed Run commits, Hub HostToolsOnly turn loss, `profile_models` passes the unfiltered dsh patch to `--dump-config`.
+2. **M02 tool safety floor.** Every vendor's Runs, Hub turns and one-shots start without the user's MCP servers; after start, compare the actual tool list with the grant and terminate on a mismatch. The unified MCP entry stays in M10.
+3. **M09 Manager base (old Batch 9).** Starts when A-class is done; B- and C-class items are handled with the features that need them.
+4. **M10 tools, memory and context.** Unified MCP entry, layered Skill/MCP loading, per-task grants by the lead or a Manager with risk tiers ([spec 03](docs/superpowers/specs/v5/03-tools.md)).
+5. **M11 onward** by the roadmap dependencies. At the end of each stage, check a fresh-user install: clean HOME, no MCP or Skill setup, main path works.
 
-Task workflows and native agent capabilities are designed in [D32](docs/superpowers/specs/v5/32-task-workflows.md) and [D33](docs/superpowers/specs/v5/33-native-capabilities.md); the roadmap section on their rollout assigns them to existing modules. Use the [module dependencies](docs/superpowers/plans/v5/58-roadmap.md) and [tracking keys](docs/superpowers/plans/v5/57-tracks.csv). M01 includes stable cross-agent project identity. M10 imports authorized history. Export remains optional. No UI overhaul or automatic merge is enabled here.
+Each job still starts only when the user picks it. Workers run host checks while coding; the host gate stays independent.
 
-## Active job · `m00-oneshot-sandbox` (user, 2026-12-16: "Send to the lead")
+## Done job · `m00-oneshot-sandbox` (user, 2026-12-16; merged 2026-12-16, Task 3 real check by the merge reviewer)
 
-mcode in `default` permission mode still runs many commands without asking (`cat`, `git`, `gh`, `bash` and more), and agy and mcode one-shot reviewers and council seats run outside Seatbelt, council seats in the user's own checkout. Put those one-shots under Seatbelt, fail closed without isolation, give council seats a read-only snapshot, and return 409 for a per_run gate rerun. Until it merges, mcode is not a PR Gate reviewer or council seat. Work list: [m00-oneshot-sandbox](docs/superpowers/plans/2026-12-16-polyclave-v5-m00-oneshot-sandbox.md).
+mcode and agy one-shot reviewers and council seats run under Seatbelt, fail closed without isolation, council seats get a read-only snapshot. Work list: [m00-oneshot-sandbox](docs/superpowers/plans/2026-12-16-polyclave-v5-m00-oneshot-sandbox.md).
+
 
 ## Done job · `m00-mcode-perm` (user, 2026-12-16: "Send to the lead"; merged 2026-12-16, Task 3 real check by the merge reviewer)
 
@@ -83,4 +83,4 @@ Branch `lead/m00-docs` from the latest `main`. Two Tasks, one Worker Run each, o
 
 Lead: Hub session `s51f53f46` on `agy-cli` / `gemini-4-neon-medium` (user, 2026-12-08).
 
-As in `scripts/lead/README.md`: Workers `codex` / `gpt-6.1-terra` (`medium`; `high` for hard items); reviewers `claude` / `claude-sonnet-5-5` (`medium`). If a vendor hits its quota, stop and ask the user.
+Dispatch (user, 2026-12-18): Workers `agy` / `gemini-4-neon-medium` / `medium`; reviews `dsh` / `deepseek-official/deepseek-flash` / `max`, `review_only`. If a vendor hits its quota, stop and ask the user.
