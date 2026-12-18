@@ -98,7 +98,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-18)
 
-- **Active:** none. `mcode-reviewer-tools` merged (below). mcode reviewers now need the user to sign in the reviewer-only data dir once (`isolated-homes/mcode-reviewer`); then the live mcode probe, with the user's OK. Queued: revise and merge the Manager acceptance design (branch `codex/manager-acceptance-docs`, 1216d16) with the merge reviewer's suggestions and the scope tiers (audio, local models).
+- **Active:** `mcode-reviewer-allowlist` (work list `docs/superpowers/plans/2026-12-18-polyclave-v5-mcode-reviewer-allowlist.md`): make the mcode reviewer's read-only tool allowlist take effect (the ACP session runs as agent `mavis`; `write`, `edit`, `request_feature_enable` and a headless `browser` remain). Queued after it: revise and merge the Manager acceptance design (branch `codex/manager-acceptance-docs`, 1216d16) with the merge reviewer's suggestions and the scope tiers (audio, local models).
 - **Next (user, 2026-12-17):** A-class group 3, then group 5 and the loose gaps, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-18):** Worker `agy` / `gemini-4-neon-medium` / medium; review `dsh` / `deepseek-official/deepseek-flash` / max, `review_only`. The mcode review red1afa40 of reviewer-shell-followups, already running, finishes on mcode. Before that (2026-12-17): review `mcode` / `MiniMax-M4` / max.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
