@@ -91,7 +91,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-17)
 
-- **Active:** none. a-blind-review (A-class group 4) merged (below): review_only Runs are read-only on every vendor, and one-shot output is redacted. agy-token-refresh is archived.
+- **Active (user, 2026-12-17):** `acp-reviewer-reject`: a refused tool call must not cancel an ACP reviewer's turn (found in the agy real check r4be34667). Work list: [acp-reviewer-reject](docs/superpowers/plans/2026-12-17-polyclave-v5-acp-reviewer-reject.md). a-blind-review merged (below).
 - **Next (user, 2026-12-17):** A-class group 3, then group 5 and the loose gaps, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-17, for a-blind-review):** Worker `agy` / `gemini-4-neon-medium` / medium; review `mcode` / `MiniMax-M4` / max, `review_only`. Before that: Worker `dsh` / `deepseek-official/deepseek-flash` / max with review `agy` / `gemini-4-hydrogen-medium`.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
