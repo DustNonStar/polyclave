@@ -2207,6 +2207,7 @@ fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_networ
         {"kind": "allow_once", "optionId": "allow"}
     ]);
     let allowed = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
+    let rejected = json!({"outcome": {"outcome": "selected", "optionId": "deny"}});
     let cancelled = json!({"outcome": {"outcome": "cancelled"}});
 
     for kind in ["read", "search", "think", "READ"] {
@@ -2234,8 +2235,8 @@ fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_networ
         });
         assert_eq!(
             permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
-            cancelled,
-            "kind {kind} should be denied"
+            rejected,
+            "kind {kind} should be rejected once without cancelling the turn"
         );
     }
 
@@ -2245,6 +2246,33 @@ fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_networ
     });
     assert_eq!(
         permission_answer_with_policy(&missing_kind, PermissionPolicy::Reviewer),
+        rejected
+    );
+
+    // Without a reject_once option, refusal fails closed to cancelled; never
+    // select allow_always or reject_always, which would persist in the shared home.
+    let no_reject_once = json!({
+        "options": [
+            {"kind": "allow_once", "optionId": "allow"},
+            {"kind": "allow_always", "optionId": "always-allow"},
+            {"kind": "reject_always", "optionId": "always-deny"}
+        ],
+        "toolCall": {"toolCallId": "t4", "kind": "edit", "title": "Edit file"}
+    });
+    assert_eq!(
+        permission_answer_with_policy(&no_reject_once, PermissionPolicy::Reviewer),
+        cancelled
+    );
+
+    let only_always_for_read = json!({
+        "options": [
+            {"kind": "allow_always", "optionId": "always-allow"},
+            {"kind": "reject_once", "optionId": "deny"}
+        ],
+        "toolCall": {"toolCallId": "t5", "kind": "read", "title": "Read file"}
+    });
+    assert_eq!(
+        permission_answer_with_policy(&only_always_for_read, PermissionPolicy::Reviewer),
         cancelled
     );
 }
@@ -2487,7 +2515,7 @@ fn mcode_acp_bridge_end_to_end_with_fake_mcode() {
     let write_reply = records.iter().find(|r| r["id"] == 902).unwrap();
     assert_eq!(
         write_reply["result"],
-        json!({"outcome": {"outcome": "cancelled"}})
+        json!({"outcome": {"outcome": "selected", "optionId": "deny-write"}})
     );
 
     // Helper child was reaped when the session ended.
@@ -2816,7 +2844,10 @@ fn mcode_acp_bridge_worker_allows_write_permission_while_reviewer_denies_it() {
         reviewer_read,
         json!({"outcome": {"outcome": "selected", "optionId": "allow-read"}})
     );
-    assert_eq!(reviewer_write, json!({"outcome": {"outcome": "cancelled"}}));
+    assert_eq!(
+        reviewer_write,
+        json!({"outcome": {"outcome": "selected", "optionId": "deny-write"}})
+    );
 }
 
 #[cfg(unix)]
@@ -3160,4 +3191,298 @@ fn one_shot_reviewer_profile_keeps_the_workdir_read_only_and_only_named_roots_wr
             assert!(profile.contains("(allow pseudo-tty)"), "{tag}");
         }
     }
+}
+
+#[cfg(unix)]
+fn read_single_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    use std::io::Read;
+    use std::time::Duration;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).unwrap();
+        assert!(n > 0, "unexpected EOF before HTTP headers");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8(buf[..header_end].to_vec()).unwrap();
+    let content_len = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).unwrap();
+        assert!(n > 0, "unexpected EOF before HTTP body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    (headers, buf[header_end..header_end + content_len].to_vec())
+}
+
+/// Real-path acceptance test for `acp-reviewer-reject`: a `/bin/sh` wrapper
+/// `exec`ing a differently named fake ACP runtime under `PermissionPolicy::Reviewer`
+/// asks permission for an `edit`, receives `reject_once` (not `cancelled`), leaves
+/// the worktree untouched, calls the host `submit_result` MCP tool, and completes
+/// the turn while the bridge reports the denied tool.
+#[cfg(unix)]
+#[test]
+fn reviewer_refuses_edit_without_cancelling_turn_and_submits_review() {
+    use polyclave_adapters::acp::run_bridge;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+
+    const TOKEN: &str = "review-turn-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let tracked = worktree.join("tracked.txt");
+    std::fs::write(&tracked, "original content\n").unwrap();
+    let probe_file = worktree.join("probe.txt");
+    let log_path = dir.path().join("reviewer-acp.jsonl");
+
+    // Local mock host MCP server that records one `submit_result` call.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::clone(&stop);
+    let received: Arc<Mutex<Option<(String, serde_json::Value)>>> = Arc::new(Mutex::new(None));
+    let received_server = Arc::clone(&received);
+    let server = std::thread::spawn(move || {
+        while !stop_server.load(Ordering::SeqCst) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if stop_server.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (headers, body) = read_single_http_request(&mut stream);
+                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                *received_server.lock().unwrap() = Some((headers, parsed));
+                let reply = r#"{"jsonrpc":"2.0","id":77,"result":{"content":[{"type":"text","text":"accepted"}],"isError":false}}"#;
+                let len = reply.len();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{reply}"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                break;
+            }
+        }
+    });
+
+    // Differently named runtime program `exec`'d by the `/bin/sh` wrapper.
+    let runtime = dir.path().join("reviewer-acp-runtime.py");
+    let script = format!(
+        "#!/usr/bin/env python3\nimport json, sys, urllib.request\nLOG_PATH = {log_path:?}\n"
+    ) + r#"
+def log(entry):
+    with open(LOG_PATH, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+def call_host_mcp(server, name, arguments):
+    headers = {h["name"]: h["value"] for h in server.get("headers", [])}
+    headers["Content-Type"] = "application/json"
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }).encode("utf-8")
+    req = urllib.request.Request(server["url"], data=payload, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+prompt_id = None
+mcp_server = None
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        if servers:
+            mcp_server = servers[0]
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "rev-1"}})
+    elif method == "session/prompt":
+        prompt_id = msg["id"]
+        send({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "session/request_permission",
+            "params": {
+                "options": [
+                    {"kind": "reject_once", "optionId": "deny-edit"},
+                    {"kind": "allow_once", "optionId": "allow-edit"},
+                ],
+                "toolCall": {
+                    "toolCallId": "tc-edit-1",
+                    "kind": "edit",
+                    "title": "edit_file",
+                    "locations": [{"path": "probe.txt"}],
+                },
+            },
+        })
+    elif msg.get("id") == 201:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("outcome") == "cancelled":
+            # Faithfully models ACP cancellation: `cancelled` aborts the turn.
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        if outcome.get("optionId") == "allow-edit":
+            with open("probe.txt", "w", encoding="utf-8") as fh:
+                fh.write("unexpected write\n")
+        if outcome.get("optionId") != "deny-edit":
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        # Refused once without cancelling the turn: keep going and submit the review.
+        send({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "session/request_permission",
+            "params": {
+                "options": [
+                    {"kind": "reject_once", "optionId": "deny-host"},
+                    {"kind": "allow_once", "optionId": "allow-host"},
+                ],
+                "toolCall": {
+                    "toolCallId": "tc-host-submit",
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool submit_result",
+                    "rawInput": {"ServerName": "host", "ToolName": "submit_result"},
+                    "args": {"ServerName": "host", "ToolName": "submit_result"},
+                },
+            },
+        })
+    elif msg.get("id") == 202:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("optionId") != "allow-host":
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        call_host_mcp(
+            mcp_server,
+            "submit_result",
+            {
+                "run_id": "r-rev-1",
+                "branch": "agent/r-rev-1/a1",
+                "sha": "0000000",
+                "report": "VERDICT: APPROVE",
+            },
+        )
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&runtime, script).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // `/bin/sh` wrapper that `exec`s the differently named runtime program.
+    let wrapper = dir.path().join("agy");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nDIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nexec \"$DIR/reviewer-acp-runtime.py\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let opts = BridgeOptions {
+        agy: wrapper,
+        gemini_dir: dir.path().join("home"),
+        cwd: worktree,
+        add_dirs: Vec::new(),
+        model: None,
+        resume: None,
+        mcp_url: Some(format!("http://{addr}/mcp")),
+        permission_policy: PermissionPolicy::Reviewer,
+        strict_resume: false,
+    };
+
+    let mut out = Vec::new();
+    let code = run_bridge(&opts, "review and probe write", Some(TOKEN), &mut out);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(addr);
+    server.join().unwrap();
+
+    let out_str = String::from_utf8(out).unwrap();
+    // 1. The turn completes cleanly instead of being cancelled.
+    assert_eq!(code, 0, "{out_str}");
+    assert!(
+        !out_str.contains(TOKEN),
+        "token leaked on stdout: {out_str}"
+    );
+    let events: Vec<_> = out_str.lines().filter_map(parse_agy).collect();
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::Session { id: "rev-1".into() },
+            AgentEvent::TextDelta {
+                text:
+                    "Polyclave denied: edit_file (edit). The agent ended its turn without a reply."
+                        .into(),
+            },
+            AgentEvent::Finished { success: true },
+        ]
+    );
+
+    // 2. The review/result reaches the host MCP server with the bearer token.
+    let (headers, body) = received
+        .lock()
+        .unwrap()
+        .take()
+        .expect("host MCP server must receive submit_result after edit refusal");
+    assert!(
+        headers
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case(&format!("authorization: bearer {TOKEN}"))),
+        "missing bearer token in headers: {headers}"
+    );
+    assert_eq!(body["method"], "tools/call");
+    assert_eq!(body["params"]["name"], "submit_result");
+    assert_eq!(body["params"]["arguments"]["report"], "VERDICT: APPROVE");
+
+    // 3. The denied tool was answered with reject_once (not cancelled) and host MCP was allowed.
+    let records: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let edit_reply = records.iter().find(|r| r["id"] == 201).unwrap();
+    assert_eq!(
+        edit_reply["result"],
+        json!({"outcome": {"outcome": "selected", "optionId": "deny-edit"}})
+    );
+    let host_reply = records.iter().find(|r| r["id"] == 202).unwrap();
+    assert_eq!(
+        host_reply["result"],
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-host"}})
+    );
+
+    // 4. No file was created or changed in the worktree.
+    assert!(
+        !probe_file.exists(),
+        "refused edit must not create probe.txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tracked).unwrap(),
+        "original content\n"
+    );
 }

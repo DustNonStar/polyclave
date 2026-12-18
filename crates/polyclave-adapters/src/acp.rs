@@ -670,6 +670,8 @@ fn allow_once_or_cancel(params: &Value) -> Value {
 }
 
 fn reject_once_or_cancel(params: &Value) -> Value {
+    // Never "reject always": that would persist in the isolated home, which
+    // every later Run shares.
     select_option_by_kind_or_cancel(params, "reject_once")
 }
 
@@ -853,7 +855,7 @@ pub fn permission_answer_for_worktree(
             if is_host_mcp_tool_call(params) || is_reviewer_read_tool_call(params) {
                 allow_once_or_cancel(params)
             } else {
-                json!({"outcome": {"outcome": "cancelled"}})
+                reject_once_or_cancel(params)
             }
         }
         PermissionPolicy::Worker => {
