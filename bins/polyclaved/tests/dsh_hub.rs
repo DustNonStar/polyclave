@@ -170,8 +170,25 @@ print(json.dumps({{"type": "final", "sessionId": "dsh-hub-thread-1", "reason": {
     assert_eq!(reply1.reasoning, "reading memory");
     assert_eq!(reply1.text, "hub response");
     let streamed = drain(&mut rx1);
-    assert!(streamed.contains(&ProviderEvent::Reasoning("reading memory".into())));
-    assert!(streamed.contains(&ProviderEvent::Text("hub response".into())));
+    // The redactor holds back a tail that could start a secret (the random MCP
+    // token) and releases it at turn end, so one reply can stream as several
+    // deltas. The deltas together must be the whole reply.
+    let streamed_text: String = streamed
+        .iter()
+        .filter_map(|ev| match ev {
+            ProviderEvent::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    let streamed_reasoning: String = streamed
+        .iter()
+        .filter_map(|ev| match ev {
+            ProviderEvent::Reasoning(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_reasoning, "reading memory");
+    assert_eq!(streamed_text, "hub response");
     assert!(streamed.contains(&ProviderEvent::Finished));
 
     // The turn's patch overlay and release marker are gone once the turn ends.
