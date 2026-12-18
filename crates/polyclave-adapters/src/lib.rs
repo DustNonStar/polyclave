@@ -52,10 +52,10 @@ pub const ALL_VENDORS: [Vendor; 4] = [Vendor::Codex, Vendor::Claude, Vendor::Agy
 /// constant later). Every other user MCP server (for example `runpod`, `github`)
 /// stays disabled or refused, and bundled plugin MCP servers (such as
 /// `mcode-browser`) remain refused.
-pub const REVIEWER_ALLOWED_USER_MCP_SERVERS: &[&str] = &["hindsight"];
+pub const ALLOWED_USER_MCP_SERVERS: &[&str] = &["hindsight"];
 
-pub(crate) fn is_reviewer_allowed_user_mcp_server(server_name: &str) -> bool {
-    REVIEWER_ALLOWED_USER_MCP_SERVERS.contains(&server_name)
+pub(crate) fn is_allowed_user_mcp_server(server_name: &str) -> bool {
+    ALLOWED_USER_MCP_SERVERS.contains(&server_name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +157,7 @@ pub enum Error {
     UnsupportedReasoningEffort { model: String, requested: String },
     #[error("dsh headless profile could not be read while preserving its agent-default-model configuration")]
     DshProfileUnreadable,
-    #[error("dsh headless profile could not be parsed for reviewer MCP isolation; fix or simplify profiles/headless/cordis.patch.yml")]
+    #[error("dsh headless profile could not be parsed for MCP isolation; fix or simplify profiles/headless/cordis.patch.yml")]
     DshProfileUnparsable,
     #[error("dsh could not safely preserve the user's agent-default-model configuration; use literal provider/model/reasoningEffort values or pass both model and reasoning_effort explicitly")]
     DshModelConfigUnresolved,

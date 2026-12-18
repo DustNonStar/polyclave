@@ -1,6 +1,6 @@
 use crate::{
     apply_reviewer_build_env, apply_temp_dir_env, base_environment, dsh_user_home, effort_level,
-    is_reviewer_allowed_user_mcp_server, prepare_isolated_home_from, prepare_staging_tmp_dir,
+    is_allowed_user_mcp_server, prepare_isolated_home_from, prepare_staging_tmp_dir,
     prepare_worker_scratch_dir, push_option, roots, tmp_dsh_patch_path, Error, WorkerCommand,
     WorkerContext, WorkerIsolation,
 };
@@ -1186,7 +1186,7 @@ fn mcp_client_config_is_allowlisted(config: Option<&YamlValue>) -> bool {
     };
     matches!(
         lookup_map_field(cfg_fields, "serverName"),
-        Some(YamlValue::Scalar(server_name)) if is_reviewer_allowed_user_mcp_server(server_name)
+        Some(YamlValue::Scalar(server_name)) if is_allowed_user_mcp_server(server_name)
     )
 }
 
@@ -1204,8 +1204,7 @@ fn mcp_manager_config_needs_disable(config: Option<&YamlValue>) -> Result<bool, 
         YamlValue::Map(cfg_fields) => match lookup_map_field(cfg_fields, "servers") {
             None | Some(YamlValue::Null) => Ok(false),
             Some(YamlValue::Map(servers)) => Ok(servers.iter().any(|(server_name, value)| {
-                !is_reviewer_allowed_user_mcp_server(server_name)
-                    || matches!(value, YamlValue::JsExpr)
+                !is_allowed_user_mcp_server(server_name) || matches!(value, YamlValue::JsExpr)
             })),
             Some(_) => Err(Error::DshProfileUnparsable),
         },
@@ -1353,7 +1352,7 @@ fn collect_dsh_mcp_client_ids_from_items(
 /// that must be disabled for `review_only` Runs:
 /// - `@deepseek-ai/dsh-mcp-client` and `@deepseek-ai/dsh-mcp-manager/server`
 ///   entries whose `config.serverName` is not in
-///   [`crate::REVIEWER_ALLOWED_USER_MCP_SERVERS`] (currently `["hindsight"]`),
+///   [`crate::ALLOWED_USER_MCP_SERVERS`] (currently `["hindsight"]`),
 /// - `@deepseek-ai/dsh-mcp-manager` entries whose `config.servers` configures
 ///   any non-allowlisted server,
 /// - enclosing group `id`s when disallowed MCP entries live inside a
@@ -1418,16 +1417,6 @@ pub fn render_dsh_patch_yaml_for_profile(
     reasoning_effort: Option<ReasoningEffort>,
     user_patch: Option<&Path>,
 ) -> Result<String, Error> {
-    render_dsh_patch_yaml_internal(mcp, model, reasoning_effort, user_patch, false)
-}
-
-fn render_dsh_patch_yaml_internal(
-    mcp: Option<(&str, &str)>,
-    model: Option<&str>,
-    reasoning_effort: Option<ReasoningEffort>,
-    user_patch: Option<&Path>,
-    review_only: bool,
-) -> Result<String, Error> {
     let mut out = String::from("- id: credentials\n  disabled: false\n");
     let user_patch_raw = match user_patch {
         None => None,
@@ -1441,13 +1430,9 @@ fn render_dsh_patch_yaml_internal(
         None => ExistingDshSelection::Absent,
         Some(raw) => parse_existing_dsh_model_selection(raw),
     };
-    let user_mcp_ids = if review_only {
-        match user_patch_raw.as_deref() {
-            None => Vec::new(),
-            Some(raw) => collect_dsh_mcp_client_ids(raw)?,
-        }
-    } else {
-        Vec::new()
+    let user_mcp_ids = match user_patch_raw.as_deref() {
+        None => Vec::new(),
+        Some(raw) => collect_dsh_mcp_client_ids(raw)?,
     };
     let requested = if let Some(model) = model {
         let Some((provider, model_id)) = dsh_split_provider_model(model) else {
@@ -1632,12 +1617,11 @@ fn dsh_command_from(
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Dsh))?;
     let paths = roots(ctx)?;
     let user_patch = dsh_user_headless_patch_from(user_dsh_home);
-    let mut yaml = render_dsh_patch_yaml_internal(
+    let mut yaml = render_dsh_patch_yaml_for_profile(
         Some((ctx.mcp_url, ctx.token)),
         dsh_model_override(ctx.model),
         ctx.reasoning_effort,
         user_patch.as_deref(),
-        review_only,
     )?;
     if review_only {
         // Under Polyclave's outer host-verified Seatbelt, dsh uses
@@ -1909,15 +1893,14 @@ mod reviewer_mcp_tests {
         )
         .unwrap();
 
-        let reviewer_yaml = render_dsh_patch_yaml_internal(
+        let overlay_yaml = render_dsh_patch_yaml_for_profile(
             Some(("http://127.0.0.1:4310/mcp", "tok")),
             Some("deepseek-official/deepseek-flash"),
             Some(ReasoningEffort::Max),
             Some(&patch),
-            true,
         )
         .unwrap();
-        let insert_pos = reviewer_yaml
+        let insert_pos = overlay_yaml
             .find("- insert:\n    - id: mcp-polyclave\n")
             .expect("mcp-polyclave insert");
         for id in [
@@ -1926,22 +1909,13 @@ mod reviewer_mcp_tests {
             "cc-switch-mcp-github",
         ] {
             let row = format!("- id: {id}\n  disabled: true\n");
-            let pos = reviewer_yaml
+            let pos = overlay_yaml
                 .find(&row)
-                .unwrap_or_else(|| panic!("missing {row} in:\n{reviewer_yaml}"));
+                .unwrap_or_else(|| panic!("missing {row} in:\n{overlay_yaml}"));
             assert!(pos < insert_pos);
         }
-        assert!(!reviewer_yaml.contains("- id: mcp-polyclave\n  disabled: true"));
-        assert!(!reviewer_yaml.contains("- id: cc-switch-mcp-hindsight\n  disabled: true"));
-
-        let worker_yaml = render_dsh_patch_yaml_for_profile(
-            Some(("http://127.0.0.1:4310/mcp", "tok")),
-            Some("deepseek-official/deepseek-flash"),
-            Some(ReasoningEffort::Max),
-            Some(&patch),
-        )
-        .unwrap();
-        assert!(!worker_yaml.contains("disabled: true"));
+        assert!(!overlay_yaml.contains("- id: mcp-polyclave\n  disabled: true"));
+        assert!(!overlay_yaml.contains("- id: cc-switch-mcp-hindsight\n  disabled: true"));
     }
 
     #[test]
@@ -2030,12 +2004,11 @@ mod reviewer_mcp_tests {
         let ids = collect_dsh_mcp_client_ids(&std::fs::read_to_string(&patch).unwrap()).unwrap();
         assert_eq!(ids, vec![" sneaky "]);
 
-        let overlay = render_dsh_patch_yaml_internal(
+        let overlay = render_dsh_patch_yaml_for_profile(
             Some(("http://127.0.0.1:4310/mcp", "tok")),
             None,
             None,
             Some(&patch),
-            true,
         )
         .unwrap();
         assert!(

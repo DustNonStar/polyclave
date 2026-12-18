@@ -1906,7 +1906,10 @@ fn dsh_profile_overlay_preserves_user_model_config_and_unrelated_mcp_rows() {
     assert!(body.contains("    provider: deepseek-official\n"), "{body}");
     assert!(body.contains("    model: \"deepseek-flash\"\n"), "{body}");
     assert!(body.contains("    reasoningEffort: low\n"), "{body}");
-    assert!(!body.contains("mcp-existing-user-service"), "{body}");
+    assert!(
+        body.contains("- id: mcp-existing-user-service\n  disabled: true\n"),
+        "{body}"
+    );
     assert!(!body.contains("local-fixture"), "{body}");
     let args: Vec<_> = command
         .args
@@ -2113,17 +2116,16 @@ fn dsh_profile_unsupported_and_unresolved_effort_fail_closed() {
         "-   id: agent-default-model\n  config:\n    provider: deepseek-official\n    model: deepseek-flash\n    reasoningEffort: low\n",
     )
     .unwrap();
-    let preserved = render_dsh_patch_yaml_for_profile(
+    let error = match render_dsh_patch_yaml_for_profile(
         None,
         Some("deepseek-official/deepseek-flash"),
         None,
         Some(&spaced_dash),
-    )
-    .unwrap();
-    assert!(
-        preserved.contains("    reasoningEffort: low\n"),
-        "{preserved}"
-    );
+    ) {
+        Ok(_) => panic!("malformed YAML indentation must fail closed"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::DshProfileUnparsable), "{error:?}");
 
     let flow = dir.path().join("profile-flow.yml");
     std::fs::write(
@@ -6310,7 +6312,9 @@ fn dsh_reviewer_overlay_disables_all_user_mcp_clients_including_insert_and_keeps
         "Allowlisted hindsight MCP server must stay enabled for reviewers:\n{overlay}"
     );
 
-    // Worker launches keep the user's headless patch untouched (no user MCP disables).
+    // Worker launches apply the same MCP filter: disable non-allowlisted user
+    // MCP clients before inserting Polyclave's own server, keep hindsight, and
+    // leave the user's headless patch untouched.
     let worker_turn = 312;
     let worker_ctx = WorkerContext {
         turn_id: worker_turn,
@@ -6320,10 +6324,87 @@ fn dsh_reviewer_overlay_disables_all_user_mcp_clients_including_insert_and_keeps
         dsh_worker_from(&worker_ctx, Some(&PassThroughIsolation), Some(&dsh_home)).unwrap();
     let worker_overlay =
         std::fs::read_to_string(tmp_dsh_patch_path(&state, worker_turn)).expect("worker overlay");
+    let worker_insert_pos = worker_overlay
+        .find("- insert:\n    - id: mcp-polyclave\n")
+        .expect("Polyclave turn-scoped MCP server must be inserted for workers");
+    for user_id in [
+        "cc-switch-mcp-polyclave",
+        "cc-switch-mcp-runpod",
+        "cc-switch-mcp-github",
+    ] {
+        let disable_row = format!("- id: {user_id}\n  disabled: true\n");
+        let pos = worker_overlay.find(&disable_row).unwrap_or_else(|| {
+            panic!("missing disable row for {user_id} in worker overlay:\n{worker_overlay}")
+        });
+        assert!(
+            pos < worker_insert_pos,
+            "disable row for {user_id} must precede Polyclave's mcp-polyclave insert:\n{worker_overlay}"
+        );
+    }
     assert!(
-        !worker_overlay.contains("disabled: true"),
-        "Worker dsh overlay must remain unchanged:\n{worker_overlay}"
+        !worker_overlay.contains("- id: mcp-polyclave\n  disabled: true"),
+        "Polyclave's own turn-scoped MCP server must not be disabled for workers:\n{worker_overlay}"
     );
+    assert!(
+        !worker_overlay.contains("- id: cc-switch-mcp-hindsight\n  disabled: true"),
+        "Allowlisted hindsight MCP server must stay enabled for workers:\n{worker_overlay}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(headless_dir.join("cordis.patch.yml")).unwrap(),
+        user_patch
+    );
+}
+
+#[test]
+fn dsh_worker_refuses_launch_when_user_headless_patch_is_unparsable() {
+    use polyclave_adapters::tmp_dsh_patch_path;
+
+    let f = DshFixture::new();
+    let dsh_home = f._dir.path().join("user-dsh");
+    let headless_dir = dsh_home.join("profiles").join("headless");
+    std::fs::create_dir_all(&headless_dir).unwrap();
+
+    for (idx, (label, bad_yaml)) in [
+        ("unclosed-flow", "- insert: [unterminated\n"),
+        (
+            "non-sequence-root",
+            "id: cc-switch-mcp-runpod\nname: '@deepseek-ai/dsh-mcp-client'\n",
+        ),
+        (
+            "mcp-missing-id",
+            "- insert:\n    - name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: runpod\n",
+        ),
+        ("yaml-alias", "- *shared_mcp\n"),
+        (
+            "cordis-include",
+            "- insert:\n    - id: extra-inc\n      name: cordis:include\n      config:\n        patches: []\n",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let user_patch_path = headless_dir.join("cordis.patch.yml");
+        std::fs::write(&user_patch_path, bad_yaml).unwrap();
+        let turn_id = 340 + idx as i64;
+        let ctx = f.ctx(None, None, turn_id);
+        let err = match dsh_worker_from(&ctx, Some(&MockWorkerIsolation), Some(&dsh_home)) {
+            Ok(_) => panic!("case {label}: unparsable user patch must refuse worker launch"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::DshProfileUnparsable),
+            "case {label}: expected DshProfileUnparsable, got {err:?}"
+        );
+        assert!(
+            !tmp_dsh_patch_path(&f.state, turn_id).exists(),
+            "case {label}: refused launch must not write overlay file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user_patch_path).unwrap(),
+            bad_yaml,
+            "case {label}: user patch must not be modified or dropped"
+        );
+    }
 }
 
 #[test]

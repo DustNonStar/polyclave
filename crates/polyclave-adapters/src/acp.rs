@@ -86,7 +86,7 @@ pub enum PermissionPolicy {
     HostToolsOnly,
     /// Allow read-only tools, shell execution, network fetch, `host` MCP tools,
     /// and non-plugin user MCP tools whose server is in
-    /// [`crate::REVIEWER_ALLOWED_USER_MCP_SERVERS`] with `allow_once`; refuse
+    /// [`crate::ALLOWED_USER_MCP_SERVERS`] with `allow_once`; refuse
     /// `edit`, `delete`, `move`, all other non-host MCP / plugin tools (such as
     /// `mcode-browser`), and missing or unknown kinds. Outer Seatbelt blocks
     /// writes to the worktree and `.git`.
@@ -900,7 +900,7 @@ fn extract_mcp_server_from_tool_name(name: &str) -> Option<&str> {
         .filter(|p| p.eq_ignore_ascii_case("mcp_"))
         .map(|_| &name[4..])
     {
-        for &allowed in crate::REVIEWER_ALLOWED_USER_MCP_SERVERS {
+        for &allowed in crate::ALLOWED_USER_MCP_SERVERS {
             if let Some(tool) = rest
                 .strip_prefix(allowed)
                 .and_then(|after| after.strip_prefix('_'))
@@ -937,7 +937,7 @@ fn has_plugin_marker(params: &Value, tool_call: &serde_json::Map<String, Value>)
 
 /// Returns `true` when a `session/request_permission` payload unambiguously
 /// identifies a non-plugin user MCP server in
-/// [`crate::REVIEWER_ALLOWED_USER_MCP_SERVERS`] (currently `["hindsight"]`,
+/// [`crate::ALLOWED_USER_MCP_SERVERS`] (currently `["hindsight"]`,
 /// user decision 2026-12-18). Plugin tool calls (such as `mcode-browser`) and
 /// conflicting or ambiguous payloads always return `false`.
 fn is_reviewer_allowed_user_mcp_tool_call(params: &Value) -> bool {
@@ -965,7 +965,7 @@ fn is_reviewer_allowed_user_mcp_tool_call(params: &Value) -> bool {
         let Some((server, tool)) = ids(tool_call.get("rawInput")) else {
             return false;
         };
-        if !crate::is_reviewer_allowed_user_mcp_server(&server)
+        if !crate::is_allowed_user_mcp_server(&server)
             || tool.is_empty()
             || !tool
                 .chars()
@@ -1003,7 +1003,7 @@ fn is_reviewer_allowed_user_mcp_tool_call(params: &Value) -> bool {
 
     let mut matched_server: Option<&'static str> = None;
     let mut record_server = |server: &str| -> bool {
-        let Some(allowed) = crate::REVIEWER_ALLOWED_USER_MCP_SERVERS
+        let Some(allowed) = crate::ALLOWED_USER_MCP_SERVERS
             .iter()
             .copied()
             .find(|&s| s == server)

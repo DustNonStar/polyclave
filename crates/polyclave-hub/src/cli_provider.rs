@@ -75,6 +75,34 @@ fn args_with_effort(
     config: &Path,
     system_prompt: Option<(&str, bool)>,
 ) -> Vec<OsString> {
+    let dsh_user_patch = if vendor == Vendor::Dsh {
+        polyclave_adapters::dsh_user_headless_patch()
+    } else {
+        None
+    };
+    args_with_effort_and_dsh_patch(
+        vendor,
+        (model, effort),
+        thread,
+        manager,
+        mcp_url,
+        config,
+        system_prompt,
+        dsh_user_patch.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn args_with_effort_and_dsh_patch(
+    vendor: Vendor,
+    (model, effort): (&str, Option<ReasoningEffort>),
+    thread: Option<&str>,
+    manager: bool,
+    mcp_url: &str,
+    config: &Path,
+    system_prompt: Option<(&str, bool)>,
+    dsh_user_patch: Option<&Path>,
+) -> Vec<OsString> {
     match vendor {
         Vendor::Codex => {
             let mut a = vec!["exec".into()];
@@ -188,9 +216,9 @@ fn args_with_effort(
         }
         Vendor::Dsh => {
             let mut a = vec!["--profile".into(), "headless".into()];
-            if let Some(user_patch) = polyclave_adapters::dsh_user_headless_patch() {
+            if let Some(user_patch) = dsh_user_patch {
                 a.push("--patch".into());
-                a.push(user_patch.into_os_string());
+                a.push(user_patch.as_os_str().to_owned());
             }
             a.extend([
                 "--patch".into(),
@@ -538,6 +566,20 @@ impl SupervisedCli {
         claim: &HubTurn,
         conversation: &Conversation,
     ) -> Result<PreparedLaunch> {
+        let user_patch = if self.vendor == Vendor::Dsh {
+            polyclave_adapters::dsh_user_headless_patch()
+        } else {
+            None
+        };
+        self.prepare_launch_with_dsh_user_patch(claim, conversation, user_patch.as_deref())
+    }
+
+    fn prepare_launch_with_dsh_user_patch(
+        &self,
+        claim: &HubTurn,
+        conversation: &Conversation,
+        dsh_user_patch: Option<&Path>,
+    ) -> Result<PreparedLaunch> {
         use std::sync::atomic::Ordering;
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::CancelledBeforeStart);
@@ -593,16 +635,16 @@ impl SupervisedCli {
             // Never write or keep a token-bearing MCP file in the isolated home.
             let _ = std::fs::remove_file(self.home.join("mcp_config.json"));
         } else if self.vendor == Vendor::Dsh {
-            let user_patch = polyclave_adapters::dsh_user_headless_patch();
             let yaml = polyclave_adapters::render_dsh_patch_yaml_for_profile(
                 Some((&self.mcp_url, claim.turn_credential())),
                 polyclave_adapters::dsh_model_override(Some(&claim.model)),
                 conversation.reasoning_effort,
-                user_patch.as_deref(),
+                dsh_user_patch,
             )
             .map_err(|error| match error {
                 polyclave_adapters::Error::UnsupportedReasoningEffort { .. }
                 | polyclave_adapters::Error::DshProfileUnreadable
+                | polyclave_adapters::Error::DshProfileUnparsable
                 | polyclave_adapters::Error::DshModelConfigUnresolved => {
                     Error::Refused(error.to_string())
                 }
@@ -714,7 +756,7 @@ impl SupervisedCli {
             _ => (
                 polyclave_os::resolve_cli_binary(&self.executable)
                     .map_err(|_| Error::NotStarted)?,
-                args_with_effort(
+                args_with_effort_and_dsh_patch(
                     self.vendor,
                     (&claim.model, conversation.reasoning_effort),
                     conversation.native_thread.as_deref(),
@@ -722,6 +764,7 @@ impl SupervisedCli {
                     &self.mcp_url,
                     &config,
                     sys_arg,
+                    dsh_user_patch,
                 ),
             ),
         };
@@ -3953,6 +3996,190 @@ for i in range(12):
                     "{forbidden} must be absent from env"
                 );
             }
+        }
+    }
+
+    fn dsh_hub_mcp_fixture(manager: bool) -> (tempfile::TempDir, SupervisedCli, HubTurn) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+        let repo = root.join("repo");
+        let scratch = root.join("scratch");
+        let home = root.join("hub-homes/dsh");
+        let tmp = root.join("tmp");
+        for path in [&repo, &scratch, &home, &tmp] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let dsh = root.join(if cfg!(windows) {
+            "fake-dsh.cmd"
+        } else {
+            "fake-dsh"
+        });
+        std::fs::write(
+            &dsh,
+            if cfg!(windows) {
+                "@echo off\r\n"
+            } else {
+                "#!/bin/sh\nexit 0\n"
+            },
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let store = Store::open(root.join("dsh-hub-mcp.db")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('dsh-cli','DeepSeek Harness CLI','dsh_cli','[\"default\",\"deepseek-official/deepseek-flash\"]','now');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('s-dsh','Hub','hub',?1,'dsh-cli','deepseek-official/deepseek-flash','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let session_id = if manager {
+            store
+                .register_manager(
+                    "s-dsh",
+                    "dsh-cli",
+                    "deepseek-official/deepseek-flash",
+                    "DSH Advisor",
+                )
+                .unwrap()
+        } else {
+            "s-dsh".to_owned()
+        };
+        store
+            .hub_enqueue(&session_id, "turn-1", "hello dsh")
+            .unwrap();
+        let claim = store
+            .hub_claim(&session_id, "host-1", "boot-1")
+            .unwrap()
+            .unwrap();
+        let cli = SupervisedCli {
+            store,
+            vendor: Vendor::Dsh,
+            supervisor: root.join("polyclaved"),
+            executable: dsh,
+            home,
+            scratch,
+            tmp,
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            manager,
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        (dir, cli, claim)
+    }
+
+    #[test]
+    fn dsh_hub_and_manager_filter_user_mcp_servers_and_refuse_unparsable_patch() {
+        let user_patch_body = "\
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: low
+- insert:
+    - id: cc-switch-mcp-polyclave
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: polyclave
+    - id: cc-switch-mcp-hindsight
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: hindsight
+    - id: cc-switch-mcp-runpod
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: runpod
+    - id: cc-switch-mcp-github
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: github
+";
+        for manager in [false, true] {
+            let (dir, cli, claim) = dsh_hub_mcp_fixture(manager);
+            let user_patch = dir.path().join("cordis.patch.yml");
+            std::fs::write(&user_patch, user_patch_body).unwrap();
+            let conv = Conversation {
+                native_thread: None,
+                history: vec![ChatMessage::text(Role::User, "hi")],
+                included: Vec::new(),
+                reasoning_effort: None,
+            };
+
+            let prepared = cli
+                .prepare_launch_with_dsh_user_patch(&claim, &conv, Some(&user_patch))
+                .unwrap();
+            let overlay_path = cli.tmp.join(format!("dsh-patch-turn-{}.yml", claim.id));
+            let args: Vec<_> = prepared
+                .spec
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                &args[..6],
+                [
+                    "--profile",
+                    "headless",
+                    "--patch",
+                    user_patch.to_string_lossy().as_ref(),
+                    "--patch",
+                    overlay_path.to_string_lossy().as_ref(),
+                ],
+                "manager={manager}: user patch must precede Polyclave overlay: {args:?}"
+            );
+
+            let overlay = std::fs::read_to_string(&overlay_path).unwrap();
+            let insert_pos = overlay
+                .find("- insert:\n    - id: mcp-polyclave\n")
+                .expect("Polyclave turn-scoped MCP server must be inserted");
+            for id in [
+                "cc-switch-mcp-polyclave",
+                "cc-switch-mcp-runpod",
+                "cc-switch-mcp-github",
+            ] {
+                let row = format!("- id: {id}\n  disabled: true\n");
+                let pos = overlay
+                    .find(&row)
+                    .unwrap_or_else(|| panic!("manager={manager}: missing {row} in:\n{overlay}"));
+                assert!(pos < insert_pos);
+            }
+            assert!(!overlay.contains("- id: mcp-polyclave\n  disabled: true"));
+            assert!(!overlay.contains("- id: cc-switch-mcp-hindsight\n  disabled: true"));
+            assert!(overlay.contains("    reasoningEffort: low\n"));
+            assert_eq!(
+                std::fs::read_to_string(&user_patch).unwrap(),
+                user_patch_body
+            );
+            drop(prepared);
+
+            // Unparsable user patch must refuse launch without writing an overlay.
+            let bad_yaml = "- insert: [unterminated\n";
+            std::fs::write(&user_patch, bad_yaml).unwrap();
+            let err = match cli.prepare_launch_with_dsh_user_patch(&claim, &conv, Some(&user_patch))
+            {
+                Ok(_) => panic!("manager={manager}: unparsable user patch must refuse launch"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, Error::Refused(_))
+                    && err
+                        .to_string()
+                        .contains("profiles/headless/cordis.patch.yml"),
+                "manager={manager}: unexpected error: {err:?}"
+            );
+            assert!(!overlay_path.exists());
+            assert_eq!(std::fs::read_to_string(&user_patch).unwrap(), bad_yaml);
         }
     }
 }

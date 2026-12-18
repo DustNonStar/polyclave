@@ -158,6 +158,7 @@ fn fake_codex(root: &FsPath, script: &str) -> OneShotCliModelProvider {
         isolated_home: home,
         workdir: work,
         seat_repo: None,
+        dsh_user_patch_override: None,
     }
 }
 

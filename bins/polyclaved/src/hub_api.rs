@@ -586,6 +586,8 @@ struct OneShotCliModelProvider {
     /// Set for an agy or mcode council seat: every call reviews a detached
     /// snapshot of this repository at its current HEAD, never the live checkout.
     seat_repo: Option<PathBuf>,
+    #[cfg(test)]
+    dsh_user_patch_override: Option<Option<PathBuf>>,
 }
 
 impl OneShotCliModelProvider {
@@ -625,7 +627,15 @@ impl OneShotCliModelProvider {
             isolated_home,
             workdir: workdir.to_path_buf(),
             seat_repo: None,
+            #[cfg(test)]
+            dsh_user_patch_override: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_dsh_user_patch(mut self, patch: Option<PathBuf>) -> Self {
+        self.dsh_user_patch_override = Some(patch);
+        self
     }
 
     /// A council seat for `repo_cwd`. An agy or mcode seat never runs in the
@@ -688,6 +698,8 @@ impl OneShotCliModelProvider {
         let isolated_home = self.isolated_home.clone();
         let workdir = self.workdir.clone();
         let seat_repo = self.seat_repo.clone();
+        #[cfg(test)]
+        let dsh_user_patch_override = self.dsh_user_patch_override.clone();
         Box::pin(async move {
             let mut prompt = String::new();
             for msg in &request.messages {
@@ -746,7 +758,14 @@ impl OneShotCliModelProvider {
             // The overlay and the child slot belong to this side of the call, so
             // cancelling the future can take both of them down.
             let user_patch = if vendor == Vendor::Dsh {
-                polyclave_adapters::dsh_user_headless_patch()
+                #[cfg(test)]
+                let resolved = match dsh_user_patch_override {
+                    Some(override_patch) => override_patch,
+                    None => polyclave_adapters::dsh_user_headless_patch(),
+                };
+                #[cfg(not(test))]
+                let resolved = polyclave_adapters::dsh_user_headless_patch();
+                resolved
             } else {
                 None
             };
@@ -760,6 +779,7 @@ impl OneShotCliModelProvider {
                 .map_err(|error| match error {
                     polyclave_adapters::Error::UnsupportedReasoningEffort { .. }
                     | polyclave_adapters::Error::DshProfileUnreadable
+                    | polyclave_adapters::Error::DshProfileUnparsable
                     | polyclave_adapters::Error::DshModelConfigUnresolved => {
                         Error::Refused(error.to_string())
                     }
@@ -5376,6 +5396,7 @@ mod stage2_host_executors_tests {
             isolated_home: state.clone(),
             workdir: work.clone(),
             seat_repo: None,
+            dsh_user_patch_override: None,
         };
         let (tx, _) = broadcast::channel(16);
         let reply = provider
@@ -5960,7 +5981,8 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"
 
         let provider =
             OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake_dsh, &state, &work)
-                .unwrap();
+                .unwrap()
+                .with_dsh_user_patch(None);
 
         // Explicit model passes model-only `--patch` without any MCP server.
         let (tx, _) = broadcast::channel(16);
@@ -6142,6 +6164,164 @@ echo '{{"type":"final","sessionId":"dsh-rev-1","reason":{{"kind":"completed"}},"
                 "-",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_shot_and_council_dsh_filter_user_mcp_servers_and_refuse_unparsable_patch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let user_patch_body = "\
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: low
+- insert:
+    - id: cc-switch-mcp-polyclave
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: polyclave
+    - id: cc-switch-mcp-hindsight
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: hindsight
+    - id: cc-switch-mcp-runpod
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: runpod
+    - id: cc-switch-mcp-github
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: github
+";
+        for council in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            let work = dir.path().join("work");
+            let iso = state.join("hub-homes/dsh");
+            let tmp = state.join("tmp");
+            std::fs::create_dir_all(&state).unwrap();
+            ensure_private(&state.join("hub-homes")).unwrap();
+            ensure_private(&iso).unwrap();
+            ensure_private(&tmp).unwrap();
+            std::fs::create_dir_all(&work).unwrap();
+
+            let user_patch = dir.path().join("cordis.patch.yml");
+            std::fs::write(&user_patch, user_patch_body).unwrap();
+
+            let args_log = dir.path().join("dsh-args.log");
+            let patch_capture = dir.path().join("dsh-overlay.yml");
+            let fake_dsh = dir.path().join("fake-dsh");
+            let script = format!(
+                r#"#!/bin/sh
+echo "$*" >> "{args_log}"
+last_patch=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--patch" ]; then
+    last_patch="$arg"
+  fi
+  prev="$arg"
+done
+if [ -n "$last_patch" ] && [ -f "$last_patch" ]; then
+  cat "$last_patch" > "{patch_capture}"
+fi
+echo '{{"type":"final","sessionId":"dsh-mcp-1","reason":{{"kind":"completed"}},"text":"{{\"verdict\":\"approve\",\"comments\":\"ok\"}}"}}'
+"#,
+                args_log = args_log.display(),
+                patch_capture = patch_capture.display()
+            );
+            std::fs::write(&fake_dsh, script).unwrap();
+            std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let provider = if council {
+                OneShotCliModelProvider::for_council_seat_with_bin(
+                    Vendor::Dsh,
+                    &fake_dsh,
+                    &state,
+                    &work,
+                )
+                .unwrap()
+            } else {
+                OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake_dsh, &state, &work)
+                    .unwrap()
+            }
+            .with_dsh_user_patch(Some(user_patch.clone()));
+
+            let (tx, _) = broadcast::channel(16);
+            let reply = provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-official/deepseek-flash".into(),
+                        reasoning_effort: None,
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                parse_review_outcome(&reply.text).unwrap().verdict,
+                ReviewVerdict::Approve
+            );
+            assert!(tmp.read_dir().unwrap().next().is_none());
+
+            let recorded = std::fs::read_to_string(&args_log).unwrap();
+            let user_patch_flag = format!("--patch {}", user_patch.display());
+            assert!(
+                recorded.contains(&user_patch_flag),
+                "council={council}: missing user patch arg in {recorded}"
+            );
+            let overlay = std::fs::read_to_string(&patch_capture).unwrap();
+            for id in [
+                "cc-switch-mcp-polyclave",
+                "cc-switch-mcp-runpod",
+                "cc-switch-mcp-github",
+            ] {
+                let row = format!("- id: {id}\n  disabled: true\n");
+                assert!(
+                    overlay.contains(&row),
+                    "council={council}: missing {row} in:\n{overlay}"
+                );
+            }
+            assert!(!overlay.contains("- id: cc-switch-mcp-hindsight\n  disabled: true"));
+            assert!(!overlay.contains("- insert:\n    - id: mcp-polyclave"));
+            assert!(overlay.contains("    reasoningEffort: low\n"));
+            assert_eq!(
+                std::fs::read_to_string(&user_patch).unwrap(),
+                user_patch_body
+            );
+
+            // Unparsable user patch must refuse launch without spawning dsh.
+            let calls_before = recorded;
+            let bad_yaml = "- insert: [unterminated\n";
+            std::fs::write(&user_patch, bad_yaml).unwrap();
+            let (tx, _) = broadcast::channel(16);
+            let err = provider
+                .complete(
+                    HubRequest {
+                        model: "deepseek-official/deepseek-flash".into(),
+                        reasoning_effort: None,
+                        messages: vec![ChatMessage::text(Role::User, "review")],
+                        tools: Vec::new(),
+                    },
+                    tx,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Refused(_))
+                    && err
+                        .to_string()
+                        .contains("profiles/headless/cordis.patch.yml"),
+                "council={council}: unexpected error: {err:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&args_log).unwrap(), calls_before);
+            assert!(tmp.read_dir().unwrap().next().is_none());
+            assert_eq!(std::fs::read_to_string(&user_patch).unwrap(), bad_yaml);
+        }
     }
 
     #[test]
@@ -6493,7 +6673,8 @@ os.open({gate:?}, os.O_RDONLY)
 
         let provider =
             OneShotCliModelProvider::from_vendor_with_bin(Vendor::Dsh, &fake_dsh, &state, &work)
-                .unwrap();
+                .unwrap()
+                .with_dsh_user_patch(None);
         assert_eq!(provider.isolated_home, hub_home);
         let (tx, _) = broadcast::channel(16);
         let reply = provider
