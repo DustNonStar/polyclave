@@ -1,7 +1,7 @@
 use crate::{
-    apply_temp_dir_env, base_environment, prepare_isolated_home, prepare_staging_tmp_dir,
-    prepare_worker_scratch_dir, push_option, roots, Error, WorkerCommand, WorkerContext,
-    WorkerIsolation,
+    apply_reviewer_build_env, apply_temp_dir_env, base_environment, prepare_isolated_home,
+    prepare_staging_tmp_dir, prepare_worker_scratch_dir, push_option, roots, Error, WorkerCommand,
+    WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{create_private_dir, resolve_cli_binary};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor, CODEX_SERVICE_TIERS};
@@ -171,6 +171,7 @@ pub fn codex_reviewer(
     };
     let mut env = base_environment();
     apply_temp_dir_env(&scratch, &mut env, &[])?;
+    apply_reviewer_build_env(&scratch, &mut env)?;
     env.push((
         "CODEX_HOME".into(),
         prepare_isolated_home(ctx.state_dir, Vendor::Codex)?.into_os_string(),

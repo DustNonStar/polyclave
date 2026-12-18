@@ -1227,6 +1227,20 @@ pub(crate) fn apply_temp_dir_env(
     Ok(())
 }
 
+/// Ensures `<scratch>/cargo-target` exists (`0700`) and sets `CARGO_TARGET_DIR`
+/// in `env` to it so a `review_only` Run never writes into the worktree's
+/// `target/` directory and the runner's turn cleanup removes it with `scratch`.
+pub(crate) fn apply_reviewer_build_env(
+    scratch: &Path,
+    env: &mut Vec<(OsString, OsString)>,
+) -> Result<(), Error> {
+    let target = scratch.join("cargo-target");
+    private_dir(&target)?;
+    env.retain(|(key, _)| key != "CARGO_TARGET_DIR");
+    env.push(("CARGO_TARGET_DIR".into(), target.into_os_string()));
+    Ok(())
+}
+
 const DEV_PORT_BASE: u16 = 42000;
 const DEV_PORT_WINDOW: u16 = 20;
 const DEV_PORT_SLOTS: u64 = 300;

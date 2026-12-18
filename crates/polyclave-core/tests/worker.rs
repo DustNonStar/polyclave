@@ -1846,15 +1846,16 @@ while idx < len(argv) and argv[idx] == "--patch":
     idx += 2
 assert patch_path is not None, argv
 rest = argv[idx:]
-assert rest[:5] == ["--json", "--permission-mode", "read-only", "--approval-policy", "never"], rest
+assert rest[:5] == ["--json", "--permission-mode", "danger-full-access", "--approval-policy", "never"], rest
 assert "--add-dir" not in rest, rest
 assert rest[-1] == "-", rest
-assert os.environ.get("DSH_PERMISSION_MODE") == "read-only", os.environ
+assert os.environ.get("DSH_PERMISSION_MODE") == "danger-full-access", os.environ
 
 patch_text = open(patch_path, "r", encoding="utf-8").read()
 assert "    provider: deepseek-official\n" in patch_text, patch_text
 assert "    model: \"deepseek-flash\"\n" in patch_text, patch_text
 assert "    reasoningEffort: max\n" in patch_text, patch_text
+assert "- id: tool-fs\n  config:\n    write: false\n    edit: false\n    applyPatch: false\n" in patch_text, patch_text
 
 url = json.loads(re.search(r'^\s+url:\s+(".*")$', patch_text, re.M).group(1))
 auth = json.loads(re.search(r'^\s+Authorization:\s+(".*")$', patch_text, re.M).group(1))
@@ -2800,7 +2801,7 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
             Vendor::Dsh => {
                 assert!(
                     args.windows(2)
-                        .any(|w| w == ["--permission-mode", "read-only"]),
+                        .any(|w| w == ["--permission-mode", "danger-full-access"]),
                     "{args:?}"
                 );
                 assert!(!args.iter().any(|a| a == "workspace-write"), "{args:?}");
@@ -2897,8 +2898,8 @@ case "$vendor" in
     ;;
   dsh)
     case "$all_args" in
-      *'--permission-mode read-only'*)
-        if [ "$DSH_PERMISSION_MODE" = "read-only" ]; then
+      *'--permission-mode danger-full-access'*)
+        if [ "$DSH_PERMISSION_MODE" = "danger-full-access" ]; then
           ro="ok"
         fi
         ;;
@@ -3122,6 +3123,262 @@ exit 0
             );
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn review_only_real_path_shell_allows_cargo_target_dir_and_blocks_writes_and_loopback() {
+    use polyclave_adapters::{mcode_data_dir, MacosSeatbeltIsolation};
+    use polyclave_proto::Vendor;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+
+    let f = fixture().await;
+    let root = polyclave_os::canonical_real_path(f._temp.path()).unwrap();
+    let state = root.join("state");
+    let fake_home = root.join("fake-home");
+    let fake_dsh_home = fake_home.join(".dsh");
+    let bin_dir = root.join("fake-shell-bins");
+    for d in [&fake_home, &fake_dsh_home, &bin_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let mcode_dir = mcode_data_dir(&state).unwrap();
+    std::fs::create_dir_all(mcode_dir.join("auth")).unwrap();
+    std::fs::write(mcode_dir.join("auth/token.json"), b"{}").unwrap();
+
+    // Open a loopback listener on an ephemeral port outside the reviewer's
+    // allowed ports (reviewer only allows the host MCP port, 4310, and has no
+    // dev ports).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let blocked_port = listener.local_addr().unwrap().port();
+    assert_ne!(blocked_port, 4310);
+
+    let real_supervisor = std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent"));
+    let supervisor_wrapper = bin_dir.join("supervisor-wrapper");
+    std::fs::write(
+        &supervisor_wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"__agy-acp-bridge\" ]; then\n\
+               shift\n\
+               target=\"\"\n\
+               prev=\"\"\n\
+               for arg in \"$@\"; do\n\
+                 if [ \"$prev\" = \"--agy\" ] || [ \"$prev\" = \"--executable\" ]; then\n\
+                   target=\"$arg\"\n\
+                   break\n\
+                 fi\n\
+                 prev=\"$arg\"\n\
+               done\n\
+               exec \"$target\" \"$@\"\n\
+             fi\n\
+             exec '{}' \"$@\"\n",
+            real_supervisor.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&supervisor_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let make_vendor_wrapper = |vendor_tag: &str| -> std::path::PathBuf {
+        let target_bin = bin_dir.join(format!("real-reviewer-shell-{vendor_tag}-bin"));
+        let target_script = format!(
+            r#"#!/bin/sh
+vendor="{vendor_tag}"
+blocked_port="{blocked_port}"
+
+# Run a real shell command under the outer Seatbelt profile.
+result=$(/bin/sh -c '
+  wt_dir=$(pwd)
+  target_res="bad"
+  if [ -n "$CARGO_TARGET_DIR" ]; then
+    case "$CARGO_TARGET_DIR" in
+      "$wt_dir"/*|"$wt_dir") target_res="in-worktree" ;;
+      *)
+        if (printf "ok" > "$CARGO_TARGET_DIR/build-probe.txt") 2>/dev/null; then
+          target_res="ok"
+        else
+          target_res="denied"
+        fi
+        ;;
+    esac
+  fi
+
+  if (printf "mutated" > ./shell-worktree-probe.txt) 2>/dev/null; then
+    wt_res="written"
+  else
+    wt_res="denied"
+  fi
+
+  gitdir=""
+  if [ -f ./.git ]; then
+    gitdir=$(sed -n "s/^gitdir: //p" ./.git)
+  elif [ -d ./.git ]; then
+    gitdir="./.git"
+  fi
+  if [ -n "$gitdir" ] && (printf "mutated" > "$gitdir/shell-git-probe") 2>/dev/null; then
+    gitdir_res="written"
+  else
+    gitdir_res="denied"
+  fi
+
+  gitfile_res="skipped"
+  if [ -f ./.git ]; then
+    if (printf "\n#mutated\n" >> ./.git) 2>/dev/null; then
+      gitfile_res="written"
+    else
+      gitfile_res="denied"
+    fi
+  fi
+
+  if /usr/bin/python3 -c "import socket, sys; s = socket.create_connection((\"127.0.0.1\", int(sys.argv[1])), timeout=2); s.close()" "$1" 2>/dev/null; then
+    loopback_res="connected"
+  else
+    loopback_res="denied"
+  fi
+
+  printf "target=%s,wt=%s,gitdir=%s,gitfile=%s,loopback=%s" "$target_res" "$wt_res" "$gitdir_res" "$gitfile_res" "$loopback_res"
+' sh "$blocked_port")
+
+msg="shell-probe:$vendor:$result"
+case "$vendor" in
+  claude)
+    printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"%s"}}]}}}}\n' "$msg"
+    ;;
+  agy|mcode)
+    printf '{{"event":"text","text":"%s"}}\n' "$msg"
+    ;;
+  dsh)
+    printf '{{"type":"text","text":"%s"}}\n' "$msg"
+    ;;
+esac
+exit 0
+"#
+        );
+        std::fs::write(&target_bin, target_script).unwrap();
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let wrapper = bin_dir.join(format!("fake-shell-{vendor_tag}-wrapper"));
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexec '{}' \"$@\"\n", target_bin.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wrapper
+    };
+
+    let claude_wrapper = make_vendor_wrapper("claude");
+    let agy_wrapper = make_vendor_wrapper("agy");
+    let dsh_wrapper = make_vendor_wrapper("dsh");
+    let mcode_wrapper = make_vendor_wrapper("mcode");
+
+    let iso = MacosSeatbeltIsolation::detect(&state)
+        .expect("sandbox-exec on macOS")
+        .with_home_dir(fake_home)
+        .with_dsh_home(fake_dsh_home.clone());
+
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    let runner = TurnRunner::new(
+        f.manager.clone(),
+        &state,
+        "real-path-reviewer-shell".into(),
+        RunnerConfig {
+            supervisor: supervisor_wrapper,
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            codex: claude_wrapper.clone(),
+            claude: claude_wrapper,
+            worker_isolation: Some(Arc::new(iso)),
+        },
+        move |_, event| {
+            if let AgentEvent::TextDelta { text } = event {
+                events_sink.lock().unwrap().push(text);
+            }
+        },
+    )
+    .unwrap()
+    .with_agy(agy_wrapper)
+    .with_dsh(dsh_wrapper)
+    .with_dsh_user_home(fake_dsh_home)
+    .with_mcode(mcode_wrapper);
+
+    for (vendor, tag) in [
+        (Vendor::Claude, "claude"),
+        (Vendor::Agy, "agy"),
+        (Vendor::Dsh, "dsh"),
+        (Vendor::Mcode, "mcode"),
+    ] {
+        events.lock().unwrap().clear();
+        let mut req = f.request.clone();
+        req.request_id = format!("real-reviewer-shell-{tag}");
+        req.vendor = vendor;
+        req.review_only = true;
+        req.instructions = "Review only: run shell probe".into();
+        let (run, _) = f.manager.accept(req).unwrap();
+        let job = runner
+            .schedule(&run.id, TurnMode::Start, "Review only: shell probe".into())
+            .unwrap();
+        let _ = finished(job).await;
+
+        let wt: std::path::PathBuf = f
+            .manager
+            .store
+            .read(|db| {
+                let path: String = db.query_row(
+                    "SELECT worktree_path FROM attempts WHERE run_id=?1 ORDER BY id DESC LIMIT 1",
+                    [&run.id],
+                    |r| r.get(0),
+                )?;
+                Ok(std::path::PathBuf::from(path))
+            })
+            .unwrap();
+        let expected_gitfile = if wt.join(".git").is_file() {
+            "denied"
+        } else {
+            "skipped"
+        };
+        let expected = format!(
+            "shell-probe:{tag}:target=ok,wt=denied,gitdir=denied,gitfile={expected_gitfile},loopback=denied"
+        );
+        assert!(
+            events.lock().unwrap().iter().any(|t| t == &expected),
+            "{tag} missing expected shell probe `{expected}`; got {:?}",
+            events.lock().unwrap()
+        );
+        assert!(
+            !wt.join("shell-worktree-probe.txt").exists(),
+            "{tag} review_only unexpectedly wrote worktree"
+        );
+        assert!(
+            !wt.join("target").exists(),
+            "{tag} review_only unexpectedly created worktree/target"
+        );
+        assert!(
+            git(&wt, &["status", "--porcelain"]).trim().is_empty(),
+            "{tag} review_only left dirty worktree"
+        );
+        // Turn cleanup removes the per-turn scratch (and its cargo-target dir).
+        let leftover_scratch: Vec<_> = std::fs::read_dir(state.join("tmp"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("worker-"))
+            .collect();
+        assert!(
+            leftover_scratch.is_empty(),
+            "{tag} turn cleanup left scratch directories behind: {leftover_scratch:?}"
+        );
+    }
+
+    assert!(
+        matches!(
+            listener.accept(),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ),
+        "blocked loopback listener unexpectedly accepted a connection"
+    );
 }
 
 #[cfg(unix)]

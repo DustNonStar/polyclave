@@ -1,7 +1,7 @@
 use crate::{
-    apply_temp_dir_env, base_environment, dsh_user_home, effort_level, prepare_isolated_home_from,
-    prepare_staging_tmp_dir, prepare_worker_scratch_dir, push_option, roots, tmp_dsh_patch_path,
-    Error, WorkerCommand, WorkerContext, WorkerIsolation,
+    apply_reviewer_build_env, apply_temp_dir_env, base_environment, dsh_user_home, effort_level,
+    prepare_isolated_home_from, prepare_staging_tmp_dir, prepare_worker_scratch_dir, push_option,
+    roots, tmp_dsh_patch_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{resolve_cli_binary, write_private_file};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
@@ -527,9 +527,17 @@ pub fn dsh_args_with_patches(
     dsh_args_with_mode(patches, roots, thread, "workspace-write")
 }
 
-/// Arguments for a read-only `dsh --profile headless` Reviewer Run.
+/// Arguments for a `dsh --profile headless` Reviewer Run under Polyclave's
+/// outer host-verified Seatbelt.
+///
+/// Uses `danger-full-access` so `dsh-bash-sandbox` runs shell commands directly
+/// under the outer Seatbelt instead of spawning a nested `sandbox-exec` (which
+/// macOS Seatbelt rejects). Only used on the externally isolated reviewer path
+/// (`dsh_command_from` fails closed without `WorkerIsolation`), where the outer
+/// Seatbelt keeps the worktree and `.git` read-only and the reviewer overlay
+/// disables `tool-fs` mutations.
 pub fn dsh_reviewer_args_with_patches(patches: &[&Path], thread: Option<&str>) -> Vec<OsString> {
-    dsh_args_with_mode(patches, &[], thread, "read-only")
+    dsh_args_with_mode(patches, &[], thread, "danger-full-access")
 }
 
 fn dsh_args_with_mode(
@@ -604,12 +612,21 @@ fn dsh_command_from(
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Dsh))?;
     let paths = roots(ctx)?;
     let user_patch = dsh_user_headless_patch_from(user_dsh_home);
-    let yaml = render_dsh_patch_yaml_for_profile(
+    let mut yaml = render_dsh_patch_yaml_for_profile(
         Some((ctx.mcp_url, ctx.token)),
         dsh_model_override(ctx.model),
         ctx.reasoning_effort,
         user_patch.as_deref(),
     )?;
+    if review_only {
+        // Under Polyclave's outer host-verified Seatbelt, dsh uses
+        // `danger-full-access` so its shell runs without nested `sandbox-exec`.
+        // Disable dsh's built-in file-mutation tools while outer Seatbelt keeps
+        // the worktree and `.git` read-only.
+        yaml.push_str(
+            "- id: tool-fs\n  config:\n    write: false\n    edit: false\n    applyPatch: false\n",
+        );
+    }
     let staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let executable = resolve_cli_binary(ctx.executable)?;
     let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
@@ -652,11 +669,14 @@ fn dsh_command_from(
     write_private_file(&patch, yaml.as_bytes())?;
     let mut env = base_environment();
     apply_temp_dir_env(&scratch, &mut env, &[])?;
+    if review_only {
+        apply_reviewer_build_env(&scratch, &mut env)?;
+    }
     env.push(("DSH_HOME".into(), isolated_home.into_os_string()));
     // `dsh` authenticates MCP through the overlay's Authorization header, so the
     // token never reaches the environment of the tools it runs.
     let permission_mode = if review_only {
-        "read-only"
+        "danger-full-access"
     } else {
         "workspace-write"
     };

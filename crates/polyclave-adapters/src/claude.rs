@@ -1,6 +1,6 @@
 use crate::{
-    apply_staging_temp_env, base_environment, claude_secure_storage_dir, push_option, roots,
-    tmp_config_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
+    apply_reviewer_build_env, apply_staging_temp_env, base_environment, claude_secure_storage_dir,
+    push_option, roots, tmp_config_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{
     canonical_real_path, create_private_dir, private_fs::Dir, resolve_cli_binary,
@@ -1039,11 +1039,12 @@ pub fn claude_args(config: &Path, id: Uuid, resume: bool, model: Option<&str>) -
     args
 }
 
-/// Arguments for a read-only Claude Reviewer Run: uses `plan` permission mode
-/// instead of `bypassPermissions`, restricts built-in tools to read-only
-/// inspection (`Read,Glob,Grep`), disallows mutating tools and shell
-/// execution, and pre-approves only those read-only tools plus the review-only
-/// host MCP reporting tools.
+/// Arguments for a read-only Claude Reviewer Run: uses `default` permission mode
+/// (never `plan` or `bypassPermissions`), allows inspection, shell checks, and
+/// web reads (`Read,Glob,Grep,Bash,WebFetch,WebSearch`), disallows file-editing
+/// tools (`Edit,Write,MultiEdit,NotebookEdit`), and pre-approves those allowed
+/// tools plus the review-only host MCP reporting tools. Outer Seatbelt keeps
+/// the worktree and `.git` read-only.
 pub fn claude_reviewer_args(
     config: &Path,
     id: Uuid,
@@ -1065,11 +1066,11 @@ pub fn claude_reviewer_args(
         "--setting-sources",
         "",
         "--tools",
-        "Read,Glob,Grep",
+        "Read,Glob,Grep,Bash,WebFetch,WebSearch",
         "--disallowedTools",
-        "Edit,Write,MultiEdit,NotebookEdit,Bash",
+        "Edit,Write,MultiEdit,NotebookEdit",
         "--allowedTools",
-        "Read,Glob,Grep,mcp__host__submit_result,mcp__host__report_blocked,mcp__host__report_progress",
+        "Read,Glob,Grep,Bash,WebFetch,WebSearch,mcp__host__submit_result,mcp__host__report_blocked,mcp__host__report_progress",
     ]
     .map(OsString::from)
     .to_vec();
@@ -1290,6 +1291,9 @@ fn claude_command(
     let home = claude_turn_home(ctx, &paths[0], call_id)?;
     let mut env = base_environment();
     apply_staging_temp_env(&paths[1], call_id, &mut env, &["CLAUDE_CODE_TMPDIR"])?;
+    if review_only {
+        apply_reviewer_build_env(&home, &mut env)?;
+    }
     let isolation_roots = [paths[0].clone(), paths[1].clone(), home.clone()];
     let (executable, args) = if review_only {
         isolation.verified_reviewer_command_for(

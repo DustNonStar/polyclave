@@ -2210,10 +2210,12 @@ fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_networ
     let rejected = json!({"outcome": {"outcome": "selected", "optionId": "deny"}});
     let cancelled = json!({"outcome": {"outcome": "cancelled"}});
 
-    for kind in ["read", "search", "think", "READ"] {
+    for kind in [
+        "read", "search", "think", "READ", "execute", "fetch", "EXECUTE", "FETCH",
+    ] {
         let req = json!({
             "options": opts,
-            "toolCall": {"toolCallId": "t1", "kind": kind, "title": "Read file"}
+            "toolCall": {"toolCallId": "t1", "kind": kind, "title": "Inspect, check, or fetch"}
         });
         assert_eq!(
             permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
@@ -2228,10 +2230,10 @@ fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_networ
         json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
     );
 
-    for kind in ["edit", "delete", "move", "execute", "fetch", "other"] {
+    for kind in ["edit", "delete", "move", "other", "unknown_kind"] {
         let req = json!({
             "options": opts,
-            "toolCall": {"toolCallId": "t2", "kind": kind, "title": "Mutate or network"}
+            "toolCall": {"toolCallId": "t2", "kind": kind, "title": "Mutate or unknown"}
         });
         assert_eq!(
             permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
@@ -2275,6 +2277,21 @@ fn reviewer_permission_policy_allows_read_and_host_and_denies_write_shell_networ
         permission_answer_with_policy(&only_always_for_read, PermissionPolicy::Reviewer),
         cancelled
     );
+
+    for kind in ["execute", "fetch"] {
+        let only_always = json!({
+            "options": [
+                {"kind": "allow_always", "optionId": "always-allow"},
+                {"kind": "reject_once", "optionId": "deny"}
+            ],
+            "toolCall": {"toolCallId": "t6", "kind": kind, "title": "Run or fetch"}
+        });
+        assert_eq!(
+            permission_answer_with_policy(&only_always, PermissionPolicy::Reviewer),
+            cancelled,
+            "kind {kind} must never select allow_always"
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -84,8 +84,9 @@ pub enum PermissionPolicy {
     /// Allow once only when the request's tool call belongs to the `host` MCP
     /// server; fail closed and cancel everything else.
     HostToolsOnly,
-    /// Allow read-only tools and `host` MCP tools; deny writes, shell-mutating,
-    /// network, and unknown requests.
+    /// Allow read-only tools, shell execution, network fetch, and `host` MCP
+    /// tools with `allow_once`; refuse `edit`, `delete`, `move`, and missing or
+    /// unknown kinds. Outer Seatbelt blocks writes to the worktree and `.git`.
     Reviewer,
     /// Cancel every permission request.
     DenyAll,
@@ -859,13 +860,13 @@ fn is_outside_worktree_edit(params: &Value, worktree: &Path) -> bool {
     })
 }
 
-fn is_reviewer_read_tool_call(params: &Value) -> bool {
+fn is_reviewer_allowed_tool_call(params: &Value) -> bool {
     let Some(kind) = params["toolCall"]["kind"].as_str() else {
         return false;
     };
     matches!(
         kind.to_ascii_lowercase().as_str(),
-        "read" | "search" | "think"
+        "read" | "search" | "think" | "execute" | "fetch"
     )
 }
 
@@ -887,7 +888,7 @@ pub fn permission_answer_for_worktree(
             }
         }
         PermissionPolicy::Reviewer => {
-            if is_host_mcp_tool_call(params) || is_reviewer_read_tool_call(params) {
+            if is_host_mcp_tool_call(params) || is_reviewer_allowed_tool_call(params) {
                 allow_once_or_cancel(params)
             } else {
                 reject_once_or_cancel(params)

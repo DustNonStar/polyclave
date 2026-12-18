@@ -1,8 +1,8 @@
 use crate::acp::{acp_bridge_args, AcpAgent, AcpBridgeOptions, PermissionPolicy};
 use crate::{
-    apply_temp_dir_env, base_environment, effort_level, prepare_staging_tmp_dir,
-    prepare_worker_scratch_dir, private_dir, roots, Error, WorkerCommand, WorkerContext,
-    WorkerIsolation,
+    apply_reviewer_build_env, apply_temp_dir_env, base_environment, effort_level,
+    prepare_staging_tmp_dir, prepare_worker_scratch_dir, private_dir, roots, Error, WorkerCommand,
+    WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{canonical_real_path, resolve_cli_binary};
 use polyclave_proto::Vendor;
@@ -182,6 +182,9 @@ fn mcode_acp_command(
     };
     let mut env = base_environment();
     apply_temp_dir_env(&scratch, &mut env, &[])?;
+    if !is_worker {
+        apply_reviewer_build_env(&scratch, &mut env)?;
+    }
     env.retain(|(k, _)| k != "MAVIS_DATA_DIR" && k != "MINIMAX_PROFILE" && k != "MAVIS_PROFILE");
     env.push(("MINIMAX_DATA_DIR".into(), data_dir.into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
