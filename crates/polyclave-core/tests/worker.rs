@@ -1905,10 +1905,13 @@ print(json.dumps({
 "#;
     std::fs::write(&fake_dsh, script).unwrap();
     std::fs::set_permissions(&fake_dsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fake_dsh_home = f._temp.path().join("user-dsh");
+    std::fs::create_dir_all(&fake_dsh_home).unwrap();
     f.runner = f
         .runner
         .clone()
         .with_dsh(fake_dsh)
+        .with_dsh_user_home(fake_dsh_home)
         .with_isolation(Some(Arc::new(PassThroughIsolation)));
 
     let msg = f
@@ -2057,6 +2060,8 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
     std::fs::write(&fake_codex, script).unwrap();
     std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    let fake_codex_home = tmp.path().join("user-codex");
+    std::fs::create_dir_all(&fake_codex_home).unwrap();
     let runner = TurnRunner::new(
         manager.clone(),
         &state,
@@ -2070,7 +2075,8 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         },
         |_, _| {},
     )
-    .unwrap();
+    .unwrap()
+    .with_codex_user_home(fake_codex_home);
 
     let msg = manager
         .store

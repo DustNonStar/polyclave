@@ -64,6 +64,22 @@ fn set_tree_writable(root: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(any(target_os = "macos", windows))]
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", windows))]
 fn copy_src_tauri_clean(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
@@ -165,10 +181,11 @@ fn polyclave_app_builds_without_writing_to_crate_dir() {
     }
     let app_dir = ws.join("apps/polyclave-app");
     fs::create_dir_all(&app_dir).expect("create app dir");
-    link_workspace_dir(
+    copy_dir_recursive(
         &repo.join("apps/polyclave-app/ui-shell"),
         &app_dir.join("ui-shell"),
-    );
+    )
+    .expect("copy ui-shell");
 
     let src_tauri = app_dir.join("src-tauri");
     copy_src_tauri_clean(&repo.join("apps/polyclave-app/src-tauri"), &src_tauri)

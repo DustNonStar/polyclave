@@ -6050,7 +6050,7 @@ fn dsh_reviewer_overlay_restates_tool_fs_reads_and_disables_mutations() {
 
 #[test]
 fn codex_reviewer_keeps_read_only_sandbox_and_sets_private_build_and_temp_env() {
-    use polyclave_adapters::{codex_reviewer, codex_reviewer_args, tmp_worker_scratch_dir};
+    use polyclave_adapters::{codex_reviewer_args, codex_reviewer_from, tmp_worker_scratch_dir};
 
     struct PassThroughIsolation;
     impl WorkerIsolation for PassThroughIsolation {
@@ -6088,7 +6088,15 @@ fn codex_reviewer_keeps_read_only_sandbox_and_sets_private_build_and_temp_env() 
     let stage = root.join("stage");
     let primary = root.join("primary");
     let mirror = root.join("mirror");
-    for path in [&state.join("tmp"), &work, &stage, &primary, &mirror] {
+    let codex_home = root.join("user-codex");
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &codex_home,
+    ] {
         std::fs::create_dir_all(path).unwrap();
     }
     let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
@@ -6118,7 +6126,7 @@ fn codex_reviewer_keeps_read_only_sandbox_and_sets_private_build_and_temp_env() 
             codex_service_tier: None,
             thread: None,
         };
-        let cmd = codex_reviewer(&ctx, iso).unwrap();
+        let cmd = codex_reviewer_from(&ctx, iso, Some(&codex_home)).unwrap();
         let args: Vec<_> = cmd
             .args
             .iter()

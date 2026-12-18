@@ -1,12 +1,15 @@
 use crate::{
-    apply_reviewer_build_env, apply_temp_dir_env, base_environment, prepare_isolated_home,
+    apply_reviewer_build_env, apply_temp_dir_env, base_environment, prepare_isolated_home_from,
     prepare_staging_tmp_dir, prepare_worker_scratch_dir, push_option, roots, Error, WorkerCommand,
     WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{create_private_dir, resolve_cli_binary};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor, CODEX_SERVICE_TIERS};
 use serde_json::Value;
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 // Source: user codex config, 2026-12-08.
 
@@ -156,6 +159,19 @@ pub fn codex_reviewer(
     ctx: &WorkerContext<'_>,
     isolation: Option<&dyn WorkerIsolation>,
 ) -> Result<WorkerCommand, Error> {
+    codex_reviewer_from(
+        ctx,
+        isolation,
+        crate::default_vendor_source(Vendor::Codex).as_deref(),
+    )
+}
+
+/// Variant of [`codex_reviewer`] with an explicit user `CODEX_HOME` for deterministic tests.
+pub fn codex_reviewer_from(
+    ctx: &WorkerContext<'_>,
+    isolation: Option<&dyn WorkerIsolation>,
+    user_codex_home: Option<&Path>,
+) -> Result<WorkerCommand, Error> {
     let paths = roots(ctx)?;
     let _staging_tmp = prepare_staging_tmp_dir(&paths[1])?;
     let scratch = prepare_worker_scratch_dir(ctx.state_dir, ctx.turn_id)?;
@@ -181,10 +197,8 @@ pub fn codex_reviewer(
     let mut env = base_environment();
     apply_temp_dir_env(&scratch, &mut env, &[])?;
     apply_reviewer_build_env(&scratch, &mut env)?;
-    env.push((
-        "CODEX_HOME".into(),
-        prepare_isolated_home(ctx.state_dir, Vendor::Codex)?.into_os_string(),
-    ));
+    let isolated_home = prepare_isolated_home_from(ctx.state_dir, Vendor::Codex, user_codex_home)?;
+    env.push(("CODEX_HOME".into(), isolated_home.into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
     Ok(WorkerCommand {
         executable,
@@ -195,6 +209,14 @@ pub fn codex_reviewer(
 }
 
 pub fn codex_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
+    codex_worker_from(ctx, crate::default_vendor_source(Vendor::Codex).as_deref())
+}
+
+/// Variant of [`codex_worker`] with an explicit user `CODEX_HOME` for deterministic tests.
+pub fn codex_worker_from(
+    ctx: &WorkerContext<'_>,
+    user_codex_home: Option<&Path>,
+) -> Result<WorkerCommand, Error> {
     let paths = roots(ctx)?;
     let temp = paths[1].join("polyclave-tmp");
     match create_private_dir(&temp) {
@@ -209,10 +231,8 @@ pub fn codex_worker(ctx: &WorkerContext<'_>) -> Result<WorkerCommand, Error> {
     for key in ["TMPDIR", "TMP", "TEMP"] {
         env.push((key.into(), temp.as_os_str().to_owned()));
     }
-    env.push((
-        "CODEX_HOME".into(),
-        prepare_isolated_home(ctx.state_dir, Vendor::Codex)?.into_os_string(),
-    ));
+    let isolated_home = prepare_isolated_home_from(ctx.state_dir, Vendor::Codex, user_codex_home)?;
+    env.push(("CODEX_HOME".into(), isolated_home.into_os_string()));
     env.push(("POLYCLAVE_MCP_TOKEN".into(), ctx.token.into()));
     Ok(WorkerCommand {
         executable: resolve_cli_binary(ctx.executable)?,

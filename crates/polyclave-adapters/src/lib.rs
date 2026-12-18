@@ -18,7 +18,8 @@ pub use claude::{
 #[cfg(target_os = "macos")]
 pub use claude::{HostCheckSandboxPaths, MacosSeatbeltIsolation};
 pub use codex::{
-    codex_args, codex_effort_args, codex_reviewer, codex_reviewer_args, codex_worker, parse_codex,
+    codex_args, codex_effort_args, codex_reviewer, codex_reviewer_args, codex_reviewer_from,
+    codex_worker, codex_worker_from, parse_codex,
 };
 pub use dsh::{
     dsh_args, dsh_args_with_patch, dsh_args_with_patches, dsh_final_completed,
@@ -317,7 +318,7 @@ fn vendor_sources(
         .collect()
 }
 
-fn default_vendor_source(vendor: Vendor) -> Option<PathBuf> {
+pub(crate) fn default_vendor_source(vendor: Vendor) -> Option<PathBuf> {
     vendor_sources(vendor, user_home_dir().as_deref(), |key| {
         std::env::var_os(key)
     })

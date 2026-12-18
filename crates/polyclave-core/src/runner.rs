@@ -130,6 +130,7 @@ pub struct TurnRunner {
     supervisor: PathBuf,
     mcp_url: String,
     codex: PathBuf,
+    codex_user_home: Option<PathBuf>,
     claude: PathBuf,
     agy: PathBuf,
     dsh: PathBuf,
@@ -164,6 +165,7 @@ impl TurnRunner {
             supervisor: "unused".into(),
             mcp_url: "unused".into(),
             codex: "unused".into(),
+            codex_user_home: None,
             claude: "unused".into(),
             agy: "unused".into(),
             dsh: "unused".into(),
@@ -232,6 +234,7 @@ impl TurnRunner {
             supervisor: config.supervisor,
             mcp_url: config.mcp_url,
             codex: config.codex,
+            codex_user_home: None,
             claude: config.claude,
             agy: PathBuf::from("agy"),
             dsh: PathBuf::from("dsh"),
@@ -316,6 +319,13 @@ impl TurnRunner {
             jobs = guard;
         }
         true
+    }
+
+    /// Use an explicit user Codex home for isolated-home provisioning instead
+    /// of reading the ambient CODEX_HOME/HOME environment.
+    pub fn with_codex_user_home(mut self, home: PathBuf) -> Self {
+        self.codex_user_home = Some(home);
+        self
     }
 
     pub fn with_agy(mut self, path: PathBuf) -> Self {
@@ -1008,13 +1018,14 @@ impl TurnRunner {
             ));
         }
         match work.run.vendor {
-            Vendor::Codex => {
-                if work.review_only {
-                    codex_reviewer(&ctx, isolation)
-                } else {
-                    codex_worker(&ctx)
+            Vendor::Codex => match (work.review_only, self.codex_user_home.as_deref()) {
+                (true, Some(home)) => {
+                    polyclave_adapters::codex_reviewer_from(&ctx, isolation, Some(home))
                 }
-            }
+                (true, None) => codex_reviewer(&ctx, isolation),
+                (false, Some(home)) => polyclave_adapters::codex_worker_from(&ctx, Some(home)),
+                (false, None) => codex_worker(&ctx),
+            },
             Vendor::Claude => {
                 if let Some(thread_id) = work.attempt.agent_thread_id.as_deref() {
                     let previous = self.runs.store.read(|db| {
