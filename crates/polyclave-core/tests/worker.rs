@@ -1861,6 +1861,11 @@ url = json.loads(re.search(r'^\s+url:\s+(".*")$', patch_text, re.M).group(1))
 auth = json.loads(re.search(r'^\s+Authorization:\s+(".*")$', patch_text, re.M).group(1))
 prompt = sys.stdin.read()
 assert "This is a review-only Run" in prompt, prompt
+assert "do not modify or commit files" in prompt.splitlines()[2], prompt
+assert "existing checks" in prompt.splitlines()[2], prompt
+assert "$CARGO_TARGET_DIR" in prompt.splitlines()[2], prompt
+assert "submit_result" in prompt.splitlines()[2], prompt
+assert "report_blocked" in prompt.splitlines()[2], prompt
 assert "commit_and_stage" not in prompt.splitlines()[2], prompt
 run_id = next(l[len("Run: "):] for l in prompt.splitlines() if l.startswith("Run: "))
 branch = next(l[len("Attempt branch: "):] for l in prompt.splitlines() if l.startswith("Attempt branch: "))

@@ -1424,7 +1424,7 @@ fn worker_effort(vendor: Vendor, effort: Option<ReasoningEffort>) -> Option<Reas
 
 fn worker_instructions(work: &RunWork, prompt: &str) -> String {
     let delivery = if work.review_only {
-        "This is a review-only Run: do not modify or commit files. Call submit_result with run_id, branch, complete: true, and report (including a 'VERDICT: APPROVE', 'VERDICT: APPROVE WITH NITS', or 'VERDICT: REQUEST CHANGES' line). If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
+        "This is a review-only Run: do not modify or commit files. You may run the repository's existing checks and read public documentation online; build output goes to $CARGO_TARGET_DIR and the temporary directory. In your report, list each check you ran with its command and result, and each check that could not run with the reason. Call submit_result with run_id, branch, complete: true, and report (including a 'VERDICT: APPROVE', 'VERDICT: APPROVE WITH NITS', or 'VERDICT: REQUEST CHANGES' line). If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
     } else if crate::runs::uses_host_staging(work.run.vendor) {
         "Use the host commit_and_stage tool with a commit message and optional repository-relative paths within the Ticket scope. Then call submit_result with the SHA it returned. Pass complete: false if you stop before the requested work is finished, and list what remains in not_done. Do not commit or push with shell Git. If you cannot finish because of a conflict or a missing decision, call report_blocked with the reason instead of stopping silently.".to_owned()
     } else {
@@ -1639,7 +1639,103 @@ mod tests {
         review_work.review_only = true;
         let review_text = worker_instructions(&review_work, "review the diff");
         assert!(review_text.contains("review-only Run"));
+        assert!(review_text.contains("do not modify or commit files"));
+        assert!(review_text.contains("existing checks"));
+        assert!(review_text.contains("public documentation online"));
+        assert!(review_text.contains("$CARGO_TARGET_DIR"));
         assert!(review_text.contains("VERDICT: APPROVE"));
+        assert!(review_text.contains("submit_result"));
+        assert!(review_text.contains("report_blocked"));
+    }
+
+    #[test]
+    fn review_only_start_prompt_allows_existing_checks_and_keeps_delivery_rules() {
+        use super::worker_instructions;
+        use crate::mirror::{AttemptGit, RunGit};
+        use crate::runs::RunWork;
+        use crate::worktree::Workspace;
+        use polyclave_proto::{AttemptDto, AttemptStatus, RunDto, RunStatus, Vendor};
+        use std::path::PathBuf;
+
+        let worktree = PathBuf::from("/tmp/polyclave-test/worktrees/run-review-a1");
+        let mut work = RunWork {
+            run: RunDto {
+                id: "run-review".into(),
+                ticket_id: "t-review".into(),
+                hub_session_id: "hub-1".into(),
+                worker_session_id: "w-1".into(),
+                request_id: "req-review".into(),
+                repo_cwd: "/tmp/polyclave-test/repo".into(),
+                vendor: Vendor::Claude,
+                model: None,
+                instructions: "review".into(),
+                context_refs_json: None,
+                base_branch: "main".into(),
+                base_sha: "abc123".into(),
+                status: RunStatus::Running,
+                current_attempt: 1,
+                max_attempts: 1,
+                accepted_attempt_id: None,
+                detail: None,
+                result_sha: None,
+                observed_sha: None,
+                result_source: None,
+                resolution: None,
+                created_at: "now".into(),
+                updated_at: "now".into(),
+            },
+            attempt: AttemptDto {
+                id: 1,
+                run_id: "run-review".into(),
+                attempt_no: 1,
+                branch: "agent/run-review/a1".into(),
+                worktree_path: worktree.to_string_lossy().into_owned(),
+                agent_thread_id: None,
+                corrections: 0,
+                status: AttemptStatus::Running,
+                created_at: "now".into(),
+                ended_at: None,
+            },
+            id: AttemptGit {
+                run: RunGit {
+                    repo: PathBuf::from("/tmp/polyclave-test/repo"),
+                    mirror: PathBuf::from("/tmp/polyclave-test/mirror.git"),
+                    id: "run-review".into(),
+                    base: "main".into(),
+                },
+                number: 1,
+            },
+            workspace: Workspace {
+                cwd: worktree,
+                staging: PathBuf::from("/tmp/polyclave-test/staging"),
+                branch: "agent/run-review/a1".into(),
+            },
+            reasoning_effort: None,
+            review_only: true,
+        };
+
+        let review = worker_instructions(&work, "review the changes");
+        let line = review.lines().nth(2).expect("delivery line");
+        assert!(line.contains("This is a review-only Run: do not modify or commit files."));
+        assert!(line.contains("run the repository's existing checks"));
+        assert!(line.contains("read public documentation online"));
+        assert!(line.contains("$CARGO_TARGET_DIR"));
+        assert!(line.contains("temporary directory"));
+        assert!(line.contains("command and result"));
+        assert!(line.contains("could not run with the reason"));
+        assert!(line.contains("submit_result"));
+        assert!(line.contains("VERDICT: APPROVE"));
+        assert!(line.contains("VERDICT: APPROVE WITH NITS"));
+        assert!(line.contains("VERDICT: REQUEST CHANGES"));
+        assert!(line.contains("report_blocked"));
+        assert!(!line.contains("commit_and_stage"));
+
+        work.review_only = false;
+        let worker = worker_instructions(&work, "implement the changes");
+        let worker_line = worker.lines().nth(2).expect("worker delivery line");
+        assert!(worker_line.contains("commit_and_stage"));
+        assert!(!worker_line.contains("review-only Run"));
+        assert!(!worker_line.contains("$CARGO_TARGET_DIR"));
     }
 
     #[test]
