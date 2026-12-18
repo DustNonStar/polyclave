@@ -696,20 +696,55 @@ fn is_denied_permission_answer(params: &Value, answer: &Value) -> bool {
     }
 }
 
-fn format_denied_tool_call(params: &Value) -> String {
+const MAX_DENIED_TITLE_CHARS: usize = 64;
+const MAX_DENIED_KIND_CHARS: usize = 24;
+const MAX_DENIED_TOOLS: usize = 8;
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let keep = max_chars.saturating_sub(3);
+        let mut out: String = prefix.chars().take(keep).collect();
+        out.push_str("...");
+        out
+    } else {
+        prefix
+    }
+}
+
+fn sanitize_denied_part(raw: &str, token: Option<&str>, max_chars: usize) -> String {
+    let secrets: Vec<String> = token
+        .filter(|t| !t.is_empty())
+        .map(|t| vec![t.to_owned()])
+        .unwrap_or_default();
+    let redacted = crate::output::diagnostic(raw, &secrets);
+    let collapsed: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_chars(&collapsed, max_chars)
+}
+
+fn format_denied_tool_call(params: &Value, token: Option<&str>) -> String {
     let tool_call = &params["toolCall"];
-    let title = tool_call["title"]
-        .as_str()
-        .or_else(|| tool_call["name"].as_str())
-        .or_else(|| tool_call["toolName"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("tool call");
+    let title = ["title", "name", "toolName"]
+        .into_iter()
+        .filter_map(|key| tool_call[key].as_str())
+        .map(|raw| sanitize_denied_part(raw, token, MAX_DENIED_TITLE_CHARS))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "tool call".to_owned());
     let kind = tool_call["kind"]
         .as_str()
-        .map(str::trim)
+        .map(|raw| sanitize_denied_part(raw, token, MAX_DENIED_KIND_CHARS))
         .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
+        .unwrap_or_else(|| "unknown".to_owned());
     format!("{title} ({kind})")
 }
 
@@ -1457,8 +1492,11 @@ impl Session {
                         );
                         if print_updates && is_denied_permission_answer(&message["params"], &answer)
                         {
-                            let label = format_denied_tool_call(&message["params"]);
-                            if !self.denied_tools.contains(&label) {
+                            let label =
+                                format_denied_tool_call(&message["params"], self.token.as_deref());
+                            if self.denied_tools.len() < MAX_DENIED_TOOLS
+                                && !self.denied_tools.contains(&label)
+                            {
                                 self.denied_tools.push(label);
                             }
                         }
@@ -1516,7 +1554,17 @@ fn finish(
     error_code: Option<&str>,
     token: Option<&str>,
 ) -> i32 {
-    let result = match error {
+    finish_turn(out, error, error_code, &[], token)
+}
+
+fn finish_turn(
+    out: &mut impl Write,
+    error: Option<&str>,
+    error_code: Option<&str>,
+    denied_tools: &[String],
+    token: Option<&str>,
+) -> i32 {
+    let mut result = match error {
         None => json!({"status": "SUCCESS"}),
         Some(message) => {
             let clean = redact_text(message, token);
@@ -1526,6 +1574,9 @@ fn finish(
             }
         }
     };
+    if !denied_tools.is_empty() {
+        result["denied_tools"] = json!(denied_tools);
+    }
     emit(out, &json!({"event": "result", "result": result}), token);
     i32::from(error.is_some())
 }
@@ -1793,6 +1844,31 @@ fn drive_with_control(
     control: BridgeControl,
     mode: ProcessTreeMode,
     launch: Option<&OneShotLaunch>,
+) -> (Result<(), BridgeError>, Vec<String>) {
+    let mut denied_tools = Vec::new();
+    let res = drive_session(
+        opts,
+        prompt,
+        token,
+        out,
+        control,
+        mode,
+        launch,
+        &mut denied_tools,
+    );
+    (res, denied_tools)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_session(
+    opts: &AcpBridgeOptions,
+    prompt: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    control: BridgeControl,
+    mode: ProcessTreeMode,
+    launch: Option<&OneShotLaunch>,
+    denied_tools: &mut Vec<String>,
 ) -> Result<(), BridgeError> {
     let mcp = match (opts.mcp_url.as_deref(), token.filter(|t| !t.is_empty())) {
         (Some(url), Some(tok)) => host_mcp_servers(url, tok),
@@ -1882,16 +1958,18 @@ fn drive_with_control(
             out,
         )?;
     }
-    let done = session.call(
+    let prompt_result = session.call(
         "session/prompt",
         json!({"sessionId": id, "prompt": [{"type": "text", "text": prompt}]}),
         out,
-    )?;
+    );
+    *denied_tools = std::mem::take(&mut session.denied_tools);
+    let done = prompt_result?;
     let label = opts.agent.as_str();
     match done["stopReason"].as_str() {
         Some("end_turn") => {
-            if !session.emitted_agent_text && !session.denied_tools.is_empty() {
-                let denied = session.denied_tools.join(", ");
+            if !session.emitted_agent_text && !denied_tools.is_empty() {
+                let denied = denied_tools.join(", ");
                 emit(
                     out,
                     &json!({
@@ -2038,14 +2116,16 @@ fn run_acp_bridge_with_launch(
     mode: ProcessTreeMode,
     launch: Option<&OneShotLaunch>,
 ) -> i32 {
-    match drive_with_control(opts, prompt, token, out, control, mode, launch) {
-        Ok(()) => finish(out, None, None, token),
+    let (res, denied) = drive_with_control(opts, prompt, token, out, control, mode, launch);
+    match res {
+        Ok(()) => finish_turn(out, None, None, &denied, token),
         Err(BridgeError::MissingSession(message)) => {
-            finish(out, Some(&message), Some(SESSION_NOT_FOUND_CODE), token)
+            let code = Some(SESSION_NOT_FOUND_CODE);
+            finish_turn(out, Some(&message), code, &denied, token)
         }
         Err(err) => {
             let message = err.into_message();
-            finish(out, Some(&message), None, token)
+            finish_turn(out, Some(&message), None, &denied, token)
         }
     }
 }

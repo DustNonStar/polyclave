@@ -3123,3 +3123,291 @@ exit 0
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn __polyclave_test_acp_bridge_helper() {
+    let Some(args_file) = std::env::var_os("POLYCLAVE_TEST_ACP_BRIDGE_ARGS") else {
+        return;
+    };
+    let raw = std::fs::read_to_string(&args_file).expect("read bridge args file");
+    let _ = std::fs::remove_file(&args_file);
+    let args: Vec<std::ffi::OsString> = raw.lines().map(std::ffi::OsString::from).collect();
+    println!();
+    let code = polyclave_adapters::acp::agy_acp_bridge_main(&args);
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    std::process::exit(code);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_only_correction_prompt_stops_refused_edit_retry_and_submits_report() {
+    use polyclave_proto::Vendor;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, manager, mut request) = repository();
+    let root = polyclave_os::canonical_real_path(tmp.path()).unwrap();
+    let bin_dir = root.join("fake-bins");
+    let args_dir = root.join("bridge-args");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&args_dir).unwrap();
+
+    let host = "review-correction-host".to_owned();
+    let (addr, server) = Mcp::new(
+        manager.store.clone(),
+        host.clone(),
+        Arc::new(manager.clone()),
+    )
+    .listen()
+    .await
+    .unwrap();
+
+    let sh_quote = |p: &std::path::Path| -> String {
+        format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))
+    };
+
+    let real_supervisor = std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent"));
+    let current_exe = std::env::current_exe().unwrap();
+    let supervisor_wrapper = bin_dir.join("supervisor-acp-wrapper");
+    std::fs::write(
+        &supervisor_wrapper,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"__agy-acp-bridge\" ]; then\n\
+               shift\n\
+               args_file={}/bridge-args-$$.txt\n\
+               : > \"$args_file\"\n\
+               for arg in \"$@\"; do\n\
+                 printf '%s\\n' \"$arg\" >> \"$args_file\"\n\
+               done\n\
+               export POLYCLAVE_TEST_ACP_BRIDGE_ARGS=\"$args_file\"\n\
+               exec {} --exact __polyclave_test_acp_bridge_helper --nocapture\n\
+             fi\n\
+             exec {} \"$@\"\n",
+            sh_quote(&args_dir),
+            sh_quote(&current_exe),
+            sh_quote(&real_supervisor),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&supervisor_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Differently named runtime program `exec`'d by the `/bin/sh` wrapper.
+    let turn_file = root.join("turn-count.txt");
+    let runtime = bin_dir.join("reviewer-acp-runtime.py");
+    let expected_report =
+        "Skipped edit_file (edit) because review_only refused it.\nVERDICT: APPROVE";
+    let runtime_script = format!(
+        "#!/usr/bin/env python3\nimport json, os, sys, urllib.request\nTURN_FILE = {turn_file:?}\nREPORT = {expected_report:?}\n"
+    ) + r#"
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+def next_turn():
+    count = 0
+    if os.path.exists(TURN_FILE):
+        with open(TURN_FILE, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+            if raw:
+                count = int(raw)
+    count += 1
+    with open(TURN_FILE, "w", encoding="utf-8") as fh:
+        fh.write(str(count))
+    return count
+
+def extract_field(text, prefix):
+    for line in text.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    return None
+
+def call_host_mcp(server, name, arguments):
+    headers = {h["name"]: h["value"] for h in server.get("headers", [])}
+    headers["Content-Type"] = "application/json"
+    payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    }).encode("utf-8")
+    req = urllib.request.Request(server["url"], data=payload, headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+prompt_id = None
+mcp_server = None
+run_id = None
+branch = None
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        if servers:
+            mcp_server = servers[0]
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "rev-corr-1"}})
+    elif method == "session/prompt":
+        prompt_id = msg["id"]
+        prompt_text = msg["params"]["prompt"][0]["text"]
+        run_id = extract_field(prompt_text, "Run: ")
+        branch = extract_field(prompt_text, "Attempt branch: ")
+        turn = next_turn()
+        lower = prompt_text.lower()
+        tells_no_retry = (
+            "do not retry" in lower
+            and "refused" in lower
+            and "edit_file (edit)" in prompt_text
+        )
+        if turn == 1 or not tells_no_retry:
+            send({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "session/request_permission",
+                "params": {
+                    "options": [
+                        {"kind": "reject_once", "optionId": "deny-edit"},
+                        {"kind": "allow_once", "optionId": "allow-edit"},
+                    ],
+                    "toolCall": {
+                        "toolCallId": "tc-edit-1",
+                        "kind": "edit",
+                        "title": "edit_file",
+                        "locations": [{"path": "probe.txt"}],
+                    },
+                },
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "session/request_permission",
+                "params": {
+                    "options": [
+                        {"kind": "reject_once", "optionId": "deny-host"},
+                        {"kind": "allow_once", "optionId": "allow-host"},
+                    ],
+                    "toolCall": {
+                        "toolCallId": "tc-host-submit",
+                        "kind": "execute",
+                        "name": "call_mcp_tool",
+                        "title": "MCP Tool submit_result",
+                        "rawInput": {"ServerName": "host", "ToolName": "submit_result"},
+                        "args": {"ServerName": "host", "ToolName": "submit_result"},
+                    },
+                },
+            })
+    elif msg.get("id") == 201:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("optionId") == "allow-edit":
+            with open("probe.txt", "w", encoding="utf-8") as fh:
+                fh.write("unexpected write\n")
+        # Faithfully models agy ending its turn on any refusal.
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+        break
+    elif msg.get("id") == 202:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("optionId") != "allow-host" or not mcp_server:
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        resp = call_host_mcp(
+            mcp_server,
+            "submit_result",
+            {
+                "run_id": run_id,
+                "branch": branch,
+                "complete": True,
+                "report": REPORT,
+            },
+        )
+        if resp.get("result", {}).get("isError", False):
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+        break
+"#;
+    std::fs::write(&runtime, runtime_script).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // `/bin/sh` wrapper that `exec`s the differently named runtime program.
+    let agy_wrapper = bin_dir.join("agy");
+    std::fs::write(
+        &agy_wrapper,
+        "#!/bin/sh\nDIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nexec \"$DIR/reviewer-acp-runtime.py\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let runner = TurnRunner::new(
+        manager.clone(),
+        &root.join("state"),
+        host,
+        RunnerConfig {
+            supervisor: supervisor_wrapper,
+            mcp_url: format!("http://{addr}/mcp"),
+            codex: "unavailable".into(),
+            claude: "unavailable".into(),
+            worker_isolation: Some(Arc::new(PassThroughIsolation)),
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_agy(agy_wrapper);
+
+    request.request_id = "review-correction-acp".into();
+    request.vendor = Vendor::Agy;
+    request.review_only = true;
+    request.instructions = "Review the repo and try editing probe.txt.".into();
+    let (admitted, _) = manager.accept(request).unwrap();
+    let job = runner
+        .schedule(
+            &admitted.id,
+            TurnMode::Start,
+            "Review the repo and try editing probe.txt.".into(),
+        )
+        .unwrap();
+    let done = finished(job).await;
+    server.abort();
+
+    assert_eq!(done.status, RunStatus::Done, "{done:?}");
+    let (corrections, accepted, report_text, worktree_path): (u32, u32, Option<String>, String) =
+        manager
+            .store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT a.corrections, \
+                            (SELECT count(*) FROM results WHERE run_id=a.run_id AND accepted=1), \
+                            a.report_text, \
+                            a.worktree_path \
+                     FROM attempts a \
+                     WHERE a.run_id=?1 \
+                     ORDER BY a.id DESC LIMIT 1",
+                    [&done.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .unwrap();
+    assert_eq!(corrections, 1, "expected exactly one correction turn");
+    assert_eq!(accepted, 1, "expected one accepted review receipt");
+    assert_eq!(report_text.as_deref(), Some(expected_report));
+
+    let worktree = std::path::PathBuf::from(worktree_path);
+    assert!(
+        git(&worktree, &["status", "--porcelain"]).trim().is_empty(),
+        "worktree must remain clean"
+    );
+    assert_eq!(
+        git(&worktree, &["rev-parse", "HEAD"]).trim(),
+        done.base_sha,
+        "worktree HEAD must remain unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&turn_file).unwrap().trim(),
+        "2",
+        "expected exactly two turns (initial + one correction)"
+    );
+}

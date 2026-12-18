@@ -585,11 +585,7 @@ impl TurnRunner {
                         self.runs.old_work(&work.run.id, work.attempt.id),
                     )?;
                     mode = TurnMode::Correction;
-                    prompt = if work.review_only {
-                        "The host did not see a submitted review report. Complete the review without changing files and call submit_result with run_id, branch, complete: true, and report.".into()
-                    } else {
-                        "The host did not see a result. Finish the requested changes, follow the delivery steps above, and submit the exact commit.".into()
-                    };
+                    prompt = correction_prompt(work.review_only, &outcome.denied_tools);
                     continue;
                 }
                 Err(err) => {
@@ -777,6 +773,8 @@ impl TurnRunner {
         // stdout, not stderr; keep the last one so a failed turn is diagnosable.
         let reported_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let reader_error = reported_error.clone();
+        let reported_denied_tools: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reader_denied = reported_denied_tools.clone();
         let reader_thread = if let Some(mut stdout) = stdout {
             Some(std::thread::spawn(move || {
                 let mut text = String::new();
@@ -807,6 +805,19 @@ impl TurnRunner {
                     if let Some(message) = reported_worker_error(&text) {
                         if let Ok(mut slot) = reader_error.lock() {
                             *slot = redact_stderr_tail(&message, &stdout_secrets);
+                        }
+                    }
+                    if let Some(labels) = reported_denied_tool_calls(&text) {
+                        if let Ok(mut slot) = reader_denied.lock() {
+                            for raw in labels {
+                                if slot.len() >= MAX_REFUSED_CALLS_IN_PROMPT {
+                                    break;
+                                }
+                                let clean = sanitize_refused_tool_label(&raw, &stdout_secrets);
+                                if !clean.is_empty() && !slot.contains(&clean) {
+                                    slot.push(clean);
+                                }
+                            }
                         }
                     }
                     let ev = match vendor {
@@ -916,11 +927,17 @@ impl TurnRunner {
                     } else {
                         None
                     };
+                    let denied_tools = reported_denied_tools
+                        .lock()
+                        .ok()
+                        .map(|slot| slot.clone())
+                        .unwrap_or_default();
                     return Exit {
                         code: Some(code),
                         unconfirmed: false,
                         cancelled: false,
                         detail,
+                        denied_tools,
                     };
                 }
                 Ok(None) => (),
@@ -1196,6 +1213,7 @@ struct Exit {
     unconfirmed: bool,
     cancelled: bool,
     detail: Option<String>,
+    denied_tools: Vec<String>,
 }
 impl Exit {
     fn evidence(&self, released: bool) -> (EndReason, WriterCheck) {
@@ -1234,6 +1252,7 @@ impl Exit {
             unconfirmed: false,
             cancelled: true,
             detail: None,
+            denied_tools: Vec::new(),
         }
     }
     fn error(detail: impl Into<String>) -> Self {
@@ -1242,8 +1261,64 @@ impl Exit {
             unconfirmed: false,
             cancelled: false,
             detail: Some(detail.into()),
+            denied_tools: Vec::new(),
         }
     }
+}
+
+const MAX_REFUSED_CALLS_IN_PROMPT: usize = 8;
+const MAX_REFUSED_LABEL_CHARS: usize = 96;
+
+/// Tool-call labels the ACP bridge reported as refused in its terminal `result` event.
+pub(crate) fn reported_denied_tool_calls(line: &str) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("event")?.as_str()? != "result" {
+        return None;
+    }
+    let arr = v.get("result")?.get("denied_tools")?.as_array()?;
+    let labels: Vec<String> = arr
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    (!labels.is_empty()).then_some(labels)
+}
+
+pub(crate) fn sanitize_refused_tool_label(raw: &str, secrets: &[String]) -> String {
+    let redacted = diagnostic(raw, secrets);
+    let collapsed: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(MAX_REFUSED_LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        let keep = MAX_REFUSED_LABEL_CHARS.saturating_sub(3);
+        let mut out: String = prefix.chars().take(keep).collect();
+        out.push_str("...");
+        out
+    } else {
+        prefix
+    }
+}
+
+pub(crate) fn correction_prompt(review_only: bool, denied_tools: &[String]) -> String {
+    if !review_only {
+        return "The host did not see a result. Finish the requested changes, follow the delivery steps above, and submit the exact commit.".into();
+    }
+    let refused = if denied_tools.is_empty() {
+        String::new()
+    } else {
+        format!(" Refused last turn: {}.", denied_tools.join(", "))
+    };
+    format!(
+        "The host did not see a submitted review report.{refused} A review may only read and search; any call that writes, edits, deletes, moves, runs a shell command, or fetches from the network is refused, and that refusal can end the turn. Do not retry a refused call, even if the Run's instructions ask for it. Note in your report which requested steps were skipped because they were refused, then complete the review without changing files and call submit_result with run_id, branch, complete: true, and report."
+    )
 }
 
 /// The error a Worker CLI reports on its JSON stdout stream: Claude's
@@ -1591,5 +1666,63 @@ mod tests {
         assert!(bounded.starts_with("..."));
         assert!(bounded.ends_with("suffix"));
         assert_eq!(redact_stderr_tail("   \n\t  ", &[]), None);
+    }
+
+    #[test]
+    fn review_only_correction_prompt_warns_not_to_retry_and_worker_is_unchanged() {
+        use super::{correction_prompt, reported_denied_tool_calls, sanitize_refused_tool_label};
+
+        let worker_expected = "The host did not see a result. Finish the requested changes, follow the delivery steps above, and submit the exact commit.";
+        assert_eq!(correction_prompt(false, &[]), worker_expected);
+        assert_eq!(
+            correction_prompt(false, &["edit_file (edit)".to_owned()]),
+            worker_expected
+        );
+
+        let generic = correction_prompt(true, &[]);
+        for phrase in [
+            "The host did not see a submitted review report.",
+            "only read and search",
+            "writes, edits, deletes, moves, runs a shell command, or fetches from the network",
+            "refusal can end the turn",
+            "Do not retry a refused call, even if the Run's instructions ask for it.",
+            "which requested steps were skipped because they were refused",
+            "complete the review without changing files and call submit_result with run_id, branch, complete: true, and report.",
+        ] {
+            assert!(generic.contains(phrase), "missing `{phrase}` in: {generic}");
+        }
+        assert!(!generic.contains("Refused last turn:"));
+
+        let denied = vec![
+            "edit_file (edit)".to_owned(),
+            "run_shell (execute)".to_owned(),
+        ];
+        let named = correction_prompt(true, &denied);
+        assert!(named.contains("Refused last turn: edit_file (edit), run_shell (execute)."));
+        assert!(named.contains("Do not retry a refused call"));
+
+        let line = r#"{"event":"result","result":{"status":"ERROR","error":"agy stopped: cancelled","denied_tools":["edit_file (edit)"]}}"#;
+        assert_eq!(
+            reported_denied_tool_calls(line),
+            Some(vec!["edit_file (edit)".to_owned()])
+        );
+        assert_eq!(
+            reported_denied_tool_calls(r#"{"event":"text","text":"hi"}"#),
+            None
+        );
+
+        let secrets = vec!["turn-secret-999".to_owned()];
+        let dirty = "edit Bearer jwt-xyz\ntoken=turn-secret-999\t(edit)";
+        let clean = sanitize_refused_tool_label(dirty, &secrets);
+        assert!(!clean.contains("jwt-xyz"));
+        assert!(!clean.contains("turn-secret-999"));
+        assert!(!clean.contains('\n'));
+        assert!(clean.contains("Bearer [redacted]"));
+        assert!(clean.contains("[redacted]"));
+
+        let long = "x".repeat(200);
+        let bounded = sanitize_refused_tool_label(&long, &[]);
+        assert!(bounded.chars().count() <= super::MAX_REFUSED_LABEL_CHARS);
+        assert!(bounded.ends_with("..."));
     }
 }

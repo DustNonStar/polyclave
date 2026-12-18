@@ -3486,3 +3486,107 @@ for line in sys.stdin:
         "original content\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn cancelled_turn_after_refusal_reports_redacted_bounded_denied_tools() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TOKEN: &str = "acp-denied-secret-token";
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let worktree = root.join("wt");
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let fake = root.join("fake-agy-cancel-after-deny");
+    std::fs::write(
+        &fake,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+prompt_id = None
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": m["id"], "result": {"sessionId": "s-cancel-deny"}})
+    elif method == "session/prompt":
+        prompt_id = m["id"]
+        long_title = (
+            "edit Bearer top-secret-jwt\n"
+            "tok=acp-denied-secret-token "
+            + "a" * 120
+        )
+        send({
+            "jsonrpc": "2.0",
+            "id": 301,
+            "method": "session/request_permission",
+            "params": {
+                "options": [
+                    {"kind": "reject_once", "optionId": "deny"},
+                    {"kind": "allow_once", "optionId": "allow"},
+                ],
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "kind": "edit",
+                    "title": long_title,
+                },
+            },
+        })
+    elif m.get("id") == 301:
+        assert m["result"]["outcome"]["optionId"] == "deny"
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+        break
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let opts = BridgeOptions {
+        agy: fake,
+        gemini_dir: root.join("home"),
+        cwd: worktree,
+        add_dirs: vec![],
+        model: None,
+        resume: None,
+        mcp_url: Some("http://127.0.0.1:4310/mcp".into()),
+        permission_policy: PermissionPolicy::Reviewer,
+        strict_resume: false,
+    };
+
+    let mut out = Vec::new();
+    let code = run_bridge(&opts, "review and attempt edit", Some(TOKEN), &mut out);
+    assert_eq!(code, 1);
+
+    let out_str = String::from_utf8(out).unwrap();
+    assert!(!out_str.contains(TOKEN), "token leaked: {out_str}");
+    assert!(
+        !out_str.contains("top-secret-jwt"),
+        "bearer leaked: {out_str}"
+    );
+    let lines: Vec<serde_json::Value> = out_str
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let result_line = lines
+        .iter()
+        .find(|v| v["event"] == "result")
+        .expect("missing result event");
+    assert_eq!(result_line["result"]["status"], "ERROR");
+    let denied = result_line["result"]["denied_tools"]
+        .as_array()
+        .expect("missing denied_tools on cancelled result");
+    assert_eq!(denied.len(), 1);
+    let label = denied[0].as_str().unwrap();
+    assert!(label.ends_with(" (edit)"), "unexpected label: {label}");
+    assert!(label.contains("Bearer [redacted]"), "label: {label}");
+    assert!(label.contains("[redacted]"), "label: {label}");
+    assert!(!label.contains('\n'), "label: {label}");
+    assert!(label.chars().count() <= 96, "unbounded label: {label}");
+}
