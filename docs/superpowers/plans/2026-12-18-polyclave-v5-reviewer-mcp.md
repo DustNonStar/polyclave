@@ -6,7 +6,7 @@
 
 The dsh adapter passes the user's `~/.dsh/profiles/headless/cordis.patch.yml` as the first `--patch`. That file inserts `@deepseek-ai/dsh-mcp-client` entries (`cc-switch-mcp-polyclave`, `-hindsight`, `-github`, `-runpod`). Polyclave's reviewer overlay only disables `cc-switch-mcp-polyclave`.
 
-A reviewer must not reach tools that spend money, change external accounts or act as the user. The outer Seatbelt blocks worktree writes but not outbound HTTPS to those services. The user chose to block this for reviewers first.
+A reviewer must not reach tools that spend money, change external accounts or act as the user. **Amended by the user (2026-12-18):** `hindsight` (project memory) stays available to reviewers. Keep an allowlist of user MCP servers by `serverName`, for now exactly `["hindsight"]` as a named constant; a host setting can come later. The outer Seatbelt blocks worktree writes but not outbound HTTPS to those services. The user chose to block this for reviewers first.
 
 What the merge reviewer saw for the other vendors (from code and the isolated homes, not yet probed live):
 - **claude:** reviewer args use `--strict-mcp-config` with Polyclave's own `--mcp-config`, so the user's MCP servers should not load.
@@ -26,7 +26,7 @@ Commit: `fix(adapters): keep the user's MCP servers out of review_only Runs`
 
 Allowed paths: `crates/polyclave-adapters/src/dsh.rs`, `crates/polyclave-adapters/src/mcode.rs`, `crates/polyclave-adapters/src/acp.rs`, `crates/polyclave-adapters/src/codex.rs`, `crates/polyclave-adapters/src/lib.rs`, `crates/polyclave-adapters/tests/**`, `crates/polyclave-core/tests/**`, `HANDOFF.md`, `PLAN-ISSUES.md`.
 
-1. **dsh.** For a review_only Run, the Polyclave overlay disables every MCP client entry that the user's headless patch (and the base profile, if it has any) adds, except Polyclave's own turn-scoped server.
+1. **dsh.** For a review_only Run, the Polyclave overlay disables every MCP client entry that the user's headless patch (and the base profile, if it has any) adds, except Polyclave's own turn-scoped server and servers on the allowlist (`hindsight`).
    - Find the entries by parsing the YAML for items whose `name` is `@deepseek-ai/dsh-mcp-client`, including ones nested under `insert:`. Emit `- id: <id>\n  disabled: true` for each.
    - Check in the installed dsh sources (`cordis-plugin-include`, the patch and insert handling) that `disabled: true` works on an inserted entry and that a later patch can disable an entry an earlier patch inserted. Cite file and line in the report.
    - If the user's patch cannot be parsed, fail closed: refuse to start the reviewer with a clear error, and do not drop the user's patch silently, because it also carries model and login settings. Keep the Worker and Hub dsh paths unchanged.
@@ -35,7 +35,7 @@ Allowed paths: `crates/polyclave-adapters/src/dsh.rs`, `crates/polyclave-adapter
 3. **codex.** Find out from codex's docs or source whether a plugin in the isolated `plugins/` directory can register MCP tools. If it can, keep plugins off for review_only Runs with a codex `-c` override; if not, write that down. Do not run real codex.
 4. **claude and agy.** No change expected. Add or extend an adapter test that pins the current behavior: claude reviewer args include `--strict-mcp-config`, and agy reviewer `session/new` passes only the host server.
 5. **Acceptance.**
-   - A dsh adapter test with a fixture user headless patch that inserts three `dsh-mcp-client` entries (one nested under `insert:`): the reviewer overlay disables all three and does not disable Polyclave's own server.
+   - A dsh adapter test with a fixture user headless patch that inserts three `dsh-mcp-client` entries (one nested under `insert:`): the reviewer overlay disables all three and does not disable Polyclave's own server or a fourth `hindsight` entry.
    - A test that an unparsable user patch refuses the reviewer launch.
    - A mcode test for the chosen mechanism (flag or config, or policy refusal of a non-host tool).
    - The tests for claude and agy.
