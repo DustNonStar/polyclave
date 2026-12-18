@@ -109,6 +109,11 @@ fn codex_args_with_effort(
 /// read-only; Codex's beta `default_permissions`/`[permissions.*]` profiles do
 /// not compose with `sandbox_mode` (falling back to legacy mode if any loaded
 /// config sets `sandbox_mode`) and are not verified across installed CLIs.
+///
+/// Also disables Codex's plugin system (`features.plugins=false`, registered as
+/// `Stage::Stable` default-on in `openai/codex` `codex-rs/features/src/lib.rs`)
+/// because plugins under `$CODEX_HOME/plugins/` can bundle `.mcp.json` MCP
+/// servers.
 fn codex_reviewer_args_with_effort(
     url: &str,
     model: Option<&str>,
@@ -124,6 +129,7 @@ fn codex_reviewer_args_with_effort(
     for conf in [
         "approval_policy=\"never\"",
         "sandbox_mode=\"read-only\"",
+        "features.plugins=false",
         "mcp_servers.host.bearer_token_env_var=\"POLYCLAVE_MCP_TOKEN\"",
         "mcp_servers.host.default_tools_approval_mode=\"approve\"",
     ] {

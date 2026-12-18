@@ -85,8 +85,9 @@ pub enum PermissionPolicy {
     /// server; fail closed and cancel everything else.
     HostToolsOnly,
     /// Allow read-only tools, shell execution, network fetch, and `host` MCP
-    /// tools with `allow_once`; refuse `edit`, `delete`, `move`, and missing or
-    /// unknown kinds. Outer Seatbelt blocks writes to the worktree and `.git`.
+    /// tools with `allow_once`; refuse `edit`, `delete`, `move`, non-host MCP /
+    /// plugin tools (such as `mcode-browser`), and missing or unknown kinds.
+    /// Outer Seatbelt blocks writes to the worktree and `.git`.
     Reviewer,
     /// Cancel every permission request.
     DenyAll,
@@ -860,6 +861,146 @@ fn is_outside_worktree_edit(params: &Value, worktree: &Path) -> bool {
     })
 }
 
+fn has_any_mcp_tool_prefix(name: &str) -> bool {
+    has_mcp_prefix(name)
+        || name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("mcp:") || p.eq_ignore_ascii_case("mcp/"))
+}
+
+/// Returns `true` when a `session/request_permission` payload belongs to a
+/// non-host MCP server or plugin (for example `mcode`'s bundled `mcode-browser`
+/// plugin). Used by `PermissionPolicy::Reviewer` so a non-host MCP tool whose
+/// `kind` is `fetch`, `execute`, or `read` is refused with `reject_once_or_cancel`
+/// rather than allowed as a built-in read/shell/fetch tool.
+fn is_non_host_mcp_tool_call(params: &Value) -> bool {
+    let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
+        return false;
+    };
+    if tool_call.get("name").and_then(Value::as_str) == Some("call_mcp_tool") {
+        return !is_host_mcp_tool_call(params);
+    }
+    let tc_meta = tool_call.get("_meta").and_then(Value::as_object);
+    let params_meta = params.get("_meta").and_then(Value::as_object);
+    let tc_mcp = tc_meta
+        .and_then(|m| m.get("mcp"))
+        .and_then(Value::as_object);
+    let params_mcp = params_meta
+        .and_then(|m| m.get("mcp"))
+        .and_then(Value::as_object);
+    let tc_claude_code = tc_meta
+        .and_then(|m| m.get("claudeCode"))
+        .and_then(Value::as_object);
+    let params_claude_code = params_meta
+        .and_then(|m| m.get("claudeCode"))
+        .and_then(Value::as_object);
+    let raw_input = tool_call.get("rawInput").and_then(Value::as_object);
+    let args = tool_call.get("args").and_then(Value::as_object);
+
+    if (tc_meta
+        .and_then(|m| m.get("mcp"))
+        .is_some_and(|v| !v.is_null())
+        || params_meta
+            .and_then(|m| m.get("mcp"))
+            .is_some_and(|v| !v.is_null()))
+        && !is_host_mcp_tool_call(params)
+    {
+        return true;
+    }
+
+    let plugin_candidates = [
+        tool_call.get("plugin"),
+        tool_call.get("pluginName"),
+        tool_call.get("mcpPlugin"),
+        tc_meta.and_then(|m| m.get("plugin")),
+        tc_meta.and_then(|m| m.get("pluginName")),
+        tc_meta.and_then(|m| m.get("mcpPlugin")),
+        params_meta.and_then(|m| m.get("plugin")),
+        params_meta.and_then(|m| m.get("pluginName")),
+        params_meta.and_then(|m| m.get("mcpPlugin")),
+        params.get("plugin"),
+        params.get("pluginName"),
+    ];
+    if plugin_candidates
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_null())
+        && !is_host_mcp_tool_call(params)
+    {
+        return true;
+    }
+
+    let server_candidates = [
+        tc_meta.and_then(|m| m.get("mcpServer")),
+        tc_meta.and_then(|m| m.get("serverName")),
+        tc_meta.and_then(|m| m.get("server")),
+        tc_mcp.and_then(|m| m.get("server")),
+        tc_mcp.and_then(|m| m.get("serverName")),
+        tool_call.get("mcpServer"),
+        tool_call.get("serverName"),
+        tool_call.get("server"),
+        params_meta.and_then(|m| m.get("mcpServer")),
+        params_meta.and_then(|m| m.get("serverName")),
+        params_meta.and_then(|m| m.get("server")),
+        params_mcp.and_then(|m| m.get("server")),
+        params_mcp.and_then(|m| m.get("serverName")),
+        params.get("mcpServer"),
+        params.get("serverName"),
+        params.get("server"),
+        raw_input.and_then(|m| m.get("ServerName")),
+        raw_input.and_then(|m| m.get("serverName")),
+        raw_input.and_then(|m| m.get("mcpServer")),
+        args.and_then(|m| m.get("ServerName")),
+        args.and_then(|m| m.get("serverName")),
+        args.and_then(|m| m.get("mcpServer")),
+    ];
+    for candidate in server_candidates.into_iter().flatten() {
+        if candidate.is_null() {
+            continue;
+        }
+        if candidate.as_str() != Some("host") {
+            return true;
+        }
+    }
+
+    let tool_name_candidates = [
+        tool_call.get("toolName"),
+        tool_call.get("name"),
+        tc_meta.and_then(|m| m.get("toolName")),
+        tc_meta.and_then(|m| m.get("name")),
+        tc_claude_code.and_then(|m| m.get("toolName")),
+        tc_mcp.and_then(|m| m.get("toolName")),
+        tc_mcp.and_then(|m| m.get("name")),
+        tc_mcp.and_then(|m| m.get("tool")),
+        params_meta.and_then(|m| m.get("toolName")),
+        params_meta.and_then(|m| m.get("name")),
+        params_claude_code.and_then(|m| m.get("toolName")),
+        params_mcp.and_then(|m| m.get("toolName")),
+        params_mcp.and_then(|m| m.get("name")),
+        params_mcp.and_then(|m| m.get("tool")),
+    ];
+    for candidate in tool_name_candidates.into_iter().flatten() {
+        if let Some(name) = candidate.as_str() {
+            if has_any_mcp_tool_prefix(name) && strip_host_mcp_tool_prefix(name).is_none() {
+                return true;
+            }
+        }
+    }
+
+    if let Some(title) = tool_call.get("title").and_then(Value::as_str) {
+        if title_mcp_tool_name(title).is_some() && !is_host_mcp_tool_call(params) {
+            return true;
+        }
+        if let Some(raw_tok) = title.trim().split([' ', '(']).next() {
+            let tok = raw_tok.trim_end_matches(':');
+            if has_any_mcp_tool_prefix(tok) && strip_host_mcp_tool_prefix(tok).is_none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_reviewer_allowed_tool_call(params: &Value) -> bool {
     let Some(kind) = params["toolCall"]["kind"].as_str() else {
         return false;
@@ -888,7 +1029,9 @@ pub fn permission_answer_for_worktree(
             }
         }
         PermissionPolicy::Reviewer => {
-            if is_host_mcp_tool_call(params) || is_reviewer_allowed_tool_call(params) {
+            if is_host_mcp_tool_call(params)
+                || (!is_non_host_mcp_tool_call(params) && is_reviewer_allowed_tool_call(params))
+            {
                 allow_once_or_cancel(params)
             } else {
                 reject_once_or_cancel(params)

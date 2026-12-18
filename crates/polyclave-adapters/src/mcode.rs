@@ -76,7 +76,11 @@ pub fn mcode_active_dir(launcher: &Path) -> Option<PathBuf> {
 /// - **Reviewer** (`mcode_acp_reviewer`): the worktree is readable only (never
 ///   writable); only `mcode_data_dir`, staging tmp, scratch and the launcher's
 ///   `.mcode-active` marker directory are writable. ACP permission requests
-///   use `PermissionPolicy::Reviewer`.
+///   use `PermissionPolicy::Reviewer`, which refuses non-host MCP / plugin
+///   tool calls (including `mcode-browser`) with `reject_once_or_cancel` while
+///   keeping the Polyclave `host` MCP server allowed; mcode has no verified
+///   per-session ACP flag to disable bundled plugin MCP servers without
+///   mutating the shared `isolated-homes/mcode` data directory.
 /// - **Worker** (`mcode_acp_worker`): the worktree is writable (with
 ///   `<worktree>/.git` denied), plus `mcode_data_dir`, staging tmp, scratch and
 ///   `.mcode-active`. ACP permission requests use `PermissionPolicy::Worker`.

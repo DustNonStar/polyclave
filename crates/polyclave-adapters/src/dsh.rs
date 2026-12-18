@@ -390,6 +390,782 @@ fn yaml_effort(value: &str) -> Result<String, Error> {
     }
 }
 
+fn yaml_entry_id(id: &str) -> Result<String, Error> {
+    if id.is_empty() || id.chars().any(char::is_control) {
+        return Err(Error::DshProfileUnparsable);
+    }
+    let reserved = matches!(
+        id.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "~"
+    );
+    let starts_safe = id
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+    if !reserved
+        && starts_safe
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        Ok(id.to_owned())
+    } else {
+        yaml_quote(id)
+    }
+}
+
+const DSH_MCP_CLIENT_PLUGIN: &str = "@deepseek-ai/dsh-mcp-client";
+const DSH_MCP_MANAGER_SERVER_PLUGIN: &str = "@deepseek-ai/dsh-mcp-manager/server";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum YamlValue {
+    Null,
+    Scalar(String),
+    JsExpr,
+    Seq(Vec<YamlValue>),
+    Map(Vec<(String, YamlValue)>),
+}
+
+fn is_seq_item(content: &str) -> bool {
+    content == "-" || content.starts_with("- ") || content.starts_with("-\t")
+}
+
+fn is_block_scalar_header(raw: &str) -> bool {
+    let trimmed = strip_yaml_comment(raw).trim();
+    let Some(rest) = trimmed
+        .strip_prefix('|')
+        .or_else(|| trimmed.strip_prefix('>'))
+    else {
+        return false;
+    };
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    for ch in rest.chars() {
+        match ch {
+            '-' | '+' if !saw_chomp => saw_chomp = true,
+            '1'..='9' if !saw_indent => saw_indent = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn parse_single_quoted_scalar(raw: &str) -> Result<String, Error> {
+    let Some(rest) = raw.strip_prefix('\'') else {
+        return Err(Error::DshProfileUnparsable);
+    };
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else if chars.next().is_none() {
+                return Ok(out);
+            } else {
+                return Err(Error::DshProfileUnparsable);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Err(Error::DshProfileUnparsable)
+}
+
+fn parse_inline_scalar(raw: &str) -> Result<YamlValue, Error> {
+    let raw = strip_yaml_comment(raw).trim();
+    if raw.is_empty() {
+        return Ok(YamlValue::Null);
+    }
+    if raw.starts_with('"') {
+        return serde_json::from_str::<String>(raw)
+            .map(YamlValue::Scalar)
+            .map_err(|_| Error::DshProfileUnparsable);
+    }
+    if raw.starts_with('\'') {
+        return parse_single_quoted_scalar(raw).map(YamlValue::Scalar);
+    }
+    if let Some(rest) = raw.strip_prefix("!!js") {
+        if rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            return Ok(YamlValue::JsExpr);
+        }
+        return Err(Error::DshProfileUnparsable);
+    }
+    if matches!(
+        raw.chars().next(),
+        Some('&' | '*' | '!' | '[' | '{' | ']' | '}' | ',' | '@' | '`')
+    ) {
+        return Err(Error::DshProfileUnparsable);
+    }
+    if matches!(raw, "null" | "Null" | "NULL" | "~") {
+        return Ok(YamlValue::Null);
+    }
+    Ok(YamlValue::Scalar(raw.to_owned()))
+}
+
+fn split_mapping_key_value(line: &str) -> Result<Option<(String, &str)>, Error> {
+    if line.starts_with('"') {
+        let bytes = line.as_bytes();
+        let mut i = 1;
+        let mut escaped = false;
+        let mut end = None;
+        while i < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = end else {
+            return Err(Error::DshProfileUnparsable);
+        };
+        let key: String =
+            serde_json::from_str(&line[..=end]).map_err(|_| Error::DshProfileUnparsable)?;
+        let after = line[end + 1..].trim_start_matches(' ');
+        if let Some(rest) = after.strip_prefix(':') {
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                return Ok(Some((key, rest)));
+            }
+        }
+        return Ok(None);
+    }
+    if line.starts_with('\'') {
+        let bytes = line.as_bytes();
+        let mut i = 1;
+        let mut end = None;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                end = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let Some(end) = end else {
+            return Err(Error::DshProfileUnparsable);
+        };
+        let key = parse_single_quoted_scalar(&line[..=end])?;
+        let after = line[end + 1..].trim_start_matches(' ');
+        if let Some(rest) = after.strip_prefix(':') {
+            if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
+                return Ok(Some((key, rest)));
+            }
+        }
+        return Ok(None);
+    }
+    if matches!(
+        line.chars().next(),
+        Some('&' | '*' | '!' | '[' | '{' | ']' | '}' | ',' | '#' | '?' | '@')
+    ) {
+        return Ok(None);
+    }
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            break;
+        }
+        if b == b':' {
+            let next = bytes.get(i + 1).copied();
+            if next.is_none() || matches!(next, Some(b' ' | b'\t')) {
+                let key = line[..i].trim_end();
+                if key.is_empty() {
+                    return Err(Error::DshProfileUnparsable);
+                }
+                return Ok(Some((key.to_owned(), &line[i + 1..])));
+            }
+        }
+    }
+    Ok(None)
+}
+
+struct FlowParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> FlowParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() && matches!(bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r') {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn parse_double_quoted(&mut self) -> Result<String, Error> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        self.pos += 1;
+        let mut escaped = false;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            self.pos += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return serde_json::from_str::<String>(&self.src[start..self.pos])
+                    .map_err(|_| Error::DshProfileUnparsable);
+            }
+        }
+        Err(Error::DshProfileUnparsable)
+    }
+
+    fn parse_single_quoted(&mut self) -> Result<String, Error> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        self.pos += 1;
+        while self.pos < bytes.len() {
+            if bytes[self.pos] == b'\'' {
+                if self.pos + 1 < bytes.len() && bytes[self.pos + 1] == b'\'' {
+                    self.pos += 2;
+                    continue;
+                }
+                self.pos += 1;
+                return parse_single_quoted_scalar(&self.src[start..self.pos]);
+            }
+            self.pos += 1;
+        }
+        Err(Error::DshProfileUnparsable)
+    }
+
+    fn parse_plain_scalar(&mut self, is_key: bool) -> Result<YamlValue, Error> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if matches!(b, b',' | b']' | b'}') {
+                break;
+            }
+            if is_key && b == b':' {
+                break;
+            }
+            self.pos += 1;
+        }
+        let raw = self.src[start..self.pos].trim_end();
+        if raw.is_empty() {
+            return Err(Error::DshProfileUnparsable);
+        }
+        if matches!(raw, "null" | "Null" | "NULL" | "~") {
+            Ok(YamlValue::Null)
+        } else {
+            Ok(YamlValue::Scalar(raw.to_owned()))
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<YamlValue, Error> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'[') => self.parse_seq(),
+            Some(b'{') => self.parse_map(),
+            Some(b'"') => self.parse_double_quoted().map(YamlValue::Scalar),
+            Some(b'\'') => self.parse_single_quoted().map(YamlValue::Scalar),
+            Some(b'!') => {
+                if let Some(rest) = self.src[self.pos..].strip_prefix("!!js") {
+                    if rest.is_empty()
+                        || rest.starts_with(|c: char| {
+                            c.is_ascii_whitespace() || matches!(c, ',' | ']' | '}')
+                        })
+                    {
+                        self.pos += 4;
+                        self.skip_ws();
+                        if !matches!(self.peek(), None | Some(b',' | b']' | b'}')) {
+                            let _ = self.parse_value()?;
+                        }
+                        return Ok(YamlValue::JsExpr);
+                    }
+                }
+                Err(Error::DshProfileUnparsable)
+            }
+            Some(b'&' | b'*' | b']' | b'}' | b',') | None => Err(Error::DshProfileUnparsable),
+            Some(_) => self.parse_plain_scalar(false),
+        }
+    }
+
+    fn parse_seq(&mut self) -> Result<YamlValue, Error> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(YamlValue::Seq(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(YamlValue::Seq(items));
+                }
+                _ => return Err(Error::DshProfileUnparsable),
+            }
+        }
+    }
+
+    fn parse_map(&mut self) -> Result<YamlValue, Error> {
+        self.pos += 1;
+        let mut entries = Vec::new();
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(YamlValue::Map(entries));
+            }
+            let key = match self.peek() {
+                Some(b'"') => self.parse_double_quoted()?,
+                Some(b'\'') => self.parse_single_quoted()?,
+                Some(b'&' | b'*' | b'!' | b'[' | b'{' | b']' | b'}' | b',') | None => {
+                    return Err(Error::DshProfileUnparsable);
+                }
+                Some(_) => match self.parse_plain_scalar(true)? {
+                    YamlValue::Scalar(key) if !key.is_empty() => key,
+                    _ => return Err(Error::DshProfileUnparsable),
+                },
+            };
+            if key == "<<" {
+                return Err(Error::DshProfileUnparsable);
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(Error::DshProfileUnparsable);
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = if matches!(self.peek(), Some(b',' | b'}')) {
+                YamlValue::Null
+            } else {
+                self.parse_value()?
+            };
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(YamlValue::Map(entries));
+                }
+                _ => return Err(Error::DshProfileUnparsable),
+            }
+        }
+    }
+}
+
+struct YamlParser<'a> {
+    lines: Vec<&'a str>,
+    pos: usize,
+}
+
+impl<'a> YamlParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let lines = raw.lines().map(|l| l.trim_end_matches('\r')).collect();
+        Self { lines, pos: 0 }
+    }
+
+    fn skip_blank_and_comments(&mut self) -> Result<(), Error> {
+        while self.pos < self.lines.len() {
+            let line = self.lines[self.pos];
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                self.pos += 1;
+                continue;
+            }
+            let spaces = leading_spaces(line);
+            if line.as_bytes().get(spaces) == Some(&b'\t') {
+                return Err(Error::DshProfileUnparsable);
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn peek_indent(&self) -> Result<Option<(usize, &'a str)>, Error> {
+        let Some(&line) = self.lines.get(self.pos) else {
+            return Ok(None);
+        };
+        let spaces = leading_spaces(line);
+        if line.as_bytes().get(spaces) == Some(&b'\t') {
+            return Err(Error::DshProfileUnparsable);
+        }
+        Ok(Some((spaces, &line[spaces..])))
+    }
+
+    fn parse_document(&mut self) -> Result<YamlValue, Error> {
+        self.skip_blank_and_comments()?;
+        if self.pos >= self.lines.len() {
+            return Ok(YamlValue::Null);
+        }
+        if let Some((0, content)) = self.peek_indent()? {
+            if content == "---" || content.starts_with("--- ") || content.starts_with("---#") {
+                self.pos += 1;
+                self.skip_blank_and_comments()?;
+                if self.pos >= self.lines.len() {
+                    return Ok(YamlValue::Null);
+                }
+                if let Some((0, end_content)) = self.peek_indent()? {
+                    if end_content == "..." {
+                        self.pos += 1;
+                        self.skip_blank_and_comments()?;
+                        if self.pos < self.lines.len() {
+                            return Err(Error::DshProfileUnparsable);
+                        }
+                        return Ok(YamlValue::Null);
+                    }
+                }
+            }
+        }
+        let value = self.parse_block_value(0)?;
+        self.skip_blank_and_comments()?;
+        if let Some((0, content)) = self.peek_indent()? {
+            if content == "..." {
+                self.pos += 1;
+                self.skip_blank_and_comments()?;
+            }
+        }
+        if self.pos < self.lines.len() {
+            return Err(Error::DshProfileUnparsable);
+        }
+        Ok(value)
+    }
+
+    fn parse_block_value(&mut self, min_indent: usize) -> Result<YamlValue, Error> {
+        self.skip_blank_and_comments()?;
+        let Some((indent, content)) = self.peek_indent()? else {
+            return Ok(YamlValue::Null);
+        };
+        if indent < min_indent || content == "---" || content == "..." {
+            return Ok(YamlValue::Null);
+        }
+        if is_seq_item(content) {
+            self.parse_block_seq(indent)
+        } else if content.starts_with('[') || content.starts_with('{') {
+            self.pos += 1;
+            self.parse_flow_starting_with(content)
+        } else if split_mapping_key_value(content)?.is_some() {
+            self.parse_block_map(indent)
+        } else {
+            self.pos += 1;
+            self.parse_inline_or_block_scalar(content, indent)
+        }
+    }
+
+    fn parse_block_seq(&mut self, seq_indent: usize) -> Result<YamlValue, Error> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_blank_and_comments()?;
+            let Some((indent, content)) = self.peek_indent()? else {
+                break;
+            };
+            if indent < seq_indent || content == "---" || content == "..." {
+                break;
+            }
+            if indent > seq_indent {
+                return Err(Error::DshProfileUnparsable);
+            }
+            if !is_seq_item(content) {
+                break;
+            }
+            self.pos += 1;
+            let rest = content
+                .strip_prefix('-')
+                .ok_or(Error::DshProfileUnparsable)?;
+            if rest.starts_with('\t') {
+                return Err(Error::DshProfileUnparsable);
+            }
+            let extra_spaces = leading_spaces(rest);
+            let after_dash = &rest[extra_spaces..];
+            let item_indent = seq_indent + 1 + extra_spaces;
+            if after_dash.is_empty() || after_dash.starts_with('#') {
+                self.skip_blank_and_comments()?;
+                if let Some((next_indent, next_content)) = self.peek_indent()? {
+                    if next_indent > seq_indent && next_content != "---" && next_content != "..." {
+                        items.push(self.parse_block_value(next_indent)?);
+                        continue;
+                    }
+                }
+                items.push(YamlValue::Null);
+            } else if after_dash.starts_with('[') || after_dash.starts_with('{') {
+                items.push(self.parse_flow_starting_with(after_dash)?);
+            } else if let Some((key, val_rest)) = split_mapping_key_value(after_dash)? {
+                if key == "<<" {
+                    return Err(Error::DshProfileUnparsable);
+                }
+                let first_val = self.parse_mapping_value(val_rest, item_indent)?;
+                let entries = self.parse_block_map_entries(item_indent, vec![(key, first_val)])?;
+                items.push(YamlValue::Map(entries));
+            } else {
+                items.push(self.parse_inline_or_block_scalar(after_dash, seq_indent)?);
+            }
+        }
+        Ok(YamlValue::Seq(items))
+    }
+
+    fn parse_block_map(&mut self, map_indent: usize) -> Result<YamlValue, Error> {
+        let entries = self.parse_block_map_entries(map_indent, Vec::new())?;
+        Ok(YamlValue::Map(entries))
+    }
+
+    fn parse_block_map_entries(
+        &mut self,
+        map_indent: usize,
+        mut entries: Vec<(String, YamlValue)>,
+    ) -> Result<Vec<(String, YamlValue)>, Error> {
+        loop {
+            self.skip_blank_and_comments()?;
+            let Some((indent, content)) = self.peek_indent()? else {
+                break;
+            };
+            if indent < map_indent || content == "---" || content == "..." {
+                break;
+            }
+            if indent > map_indent {
+                return Err(Error::DshProfileUnparsable);
+            }
+            if is_seq_item(content) {
+                break;
+            }
+            let Some((key, val_rest)) = split_mapping_key_value(content)? else {
+                return Err(Error::DshProfileUnparsable);
+            };
+            if key == "<<" {
+                return Err(Error::DshProfileUnparsable);
+            }
+            self.pos += 1;
+            let val = self.parse_mapping_value(val_rest, map_indent)?;
+            entries.push((key, val));
+        }
+        Ok(entries)
+    }
+
+    fn parse_mapping_value(
+        &mut self,
+        val_rest: &'a str,
+        key_indent: usize,
+    ) -> Result<YamlValue, Error> {
+        let trimmed = val_rest.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            self.skip_blank_and_comments()?;
+            if let Some((next_indent, next_content)) = self.peek_indent()? {
+                if next_content != "---" && next_content != "..." {
+                    if next_indent > key_indent {
+                        return self.parse_block_value(next_indent);
+                    }
+                    if next_indent == key_indent && is_seq_item(next_content) {
+                        return self.parse_block_seq(next_indent);
+                    }
+                }
+            }
+            return Ok(YamlValue::Null);
+        }
+        if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            return self.parse_flow_starting_with(trimmed);
+        }
+        self.parse_inline_or_block_scalar(trimmed, key_indent)
+    }
+
+    fn parse_inline_or_block_scalar(
+        &mut self,
+        trimmed: &'a str,
+        parent_indent: usize,
+    ) -> Result<YamlValue, Error> {
+        if let Some(rest) = trimmed.strip_prefix("!!js") {
+            if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                return Err(Error::DshProfileUnparsable);
+            }
+            let expr_part = rest.trim_start();
+            if is_block_scalar_header(expr_part) {
+                let _ = self.consume_block_scalar(parent_indent);
+            }
+            return Ok(YamlValue::JsExpr);
+        }
+        if is_block_scalar_header(trimmed) {
+            let text = self.consume_block_scalar(parent_indent);
+            return Ok(YamlValue::Scalar(text));
+        }
+        parse_inline_scalar(trimmed)
+    }
+
+    fn consume_block_scalar(&mut self, parent_indent: usize) -> String {
+        let mut out = Vec::new();
+        let mut block_indent: Option<usize> = None;
+        while self.pos < self.lines.len() {
+            let line = self.lines[self.pos];
+            if line.trim().is_empty() {
+                out.push("");
+                self.pos += 1;
+                continue;
+            }
+            let indent = leading_spaces(line);
+            if indent <= parent_indent {
+                break;
+            }
+            let strip = *block_indent.get_or_insert(indent);
+            let cut = strip.min(indent);
+            out.push(&line[cut..]);
+            self.pos += 1;
+        }
+        out.join("\n")
+    }
+
+    fn parse_flow_starting_with(&mut self, first_part: &'a str) -> Result<YamlValue, Error> {
+        let mut buf = String::new();
+        let mut depth: usize = 0;
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        let mut chunk = first_part;
+        loop {
+            let bytes = chunk.as_bytes();
+            let mut end = bytes.len();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(open) = quote {
+                    if open == b'"' && escaped {
+                        escaped = false;
+                    } else if open == b'"' && b == b'\\' {
+                        escaped = true;
+                    } else if b == open {
+                        if open == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                    end = i;
+                    break;
+                } else if b == b'[' || b == b'{' {
+                    depth += 1;
+                } else if b == b']' || b == b'}' {
+                    if depth == 0 {
+                        return Err(Error::DshProfileUnparsable);
+                    }
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            if !buf.is_empty() {
+                buf.push(' ');
+            }
+            buf.push_str(&chunk[..end]);
+            if depth == 0 && quote.is_none() {
+                break;
+            }
+            if self.pos >= self.lines.len() {
+                return Err(Error::DshProfileUnparsable);
+            }
+            chunk = self.lines[self.pos];
+            self.pos += 1;
+        }
+        let mut flow = FlowParser::new(&buf);
+        let value = flow.parse_value()?;
+        flow.skip_ws();
+        if flow.pos != flow.src.len() {
+            return Err(Error::DshProfileUnparsable);
+        }
+        Ok(value)
+    }
+}
+
+fn collect_dsh_mcp_client_ids_from_items(
+    items: &[YamlValue],
+    out: &mut Vec<String>,
+) -> Result<(), Error> {
+    for item in items {
+        let YamlValue::Map(fields) = item else {
+            return Err(Error::DshProfileUnparsable);
+        };
+        let lookup = |target: &str| -> Option<&YamlValue> {
+            fields
+                .iter()
+                .rev()
+                .find(|(k, _)| k == target)
+                .map(|(_, v)| v)
+        };
+        match lookup("name") {
+            None | Some(YamlValue::Null) => {}
+            Some(YamlValue::Scalar(name)) => {
+                if name == DSH_MCP_CLIENT_PLUGIN || name == DSH_MCP_MANAGER_SERVER_PLUGIN {
+                    let Some(YamlValue::Scalar(id)) = lookup("id") else {
+                        return Err(Error::DshProfileUnparsable);
+                    };
+                    let id = id.trim();
+                    if id.is_empty() || id.chars().any(char::is_control) {
+                        return Err(Error::DshProfileUnparsable);
+                    }
+                    if !out.iter().any(|existing| existing == id) {
+                        out.push(id.to_owned());
+                    }
+                }
+            }
+            Some(_) => return Err(Error::DshProfileUnparsable),
+        }
+        match lookup("insert") {
+            None | Some(YamlValue::Null) => {}
+            Some(YamlValue::Seq(inserted)) => {
+                collect_dsh_mcp_client_ids_from_items(inserted, out)?;
+            }
+            Some(_) => return Err(Error::DshProfileUnparsable),
+        }
+        let is_group = matches!(
+            lookup("group"),
+            Some(YamlValue::Scalar(flag)) if flag.eq_ignore_ascii_case("true")
+        );
+        if is_group {
+            match lookup("config") {
+                None | Some(YamlValue::Null) => {}
+                Some(YamlValue::Seq(children)) => {
+                    collect_dsh_mcp_client_ids_from_items(children, out)?;
+                }
+                Some(YamlValue::JsExpr) => return Err(Error::DshProfileUnparsable),
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses a `cordis.patch.yml` document and returns the `id` of every entry
+/// whose `name` is `@deepseek-ai/dsh-mcp-client` (or
+/// `@deepseek-ai/dsh-mcp-manager/server`), including entries nested under
+/// `insert:` or a group's `config:`. Fails closed (`Error::DshProfileUnparsable`)
+/// on any unparsable YAML, unresolved alias/merge, dynamic `name`, or MCP entry
+/// lacking a literal `id` (which `cordis-plugin-include` would assign a random
+/// id via `ensureInsertIds`, preventing a later patch from disabling it).
+fn collect_dsh_mcp_client_ids(raw: &str) -> Result<Vec<String>, Error> {
+    let mut parser = YamlParser::new(raw);
+    let doc = parser.parse_document()?;
+    let mut ids = Vec::new();
+    match doc {
+        YamlValue::Null => Ok(ids),
+        YamlValue::Seq(items) => {
+            collect_dsh_mcp_client_ids_from_items(&items, &mut ids)?;
+            Ok(ids)
+        }
+        _ => Err(Error::DshProfileUnparsable),
+    }
+}
+
 /// Renders a `--patch` YAML overlay for `dsh --profile headless`.
 ///
 /// Always re-enables the `credentials` plugin (which `headless` disables) so
@@ -430,16 +1206,36 @@ pub fn render_dsh_patch_yaml_for_profile(
     reasoning_effort: Option<ReasoningEffort>,
     user_patch: Option<&Path>,
 ) -> Result<String, Error> {
+    render_dsh_patch_yaml_internal(mcp, model, reasoning_effort, user_patch, false)
+}
+
+fn render_dsh_patch_yaml_internal(
+    mcp: Option<(&str, &str)>,
+    model: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
+    user_patch: Option<&Path>,
+    review_only: bool,
+) -> Result<String, Error> {
     let mut out = String::from("- id: credentials\n  disabled: false\n");
-    let existing = match user_patch {
-        None => ExistingDshSelection::Absent,
+    let user_patch_raw = match user_patch {
+        None => None,
         Some(path) => match std::fs::read_to_string(path) {
-            Ok(raw) => parse_existing_dsh_model_selection(&raw),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ExistingDshSelection::Absent
-            }
+            Ok(raw) => Some(raw),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err(Error::DshProfileUnreadable),
         },
+    };
+    let existing = match user_patch_raw.as_deref() {
+        None => ExistingDshSelection::Absent,
+        Some(raw) => parse_existing_dsh_model_selection(raw),
+    };
+    let user_mcp_ids = if review_only {
+        match user_patch_raw.as_deref() {
+            None => Vec::new(),
+            Some(raw) => collect_dsh_mcp_client_ids(raw)?,
+        }
+    } else {
+        Vec::new()
     };
     let requested = if let Some(model) = model {
         let Some((provider, model_id)) = dsh_split_provider_model(model) else {
@@ -479,6 +1275,18 @@ pub fn render_dsh_patch_yaml_for_profile(
         if let Some(effort) = effort {
             out.push_str(&format!("    reasoningEffort: {}\n", yaml_effort(&effort)?));
         }
+    }
+    // For review_only Runs, disable every user MCP client entry before
+    // inserting Polyclave's own turn-scoped `mcp-polyclave` server. Verified
+    // against installed `@deepseek-ai/cordis-plugin-include/src/patch.ts:111-170`
+    // and `@deepseek-ai/dsh-app-boot/src/profile-context.ts:75-81`: `--patch`
+    // overlays are concatenated in argv order, `insert` mounts each entry by
+    // `id` into `entries`, and a later `{ id, disabled: true }` patch sets
+    // `target.disabled = true` on that earlier-inserted entry, which
+    // `@deepseek-ai/cordis-plugin-loader/src/config/entry.ts:109-150` skips.
+    for id in &user_mcp_ids {
+        let rendered_id = yaml_entry_id(id)?;
+        out.push_str(&format!("- id: {rendered_id}\n  disabled: true\n"));
     }
     if let Some((url, token)) = mcp {
         let url = url.trim();
@@ -612,11 +1420,12 @@ fn dsh_command_from(
     let isolation = isolation.ok_or(Error::IsolationUnavailable(Vendor::Dsh))?;
     let paths = roots(ctx)?;
     let user_patch = dsh_user_headless_patch_from(user_dsh_home);
-    let mut yaml = render_dsh_patch_yaml_for_profile(
+    let mut yaml = render_dsh_patch_yaml_internal(
         Some((ctx.mcp_url, ctx.token)),
         dsh_model_override(ctx.model),
         ctx.reasoning_effort,
         user_patch.as_deref(),
+        review_only,
     )?;
     if review_only {
         // Under Polyclave's outer host-verified Seatbelt, dsh uses
@@ -798,5 +1607,135 @@ pub fn parse_dsh(line: &str) -> Option<AgentEvent> {
             Some(AgentEvent::Finished { success: !is_error })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod reviewer_mcp_tests {
+    use super::*;
+
+    #[test]
+    fn collect_dsh_mcp_client_ids_handles_top_level_insert_flow_and_groups() {
+        let patch = "\
+---
+# user headless patch
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: low
+- id: cc-switch-mcp-polyclave
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    transport: streamable-http
+    serverName: polyclave
+    url: http://127.0.0.1:9001/mcp
+- insert:
+    - id: cc-switch-mcp-hindsight
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        serverName: hindsight
+    - {id: cc-switch-mcp-runpod, name: \"@deepseek-ai/dsh-mcp-client\", config: {serverName: runpod}}
+- id: system-prompt
+  config:
+    personaPrefix: \"\"
+    note: |
+      multiline block scalar
+      with colons: here
+- id: headless-runner
+  config:
+    task: !!js ctx.headlessStartup.task
+- id: nested-group
+  group: true
+  config:
+    - id: grouped-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+...
+";
+        let ids = collect_dsh_mcp_client_ids(patch).unwrap();
+        assert_eq!(
+            ids,
+            vec![
+                "cc-switch-mcp-polyclave",
+                "cc-switch-mcp-hindsight",
+                "cc-switch-mcp-runpod",
+                "grouped-mcp",
+            ]
+        );
+    }
+
+    #[test]
+    fn render_reviewer_overlay_disables_user_mcp_entries_and_keeps_polyclave_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("cordis.patch.yml");
+        std::fs::write(
+            &patch,
+            "\
+- id: cc-switch-mcp-polyclave
+  name: '@deepseek-ai/dsh-mcp-client'
+- insert:
+    - id: cc-switch-mcp-hindsight
+      name: '@deepseek-ai/dsh-mcp-client'
+    - id: cc-switch-mcp-runpod
+      name: '@deepseek-ai/dsh-mcp-client'
+",
+        )
+        .unwrap();
+
+        let reviewer_yaml = render_dsh_patch_yaml_internal(
+            Some(("http://127.0.0.1:4310/mcp", "tok")),
+            Some("deepseek-official/deepseek-flash"),
+            Some(ReasoningEffort::Max),
+            Some(&patch),
+            true,
+        )
+        .unwrap();
+        let insert_pos = reviewer_yaml
+            .find("- insert:\n    - id: mcp-polyclave\n")
+            .expect("mcp-polyclave insert");
+        for id in [
+            "cc-switch-mcp-polyclave",
+            "cc-switch-mcp-hindsight",
+            "cc-switch-mcp-runpod",
+        ] {
+            let row = format!("- id: {id}\n  disabled: true\n");
+            let pos = reviewer_yaml
+                .find(&row)
+                .unwrap_or_else(|| panic!("missing {row} in:\n{reviewer_yaml}"));
+            assert!(pos < insert_pos);
+        }
+        assert!(!reviewer_yaml.contains("- id: mcp-polyclave\n  disabled: true"));
+
+        let worker_yaml = render_dsh_patch_yaml_for_profile(
+            Some(("http://127.0.0.1:4310/mcp", "tok")),
+            Some("deepseek-official/deepseek-flash"),
+            Some(ReasoningEffort::Max),
+            Some(&patch),
+        )
+        .unwrap();
+        assert!(!worker_yaml.contains("disabled: true"));
+    }
+
+    #[test]
+    fn collect_dsh_mcp_client_ids_fails_closed_on_unparsable_or_ambiguous_yaml() {
+        for bad in [
+            "- insert: [unterminated\n",
+            "id: foo\nname: '@deepseek-ai/dsh-mcp-client'\n",
+            "- insert:\n    - name: '@deepseek-ai/dsh-mcp-client'\n",
+            "- *alias\n",
+            "- id: a\n  <<: *base\n",
+            "- id: a\n  name: !!js \"'@deepseek-ai/dsh-mcp-client'\"\n",
+            "- id: 'unterminated\n",
+            "\t- id: tabbed\n",
+        ] {
+            assert!(
+                matches!(
+                    collect_dsh_mcp_client_ids(bad),
+                    Err(Error::DshProfileUnparsable)
+                ),
+                "expected DshProfileUnparsable for:\n{bad}"
+            );
+        }
     }
 }

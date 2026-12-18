@@ -3608,3 +3608,228 @@ for line in sys.stdin:
     assert!(!label.contains('\n'), "label: {label}");
     assert!(label.chars().count() <= 96, "unbounded label: {label}");
 }
+
+#[test]
+fn reviewer_permission_policy_refuses_non_host_mcp_and_plugin_tools_and_allows_host() {
+    let opts = json!([
+        {"kind": "reject_once", "optionId": "deny"},
+        {"kind": "allow_once", "optionId": "allow"}
+    ]);
+    let allowed = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
+    let rejected = json!({"outcome": {"outcome": "selected", "optionId": "deny"}});
+    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+
+    // Non-host plugin / MCP tools (including mcode's bundled `mcode-browser`)
+    // must be refused with `reject_once` even when their ACP `kind` is one
+    // normally allowed for built-in inspection tools (`fetch`, `execute`, `read`).
+    let non_host_cases = [
+        (
+            "mcode-browser-fetch-name",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-1",
+                    "kind": "fetch",
+                    "name": "mcp__mcode-browser__goto",
+                    "title": "Navigate browser"
+                }
+            }),
+        ),
+        (
+            "mcode-browser-execute-toolname",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-2",
+                    "kind": "execute",
+                    "toolName": "mcp__mcode-browser__evaluate",
+                    "title": "Evaluate JS"
+                }
+            }),
+        ),
+        (
+            "mcode-browser-meta-server-read",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-3",
+                    "kind": "read",
+                    "name": "get_page_content",
+                    "_meta": {"mcp": {"server": "mcode-browser", "tool": "get_page_content"}}
+                }
+            }),
+        ),
+        (
+            "mcode-browser-server-name-fetch",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-4",
+                    "kind": "fetch",
+                    "serverName": "mcode-browser",
+                    "name": "goto"
+                }
+            }),
+        ),
+        (
+            "mcode-browser-call-mcp-tool",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-5",
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool click",
+                    "rawInput": {"ServerName": "mcode-browser", "ToolName": "click"}
+                }
+            }),
+        ),
+        (
+            "mcode-browser-title-prefix",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-6",
+                    "kind": "execute",
+                    "title": "mcp__mcode-browser__attach_files (path=/etc/hosts)"
+                }
+            }),
+        ),
+        (
+            "mcode-browser-plugin-field",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-7",
+                    "kind": "fetch",
+                    "pluginName": "mcode-browser",
+                    "title": "goto"
+                }
+            }),
+        ),
+    ];
+
+    for (label, req) in non_host_cases {
+        assert_eq!(
+            permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
+            rejected,
+            "{label}: non-host MCP/plugin tool must be rejected by PermissionPolicy::Reviewer"
+        );
+    }
+
+    // Without a `reject_once` option, refusal fails closed to `cancelled`.
+    let no_reject_once = json!({
+        "options": [
+            {"kind": "allow_once", "optionId": "allow"},
+            {"kind": "allow_always", "optionId": "always-allow"}
+        ],
+        "toolCall": {
+            "toolCallId": "mb-cancel",
+            "kind": "fetch",
+            "name": "mcp__mcode-browser__goto"
+        }
+    });
+    assert_eq!(
+        permission_answer_with_policy(&no_reject_once, PermissionPolicy::Reviewer),
+        cancelled
+    );
+
+    // Polyclave's own `host` MCP server and built-in read/shell/fetch tools stay allowed.
+    let host_tool = json!({
+        "options": opts,
+        "toolCall": {
+            "toolCallId": "host-1",
+            "kind": "other",
+            "name": "mcp__host__submit_result",
+            "_meta": {"mcp": {"server": "host", "tool": "submit_result"}}
+        }
+    });
+    assert_eq!(
+        permission_answer_with_policy(&host_tool, PermissionPolicy::Reviewer),
+        allowed
+    );
+    let agy_host_tool = agy_1526_host_mcp_permission_payload();
+    assert_eq!(
+        permission_answer_with_policy(&agy_host_tool, PermissionPolicy::Reviewer),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-1"}})
+    );
+    let builtin_fetch = json!({
+        "options": opts,
+        "toolCall": {"toolCallId": "bi-1", "kind": "fetch", "title": "WebFetch"}
+    });
+    assert_eq!(
+        permission_answer_with_policy(&builtin_fetch, PermissionPolicy::Reviewer),
+        allowed
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_reviewer_session_new_passes_only_host_mcp_server() {
+    use polyclave_adapters::acp::{host_mcp_servers, run_bridge};
+    use std::os::unix::fs::PermissionsExt;
+
+    const URL: &str = "http://127.0.0.1:4310/mcp";
+    const TOKEN: &str = "agy-reviewer-host-only-token";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let worktree = root.join("wt");
+    let home = root.join("isolated-agy");
+    let log = root.join("session-new.json");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let fake = root.join("fake-agy-reviewer");
+    std::fs::write(
+        &fake,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    m = json.loads(line)
+    method = m.get("method")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        with open({log:?}, "w") as f:
+            json.dump(m["params"], f)
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"sessionId": "s-agy-rev"}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "id": m["id"], "result": {{"stopReason": "end_turn"}}}})
+        break
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let opts = BridgeOptions {
+        agy: fake,
+        gemini_dir: home,
+        cwd: worktree,
+        add_dirs: vec![],
+        model: None,
+        resume: None,
+        mcp_url: Some(URL.into()),
+        permission_policy: PermissionPolicy::Reviewer,
+        strict_resume: false,
+    };
+    let mut out = Vec::new();
+    let code = run_bridge(&opts, "review diff", Some(TOKEN), &mut out);
+    assert_eq!(code, 0, "bridge failed: {}", String::from_utf8_lossy(&out));
+
+    let params: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&log).unwrap()).unwrap();
+    let servers = params["mcpServers"]
+        .as_array()
+        .expect("mcpServers array in session/new");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["name"], "host");
+    assert_eq!(params["mcpServers"], host_mcp_servers(URL, TOKEN));
+}

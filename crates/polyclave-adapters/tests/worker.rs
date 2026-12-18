@@ -6161,3 +6161,392 @@ fn codex_reviewer_keeps_read_only_sandbox_and_sets_private_build_and_temp_env() 
         }
     }
 }
+
+#[test]
+fn dsh_reviewer_overlay_disables_all_user_mcp_clients_including_insert_and_keeps_polyclave_server()
+{
+    use polyclave_adapters::{dsh_reviewer_from, tmp_dsh_patch_path};
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let dsh_home = root.join("user-dsh");
+    let headless_dir = dsh_home.join("profiles").join("headless");
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &headless_dir,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    let user_patch = "\
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: high
+- id: cc-switch-mcp-polyclave
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    transport: streamable-http
+    serverName: polyclave
+    url: http://127.0.0.1:9001/mcp
+- insert:
+    - id: cc-switch-mcp-hindsight
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        serverName: hindsight
+        url: http://127.0.0.1:9002/mcp
+    - id: cc-switch-mcp-runpod
+      name: \"@deepseek-ai/dsh-mcp-client\"
+      config:
+        transport: stdio
+        serverName: runpod
+        command: npx
+";
+    std::fs::write(headless_dir.join("cordis.patch.yml"), user_patch).unwrap();
+
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let review_turn = 311;
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: review_turn,
+        token: "dsh-reviewer-mcp-token",
+        model: Some("deepseek-official/deepseek-flash"),
+        reasoning_effort: Some(ReasoningEffort::Max),
+        codex_service_tier: None,
+        thread: None,
+    };
+    let _cmd = dsh_reviewer_from(&ctx, Some(&PassThroughIsolation), Some(&dsh_home)).unwrap();
+    let overlay =
+        std::fs::read_to_string(tmp_dsh_patch_path(&state, review_turn)).expect("reviewer overlay");
+
+    let polyclave_insert_pos = overlay
+        .find("- insert:\n    - id: mcp-polyclave\n")
+        .expect("Polyclave turn-scoped MCP server must still be inserted");
+    for user_id in [
+        "cc-switch-mcp-polyclave",
+        "cc-switch-mcp-hindsight",
+        "cc-switch-mcp-runpod",
+    ] {
+        let disable_row = format!("- id: {user_id}\n  disabled: true\n");
+        let pos = overlay
+            .find(&disable_row)
+            .unwrap_or_else(|| panic!("missing disable row for {user_id} in overlay:\n{overlay}"));
+        assert!(
+            pos < polyclave_insert_pos,
+            "disable row for {user_id} must precede Polyclave's mcp-polyclave insert:\n{overlay}"
+        );
+    }
+    assert!(
+        !overlay.contains("- id: mcp-polyclave\n  disabled: true"),
+        "Polyclave's own turn-scoped MCP server must not be disabled:\n{overlay}"
+    );
+
+    // Worker launches keep the user's headless patch untouched (no user MCP disables).
+    let worker_turn = 312;
+    let worker_ctx = WorkerContext {
+        turn_id: worker_turn,
+        ..ctx
+    };
+    let _worker_cmd =
+        dsh_worker_from(&worker_ctx, Some(&PassThroughIsolation), Some(&dsh_home)).unwrap();
+    let worker_overlay =
+        std::fs::read_to_string(tmp_dsh_patch_path(&state, worker_turn)).expect("worker overlay");
+    assert!(
+        !worker_overlay.contains("disabled: true"),
+        "Worker dsh overlay must remain unchanged:\n{worker_overlay}"
+    );
+}
+
+#[test]
+fn dsh_reviewer_refuses_launch_when_user_headless_patch_is_unparsable() {
+    use polyclave_adapters::{dsh_reviewer_from, tmp_dsh_patch_path};
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let dsh_home = root.join("user-dsh");
+    let headless_dir = dsh_home.join("profiles").join("headless");
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &headless_dir,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let cases = [
+        ("unclosed-flow", "- insert: [unterminated\n"),
+        (
+            "non-sequence-root",
+            "id: cc-switch-mcp-runpod\nname: '@deepseek-ai/dsh-mcp-client'\n",
+        ),
+        (
+            "mcp-missing-id",
+            "- insert:\n    - name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: runpod\n",
+        ),
+        ("yaml-alias", "- *shared_mcp\n"),
+        (
+            "dynamic-name",
+            "- insert:\n    - id: dyn-mcp\n      name: !!js \"'@deepseek-ai/dsh-mcp-client'\"\n",
+        ),
+    ];
+
+    for (idx, (label, bad_yaml)) in cases.into_iter().enumerate() {
+        let user_patch_path = headless_dir.join("cordis.patch.yml");
+        std::fs::write(&user_patch_path, bad_yaml).unwrap();
+        let turn_id = 320 + idx as i64;
+        let ctx = WorkerContext {
+            executable: &executable,
+            state_dir: &state,
+            worktree: &work,
+            staging: &stage,
+            primary_repo: &primary,
+            final_mirror: &mirror,
+            mcp_url: "http://127.0.0.1:4310/mcp",
+            turn_id,
+            token: "dsh-unparsable-token",
+            model: None,
+            reasoning_effort: None,
+            codex_service_tier: None,
+            thread: None,
+        };
+        let err = match dsh_reviewer_from(&ctx, Some(&PassThroughIsolation), Some(&dsh_home)) {
+            Ok(_) => panic!("case {label}: unparsable user patch must refuse reviewer launch"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::DshProfileUnparsable),
+            "case {label}: expected DshProfileUnparsable, got {err:?}"
+        );
+        assert!(
+            !tmp_dsh_patch_path(&state, turn_id).exists(),
+            "case {label}: refused launch must not write overlay file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user_patch_path).unwrap(),
+            bad_yaml,
+            "case {label}: user patch must not be modified or dropped"
+        );
+    }
+}
+
+#[test]
+fn codex_reviewer_disables_plugins_while_worker_stays_unchanged() {
+    use polyclave_adapters::{codex_reviewer_args, codex_reviewer_from};
+
+    let reviewer_args: Vec<_> = codex_reviewer_args("http://127.0.0.1:4310/mcp", None, None)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        reviewer_args
+            .windows(2)
+            .any(|w| w == ["-c", "features.plugins=false"]),
+        "codex reviewer args must disable plugins: {reviewer_args:?}"
+    );
+
+    let worker_args: Vec<_> = codex_args(&[], "http://127.0.0.1:4310/mcp", None, None)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !worker_args.iter().any(|a| a == "features.plugins=false"),
+        "codex worker args must stay unchanged: {worker_args:?}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let codex_home = root.join("user-codex");
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &codex_home,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 330,
+        token: "codex-plugin-token",
+        model: None,
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let cmd = codex_reviewer_from(&ctx, None, Some(&codex_home)).unwrap();
+    let args: Vec<_> = cmd
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["-c", "features.plugins=false"]));
+}
+
+#[test]
+fn claude_reviewer_pins_strict_mcp_config_with_only_host_server() {
+    use polyclave_adapters::{claude_reviewer, claude_reviewer_args, tmp_config_path};
+
+    polyclave_adapters::set_claude_keychain_disabled(true);
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let direct_args: Vec<_> =
+        claude_reviewer_args(Path::new("/tmp/mcp.json"), Uuid::new_v4(), false, None)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+    assert!(
+        direct_args.iter().any(|a| a == "--strict-mcp-config"),
+        "claude reviewer args must include --strict-mcp-config: {direct_args:?}"
+    );
+    assert!(direct_args
+        .windows(2)
+        .any(|w| w == ["--setting-sources", ""]));
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    for path in [&state.join("tmp"), &work, &stage, &primary, &mirror] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let turn_id = 331;
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id,
+        token: "claude-strict-mcp-token",
+        model: None,
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let cmd = claude_reviewer(&ctx, Uuid::new_v4(), Some(&PassThroughIsolation)).unwrap();
+    let args: Vec<_> = cmd
+        .args
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let config_path = tmp_config_path(&state, turn_id);
+    assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--mcp-config", config_path.to_str().unwrap()]));
+    let payload: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    let servers = payload["mcpServers"].as_object().expect("mcpServers map");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers["host"]["url"], "http://127.0.0.1:4310/mcp");
+}

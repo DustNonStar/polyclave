@@ -145,6 +145,8 @@ pub enum Error {
     UnsupportedReasoningEffort { model: String, requested: String },
     #[error("dsh headless profile could not be read while preserving its agent-default-model configuration")]
     DshProfileUnreadable,
+    #[error("dsh headless profile could not be parsed for reviewer MCP isolation; fix or simplify profiles/headless/cordis.patch.yml")]
+    DshProfileUnparsable,
     #[error("dsh could not safely preserve the user's agent-default-model configuration; use literal provider/model/reasoningEffort values or pass both model and reasoning_effort explicitly")]
     DshModelConfigUnresolved,
     #[error("worker setup failed")]
