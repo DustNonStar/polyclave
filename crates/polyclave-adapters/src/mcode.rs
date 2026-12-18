@@ -39,7 +39,7 @@ const STANDALONE_SKILL_DISABLED_STATE_KEY: &str = "standalone-skill-disabled-sta
 ///   with `--no-ptc` on `mcode acp` (`chunks/chunk-I7A3F6GJ.js:2`,
 ///   `chunks/run-acp-command-5K2CPUXN.js:81`).
 pub const MCODE_REVIEWER_CONFIG_YAML: &str = "\
-# Managed by Polyclave for mcode reviewer sessions (mcode-reviewer-tools).
+# Managed by Polyclave for mcode reviewer sessions (mcode-reviewer-allowlist).
 plugins:
   forbidden:
     - mcode-browser
@@ -55,15 +55,19 @@ agents:
       - glob
       - todowrite
       - web_fetch
-      - workspace_semantic_search
       - skill
     builtinTools: []
     skills: []
     features:
       mavis: false
       delegation: false
+      webSearch: true
+askUser:
+  enabled: false
 beta:
   ptc: false
+  browserUseTooling: false
+  threadGoal: false
 ";
 
 /// Returns the Polyclave-owned isolated `MINIMAX_DATA_DIR` under `state_dir`

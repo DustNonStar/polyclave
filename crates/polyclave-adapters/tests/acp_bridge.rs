@@ -4165,3 +4165,181 @@ fn mcode_acp_bridge_passes_no_ptc_for_reviewer_and_deny_all_but_not_worker() {
         );
     }
 }
+
+#[test]
+fn mcode_reviewer_config_carries_narrowing_switches_and_exact_target_allowlist() {
+    use polyclave_adapters::{ensure_mcode_reviewer_config, MCODE_REVIEWER_CONFIG_YAML};
+
+    let dir = tempfile::tempdir().unwrap();
+    let reviewer_dir = dir.path().join("mcode-reviewer");
+    std::fs::create_dir_all(reviewer_dir.join("auth")).unwrap();
+    std::fs::write(reviewer_dir.join("auth/token.json"), b"{\"reviewer\":true}").unwrap();
+
+    ensure_mcode_reviewer_config(&reviewer_dir, None).unwrap();
+    let cfg = std::fs::read_to_string(reviewer_dir.join("config.yaml")).unwrap();
+    assert_eq!(cfg, MCODE_REVIEWER_CONFIG_YAML);
+
+    // New switches added in mcode-reviewer-allowlist (each fails on main c4835d5):
+    assert!(
+        cfg.contains("askUser:\n  enabled: false\n"),
+        "reviewer config must disable askUser (removes ask_user and request_feature_enable): {cfg}"
+    );
+    assert!(
+        cfg.contains("browserUseTooling: false\n"),
+        "reviewer config must disable beta.browserUseTooling (removes headless browser): {cfg}"
+    );
+    assert!(
+        cfg.contains("threadGoal: false\n"),
+        "reviewer config must disable beta.threadGoal (removes get_goal/update_goal): {cfg}"
+    );
+    assert!(
+        cfg.contains("webSearch: true\n"),
+        "reviewer config must keep agents.default.features.webSearch enabled: {cfg}"
+    );
+    assert!(
+        !cfg.contains("workspace_semantic_search"),
+        "reviewer allowlist must omit workspace_semantic_search outside target tool set: {cfg}"
+    );
+
+    // Existing isolation switches and target allowlist remain intact:
+    for kept in [
+        "forbidden:\n    - mcode-browser\n",
+        "      - read\n",
+        "      - bash\n",
+        "      - task_query\n",
+        "      - task_output\n",
+        "      - task_stop\n",
+        "      - grep\n",
+        "      - glob\n",
+        "      - todowrite\n",
+        "      - web_fetch\n",
+        "      - skill\n",
+        "builtinTools: []\n",
+        "skills: []\n",
+        "mavis: false\n",
+        "delegation: false\n",
+        "ptc: false\n",
+    ] {
+        assert!(cfg.contains(kept), "missing `{kept}` in:\n{cfg}");
+    }
+    for omitted in [
+        "      - write\n",
+        "      - edit\n",
+        "website_deploy",
+        "ppt_preview",
+        "save_run_code_script",
+    ] {
+        assert!(!cfg.contains(omitted), "unexpected `{omitted}` in:\n{cfg}");
+    }
+    // Auth bytes must stay untouched.
+    assert_eq!(
+        std::fs::read_to_string(reviewer_dir.join("auth/token.json")).unwrap(),
+        "{\"reviewer\":true}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mcode_reviewer_narrowing_switches_do_not_affect_worker_launch_or_data_dir() {
+    use polyclave_adapters::{
+        mcode_acp_reviewer, mcode_acp_worker, mcode_data_dir, mcode_reviewer_data_dir, Error,
+        WorkerContext, WorkerIsolation,
+    };
+    use polyclave_proto::ReasoningEffort;
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let worktree = dir.path().join("worktree");
+    let staging = dir.path().join("staging");
+    let primary = dir.path().join("primary");
+    let mirror = dir.path().join("mirror");
+    let fake_bin = dir.path().join("bin/mcode");
+    let bridge = dir.path().join("polyclaved");
+    for d in [
+        &state,
+        &worktree,
+        &staging,
+        &primary,
+        &mirror,
+        fake_bin.parent().unwrap(),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for exe in [&fake_bin, &bridge] {
+        std::fs::write(exe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let worker_dir = mcode_data_dir(&state).unwrap();
+    let reviewer_dir = mcode_reviewer_data_dir(&state).unwrap();
+    for (d, payload) in [
+        (&worker_dir, b"{\"worker\":true}".as_slice()),
+        (&reviewer_dir, b"{\"reviewer\":true}".as_slice()),
+    ] {
+        std::fs::create_dir_all(d.join("auth")).unwrap();
+        std::fs::write(d.join("auth/token.json"), payload).unwrap();
+    }
+
+    let ctx = WorkerContext {
+        executable: &fake_bin,
+        state_dir: &state,
+        worktree: &worktree,
+        staging: &staging,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id: 88,
+        token: "turn-secret-token",
+        model: Some("MiniMax-M4"),
+        reasoning_effort: Some(ReasoningEffort::High),
+        codex_service_tier: None,
+        thread: None,
+    };
+
+    let rev_cmd = mcode_acp_reviewer(&ctx, &bridge, Some(&PassThroughIsolation)).unwrap();
+    let rev_cfg = std::fs::read_to_string(reviewer_dir.join("config.yaml")).unwrap();
+    assert!(
+        rev_cfg.contains("askUser:\n  enabled: false\n"),
+        "{rev_cfg}"
+    );
+    assert!(rev_cfg.contains("browserUseTooling: false\n"), "{rev_cfg}");
+    assert!(rev_cfg.contains("threadGoal: false\n"), "{rev_cfg}");
+    assert!(rev_cfg.contains("webSearch: true\n"), "{rev_cfg}");
+    assert!(!rev_cfg.contains("workspace_semantic_search"), "{rev_cfg}");
+    let rev_parsed = polyclave_adapters::acp::parse_acp_bridge_args(&rev_cmd.args[1..]).unwrap();
+    assert_eq!(rev_parsed.permission_policy, PermissionPolicy::Reviewer);
+    assert_eq!(rev_parsed.data_dir, reviewer_dir);
+
+    let worker_cmd = mcode_acp_worker(&ctx, &bridge, Some(&PassThroughIsolation)).unwrap();
+    let worker_parsed =
+        polyclave_adapters::acp::parse_acp_bridge_args(&worker_cmd.args[1..]).unwrap();
+    assert_eq!(worker_parsed.permission_policy, PermissionPolicy::Worker);
+    assert_eq!(worker_parsed.data_dir, worker_dir);
+    assert!(
+        !worker_dir.join("config.yaml").exists(),
+        "Worker data dir must not receive reviewer config.yaml"
+    );
+    assert!(
+        !worker_dir.join("v2").exists(),
+        "Worker data dir must not receive reviewer runtime-state.sqlite"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker_dir.join("auth/token.json")).unwrap(),
+        "{\"worker\":true}"
+    );
+}
