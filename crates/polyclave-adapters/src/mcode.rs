@@ -19,25 +19,58 @@ const STANDALONE_SKILL_DISABLED_STATE_KEY: &str = "standalone-skill-disabled-sta
 /// reviews).
 ///
 /// Verified against installed `mcode` 0.8.8 (`@minimax-ai/code`):
+/// - **Governing agent config for ACP sessions:** `session/new`
+///   (`chunks/run-acp-command-5K2CPUXN.js:67`) calls
+///   `createSession({workspaceDir, sessionId})` with no `agentName`, and
+///   `session/set_mode` (`chunks/run-acp-command-5K2CPUXN.js:81` `Ww`) switches
+///   only `Default`/`Plan` `interactionMode`. `_Xt` (`chunks/chunk-4MUSMSAM.js:14874`)
+///   defaults `defaultAgentName` to `"mavis"` (`i7e`) and `uXt.createSession`
+///   (`:14874`) binds the session to `"mavis"`. In `config.yaml`, `_l`
+///   (`chunks/chunk-4P2DW7MH.js:192`) parses only `agents.default` (no
+///   `agents.<name>` key exists); built-in `mavis` (`assets/agents/mavis/`) has
+///   no `agent.md` `capabilityOverride` (`chunks/chunk-4MUSMSAM.js:7219`), so
+///   `agents.default` flows into both `axl` -> `Y0i` (`:8490`, `:9021`) and
+///   `Ler`/`UBu` -> `YBs` -> `hFc` (`:9310`, `:7227`, `:6563`).
 /// - `plugins.forbidden: [mcode-browser]` (`chunks/chunk-4P2DW7MH.js:191`,
 ///   `chunks/chunk-4MUSMSAM.js:8396`): rejects both official and local
 ///   `mcode-browser` plugin loading with `FORBIDDEN_BY_CONFIG`.
-/// - `agents.default.tools` (`chunks/chunk-4P2DW7MH.js:192`,
-///   `chunks/chunk-4MUSMSAM.js:9021` `Y0i`): allowlists read, shell, search,
-///   `web_fetch` and `skill` (kept so `Q0i` fires), omitting `website_deploy`,
-///   `write`, `edit`, `ppt_preview`, `advisor` and `save_run_code_script`.
+/// - `agents.default.tools` (`chunks/chunk-4P2DW7MH.js:192` `Sl`/`mw`,
+///   `chunks/chunk-4MUSMSAM.js:9021` `Y0i`, `:6563` `hFc`): allowlists `read`,
+///   `bash`, `task_query`, `task_output`, `task_stop`, `grep`, `glob`,
+///   `todowrite`, `web_fetch`, and `skill` (kept so `Q0i` fires), omitting
+///   `write`, `edit`, `website_deploy`, `workspace_semantic_search`,
+///   `ppt_preview`, `advisor`, and `save_run_code_script`.
 /// - `agents.default.builtinTools: []` (`chunks/chunk-4P2DW7MH.js:192`):
 ///   omits media/account built-in tools.
 /// - `agents.default.skills: []` (`chunks/chunk-4P2DW7MH.js:192`,
 ///   `chunks/chunk-4MUSMSAM.js:9471` `ETe`/`X6u`): excludes `space` and
 ///   deploy skills from the default agent capability list.
-/// - `agents.default.features: { mavis: false, delegation: false }`
-///   (`chunks/chunk-4P2DW7MH.js:192`, `chunks/chunk-4MUSMSAM.js:9021`
-///   `Y0i`/`riu`): removes Mavis and delegation (`task`) tool sets.
+/// - `agents.default.features: { mavis: false, delegation: false, webSearch: true }`
+///   (`chunks/chunk-4P2DW7MH.js:192` `yl`, `chunks/chunk-4MUSMSAM.js:9021`
+///   `Y0i`/`riu`/`siu`, `:9026` `aou`, `:6563` `gFc`): removes Mavis and
+///   delegation (`task`/`task_append`) tool sets while keeping `web_search`.
+/// - `askUser.enabled: false` (`chunks/chunk-4P2DW7MH.js:192` `wl`, `:195`
+///   `Wl`; `chunks/chunk-4MUSMSAM.js:8528` `kzn`, `:9021` `tMi`, `:6563`
+///   `oye`): suppresses `questionnaireContext` so neither `ask_user` (`Rit`,
+///   `:3955`) nor `request_feature_enable` (`Cit`, `:3957`) is injected.
 /// - `beta.ptc: false` (`chunks/chunk-4P2DW7MH.js:195`,
 ///   `chunks/chunk-4MUSMSAM.js:18210`): turns off `run_code` (PTC); paired
 ///   with `--no-ptc` on `mcode acp` (`chunks/chunk-I7A3F6GJ.js:2`,
 ///   `chunks/run-acp-command-5K2CPUXN.js:81`).
+/// - `beta.browserUseTooling: false` (`README.md:514-521`,
+///   `chunks/chunk-4P2DW7MH.js:193` `mr.browserUseTooling`, `:196` `$k`;
+///   `chunks/chunk-4MUSMSAM.js:18209` `I0f`, `:18210` `BMf`/`r6w`, `:8320`
+///   `resolveTurnCapability`, `:14685` `f0o`): prevents creation of the native
+///   headless Chrome provider so the deferred `browser` tool is absent.
+/// - `beta.threadGoal: false` (`chunks/chunk-4P2DW7MH.js:193` `mr.threadGoal`,
+///   `:195` `kC`; `chunks/chunk-4MUSMSAM.js:14767` `bMo`/`CMo`, `:14771`
+///   `runtimeToolsFor`, `:14776` `JPo`): disables thread goals so `get_goal`
+///   (`Pxn`) and `update_goal` (`Oxn`) are not added.
+/// - **Unremovable tools:** `tool_search` and `mcp_invoke` cannot be removed
+///   by any config switch in `mcode` 0.8.8 because `KOc`
+///   (`chunks/chunk-4MUSMSAM.js:6526`) hardcodes `alwaysExpose: !0` into `Mkn`
+///   (`:6476`); Polyclave's `host` MCP tools are normally inline (`Rkn`, `:6475`)
+///   and remain reachable through `tool_search`/`mcp_invoke` if ever deferred.
 pub const MCODE_REVIEWER_CONFIG_YAML: &str = "\
 # Managed by Polyclave for mcode reviewer sessions (mcode-reviewer-allowlist).
 plugins:
@@ -386,21 +419,47 @@ pub fn mcode_active_dir(launcher: &Path) -> Option<PathBuf> {
 ///   [`mcode_reviewer_data_dir`] (`<state_dir>/isolated-homes/mcode-reviewer`).
 ///   Auth bytes are never copied or moved; if unsigned, launches fail closed
 ///   asking the user to run `MINIMAX_DATA_DIR=<dir> mcode login`.
-/// - Reviewer `config.yaml` written by [`ensure_mcode_reviewer_config`]:
-///   - `plugins.forbidden: [mcode-browser]` (`chunks/chunk-4P2DW7MH.js:191`,
-///     `chunks/chunk-4MUSMSAM.js:8396` `FORBIDDEN_BY_CONFIG`) removes the
+/// - Reviewer `config.yaml` written by [`ensure_mcode_reviewer_config`]
+///   (see [`MCODE_REVIEWER_CONFIG_YAML`] for full `file:line` citations):
+///   - ACP sessions run as built-in agent `mavis` (`run-acp-command-5K2CPUXN.js:67`,
+///     `:81`; `chunk-4MUSMSAM.js:14874` `_Xt`/`uXt`) and are governed by
+///     `agents.default` (`chunk-4P2DW7MH.js:192` `_l`/`mw`; `chunk-4MUSMSAM.js:8490`
+///     `axl`, `:9310` `Ler`/`UBu`, `:7219` `readAgentConfig`, `:7227` `YBs`).
+///   - `plugins.forbidden: [mcode-browser]` (`chunk-4P2DW7MH.js:191`,
+///     `chunk-4MUSMSAM.js:8396` `FORBIDDEN_BY_CONFIG`) removes the
 ///     `mcode-browser` plugin.
-///   - `agents.default.tools` (`chunks/chunk-4P2DW7MH.js:192`,
-///     `chunks/chunk-4MUSMSAM.js:9021` `Y0i`) allowlists read/shell/search/
-///     `web_fetch`/`skill` and omits `website_deploy`, `write`, `edit`.
+///   - `agents.default.tools` (`chunk-4P2DW7MH.js:192` `Sl`,
+///     `chunk-4MUSMSAM.js:9021` `Y0i`, `:6563` `hFc`) allowlists `read`,
+///     `bash`, `task_query`, `task_output`, `task_stop`, `grep`, `glob`,
+///     `todowrite`, `web_fetch`, and `skill`, omitting `write`, `edit`,
+///     `website_deploy`, `workspace_semantic_search`, `ppt_preview`,
+///     `advisor`, and `save_run_code_script`.
 ///   - `agents.default.builtinTools: []`, `agents.default.skills: []`
-///     (`chunks/chunk-4MUSMSAM.js:9471` `ETe`/`X6u`), and
-///     `agents.default.features: { mavis: false, delegation: false }` remove
-///     media/account built-ins, `space` skill loading, Mavis and delegation.
-///   - `beta.ptc: false` (`chunks/chunk-4P2DW7MH.js:195`,
-///     `chunks/chunk-4MUSMSAM.js:18210`) plus `--no-ptc` passed by the ACP
-///     bridge (`chunks/chunk-I7A3F6GJ.js:2`,
-///     `chunks/run-acp-command-5K2CPUXN.js:81`) disable `run_code` (PTC).
+///     (`chunk-4MUSMSAM.js:9471` `ETe`/`X6u`), and `agents.default.features:
+///     { mavis: false, delegation: false, webSearch: true }` (`chunk-4P2DW7MH.js:192`,
+///     `chunk-4MUSMSAM.js:9021` `Y0i`/`riu`/`siu`, `:9026` `aou`, `:6563` `gFc`)
+///     remove media/account built-ins, `space` skill loading, Mavis, and
+///     delegation while keeping `web_search`.
+///   - `askUser.enabled: false` (`chunk-4P2DW7MH.js:192` `wl`, `:195` `Wl`;
+///     `chunk-4MUSMSAM.js:8528` `kzn`, `:9021` `tMi`, `:6563` `oye`) removes
+///     both `ask_user` (`Rit`) and `request_feature_enable` (`Cit`).
+///   - `beta.ptc: false` (`chunk-4P2DW7MH.js:195`,
+///     `chunk-4MUSMSAM.js:18210`) plus `--no-ptc` passed by the ACP bridge
+///     (`chunk-I7A3F6GJ.js:2`, `run-acp-command-5K2CPUXN.js:81`) disable
+///     `run_code` (PTC).
+///   - `beta.browserUseTooling: false` (`README.md:514-521`,
+///     `chunk-4P2DW7MH.js:193` `mr.browserUseTooling`, `:196` `$k`;
+///     `chunk-4MUSMSAM.js:18209` `I0f`, `:18210` `BMf`/`r6w`, `:8320`
+///     `resolveTurnCapability`) disables the native headless Chrome provider
+///     and deferred `browser` tool.
+///   - `beta.threadGoal: false` (`chunk-4P2DW7MH.js:193` `mr.threadGoal`,
+///     `:195` `kC`; `chunk-4MUSMSAM.js:14767` `bMo`/`CMo`, `:14771`
+///     `runtimeToolsFor`, `:14776` `JPo`) removes `get_goal` and `update_goal`.
+///   - Unremovable by config: `tool_search` and `mcp_invoke` remain exposed
+///     because `KOc` (`chunk-4MUSMSAM.js:6526`) hardcodes `alwaysExpose: !0`
+///     into `Mkn` (`:6476`); Polyclave's `host` MCP tools stay reachable
+///     inline (`Rkn`, `:6475`) or through `tool_search`/`mcp_invoke` if
+///     deferred.
 /// - `<data_dir>/v2/sqlite/runtime-state.sqlite` `local_runtime_preferences`
 ///   key `standalone-skill-disabled-state` (`chunks/chunk-4MUSMSAM.js:543`,
 ///   `:7589`, `:8467`, `:9021` `Q0i`) disables the built-in `space` skill by
@@ -408,8 +467,11 @@ pub fn mcode_active_dir(launcher: &Path) -> Option<PathBuf> {
 /// - `PermissionPolicy::Reviewer` remains active in `acp.rs` as a second layer.
 ///
 /// Unverified until a live host probe on the rebuilt daemon: runtime tool-list
-/// and refusal behavior of real `mcode` 0.8.8 against this reviewer data dir
-/// (specifically confirming `space_*` URI matching on live startup).
+/// of real `mcode` 0.8.8 against this updated `config.yaml` (confirming
+/// `ask_user`, `request_feature_enable`, `get_goal`, `update_goal`, and
+/// deferred `browser` are gone, `host` `submit_result` works, and re-checking
+/// `write`/`edit`, which both `Y0i` and `hFc` filter identically to
+/// `website_deploy` via `agents.default.tools`).
 ///
 /// Write permissions by role (enforced by the macOS Seatbelt sandbox profile
 /// in `claude.rs` alongside ACP `PermissionPolicy`):
