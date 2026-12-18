@@ -78,7 +78,8 @@ pub fn mcode_active_dir(launcher: &Path) -> Option<PathBuf> {
 ///   `.mcode-active` marker directory are writable. ACP permission requests
 ///   use `PermissionPolicy::Reviewer`, which refuses non-host MCP / plugin
 ///   tool calls (including `mcode-browser`) with `reject_once_or_cancel` while
-///   keeping the Polyclave `host` MCP server allowed; mcode has no verified
+///   keeping the Polyclave `host` MCP server and non-plugin servers in
+///   [`crate::REVIEWER_ALLOWED_USER_MCP_SERVERS`] allowed; mcode has no verified
 ///   per-session ACP flag to disable bundled plugin MCP servers without
 ///   mutating the shared `isolated-homes/mcode` data directory.
 /// - **Worker** (`mcode_acp_worker`): the worktree is writable (with

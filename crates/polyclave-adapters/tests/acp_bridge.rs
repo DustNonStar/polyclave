@@ -3707,6 +3707,31 @@ fn reviewer_permission_policy_refuses_non_host_mcp_and_plugin_tools_and_allows_h
                 }
             }),
         ),
+        (
+            "plugin-spoofing-hindsight-server",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-8",
+                    "kind": "fetch",
+                    "pluginName": "mcode-browser",
+                    "serverName": "hindsight",
+                    "name": "mcp__hindsight__recall"
+                }
+            }),
+        ),
+        (
+            "hindsight-meta-conflicting-browser-tool",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "mb-9",
+                    "kind": "fetch",
+                    "name": "mcp__mcode-browser__goto",
+                    "_meta": {"mcp": {"server": "hindsight", "tool": "recall"}}
+                }
+            }),
+        ),
     ];
 
     for (label, req) in non_host_cases {
@@ -3714,6 +3739,49 @@ fn reviewer_permission_policy_refuses_non_host_mcp_and_plugin_tools_and_allows_h
             permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
             rejected,
             "{label}: non-host MCP/plugin tool must be rejected by PermissionPolicy::Reviewer"
+        );
+    }
+
+    // Non-plugin user MCP servers on the reviewer allowlist (`hindsight`, user
+    // decision 2026-12-18) stay allowed for reviewers while remaining denied
+    // under `PermissionPolicy::HostToolsOnly`.
+    let allowed_hindsight_cases = [
+        (
+            "hindsight-meta-server",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "hs-1",
+                    "kind": "other",
+                    "name": "mcp__hindsight__recall",
+                    "_meta": {"mcp": {"server": "hindsight", "tool": "recall"}}
+                }
+            }),
+        ),
+        (
+            "hindsight-call-mcp-tool",
+            json!({
+                "options": opts,
+                "toolCall": {
+                    "toolCallId": "hs-2",
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool recall",
+                    "rawInput": {"ServerName": "hindsight", "ToolName": "recall"}
+                }
+            }),
+        ),
+    ];
+    for (label, req) in allowed_hindsight_cases {
+        assert_eq!(
+            permission_answer_with_policy(&req, PermissionPolicy::Reviewer),
+            allowed,
+            "{label}: allowlisted non-plugin hindsight server must be allowed for reviewers"
+        );
+        assert_eq!(
+            permission_answer_with_policy(&req, PermissionPolicy::HostToolsOnly),
+            cancelled,
+            "{label}: HostToolsOnly must still deny non-host hindsight server"
         );
     }
 

@@ -1,12 +1,14 @@
 use crate::{
     apply_reviewer_build_env, apply_temp_dir_env, base_environment, dsh_user_home, effort_level,
-    prepare_isolated_home_from, prepare_staging_tmp_dir, prepare_worker_scratch_dir, push_option,
-    roots, tmp_dsh_patch_path, Error, WorkerCommand, WorkerContext, WorkerIsolation,
+    is_reviewer_allowed_user_mcp_server, prepare_isolated_home_from, prepare_staging_tmp_dir,
+    prepare_worker_scratch_dir, push_option, roots, tmp_dsh_patch_path, Error, WorkerCommand,
+    WorkerContext, WorkerIsolation,
 };
 use polyclave_os::{resolve_cli_binary, write_private_file};
 use polyclave_proto::{AgentEvent, ReasoningEffort, Vendor};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -415,7 +417,22 @@ fn yaml_entry_id(id: &str) -> Result<String, Error> {
 }
 
 const DSH_MCP_CLIENT_PLUGIN: &str = "@deepseek-ai/dsh-mcp-client";
+const DSH_MCP_MANAGER_PLUGIN: &str = "@deepseek-ai/dsh-mcp-manager";
 const DSH_MCP_MANAGER_SERVER_PLUGIN: &str = "@deepseek-ai/dsh-mcp-manager/server";
+
+fn is_dsh_group_plugin(name: &str) -> bool {
+    matches!(
+        name,
+        "cordis:group" | "@deepseek-ai/cordis-plugin-group" | "cordis-plugin-group"
+    )
+}
+
+fn is_dsh_include_plugin(name: &str) -> bool {
+    matches!(
+        name,
+        "cordis:include" | "@deepseek-ai/cordis-plugin-include" | "cordis-plugin-include"
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum YamlValue {
@@ -495,7 +512,13 @@ fn parse_inline_scalar(raw: &str) -> Result<YamlValue, Error> {
     if matches!(
         raw.chars().next(),
         Some('&' | '*' | '!' | '[' | '{' | ']' | '}' | ',' | '@' | '`')
-    ) {
+    ) || raw == "?"
+        || raw.starts_with("? ")
+        || raw.starts_with("?\t")
+        || raw == ":"
+        || raw.starts_with(": ")
+        || raw.starts_with(":\t")
+    {
         return Err(Error::DshProfileUnparsable);
     }
     if matches!(raw, "null" | "Null" | "NULL" | "~") {
@@ -693,7 +716,9 @@ impl<'a> FlowParser<'a> {
                 }
                 Err(Error::DshProfileUnparsable)
             }
-            Some(b'&' | b'*' | b']' | b'}' | b',') | None => Err(Error::DshProfileUnparsable),
+            Some(b'&' | b'*' | b']' | b'}' | b',' | b'?' | b':' | b'@' | b'`') | None => {
+                Err(Error::DshProfileUnparsable)
+            }
             Some(_) => self.parse_plain_scalar(false),
         }
     }
@@ -732,7 +757,11 @@ impl<'a> FlowParser<'a> {
             let key = match self.peek() {
                 Some(b'"') => self.parse_double_quoted()?,
                 Some(b'\'') => self.parse_single_quoted()?,
-                Some(b'&' | b'*' | b'!' | b'[' | b'{' | b']' | b'}' | b',') | None => {
+                Some(
+                    b'&' | b'*' | b'!' | b'[' | b'{' | b']' | b'}' | b',' | b'?' | b':' | b'@'
+                    | b'`',
+                )
+                | None => {
                     return Err(Error::DshProfileUnparsable);
                 }
                 Some(_) => match self.parse_plain_scalar(true)? {
@@ -1087,58 +1116,233 @@ impl<'a> YamlParser<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MountContext<'a> {
+    /// Entries at this level are registered in `patch.ts`'s `entries` map by
+    /// their own `id` (top-level patches, `insert:` items, and children of a
+    /// `group: true` entry whose parent is also directly mounted).
+    Direct,
+    /// Entries at this level are not guaranteed to be registered in
+    /// `patch.ts`'s `entries` map (for example children of `cordis:group` /
+    /// `cordis-plugin-group` without `group: true`, or a top-level `config:`
+    /// sequence replacement). Disabling any MCP entry inside this subtree must
+    /// disable `enclosing_id` (the nearest directly-mounted ancestor's `id`),
+    /// or fail closed if no such `id` exists.
+    Unmounted { enclosing_id: Option<&'a str> },
+}
+
+#[derive(Default)]
+struct DshMcpCollector {
+    disable_ids: Vec<String>,
+    allowed_mcp_ids: HashSet<String>,
+    mcp_manager_ids: HashSet<String>,
+}
+
+impl DshMcpCollector {
+    fn push_disable_id(&mut self, id: String) {
+        if !self.disable_ids.iter().any(|existing| existing == &id) {
+            self.disable_ids.push(id);
+        }
+    }
+}
+
+fn lookup_map_field<'a>(fields: &'a [(String, YamlValue)], target: &str) -> Option<&'a YamlValue> {
+    fields
+        .iter()
+        .rev()
+        .find(|(k, _)| k == target)
+        .map(|(_, v)| v)
+}
+
+fn extract_literal_entry_id(fields: &[(String, YamlValue)]) -> Result<Option<&str>, Error> {
+    match lookup_map_field(fields, "id") {
+        None | Some(YamlValue::Null) => Ok(None),
+        Some(YamlValue::Scalar(id)) => {
+            // Preserve exact quoted whitespace: `dsh` stores the raw string id
+            // without trimming, so trimming here would emit a no-op disable row.
+            if id.is_empty() || id.chars().any(char::is_control) {
+                return Err(Error::DshProfileUnparsable);
+            }
+            Ok(Some(id.as_str()))
+        }
+        Some(_) => Err(Error::DshProfileUnparsable),
+    }
+}
+
+fn resolve_disable_target(
+    mount_ctx: MountContext<'_>,
+    own_id: Option<&str>,
+) -> Result<String, Error> {
+    let target = match mount_ctx {
+        MountContext::Direct => own_id,
+        MountContext::Unmounted { enclosing_id } => enclosing_id,
+    };
+    target.map(str::to_owned).ok_or(Error::DshProfileUnparsable)
+}
+
+fn mcp_client_config_is_allowlisted(config: Option<&YamlValue>) -> bool {
+    let Some(YamlValue::Map(cfg_fields)) = config else {
+        return false;
+    };
+    matches!(
+        lookup_map_field(cfg_fields, "serverName"),
+        Some(YamlValue::Scalar(server_name)) if is_reviewer_allowed_user_mcp_server(server_name)
+    )
+}
+
+/// Checks whether a `@deepseek-ai/dsh-mcp-manager` `config` mounts any
+/// non-allowlisted server. Returns `Ok(true)` if the manager row must be
+/// disabled, `Ok(false)` if it only configures allowlisted (or zero) servers,
+/// and `Err(DshProfileUnparsable)` if `config` or `config.servers` is dynamic
+/// or malformed.
+fn mcp_manager_config_needs_disable(config: Option<&YamlValue>) -> Result<bool, Error> {
+    let Some(cfg) = config else {
+        return Ok(false);
+    };
+    match cfg {
+        YamlValue::Null => Ok(false),
+        YamlValue::Map(cfg_fields) => match lookup_map_field(cfg_fields, "servers") {
+            None | Some(YamlValue::Null) => Ok(false),
+            Some(YamlValue::Map(servers)) => Ok(servers.iter().any(|(server_name, value)| {
+                !is_reviewer_allowed_user_mcp_server(server_name)
+                    || matches!(value, YamlValue::JsExpr)
+            })),
+            Some(_) => Err(Error::DshProfileUnparsable),
+        },
+        _ => Err(Error::DshProfileUnparsable),
+    }
+}
+
 fn collect_dsh_mcp_client_ids_from_items(
     items: &[YamlValue],
-    out: &mut Vec<String>,
+    mount_ctx: MountContext<'_>,
+    state: &mut DshMcpCollector,
 ) -> Result<(), Error> {
     for item in items {
         let YamlValue::Map(fields) = item else {
             return Err(Error::DshProfileUnparsable);
         };
-        let lookup = |target: &str| -> Option<&YamlValue> {
-            fields
-                .iter()
-                .rev()
-                .find(|(k, _)| k == target)
-                .map(|(_, v)| v)
+        let own_id = extract_literal_entry_id(fields)?;
+        let name = match lookup_map_field(fields, "name") {
+            None | Some(YamlValue::Null) => None,
+            Some(YamlValue::Scalar(name)) => Some(name.as_str()),
+            Some(_) => return Err(Error::DshProfileUnparsable),
         };
-        match lookup("name") {
-            None | Some(YamlValue::Null) => {}
-            Some(YamlValue::Scalar(name)) => {
-                if name == DSH_MCP_CLIENT_PLUGIN || name == DSH_MCP_MANAGER_SERVER_PLUGIN {
-                    let Some(YamlValue::Scalar(id)) = lookup("id") else {
-                        return Err(Error::DshProfileUnparsable);
-                    };
-                    let id = id.trim();
-                    if id.is_empty() || id.chars().any(char::is_control) {
-                        return Err(Error::DshProfileUnparsable);
+        let config = lookup_map_field(fields, "config");
+
+        if let Some(plugin_name) = name {
+            if is_dsh_include_plugin(plugin_name) {
+                // `cordis:include` can load external entry files or nested
+                // `initial`/`patches` lists that mount MCP clients outside our
+                // patch overlay's visibility; fail closed.
+                return Err(Error::DshProfileUnparsable);
+            }
+            if plugin_name == DSH_MCP_CLIENT_PLUGIN || plugin_name == DSH_MCP_MANAGER_SERVER_PLUGIN
+            {
+                if mcp_client_config_is_allowlisted(config) {
+                    if matches!(mount_ctx, MountContext::Direct) {
+                        if let Some(id) = own_id {
+                            state.allowed_mcp_ids.insert(id.to_owned());
+                        }
                     }
-                    if !out.iter().any(|existing| existing == id) {
-                        out.push(id.to_owned());
+                } else {
+                    let target = resolve_disable_target(mount_ctx, own_id)?;
+                    state.push_disable_id(target);
+                }
+            } else if plugin_name == DSH_MCP_MANAGER_PLUGIN {
+                if mcp_manager_config_needs_disable(config)? {
+                    let target = resolve_disable_target(mount_ctx, own_id)?;
+                    state.push_disable_id(target);
+                } else if matches!(mount_ctx, MountContext::Direct) {
+                    if let Some(id) = own_id {
+                        state.mcp_manager_ids.insert(id.to_owned());
                     }
                 }
             }
-            Some(_) => return Err(Error::DshProfileUnparsable),
+        } else if matches!(mount_ctx, MountContext::Direct) {
+            if let Some(id) = own_id {
+                if config.is_some() {
+                    if state.allowed_mcp_ids.contains(id)
+                        && !mcp_client_config_is_allowlisted(config)
+                    {
+                        state.push_disable_id(id.to_owned());
+                    }
+                    if state.mcp_manager_ids.contains(id)
+                        && mcp_manager_config_needs_disable(config)?
+                    {
+                        state.push_disable_id(id.to_owned());
+                    }
+                }
+            }
         }
-        match lookup("insert") {
+
+        match lookup_map_field(fields, "insert") {
             None | Some(YamlValue::Null) => {}
             Some(YamlValue::Seq(inserted)) => {
-                collect_dsh_mcp_client_ids_from_items(inserted, out)?;
+                collect_dsh_mcp_client_ids_from_items(inserted, mount_ctx, state)?;
             }
             Some(_) => return Err(Error::DshProfileUnparsable),
         }
-        let is_group = matches!(
-            lookup("group"),
-            Some(YamlValue::Scalar(flag)) if flag.eq_ignore_ascii_case("true")
-        );
-        if is_group {
-            match lookup("config") {
+
+        let has_group_flag = match lookup_map_field(fields, "group") {
+            None | Some(YamlValue::Null) => false,
+            Some(YamlValue::Scalar(flag)) => flag.eq_ignore_ascii_case("true"),
+            Some(_) => return Err(Error::DshProfileUnparsable),
+        };
+        let is_group_by_name = name.is_some_and(is_dsh_group_plugin);
+
+        if has_group_flag {
+            match config {
                 None | Some(YamlValue::Null) => {}
                 Some(YamlValue::Seq(children)) => {
-                    collect_dsh_mcp_client_ids_from_items(children, out)?;
+                    collect_dsh_mcp_client_ids_from_items(children, mount_ctx, state)?;
                 }
                 Some(YamlValue::JsExpr) => return Err(Error::DshProfileUnparsable),
                 Some(_) => {}
+            }
+        } else if is_group_by_name {
+            // `patch.ts:119` only descends into `options.config` when
+            // `options.group` is truthy. Children of a `cordis:group` /
+            // `cordis-plugin-group` row without `group: true` are not mounted
+            // in `entries`, so disabling a child id alone is a no-op; disable
+            // the group's own mounted id instead.
+            match config {
+                None | Some(YamlValue::Null) => {}
+                Some(YamlValue::Seq(children)) => {
+                    let child_ctx = match mount_ctx {
+                        MountContext::Direct => MountContext::Unmounted {
+                            enclosing_id: own_id,
+                        },
+                        MountContext::Unmounted { enclosing_id } => {
+                            MountContext::Unmounted { enclosing_id }
+                        }
+                    };
+                    collect_dsh_mcp_client_ids_from_items(children, child_ctx, state)?;
+                }
+                Some(YamlValue::JsExpr) => return Err(Error::DshProfileUnparsable),
+                Some(_) => {}
+            }
+        } else if name.is_none() {
+            // A top-level patch `- id: g\n  config: [...]` may replace a base
+            // group's config (`patch.ts:173-178`). Since the patch does not say
+            // whether `g` has `group: true` or `name: cordis:group` in the base
+            // profile, recurse with `Unmounted { enclosing_id: own_id }` so any
+            // disallowed MCP child disables `g` itself.
+            if let Some(YamlValue::Seq(children)) = config {
+                if children
+                    .iter()
+                    .any(|child| matches!(child, YamlValue::Map(_) | YamlValue::JsExpr))
+                {
+                    let child_ctx = match mount_ctx {
+                        MountContext::Direct => MountContext::Unmounted {
+                            enclosing_id: own_id,
+                        },
+                        MountContext::Unmounted { enclosing_id } => {
+                            MountContext::Unmounted { enclosing_id }
+                        }
+                    };
+                    collect_dsh_mcp_client_ids_from_items(children, child_ctx, state)?;
+                }
             }
         }
     }
@@ -1146,21 +1350,29 @@ fn collect_dsh_mcp_client_ids_from_items(
 }
 
 /// Parses a `cordis.patch.yml` document and returns the `id` of every entry
-/// whose `name` is `@deepseek-ai/dsh-mcp-client` (or
-/// `@deepseek-ai/dsh-mcp-manager/server`), including entries nested under
-/// `insert:` or a group's `config:`. Fails closed (`Error::DshProfileUnparsable`)
-/// on any unparsable YAML, unresolved alias/merge, dynamic `name`, or MCP entry
-/// lacking a literal `id` (which `cordis-plugin-include` would assign a random
-/// id via `ensureInsertIds`, preventing a later patch from disabling it).
+/// that must be disabled for `review_only` Runs:
+/// - `@deepseek-ai/dsh-mcp-client` and `@deepseek-ai/dsh-mcp-manager/server`
+///   entries whose `config.serverName` is not in
+///   [`crate::REVIEWER_ALLOWED_USER_MCP_SERVERS`] (currently `["hindsight"]`),
+/// - `@deepseek-ai/dsh-mcp-manager` entries whose `config.servers` configures
+///   any non-allowlisted server,
+/// - enclosing group `id`s when disallowed MCP entries live inside a
+///   `cordis:group` / `cordis-plugin-group` without `group: true` or inside a
+///   top-level `config:` sequence replacement.
+///
+/// Fails closed (`Error::DshProfileUnparsable`) on unparsable YAML, unresolved
+/// aliases/merges, flow explicit keys (`?`), dynamic `name`/`group`,
+/// `cordis:include` entries, or any disallowed MCP entry lacking a mounted
+/// literal `id`.
 fn collect_dsh_mcp_client_ids(raw: &str) -> Result<Vec<String>, Error> {
     let mut parser = YamlParser::new(raw);
     let doc = parser.parse_document()?;
-    let mut ids = Vec::new();
+    let mut state = DshMcpCollector::default();
     match doc {
-        YamlValue::Null => Ok(ids),
+        YamlValue::Null => Ok(state.disable_ids),
         YamlValue::Seq(items) => {
-            collect_dsh_mcp_client_ids_from_items(&items, &mut ids)?;
-            Ok(ids)
+            collect_dsh_mcp_client_ids_from_items(&items, MountContext::Direct, &mut state)?;
+            Ok(state.disable_ids)
         }
         _ => Err(Error::DshProfileUnparsable),
     }
@@ -1615,7 +1827,7 @@ mod reviewer_mcp_tests {
     use super::*;
 
     #[test]
-    fn collect_dsh_mcp_client_ids_handles_top_level_insert_flow_and_groups() {
+    fn collect_dsh_mcp_client_ids_handles_insert_flow_groups_and_hindsight_allowlist() {
         let patch = "\
 ---
 # user headless patch
@@ -1624,19 +1836,26 @@ mod reviewer_mcp_tests {
     provider: deepseek-official
     model: deepseek-flash
     reasoningEffort: low
-- id: cc-switch-mcp-polyclave
-  name: '@deepseek-ai/dsh-mcp-client'
-  config:
-    transport: streamable-http
-    serverName: polyclave
-    url: http://127.0.0.1:9001/mcp
 - insert:
+    - id: cc-switch-mcp-polyclave
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        serverName: polyclave
+        url: http://127.0.0.1:9001/mcp
     - id: cc-switch-mcp-hindsight
       name: '@deepseek-ai/dsh-mcp-client'
       config:
         transport: streamable-http
         serverName: hindsight
     - {id: cc-switch-mcp-runpod, name: \"@deepseek-ai/dsh-mcp-client\", config: {serverName: runpod}}
+    - id: nested-group
+      group: true
+      config:
+        - id: grouped-mcp
+          name: '@deepseek-ai/dsh-mcp-client'
+          config:
+            serverName: github
 - id: system-prompt
   config:
     personaPrefix: \"\"
@@ -1646,11 +1865,6 @@ mod reviewer_mcp_tests {
 - id: headless-runner
   config:
     task: !!js ctx.headlessStartup.task
-- id: nested-group
-  group: true
-  config:
-    - id: grouped-mcp
-      name: '@deepseek-ai/dsh-mcp-client'
 ...
 ";
         let ids = collect_dsh_mcp_client_ids(patch).unwrap();
@@ -1658,7 +1872,6 @@ mod reviewer_mcp_tests {
             ids,
             vec![
                 "cc-switch-mcp-polyclave",
-                "cc-switch-mcp-hindsight",
                 "cc-switch-mcp-runpod",
                 "grouped-mcp",
             ]
@@ -1666,19 +1879,32 @@ mod reviewer_mcp_tests {
     }
 
     #[test]
-    fn render_reviewer_overlay_disables_user_mcp_entries_and_keeps_polyclave_server() {
+    fn render_reviewer_overlay_disables_user_mcp_entries_and_keeps_polyclave_and_hindsight() {
         let dir = tempfile::tempdir().unwrap();
         let patch = dir.path().join("cordis.patch.yml");
         std::fs::write(
             &patch,
             "\
-- id: cc-switch-mcp-polyclave
-  name: '@deepseek-ai/dsh-mcp-client'
 - insert:
+    - id: cc-switch-mcp-polyclave
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: polyclave
     - id: cc-switch-mcp-hindsight
       name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: hindsight
     - id: cc-switch-mcp-runpod
       name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: runpod
+    - id: nested-mcp-group
+      group: true
+      config:
+        - id: cc-switch-mcp-github
+          name: '@deepseek-ai/dsh-mcp-client'
+          config:
+            serverName: github
 ",
         )
         .unwrap();
@@ -1696,8 +1922,8 @@ mod reviewer_mcp_tests {
             .expect("mcp-polyclave insert");
         for id in [
             "cc-switch-mcp-polyclave",
-            "cc-switch-mcp-hindsight",
             "cc-switch-mcp-runpod",
+            "cc-switch-mcp-github",
         ] {
             let row = format!("- id: {id}\n  disabled: true\n");
             let pos = reviewer_yaml
@@ -1706,6 +1932,7 @@ mod reviewer_mcp_tests {
             assert!(pos < insert_pos);
         }
         assert!(!reviewer_yaml.contains("- id: mcp-polyclave\n  disabled: true"));
+        assert!(!reviewer_yaml.contains("- id: cc-switch-mcp-hindsight\n  disabled: true"));
 
         let worker_yaml = render_dsh_patch_yaml_for_profile(
             Some(("http://127.0.0.1:4310/mcp", "tok")),
@@ -1718,11 +1945,164 @@ mod reviewer_mcp_tests {
     }
 
     #[test]
+    fn collect_dsh_mcp_client_ids_handles_group_by_name_without_group_flag() {
+        let patch = "\
+- insert:
+    - id: g-builtin
+      name: cordis:group
+      config:
+        - id: sneaky-1
+          name: '@deepseek-ai/dsh-mcp-client'
+          config:
+            serverName: runpod
+    - id: g-pkg
+      name: '@deepseek-ai/cordis-plugin-group'
+      config:
+        - id: sneaky-2
+          name: '@deepseek-ai/dsh-mcp-client'
+    - id: g-short
+      name: cordis-plugin-group
+      config:
+        - id: sneaky-3
+          name: '@deepseek-ai/dsh-mcp-client'
+    - id: g-hindsight-only
+      name: cordis:group
+      config:
+        - id: mem
+          name: '@deepseek-ai/dsh-mcp-client'
+          config:
+            serverName: hindsight
+";
+        let ids = collect_dsh_mcp_client_ids(patch).unwrap();
+        assert_eq!(ids, vec!["g-builtin", "g-pkg", "g-short"]);
+
+        // An unnamed group-by-name containing a disallowed MCP client cannot be
+        // disabled by id and must fail closed.
+        let unnamed = "\
+- insert:
+    - name: cordis:group
+      config:
+        - id: sneaky
+          name: '@deepseek-ai/dsh-mcp-client'
+";
+        assert!(matches!(
+            collect_dsh_mcp_client_ids(unnamed),
+            Err(Error::DshProfileUnparsable)
+        ));
+    }
+
+    #[test]
+    fn collect_dsh_mcp_client_ids_handles_top_level_group_config_replacement() {
+        let patch = "\
+- id: g
+  config:
+    - id: sneaky
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: runpod
+- id: g-mem
+  config:
+    - id: mem
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: hindsight
+";
+        let ids = collect_dsh_mcp_client_ids(patch).unwrap();
+        assert_eq!(ids, vec!["g"]);
+    }
+
+    #[test]
+    fn collect_dsh_mcp_client_ids_preserves_quoted_id_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("cordis.patch.yml");
+        std::fs::write(
+            &patch,
+            "\
+- insert:
+    - id: ' sneaky '
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: runpod
+",
+        )
+        .unwrap();
+
+        let ids = collect_dsh_mcp_client_ids(&std::fs::read_to_string(&patch).unwrap()).unwrap();
+        assert_eq!(ids, vec![" sneaky "]);
+
+        let overlay = render_dsh_patch_yaml_internal(
+            Some(("http://127.0.0.1:4310/mcp", "tok")),
+            None,
+            None,
+            Some(&patch),
+            true,
+        )
+        .unwrap();
+        assert!(
+            overlay.contains("- id: \" sneaky \"\n  disabled: true\n"),
+            "overlay must preserve exact quoted whitespace id:\n{overlay}"
+        );
+    }
+
+    #[test]
+    fn collect_dsh_mcp_client_ids_handles_dsh_mcp_manager_and_rejects_cordis_include() {
+        let mgr_patch = "\
+- insert:
+    - id: mgr-disallowed
+      name: '@deepseek-ai/dsh-mcp-manager'
+      config:
+        servers:
+          runpod:
+            transport: stdio
+            command: npx
+    - id: mgr-hindsight-only
+      name: '@deepseek-ai/dsh-mcp-manager'
+      config:
+        servers:
+          hindsight:
+            transport: streamable-http
+            url: http://127.0.0.1:9002/mcp
+";
+        let ids = collect_dsh_mcp_client_ids(mgr_patch).unwrap();
+        assert_eq!(ids, vec!["mgr-disallowed"]);
+
+        let retarget_patch = "\
+- insert:
+    - id: my-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: hindsight
+- id: my-mcp
+  config:
+    serverName: runpod
+";
+        assert_eq!(
+            collect_dsh_mcp_client_ids(retarget_patch).unwrap(),
+            vec!["my-mcp"]
+        );
+
+        for inc in [
+            "- insert:\n    - id: inc\n      name: cordis:include\n      config:\n        patches: []\n",
+            "- insert:\n    - id: inc\n      name: '@deepseek-ai/cordis-plugin-include'\n      config:\n        initial: []\n",
+            "- insert:\n    - id: inc\n      name: cordis-plugin-include\n      config:\n        path: ./extra.yml\n",
+        ] {
+            assert!(
+                matches!(
+                    collect_dsh_mcp_client_ids(inc),
+                    Err(Error::DshProfileUnparsable)
+                ),
+                "expected DshProfileUnparsable for:\n{inc}"
+            );
+        }
+    }
+
+    #[test]
     fn collect_dsh_mcp_client_ids_fails_closed_on_unparsable_or_ambiguous_yaml() {
         for bad in [
             "- insert: [unterminated\n",
             "id: foo\nname: '@deepseek-ai/dsh-mcp-client'\n",
             "- insert:\n    - name: '@deepseek-ai/dsh-mcp-client'\n",
+            "- insert: [{? id: sneaky, ? name: '@deepseek-ai/dsh-mcp-client'}]\n",
             "- *alias\n",
             "- id: a\n  <<: *base\n",
             "- id: a\n  name: !!js \"'@deepseek-ai/dsh-mcp-client'\"\n",

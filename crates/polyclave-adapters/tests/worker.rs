@@ -6205,13 +6205,13 @@ fn dsh_reviewer_overlay_disables_all_user_mcp_clients_including_insert_and_keeps
     provider: deepseek-official
     model: deepseek-flash
     reasoningEffort: high
-- id: cc-switch-mcp-polyclave
-  name: '@deepseek-ai/dsh-mcp-client'
-  config:
-    transport: streamable-http
-    serverName: polyclave
-    url: http://127.0.0.1:9001/mcp
 - insert:
+    - id: cc-switch-mcp-polyclave
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        transport: streamable-http
+        serverName: polyclave
+        url: http://127.0.0.1:9001/mcp
     - id: cc-switch-mcp-hindsight
       name: '@deepseek-ai/dsh-mcp-client'
       config:
@@ -6224,6 +6224,15 @@ fn dsh_reviewer_overlay_disables_all_user_mcp_clients_including_insert_and_keeps
         transport: stdio
         serverName: runpod
         command: npx
+    - id: nested-mcp-group
+      group: true
+      config:
+        - id: cc-switch-mcp-github
+          name: '@deepseek-ai/dsh-mcp-client'
+          config:
+            transport: stdio
+            serverName: github
+            command: npx
 ";
     std::fs::write(headless_dir.join("cordis.patch.yml"), user_patch).unwrap();
 
@@ -6260,8 +6269,8 @@ fn dsh_reviewer_overlay_disables_all_user_mcp_clients_including_insert_and_keeps
         .expect("Polyclave turn-scoped MCP server must still be inserted");
     for user_id in [
         "cc-switch-mcp-polyclave",
-        "cc-switch-mcp-hindsight",
         "cc-switch-mcp-runpod",
+        "cc-switch-mcp-github",
     ] {
         let disable_row = format!("- id: {user_id}\n  disabled: true\n");
         let pos = overlay
@@ -6275,6 +6284,10 @@ fn dsh_reviewer_overlay_disables_all_user_mcp_clients_including_insert_and_keeps
     assert!(
         !overlay.contains("- id: mcp-polyclave\n  disabled: true"),
         "Polyclave's own turn-scoped MCP server must not be disabled:\n{overlay}"
+    );
+    assert!(
+        !overlay.contains("- id: cc-switch-mcp-hindsight\n  disabled: true"),
+        "Allowlisted hindsight MCP server must stay enabled for reviewers:\n{overlay}"
     );
 
     // Worker launches keep the user's headless patch untouched (no user MCP disables).
@@ -6350,6 +6363,14 @@ fn dsh_reviewer_refuses_launch_when_user_headless_patch_is_unparsable() {
         (
             "dynamic-name",
             "- insert:\n    - id: dyn-mcp\n      name: !!js \"'@deepseek-ai/dsh-mcp-client'\"\n",
+        ),
+        (
+            "flow-explicit-keys",
+            "- insert: [{? id: sneaky, ? name: '@deepseek-ai/dsh-mcp-client'}]\n",
+        ),
+        (
+            "cordis-include",
+            "- insert:\n    - id: extra-inc\n      name: cordis:include\n      config:\n        patches:\n          - insert:\n              - id: hidden-mcp\n                name: '@deepseek-ai/dsh-mcp-client'\n",
         ),
     ];
 
@@ -6549,4 +6570,114 @@ fn claude_reviewer_pins_strict_mcp_config_with_only_host_server() {
     let servers = payload["mcpServers"].as_object().expect("mcpServers map");
     assert_eq!(servers.len(), 1);
     assert_eq!(servers["host"]["url"], "http://127.0.0.1:4310/mcp");
+}
+
+#[test]
+fn dsh_reviewer_overlay_closes_group_whitespace_and_manager_bypass_forms() {
+    use polyclave_adapters::{dsh_reviewer_from, tmp_dsh_patch_path};
+
+    struct PassThroughIsolation;
+    impl WorkerIsolation for PassThroughIsolation {
+        fn verified_command(
+            &self,
+            worker: &Path,
+            args: &[OsString],
+            _roots: &[PathBuf],
+        ) -> Result<(PathBuf, Vec<OsString>), Error> {
+            Ok((worker.to_path_buf(), args.to_vec()))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let state = root.join("state");
+    let work = root.join("work");
+    let stage = root.join("stage");
+    let primary = root.join("primary");
+    let mirror = root.join("mirror");
+    let dsh_home = root.join("user-dsh");
+    let headless_dir = dsh_home.join("profiles").join("headless");
+    for path in [
+        &state.join("tmp"),
+        &work,
+        &stage,
+        &primary,
+        &mirror,
+        &headless_dir,
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    let user_patch = "\
+- insert:
+    - id: g-by-name
+      name: cordis:group
+      config:
+        - id: sneaky-in-group
+          name: '@deepseek-ai/dsh-mcp-client'
+          config:
+            serverName: runpod
+    - id: ' sneaky '
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: github
+    - id: mgr-user
+      name: '@deepseek-ai/dsh-mcp-manager'
+      config:
+        servers:
+          runpod:
+            transport: stdio
+            command: npx
+- id: g-replace
+  config:
+    - id: sneaky-replaced
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: runpod
+";
+    std::fs::write(headless_dir.join("cordis.patch.yml"), user_patch).unwrap();
+
+    let executable = root.join(if cfg!(windows) { "fake.cmd" } else { "fake" });
+    std::fs::write(&executable, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let turn_id = 340;
+    let ctx = WorkerContext {
+        executable: &executable,
+        state_dir: &state,
+        worktree: &work,
+        staging: &stage,
+        primary_repo: &primary,
+        final_mirror: &mirror,
+        mcp_url: "http://127.0.0.1:4310/mcp",
+        turn_id,
+        token: "dsh-b1-token",
+        model: None,
+        reasoning_effort: None,
+        codex_service_tier: None,
+        thread: None,
+    };
+    let _cmd = dsh_reviewer_from(&ctx, Some(&PassThroughIsolation), Some(&dsh_home)).unwrap();
+    let overlay =
+        std::fs::read_to_string(tmp_dsh_patch_path(&state, turn_id)).expect("reviewer overlay");
+
+    for expected_row in [
+        "- id: g-by-name\n  disabled: true\n",
+        "- id: \" sneaky \"\n  disabled: true\n",
+        "- id: mgr-user\n  disabled: true\n",
+        "- id: g-replace\n  disabled: true\n",
+    ] {
+        assert!(
+            overlay.contains(expected_row),
+            "missing `{expected_row}` in overlay:\n{overlay}"
+        );
+    }
+    assert!(
+        !overlay.contains("- id: sneaky\n  disabled: true\n"),
+        "quoted whitespace id must not be trimmed:\n{overlay}"
+    );
 }
