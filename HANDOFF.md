@@ -139,3 +139,19 @@ Live probe (2026-12-18, after the user signed in `isolated-homes/mcode-reviewer`
 - mcode started cleanly although Polyclave created `local_runtime_preferences` before mcode's migrations ran: the log shows `local-runtime-v2 startup timings {"outcome":"ready"}` and the V2 Agent cutover completed; the database holds mcode's full schema. The `standalone-skill-disabled-state` row lists the reviewer dir's `.builtin-skills/space/SKILL.md` URI.
 - Not what the config asked for: `agents.default.tools` did not narrow the list. The session still has `write`, `edit`, `web_search`, `ask_user`, `tool_search`, `mcp_invoke`, goal tools and `request_feature_enable`, plus a deferred `browser` (mcode's own headless Chrome, not the user's Chrome). Writes stay blocked by the reviewer Seatbelt profile and `PermissionPolicy::Reviewer` refuses edit kinds; neither was exercised in this probe. Follow-up: find why the allowlist is ignored for ACP sessions, and decide whether the headless `browser` and `request_feature_enable` are acceptable for reviewers.
 - mcode appends its own `provider` block to the reviewer `config.yaml` after start; Polyclave rewrites the file on each reviewer launch.
+
+## dsh-all-roles-mcp — every dsh role filters user MCP servers
+
+Commits (result branch polyclave/r4b26994d @ f428c1a, based on main e2a07ab):
+8e83848 fix(adapters,hub): keep the user's MCP servers out of every dsh role (Run r4b26994d, agy / gemini-4-neon-medium, reasoning_effort medium)
+f428c1a docs: dsh MCP filter for every role (Run r4b26994d)
+
+Changes:
+- Renamed REVIEWER_ALLOWED_USER_MCP_SERVERS -> ALLOWED_USER_MCP_SERVERS (["hindsight"], user decision 2026-12-18 note kept; is_allowed_user_mcp_server).
+- render_dsh_patch_yaml_for_profile now applies collect_dsh_mcp_client_ids + disable rows to every caller/role (Worker, Reviewer, Hub turn, manager turn, one-shot, council), before Polyclave's mcp-polyclave insert; disables all non-allowlisted user MCP servers (runpod, github, ...), keeps hindsight, keeps cc-switch-mcp-polyclave disabled, leaves user patch untouched and model/provider/credentials/reasoning-effort behavior intact; unparsable user patch fails closed with Error::DshProfileUnparsable; cli_provider/hub_api map it to Error::Refused; SupervisedCli resolves dsh_user_headless_patch once. mcode.rs/PermissionPolicy/Seatbelt unchanged.
+- Tests per path: Worker unparsable refusal + updated worker assertions in reviewer overlay test; Hub + manager filter/refusal test; one-shot + council filter/refusal test (fixture runpod/github/hindsight under insert; disable rows for runpod/github/polyclave, hindsight kept; user patch unchanged). Existing tests changed only to new expectations and named in commit body (rule 4; review notes two mechanical test initializer/isolation edits omitted from the body). New assertions fail on main 86e7393.
+- HANDOFF open follow-up and doc comments updated for all-role filtering.
+
+Review r0ae61290 (dsh/deepseek-official/deepseek-flash max, review_only, valid_review true): APPROVE WITH NITS, no blockers. Checks: fmt clean, workspace clippy clean, dsh unit/adapter/hub tests pass; some tests blocked by reviewer sandbox private_fs EPERM; privacy-scan clean at e2a07ab/86e7393. Nits/follow-ups: rule-4 commit-body listing for two mechanical test edits; hub_api/http.rs:1220 profile_models passes user patch to --dump-config without overlay (model discovery only, no turn/MCP context); HANDOFF wording about Refused wrapping.
+
+Checks pending: host fmt/clippy/full workspace tests/privacy scan and macOS/Windows CI. After merge + daemon restart and user OK: one dsh Worker Run lists tools and only calls submit_result, one new Hub turn lists tools; neither may show runpod/github, both keep hindsight + Polyclave server; never call any RunPod tool.
