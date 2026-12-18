@@ -94,7 +94,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-17)
 
-- **Active:** none. reviewer-shell merged (below): a read-only review may run existing checks with Worker network, while the worktree and `.git` stay read-only; real checks on claude, agy and dsh passed. review-correction-prompt is archived.
+- **Active (user, 2026-12-18):** `reviewer-shell-followups`: the five reviewer-shell follow-ups (build writes icons into the crate dir, privacy-scan here-document, dsh reviewer overlay, codex reviewer build, stale test names). Work list: [reviewer-shell-followups](docs/superpowers/plans/2026-12-18-polyclave-v5-reviewer-shell-followups.md). reviewer-shell merged (below); real checks on claude, agy and dsh passed.
 - **Next (user, 2026-12-17):** A-class group 3, then group 5 and the loose gaps, each only after the user picks it, and Workers running host checks while coding.
 - **Dispatch models (user, 2026-12-17, for a-blind-review):** Worker `agy` / `gemini-4-neon-medium` / medium; review `mcode` / `MiniMax-M4` / max, `review_only`. Before that: Worker `dsh` / `deepseek-official/deepseek-flash` / max with review `agy` / `gemini-4-hydrogen-medium`.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
