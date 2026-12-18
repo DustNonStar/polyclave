@@ -131,3 +131,13 @@ Ticket ta358da7f (Worker r3e4990ff, review r0d4935f9 APPROVE WITH NITS). `lead/m
 Follow-ups: the live mcode reviewer probe must re-check whether `write` and `edit` disappear, since r44ec401d still listed them under the same `agents.default.tools` mechanism (writes stay blocked by Seatbelt and the Reviewer policy either way). `tool_search` and `mcp_invoke` cannot be removed through mcode config; the M02 tool safety floor (startup tool check against the grant) covers that gap.
 
 Archive repair: rotations since a-gate-remote-state had overwritten `docs/handoff/a-class-followups-2026-12-17.md` instead of appending, so only the latest section remained. This commit restores all 15 earlier sections verbatim from git history (each at its last committed text, in rotation order) and appends dsh-all-roles-mcp. No other archive file was affected (checked by size across history).
+
+### Live tool-list probes after mcode-reviewer-allowlist (merge reviewer, 2026-12-18)
+
+User OK 2026-12-18; daemon on eba4bd4; ticket t39d93f86 (closed cancelled, nothing to merge). List only: no MCP tool was called except `submit_result` and `report_blocked`, and no RunPod or GitHub tool.
+
+- **dsh Hub turn** (the lead, session s51f53f46 on `deepseek-official/deepseek-flash`, message 2820): 27 built-ins, `hindsight` (8), `polyclave` (20). No runpod or github. PASS.
+- **dsh Worker** r603ba094 (`high`; the first Run r4e3705c2 was interrupted because the probe asked for `medium`, which dsh rejects): the same 27 built-ins, `hindsight` (8), `polyclave` (8). No runpod or github. PASS. The probe forbade commits, so `submit_result` was refused and the Worker reported blocked (it retried `submit_result` about 20 times first); a list-only Worker probe should allow `report_blocked` as the result.
+- **mcode reviewer** r57250caa: 16 built-ins plus `host` (3); the `tool_search` catalog is empty. Absent: `ask_user`, `request_feature_enable`, goal tools, browser tools, `website_deploy`, `space_*`. Still present: `write`, `edit`, `web_search`, `tool_search`, `mcp_invoke` (writes stay blocked by Seatbelt and the Reviewer policy). PASS for the target; the allowlist did not remove `write` and `edit`.
+
+Gaps for the M02 tool safety floor (`NEXT.md` step 2): mcode `write`/`edit` survive the allowlist; the mcode reviewer's skill catalog still lists the user's skills (for example browser-use, github-workflow) although `skills: []` is set, and the dsh Worker also sees the user's whole skill catalog. Skills are instruction text, not callable tools, but the startup check should cover the skill catalog as well as the tool list.
