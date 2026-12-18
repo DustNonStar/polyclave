@@ -1056,8 +1056,11 @@ pub fn claude_reviewer_args(
         "--output-format",
         "stream-json",
         "--include-partial-messages",
+        // Never `plan` (design 637: unreliable, starts the built-in planning
+        // flow). In print mode `default` denies every tool not listed in
+        // --allowedTools; Seatbelt keeps the worktree and .git read-only.
         "--permission-mode",
-        "plan",
+        "default",
         "--strict-mcp-config",
         "--setting-sources",
         "",

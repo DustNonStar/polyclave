@@ -2781,9 +2781,11 @@ async fn review_only_runner_routes_every_vendor_read_only_and_fails_closed_witho
             }
             Vendor::Claude => {
                 assert!(
-                    args.windows(2).any(|w| w == ["--permission-mode", "plan"]),
+                    args.windows(2)
+                        .any(|w| w == ["--permission-mode", "default"]),
                     "{args:?}"
                 );
+                assert!(!args.iter().any(|a| a == "plan"), "{args:?}");
                 assert!(!args.iter().any(|a| a == "bypassPermissions"), "{args:?}");
                 assert!(args.iter().any(|a| a == "--disallowedTools"), "{args:?}");
             }
@@ -2880,7 +2882,7 @@ case "$vendor" in
     ;;
   claude)
     case "$all_args" in
-      *'--permission-mode plan'*'--disallowedTools'*)
+      *'--permission-mode default'*'--disallowedTools'*)
         case "$all_args" in
           *'bypassPermissions'*) ro="bad" ;;
           *) ro="ok" ;;

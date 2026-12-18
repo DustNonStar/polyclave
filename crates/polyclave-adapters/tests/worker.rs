@@ -5478,7 +5478,7 @@ fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() 
         .iter()
         .any(|a| a.contains("workspace-write") || a.contains("sandbox_workspace_write")));
 
-    // Claude reviewer uses plan mode + read-only tools + disallowed mutating tools, no bypassPermissions.
+    // Claude reviewer: default permission mode (never plan) + read-only tools + disallowed mutating tools, no bypassPermissions.
     let claude_rev = claude_reviewer(&ctx, Uuid::new_v4(), Some(&iso)).unwrap();
     let claude_strs: Vec<_> = claude_rev
         .args
@@ -5487,7 +5487,8 @@ fn review_only_adapters_use_read_only_flags_and_fail_closed_without_isolation() 
         .collect();
     assert!(claude_strs
         .windows(2)
-        .any(|w| w == ["--permission-mode", "plan"]));
+        .any(|w| w == ["--permission-mode", "default"]));
+    assert!(!claude_strs.iter().any(|a| a == "plan"));
     assert!(!claude_strs.iter().any(|a| a == "bypassPermissions"));
     assert!(claude_strs
         .windows(2)
