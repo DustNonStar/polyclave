@@ -4,13 +4,15 @@ The Hub CLI provider selects HostToolsOnly for ACP. The adapter currently cancel
 
 ## Delivery
 
-One Ticket, four Runs maximum. Two successive agy / gemini-helium-high / high Workers, then dsh / deepseek-official/deepseek-flash / max review_only on the entire final diff, one reserve for a fix. No substitution. Each task branches from the preceding result, initially the main commit containing this plan. Lead reports early check after Task 1 and continues. Supply final base, SHAs, Run IDs, evidence and fenced HANDOFF report for lead/hub-reject-once. Never call RunPod or GitHub MCP tools in any test, probe or check. Only synthetic offline fixtures under the repository's hand-check rules. No credential access, live vendor checks, daemon changes, new dependencies, push, merge or changes outside the named paths. Stop only processes you started. Follow AGENTS.md test and attribution rules.
+Four Runs total across the original and replacement Tickets. The first Run r4a268745 stopped before edits because the original immutable mandate omitted two dependent tests. Close t9d3d5af2 cancelled, retain its history and create one replacement Ticket limited to three Runs from the main commit containing this amendment. Two successive agy / gemini-helium-high / high Workers, then dsh / deepseek-official/deepseek-flash / max review_only on the entire final diff, no reserve remains. Report blockers before any additional Run. No substitution. Each task branches from the preceding result, initially the main commit containing this plan. Lead reports early check after Task 1 and continues. Supply final base, SHAs, Run IDs, evidence and fenced HANDOFF report for lead/hub-reject-once. Never call RunPod or GitHub MCP tools in any test, probe or check. Only synthetic offline fixtures under the repository's hand-check rules. No credential access, live vendor checks, daemon changes, new dependencies, push, merge or changes outside the named paths. Stop only processes you started. Follow AGENTS.md test and attribution rules.
 
 ## Task 1 · Select a one-call refusal
 
 Commit: fix(adapters): reject a denied Hub ACP call without cancelling its turn
 
-Allowed: crates/polyclave-adapters/src/acp.rs and crates/polyclave-adapters/tests/acp_bridge.rs.
+Allowed: crates/polyclave-adapters/src/acp.rs, crates/polyclave-adapters/tests/acp_bridge.rs, crates/polyclave-adapters/tests/fixtures/mcode/mcode-acp-runtime.py and bins/polyclaved/src/hub_api/gate_and_vendor_tests.rs.
+
+Keep the shared fake mcode child. In its hub-mode response to request 911 and in both Rust tests that observe it (mcode_acp_bridge_sets_default_permission_mode_so_deny_all_and_host_tools_only_refuse_non_host_tools and mcode_hub_turn_through_supervisor_enforces_mcp_permissions_resume_and_cancel_reaps_group), require selected with exactly deny-other instead of cancelled. Keep request 910 and every other policy, resume and process cleanup assertion intact. Limit the fixture and daemon test edits to this outcome and its comments. Include the supervisor test in focused checks and independent review. Scope invalid or blank rejection-ID handling to the Hub denial path.
 
 Keep the verified host allow_once path unchanged. For refused HostToolsOnly requests select the offered reject_once option by its actual ID. Reuse the existing helper when applicable. If absent or unusable, cancel. Never choose a persistent or allow option for a refusal. Keep DenyAll, missing MCP URL downgrade, Reviewer, Worker, explicit cancellation and host identity checks unchanged.
 
