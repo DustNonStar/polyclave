@@ -341,3 +341,37 @@ Test change in main: `render_reviewer_overlay_disables_user_mcp_entries_and_keep
 Review nits, not fixed: the rule-4 body omits two mechanical test-setup edits; `hub_api/http.rs` `profile_models` still passes the unfiltered patch to `dsh --dump-config` (model discovery only, no session or MCP).
 
 Context: the user found and stopped an A100 pod on their RunPod account. The merge reviewer found no RunPod tool or API call in the local records of Polyclave Runs (dsh logs from 2026-12-17), the lead's Hub session, or Claude Code sessions. Standing rule since then: no Run, Hub or check calls RunPod or a user MCP tool.
+
+## mcode-reviewer-allowlist — narrow the mcode reviewer session tool allowlist
+
+Commits (result branch polyclave/r3e4990ff @ ff547ac, based on main 86e7393):
+7db7f25 fix(adapters): make the mcode reviewer tool allowlist take effect (Run r3e4990ff, agy / gemini-4-neon-medium, reasoning_effort medium)
+ff547ac docs: mcode reviewer allowlist (Run r3e4990ff)
+
+Changes:
+- Verified in installed mcode 0.8.8 sources: ACP session/new passes no agentName and session/set_mode only switches Default/Plan interactionMode; _Xt/uXt default the session to built-in agent mavis; config.yaml parses only agents.default; assets/agents/mavis has no capabilityOverride, so agents.default flows into mavis via both axl->Y0i and Ler/UBu->YBs->hFc; write/edit and website_deploy are filtered by agents.default.tools; ask_user and request_feature_enable are removed by askUser.enabled:false (kzn returns undefined for questions capability); get_goal/update_goal removed by beta.threadGoal:false; deferred headless browser removed by beta.browserUseTooling:false; web_search kept by agents.default.features.webSearch:true; tool_search/mcp_invoke cannot be removed by verified config (KOc hardcodes alwaysExpose: !0 into Mkn) and stay with host MCP tools normally inline.
+- MCODE_REVIEWER_CONFIG_YAML now sets askUser.enabled:false, beta.browserUseTooling:false, beta.threadGoal:false, agents.default.features.webSearch:true, narrows agents.default.tools to read/bash/task_query/task_output/task_stop/grep/glob/todowrite/web_fetch/skill (removes workspace_semantic_search), keeps plugins.forbidden:[mcode-browser], builtinTools:[], skills:[], features.mavis/delegation:false, beta.ptc:false (plus --no-ptc in bridge), runtime-state.sqlite space-skill disable, PermissionPolicy::Reviewer and Seatbelt layers. Reviewer-only data dir; Workers/shared isolated-homes/mcode/auth untouched.
+- Tests added (no main tests changed): mcode_reviewer_config_carries_narrowing_switches_and_exact_target_allowlist and mcode_reviewer_narrowing_switches_do_not_affect_worker_launch_or_data_dir; new assertions fail on main c4835d5. Docs updated in mcode.rs and HANDOFF open follow-up.
+
+Review r0d4935f9 (dsh/deepseek-official/deepseek-flash max, review_only, valid_review true): APPROVE WITH NITS, no blockers. Checks: fmt clean, workspace clippy clean, acp_bridge mcode 12/12, non-host acp_bridge 40/40, privacy-scan 86e7393 clean; source verification of all switches and unremovable tool_search/mcp_invoke; no main tests weakened.
+Follow-ups: live probe must re-check whether write/edit disappear (r44ec401d previously listed them under the same agents.default.tools mechanism; writes remain blocked by Seatbelt + Reviewer policy); doc nits for get_goal/update_goal symbol mapping, kzn wording, and older space-skill citation lines.
+
+Checks pending: host fmt/clippy/full workspace tests/privacy scan and macOS/Windows CI. After merge + daemon restart and user OK: live mcode reviewer probe must show ask_user/request_feature_enable/get_goal/update_goal/deferred browser gone, write/edit absent (or record gap), mcode-browser/website_deploy/space_* absent, host submit_result works.
+
+### Merge review verdict — mcode-reviewer-allowlist (merge reviewer, 2026-12-18): MERGED
+
+Ticket ta358da7f (Worker r3e4990ff, review r0d4935f9 APPROVE WITH NITS). `lead/mcode-reviewer-allowlist` was built from polyclave/r3e4990ff on main b8e43ca; `mcode.rs` and `acp_bridge.rs` are identical to ff547ac. Host at 52700a1: fmt and clippy `-D warnings` clean, `cargo test --locked --workspace --no-fail-fast` 1233 passed, 0 failed. CI check 50404803558: macOS and Windows passed; privacy scan clean. Rebased onto main 15a49ff (HANDOFF conflict resolved by keeping both texts) to be9a9e9; the diff against 52700a1 is docs from main only, no code.
+
+Follow-ups: the live mcode reviewer probe must re-check whether `write` and `edit` disappear, since r44ec401d still listed them under the same `agents.default.tools` mechanism (writes stay blocked by Seatbelt and the Reviewer policy either way). `tool_search` and `mcp_invoke` cannot be removed through mcode config; the M02 tool safety floor (startup tool check against the grant) covers that gap.
+
+Archive repair: rotations since a-gate-remote-state had overwritten `docs/handoff/a-class-followups-2026-12-17.md` instead of appending, so only the latest section remained. This commit restores all 15 earlier sections verbatim from git history (each at its last committed text, in rotation order) and appends dsh-all-roles-mcp. No other archive file was affected (checked by size across history).
+
+### Live tool-list probes after mcode-reviewer-allowlist (merge reviewer, 2026-12-18)
+
+User OK 2026-12-18; daemon on eba4bd4; ticket t39d93f86 (closed cancelled, nothing to merge). List only: no MCP tool was called except `submit_result` and `report_blocked`, and no RunPod or GitHub tool.
+
+- **dsh Hub turn** (the lead, session s51f53f46 on `deepseek-official/deepseek-flash`, message 2820): 27 built-ins, `hindsight` (8), `polyclave` (20). No runpod or github. PASS.
+- **dsh Worker** r603ba094 (`high`; the first Run r4e3705c2 was interrupted because the probe asked for `medium`, which dsh rejects): the same 27 built-ins, `hindsight` (8), `polyclave` (8). No runpod or github. PASS. The probe forbade commits, so `submit_result` was refused and the Worker reported blocked (it retried `submit_result` about 20 times first); a list-only Worker probe should allow `report_blocked` as the result.
+- **mcode reviewer** r57250caa: 16 built-ins plus `host` (3); the `tool_search` catalog is empty. Absent: `ask_user`, `request_feature_enable`, goal tools, browser tools, `website_deploy`, `space_*`. Still present: `write`, `edit`, `web_search`, `tool_search`, `mcp_invoke` (writes stay blocked by Seatbelt and the Reviewer policy). PASS for the target; the allowlist did not remove `write` and `edit`.
+
+Gaps for the M02 tool safety floor (`NEXT.md` step 2): mcode `write`/`edit` survive the allowlist; the mcode reviewer's skill catalog still lists the user's skills (for example browser-use, github-workflow) although `skills: []` is set, and the dsh Worker also sees the user's whole skill catalog. Skills are instruction text, not callable tools, but the startup check should cover the skill catalog as well as the tool list.
