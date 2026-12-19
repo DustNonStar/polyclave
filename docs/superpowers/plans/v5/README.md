@@ -1,13 +1,14 @@
 # v5 开发计划与追踪入口
 
-**当前阶段**　8.4c 后的设计与审查已归档。下一步优先验证 MiniMax Code。请先看[当前授权](../../../../NEXT.md)，再查[正式设计](../../specs/2026-11-26-polyclave-v5-rust-design.md)和[模块依赖](58-roadmap.md)。
+**当前阶段**　8.4c 后的设计与审查已归档。A 类复审五组已合入。先收尾零散缺口，再按功能推进 M02 工具安全底线、M09 Manager 基础和 M10。请先看[当前授权](../../../../NEXT.md)，再查[正式设计](../../specs/2026-11-26-polyclave-v5-rust-design.md)和[模块依赖](58-roadmap.md)。
 
 | 要解决的问题 | 入口 |
 |---|---|
 | 为什么合并这几条问题，哪些只能共用测试 | [53 归并边界](53-root-causes.md) · [54 原始映射](54-cross-level-ledger.csv) |
-| 哪些由用户决定，哪些仍待实施 | [55 架构对照](55-architecture-review.md) · [33 篇设计](../../specs/v5/README.md) |
+| 哪些由用户决定，哪些仍待实施 | [55 架构对照](55-architecture-review.md) · [34 篇设计](../../specs/v5/README.md) |
 | 排期属于哪一类 | [56 分类](56-classification.md) · [57 逐项排期](57-tracks.md) · [414 条记录](57-tracks.csv) |
 | 同一问题里具体哪些成员仍待验证 | [480 个成员](57-members.csv) · [32 个验证点](57-conditions.csv) |
+| 谁操作软件、怎样确认验收完成 | [功能验收设计](../../specs/v5/34-manager-acceptance.md) · [实施顺序](58-roadmap.md#manager-功能验收实施顺序) |
 | 模块前置、可并行部分与交付条件 | [58 路线图](58-roadmap.md) · [20 个责任模块](58-modules.csv) |
 | 旧 Batch 编号和实测来源 | [原路线](../2026-12-04-polyclave-v5-roadmap.md) · [阶段收尾](../../audits/batch8-9/closeout.md) |
 

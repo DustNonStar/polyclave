@@ -8,6 +8,7 @@
 
 | 工作 | 先读 | 核心约束 |
 |---|---|---|
+| Manager 功能验收 | [34](34-manager-acceptance.md)、[33](33-native-capabilities.md) | 对照设计操作真实软件，验收时默认完全访问，结束恢复普通权限 |
 | 工作流与验收 | [32](32-task-workflows.md)、[29](29-orchestration.md) | 按类型加载必要资源，核实问题归属与真实路径，按需盲评 |
 | 原生能力与蜂群 | [33](33-native-capabilities.md)、[07](07-scheduling.md)、[19](19-budget.md) | 分入口验证，区分外层 Run、内部任务和共享额度 |
 | 接入 MiniMax | [31](31-minimax.md)、[20](20-handoff.md) | 文本、原生线程、编程权限和实际计费分别验证 |
@@ -18,6 +19,8 @@
 | 评估与排期 | [23](23-review-tradeoffs.md)、[27](27-ui-schedule.md)、[28](28-review-sampling.md) | 按风险和收益收敛，功能优先，额外抽检默认关闭 |
 
 ## 分篇与决定沿革
+
+2026-12-18 已确认　[Manager 交互式功能验收](34-manager-acceptance.md) · [原生能力优先原则](33-native-capabilities.md)
 
 [33 · 原生能力与多层并发](33-native-capabilities.md) · [32 · 任务工作流与验收](32-task-workflows.md) · [31 · 优先接入 MiniMax Code](31-minimax.md) · [30 · 跨 Agent 项目识别与会话归集](30-project-identity.md)
 
