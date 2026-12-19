@@ -858,6 +858,29 @@ pub struct NotificationChannelDto {
     pub created_at: String,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
+pub struct NotificationChannelStatusDto {
+    #[serde(flatten)]
+    pub channel: NotificationChannelDto,
+    #[serde(default)]
+    pub validation_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct NotificationChannelTestResultDto {
+    pub id: String,
+    pub delivered: bool,
+    pub error_class: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct NotificationTestResultDto {
+    pub delivered: usize,
+    pub failed: usize,
+    pub results: Vec<NotificationChannelTestResultDto>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum EvolutionKind {

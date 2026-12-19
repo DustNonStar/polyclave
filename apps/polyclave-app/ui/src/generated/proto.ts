@@ -143,6 +143,12 @@ export type NotificationChannelKind = "ntfy" | "unified_push";
 
 export type NotificationChannelDto = { id: string, kind: NotificationChannelKind, label: string, endpoint: string, topic: string, enabled: boolean, created_at: string, };
 
+export type NotificationChannelStatusDto = { validation_error: string | null, id: string, kind: NotificationChannelKind, label: string, endpoint: string, topic: string, enabled: boolean, created_at: string, };
+
+export type NotificationChannelTestResultDto = { id: string, delivered: boolean, error_class: string | null, error: string | null, };
+
+export type NotificationTestResultDto = { delivered: number, failed: number, results: Array<NotificationChannelTestResultDto>, };
+
 export type EvolutionKind = "routing" | "memory_rule" | "role_brief";
 
 export type EvolutionStatus = "proposed" | "applied" | "rolled_back" | "rejected";

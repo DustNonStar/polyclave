@@ -7,12 +7,13 @@ use polyclave_hub::{
         sync_skill_to_isolated_homes,
     },
     notify::{
-        validate_private_endpoint, HttpPrivateNotifier, NotificationMetadata, PrivateNotifier,
+        notification_channel_kind_str, test_notification_channels, validate_notification_channel,
+        validate_private_endpoint, HttpPrivateNotifier,
     },
     pr_gate::{resume_all as pr_gate_resume_all, ReviewerSpec},
 };
 use polyclave_proto::{
-    ClientKind, CouncilLevel, EvolutionStatus, MeshNodeStatus, NotificationChannelKind,
+    ClientKind, CouncilLevel, EvolutionStatus, MeshNodeStatus, NotificationChannelStatusDto,
     PlanningPreference, ReasoningEffort, ReviewMode, RolePresetDto, Vendor,
 };
 use polyclave_store::mesh_limits::MeshAdmissionSnapshot;
@@ -2037,14 +2038,30 @@ async fn notification_channels(State(hub): State<Hub>) -> Reply {
             .map_err(HttpError::from)
     })
     .await?;
-    Ok(Json(json!(list)))
+    let enriched: Vec<NotificationChannelStatusDto> = list
+        .into_iter()
+        .map(|channel| {
+            let validation_error = validate_notification_channel(
+                notification_channel_kind_str(channel.kind),
+                &channel.endpoint,
+                &channel.topic,
+            )
+            .err()
+            .map(|err| err.message);
+            NotificationChannelStatusDto {
+                channel,
+                validation_error,
+            }
+        })
+        .collect();
+    Ok(Json(json!(enriched)))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpsertNotificationChannelBody {
     id: Option<String>,
-    kind: NotificationChannelKind,
+    kind: String,
     label: String,
     endpoint: String,
     topic: String,
@@ -2055,18 +2072,13 @@ async fn upsert_notification_channel(
     State(hub): State<Hub>,
     Json(body): Json<UpsertNotificationChannelBody>,
 ) -> Reply {
-    if validate_private_endpoint(&body.endpoint).is_err() {
-        return Err(HttpError(
-            StatusCode::CONFLICT,
-            "policy_violation",
-            "Notification endpoint must be private, loopback, or Tailscale",
-        ));
-    }
+    let (kind, _) = validate_notification_channel(&body.kind, &body.endpoint, &body.topic)
+        .map_err(|err| HttpError(StatusCode::CONFLICT, "policy_violation", err.message))?;
     let ch = run_blocking(move || {
         hub.store
             .upsert_notification_channel(NewNotificationChannel {
                 id: body.id,
-                kind: body.kind,
+                kind,
                 label: body.label,
                 endpoint: body.endpoint,
                 topic: body.topic,
@@ -2096,13 +2108,327 @@ async fn test_notifications(State(hub): State<Hub>) -> Reply {
     })
     .await?;
     let notifier = HttpPrivateNotifier::new().map_err(map_hub_err)?;
-    let meta = NotificationMetadata::sanitized("test", "host", "Polyclave wakeup test", 0);
-    let mut delivered = 0usize;
-    for ch in channels.into_iter().filter(|c| c.enabled) {
-        notifier.notify(&ch, &meta).await.map_err(map_hub_err)?;
-        delivered += 1;
+    let report = test_notification_channels(&channels, &notifier).await;
+    Ok(Json(json!(report)))
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use axum::http::{header, Request};
+    use polyclave_proto::NotificationChannelKind;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    fn authed_req(method: &str, uri: &str, body: Option<Value>) -> Request<axum::body::Body> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:4310")
+            .header(header::AUTHORIZATION, "Bearer cap-token");
+        let payload = if let Some(b) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            axum::body::Body::from(b.to_string())
+        } else {
+            axum::body::Body::empty()
+        };
+        builder.body(payload).unwrap()
     }
-    Ok(Json(json!({ "delivered": delivered })))
+
+    async fn read_json(resp: axum::response::Response) -> Value {
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn save_rejects_invalid_ntfy_topic_kind_and_endpoint_with_policy_violation() {
+        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let store = hub.store.clone();
+        let app = crate::routes::router(
+            crate::routes::App {
+                store: store.clone(),
+                runs: hub.runs.clone(),
+                runner: hub.runner.clone(),
+                stream: hub.stream.clone(),
+                hub: Some(hub.clone()),
+            },
+            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store)),
+        );
+
+        let too_long_topic = "a".repeat(65);
+        for (payload, field) in [
+            (
+                json!({
+                    "kind": "ntfy", "label": "Bad topic slash",
+                    "endpoint": "http://127.0.0.1:8090", "topic": "two/topics"
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Bad topic space",
+                    "endpoint": "http://127.0.0.1:8090", "topic": "bad topic"
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Empty topic",
+                    "endpoint": "http://127.0.0.1:8090", "topic": ""
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Dot topic",
+                    "endpoint": "http://127.0.0.1:8090", "topic": ".."
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Long topic",
+                    "endpoint": "http://127.0.0.1:8090", "topic": too_long_topic
+                }),
+                "topic",
+            ),
+            (
+                json!({
+                    "kind": "telegram", "label": "Bad kind",
+                    "endpoint": "http://127.0.0.1:8090", "topic": "poly"
+                }),
+                "kind",
+            ),
+            (
+                json!({
+                    "kind": "ntfy", "label": "Public endpoint",
+                    "endpoint": "https://ntfy.sh", "topic": "poly"
+                }),
+                "endpoint",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(authed_req(
+                    "POST",
+                    "/api/notifications/channels",
+                    Some(payload),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "field={field}");
+            let body = read_json(resp).await;
+            assert_eq!(body["code"], "policy_violation", "field={field}");
+            assert!(
+                body["message"].as_str().unwrap_or_default().contains(field),
+                "expected message naming {field}, got {body}"
+            );
+        }
+
+        let list_resp = app
+            .clone()
+            .oneshot(authed_req("GET", "/api/notifications/channels", None))
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        assert_eq!(read_json(list_resp).await.as_array().unwrap().len(), 0);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn self_test_reports_delivered_failed_delivered_without_stopping() {
+        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let store = hub.store.clone();
+        let app = crate::routes::router(
+            crate::routes::App {
+                store: store.clone(),
+                runs: hub.runs.clone(),
+                runner: hub.runner.clone(),
+                stream: hub.stream.clone(),
+                hub: Some(hub.clone()),
+            },
+            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store)),
+        );
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = received.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(uri.path().to_owned());
+                        "ok"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let mut ids = Vec::new();
+        for (label, endpoint, topic) in [
+            ("First", format!("http://{addr}"), "ch1"),
+            ("Middle", format!("http://{closed_addr}"), "ch2"),
+            ("Third", format!("http://{addr}"), "ch3"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(authed_req(
+                    "POST",
+                    "/api/notifications/channels",
+                    Some(json!({
+                        "kind": "ntfy",
+                        "label": label,
+                        "endpoint": endpoint,
+                        "topic": topic,
+                        "enabled": true
+                    })),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let saved = read_json(resp).await;
+            ids.push(saved["id"].as_str().unwrap().to_owned());
+        }
+
+        let test_resp = app
+            .clone()
+            .oneshot(authed_req("POST", "/api/notifications/test", None))
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        let body = read_json(test_resp).await;
+        assert_eq!(body["delivered"], 2);
+        assert_eq!(body["failed"], 1);
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        // list_notification_channels orders newest first (Third, Middle, First).
+        assert_eq!(results[0]["id"], ids[2]);
+        assert_eq!(results[0]["delivered"], true);
+        assert!(results[0]["error_class"].is_null());
+        assert_eq!(results[1]["id"], ids[1]);
+        assert_eq!(results[1]["delivered"], false);
+        assert_eq!(results[1]["error_class"], "transport");
+        assert_eq!(results[2]["id"], ids[0]);
+        assert_eq!(results[2]["delivered"], true);
+        assert!(results[2]["error_class"].is_null());
+
+        let mut paths = received.lock().unwrap().clone();
+        paths.sort();
+        assert_eq!(paths, vec!["/ch1", "/ch3"]);
+
+        srv.abort();
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn existing_invalid_channel_is_kept_and_reported_in_list_and_self_test() {
+        let (_dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let store = hub.store.clone();
+        let app = crate::routes::router(
+            crate::routes::App {
+                store: store.clone(),
+                runs: hub.runs.clone(),
+                runner: hub.runner.clone(),
+                stream: hub.stream.clone(),
+                hub: Some(hub.clone()),
+            },
+            crate::auth::LocalAuth::with_store("cap-token".into(), 4310, Some(store.clone())),
+        );
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = received.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().unwrap().push(uri.path().to_owned());
+                        "ok"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        });
+
+        // Simulate a channel persisted before validation existed.
+        let legacy = store
+            .upsert_notification_channel(NewNotificationChannel {
+                id: None,
+                kind: NotificationChannelKind::Ntfy,
+                label: "Legacy bad".into(),
+                endpoint: format!("http://{addr}"),
+                topic: "two/topics".into(),
+                enabled: true,
+            })
+            .unwrap();
+        let valid = store
+            .upsert_notification_channel(NewNotificationChannel {
+                id: None,
+                kind: NotificationChannelKind::Ntfy,
+                label: "Valid".into(),
+                endpoint: format!("http://{addr}"),
+                topic: "valid_1".into(),
+                enabled: true,
+            })
+            .unwrap();
+
+        let list_resp = app
+            .clone()
+            .oneshot(authed_req("GET", "/api/notifications/channels", None))
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list = read_json(list_resp).await;
+        let items = list.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let legacy_row = items.iter().find(|r| r["id"] == legacy.id).unwrap();
+        let valid_row = items.iter().find(|r| r["id"] == valid.id).unwrap();
+        assert!(legacy_row["validation_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("topic"));
+        assert!(valid_row["validation_error"].is_null());
+
+        let test_resp = app
+            .clone()
+            .oneshot(authed_req("POST", "/api/notifications/test", None))
+            .await
+            .unwrap();
+        assert_eq!(test_resp.status(), StatusCode::OK);
+        let test_body = read_json(test_resp).await;
+        assert_eq!(test_body["delivered"], 1);
+        assert_eq!(test_body["failed"], 1);
+        let results = test_body["results"].as_array().unwrap();
+        let legacy_res = results.iter().find(|r| r["id"] == legacy.id).unwrap();
+        let valid_res = results.iter().find(|r| r["id"] == valid.id).unwrap();
+        assert_eq!(legacy_res["delivered"], false);
+        assert_eq!(legacy_res["error_class"], "policy_violation");
+        assert!(legacy_res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("topic"));
+        assert_eq!(valid_res["delivered"], true);
+        assert_eq!(*received.lock().unwrap(), vec!["/valid_1"]);
+
+        // Channel was not deleted by listing or self-testing.
+        assert_eq!(store.list_notification_channels().unwrap().len(), 2);
+
+        srv.abort();
+        hub.close().await;
+    }
 }
 
 async fn evolution_suggestions(State(hub): State<Hub>) -> Reply {

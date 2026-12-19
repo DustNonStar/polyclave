@@ -4,7 +4,8 @@
 use crate::{Error, Result};
 use polyclave_proto::{
     attention::{council_needs_attention, pr_gate_needs_attention, run_needs_attention},
-    CouncilStatus, NotificationChannelDto, NotificationChannelKind, PrGateStatus, RunStatus,
+    CouncilStatus, NotificationChannelDto, NotificationChannelKind,
+    NotificationChannelTestResultDto, NotificationTestResultDto, PrGateStatus, RunStatus,
 };
 use polyclave_store::{Changes, Store};
 use reqwest::redirect::Policy;
@@ -79,26 +80,112 @@ pub fn validate_private_endpoint(raw: &str) -> Result<reqwest::Url> {
     Err(Error::Policy)
 }
 
+/// Validation error returned when a notification channel violates policy.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationChannelError {
+    pub field: &'static str,
+    pub message: String,
+}
+
+impl NotificationChannelError {
+    fn new(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for NotificationChannelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NotificationChannelError {}
+
+/// Wire name for a notification channel kind.
+pub fn notification_channel_kind_str(kind: NotificationChannelKind) -> &'static str {
+    match kind {
+        NotificationChannelKind::Ntfy => "ntfy",
+        NotificationChannelKind::UnifiedPush => "unified_push",
+    }
+}
+
+/// Validates a notification channel's `kind`, private `endpoint`, and (for `ntfy`)
+/// its `topic` and same-origin target URL.
+pub fn validate_notification_channel(
+    kind: &str,
+    endpoint: &str,
+    topic: &str,
+) -> std::result::Result<(NotificationChannelKind, reqwest::Url), NotificationChannelError> {
+    let parsed_kind = match kind {
+        "ntfy" => NotificationChannelKind::Ntfy,
+        "unified_push" => NotificationChannelKind::UnifiedPush,
+        _ => {
+            return Err(NotificationChannelError::new(
+                "kind",
+                "Notification kind must be ntfy or unified_push",
+            ));
+        }
+    };
+    let base = validate_private_endpoint(endpoint).map_err(|_| {
+        NotificationChannelError::new(
+            "endpoint",
+            "Notification endpoint must be private, loopback, or Tailscale",
+        )
+    })?;
+    let target = match parsed_kind {
+        NotificationChannelKind::Ntfy => ntfy_target_checked(base, topic)?,
+        NotificationChannelKind::UnifiedPush => base,
+    };
+    Ok((parsed_kind, target))
+}
+
 // A stored ntfy topic is a name, not a URL reference. Reject invalid names
 // rather than normalizing them into a different subscription.
-fn ntfy_target(mut base: reqwest::Url, topic: &str) -> Result<reqwest::Url> {
+fn ntfy_target_checked(
+    mut base: reqwest::Url,
+    topic: &str,
+) -> std::result::Result<reqwest::Url, NotificationChannelError> {
     if !(1..=64).contains(&topic.len())
         || !topic
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Err(Error::Policy);
+        return Err(NotificationChannelError::new(
+            "topic",
+            "Notification topic must be 1-64 ASCII letters, digits, hyphens, or underscores",
+        ));
     }
     let origin = base.origin(); // HTTP(S) scheme, host and effective port.
     base.path_segments_mut()
-        .map_err(|_| Error::Policy)?
+        .map_err(|_| {
+            NotificationChannelError::new(
+                "endpoint",
+                "Notification endpoint cannot accept an ntfy topic path",
+            )
+        })?
         .pop_if_empty()
         .push(topic);
-    let target = validate_private_endpoint(base.as_str())?;
+    let target = validate_private_endpoint(base.as_str()).map_err(|_| {
+        NotificationChannelError::new(
+            "endpoint",
+            "Notification endpoint target must remain private, loopback, or Tailscale",
+        )
+    })?;
     if target.origin() != origin {
-        return Err(Error::Policy);
+        return Err(NotificationChannelError::new(
+            "endpoint",
+            "Notification endpoint target must keep the same origin",
+        ));
     }
     Ok(target)
+}
+
+#[cfg(test)]
+fn ntfy_target(base: reqwest::Url, topic: &str) -> Result<reqwest::Url> {
+    ntfy_target_checked(base, topic).map_err(|_| Error::Policy)
 }
 
 pub type NotifyFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
@@ -136,17 +223,20 @@ impl PrivateNotifier for HttpPrivateNotifier {
             if !channel.enabled {
                 return Ok(());
             }
-            let base = validate_private_endpoint(&channel.endpoint)?;
+            let (_, target) = validate_notification_channel(
+                notification_channel_kind_str(channel.kind),
+                &channel.endpoint,
+                &channel.topic,
+            )
+            .map_err(|_| Error::Policy)?;
+            // Keep a final check of the resolved target address right before sending.
+            let target = validate_private_endpoint(target.as_str())?;
             let safe = NotificationMetadata::sanitized(
                 meta.topic.clone(),
                 meta.entity_id.clone(),
                 meta.title.clone(),
                 meta.attention_count,
             );
-            let target = match channel.kind {
-                NotificationChannelKind::Ntfy => ntfy_target(base, &channel.topic)?,
-                NotificationChannelKind::UnifiedPush => base,
-            };
             let resp = self
                 .http
                 .post(target)
@@ -206,6 +296,76 @@ pub fn classify_attention_change(
         _ => return None,
     };
     Some(NotificationMetadata::sanitized(topic, entity_id, title, 1))
+}
+
+/// Maps a notification delivery error to a stable error class and readable message.
+pub fn classify_notification_error(err: &Error) -> (&'static str, String) {
+    match err {
+        Error::Policy => (
+            "policy_violation",
+            "Notification channel failed validation".into(),
+        ),
+        Error::Transport => ("transport", "Could not reach notification endpoint".into()),
+        Error::Http { status, .. } => (
+            "http_error",
+            format!("Notification endpoint returned HTTP {status}"),
+        ),
+        _ => ("delivery_failed", "Notification delivery failed".into()),
+    }
+}
+
+/// Tests every enabled notification channel without stopping at the first failure.
+/// Invalid saved channels are reported as `policy_violation` without deleting them.
+pub async fn test_notification_channels(
+    channels: &[NotificationChannelDto],
+    notifier: &dyn PrivateNotifier,
+) -> NotificationTestResultDto {
+    let meta = NotificationMetadata::sanitized("test", "host", "Polyclave wakeup test", 0);
+    let mut delivered = 0usize;
+    let mut failed = 0usize;
+    let mut results = Vec::new();
+    for ch in channels.iter().filter(|c| c.enabled) {
+        if let Err(err) = validate_notification_channel(
+            notification_channel_kind_str(ch.kind),
+            &ch.endpoint,
+            &ch.topic,
+        ) {
+            failed += 1;
+            results.push(NotificationChannelTestResultDto {
+                id: ch.id.clone(),
+                delivered: false,
+                error_class: Some("policy_violation".into()),
+                error: Some(err.message),
+            });
+            continue;
+        }
+        match notifier.notify(ch, &meta).await {
+            Ok(()) => {
+                delivered += 1;
+                results.push(NotificationChannelTestResultDto {
+                    id: ch.id.clone(),
+                    delivered: true,
+                    error_class: None,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                let (class, message) = classify_notification_error(&err);
+                failed += 1;
+                results.push(NotificationChannelTestResultDto {
+                    id: ch.id.clone(),
+                    delivered: false,
+                    error_class: Some(class.into()),
+                    error: Some(message),
+                });
+            }
+        }
+    }
+    NotificationTestResultDto {
+        delivered,
+        failed,
+        results,
+    }
 }
 
 /// Polls `change_log` after `after_seq` and sends metadata-only wakeups to all
@@ -585,5 +745,111 @@ mod tests {
             .unwrap();
         assert_eq!(cursor2, cursor);
         assert_eq!(delivered2, 0);
+    }
+
+    #[test]
+    fn validate_notification_channel_names_the_failing_field() {
+        let bad_kind =
+            validate_notification_channel("telegram", "http://127.0.0.1:8080", "ops").unwrap_err();
+        assert_eq!(bad_kind.field, "kind");
+        assert!(bad_kind.message.contains("kind"));
+
+        let bad_ep = validate_notification_channel("ntfy", "https://ntfy.sh", "ops").unwrap_err();
+        assert_eq!(bad_ep.field, "endpoint");
+        assert!(bad_ep.message.contains("endpoint"));
+
+        let bad_topic =
+            validate_notification_channel("ntfy", "http://127.0.0.1:8080", "two/topics")
+                .unwrap_err();
+        assert_eq!(bad_topic.field, "topic");
+        assert!(bad_topic.message.contains("topic"));
+
+        let (kind, target) =
+            validate_notification_channel("ntfy", "http://127.0.0.1:8080/prefix/", "ops_1")
+                .unwrap();
+        assert_eq!(kind, NotificationChannelKind::Ntfy);
+        assert_eq!(target.as_str(), "http://127.0.0.1:8080/prefix/ops_1");
+
+        // UnifiedPush does not enforce the ntfy topic syntax rule.
+        let (up_kind, up_target) =
+            validate_notification_channel("unified_push", "http://127.0.0.1:8080/up", "a/b")
+                .unwrap();
+        assert_eq!(up_kind, NotificationChannelKind::UnifiedPush);
+        assert_eq!(up_target.as_str(), "http://127.0.0.1:8080/up");
+    }
+
+    #[tokio::test]
+    async fn test_notification_channels_covers_every_enabled_channel() {
+        struct ScriptedNotifier {
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        impl PrivateNotifier for ScriptedNotifier {
+            fn notify<'a>(
+                &'a self,
+                channel: &'a NotificationChannelDto,
+                _meta: &'a NotificationMetadata,
+            ) -> NotifyFuture<'a> {
+                Box::pin(async move {
+                    self.calls.lock().unwrap().push(channel.id.clone());
+                    match channel.id.as_str() {
+                        "c-unreachable" => Err(Error::Transport),
+                        "c-http" => Err(Error::Http {
+                            status: 503,
+                            detail: "down".into(),
+                        }),
+                        _ => Ok(()),
+                    }
+                })
+            }
+        }
+        let mk = |id: &str, endpoint: &str, topic: &str, enabled: bool| NotificationChannelDto {
+            id: id.into(),
+            kind: NotificationChannelKind::Ntfy,
+            label: id.into(),
+            endpoint: endpoint.into(),
+            topic: topic.into(),
+            enabled,
+            created_at: "2026-12-19T00:00:00Z".into(),
+        };
+        let channels = vec![
+            mk("c-ok-1", "http://127.0.0.1:8080", "ok1", true),
+            mk("c-invalid", "http://127.0.0.1:8080", "bad/topic", true),
+            mk("c-unreachable", "http://127.0.0.1:8080", "mid", true),
+            mk("c-disabled", "http://127.0.0.1:8080", "bad/topic", false),
+            mk("c-http", "http://127.0.0.1:8080", "srv", true),
+            mk("c-ok-2", "http://127.0.0.1:8080", "ok2", true),
+        ];
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let notifier = ScriptedNotifier {
+            calls: calls.clone(),
+        };
+        let report = test_notification_channels(&channels, &notifier).await;
+        assert_eq!(report.delivered, 2);
+        assert_eq!(report.failed, 3);
+        assert_eq!(report.results.len(), 5);
+        assert_eq!(report.results[0].id, "c-ok-1");
+        assert!(report.results[0].delivered);
+        assert_eq!(report.results[1].id, "c-invalid");
+        assert!(!report.results[1].delivered);
+        assert_eq!(
+            report.results[1].error_class.as_deref(),
+            Some("policy_violation")
+        );
+        assert!(report.results[1]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("topic"));
+        assert_eq!(report.results[2].id, "c-unreachable");
+        assert_eq!(report.results[2].error_class.as_deref(), Some("transport"));
+        assert_eq!(report.results[3].id, "c-http");
+        assert_eq!(report.results[3].error_class.as_deref(), Some("http_error"));
+        assert_eq!(report.results[4].id, "c-ok-2");
+        assert!(report.results[4].delivered);
+        // Invalid and disabled channels were never sent to the notifier.
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["c-ok-1", "c-unreachable", "c-http", "c-ok-2"]
+        );
     }
 }
