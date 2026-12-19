@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Weak,
@@ -246,6 +247,28 @@ fn read_device(db: &Connection, id: &str) -> Result<PairedDeviceDto> {
     .ok_or(Error::NotFound)
 }
 
+fn inspect_device_token_row(db: &Connection, token_hash: &str) -> Result<Option<PairedDeviceDto>> {
+    db.query_row(
+        "SELECT id, label, client_kind, peer_identity, last_seen_at, revoked_at, created_at
+         FROM paired_devices WHERE token_hash=?1",
+        [token_hash],
+        |r| {
+            let kind: String = r.get(2)?;
+            Ok(PairedDeviceDto {
+                id: r.get(0)?,
+                label: r.get(1)?,
+                client_kind: decode_enum(&kind)?,
+                peer_identity: r.get(3)?,
+                last_seen_at: r.get(4)?,
+                revoked_at: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Error::from)
+}
+
 pub(crate) fn read_mesh_node(db: &Connection, id: &str) -> Result<MeshNodeDto> {
     db.query_row(
         "SELECT id, name, endpoint, os_family, allowed_repos_json, allowed_actions_json,
@@ -448,6 +471,34 @@ impl Store {
             Ok(dto)
         })?;
         Ok((dto, raw_token))
+    }
+
+    /// Look up a paired device by its bearer token without modifying `last_seen_at`
+    /// or hiding revoked devices.
+    pub fn inspect_device_token(&self, token: &str) -> Result<Option<PairedDeviceDto>> {
+        let token_hash = hash_secret(token);
+        self.read(move |db| inspect_device_token_row(db, &token_hash))
+    }
+
+    /// Read-only token lookup on an existing SQLite database file without
+    /// creating directories, migrating schema, or updating `last_seen_at`.
+    pub fn inspect_device_token_at(
+        path: impl AsRef<Path>,
+        token: &str,
+    ) -> Result<Option<PairedDeviceDto>> {
+        let path = path.as_ref();
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(Error::Invalid("device store must be a regular file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::InvalidDetail(e.to_string())),
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let token_hash = hash_secret(token);
+        inspect_device_token_row(&db, &token_hash)
     }
 
     /// Verifies a device bearer token against the peer identity the device was

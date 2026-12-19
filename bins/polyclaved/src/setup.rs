@@ -52,6 +52,42 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
     Ok(Some(o))
 }
 
+fn state_dir_path() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("POLYCLAVE_STATE_DIR") {
+        Ok(PathBuf::from(p))
+    } else {
+        dirs::data_local_dir()
+            .ok_or_else(|| "no local data directory".into())
+            .map(|p| p.join("polyclave"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenState {
+    Valid,
+    Revoked,
+}
+
+fn check_token_state(
+    device: Option<polyclave_proto::PairedDeviceDto>,
+    label: &str,
+) -> Result<TokenState, String> {
+    match device {
+        Some(d)
+            if d.peer_identity.is_none()
+                && d.client_kind == polyclave_proto::ClientKind::Cli
+                && d.label == label.trim() =>
+        {
+            if d.revoked_at.is_none() {
+                Ok(TokenState::Valid)
+            } else {
+                Ok(TokenState::Revoked)
+            }
+        }
+        _ => Err(CONFLICT.into()),
+    }
+}
+
 fn home() -> Result<PathBuf, String> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(key)
@@ -142,7 +178,16 @@ fn json_insert(input: &str, object: &str, key: &str, value: &Value) -> String {
     output
 }
 
+#[cfg(test)]
 fn claude_config(input: &str, config: &Value) -> Result<Edit, String> {
+    claude_config_with(input, config, None)
+}
+
+fn claude_config_with(
+    input: &str,
+    config: &Value,
+    fresh_token: Option<&str>,
+) -> Result<Edit, String> {
     serde_json::from_str::<serde::de::IgnoredAny>(input).map_err(|_| BAD_JSON)?;
     let Some(servers) = json_member(input, "mcpServers")? else {
         return Ok(Edit::new(json_insert(
@@ -174,6 +219,7 @@ fn claude_config(input: &str, config: &Value) -> Result<Edit, String> {
         &old,
         config,
         Value::to_string,
+        fresh_token,
     )
 }
 
@@ -207,6 +253,7 @@ fn replace_managed(
     old: &Value,
     config: &Value,
     render: fn(&Value) -> String,
+    fresh_token: Option<&str>,
 ) -> Result<Edit, String> {
     let env = &old["env"];
     let token = env["POLYCLAVE_TOKEN"].as_str().ok_or(CONFLICT)?;
@@ -221,7 +268,11 @@ fn replace_managed(
         return Err(CONFLICT.into());
     }
     let mut desired = config.clone();
-    desired["env"]["POLYCLAVE_TOKEN"] = json!(token);
+    if let Some(new_token) = fresh_token {
+        desired["env"]["POLYCLAVE_TOKEN"] = json!(new_token);
+    } else {
+        desired["env"]["POLYCLAVE_TOKEN"] = json!(token);
+    }
     let mut output = input.to_owned();
     if old != &desired {
         if !matches!(
@@ -434,7 +485,16 @@ fn codex_entry(input: &str) -> Result<Option<(usize, Value)>, String> {
     Ok(start.map(|offset| (offset, entry)))
 }
 
+#[cfg(test)]
 fn codex_config(input: &str, config: &Value) -> Result<Edit, String> {
+    codex_config_with(input, config, None)
+}
+
+fn codex_config_with(
+    input: &str,
+    config: &Value,
+    fresh_token: Option<&str>,
+) -> Result<Edit, String> {
     let edit = if let Some((start, old)) = codex_entry(input)? {
         if !old["env"].is_object() {
             return Err(CONFLICT.into());
@@ -449,6 +509,7 @@ fn codex_config(input: &str, config: &Value) -> Result<Edit, String> {
             &old,
             config,
             codex_block,
+            fresh_token,
         )?
     } else {
         let separator = if input.is_empty() || input.ends_with('\n') {
@@ -460,7 +521,11 @@ fn codex_config(input: &str, config: &Value) -> Result<Edit, String> {
     };
     let (_, check) = codex_entry(&edit.output)?.ok_or(BAD_TOML)?;
     let mut expected = config.clone();
-    if let Some(existing) = &edit.existing {
+    if let Some(new_token) = fresh_token {
+        if edit.existing.is_some() {
+            expected["env"]["POLYCLAVE_TOKEN"] = json!(new_token);
+        }
+    } else if let Some(existing) = &edit.existing {
         expected["env"]["POLYCLAVE_TOKEN"] = json!(existing);
     }
     if check != expected {
@@ -541,19 +606,32 @@ fn run(args: &[OsString]) -> Result<(), String> {
         let empty = if is_codex { "" } else { "{}" };
         let input = original.as_deref().unwrap_or(empty);
         let render = if is_codex {
-            codex_config
+            codex_config_with
         } else {
-            claude_config
+            claude_config_with
         };
-        let edit = render(input, &preview).map_err(|msg| format!("{}: {msg}", path.display()))?;
-        if edit.output == input {
+        let edit =
+            render(input, &preview, None).map_err(|msg| format!("{}: {msg}", path.display()))?;
+        let token_state = if let Some(token) = &edit.existing {
+            let db_path = state_dir_path()?.join("polyclave.sqlite");
+            let device = polyclave_store::Store::inspect_device_token_at(&db_path, token)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(
+                check_token_state(device, &o.label)
+                    .map_err(|msg| format!("{}: {msg}", path.display()))?,
+            )
+        } else {
+            None
+        };
+        let needs_fresh_token = matches!(token_state, None | Some(TokenState::Revoked));
+        if edit.output == input && !needs_fresh_token {
             println!("{}: Polyclave entry unchanged", path.display());
             continue;
         }
-        let action = if edit.existing.is_some() {
-            "update (pending ownership check)"
-        } else {
-            "add"
+        let action = match token_state {
+            Some(TokenState::Revoked) => "update (replace revoked token)",
+            Some(TokenState::Valid) => "update (pending ownership check)",
+            None => "add",
         };
         let shown = if is_codex {
             codex_block(&preview)
@@ -565,7 +643,7 @@ fn run(args: &[OsString]) -> Result<(), String> {
             path.display(),
             path.display()
         );
-        plans.push((path, original, render, edit, empty));
+        plans.push((path, original, render, edit, empty, token_state));
     }
     if o.dry || plans.is_empty() {
         return Ok(());
@@ -587,40 +665,48 @@ fn run(args: &[OsString]) -> Result<(), String> {
         }
         Ok(())
     };
-    for (path, original, _, _, _) in &plans {
+    for (path, original, _, _, _, _) in &plans {
         unchanged(path, original)?;
     }
     let state_path = crate::state_dir().map_err(|e| e.to_string())?;
     let store = polyclave_store::Store::open(state_path.join("polyclave.sqlite"))
         .map_err(|e| e.to_string())?;
-    for (_, _, _, edit, _) in &plans {
-        if let Some(token) = &edit.existing {
-            if !store
-                .verify_device_token(token, None)
-                .map_err(|e| e.to_string())?
-                .is_some_and(|d| {
-                    d.client_kind == polyclave_proto::ClientKind::Cli && d.label == o.label.trim()
-                })
-            {
-                return Err(CONFLICT.into());
+    for (path, _, _, edit, _, expected_state) in &plans {
+        if let (Some(token), Some(expected)) = (&edit.existing, expected_state) {
+            let device = store
+                .inspect_device_token(token)
+                .map_err(|e| e.to_string())?;
+            let actual = check_token_state(device, &o.label)?;
+            if actual != *expected {
+                return Err(format!(
+                    "{}: device token changed during setup",
+                    path.display()
+                ));
             }
         }
     }
-    // A new target gets a fresh credential. A verified update retains its own.
+    // A new target or an owned revoked entry gets a fresh credential.
+    // A valid owned entry retains its own.
     let issued = plans
         .iter()
-        .any(|(_, _, _, edit, _)| edit.existing.is_none())
+        .any(|(_, _, _, _, _, state)| matches!(state, None | Some(TokenState::Revoked)))
         .then(|| store.issue_local_cli_device_token(&o.label))
         .transpose()
         .map_err(|e| e.to_string())?;
     let apply = || -> Result<(), String> {
         let mut outputs = vec![];
-        for (path, original, render, edit, empty) in &plans {
-            let data = if edit.existing.is_some() {
-                edit.output.clone()
-            } else {
-                let config = make(&issued.as_ref().unwrap().1);
-                render(original.as_deref().unwrap_or(empty), &config)?.output
+        for (path, original, render, edit, empty, token_state) in &plans {
+            let data = match token_state {
+                Some(TokenState::Valid) => edit.output.clone(),
+                Some(TokenState::Revoked) => {
+                    let fresh = issued.as_ref().unwrap().1.as_str();
+                    let config = make(fresh);
+                    render(original.as_deref().unwrap_or(empty), &config, Some(fresh))?.output
+                }
+                None => {
+                    let config = make(&issued.as_ref().unwrap().1);
+                    render(original.as_deref().unwrap_or(empty), &config, None)?.output
+                }
             };
             if *empty == "{}" {
                 serde_json::from_str::<serde::de::IgnoredAny>(&data).map_err(|_| BAD_JSON)?;
