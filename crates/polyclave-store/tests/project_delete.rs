@@ -47,6 +47,7 @@ fn setup() -> (tempfile::TempDir, Store) {
                 INSERT INTO project_branch_cleanups VALUES('{repo}','now','{{}}');
                 INSERT INTO merge_branch_cleanups VALUES('gate-{name}','{repo}','now','{{}}');
                 INSERT INTO hidden_projects VALUES('{repo}','now');
+                INSERT INTO stop_unknown_processes(source,turn_id,session_id,repo_cwd,boot_epoch,reason,created_at,cleared_at) VALUES('one_shot',NULL,NULL,'{repo}','boot','cleared','now','now');
                 "#, id = if name == "a" { 1 } else { 2 });
             db.execute_batch(&sql)?;
             Ok(())
@@ -91,6 +92,7 @@ const DELETED_TABLES: &[&str] = &[
     "project_branch_cleanups",
     "merge_branch_cleanups",
     "hidden_projects",
+    "stop_unknown_processes",
 ];
 
 fn count(db: &Connection, table: &str) -> i64 {

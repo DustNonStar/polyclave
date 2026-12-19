@@ -106,6 +106,27 @@ fn live_work(db: &Connection, repo: &str) -> Result<Option<LiveWork>> {
             _ => LiveWork::OtherTurn(id),
         }));
     }
+    let stop_unknown = db
+        .query_row(
+            "SELECT id, source, turn_id FROM stop_unknown_processes
+             WHERE repo_cwd=?1 AND cleared_at IS NULL
+             LIMIT 1",
+            [repo],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((id, source, turn_id)) = stop_unknown {
+        return Ok(Some(match (source.as_str(), turn_id) {
+            ("hub_turn", Some(tid)) => LiveWork::HubTurn(tid),
+            _ => LiveWork::OtherTurn(id),
+        }));
+    }
     let attempt = db
         .query_row(
             "SELECT a.id FROM attempts a JOIN runs r ON r.id=a.run_id
@@ -241,6 +262,7 @@ impl Store {
                 "DELETE FROM hub_input_requests WHERE session_id IN (SELECT id FROM pd_sessions)",
                 "DELETE FROM hub_input_recovery WHERE turn_id IN (SELECT id FROM pd_turns)",
                 "DELETE FROM hub_turn_profiles WHERE turn_id IN (SELECT id FROM pd_turns)",
+                "DELETE FROM stop_unknown_processes WHERE turn_id IN (SELECT id FROM pd_turns)",
                 "DELETE FROM hub_api_replay WHERE message_id IN (SELECT id FROM pd_messages)",
                 "DELETE FROM hub_provider_threads WHERE session_id IN (SELECT id FROM pd_sessions)",
                 "DELETE FROM remote_dispatches WHERE hub_session_id IN (SELECT id FROM pd_sessions)",
@@ -265,7 +287,7 @@ impl Store {
                 "DELETE FROM tickets WHERE id IN (SELECT id FROM pd_tickets)",
                 "DELETE FROM sessions WHERE id IN (SELECT id FROM pd_sessions)",
             ] { db.execute(sql, [])?; }
-            for table in ["admission_policies", "project_settings", "project_branch_cleanups", "merge_branch_cleanups", "hidden_projects"] {
+            for table in ["admission_policies", "project_settings", "project_branch_cleanups", "merge_branch_cleanups", "hidden_projects", "stop_unknown_processes"] {
                 db.execute(&format!("DELETE FROM {table} WHERE repo_cwd=?1"), [&repo])?;
             }
             db.execute("DELETE FROM change_log WHERE topic='project_deleted' AND entity_id=?1", [&repo])?;

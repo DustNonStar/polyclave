@@ -186,10 +186,33 @@ impl MirrorManager {
     {
         let mut cmd = self.base_git_command(dir, true);
         cmd.args(args);
-        match &self.output {
-            Some(output) => output(cmd),
-            None => Ok(cmd.output()?),
+        if let Some(output) = &self.output {
+            return output(cmd);
         }
+        if self.root.as_os_str().is_empty() {
+            return Ok(cmd.output()?);
+        }
+        let stage_root = self.root.join("commit-stage");
+        if !stage_root.is_dir() {
+            return Ok(cmd.output()?);
+        }
+        struct GitScratch(PathBuf);
+        impl Drop for GitScratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = GitScratch(stage_root.join(format!("git-{}", uuid::Uuid::new_v4().simple())));
+        create_private_dir(&scratch.0)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let out = polyclave_os::cancellable_output(cmd, &scratch.0, || {
+            if std::time::Instant::now() >= deadline {
+                Err(std::io::ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            }
+        })?;
+        Ok(out)
     }
 
     fn worktree_line_ending_args(&self, wt_path: &Path) -> Vec<String> {

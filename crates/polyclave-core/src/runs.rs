@@ -2052,7 +2052,7 @@ impl HostTools for RunManager {
                         turn_id,
                         "Git staging stop unconfirmed; Attempt quarantined",
                     );
-                    return Error::Invalid("Git staging stop unconfirmed; Attempt quarantined");
+                    return Error::ConflictError;
                 }
                 match error {
                     crate::GitError::Invalid(reason) => Error::Invalid(reason),
@@ -3760,6 +3760,88 @@ exit 0"#,
             .unwrap();
         runner.recover().unwrap();
         assert!(!runs.attempt_has_possible_writer(aid2).unwrap());
+        assert!(store.project_live_work(&repo_str).unwrap().is_none());
+
+        // 5. Unconfirmed retry_pending_result_sync stop records writer_check='possible'
+        // on the pending-sync Attempt and clears only after reboot recovery.
+        store
+            .write({
+                let run2_id = run2.id.clone();
+                move |db| {
+                    db.execute_batch(
+                        "CREATE TABLE IF NOT EXISTS pending_result_sync(
+                             run_id TEXT PRIMARY KEY,
+                             attempt_no INTEGER NOT NULL,
+                             sha TEXT NOT NULL
+                         );",
+                    )?;
+                    db.execute(
+                        "INSERT OR REPLACE INTO pending_result_sync(run_id, attempt_no, sha)
+                         VALUES(?1, 1, '0123456789abcdef0123456789abcdef01234567')",
+                        [&run2_id],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        fail_mode.store(2, Ordering::Release);
+        runs.retry_pending_result_sync().unwrap();
+        fail_mode.store(0, Ordering::Release);
+        assert!(runs.attempt_has_possible_writer(aid2).unwrap());
+        assert!(store.project_live_work(&repo_str).unwrap().is_some());
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET boot_epoch='prior-boot'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        runner.recover().unwrap();
+        assert!(!runs.attempt_has_possible_writer(aid2).unwrap());
+        assert!(store.project_live_work(&repo_str).unwrap().is_none());
+
+        // 6. Unconfirmed prepare_revision_attempt stop quarantines the revision Attempt.
+        store
+            .write({
+                let run2_id = run2.id.clone();
+                let worker_session = run2.worker_session_id.clone();
+                move |db| {
+                    db.execute(
+                        "UPDATE runs SET result_source='agent', detail=NULL WHERE id=?1",
+                        [&run2_id],
+                    )?;
+                    db.execute(
+                        "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,end_reason,writer_check,started_at,ended_at)
+                         VALUES(?1,?2,?3,'start','completed','authorized','host','boot','tok-rev-setup','exit','excluded','now','now')",
+                        params![worker_session, run2_id, aid2],
+                    )?;
+                    let tid = db.last_insert_rowid();
+                    db.execute(
+                        "INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at)
+                         VALUES(?1,?2,?3,1,'{\"sha\":\"0123456789abcdef0123456789abcdef01234567\"}','now')",
+                        params![run2_id, aid2, tid],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        fail_mode.store(2, Ordering::Release);
+        let rev_err = runs
+            .begin_revision(&run2.id)
+            .err()
+            .expect("expected prepare_revision_attempt stop-unconfirmed error");
+        fail_mode.store(0, Ordering::Release);
+        assert!(matches!(
+            rev_err,
+            Error::Invalid("Git revision preparation stop unconfirmed; Attempt quarantined")
+        ));
+        assert!(store.project_live_work(&repo_str).unwrap().is_some());
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET boot_epoch='prior-boot'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        runner.recover().unwrap();
         assert!(store.project_live_work(&repo_str).unwrap().is_none());
     }
 }

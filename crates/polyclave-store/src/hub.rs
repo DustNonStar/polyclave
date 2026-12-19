@@ -26,7 +26,19 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             merger      TEXT NOT NULL,
             verified_at TEXT NOT NULL,
             verified_by TEXT NOT NULL DEFAULT 'ancestor' CHECK(verified_by IN ('ancestor','patch_equivalent')),
-            PRIMARY KEY(ticket_id, run_id));",
+            PRIMARY KEY(ticket_id, run_id));
+         CREATE TABLE IF NOT EXISTS stop_unknown_processes(
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            source          TEXT NOT NULL CHECK(source IN ('hub_turn','one_shot')),
+            turn_id         INTEGER REFERENCES turns(id) ON DELETE SET NULL,
+            session_id      TEXT,
+            repo_cwd        TEXT,
+            boot_epoch      TEXT NOT NULL,
+            os_proc_id      TEXT,
+            proc_started_at TEXT,
+            reason          TEXT NOT NULL,
+            created_at      TEXT NOT NULL,
+            cleared_at      TEXT);",
     )?;
     let has_verified_by: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ticket_lead_merges') WHERE name='verified_by')",
@@ -39,6 +51,20 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopUnknownProcess {
+    pub id: i64,
+    pub source: String,
+    pub turn_id: Option<i64>,
+    pub session_id: Option<String>,
+    pub repo_cwd: Option<String>,
+    pub boot_epoch: String,
+    pub os_proc_id: Option<String>,
+    pub proc_started_at: Option<String>,
+    pub reason: String,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -521,7 +547,7 @@ impl Store {
                 "SELECT role,profile_id,provider_model,repo_cwd,rolling_summary FROM sessions WHERE id=?1",[&session],
                 |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or(Error::NotFound)?;
             if !matches!(role.as_str(),"hub"|"manager"){return Err(Error::ConflictError);}
-            if db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running' AND run_id IS NULL AND mode!='consult')",
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND (status='running' OR writer_check='possible') AND run_id IS NULL AND mode!='consult')",
                 [&session],|r|r.get::<_,bool>(0))?{return Err(Error::BusyError);}
             let mut q = db.prepare("SELECT id FROM messages WHERE session_id=?1 AND source IN ('user','host') AND queued=1
                 AND turn_id IS NULL ORDER BY id")?;
@@ -783,6 +809,124 @@ impl Store {
             self.clear_hub_mcp_activity(turn);
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_stop_unknown(
+        &self,
+        source: &str,
+        turn_id: Option<i64>,
+        session_id: Option<&str>,
+        repo_cwd: Option<&str>,
+        boot_epoch: &str,
+        identity: Option<(u32, &str)>,
+        reason: &str,
+    ) -> Result<i64> {
+        if !matches!(source, "hub_turn" | "one_shot") {
+            return Err(Error::Invalid("invalid stop_unknown source"));
+        }
+        let source = source.to_owned();
+        let session_id = session_id.map(str::to_owned);
+        let repo_cwd = repo_cwd.map(str::to_owned);
+        let boot_epoch = boot_epoch.to_owned();
+        let (os_proc_id, proc_started_at) = identity
+            .map(|(pid, started)| (Some(pid.to_string()), Some(started.to_owned())))
+            .unwrap_or((None, None));
+        let reason = reason.to_owned();
+        self.write(move |db| {
+            let stamp = now(db)?;
+            db.execute(
+                "INSERT INTO stop_unknown_processes(source,turn_id,session_id,repo_cwd,boot_epoch,os_proc_id,proc_started_at,reason,created_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    source,
+                    turn_id,
+                    session_id,
+                    repo_cwd,
+                    boot_epoch,
+                    os_proc_id,
+                    proc_started_at,
+                    reason,
+                    stamp,
+                ],
+            )?;
+            Ok(db.last_insert_rowid())
+        })
+    }
+
+    pub fn pending_stop_unknown(&self) -> Result<Vec<StopUnknownProcess>> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT id,source,turn_id,session_id,repo_cwd,boot_epoch,os_proc_id,proc_started_at,reason,created_at
+                 FROM stop_unknown_processes
+                 WHERE cleared_at IS NULL
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(StopUnknownProcess {
+                        id: r.get(0)?,
+                        source: r.get(1)?,
+                        turn_id: r.get(2)?,
+                        session_id: r.get(3)?,
+                        repo_cwd: r.get(4)?,
+                        boot_epoch: r.get(5)?,
+                        os_proc_id: r.get(6)?,
+                        proc_started_at: r.get(7)?,
+                        reason: r.get(8)?,
+                        created_at: r.get(9)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn clear_stop_unknown(&self, id: i64, clear_turn: bool) -> Result<bool> {
+        self.write(move |db| {
+            let turn_id: Option<i64> = db
+                .query_row(
+                    "SELECT turn_id FROM stop_unknown_processes WHERE id=?1 AND cleared_at IS NULL",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let stamp = now(db)?;
+            let changed = db.execute(
+                "UPDATE stop_unknown_processes SET cleared_at=?2 WHERE id=?1 AND cleared_at IS NULL",
+                params![id, stamp],
+            )?;
+            if changed > 0 && clear_turn {
+                if let Some(tid) = turn_id {
+                    let turn_changed = db.execute(
+                        "UPDATE turns SET writer_check='excluded'
+                         WHERE id=?1 AND status!='running' AND writer_check='possible'",
+                        [tid],
+                    )?;
+                    if turn_changed > 0 {
+                        Store::append_change(
+                            db,
+                            ChangeTopic::Turn,
+                            &tid.to_string(),
+                            &json!({"id": tid, "writer_check": "excluded"}),
+                        )?;
+                    }
+                }
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn session_has_possible_writer(&self, session: &str) -> Result<bool> {
+        let session = session.to_owned();
+        self.read(move |db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND writer_check='possible' AND run_id IS NULL AND mode!='consult')",
+                [&session],
+                |r| r.get(0),
+            )?)
+        })
     }
 }
 

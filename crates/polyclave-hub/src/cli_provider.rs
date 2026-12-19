@@ -818,10 +818,11 @@ impl CliTransport for SupervisedCli {
 
 fn record_hub_turn_stop_unknown(
     store: &Store,
-    turn_id: i64,
+    claim: &HubTurn,
     identity: Option<&polyclave_os::ProcessIdentity>,
     reason: &str,
 ) {
+    let turn_id = claim.id;
     let pid = identity.map(|id| id.pid.to_string());
     let started_at = identity.map(|id| id.started_at.clone());
     let _ = store.write(move |db| {
@@ -836,6 +837,16 @@ fn record_hub_turn_stop_unknown(
         )?;
         Ok(())
     });
+    let boot = polyclave_os::boot_epoch().unwrap_or_default();
+    let _ = store.record_stop_unknown(
+        "hub_turn",
+        Some(claim.id),
+        Some(&claim.session),
+        Some(&claim.repo),
+        &boot,
+        identity.map(|id| (id.pid, id.started_at.as_str())),
+        reason,
+    );
     crate::hand_off_stop_unknown(crate::StopUnknownRecord {
         source: crate::StopUnknownSource::HubTurn,
         turn_id: Some(turn_id),
@@ -888,7 +899,7 @@ impl SupervisedCli {
                 let identity = polyclave_os::stop_unconfirmed_identity(&err).cloned();
                 record_hub_turn_stop_unknown(
                     &self.store,
-                    claim.id,
+                    claim,
                     identity.as_ref(),
                     "hub supervisor start stop unconfirmed",
                 );
@@ -908,7 +919,7 @@ impl SupervisedCli {
                     child.abandon_unconfirmed();
                     record_hub_turn_stop_unknown(
                         &self.store,
-                        claim.id,
+                        claim,
                         Some(&identity),
                         "hub supervisor stop unconfirmed after authorize failure",
                     );
@@ -924,7 +935,7 @@ impl SupervisedCli {
                     child.abandon_unconfirmed();
                     record_hub_turn_stop_unknown(
                         &self.store,
-                        claim.id,
+                        claim,
                         Some(&identity),
                         "hub supervisor stop unconfirmed before release",
                     );
@@ -940,7 +951,7 @@ impl SupervisedCli {
                     child.abandon_unconfirmed();
                     record_hub_turn_stop_unknown(
                         &self.store,
-                        claim.id,
+                        claim,
                         Some(&identity),
                         "hub supervisor stop unconfirmed after release failure",
                     );
@@ -1020,7 +1031,7 @@ impl SupervisedCli {
                 drop(stdout_handle);
                 drop(stderr_handle);
                 drop(cleanup);
-                record_hub_turn_stop_unknown(&self.store, claim.id, Some(&identity), reason);
+                record_hub_turn_stop_unknown(&self.store, claim, Some(&identity), reason);
                 Err(Error::Transport)
             }
         }
@@ -1696,18 +1707,18 @@ impl ChildGuard {
                     Ok(None) => {
                         // Unix spawn_supervised creates a dedicated group. Only
                         // this handle can reap its leader; while it is pinned,
-                        // escalate once if the two-second EOF guard itself hung.
+                        // escalate once before the overall `stop_bound` expires.
+                        let escalation_delay =
+                            crate::SUPERVISOR_STOP_ESCALATION_DELAY.min(stop_bound / 2);
                         if cfg!(unix)
                             && !wait_unconfirmed
                             && !escalated
-                            && cancelled_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                            && cancelled_at.is_some_and(|at| at.elapsed() >= escalation_delay)
                         {
                             escalated = true;
                             let _ = polyclave_os::kill_process_tree(child.identity());
                         }
-                        if cancelled_at
-                            .is_some_and(|at| at.elapsed() >= Duration::from_secs(2) + stop_bound)
-                        {
+                        if cancelled_at.is_some_and(|at| at.elapsed() >= stop_bound) {
                             self.abandon_unconfirmed();
                             return SettleOutcome::StopUnknown {
                                 identity,
@@ -2692,20 +2703,22 @@ print('{{"type":"turn.completed"}}', flush=True)
         assert_eq!(reply2.text, "project-2-ok");
 
         // Outer timeout so regression (hang on main 09fab38) fails instead of hanging CI.
-        let outer_limit = crate::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(6);
+        let outer_limit = crate::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(3);
         let res1 = done1_rx
             .recv_timeout(outer_limit)
             .expect("Hub turn hung past unconfirmable-stop bound");
         assert!(
             started_cancel.elapsed() < outer_limit,
-            "Hub turn exceeded bound"
+            "Hub turn exceeded bound: {:?}",
+            started_cancel.elapsed()
         );
         assert!(
             matches!(res1, Err(Error::Transport)),
             "expected stop-unknown Transport error (not Ok/Cancelled/NotStarted), got: {res1:?}"
         );
 
-        // Verify stop-unknown is recorded in SQLite turns table and handed to isolation recovery.
+        // Verify stop-unknown is recorded in SQLite turns and stop_unknown_processes tables
+        // and handed to isolation recovery.
         let (writer_check, proc_id): (Option<String>, Option<String>) = store
             .read(move |db| {
                 Ok(db.query_row(
@@ -2717,6 +2730,16 @@ print('{{"type":"turn.completed"}}', flush=True)
             .unwrap();
         assert_eq!(writer_check.as_deref(), Some("possible"));
         assert_eq!(proc_id.as_deref(), Some(sup1_pid.to_string().as_str()));
+
+        let persisted = store.pending_stop_unknown().unwrap();
+        assert!(
+            persisted.iter().any(|row| {
+                row.source == "hub_turn"
+                    && row.turn_id == Some(turn1_id)
+                    && row.os_proc_id.as_deref() == Some(sup1_pid.to_string().as_str())
+            }),
+            "expected persisted hub_turn stop_unknown_processes row, got: {persisted:?}"
+        );
 
         let records = crate::pending_stop_unknown_records();
         assert!(

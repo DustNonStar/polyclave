@@ -78,6 +78,8 @@ pub(super) struct Review {
     pub events: broadcast::Sender<ProviderEvent>,
     pub scratch: Scratch,
     pub overlay: Option<PathBuf>,
+    pub store: Option<polyclave_store::Store>,
+    pub repo_cwd: Option<String>,
 }
 
 impl Drop for Review {
@@ -100,11 +102,12 @@ impl Drop for CancelOnDrop {
         if self.stop.send(()).is_err() {
             return;
         }
-        // Give the OS wrapper's two-second TERM/KILL guard plus the bounded
-        // unconfirmable-stop wait time to finish and hand off to recovery.
+        // Give the bounded unconfirmable-stop wait plus a named scheduling
+        // grace time to finish and hand off to recovery.
         let wait = || {
-            self.done
-                .recv_timeout(polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(3))
+            self.done.recv_timeout(
+                polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND + polyclave_hub::CANCEL_DROP_GRACE,
+            )
         };
         let received = if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
             runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
@@ -167,6 +170,18 @@ impl Review {
             Ok(child) => child,
             Err(err) if polyclave_os::is_stop_unconfirmed(&err) => {
                 let identity = polyclave_os::stop_unconfirmed_identity(&err).cloned();
+                if let Some(store) = &self.store {
+                    let boot = polyclave_os::boot_epoch().unwrap_or_default();
+                    let _ = store.record_stop_unknown(
+                        "one_shot",
+                        None,
+                        None,
+                        self.repo_cwd.as_deref(),
+                        &boot,
+                        identity.as_ref().map(|id| (id.pid, id.started_at.as_str())),
+                        "one-shot supervisor start stop unconfirmed",
+                    );
+                }
                 polyclave_hub::hand_off_stop_unknown(polyclave_hub::StopUnknownRecord {
                     source: polyclave_hub::StopUnknownSource::OneShot,
                     turn_id: None,
@@ -181,7 +196,11 @@ impl Review {
         let mut stderr = child.take_stderr().ok_or(Error::NotStarted)?;
         // Spawn detached OS threads rather than `std::thread::scope` so an
         // unconfirmable descendant holding stdout/stderr open cannot hang the
-        // caller past `stop_bound` when `execute` returns.
+        // caller past `stop_bound` when `execute` returns. Note: on the rare
+        // StopUnknown path these reader/drain threads remain blocked on the
+        // pipe read end until recovery excludes the descendant process tree
+        // (or the descendant closes stdout/stderr), at which point EOF exits
+        // them cleanly.
         let vendor = self.vendor;
         let events = self.events.clone();
         let reader_secrets = secrets.clone();
@@ -222,6 +241,18 @@ impl Review {
                 let identity = child.abandon_unconfirmed();
                 drop(reader);
                 drop(drain);
+                if let Some(store) = &self.store {
+                    let boot = polyclave_os::boot_epoch().unwrap_or_default();
+                    let _ = store.record_stop_unknown(
+                        "one_shot",
+                        None,
+                        None,
+                        self.repo_cwd.as_deref(),
+                        &boot,
+                        Some((identity.pid, identity.started_at.as_str())),
+                        reason,
+                    );
+                }
                 polyclave_hub::hand_off_stop_unknown(polyclave_hub::StopUnknownRecord {
                     source: polyclave_hub::StopUnknownSource::OneShot,
                     turn_id: None,
@@ -390,9 +421,7 @@ fn settle_bounded(
                     }
                 }
                 Ok(None) => {
-                    if requested_stop_at
-                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(2) + stop_bound)
-                    {
+                    if requested_stop_at.is_some_and(|at| at.elapsed() >= stop_bound) {
                         return SettleOutcome::StopUnknown(
                             "one-shot supervisor did not exit within stop bound",
                         );

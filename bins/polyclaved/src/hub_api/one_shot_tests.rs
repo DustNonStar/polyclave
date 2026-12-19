@@ -158,6 +158,8 @@ fn fake_codex(root: &FsPath, script: &str) -> OneShotCliModelProvider {
         isolated_home: home,
         workdir: work,
         seat_repo: None,
+        store: None,
+        repo_cwd: None,
         dsh_user_patch_override: None,
     }
 }
@@ -733,7 +735,7 @@ print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':
     assert_eq!(healthy_reply.text, "other-project-ok");
 
     // Outer timeout so regression (hang on main 09fab38) fails instead of hanging CI.
-    let outer_limit = polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(8);
+    let outer_limit = polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(3);
     let stuck_result = tokio::time::timeout(outer_limit, stuck_task)
         .await
         .expect("one-shot hung past unconfirmable-stop bound")
@@ -970,4 +972,229 @@ print(json.dumps({'type':'turn.completed'}), flush=True)
         host_msg.contains("stop could not be confirmed"),
         "host message must not claim process stopped: {host_msg}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_unknown_recovery_persists_consumes_and_unblocks_session() {
+    use polyclave_core::{
+        runner::{RunnerConfig, TurnRunner},
+        runs::RunManager,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let repo_a = root.path().join("repo-a");
+    let repo_b = root.path().join("repo-b");
+    for d in [&state, &repo_a, &repo_b] {
+        polyclave_os::create_private_dir(d).unwrap();
+    }
+    polyclave_os::create_private_dir(&state.join("tmp")).unwrap();
+    let store = Store::open(state.join("hub.db")).unwrap();
+    let repo_a_str = repo_a.to_string_lossy().into_owned();
+    let repo_b_str = repo_b.to_string_lossy().into_owned();
+    store
+        .write({
+            let repo_a_str = repo_a_str.clone();
+            let repo_b_str = repo_b_str.clone();
+            move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('cli','CLI','codex_cli','[\"test\"]','now');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,rolling_summary,created_at)
+                     VALUES('hub-a','Hub A','hub',?1,'cli','test','','now')",
+                    [&repo_a_str],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,rolling_summary,created_at)
+                     VALUES('hub-b','Hub B','hub',?1,'cli','test','','now')",
+                    [&repo_b_str],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // Spawn a real child process in its own process group so we have a genuine
+    // OS ProcessIdentity that recovery will exclude and confirm gone.
+    use std::os::unix::process::CommandExt;
+    let mut sleeper = std::process::Command::new("/bin/sh")
+        .args(["-c", "exec sleep 60"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let sleeper_pid = sleeper.id();
+    let sleeper_id = polyclave_os::process_identity(sleeper_pid)
+        .unwrap()
+        .expect("spawned sleeper must have process identity");
+    let boot = polyclave_os::boot_epoch().unwrap();
+
+    // 1. Hub turn ends with stop-unknown: persisted in both `turns` and
+    // `stop_unknown_processes`, blocking `hub_claim` on `hub-a` and retaining
+    // `repo-a`, while `hub-b` / `repo-b` remain completely unaffected.
+    store.hub_enqueue("hub-a", "req-a1", "first").unwrap();
+    let turn_a = store.hub_claim("hub-a", "host1", &boot).unwrap().unwrap();
+    store
+        .hub_authorize(
+            turn_a.id,
+            Some((sleeper_id.pid, sleeper_id.started_at.clone())),
+        )
+        .unwrap();
+    store.hub_end_without_reply(turn_a.id, "host_lost").unwrap();
+    let turn_a_id = turn_a.id;
+    store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET writer_check='possible' WHERE id=?1",
+                [turn_a_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .record_stop_unknown(
+            "hub_turn",
+            Some(turn_a_id),
+            Some("hub-a"),
+            Some(&repo_a_str),
+            &boot,
+            Some((sleeper_id.pid, sleeper_id.started_at.as_str())),
+            "hub supervisor did not exit within stop bound",
+        )
+        .unwrap();
+    polyclave_hub::hand_off_stop_unknown(polyclave_hub::StopUnknownRecord {
+        source: polyclave_hub::StopUnknownSource::HubTurn,
+        turn_id: Some(turn_a_id),
+        identity: Some(sleeper_id.clone()),
+        reason: "hub supervisor did not exit within stop bound".into(),
+    });
+    // Also queue a None-identity record in memory to prove sweep drops it without leaking.
+    polyclave_hub::hand_off_stop_unknown(polyclave_hub::StopUnknownRecord {
+        source: polyclave_hub::StopUnknownSource::OneShot,
+        turn_id: None,
+        identity: None,
+        reason: "one-shot supervisor start stop unconfirmed".into(),
+    });
+
+    // F3: new turn in `hub-a` is blocked while writer_check='possible' is uncleared.
+    store.hub_enqueue("hub-a", "req-a2", "second").unwrap();
+    assert!(
+        matches!(
+            store.hub_claim("hub-a", "host1", &boot),
+            Err(polyclave_store::Error::BusyError)
+        ),
+        "hub_claim must block while stop-unknown writer_check='possible' is uncleared"
+    );
+    assert!(store.project_live_work(&repo_a_str).unwrap().is_some());
+
+    // Unrelated project `hub-b` is unaffected.
+    assert!(store.project_live_work(&repo_b_str).unwrap().is_none());
+    store.hub_enqueue("hub-b", "req-b1", "other").unwrap();
+    let turn_b = store.hub_claim("hub-b", "host1", &boot).unwrap().unwrap();
+    store.hub_end_without_reply(turn_b.id, "exit").unwrap();
+
+    // 2. Also persist a one-shot stop-unknown with no process identity (same boot)
+    // to prove it survives recovery on the same boot and clears on reboot.
+    store
+        .record_stop_unknown(
+            "one_shot",
+            None,
+            None,
+            Some(&repo_a_str),
+            &boot,
+            None,
+            "one-shot supervisor start stop unconfirmed",
+        )
+        .unwrap();
+
+    // 3. Run real startup recovery + Hub::new() consumer.
+    // Reap the sleeper in a background thread once recovery kills it so Darwin
+    // does not leave it as a zombie while `exclude_old_supervisor` polls.
+    let reaper = std::thread::spawn(move || {
+        let _ = sleeper.wait();
+    });
+    let mirror = Arc::new(polyclave_core::mirror::MirrorManager::new(&state).unwrap());
+    let runs = RunManager::new(store.clone(), mirror);
+    let runner = TurnRunner::new(
+        runs.clone(),
+        &state,
+        "host2".into(),
+        RunnerConfig {
+            mcp_url: "http://127.0.0.1:0/mcp".into(),
+            supervisor: std::env::current_exe().unwrap(),
+            worker_isolation: None,
+            codex: PathBuf::from("codex"),
+            claude: PathBuf::from("claude"),
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream_tx, _) = broadcast::channel(16);
+    let hub = Hub::new(
+        store.clone(),
+        runs,
+        runner.clone(),
+        "host2".into(),
+        state.clone(),
+        stream_tx,
+    )
+    .await
+    .unwrap();
+    reaper.join().unwrap();
+
+    // The real-PID hub_turn record was consumed and cleared; turns.writer_check
+    // is now 'excluded', and `hub-a` can claim its queued message again!
+    let wc: Option<String> = store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT writer_check FROM turns WHERE id=?1",
+                [turn_a_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(wc.as_deref(), Some("excluded"));
+    let claimed_after = store.hub_claim("hub-a", "host2", &boot).unwrap();
+    assert!(
+        claimed_after.is_some(),
+        "hub_claim must succeed after recovery excludes the stop-unknown process"
+    );
+    store
+        .hub_end_without_reply(claimed_after.unwrap().id, "exit")
+        .unwrap();
+
+    // In-memory queue consumed both the excluded identity and the None-identity record.
+    let mem_pending = polyclave_hub::pending_stop_unknown_records();
+    assert!(
+        !mem_pending
+            .iter()
+            .any(|r| r.identity.as_ref() == Some(&sleeper_id) || r.identity.is_none()),
+        "in-memory queue must not retain excluded or None-identity records: {mem_pending:?}"
+    );
+
+    // The same-boot None-identity one-shot row stays persisted in SQLite and
+    // retains `repo-a` until reboot, while `repo-b` stays unaffected.
+    let db_pending = store.pending_stop_unknown().unwrap();
+    assert_eq!(db_pending.len(), 1);
+    assert_eq!(db_pending[0].source, "one_shot");
+    assert!(store.project_live_work(&repo_a_str).unwrap().is_some());
+    assert!(store.project_live_work(&repo_b_str).unwrap().is_none());
+
+    // After reboot (`boot_epoch` from prior boot), recovery clears the None-identity row.
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE stop_unknown_processes SET boot_epoch='prior-boot'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let cleared = hub.sweep_stop_unknown_recovery().await;
+    assert_eq!(cleared, 1);
+    assert!(store.pending_stop_unknown().unwrap().is_empty());
+    assert!(store.project_live_work(&repo_a_str).unwrap().is_none());
+    hub.begin_shutdown();
 }

@@ -586,6 +586,8 @@ struct OneShotCliModelProvider {
     /// Set for an agy or mcode council seat: every call reviews a detached
     /// snapshot of this repository at its current HEAD, never the live checkout.
     seat_repo: Option<PathBuf>,
+    store: Option<Store>,
+    repo_cwd: Option<String>,
     #[cfg(test)]
     dsh_user_patch_override: Option<Option<PathBuf>>,
 }
@@ -627,9 +629,17 @@ impl OneShotCliModelProvider {
             isolated_home,
             workdir: workdir.to_path_buf(),
             seat_repo: None,
+            store: None,
+            repo_cwd: None,
             #[cfg(test)]
             dsh_user_patch_override: None,
         })
+    }
+
+    fn with_store(mut self, store: Store, repo_cwd: Option<String>) -> Self {
+        self.store = Some(store);
+        self.repo_cwd = repo_cwd;
+        self
     }
 
     #[cfg(test)]
@@ -698,6 +708,8 @@ impl OneShotCliModelProvider {
         let isolated_home = self.isolated_home.clone();
         let workdir = self.workdir.clone();
         let seat_repo = self.seat_repo.clone();
+        let store = self.store.clone();
+        let repo_cwd = self.repo_cwd.clone();
         #[cfg(test)]
         let dsh_user_patch_override = self.dsh_user_patch_override.clone();
         Box::pin(async move {
@@ -807,6 +819,8 @@ impl OneShotCliModelProvider {
                 events,
                 scratch,
                 overlay: patch_path.clone(),
+                store,
+                repo_cwd,
             };
             let prepare = move |scratch: &one_shot::Scratch| {
                 let resolved =
@@ -1057,6 +1071,16 @@ impl HostReviewerExecutor {
         model: &str,
         worktree: &FsPath,
     ) -> HubResult<Arc<dyn HubModelProvider>> {
+        self.resolve_provider_for_repo(vendor, model, worktree, None)
+    }
+
+    fn resolve_provider_for_repo(
+        &self,
+        vendor: Vendor,
+        model: &str,
+        worktree: &FsPath,
+        repo_cwd: Option<String>,
+    ) -> HubResult<Arc<dyn HubModelProvider>> {
         if let Some(id) = self.api_profile_for(vendor, model)? {
             let api = ApiHubProvider::from_registered(&self.store, &id)?;
             return Ok(Arc::new(api));
@@ -1068,7 +1092,8 @@ impl HostReviewerExecutor {
                 override_exec,
                 &self.state,
                 worktree,
-            )?;
+            )?
+            .with_store(self.store.clone(), repo_cwd);
             return Ok(Arc::new(cli));
         }
         Err(Error::Credential)
@@ -1165,13 +1190,35 @@ impl ReviewerExecutor for HostReviewerExecutor {
         Box::pin(async move {
             // Recheck each chunk, even if preparation succeeded earlier.
             // A store error must never become reviewer input.
-            let (_, mandate) = self
+            let gate = self
                 .store
                 .pr_gate(&req.gate_id)
-                .and_then(|gate| self.store.hub_ticket_mandate(&gate.ticket_id))
+                .map_err(|_| Error::ReviewMandateUnreadable)?;
+            let (_, mandate) = self
+                .store
+                .hub_ticket_mandate(&gate.ticket_id)
                 .map_err(|_| Error::ReviewMandateUnreadable)?;
             review_mandate_paths(&mandate)?;
-            let provider = self.resolve_provider(req.vendor, &req.model, &req.worktree_path)?;
+            let repo_cwd = self
+                .store
+                .read({
+                    let run_id = gate.run_id.clone();
+                    move |db| {
+                        Ok(db
+                            .query_row("SELECT repo_cwd FROM runs WHERE id=?1", [&run_id], |r| {
+                                r.get::<_, String>(0)
+                            })
+                            .ok())
+                    }
+                })
+                .ok()
+                .flatten();
+            let provider = self.resolve_provider_for_repo(
+                req.vendor,
+                &req.model,
+                &req.worktree_path,
+                repo_cwd,
+            )?;
             execute_review_chunk_with_mandate(provider.as_ref(), req, Some(&mandate.to_string()))
                 .await
         })
@@ -1862,6 +1909,9 @@ impl Hub {
                 std::env::var("POLYCLAVE_TAILSCALE_ORIGIN").ok(),
             ))),
         };
+        // Consume any persisted or in-memory stop-unknown handoffs from earlier
+        // Hub turns or one-shots whose processes can now be confirmed gone.
+        let _ = hub.sweep_stop_unknown_recovery().await;
         let app = Router::new()
             .route("/mcp", post(http::mcp))
             .with_state(hub.clone());
@@ -1881,6 +1931,18 @@ impl Hub {
     }
     pub fn is_closed(&self) -> bool {
         self.lifecycle.shutdown.stopped()
+    }
+    /// Sweep persisted and in-memory stop-unknown isolation handoffs, clearing
+    /// any process identities that can now be confirmed excluded.
+    pub async fn sweep_stop_unknown_recovery(&self) -> usize {
+        let runner = self.runner.clone();
+        spawn_blocking(move || {
+            let db_cleared = runner.sweep_stop_unknown().unwrap_or(0);
+            let mem_cleared = polyclave_hub::sweep_stop_unknown_recovery();
+            db_cleared.max(mem_cleared)
+        })
+        .await
+        .unwrap_or(0)
     }
     /// The `https://<host>` origin a phone must use to reach this daemon, when
     /// the operator configured one.
@@ -2238,31 +2300,46 @@ impl Hub {
                 "openai_compat" => {
                     Arc::new(ApiHubProvider::from_registered(&self.store, &profile_id)?)
                 }
-                "codex_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
-                    Vendor::Codex,
-                    &self.state,
-                    FsPath::new(repo_cwd),
-                )?),
-                "claude_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
-                    Vendor::Claude,
-                    &self.state,
-                    FsPath::new(repo_cwd),
-                )?),
-                "agy_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
-                    Vendor::Agy,
-                    &self.state,
-                    FsPath::new(repo_cwd),
-                )?),
-                "dsh_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
-                    Vendor::Dsh,
-                    &self.state,
-                    FsPath::new(repo_cwd),
-                )?),
-                "mcode_cli" => Arc::new(OneShotCliModelProvider::for_council_seat(
-                    Vendor::Mcode,
-                    &self.state,
-                    FsPath::new(repo_cwd),
-                )?),
+                "codex_cli" => Arc::new(
+                    OneShotCliModelProvider::for_council_seat(
+                        Vendor::Codex,
+                        &self.state,
+                        FsPath::new(repo_cwd),
+                    )?
+                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
+                ),
+                "claude_cli" => Arc::new(
+                    OneShotCliModelProvider::for_council_seat(
+                        Vendor::Claude,
+                        &self.state,
+                        FsPath::new(repo_cwd),
+                    )?
+                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
+                ),
+                "agy_cli" => Arc::new(
+                    OneShotCliModelProvider::for_council_seat(
+                        Vendor::Agy,
+                        &self.state,
+                        FsPath::new(repo_cwd),
+                    )?
+                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
+                ),
+                "dsh_cli" => Arc::new(
+                    OneShotCliModelProvider::for_council_seat(
+                        Vendor::Dsh,
+                        &self.state,
+                        FsPath::new(repo_cwd),
+                    )?
+                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
+                ),
+                "mcode_cli" => Arc::new(
+                    OneShotCliModelProvider::for_council_seat(
+                        Vendor::Mcode,
+                        &self.state,
+                        FsPath::new(repo_cwd),
+                    )?
+                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
+                ),
                 _ => continue,
             };
             out.push(CouncilParticipant {
@@ -2289,11 +2366,14 @@ impl Hub {
                 let provider = if let Some(p) = available.iter().find(|p| p.vendor == seat.vendor) {
                     p.provider.clone()
                 } else if reviewer_cli_name(seat.vendor).is_some() {
-                    Arc::new(OneShotCliModelProvider::for_council_seat(
-                        seat.vendor,
-                        &self.state,
-                        FsPath::new(repo),
-                    )?) as Arc<dyn HubModelProvider>
+                    Arc::new(
+                        OneShotCliModelProvider::for_council_seat(
+                            seat.vendor,
+                            &self.state,
+                            FsPath::new(repo),
+                        )?
+                        .with_store(self.store.clone(), Some(repo.to_owned())),
+                    ) as Arc<dyn HubModelProvider>
                 } else {
                     return Err(Error::Profile);
                 };
@@ -4363,8 +4443,9 @@ impl Hub {
     }
     async fn drain(&self, session: &str, stop: &Stop) -> bool {
         while !stop.stopped() {
-            let (store, id, host, boot) = (
+            let (store, runner, id, host, boot) = (
                 self.store.clone(),
+                self.runner.clone(),
                 session.to_owned(),
                 self.host.clone(),
                 self.boot.clone(),
@@ -4377,6 +4458,10 @@ impl Hub {
                     let _ = entered.send(());
                     let _ = release.blocking_recv();
                     return Err(polyclave_store::Error::Closed);
+                }
+                if store.session_has_possible_writer(&id).unwrap_or(false) {
+                    let _ = runner.sweep_stop_unknown();
+                    let _ = polyclave_hub::sweep_stop_unknown_recovery();
                 }
                 store.hub_claim(&id, &host, &boot)
             })
@@ -5432,6 +5517,8 @@ mod stage2_host_executors_tests {
             isolated_home: state.clone(),
             workdir: work.clone(),
             seat_repo: None,
+            store: None,
+            repo_cwd: None,
             dsh_user_patch_override: None,
         };
         let (tx, _) = broadcast::channel(16);

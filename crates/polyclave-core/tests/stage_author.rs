@@ -310,11 +310,15 @@ exec '{real}' "$@"
         let result = manager.commit_and_stage(&scope, 1, "unconfirmed stop", None);
         let (reaped, helper_pid) = reaper.join().unwrap();
         helpers.push(helper_pid);
-        assert!(result.is_err());
         if reaped {
+            assert!(
+                matches!(result, Err(Error::ConflictError)),
+                "expected ConflictError on unconfirmed Git staging stop, got {result:?}"
+            );
             quarantined_confirmed = true;
             break;
         }
+        assert!(result.is_err());
     }
     let _cleanup = KillOnDrop(helpers);
     assert!(

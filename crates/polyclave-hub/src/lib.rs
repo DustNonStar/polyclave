@@ -91,6 +91,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// to isolation recovery, and returning.
 pub const UNCONFIRMABLE_STOP_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Delay before escalating a Unix Hub stop with `kill_process_tree`, capped to
+/// stay within `UNCONFIRMABLE_STOP_WAIT_BOUND`.
+pub const SUPERVISOR_STOP_ESCALATION_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Scheduling grace added on top of `UNCONFIRMABLE_STOP_WAIT_BOUND` when
+/// `CancelOnDrop` waits for a cancelled one-shot worker thread to hand off.
+pub const CANCEL_DROP_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopUnknownSource {
     HubTurn,
@@ -141,24 +149,35 @@ pub fn pending_stop_unknown_records() -> Vec<StopUnknownRecord> {
 }
 
 /// Attempt to exclude any process identities handed to isolation recovery.
-/// Records whose process cannot yet be confirmed gone remain queued.
+/// Releases the queue mutex before calling `exclude_old_supervisor` so other
+/// threads are never blocked during OS probes. Records whose process cannot
+/// yet be confirmed gone remain queued; records without a process identity
+/// cannot be confirmed in-memory (they are tracked in SQLite until reboot)
+/// and are dropped from the in-memory queue so they do not leak forever.
 pub fn sweep_stop_unknown_recovery() -> usize {
-    let mut queue = match isolation_recovery_queue().lock() {
-        Ok(q) => q,
+    let pending = match isolation_recovery_queue().lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
         Err(_) => return 0,
     };
     let mut excluded = 0usize;
-    queue.retain(|record| {
+    let mut remaining = Vec::new();
+    for record in pending {
         let Some(identity) = &record.identity else {
-            return true;
+            continue;
         };
         match polyclave_os::exclude_old_supervisor(identity) {
             Ok(()) => {
                 excluded += 1;
-                false
             }
-            Err(_) => true,
+            Err(_) => {
+                remaining.push(record);
+            }
         }
-    });
+    }
+    if !remaining.is_empty() {
+        if let Ok(mut queue) = isolation_recovery_queue().lock() {
+            queue.extend(remaining);
+        }
+    }
     excluded
 }

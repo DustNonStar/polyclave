@@ -18,6 +18,45 @@ struct Stale {
 }
 
 impl TurnRunner {
+    /// Consume persisted Hub turn and one-shot stop-unknown handoffs from
+    /// SQLite, clearing records (and any linked settled Hub turn
+    /// `writer_check='possible'`) only after confirming the process is gone
+    /// (different boot epoch or `exclude_old_supervisor` succeeds). Never holds
+    /// a DB lock across OS exclusion checks.
+    pub fn sweep_stop_unknown(&self) -> Result<usize> {
+        let pending = self.runs.store.pending_stop_unknown()?;
+        let mut cleared = 0usize;
+        for row in pending {
+            let confirmed_gone = if !self.boot.is_empty()
+                && !row.boot_epoch.is_empty()
+                && row.boot_epoch != self.boot
+            {
+                true
+            } else if !self.boot.is_empty() && row.boot_epoch == self.boot {
+                match (&row.os_proc_id, &row.proc_started_at) {
+                    (Some(pid), Some(started)) if !started.is_empty() => pid
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|p| *p > 0 && *p <= i32::MAX as u32)
+                        .is_some_and(|pid| {
+                            exclude_old_supervisor(&ProcessIdentity {
+                                pid,
+                                started_at: started.clone(),
+                            })
+                            .is_ok()
+                        }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            if confirmed_gone && self.runs.store.clear_stop_unknown(row.id, true)? {
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    }
+
     pub fn recover(&self) -> Result<usize> {
         let stale = self.runs.store.read(|db| {
             let mut stmt = db.prepare(
@@ -276,6 +315,7 @@ impl TurnRunner {
         if let Err(err) = self.runs.retry_pending_result_sync() {
             eprintln!("verified result pullback deferred: {err}");
         }
+        self.sweep_stop_unknown()?;
         Ok(stale.len())
     }
 }
