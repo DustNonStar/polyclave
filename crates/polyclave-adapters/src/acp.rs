@@ -11,7 +11,8 @@
 //!   MCP server is configured;
 //! - permission requests follow `--permission-policy`: `worker` allows each tool
 //!   call once, `host_tools_only` allows once only for host MCP tool calls and
-//!   fails closed otherwise, and `deny_all` cancels every request;
+//!   rejects everything else once (or cancels when no usable `reject_once` option
+//!   is offered), and `deny_all` cancels every request;
 //! - the session's updates are printed as the line format `parse_agy` reads.
 //!
 //! The bridge runs as `polyclaved __agy-acp-bridge ...` (or in-process via
@@ -82,7 +83,8 @@ pub enum PermissionPolicy {
     #[default]
     Worker,
     /// Allow once only when the request's tool call belongs to the `host` MCP
-    /// server; fail closed and cancel everything else.
+    /// server; reject everything else once (`reject_once`), or cancel if no
+    /// usable `reject_once` option is offered.
     HostToolsOnly,
     /// Allow read-only tools, shell execution, network fetch, `host` MCP tools,
     /// and non-plugin user MCP tools whose server is in
@@ -509,7 +511,7 @@ fn is_agy_call_mcp_tool_for_host(tool_call: &serde_json::Map<String, Value>) -> 
 /// earlier title-token check still applies. For `kind: "execute"` the payload
 /// must also name the `host` server explicitly (a bare `mcp_host_` tool name is
 /// not enough) and must name that tool, so a built-in shell or edit tool with no
-/// MCP identity stays cancelled.
+/// MCP identity stays refused.
 pub fn is_host_mcp_tool_call(params: &Value) -> bool {
     let Some(tool_call) = params.get("toolCall").and_then(Value::as_object) else {
         return false;
@@ -677,6 +679,14 @@ fn reject_once_or_cancel(params: &Value) -> Value {
     // Never "reject always": that would persist in the isolated home, which
     // every later Run shares.
     select_option_by_kind_or_cancel(params, "reject_once")
+}
+
+fn reject_once_or_cancel_for_host_tools_only(params: &Value) -> Value {
+    let answer = reject_once_or_cancel(params);
+    match answer["outcome"]["optionId"].as_str() {
+        Some(id) if !id.trim().is_empty() => answer,
+        _ => json!({"outcome": {"outcome": "cancelled"}}),
+    }
 }
 
 fn is_denied_permission_answer(params: &Value, answer: &Value) -> bool {
@@ -1241,7 +1251,7 @@ pub fn permission_answer_for_worktree(
             if is_host_mcp_tool_call(params) {
                 allow_once_or_cancel(params)
             } else {
-                json!({"outcome": {"outcome": "cancelled"}})
+                reject_once_or_cancel_for_host_tools_only(params)
             }
         }
         PermissionPolicy::Reviewer => {

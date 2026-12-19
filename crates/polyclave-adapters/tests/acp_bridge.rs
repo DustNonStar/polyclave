@@ -695,6 +695,7 @@ fn permission_policies_enforce_host_tools_only_and_deny_all() {
     }
 
     let allowed = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
+    let rejected = json!({"outcome": {"outcome": "selected", "optionId": "deny"}});
     let cancelled = json!({"outcome": {"outcome": "cancelled"}});
 
     for payload in valid_host_cases {
@@ -715,7 +716,7 @@ fn permission_policies_enforce_host_tools_only_and_deny_all() {
     for payload in denied_cases {
         assert_eq!(
             permission_answer_with_policy(payload, PermissionPolicy::HostToolsOnly),
-            cancelled
+            rejected
         );
         assert_eq!(
             permission_answer_with_policy(payload, PermissionPolicy::DenyAll),
@@ -792,7 +793,7 @@ fn agy_1526_execute_kind_host_mcp_call_is_allowed_and_impostors_are_cancelled() 
     conflicting_servers["toolCall"]["serverName"] = json!("other");
 
     // A host server with a title that names no tool, or a title that disagrees
-    // with the tool name field, is ambiguous and stays cancelled.
+    // with the tool name field, is ambiguous and refused with reject_once.
     let mut unnamed_title = agy_1526_host_mcp_permission_payload();
     unnamed_title["toolCall"]["title"] = json!("MCP Tool");
     let mut conflicting_tool_names = agy_1526_host_mcp_permission_payload();
@@ -825,6 +826,11 @@ fn agy_1526_execute_kind_host_mcp_call_is_allowed_and_impostors_are_cancelled() 
         assert!(!is_host_mcp_tool_call(payload), "{payload}");
         assert_eq!(
             permission_answer_with_policy(payload, PermissionPolicy::HostToolsOnly),
+            json!({"outcome": {"outcome": "selected", "optionId": "reject-1"}}),
+            "{payload}"
+        );
+        assert_eq!(
+            permission_answer_with_policy(payload, PermissionPolicy::DenyAll),
             json!({"outcome": {"outcome": "cancelled"}}),
             "{payload}"
         );
@@ -971,7 +977,7 @@ for line in sys.stdin:
             (home, records, [r101, r102, r103, r104])
         };
 
-    // HostToolsOnly: allows verified host MCP tool, cancels agy edit, ambiguous, and title-only requests.
+    // HostToolsOnly: allows verified host MCP tool, rejects agy edit, ambiguous, and title-only requests once.
     let (home, records, [r101, r102, r103, r104]) = run_case(
         "host_tools_only",
         Some("http://127.0.0.1:4310/mcp".into()),
@@ -990,9 +996,9 @@ for line in sys.stdin:
         Some(home.to_string_lossy().as_ref())
     );
     assert_eq!(r101, json!({"outcome": "selected", "optionId": "allow"}));
-    assert_eq!(r102, json!({"outcome": "cancelled"}));
-    assert_eq!(r103, json!({"outcome": "cancelled"}));
-    assert_eq!(r104, json!({"outcome": "cancelled"}));
+    assert_eq!(r102, json!({"outcome": "selected", "optionId": "deny"}));
+    assert_eq!(r103, json!({"outcome": "selected", "optionId": "deny"}));
+    assert_eq!(r104, json!({"outcome": "selected", "optionId": "deny"}));
 
     // DenyAll without MCP URL: sends mcpServers: [] and cancels every tool.
     let (_, records, [r101, r102, r103, r104]) =
@@ -2135,7 +2141,7 @@ fn agy_1526_captured_host_call_mcp_tool_is_allowed_and_impostors_are_cancelled()
     let answer = permission_answer_with_policy(&host, PermissionPolicy::HostToolsOnly);
     assert_eq!(answer["outcome"]["optionId"], "allow");
 
-    // Another MCP server through the same tool is cancelled.
+    // Another MCP server through the same tool is refused.
     assert!(!is_host_mcp_tool_call(&agy_1526_captured_call_mcp_tool(
         "other",
         "list_branches"
@@ -2144,7 +2150,7 @@ fn agy_1526_captured_host_call_mcp_tool_is_allowed_and_impostors_are_cancelled()
         "HOST ",
         "list_branches"
     )));
-    // A malformed or empty tool name is cancelled.
+    // A malformed or empty tool name is refused.
     assert!(!is_host_mcp_tool_call(&agy_1526_captured_call_mcp_tool(
         "host", ""
     )));
@@ -2152,18 +2158,18 @@ fn agy_1526_captured_host_call_mcp_tool_is_allowed_and_impostors_are_cancelled()
         "host", "a b"
     )));
 
-    // args naming a different server or tool than rawInput is cancelled.
+    // args naming a different server or tool than rawInput is refused.
     let mut split = host.clone();
     split["toolCall"]["args"]["ServerName"] = json!("other");
     assert!(!is_host_mcp_tool_call(&split));
     let mut split = host.clone();
     split["toolCall"]["args"]["ToolName"] = json!("dispatch_run");
     assert!(!is_host_mcp_tool_call(&split));
-    // A title naming another tool is cancelled.
+    // A title naming another tool is refused.
     let mut retitled = host.clone();
     retitled["toolCall"]["title"] = json!("MCP Tool dispatch_run");
     assert!(!is_host_mcp_tool_call(&retitled));
-    // No rawInput, or a kind other than execute, is cancelled.
+    // No rawInput, or a kind other than execute, is refused.
     let mut bare = host.clone();
     bare["toolCall"].as_object_mut().unwrap().remove("rawInput");
     assert!(!is_host_mcp_tool_call(&bare));
@@ -2994,7 +3000,7 @@ fn mcode_acp_bridge_sets_default_permission_mode_so_deny_all_and_host_tools_only
     let non_host_reply = host_records.iter().find(|r| r["id"] == 911).unwrap();
     assert_eq!(
         non_host_reply["result"],
-        json!({"outcome": {"outcome": "cancelled"}})
+        json!({"outcome": {"outcome": "selected", "optionId": "deny-other"}})
     );
 }
 
@@ -3780,7 +3786,7 @@ fn reviewer_permission_policy_refuses_non_host_mcp_and_plugin_tools_and_allows_h
         );
         assert_eq!(
             permission_answer_with_policy(&req, PermissionPolicy::HostToolsOnly),
-            cancelled,
+            rejected,
             "{label}: HostToolsOnly must still deny non-host hindsight server"
         );
     }
@@ -4341,5 +4347,150 @@ fn mcode_reviewer_narrowing_switches_do_not_affect_worker_launch_or_data_dir() {
     assert_eq!(
         std::fs::read_to_string(worker_dir.join("auth/token.json")).unwrap(),
         "{\"worker\":true}"
+    );
+}
+
+#[test]
+fn host_tools_only_rejects_once_by_actual_id_and_cancels_when_unusable() {
+    let cancelled = json!({"outcome": {"outcome": "cancelled"}});
+
+    let non_host_with_options = |options: serde_json::Value| {
+        json!({
+            "options": options,
+            "toolCall": {
+                "toolCallId": "tc-non-host",
+                "kind": "execute",
+                "title": "Run shell command"
+            }
+        })
+    };
+    let host_with_options = |options: serde_json::Value| {
+        json!({
+            "options": options,
+            "toolCall": {
+                "toolCallId": "tc-host",
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool read_repo_file",
+                "rawInput": {"ServerName": "host", "ToolName": "read_repo_file"},
+                "args": {"ServerName": "host", "ToolName": "read_repo_file"}
+            }
+        })
+    };
+
+    // Reordered choices with non-default IDs: never pick allow/persistent options for refusal,
+    // and keep verified host allow_once selected by its actual ID.
+    let reordered = json!([
+        {"kind": "allow_always", "optionId": "always-allow-1"},
+        {"kind": "allow_once", "optionId": "once-allow-7"},
+        {"kind": "reject_always", "optionId": "always-reject-2"},
+        {"kind": "reject_once", "optionId": "custom-reject-42"}
+    ]);
+    assert_eq!(
+        permission_answer_with_policy(
+            &non_host_with_options(reordered.clone()),
+            PermissionPolicy::HostToolsOnly
+        ),
+        json!({"outcome": {"outcome": "selected", "optionId": "custom-reject-42"}})
+    );
+    assert_eq!(
+        permission_answer_with_policy(
+            &host_with_options(reordered.clone()),
+            PermissionPolicy::HostToolsOnly
+        ),
+        json!({"outcome": {"outcome": "selected", "optionId": "once-allow-7"}})
+    );
+    assert_eq!(
+        permission_answer_with_policy(&non_host_with_options(reordered), PermissionPolicy::DenyAll),
+        cancelled
+    );
+
+    // Reject-once placed before allow-once also selects the exact actual ID for each side.
+    let reject_first = json!([
+        {"kind": "reject_once", "optionId": "deny-id-99"},
+        {"kind": "allow_once", "optionId": "allow-id-88"}
+    ]);
+    assert_eq!(
+        permission_answer_with_policy(
+            &non_host_with_options(reject_first.clone()),
+            PermissionPolicy::HostToolsOnly
+        ),
+        json!({"outcome": {"outcome": "selected", "optionId": "deny-id-99"}})
+    );
+    assert_eq!(
+        permission_answer_with_policy(
+            &host_with_options(reject_first),
+            PermissionPolicy::HostToolsOnly
+        ),
+        json!({"outcome": {"outcome": "selected", "optionId": "allow-id-88"}})
+    );
+
+    // Absent, persistent-only, allow-only, or malformed/blank reject_once IDs cancel.
+    for (label, opts) in [
+        ("empty", json!([])),
+        ("non-array", json!({"kind": "reject_once", "optionId": "d"})),
+        (
+            "reject_always-alone",
+            json!([{"kind": "reject_always", "optionId": "always-deny"}]),
+        ),
+        (
+            "allow_once-alone",
+            json!([{"kind": "allow_once", "optionId": "allow-only"}]),
+        ),
+        (
+            "allow_and_persistent_only",
+            json!([
+                {"kind": "allow_always", "optionId": "always-allow"},
+                {"kind": "allow_once", "optionId": "allow-once"},
+                {"kind": "reject_always", "optionId": "always-deny"}
+            ]),
+        ),
+        ("missing-option-id", json!([{"kind": "reject_once"}])),
+        (
+            "null-option-id",
+            json!([{"kind": "reject_once", "optionId": null}]),
+        ),
+        (
+            "non-string-option-id",
+            json!([{"kind": "reject_once", "optionId": 123}]),
+        ),
+        (
+            "empty-option-id",
+            json!([{"kind": "reject_once", "optionId": ""}]),
+        ),
+        (
+            "whitespace-option-id",
+            json!([{"kind": "reject_once", "optionId": " \t\n "}]),
+        ),
+        (
+            "blank-first-reject-once",
+            json!([
+                {"kind": "reject_once", "optionId": "   "},
+                {"kind": "reject_once", "optionId": "deny-later"}
+            ]),
+        ),
+        ("missing-kind", json!([{"optionId": "mystery-deny"}])),
+    ] {
+        assert_eq!(
+            permission_answer_with_policy(
+                &non_host_with_options(opts),
+                PermissionPolicy::HostToolsOnly
+            ),
+            cancelled,
+            "{label}: unusable reject_once must cancel"
+        );
+    }
+
+    // Missing `options` field cancels.
+    let no_options = json!({
+        "toolCall": {
+            "toolCallId": "tc-no-opts",
+            "kind": "execute",
+            "title": "Run shell command"
+        }
+    });
+    assert_eq!(
+        permission_answer_with_policy(&no_options, PermissionPolicy::HostToolsOnly),
+        cancelled
     );
 }

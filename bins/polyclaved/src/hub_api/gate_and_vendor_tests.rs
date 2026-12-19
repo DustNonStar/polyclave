@@ -3765,7 +3765,10 @@ fn mcode_hub_turn_through_supervisor_enforces_mcp_permissions_resume_and_cancel_
         .iter()
         .find(|r| r["id"] == 911 && r.get("result").is_some())
         .expect("other tool permission response");
-    assert_eq!(perm_other_resp["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(
+        perm_other_resp["result"]["outcome"],
+        json!({"outcome": "selected", "optionId": "deny-other"})
+    );
 
     // Turn 2: resumes native thread via session/load.
     std::fs::write(&log, "").unwrap();

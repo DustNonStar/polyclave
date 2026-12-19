@@ -338,8 +338,8 @@ for line in sys.stdin:
         )
     elif msg.get("id") == 911:
         outcome = msg.get("result", {}).get("outcome", {})
-        if outcome.get("outcome") != "cancelled":
-            sys.stderr.write(f"expected cancelled for non-host tool, got: {msg}\n")
+        if outcome.get("outcome") != "selected" or outcome.get("optionId") != "deny-other":
+            sys.stderr.write(f"expected deny-other for non-host tool, got: {msg}\n")
             sys.exit(1)
         reply = "mcode hub resumed" if resumed else "mcode hub reply"
         send(
