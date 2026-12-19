@@ -38,7 +38,16 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             proc_started_at TEXT,
             reason          TEXT NOT NULL,
             created_at      TEXT NOT NULL,
-            cleared_at      TEXT);",
+            cleared_at      TEXT);
+         CREATE TABLE IF NOT EXISTS hub_api_turn_events(
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            turn_id      INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+            kind         TEXT NOT NULL CHECK(kind IN ('request_send','tool_call')),
+            tool_call_id TEXT,
+            tool_name    TEXT,
+            created_at   TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_hub_api_turn_events_turn
+            ON hub_api_turn_events(turn_id);",
     )?;
     let has_verified_by: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ticket_lead_merges') WHERE name='verified_by')",
@@ -651,6 +660,71 @@ impl Store {
         })
     }
 
+    /// Durably record before the first HTTP request of an API Hub turn leaves
+    /// the host so replay decisions never rely on the error variant alone.
+    pub fn hub_record_api_request_send(&self, turn: i64) -> Result<()> {
+        self.write(move |db| {
+            let valid: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND mode IN ('hub','manager') AND status='running' AND phase='authorized')",
+                [turn],
+                |r| r.get(0),
+            )?;
+            if !valid {
+                return Err(Error::ConflictError);
+            }
+            let already: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_api_turn_events WHERE turn_id=?1 AND kind='request_send')",
+                [turn],
+                |r| r.get(0),
+            )?;
+            if !already {
+                db.execute(
+                    "INSERT INTO hub_api_turn_events(turn_id,kind,created_at) VALUES(?1,'request_send',?2)",
+                    params![turn, now(db)?],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Durably record each tool call of an API Hub turn before it runs so a
+    /// later round failure never requeues the turn or repeats the tool call.
+    pub fn hub_record_api_tool_call(
+        &self,
+        turn: i64,
+        tool_call_id: &str,
+        tool_name: &str,
+    ) -> Result<()> {
+        let tool_call_id = tool_call_id.to_owned();
+        let tool_name = tool_name.to_owned();
+        self.write(move |db| {
+            let valid: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND mode IN ('hub','manager') AND status='running' AND phase='authorized')",
+                [turn],
+                |r| r.get(0),
+            )?;
+            if !valid {
+                return Err(Error::ConflictError);
+            }
+            db.execute(
+                "INSERT INTO hub_api_turn_events(turn_id,kind,tool_call_id,tool_name,created_at) VALUES(?1,'tool_call',?2,?3,?4)",
+                params![turn, tool_call_id, tool_name, now(db)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// True once an API Hub turn has durably recorded a provider send or tool call.
+    pub fn hub_turn_has_api_effect(&self, turn: i64) -> Result<bool> {
+        self.read(move |db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hub_api_turn_events WHERE turn_id=?1)",
+                [turn],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// The transport can clean up its temporary release evidence on failure
     /// only after we have durably recorded that these inputs may have escaped.
     /// The daemon will settle the turn (or recover it on the next startup).
@@ -952,32 +1026,36 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
     if inserted == 0 {
         return Ok(());
     }
+    // Check the turn's durable effects before deciding whether inputs may replay.
+    // A recovered API turn does not use a supervisor, so absence of a release
+    // file cannot prove it was never sent. Durable send/tool records, native
+    // receipts, and unsettled holds always prevent requeue (live or recovered).
+    let uncertain_start: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_api_turn_events WHERE turn_id=t.id)
+             OR EXISTS(SELECT 1 FROM messages m JOIN hub_thread_ack a ON a.message_id=m.id WHERE m.turn_id=t.id)
+             OR EXISTS(SELECT 1 FROM messages m JOIN hub_input_holds h ON h.message_id=m.id WHERE m.turn_id=t.id)
+             OR (?2 AND ?3='never_started' AND t.phase='authorized' AND t.os_proc_id IS NULL)
+         FROM turns t WHERE t.id=?1",
+        params![turn, recovered, reason],
+        |r| r.get(0),
+    )?;
+    let effective_reason = if reason == "never_started" && uncertain_start {
+        "host_lost"
+    } else {
+        reason
+    };
     if !recovered {
-        let status = match reason {
+        let status = match effective_reason {
             "exit" => "failed",
             "cancel" => "cancelled",
             _ => "interrupted",
         };
         db.execute("UPDATE turns SET status=?2,end_reason=?3,mcp_revoked=1,writer_check='excluded',ended_at=?4 WHERE id=?1",
-            params![turn,status,reason,now(db)?])?;
-    }
-    // A recovered API turn does not use a supervisor. Absence of a release
-    // file cannot prove it was never sent. A durable receipt also takes
-    // precedence over a missing marker.
-    let uncertain_start = recovered
-        && reason == "never_started"
-        && db.query_row(
-            "SELECT (t.phase='authorized' AND t.os_proc_id IS NULL) OR EXISTS(
-                SELECT 1 FROM messages m JOIN hub_thread_ack a ON a.message_id=m.id WHERE m.turn_id=t.id)
-             OR EXISTS(SELECT 1 FROM messages m JOIN hub_input_holds h ON h.message_id=m.id WHERE m.turn_id=t.id)
-             FROM turns t WHERE t.id=?1",
-            [turn],
-            |r| r.get::<_, bool>(0),
-        )?;
-    if uncertain_start {
+            params![turn,status,effective_reason,now(db)?])?;
+    } else if effective_reason != reason {
         db.execute(
-            "UPDATE turns SET end_reason='host_lost' WHERE id=?1",
-            [turn],
+            "UPDATE turns SET end_reason=?2 WHERE id=?1",
+            params![turn, effective_reason],
         )?;
     }
     let mut q = db.prepare(
@@ -993,7 +1071,7 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
     let ids = q
         .query_map([turn], |r| r.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !uncertain_start && matches!(reason, "never_started" | "dispatch_closed") {
+    if !uncertain_start && matches!(effective_reason, "never_started" | "dispatch_closed") {
         for id in ids {
             db.execute(
                 "UPDATE messages SET queued=1,turn_id=NULL WHERE id=?1",

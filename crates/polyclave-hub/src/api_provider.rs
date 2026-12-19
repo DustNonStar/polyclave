@@ -54,6 +54,7 @@ pub struct ApiHubProvider {
     binding: CredentialBinding,
     models: HashSet<String>,
     credentials: Arc<dyn Credentials>,
+    before_send: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 }
 impl ApiHubProvider {
     pub fn from_registered(store: &Store, id: &str) -> Result<Self> {
@@ -79,6 +80,12 @@ impl ApiHubProvider {
     }
     pub fn credential_binding(&self) -> &CredentialBinding {
         &self.binding
+    }
+    /// Run a durable recorder right before the HTTP request leaves the host
+    /// (after model validation and credential lookup succeed).
+    pub fn with_before_send(mut self, hook: Arc<dyn Fn() -> Result<()> + Send + Sync>) -> Self {
+        self.before_send = Some(hook);
+        self
     }
 
     fn new(
@@ -132,6 +139,7 @@ impl ApiHubProvider {
             binding,
             models: models.into_iter().collect(),
             credentials,
+            before_send: None,
         })
     }
 
@@ -166,6 +174,11 @@ impl ApiHubProvider {
         });
         if !req.tools.is_empty() {
             body["tools"] = json!(req.tools);
+        }
+        if let Some(before_send) = self.before_send.clone() {
+            tokio::task::spawn_blocking(move || before_send())
+                .await
+                .map_err(|_| Error::Store)??;
         }
         let response = self
             .client
@@ -1205,5 +1218,136 @@ mod tests {
             other => panic!("expected Http 429, got {other:?}"),
         }
         err_task.abort();
+    }
+
+    #[tokio::test]
+    async fn before_send_runs_only_after_profile_and_credential_checks_and_blocks_send_on_error() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct SwitchCredential(Arc<AtomicBool>);
+        impl Credentials for SwitchCredential {
+            fn read(&self, _: &CredentialBinding) -> Result<Zeroizing<String>> {
+                if self.0.load(Ordering::Acquire) {
+                    Ok(Zeroizing::new("fixture-bearer-value".into()))
+                } else {
+                    Err(Error::Credential)
+                }
+            }
+        }
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let http_hits = Arc::new(AtomicUsize::new(0));
+        let server_mode = Arc::new(AtomicUsize::new(0));
+        let (url, server) = fake_server(Router::new().route(
+            "/v1/chat/completions",
+            post({
+                let order = order.clone();
+                let http_hits = http_hits.clone();
+                let server_mode = server_mode.clone();
+                move || {
+                    let order = order.clone();
+                    let http_hits = http_hits.clone();
+                    let server_mode = server_mode.clone();
+                    async move {
+                        order.lock().unwrap().push("http");
+                        http_hits.fetch_add(1, Ordering::AcqRel);
+                        if server_mode.load(Ordering::Acquire) == 0 {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                String::new(),
+                            )
+                        } else {
+                            let truncated = frame(json!({"content":"partial"}), json!("length"))
+                                + "data: [DONE]\n\n";
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                truncated,
+                            )
+                        }
+                    }
+                }
+            }),
+        ))
+        .await;
+
+        let cred_ok = Arc::new(AtomicBool::new(false));
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let fail_hook = Arc::new(AtomicBool::new(false));
+        let provider = ApiHubProvider::new(
+            "fake",
+            &url,
+            "test",
+            vec!["model".into()],
+            Arc::new(SwitchCredential(cred_ok.clone())),
+            true,
+        )
+        .unwrap()
+        .with_before_send(Arc::new({
+            let order = order.clone();
+            let hook_calls = hook_calls.clone();
+            let fail_hook = fail_hook.clone();
+            move || {
+                order.lock().unwrap().push("hook");
+                hook_calls.fetch_add(1, Ordering::AcqRel);
+                if fail_hook.load(Ordering::Acquire) {
+                    Err(Error::Store)
+                } else {
+                    Ok(())
+                }
+            }
+        }));
+        let (tx, _) = broadcast::channel(8);
+
+        // Profile check fails before hook or HTTP request.
+        assert!(matches!(
+            provider
+                .complete(request("missing-model"), tx.clone())
+                .await,
+            Err(Error::Profile)
+        ));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 0);
+        assert_eq!(http_hits.load(Ordering::Acquire), 0);
+
+        // Credential check fails before hook or HTTP request.
+        assert!(matches!(
+            provider.complete(request("model"), tx.clone()).await,
+            Err(Error::Credential)
+        ));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 0);
+        assert_eq!(http_hits.load(Ordering::Acquire), 0);
+
+        // Hook failure prevents the HTTP request from leaving the host.
+        cred_ok.store(true, Ordering::Release);
+        fail_hook.store(true, Ordering::Release);
+        assert!(matches!(
+            provider.complete(request("model"), tx.clone()).await,
+            Err(Error::Store)
+        ));
+        assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+        assert_eq!(http_hits.load(Ordering::Acquire), 0);
+
+        // Real HTTP error runs hook strictly before the request reaches the server.
+        fail_hook.store(false, Ordering::Release);
+        order.lock().unwrap().clear();
+        assert!(matches!(
+            provider.complete(request("model"), tx.clone()).await,
+            Err(Error::Http { status: 500, .. })
+        ));
+        assert_eq!(*order.lock().unwrap(), vec!["hook", "http"]);
+        assert_eq!(http_hits.load(Ordering::Acquire), 1);
+
+        // Post-send Error::Refused (finish_reason: length) also ran the hook first.
+        server_mode.store(1, Ordering::Release);
+        order.lock().unwrap().clear();
+        assert!(matches!(
+            provider.complete(request("model"), tx).await,
+            Err(Error::Refused(_))
+        ));
+        assert_eq!(*order.lock().unwrap(), vec!["hook", "http"]);
+        assert_eq!(http_hits.load(Ordering::Acquire), 2);
+
+        server.abort();
     }
 }

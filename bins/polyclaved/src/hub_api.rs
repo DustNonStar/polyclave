@@ -4811,22 +4811,15 @@ impl Hub {
             let success = result.is_ok();
             let mut pause = false;
             if let Err(error) = result {
-                let reason = match error {
-                    Error::NotStarted
-                    | Error::Profile
-                    | Error::Credential
-                    | Error::CancelledBeforeStart => "never_started",
-                    Error::Cancelled => "cancel",
-                    _ => "exit",
-                };
-                pause = reason != "exit";
                 let store = self.store.clone();
                 let tmp = self.state.join("tmp");
-                match spawn_blocking(move || finish_error(&store, &tmp, turn, input, reason, error))
-                    .await
+                match spawn_blocking(move || {
+                    finish_error_classified(&store, &tmp, turn, input, None, error)
+                })
+                .await
                 {
-                    Ok(Ok(stop_unknown)) => {
-                        if stop_unknown {
+                    Ok(Ok((stop_unknown, effective_reason))) => {
+                        if stop_unknown || effective_reason != "exit" {
                             pause = true;
                         }
                     }
@@ -4923,7 +4916,7 @@ impl Hub {
         }
 
         enum ProcessProvider {
-            Api(ApiHubProvider),
+            Api(Box<ApiHubProvider>),
             #[cfg(test)]
             Test(Arc<dyn HubModelProvider>),
         }
@@ -4937,7 +4930,7 @@ impl Hub {
             }
             fn as_dyn(&self) -> &dyn HubModelProvider {
                 match self {
-                    Self::Api(api) => api,
+                    Self::Api(api) => api.as_ref(),
                     #[cfg(test)]
                     Self::Test(provider) => provider.as_ref(),
                 }
@@ -4947,13 +4940,26 @@ impl Hub {
         let test_provider = self.lifecycle.api_provider.lock().unwrap().clone();
         let store = self.store.clone();
         let (claim, provider, messages) = blocking(move || {
+            let api_turn_id = claim.id;
+            let api_store = store.clone();
+            let before_send = Arc::new(move || {
+                api_store
+                    .hub_record_api_request_send(api_turn_id)
+                    .map_err(|_| Error::Store)
+            });
             #[cfg(test)]
             let provider = match test_provider {
                 Some(provider) => ProcessProvider::Test(provider),
-                None => ProcessProvider::Api(ApiHubProvider::from_registered(&store, &claim.profile)?),
+                None => ProcessProvider::Api(Box::new(
+                    ApiHubProvider::from_registered(&store, &claim.profile)?
+                        .with_before_send(before_send),
+                )),
             };
             #[cfg(not(test))]
-            let provider = ProcessProvider::Api(ApiHubProvider::from_registered(&store, &claim.profile)?);
+            let provider = ProcessProvider::Api(Box::new(
+                ApiHubProvider::from_registered(&store, &claim.profile)?
+                    .with_before_send(before_send),
+            ));
             let turn_inputs = if claim.inputs.is_empty() {
                 std::slice::from_ref(&claim.input)
             } else {
@@ -5054,6 +5060,18 @@ impl Hub {
             for tool in reply.calls {
                 stop.check()?;
                 let name = tool.function.name;
+                {
+                    let store = self.store.clone();
+                    let turn_id = claim.id;
+                    let call_id = tool.id.clone();
+                    let call_name = name.clone();
+                    blocking(move || {
+                        store
+                            .hub_record_api_tool_call(turn_id, &call_id, &call_name)
+                            .map_err(|_| Error::Store)
+                    })
+                    .await?;
+                }
                 let result = match serde_json::from_str::<Value>(&tool.function.arguments) {
                     Ok(args) if args.is_object() => self
                         .execute_tool(
@@ -5100,6 +5118,36 @@ async fn forward_events(
     }
 }
 
+fn classify_hub_turn_end_reason(
+    error: &Error,
+    phase: &str,
+    has_api_effect: bool,
+    has_receipt_or_hold: bool,
+    stop_unknown: bool,
+) -> &'static str {
+    if stop_unknown {
+        return "host_lost";
+    }
+    if matches!(error, Error::Cancelled) {
+        return "cancel";
+    }
+    // Any durable send, tool call, native receipt, or unsettled input hold
+    // means the turn may already have had side effects: never requeue.
+    if has_api_effect || has_receipt_or_hold {
+        return "exit";
+    }
+    match error {
+        Error::NotStarted | Error::Profile | Error::Credential | Error::CancelledBeforeStart => {
+            "never_started"
+        }
+        // A refusal before the turn was authorized or sent anything (such as
+        // DSH/mcode pre-launch refusals) never started and keeps its retry.
+        Error::Refused(_) if phase == "prepared" => "never_started",
+        _ => "exit",
+    }
+}
+
+#[cfg(test)]
 fn finish_error(
     store: &Store,
     tmp: &FsPath,
@@ -5108,22 +5156,57 @@ fn finish_error(
     reason: &str,
     error: Error,
 ) -> polyclave_store::Result<bool> {
+    finish_error_classified(store, tmp, original_turn, input, Some(reason), error)
+        .map(|(stop_unknown, _)| stop_unknown)
+}
+
+fn finish_error_classified(
+    store: &Store,
+    tmp: &FsPath,
+    original_turn: i64,
+    input: i64,
+    explicit_reason: Option<&str>,
+    error: Error,
+) -> polyclave_store::Result<(bool, &'static str)> {
     // A missing native thread may have caused the ledger to replace the claim.
-    let (turn, stop_unknown) = store.write(move |db| {
+    let explicit_reason = explicit_reason.map(str::to_owned);
+    let (turn, stop_unknown, effective_reason) = store.write(move |db| {
         let turn = db.query_row(
             "SELECT coalesce(turn_id,?2) FROM messages WHERE id=?1",
             params![input, original_turn],
             |r| r.get::<_, i64>(0),
         )?;
-        let stop_unknown = db
+        let (phase, stop_unknown): (String, bool) = db
             .query_row(
-                "SELECT writer_check='possible' FROM turns WHERE id=?1",
+                "SELECT phase, COALESCE(writer_check='possible', 0) FROM turns WHERE id=?1",
                 [turn],
-                |r| r.get::<_, Option<bool>>(0),
-            )
-            .ok()
-            .flatten()
-            .unwrap_or(false);
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+        let has_api_effect: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_api_turn_events WHERE turn_id=?1)",
+            [turn],
+            |r| r.get(0),
+        )?;
+        let has_receipt_or_hold: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages m JOIN hub_thread_ack a ON a.message_id=m.id WHERE m.turn_id=?1)
+                 OR EXISTS(SELECT 1 FROM messages m JOIN hub_input_holds h ON h.message_id=m.id WHERE m.turn_id=?1)",
+            [turn],
+            |r| r.get(0),
+        )?;
+        let classified = classify_hub_turn_end_reason(
+            &error,
+            &phase,
+            has_api_effect,
+            has_receipt_or_hold,
+            stop_unknown,
+        );
+        let effective_reason = match explicit_reason.as_deref() {
+            Some("never_started") if classified != "never_started" => classified,
+            Some("cancel") if !stop_unknown => "cancel",
+            Some("host_lost") => "host_lost",
+            Some("exit") if !stop_unknown => "exit",
+            _ => classified,
+        };
         let text = if stop_unknown {
             "Hub turn failed: stop could not be confirmed; process handed to isolation recovery."
                 .to_owned()
@@ -5138,9 +5221,8 @@ fn finish_error(
             let id = db.last_insert_rowid();
             Store::append_change(db,ChangeTopic::Message,&id.to_string(),&json!({"id":id,"turn_id":turn,"source":"host","text":text,"queued":false}))?;
         }
-        Ok((turn, stop_unknown))
+        Ok((turn, stop_unknown, effective_reason))
     })?;
-    let effective_reason = if stop_unknown { "host_lost" } else { reason };
     store.hub_end_without_reply(turn, effective_reason)?;
     if stop_unknown {
         // Preserve the stop-unknown isolation record for startup recovery and
@@ -5157,7 +5239,7 @@ fn finish_error(
     }
     let _ = std::fs::remove_file(tmp.join(format!("dsh-patch-turn-{turn}.yml")));
     let _ = std::fs::remove_file(tmp.join(format!("mcp-turn-{turn}.json")));
-    Ok(stop_unknown)
+    Ok((stop_unknown, effective_reason))
 }
 fn record_usage(store: &Store, turn: i64, usage: Value) -> HubResult<()> {
     store.write(move |db| {

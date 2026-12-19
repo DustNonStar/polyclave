@@ -9713,3 +9713,456 @@ async fn ticket_tool_pause_records_reason_and_preserves_budget_on_title_edit() {
     assert_eq!(repaused["blocked_reason"], "pause");
     hub.close().await;
 }
+
+#[tokio::test]
+async fn api_turn_round2_credential_failure_does_not_requeue_or_repeat_tool() {
+    struct ToolThenCredentialFail {
+        round: AtomicUsize,
+        counter_path: std::path::PathBuf,
+    }
+    impl HubModelProvider for ToolThenCredentialFail {
+        fn complete(
+            &self,
+            request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                let n = self.round.fetch_add(1, Ordering::AcqRel);
+                match n {
+                    0 => Ok(HubReply {
+                        calls: vec![polyclave_hub::provider::ToolCall {
+                            id: "call_mem_1".into(),
+                            kind: "function".into(),
+                            function: polyclave_hub::provider::FunctionCall {
+                                name: "memory_propose".into(),
+                                arguments: json!({
+                                    "kind": "progress",
+                                    "title": "Run once",
+                                    "content": "Side effect from round 1",
+                                    "tags": ["replay-check"]
+                                })
+                                .to_string(),
+                            },
+                        }],
+                        ..Default::default()
+                    }),
+                    1 => {
+                        assert!(
+                            request.messages.iter().any(|m| m.role == Role::Tool),
+                            "round 2 must receive tool result before failing"
+                        );
+                        use std::io::Write;
+                        let mut file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&self.counter_path)
+                            .unwrap();
+                        writeln!(file, "1").unwrap();
+                        Err(Error::Credential)
+                    }
+                    _ => Ok(HubReply {
+                        text: "continued".into(),
+                        ..Default::default()
+                    }),
+                }
+            })
+        }
+    }
+
+    let (dir, hub, _rx) = test_hub().await;
+    let counter_path = dir.path().join("tool-counter.txt");
+    hub.set_test_provider(Arc::new(ToolThenCredentialFail {
+        round: AtomicUsize::new(0),
+        counter_path: counter_path.clone(),
+    }));
+    let first_msg = hub
+        .store
+        .hub_enqueue("hub", "req-r1-tool", "propose memory once")
+        .unwrap();
+    let retry_after = hub.drain("hub", &Stop::default()).await;
+    assert!(
+        retry_after,
+        "failed exit turn must drain cleanly without pausing on the held input"
+    );
+
+    let (turn_id, status, end_reason): (i64, String, Option<String>) = hub
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id, status, end_reason FROM turns WHERE session_id='hub' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(end_reason.as_deref(), Some("exit"));
+
+    let recorded_tools: Vec<(String, Option<String>)> = hub
+        .store
+        .read(move |db| {
+            let mut stmt = db.prepare(
+                "SELECT kind, tool_name FROM hub_api_turn_events WHERE turn_id=?1 ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map([turn_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(
+        recorded_tools,
+        vec![("tool_call".into(), Some("memory_propose".into()))]
+    );
+
+    let (queued, msg_turn): (i64, Option<i64>) = hub
+        .store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT queued, turn_id FROM messages WHERE id=?1",
+                [first_msg.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(queued, 0, "input must not be requeued after tool ran");
+    assert_eq!(msg_turn, Some(turn_id));
+    assert!(hub.store.hub_idle_sessions().unwrap().is_empty());
+
+    // Continuing the session must neither re-claim the failed input nor re-run the tool.
+    hub.drain("hub", &Stop::default()).await;
+    hub.store
+        .hub_enqueue("hub", "req-continue", "carry on")
+        .unwrap();
+    hub.drain("hub", &Stop::default()).await;
+
+    let count_lines = std::fs::read_to_string(&counter_path)
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(count_lines, 1, "counter file must stay at 1");
+    let memory_count: i64 = hub
+        .store
+        .read(|db| Ok(db.query_row("SELECT COUNT(*) FROM memory_items", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(memory_count, 1, "memory_propose must execute only once");
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn api_turn_first_request_profile_failure_requeues_and_succeeds_on_retry() {
+    struct ProfileFailOnce(AtomicUsize);
+    impl HubModelProvider for ProfileFailOnce {
+        fn complete(
+            &self,
+            _request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                if self.0.fetch_add(1, Ordering::AcqRel) == 0 {
+                    Err(Error::Profile)
+                } else {
+                    Ok(HubReply {
+                        text: "retried ok".into(),
+                        ..Default::default()
+                    })
+                }
+            })
+        }
+    }
+
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.set_test_provider(Arc::new(ProfileFailOnce(AtomicUsize::new(0))));
+    let msg = hub
+        .store
+        .hub_enqueue("hub", "req-prof-once", "hello")
+        .unwrap();
+
+    assert!(
+        !hub.drain("hub", &Stop::default()).await,
+        "never_started pauses the drain loop instead of spinning"
+    );
+    let (turn1_id, status1, end_reason1): (i64, String, Option<String>) = hub
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id, status, end_reason FROM turns WHERE session_id='hub' ORDER BY id ASC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status1, "interrupted");
+    assert_eq!(end_reason1.as_deref(), Some("never_started"));
+    assert!(!hub.store.hub_turn_has_api_effect(turn1_id).unwrap());
+
+    let (queued, msg_turn): (i64, Option<i64>) = hub
+        .store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT queued, turn_id FROM messages WHERE id=?1",
+                [msg.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(queued, 1);
+    assert_eq!(msg_turn, None);
+    assert_eq!(hub.store.hub_idle_sessions().unwrap(), vec!["hub"]);
+
+    // Retrying drains the exact same input and succeeds.
+    hub.drain("hub", &Stop::default()).await;
+    let messages = hub.store.hub_messages("hub").unwrap();
+    assert!(messages
+        .iter()
+        .any(|m| m.source == "agent" && m.text == "retried ok"));
+    assert!(hub.store.hub_idle_sessions().unwrap().is_empty());
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn dsh_cli_refusal_before_start_ends_as_never_started_and_keeps_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = polyclave_os::canonical_real_path(dir.path()).unwrap();
+    let repo = state.join("repo");
+    let tmp = state.join("tmp");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = Store::open(state.join("hub.db")).unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+    store
+        .write(move |db| {
+            db.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('dsh-refuse','DSH Refusal Fixture','dsh_cli','[\"deepseek-official/deepseek-reasoner\"]','now');
+                 INSERT INTO role_presets(role,vendor,model,reasoning_effort,updated_at)
+                 VALUES('hub','dsh','deepseek-official/deepseek-reasoner','medium','now')
+                 ON CONFLICT(role) DO UPDATE SET
+                   vendor=excluded.vendor,
+                   model=excluded.model,
+                   reasoning_effort=excluded.reasoning_effort,
+                   updated_at=excluded.updated_at;",
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub','Hub','hub',?1,'dsh-refuse','deepseek-official/deepseek-reasoner','now')",
+                [&repo_str],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let runs = RunManager::new(store.clone(), Arc::new(MirrorManager::new(&state).unwrap()));
+    let runner = TurnRunner::new(
+        runs.clone(),
+        &state,
+        "fixture-host".into(),
+        RunnerConfig {
+            supervisor: "offline".into(),
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: "offline".into(),
+            claude: "offline".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    let (stream, _rx) = broadcast::channel(64);
+    let hub = Hub::new(store, runs, runner, "fixture-host".into(), state, stream)
+        .await
+        .unwrap();
+    let msg = hub
+        .store
+        .hub_enqueue("hub", "req-dsh-refuse", "describe plan")
+        .unwrap();
+
+    assert!(
+        !hub.drain("hub", &Stop::default()).await,
+        "pre-launch refusal must pause the drain loop so retry waits for intervention"
+    );
+    let (turn_id, phase, status, end_reason, os_proc_id): (
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+    ) = hub
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT id, phase, status, end_reason, os_proc_id FROM turns WHERE session_id='hub' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(phase, "prepared");
+    assert_eq!(status, "interrupted");
+    assert_eq!(end_reason.as_deref(), Some("never_started"));
+    assert_eq!(os_proc_id, None);
+    assert!(!hub.store.hub_turn_has_api_effect(turn_id).unwrap());
+
+    let (queued, msg_turn): (i64, Option<i64>) = hub
+        .store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT queued, turn_id FROM messages WHERE id=?1",
+                [msg.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(queued, 1, "DSH refusal before start must requeue input");
+    assert_eq!(msg_turn, None);
+    assert_eq!(hub.store.hub_idle_sessions().unwrap(), vec!["hub"]);
+    let msgs = hub.store.hub_messages("hub").unwrap();
+    assert!(
+        msgs.iter().any(|m| {
+            m.metadata
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str)
+                == Some("hub_error")
+                && (m.text.contains("deepseek-official/deepseek-reasoner")
+                    || m.text.contains("profiles/headless/cordis.patch.yml"))
+        }),
+        "expected DSH Error::Refused diagnostic in hub_error message: {msgs:?}"
+    );
+    assert!(
+        !msgs.iter().any(|m| {
+            m.metadata
+                .as_ref()
+                .and_then(|v| v.get("kind"))
+                .and_then(Value::as_str)
+                == Some("hub_interrupted")
+        }),
+        "pre-launch refusal must not append a host recovery notice: {msgs:?}"
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn classify_and_finish_error_uses_real_phase_for_refusal_and_api_effects() {
+    // Pure phase matrix checks.
+    assert_eq!(
+        classify_hub_turn_end_reason(
+            &Error::Refused("unsupported effort".into()),
+            "prepared",
+            false,
+            false,
+            false
+        ),
+        "never_started"
+    );
+    assert_eq!(
+        classify_hub_turn_end_reason(
+            &Error::Refused("unsupported effort".into()),
+            "authorized",
+            false,
+            false,
+            false
+        ),
+        "exit"
+    );
+    assert_eq!(
+        classify_hub_turn_end_reason(
+            &Error::Refused("finish_reason: length".into()),
+            "authorized",
+            true,
+            false,
+            false
+        ),
+        "exit"
+    );
+    for err in [
+        Error::Credential,
+        Error::Profile,
+        Error::NotStarted,
+        Error::CancelledBeforeStart,
+    ] {
+        assert_eq!(
+            classify_hub_turn_end_reason(&err, "authorized", true, false, false),
+            "exit"
+        );
+        assert_eq!(
+            classify_hub_turn_end_reason(&err, "authorized", false, true, false),
+            "exit"
+        );
+        assert_eq!(
+            classify_hub_turn_end_reason(&err, "prepared", false, false, false),
+            "never_started"
+        );
+    }
+    assert_eq!(
+        classify_hub_turn_end_reason(
+            &Error::CancelledBeforeStart,
+            "authorized",
+            false,
+            false,
+            false
+        ),
+        "never_started"
+    );
+    assert_eq!(
+        classify_hub_turn_end_reason(&Error::Cancelled, "prepared", false, false, false),
+        "cancel"
+    );
+    assert_eq!(
+        classify_hub_turn_end_reason(&Error::Profile, "prepared", false, false, true),
+        "host_lost"
+    );
+
+    // End-to-end through finish_error_classified on the real store.
+    let (dir, hub, _rx) = test_hub().await;
+    let tmp = dir.path().join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Prepared DSH refusal requeues and pauses.
+    let m1 = hub.store.hub_enqueue("hub", "refuse-1", "hi").unwrap();
+    let t1 = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    let (stop_unknown1, reason1) = finish_error_classified(
+        &hub.store,
+        &tmp,
+        t1.id,
+        m1.id,
+        None,
+        Error::Refused(
+            "deepseek-official/deepseek-reasoner does not support reasoning effort 'medium'".into(),
+        ),
+    )
+    .unwrap();
+    assert!(!stop_unknown1);
+    assert_eq!(reason1, "never_started");
+    assert_eq!(hub.store.hub_idle_sessions().unwrap(), vec!["hub"]);
+
+    // 2. Same input after request_send + Error::Refused does NOT requeue.
+    let t2 = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(t2.input.id, m1.id);
+    hub.store.hub_authorize(t2.id, None).unwrap();
+    hub.store.hub_record_api_request_send(t2.id).unwrap();
+    let (stop_unknown2, reason2) = finish_error_classified(
+        &hub.store,
+        &tmp,
+        t2.id,
+        m1.id,
+        None,
+        Error::Refused("provider truncated the response (finish_reason: length)".into()),
+    )
+    .unwrap();
+    assert!(!stop_unknown2);
+    assert_eq!(reason2, "exit");
+    assert!(hub.store.hub_idle_sessions().unwrap().is_empty());
+    hub.close().await;
+}
