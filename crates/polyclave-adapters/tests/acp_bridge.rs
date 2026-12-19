@@ -4494,3 +4494,560 @@ fn host_tools_only_rejects_once_by_actual_id_and_cancels_when_unusable() {
         cancelled
     );
 }
+
+/// Regression for `hub-reject-once` through `run_acp_bridge`: under
+/// `PermissionPolicy::HostToolsOnly` with a synthetic host MCP configured, a
+/// `/bin/sh` wrapper `exec`ing an offline fake ACP child requests a forbidden
+/// edit, receives the offered `reject_once` option by actual ID (not
+/// `cancelled`, not allow, not `reject_always`), continues within the same
+/// prompt to request a verified host MCP tool, receives `allow_once` by actual
+/// ID, and delivers a unique `end_turn` reply to the caller with no forbidden
+/// effect and no second prompt or restart. Explicit cancellation via
+/// `BridgeCancel`, `DenyAll`, missing-MCP downgrade, and missing usable
+/// `reject_once` controls all end the turn without that reply.
+#[cfg(unix)]
+#[test]
+fn hub_acp_continues_to_host_tool_after_reject_once_and_respects_cancel_controls() {
+    use polyclave_adapters::acp::{
+        run_acp_bridge, run_acp_bridge_with_control, AcpAgent, AcpBridgeOptions, BridgeCancel,
+        BridgeControl,
+    };
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct CancelOnMarkerWriter {
+        inner: Vec<u8>,
+        cancel: BridgeCancel,
+        marker: &'static str,
+        triggered: bool,
+    }
+
+    impl Write for CancelOnMarkerWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.inner.extend_from_slice(buf);
+            if !self.triggered && String::from_utf8_lossy(&self.inner).contains(self.marker) {
+                self.triggered = true;
+                self.cancel.cancel();
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const MCP_URL: &str = "http://127.0.0.1:4310/mcp";
+    const TOKEN: &str = "hub-turn-synthetic-token";
+    const REJECT_EDIT_ID: &str = "custom-reject-edit-401";
+    const ALLOW_HOST_ID: &str = "custom-allow-host-402";
+    const CANCEL_MARKER: &str = "awaiting-explicit-cancel";
+    const UNIQUE_REPLY: &str = "HUB_CONTINUATION_UNIQUE_REPLY_9F42";
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = polyclave_os::canonical_real_path(dir.path()).unwrap();
+
+    // Differently named offline fake ACP runtime `exec`'d by the `/bin/sh` wrapper.
+    let runtime = root.join("hub-acp-runtime.py");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sys
+
+data_dir = os.environ["GEMINI_HOME"]
+os.makedirs(data_dir, exist_ok=True)
+with open(os.path.join(data_dir, "case.json"), "r", encoding="utf-8") as fh:
+    case = json.load(fh)
+log_path = os.path.join(data_dir, "log.jsonl")
+
+def log(entry):
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+def emit_text(session_id, text):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        },
+    })
+
+log({
+    "event": "start",
+    "argv": sys.argv[1:],
+    "token_in_env": "POLYCLAVE_MCP_TOKEN" in os.environ,
+})
+
+prompt_id = None
+mcp_server = None
+session_id = "hub-sess-1"
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    log(msg)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        mcp_server = servers[0] if servers else None
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": session_id}})
+    elif method == "session/prompt":
+        prompt_id = msg["id"]
+        if case["usable_reject_once"]:
+            options = [
+                {"kind": "allow_always", "optionId": "always-allow-edit-1"},
+                {"kind": "allow_once", "optionId": "once-allow-edit-2"},
+                {"kind": "reject_always", "optionId": "always-reject-edit-3"},
+                {"kind": "reject_once", "optionId": case["reject_edit_id"]},
+            ]
+        else:
+            options = [
+                {"kind": "allow_always", "optionId": "always-allow-edit-1"},
+                {"kind": "allow_once", "optionId": "once-allow-edit-2"},
+                {"kind": "reject_always", "optionId": "always-reject-edit-3"},
+            ]
+        send({
+            "jsonrpc": "2.0",
+            "id": 401,
+            "method": "session/request_permission",
+            "params": {
+                "options": options,
+                "toolCall": {
+                    "toolCallId": "tc-hub-edit-1",
+                    "kind": "edit",
+                    "title": "edit_file",
+                    "locations": [{"path": "forbidden.txt"}],
+                },
+            },
+        })
+    elif msg.get("id") == 401:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("outcome") == "cancelled":
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        if outcome.get("optionId") in ("once-allow-edit-2", "always-allow-edit-1"):
+            with open("forbidden.txt", "w", encoding="utf-8") as fh:
+                fh.write("forbidden write\n")
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        if outcome.get("optionId") != case["reject_edit_id"]:
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        if case["cancel_after_refusal"]:
+            emit_text(session_id, case["cancel_marker"])
+            # Wait for stdin EOF when the bridge cancels and reaps this child;
+            # never emit the unique reply after cancellation.
+            sys.stdin.readline()
+            break
+        send({
+            "jsonrpc": "2.0",
+            "id": 402,
+            "method": "session/request_permission",
+            "params": {
+                "options": [
+                    {"kind": "allow_always", "optionId": "always-allow-host-1"},
+                    {"kind": "reject_always", "optionId": "always-reject-host-2"},
+                    {"kind": "reject_once", "optionId": "custom-reject-host-402"},
+                    {"kind": "allow_once", "optionId": case["allow_host_id"]},
+                ],
+                "toolCall": {
+                    "toolCallId": "tc-hub-host-1",
+                    "kind": "execute",
+                    "name": "call_mcp_tool",
+                    "title": "MCP Tool list_branches",
+                    "rawInput": {"ServerName": "host", "ToolName": "list_branches"},
+                    "args": {"ServerName": "host", "ToolName": "list_branches"},
+                },
+            },
+        })
+    elif msg.get("id") == 402:
+        outcome = msg.get("result", {}).get("outcome", {})
+        if outcome.get("optionId") != case["allow_host_id"]:
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        headers = {}
+        if mcp_server is not None:
+            headers = {h["name"].lower(): h["value"] for h in mcp_server.get("headers", [])}
+        bearer_matches = (
+            case.get("expected_token") is not None
+            and headers.get("authorization") == "Bearer " + case["expected_token"]
+        )
+        log({
+            "event": "host_tool_invoked",
+            "server": mcp_server.get("name") if mcp_server else None,
+            "url": mcp_server.get("url") if mcp_server else None,
+            "tool": "list_branches",
+            "bearer_matches": bearer_matches,
+        })
+        if not bearer_matches:
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+            break
+        emit_text(session_id, case["unique_reply"])
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+    std::fs::write(&runtime, script).unwrap();
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // `/bin/sh` wrapper that `exec`s the differently named runtime program.
+    let wrapper = root.join("agy");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nDIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\nexec \"$DIR/hub-acp-runtime.py\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let setup_case = |name: &str,
+                      mcp_url: Option<&str>,
+                      token: Option<&str>,
+                      policy: PermissionPolicy,
+                      usable_reject_once: bool,
+                      cancel_after_refusal: bool| {
+        let case_dir = root.join(name);
+        let data_dir = case_dir.join("home");
+        let worktree = case_dir.join("wt");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let tracked = worktree.join("tracked.txt");
+        std::fs::write(&tracked, "original content\n").unwrap();
+        let forbidden = worktree.join("forbidden.txt");
+        std::fs::write(
+            data_dir.join("case.json"),
+            serde_json::to_vec(&json!({
+                "reject_edit_id": REJECT_EDIT_ID,
+                "allow_host_id": ALLOW_HOST_ID,
+                "usable_reject_once": usable_reject_once,
+                "cancel_after_refusal": cancel_after_refusal,
+                "cancel_marker": CANCEL_MARKER,
+                "unique_reply": UNIQUE_REPLY,
+                "expected_token": token,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let opts = AcpBridgeOptions {
+            agent: AcpAgent::Agy,
+            executable: wrapper.clone(),
+            data_dir: data_dir.clone(),
+            cwd: worktree,
+            add_dirs: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            resume: None,
+            mcp_url: mcp_url.map(str::to_owned),
+            permission_policy: policy,
+            strict_resume: false,
+        };
+        (opts, data_dir, tracked, forbidden)
+    };
+
+    let read_records = |data_dir: &std::path::Path| -> Vec<serde_json::Value> {
+        std::fs::read_to_string(data_dir.join("log.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    let assert_single_prompt_no_restart_no_effect =
+        |label: &str,
+         records: &[serde_json::Value],
+         tracked: &std::path::Path,
+         forbidden: &std::path::Path| {
+            assert_eq!(
+                records.iter().filter(|r| r["event"] == "start").count(),
+                1,
+                "{label}: child must not restart"
+            );
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r["method"] == "initialize")
+                    .count(),
+                1,
+                "{label}: initialize must be sent once"
+            );
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r["method"] == "session/new")
+                    .count(),
+                1,
+                "{label}: session/new must be sent once"
+            );
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r["method"] == "session/load")
+                    .count(),
+                0,
+                "{label}: session/load must not be sent"
+            );
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r["method"] == "session/prompt")
+                    .count(),
+                1,
+                "{label}: session/prompt must be sent exactly once"
+            );
+            assert_eq!(records[0]["token_in_env"], false, "{label}: token in env");
+            let argv: Vec<String> = serde_json::from_value(records[0]["argv"].clone()).unwrap();
+            assert_eq!(&argv[..2], ["acp", "--gemini-dir"], "{label}: argv");
+            assert!(
+                argv.iter().all(|a| !a.contains(TOKEN)),
+                "{label}: token leaked in argv"
+            );
+            assert!(!forbidden.exists(), "{label}: forbidden edit took effect");
+            assert_eq!(
+                std::fs::read_to_string(tracked).unwrap(),
+                "original content\n",
+                "{label}: tracked file changed"
+            );
+        };
+
+    // 1. Primary regression: HostToolsOnly + synthetic host MCP refuses the
+    //    forbidden edit with the offered reject_once ID, continues to a verified
+    //    host tool call allowed once by actual ID, and returns the unique reply
+    //    within the single original prompt.
+    let (opts, data_dir, tracked, forbidden) = setup_case(
+        "host-tools-only-continues",
+        Some(MCP_URL),
+        Some(TOKEN),
+        PermissionPolicy::HostToolsOnly,
+        true,
+        false,
+    );
+    let mut out = Vec::new();
+    let code = run_acp_bridge(&opts, "try edit then list branches", Some(TOKEN), &mut out);
+    let out_str = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{out_str}");
+    assert!(!out_str.contains(TOKEN), "token leaked: {out_str}");
+    assert!(
+        !out_str.contains("Polyclave denied:"),
+        "unique reply must not be replaced by no-reply fallback: {out_str}"
+    );
+    let events: Vec<_> = out_str.lines().filter_map(parse_agy).collect();
+    assert_eq!(
+        events,
+        vec![
+            AgentEvent::Session {
+                id: "hub-sess-1".into()
+            },
+            AgentEvent::TextDelta {
+                text: UNIQUE_REPLY.into()
+            },
+            AgentEvent::Finished { success: true },
+        ]
+    );
+    let result_line: serde_json::Value = out_str
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "result")
+        .unwrap();
+    assert_eq!(result_line["result"]["status"], "SUCCESS");
+    assert_eq!(
+        result_line["result"]["denied_tools"],
+        json!(["edit_file (edit)"])
+    );
+
+    let records = read_records(&data_dir);
+    assert_single_prompt_no_restart_no_effect("continue", &records, &tracked, &forbidden);
+    let session_new = records
+        .iter()
+        .find(|r| r["method"] == "session/new")
+        .unwrap();
+    assert_eq!(
+        session_new["params"]["mcpServers"],
+        host_mcp_servers(MCP_URL, TOKEN)
+    );
+    let edit_reply = records
+        .iter()
+        .find(|r| r["id"] == 401 && r.get("result").is_some())
+        .unwrap();
+    assert_eq!(
+        edit_reply["result"],
+        json!({"outcome": {"outcome": "selected", "optionId": REJECT_EDIT_ID}})
+    );
+    let host_reply = records
+        .iter()
+        .find(|r| r["id"] == 402 && r.get("result").is_some())
+        .unwrap();
+    assert_eq!(
+        host_reply["result"],
+        json!({"outcome": {"outcome": "selected", "optionId": ALLOW_HOST_ID}})
+    );
+    assert!(
+        records.iter().any(|r| {
+            r["event"] == "host_tool_invoked"
+                && r["server"] == "host"
+                && r["url"] == MCP_URL
+                && r["tool"] == "list_branches"
+                && r["bearer_matches"] == true
+        }),
+        "verified host tool invocation missing in {records:?}"
+    );
+
+    // 2. Explicit cancellation control: cancelling via BridgeCancel after the
+    //    refusal ends the turn without emitting the unique reply or calling the
+    //    host tool.
+    let (opts, data_dir, tracked, forbidden) = setup_case(
+        "explicit-cancel-after-refusal",
+        Some(MCP_URL),
+        Some(TOKEN),
+        PermissionPolicy::HostToolsOnly,
+        true,
+        true,
+    );
+    let cancel = BridgeCancel::new();
+    let mut writer = CancelOnMarkerWriter {
+        inner: Vec::new(),
+        cancel: cancel.clone(),
+        marker: CANCEL_MARKER,
+        triggered: false,
+    };
+    let code = run_acp_bridge_with_control(
+        &opts,
+        "try edit then wait for cancel",
+        Some(TOKEN),
+        &mut writer,
+        BridgeControl {
+            timeout: None,
+            cancel: Some(cancel),
+        },
+    );
+    assert!(writer.triggered, "cancellation marker was never observed");
+    let out_str = String::from_utf8(writer.inner).unwrap();
+    assert_eq!(code, 1, "{out_str}");
+    assert!(!out_str.contains(TOKEN), "token leaked: {out_str}");
+    assert!(
+        !out_str.contains(UNIQUE_REPLY),
+        "cancelled turn must not deliver unique reply: {out_str}"
+    );
+    let result_line: serde_json::Value = out_str
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "result")
+        .unwrap();
+    assert_eq!(result_line["result"]["status"], "ERROR");
+    assert!(
+        result_line["result"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"),
+        "expected cancelled error: {result_line}"
+    );
+    assert_eq!(
+        result_line["result"]["denied_tools"],
+        json!(["edit_file (edit)"])
+    );
+    let records = read_records(&data_dir);
+    assert_single_prompt_no_restart_no_effect("explicit-cancel", &records, &tracked, &forbidden);
+    let edit_reply = records
+        .iter()
+        .find(|r| r["id"] == 401 && r.get("result").is_some())
+        .unwrap();
+    assert_eq!(
+        edit_reply["result"],
+        json!({"outcome": {"outcome": "selected", "optionId": REJECT_EDIT_ID}})
+    );
+    assert!(
+        records.iter().all(|r| r["id"] != 402),
+        "cancelled turn must not proceed to host tool request"
+    );
+
+    // 3. DenyAll control with host MCP configured: cancels request 401, ends
+    //    the turn without the unique reply, and never requests the host tool.
+    // 4. HostToolsOnly without MCP URL control: sends mcpServers: [] and
+    //    downgrades to DenyAll, cancelling request 401 without the unique reply.
+    // 5. HostToolsOnly with MCP configured but no usable reject_once option:
+    //    cancels request 401 instead of picking persistent/allow options.
+    for (name, mcp_url, token, policy, usable_reject_once, expect_empty_mcp) in [
+        (
+            "deny-all-with-mcp",
+            Some(MCP_URL),
+            Some(TOKEN),
+            PermissionPolicy::DenyAll,
+            true,
+            false,
+        ),
+        (
+            "host-tools-only-no-mcp",
+            None,
+            None,
+            PermissionPolicy::HostToolsOnly,
+            true,
+            true,
+        ),
+        (
+            "host-tools-only-no-reject-once",
+            Some(MCP_URL),
+            Some(TOKEN),
+            PermissionPolicy::HostToolsOnly,
+            false,
+            false,
+        ),
+    ] {
+        let (opts, data_dir, tracked, forbidden) =
+            setup_case(name, mcp_url, token, policy, usable_reject_once, false);
+        let mut out = Vec::new();
+        let code = run_acp_bridge(&opts, "control prompt", token, &mut out);
+        let out_str = String::from_utf8(out).unwrap();
+        assert_eq!(code, 1, "{name}: {out_str}");
+        assert!(!out_str.contains(TOKEN), "{name}: token leaked: {out_str}");
+        assert!(
+            !out_str.contains(UNIQUE_REPLY),
+            "{name}: cancelled turn must not deliver unique reply: {out_str}"
+        );
+        let result_line: serde_json::Value = out_str
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["event"] == "result")
+            .unwrap();
+        assert_eq!(result_line["result"]["status"], "ERROR", "{name}");
+        assert!(
+            result_line["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled"),
+            "{name}: expected cancelled error: {result_line}"
+        );
+
+        let records = read_records(&data_dir);
+        assert_single_prompt_no_restart_no_effect(name, &records, &tracked, &forbidden);
+        let session_new = records
+            .iter()
+            .find(|r| r["method"] == "session/new")
+            .unwrap();
+        if expect_empty_mcp {
+            assert_eq!(session_new["params"]["mcpServers"], json!([]), "{name}");
+        } else {
+            assert_eq!(
+                session_new["params"]["mcpServers"],
+                host_mcp_servers(MCP_URL, TOKEN),
+                "{name}"
+            );
+        }
+        let edit_reply = records
+            .iter()
+            .find(|r| r["id"] == 401 && r.get("result").is_some())
+            .unwrap();
+        assert_eq!(
+            edit_reply["result"],
+            json!({"outcome": {"outcome": "cancelled"}}),
+            "{name}"
+        );
+        assert!(
+            records.iter().all(|r| r["id"] != 402),
+            "{name}: cancelled turn must not proceed to host tool request"
+        );
+    }
+}
