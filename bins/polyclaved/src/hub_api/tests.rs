@@ -878,6 +878,7 @@ mod ticket_provenance {
             reasoning_effort: None,
             vendor: Vendor::Codex,
             model: "fixture".into(),
+            profile: None,
             provider: Arc::new(MockCouncilProvider {
                 summary: "Plan A".into(),
                 vendor_leak_check: "fixture-only-marker".into(),
@@ -2544,6 +2545,7 @@ async fn review_defaults_and_explicit_overrides_are_resolved_for_gate_and_counci
         vendor: Vendor::Claude,
         model: "configured".into(),
         reasoning_effort: None,
+        profile: None,
         provider: Arc::new(MockCouncilProvider {
             summary: "plan".into(),
             vendor_leak_check: "never".into(),
@@ -4735,6 +4737,7 @@ async fn council_resume_through_mcp_and_http_never_crosses_projects() {
         reasoning_effort: None,
         vendor: Vendor::Codex,
         model: "test-model".into(),
+        profile: None,
         provider: Arc::new(MockCouncilProvider {
             summary: "Local plan".into(),
             vendor_leak_check: "other project".into(),
@@ -4866,6 +4869,7 @@ async fn council_resume_restores_http_seats_and_phase_through_hub_tool_after_pol
         vendor: Vendor::Codex,
         model: "current-default".into(),
         reasoning_effort: None,
+        profile: None,
         provider: probe.clone(),
     }]);
     let app = daemon_router(&hub);
@@ -4949,6 +4953,7 @@ async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
             reasoning_effort: None,
             vendor: Vendor::Codex,
             model: "gpt-5.3-codex".into(),
+            profile: None,
             provider: Arc::new(MockCouncilProvider {
                 summary: "Alpha architecture".into(),
                 vendor_leak_check: "Beta architecture".into(),
@@ -4958,6 +4963,7 @@ async fn councils_routes_enforce_blind_projection_and_reveal_after_resolve() {
             reasoning_effort: None,
             vendor: Vendor::Claude,
             model: "claude-sonnet-4-6".into(),
+            profile: None,
             provider: Arc::new(MockCouncilProvider {
                 summary: "Beta architecture".into(),
                 vendor_leak_check: "Alpha architecture".into(),
@@ -5751,6 +5757,7 @@ async fn hub_tools_start_council_and_run_pr_gate_enforce_schema_pause_and_direct
         reasoning_effort: None,
         vendor: Vendor::Codex,
         model: "gpt-5".into(),
+        profile: None,
         provider: Arc::new(MockCouncilProvider {
             summary: "Tool plan".into(),
             vendor_leak_check: "never".into(),

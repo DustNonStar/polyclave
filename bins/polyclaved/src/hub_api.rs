@@ -12,7 +12,9 @@ use polyclave_core::{
 use polyclave_hub::{
     api_provider::ApiHubProvider,
     cli_provider::{CliHubProvider, SupervisedCli},
-    council::CouncilParticipant,
+    council::{
+        current_resume_seat_plan, CouncilParticipant, FrozenSeat, ResumeSeatPlan, SeatProfile,
+    },
     curation::MemoryCurator,
     pr_gate::{
         admit_pr_gate, execute_admitted_pr_gate, pause_all as pr_gate_pause_all, review_file_path,
@@ -1100,6 +1102,37 @@ impl HostReviewerExecutor {
     }
 }
 
+fn cli_vendor_for_kind(kind: &str) -> Option<Vendor> {
+    match kind {
+        "codex_cli" => Some(Vendor::Codex),
+        "claude_cli" => Some(Vendor::Claude),
+        "agy_cli" => Some(Vendor::Agy),
+        "dsh_cli" => Some(Vendor::Dsh),
+        "mcode_cli" => Some(Vendor::Mcode),
+        _ => None,
+    }
+}
+
+fn resolve_concrete_model(
+    kind: &str,
+    models_json: &str,
+    requested: Option<&str>,
+) -> HubResult<String> {
+    let model = requested.map(str::trim).unwrap_or("");
+    if kind == "openai_compat" {
+        let models: Vec<String> = serde_json::from_str(models_json).map_err(|_| Error::Profile)?;
+        if model.is_empty() || model == "default" {
+            models.into_iter().min().ok_or(Error::Profile)
+        } else {
+            Ok(model.to_owned())
+        }
+    } else if model.is_empty() {
+        Ok("default".to_owned())
+    } else {
+        Ok(model.to_owned())
+    }
+}
+
 /// The reviewer CLI binary name for vendors that have a one-shot CLI reviewer.
 fn reviewer_cli_name(vendor: Vendor) -> Option<&'static str> {
     match vendor {
@@ -1524,6 +1557,8 @@ struct Stage2Deps {
     worker_revise: Mutex<Option<Arc<dyn WorkerReviseExecutor>>>,
     check_runner: Mutex<Option<Arc<dyn HostCheckRunner>>>,
     council_participants: Mutex<Option<Vec<CouncilParticipant>>>,
+    #[cfg(test)]
+    council_profile_providers: Mutex<std::collections::BTreeMap<String, Arc<dyn HubModelProvider>>>,
     default_reviewers: Mutex<Option<Vec<ReviewerSpec>>>,
     #[cfg(test)]
     get_run_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1538,6 +1573,8 @@ impl Stage2Deps {
             worker_revise: Mutex::new(Some(Arc::new(HostWorkerReviseExecutor { runner }))),
             check_runner: Mutex::new(None),
             council_participants: Mutex::new(None),
+            #[cfg(test)]
+            council_profile_providers: Mutex::new(std::collections::BTreeMap::new()),
             default_reviewers: Mutex::new(None),
             #[cfg(test)]
             get_run_hook: Mutex::new(None),
@@ -1976,6 +2013,37 @@ impl Hub {
         *self.stage2.council_participants.lock().unwrap() = Some(participants);
     }
     #[cfg(test)]
+    pub(crate) fn set_council_profile_provider(
+        &self,
+        profile_id: impl Into<String>,
+        provider: Arc<dyn HubModelProvider>,
+    ) {
+        self.stage2
+            .council_profile_providers
+            .lock()
+            .unwrap()
+            .insert(profile_id.into(), provider);
+    }
+    fn maybe_override_profile_provider(
+        &self,
+        profile_id: &str,
+        provider: Arc<dyn HubModelProvider>,
+    ) -> Arc<dyn HubModelProvider> {
+        #[cfg(test)]
+        if let Some(fake) = self
+            .stage2
+            .council_profile_providers
+            .lock()
+            .unwrap()
+            .get(profile_id)
+            .cloned()
+        {
+            return fake;
+        }
+        let _ = profile_id;
+        provider
+    }
+    #[cfg(test)]
     pub(crate) fn set_default_reviewers(&self, reviewers: Vec<ReviewerSpec>) {
         *self.stage2.default_reviewers.lock().unwrap() = Some(reviewers);
     }
@@ -2268,7 +2336,7 @@ impl Hub {
             .store
             .read(move |db| {
                 let mut stmt = db.prepare(
-                    "SELECT s.profile_id, s.provider_model, s.vendor, p.kind, p.base_url
+                    "SELECT s.profile_id, s.provider_model, s.vendor, p.kind, p.base_url, p.models_json
                      FROM sessions s
                      JOIN provider_profiles p ON p.id = s.profile_id
                      WHERE s.role = 'manager' AND s.repo_cwd = ?1
@@ -2282,6 +2350,7 @@ impl Hub {
                             r.get::<_, Option<String>>(2)?,
                             r.get::<_, String>(3)?,
                             r.get::<_, Option<String>>(4)?,
+                            r.get::<_, String>(5)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2290,7 +2359,7 @@ impl Hub {
             .map_err(|_| Error::Store)?;
 
         let mut out = Vec::new();
-        for (profile_id, model, vendor_col, kind, base_url) in rows {
+        for (profile_id, model, vendor_col, kind, base_url, models_json) in rows {
             let vendor = infer_vendor(
                 vendor_col.as_deref(),
                 &profile_id,
@@ -2298,64 +2367,272 @@ impl Hub {
             );
             let provider: Arc<dyn HubModelProvider> = match kind.as_str() {
                 "openai_compat" => {
-                    Arc::new(ApiHubProvider::from_registered(&self.store, &profile_id)?)
+                    let api = Arc::new(ApiHubProvider::from_registered(&self.store, &profile_id)?);
+                    self.maybe_override_profile_provider(&profile_id, api)
                 }
-                "codex_cli" => Arc::new(
-                    OneShotCliModelProvider::for_council_seat(
-                        Vendor::Codex,
-                        &self.state,
-                        FsPath::new(repo_cwd),
-                    )?
-                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
-                ),
-                "claude_cli" => Arc::new(
-                    OneShotCliModelProvider::for_council_seat(
-                        Vendor::Claude,
-                        &self.state,
-                        FsPath::new(repo_cwd),
-                    )?
-                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
-                ),
-                "agy_cli" => Arc::new(
-                    OneShotCliModelProvider::for_council_seat(
-                        Vendor::Agy,
-                        &self.state,
-                        FsPath::new(repo_cwd),
-                    )?
-                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
-                ),
-                "dsh_cli" => Arc::new(
-                    OneShotCliModelProvider::for_council_seat(
-                        Vendor::Dsh,
-                        &self.state,
-                        FsPath::new(repo_cwd),
-                    )?
-                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
-                ),
-                "mcode_cli" => Arc::new(
-                    OneShotCliModelProvider::for_council_seat(
-                        Vendor::Mcode,
-                        &self.state,
-                        FsPath::new(repo_cwd),
-                    )?
-                    .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
-                ),
-                _ => continue,
+                other => match cli_vendor_for_kind(other) {
+                    Some(cli_vendor) => {
+                        let cli = Arc::new(
+                            OneShotCliModelProvider::for_council_seat(
+                                cli_vendor,
+                                &self.state,
+                                FsPath::new(repo_cwd),
+                            )?
+                            .with_store(self.store.clone(), Some(repo_cwd.to_owned())),
+                        );
+                        self.maybe_override_profile_provider(&profile_id, cli)
+                    }
+                    None => continue,
+                },
             };
+            let concrete_model =
+                resolve_concrete_model(&kind, &models_json, Some(&model)).unwrap_or(model);
             out.push(CouncilParticipant {
                 reasoning_effort: None,
                 vendor,
-                model,
+                model: concrete_model,
+                profile: Some(SeatProfile::Profile { id: profile_id }),
                 provider,
             });
         }
         Ok(out)
+    }
+    fn profile_row(&self, profile_id: &str) -> HubResult<Option<(String, String)>> {
+        let id = profile_id.to_owned();
+        self.store
+            .read(move |db| {
+                match db.query_row(
+                    "SELECT kind, models_json FROM provider_profiles WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    Ok(row) => Ok(Some(row)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(err) => Err(err.into()),
+                }
+            })
+            .map_err(|_| Error::Store)
+    }
+    fn resolve_legacy_council_seat(
+        &self,
+        available: &[CouncilParticipant],
+        seat: RolePresetDto,
+    ) -> HubResult<CouncilParticipant> {
+        let mut matches: Vec<&CouncilParticipant> = Vec::new();
+        for participant in available.iter().filter(|p| p.vendor == seat.vendor) {
+            let duplicate = participant.profile.is_some()
+                && matches.iter().any(|m| m.profile == participant.profile);
+            if !duplicate {
+                matches.push(participant);
+            }
+        }
+        if matches.is_empty() {
+            return Err(Error::Refused(format!(
+                "Council paused: legacy council seat for vendor {:?} has no matching available profile (expected exactly one)",
+                seat.vendor
+            )));
+        }
+        if matches.len() > 1 {
+            return Err(Error::Refused(format!(
+                "Council paused: legacy council seat for vendor {:?} matches {} available profiles; cannot determine which profile to resume",
+                seat.vendor,
+                matches.len()
+            )));
+        }
+        let participant = matches[0];
+        let requested_model = seat.model.as_deref().map(str::trim);
+        if let Some(SeatProfile::Profile { id }) = &participant.profile {
+            let Some((kind, models_json)) = self.profile_row(id)? else {
+                return Err(Error::Refused(format!(
+                    "Council paused: seat profile '{id}' no longer exists"
+                )));
+            };
+            if kind == "openai_compat" {
+                let models: Vec<String> = serde_json::from_str(&models_json).map_err(|_| {
+                    Error::Refused(format!(
+                        "Council paused: seat profile '{id}' has invalid model configuration"
+                    ))
+                })?;
+                match requested_model.filter(|m| !m.is_empty() && *m != "default") {
+                    Some(model) if !models.iter().any(|m| m == model) => {
+                        return Err(Error::Refused(format!(
+                            "Council paused: seat profile '{id}' no longer offers model '{model}'"
+                        )));
+                    }
+                    None if models.is_empty() => {
+                        return Err(Error::Refused(format!(
+                            "Council paused: seat profile '{id}' no longer offers any model"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(CouncilParticipant {
+            vendor: seat.vendor,
+            model: seat.model.unwrap_or_else(|| "default".into()),
+            reasoning_effort: seat.reasoning_effort,
+            profile: participant.profile.clone(),
+            provider: participant.provider.clone(),
+        })
+    }
+    fn resolve_frozen_council_seat(
+        &self,
+        repo: &str,
+        frozen: FrozenSeat,
+    ) -> HubResult<CouncilParticipant> {
+        if let Some(injected) = self.stage2.council_participants.lock().unwrap().clone() {
+            let matched = match &frozen.profile {
+                Some(target) => injected
+                    .iter()
+                    .find(|p| p.vendor == frozen.vendor && p.profile.as_ref() == Some(target))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::Refused(format!(
+                            "Council paused: {} for {:?} seat is no longer available",
+                            target.describe(),
+                            frozen.vendor
+                        ))
+                    })?,
+                None => {
+                    let seat = RolePresetDto {
+                        role: AgentRole::CouncilSeat,
+                        vendor: frozen.vendor,
+                        model: Some(frozen.model.clone()),
+                        reasoning_effort: frozen.reasoning_effort,
+                        updated_at: String::new(),
+                    };
+                    return self.resolve_legacy_council_seat(&injected, seat);
+                }
+            };
+            return Ok(CouncilParticipant {
+                vendor: frozen.vendor,
+                model: frozen.model,
+                reasoning_effort: frozen.reasoning_effort,
+                profile: frozen.profile,
+                provider: matched.provider,
+            });
+        }
+
+        let provider: Arc<dyn HubModelProvider> = match &frozen.profile {
+            Some(SeatProfile::Profile { id }) => {
+                let Some((kind, models_json)) = self.profile_row(id)? else {
+                    return Err(Error::Refused(format!(
+                        "Council paused: seat profile '{id}' no longer exists"
+                    )));
+                };
+                match kind.as_str() {
+                    "openai_compat" => {
+                        let models: Vec<String> =
+                            serde_json::from_str(&models_json).map_err(|_| {
+                                Error::Refused(format!(
+                                    "Council paused: seat profile '{id}' has invalid model configuration"
+                                ))
+                            })?;
+                        if !models.iter().any(|m| m == &frozen.model) {
+                            return Err(Error::Refused(format!(
+                                "Council paused: seat profile '{id}' no longer offers model '{}'",
+                                frozen.model
+                            )));
+                        }
+                        let api =
+                            ApiHubProvider::from_registered(&self.store, id).map_err(|_| {
+                                Error::Refused(format!(
+                                    "Council paused: seat profile '{id}' is no longer available"
+                                ))
+                            })?;
+                        self.maybe_override_profile_provider(id, Arc::new(api))
+                    }
+                    other => {
+                        let Some(cli_vendor) = cli_vendor_for_kind(other) else {
+                            return Err(Error::Refused(format!(
+                                "Council paused: seat profile '{id}' has unsupported kind '{other}'"
+                            )));
+                        };
+                        if cli_vendor != frozen.vendor {
+                            return Err(Error::Refused(format!(
+                                "Council paused: seat profile '{id}' no longer matches vendor {:?}",
+                                frozen.vendor
+                            )));
+                        }
+                        let cli = OneShotCliModelProvider::for_council_seat(
+                            cli_vendor,
+                            &self.state,
+                            FsPath::new(repo),
+                        )
+                        .map_err(|_| {
+                            Error::Refused(format!(
+                                "Council paused: seat profile '{id}' is no longer available"
+                            ))
+                        })?
+                        .with_store(self.store.clone(), Some(repo.to_owned()));
+                        self.maybe_override_profile_provider(id, Arc::new(cli))
+                    }
+                }
+            }
+            Some(SeatProfile::OneShotCli { cli }) => {
+                if reviewer_cli_name(frozen.vendor) != Some(cli.as_str()) {
+                    return Err(Error::Refused(format!(
+                        "Council paused: one-shot CLI '{cli}' no longer matches vendor {:?}",
+                        frozen.vendor
+                    )));
+                }
+                Arc::new(
+                    OneShotCliModelProvider::for_council_seat(
+                        frozen.vendor,
+                        &self.state,
+                        FsPath::new(repo),
+                    )
+                    .map_err(|_| {
+                        Error::Refused(format!(
+                            "Council paused: one-shot CLI '{cli}' is no longer available"
+                        ))
+                    })?
+                    .with_store(self.store.clone(), Some(repo.to_owned())),
+                )
+            }
+            None => {
+                let available = self.resolve_council_participants(repo)?;
+                let seat = RolePresetDto {
+                    role: AgentRole::CouncilSeat,
+                    vendor: frozen.vendor,
+                    model: Some(frozen.model.clone()),
+                    reasoning_effort: frozen.reasoning_effort,
+                    updated_at: String::new(),
+                };
+                return self.resolve_legacy_council_seat(&available, seat);
+            }
+        };
+
+        Ok(CouncilParticipant {
+            vendor: frozen.vendor,
+            model: frozen.model,
+            reasoning_effort: frozen.reasoning_effort,
+            profile: frozen.profile,
+            provider,
+        })
     }
     fn resolve_policy_council_participants(
         &self,
         repo: &str,
         seats: Vec<RolePresetDto>,
     ) -> HubResult<Vec<CouncilParticipant>> {
+        match current_resume_seat_plan() {
+            Some(ResumeSeatPlan::Frozen(frozen_seats)) => {
+                return frozen_seats
+                    .into_iter()
+                    .map(|frozen| self.resolve_frozen_council_seat(repo, frozen))
+                    .collect();
+            }
+            Some(ResumeSeatPlan::Legacy) => {
+                let available = self.resolve_council_participants(repo)?;
+                return seats
+                    .into_iter()
+                    .map(|seat| self.resolve_legacy_council_seat(&available, seat))
+                    .collect();
+            }
+            None => {}
+        }
         let available = self.resolve_council_participants(repo)?;
         if seats.is_empty() {
             return Ok(available);
@@ -2363,26 +2640,44 @@ impl Hub {
         seats
             .into_iter()
             .map(|seat| {
-                let provider = if let Some(p) = available.iter().find(|p| p.vendor == seat.vendor) {
-                    p.provider.clone()
-                } else if reviewer_cli_name(seat.vendor).is_some() {
-                    Arc::new(
+                if let Some(p) = available.iter().find(|p| p.vendor == seat.vendor) {
+                    let model = match &p.profile {
+                        Some(SeatProfile::Profile { id }) => match self.profile_row(id)? {
+                            Some((kind, models_json)) => {
+                                resolve_concrete_model(&kind, &models_json, seat.model.as_deref())?
+                            }
+                            None => seat.model.unwrap_or_else(|| "default".into()),
+                        },
+                        _ => seat.model.unwrap_or_else(|| "default".into()),
+                    };
+                    Ok(CouncilParticipant {
+                        vendor: seat.vendor,
+                        model,
+                        reasoning_effort: seat.reasoning_effort,
+                        profile: p.profile.clone(),
+                        provider: p.provider.clone(),
+                    })
+                } else if let Some(cli) = reviewer_cli_name(seat.vendor) {
+                    let provider = Arc::new(
                         OneShotCliModelProvider::for_council_seat(
                             seat.vendor,
                             &self.state,
                             FsPath::new(repo),
                         )?
                         .with_store(self.store.clone(), Some(repo.to_owned())),
-                    ) as Arc<dyn HubModelProvider>
+                    ) as Arc<dyn HubModelProvider>;
+                    Ok(CouncilParticipant {
+                        vendor: seat.vendor,
+                        model: seat.model.unwrap_or_else(|| "default".into()),
+                        reasoning_effort: seat.reasoning_effort,
+                        profile: Some(SeatProfile::OneShotCli {
+                            cli: cli.to_owned(),
+                        }),
+                        provider,
+                    })
                 } else {
-                    return Err(Error::Profile);
-                };
-                Ok(CouncilParticipant {
-                    vendor: seat.vendor,
-                    model: seat.model.unwrap_or_else(|| "default".into()),
-                    reasoning_effort: seat.reasoning_effort,
-                    provider,
-                })
+                    Err(Error::Profile)
+                }
             })
             .collect()
     }

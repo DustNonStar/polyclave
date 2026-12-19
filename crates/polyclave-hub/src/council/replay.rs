@@ -5,10 +5,86 @@ use polyclave_proto::{AgentRole, RolePresetDto};
 use polyclave_store::CouncilCheckpoint;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::Mutex,
 };
+
+/// The exact provider profile or one-shot vendor CLI resolved for a council seat.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SeatProfile {
+    /// Registered `provider_profiles.id` (an `openai_compat` or CLI profile).
+    Profile { id: String },
+    /// Built-in one-shot CLI fallback for a vendor when no manager session matched.
+    OneShotCli { cli: String },
+}
+
+impl SeatProfile {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Profile { id } => format!("profile '{id}'"),
+            Self::OneShotCli { cli } => format!("one-shot CLI '{cli}'"),
+        }
+    }
+}
+
+/// Immutable execution binding captured for one council seat when a plan is created.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FrozenSeat {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<SeatProfile>,
+    pub vendor: Vendor,
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// Resume constraint passed synchronously from [`CouncilOptions::prepare`] to
+/// its participant resolver closure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResumeSeatPlan {
+    /// Plan recorded frozen seat profiles when it was created.
+    Frozen(Vec<FrozenSeat>),
+    /// Plan was saved before frozen seat profiles existed.
+    Legacy,
+}
+
+thread_local! {
+    static RESUME_PLAN: RefCell<Option<ResumeSeatPlan>> = const { RefCell::new(None) };
+}
+
+struct ResumePlanGuard(Option<ResumeSeatPlan>);
+
+impl ResumePlanGuard {
+    fn enter(plan: ResumeSeatPlan) -> Self {
+        let prev = RESUME_PLAN.with(|slot| slot.replace(Some(plan)));
+        Self(prev)
+    }
+}
+
+impl Drop for ResumePlanGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        RESUME_PLAN.with(|slot| {
+            slot.replace(prev);
+        });
+    }
+}
+
+/// Returns the active resume seat plan while [`CouncilOptions::prepare`] invokes
+/// its participant resolver closure. Returns `None` for new councils and direct
+/// resolver calls.
+pub fn current_resume_seat_plan() -> Option<ResumeSeatPlan> {
+    RESUME_PLAN.with(|slot| slot.borrow().clone())
+}
+
+fn pause_reason(err: &Error) -> String {
+    match err {
+        Error::Refused(msg) => msg.clone(),
+        other => format!("Council paused: {other}"),
+    }
+}
 
 const CROSS_PHASE: &str = "phase:cross_review";
 const PROTOCOL: &str = "polyclave-council:v1";
@@ -61,15 +137,49 @@ fn effective_seats(participants: &[CouncilParticipant]) -> Vec<RolePresetDto> {
         .collect()
 }
 
+fn effective_frozen_seats(participants: &[CouncilParticipant]) -> Vec<FrozenSeat> {
+    participants
+        .iter()
+        .map(|p| FrozenSeat {
+            profile: p.profile.clone(),
+            vendor: p.vendor,
+            model: p.model.clone(),
+            reasoning_effort: p.reasoning_effort,
+        })
+        .collect()
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Plan {
     seats: Vec<RolePresetDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen_seats: Option<Vec<FrozenSeat>>,
     review_mode: Option<ReviewMode>,
     pub(super) preference: PlanningPreference,
     digest: String,
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(super) fn legacy_for_test(
+        seats: Vec<RolePresetDto>,
+        preference: PlanningPreference,
+        repo: &str,
+        ticket: Option<&str>,
+        prompt: &str,
+        level: CouncilLevel,
+    ) -> Result<Self> {
+        let mut plan = Self {
+            seats,
+            frozen_seats: None,
+            review_mode: None,
+            preference,
+            digest: String::new(),
+        };
+        plan.digest = plan.digest(repo, ticket, prompt, level)?;
+        Ok(plan)
+    }
+
     fn digest(
         &self,
         repo: &str,
@@ -77,18 +187,35 @@ impl Plan {
         prompt: &str,
         level: CouncilLevel,
     ) -> Result<String> {
-        fingerprint((
-            "plan",
-            repo,
-            ticket,
-            prompt,
-            level,
-            self.preference,
-            self.review_mode,
-            &self.seats,
-            system_prompt(),
-            MAX_SCHEMA_RETRIES,
-        ))
+        if let Some(frozen_seats) = &self.frozen_seats {
+            fingerprint((
+                "plan",
+                repo,
+                ticket,
+                prompt,
+                level,
+                self.preference,
+                self.review_mode,
+                &self.seats,
+                frozen_seats,
+                system_prompt(),
+                MAX_SCHEMA_RETRIES,
+            ))
+        } else {
+            // Preserve verification for legacy plans saved without frozen_seats.
+            fingerprint((
+                "plan",
+                repo,
+                ticket,
+                prompt,
+                level,
+                self.preference,
+                self.review_mode,
+                &self.seats,
+                system_prompt(),
+                MAX_SCHEMA_RETRIES,
+            ))
+        }
     }
 
     pub(super) fn create(store: &Store, req: &StartCouncilRequest) -> Result<(CouncilDto, Self)> {
@@ -98,6 +225,7 @@ impl Plan {
         let level = req.level.unwrap_or(CouncilLevel::Direction);
         let mut plan = Self {
             seats: effective_seats(&req.participants),
+            frozen_seats: Some(effective_frozen_seats(&req.participants)),
             review_mode: req.review_mode,
             preference: req.preference,
             digest: String::new(),
@@ -136,6 +264,10 @@ impl Plan {
             serde_json::from_str(&raw.ok_or_else(ambiguous)?).map_err(|_| ambiguous())?;
         if plan.seats.is_empty()
             || plan.preference != preference
+            || plan
+                .frozen_seats
+                .as_ref()
+                .is_some_and(|fs| fs.len() != plan.seats.len())
             || plan.digest != plan.digest(repo, ticket, &council.prompt, council.level)?
         {
             return Err(ambiguous());
@@ -149,6 +281,10 @@ impl Plan {
             || req.review_mode != self.review_mode
             || req.preference != self.preference
             || effective_seats(&req.participants) != self.seats
+            || self
+                .frozen_seats
+                .as_ref()
+                .is_some_and(|fs| effective_frozen_seats(&req.participants) != *fs)
         {
             return Err(ambiguous());
         }
@@ -192,7 +328,7 @@ impl CouncilOptions {
             prompt: self.prompt,
             participants: Vec::new(),
         };
-        let seats = if let Some(id) = &req.council_id {
+        let (seats, resume_plan) = if let Some(id) = &req.council_id {
             let (council, plan) = Plan::load(
                 store,
                 id,
@@ -227,7 +363,11 @@ impl CouncilOptions {
             req.level = Some(council.level);
             req.preference = plan.preference;
             req.review_mode = plan.review_mode;
-            plan.seats
+            let resume_plan = match plan.frozen_seats {
+                Some(frozen) => ResumeSeatPlan::Frozen(frozen),
+                None => ResumeSeatPlan::Legacy,
+            };
+            (plan.seats, Some(resume_plan))
         } else {
             store
                 .check_council_scope(
@@ -238,9 +378,38 @@ impl CouncilOptions {
                 .map_err(map_store_err)?;
             let policy = store.get_review_policy().map_err(map_store_err)?;
             req.review_mode = Some(self.review_mode.unwrap_or(policy.mode));
-            self.seats.unwrap_or(policy.blind_seats)
+            (self.seats.unwrap_or(policy.blind_seats), None)
         };
-        req.participants = resolve(&req.repo_cwd, seats)?;
+        let is_resume = resume_plan.is_some();
+        let resolved = match resume_plan {
+            Some(rp) => {
+                let _guard = ResumePlanGuard::enter(rp);
+                resolve(&req.repo_cwd, seats)
+            }
+            None => resolve(&req.repo_cwd, seats),
+        };
+        req.participants = match resolved {
+            Ok(participants) => participants,
+            Err(err) if is_resume => {
+                let id = req.council_id.as_deref().unwrap();
+                let reason = pause_reason(&err);
+                // Do not pause a council that another task is actively running.
+                let _reservation = Reservation::acquire(store, id)?;
+                let current = store.council(id).map_err(map_store_err)?;
+                if current.status == CouncilStatus::Running {
+                    match store.update_council_status(
+                        id,
+                        CouncilStatus::AwaitingUser,
+                        Some(vec![reason.clone()]),
+                    ) {
+                        Ok(_) | Err(polyclave_store::Error::ConflictError) => {}
+                        Err(store_err) => return Err(map_store_err(store_err)),
+                    }
+                }
+                return Err(Error::Refused(reason));
+            }
+            Err(err) => return Err(err),
+        };
         Ok(req)
     }
 }

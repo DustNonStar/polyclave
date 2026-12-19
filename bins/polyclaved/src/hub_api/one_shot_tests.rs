@@ -551,6 +551,7 @@ sys.stdout.flush()
                 reasoning_effort: None,
                 vendor: Vendor::Claude,
                 model: "claude-sonnet-4-6".into(),
+                profile: None,
                 provider: Arc::new(council_provider),
             }],
         },

@@ -21,6 +21,7 @@ pub struct CouncilParticipant {
     pub reasoning_effort: Option<ReasoningEffort>,
     pub vendor: Vendor,
     pub model: String,
+    pub profile: Option<SeatProfile>,
     pub provider: Arc<dyn HubModelProvider>,
 }
 
@@ -58,7 +59,9 @@ fn vendor_slug(vendor: Vendor) -> &'static str {
 }
 
 mod replay;
-pub use replay::CouncilOptions;
+pub use replay::{
+    current_resume_seat_plan, CouncilOptions, FrozenSeat, ResumeSeatPlan, SeatProfile,
+};
 use replay::{Plan, Reservation};
 
 fn assign_blind_labels(council_id: &str, count: usize) -> Vec<String> {
@@ -445,6 +448,7 @@ mod tests {
                 reasoning_effort: Some(ReasoningEffort::High),
                 vendor: Vendor::Codex,
                 model: "test-model".into(),
+                profile: None,
                 provider,
             }],
         }
@@ -564,18 +568,21 @@ mod tests {
                         reasoning_effort: None,
                         vendor: Vendor::Codex,
                         model: "gpt-5.3-codex".into(),
+                        profile: None,
                         provider: p1.clone(),
                     },
                     CouncilParticipant {
                         reasoning_effort: None,
                         vendor: Vendor::Claude,
                         model: "claude-sonnet-4-6".into(),
+                        profile: None,
                         provider: p2.clone(),
                     },
                     CouncilParticipant {
                         reasoning_effort: None,
                         vendor: Vendor::Dsh,
                         model: "deepseek-reasoner".into(),
+                        profile: None,
                         provider: p3.clone(),
                     },
                 ],
@@ -762,6 +769,7 @@ mod tests {
             reasoning_effort: Some(ReasoningEffort::Low),
             vendor: Vendor::Claude,
             model: "model-two".into(),
+            profile: None,
             provider: other.clone(),
         });
         interrupt(&store, &mut req, 2).await;
@@ -795,6 +803,7 @@ mod tests {
                 vendor: Vendor::Claude,
                 model: "model-two".into(),
                 reasoning_effort: None,
+                profile: None,
                 provider: missing.clone(),
             });
             interrupt(&store, &mut req, call).await;
@@ -862,12 +871,14 @@ mod tests {
                     reasoning_effort: None,
                     vendor: Vendor::Codex,
                     model: "gpt-5".into(),
+                    profile: None,
                     provider: blocked.clone(),
                 },
                 CouncilParticipant {
                     reasoning_effort: None,
                     vendor: Vendor::Claude,
                     model: "claude-opus".into(),
+                    profile: None,
                     provider: recorded.clone(),
                 },
             ],
@@ -956,6 +967,7 @@ mod tests {
                     reasoning_effort: None,
                     vendor: Vendor::Codex,
                     model: "gpt-5".into(),
+                    profile: None,
                     provider: bad.clone(),
                 }],
             },
@@ -991,12 +1003,14 @@ mod tests {
                         vendor: Vendor::Codex,
                         model: "model-alpha".into(),
                         reasoning_effort: None,
+                        profile: None,
                         provider: p1.clone(),
                     },
                     CouncilParticipant {
                         vendor: Vendor::Claude,
                         model: "model-beta".into(),
                         reasoning_effort: None,
+                        profile: None,
                         provider: p2.clone(),
                     },
                 ],
@@ -1043,12 +1057,14 @@ mod tests {
                         reasoning_effort: None,
                         vendor: Vendor::Codex,
                         model: "gpt-5.3-codex".into(),
+                        profile: None,
                         provider: p_codex.clone(),
                     },
                     CouncilParticipant {
                         reasoning_effort: None,
                         vendor: Vendor::Mcode,
                         model: "MiniMax-M4".into(),
+                        profile: None,
                         provider: p_mcode.clone(),
                     },
                 ],
@@ -1092,5 +1108,187 @@ mod tests {
         assert_eq!(parsed.summary, "Plan after narration");
         assert!(parse_proposal_payload("123").is_err());
         assert!(parse_proposal_payload("plain prose without json").is_err());
+    }
+
+    #[tokio::test]
+    async fn council_plan_freezes_profile_in_digest_and_rejects_profile_swap() {
+        let (_dir, store) = setup_store();
+        let provider_b = ScriptedProvider::new(vec![&valid_payload_json("From B", &["a"])]);
+        let provider_a = ScriptedProvider::new(vec![&valid_payload_json("From A", &["a"])]);
+        let mut req = scoped_request(provider_b.clone());
+        req.participants[0].profile = Some(SeatProfile::Profile {
+            id: "profile-b".into(),
+        });
+        interrupt(&store, &mut req, 1).await;
+        let id = req.council_id.clone().unwrap();
+
+        let raw: String = store
+            .read({
+                let id = id.clone();
+                move |db| {
+                    Ok(db.query_row(
+                        "SELECT execution_json FROM councils WHERE id=?1",
+                        [id],
+                        |r| r.get(0),
+                    )?)
+                }
+            })
+            .unwrap();
+        let mut stored_plan: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            stored_plan["frozen_seats"][0]["profile"],
+            serde_json::json!({"kind": "profile", "id": "profile-b"})
+        );
+        assert_eq!(stored_plan["frozen_seats"][0]["model"], "test-model");
+        assert_eq!(stored_plan["frozen_seats"][0]["reasoning_effort"], "high");
+
+        // Changing the frozen profile id in SQLite must break the digest.
+        let mut tampered = stored_plan.clone();
+        tampered["frozen_seats"][0]["profile"]["id"] = serde_json::json!("profile-a");
+        store
+            .write({
+                let id = id.clone();
+                let tampered_raw = serde_json::to_string(&tampered).unwrap();
+                move |db| {
+                    db.execute(
+                        "UPDATE councils SET execution_json=?2 WHERE id=?1",
+                        [id, tampered_raw],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert!(matches!(
+            start_council(&store, req.clone()).await,
+            Err(Error::Refused(_))
+        ));
+        assert_eq!(provider_b.call_count(), 0);
+
+        // Restore original plan; swapping profile-a in the request must be refused.
+        stored_plan["frozen_seats"][0]["profile"]["id"] = serde_json::json!("profile-b");
+        store
+            .write({
+                let id = id.clone();
+                let orig_raw = serde_json::to_string(&stored_plan).unwrap();
+                move |db| {
+                    db.execute(
+                        "UPDATE councils SET execution_json=?2 WHERE id=?1",
+                        [id, orig_raw],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let mut swapped = req.clone();
+        swapped.participants[0].profile = Some(SeatProfile::Profile {
+            id: "profile-a".into(),
+        });
+        swapped.participants[0].provider = provider_a.clone();
+        assert!(matches!(
+            start_council(&store, swapped).await,
+            Err(Error::Refused(_))
+        ));
+        assert_eq!(provider_a.call_count(), 0);
+
+        // Resuming with the frozen profile succeeds.
+        let finished = start_council(&store, req).await.unwrap();
+        assert_eq!(finished.status, CouncilStatus::AwaitingUser);
+        assert_eq!(provider_b.call_count(), 1);
+        assert_eq!(provider_a.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn council_prepare_pauses_council_on_resume_resolution_failure_and_keeps_legacy_digest() {
+        let (_dir, store) = setup_store();
+        let provider = ScriptedProvider::new(vec![&valid_payload_json("Plan", &["a"])]);
+        let mut req = scoped_request(provider.clone());
+        req.participants[0].profile = Some(SeatProfile::OneShotCli {
+            cli: "codex".into(),
+        });
+        interrupt(&store, &mut req, 1).await;
+        let id = req.council_id.clone().unwrap();
+
+        let mut seen_plan = None;
+        let err = CouncilOptions {
+            council_id: Some(id.clone()),
+            ticket_id: None,
+            level: None,
+            preference: None,
+            prompt: "Original task".into(),
+            seats: None,
+            review_mode: None,
+        }
+        .prepare(&store, "/tmp/repo".into(), Some("hub".into()), |_, _| {
+            seen_plan = current_resume_seat_plan();
+            Err(Error::Refused(
+                "Council paused: one-shot CLI 'codex' no longer available".into(),
+            ))
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(err, Error::Refused(ref msg) if msg.contains("codex")));
+        assert!(matches!(seen_plan, Some(ResumeSeatPlan::Frozen(ref fs)) if fs.len() == 1));
+        let paused = store.council(&id).unwrap();
+        assert_eq!(paused.status, CouncilStatus::AwaitingUser);
+        assert_eq!(
+            paused.escalation_reasons,
+            vec!["Council paused: one-shot CLI 'codex' no longer available"]
+        );
+        assert_eq!(provider.call_count(), 0);
+
+        // Verify a legacy plan without frozen_seats still loads and exposes Legacy.
+        let legacy_seats = vec![polyclave_proto::RolePresetDto {
+            role: polyclave_proto::AgentRole::CouncilSeat,
+            vendor: Vendor::Codex,
+            model: Some("test-model".into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            updated_at: String::new(),
+        }];
+        let legacy_plan = Plan::legacy_for_test(
+            legacy_seats,
+            PlanningPreference::Balanced,
+            "/tmp/repo",
+            None,
+            "Legacy topic",
+            CouncilLevel::Detail,
+        )
+        .unwrap();
+        let legacy_council = store
+            .create_council_for_hub(
+                NewCouncil {
+                    ticket_id: None,
+                    repo_cwd: "/tmp/repo".into(),
+                    level: CouncilLevel::Detail,
+                    preference: PlanningPreference::Balanced,
+                    prompt: "Legacy topic".into(),
+                },
+                Some("hub".into()),
+                Some(serde_json::to_string(&legacy_plan).unwrap()),
+            )
+            .unwrap();
+        let mut legacy_seen = None;
+        let legacy_err = CouncilOptions {
+            council_id: Some(legacy_council.id.clone()),
+            ticket_id: None,
+            level: None,
+            preference: None,
+            prompt: "Legacy topic".into(),
+            seats: None,
+            review_mode: None,
+        }
+        .prepare(&store, "/tmp/repo".into(), Some("hub".into()), |_, _| {
+            legacy_seen = current_resume_seat_plan();
+            Err(Error::Refused(
+                "Council paused: legacy council seat for vendor Codex matches 2 available profiles"
+                    .into(),
+            ))
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(legacy_err, Error::Refused(_)));
+        assert_eq!(legacy_seen, Some(ResumeSeatPlan::Legacy));
+        let legacy_after = store.council(&legacy_council.id).unwrap();
+        assert_eq!(legacy_after.status, CouncilStatus::AwaitingUser);
+        assert!(legacy_after.escalation_reasons[0].contains("2 available profiles"));
     }
 }

@@ -5344,6 +5344,7 @@ async fn council_mcode_seat_runs_in_a_detached_snapshot_of_head_and_removes_it()
                 reasoning_effort: None,
                 vendor: Vendor::Mcode,
                 model: "MiniMax-M4".into(),
+                profile: None,
                 provider: Arc::new(provider),
             }],
         },
@@ -5735,4 +5736,684 @@ async fn real_mcode_one_shot_under_seatbelt_denies_workdir_write_outside_write_a
         files.len(),
         real_home.display()
     );
+}
+
+#[tokio::test]
+async fn council_resume_pins_frozen_profile_across_reorder_and_pauses_when_removed() {
+    use polyclave_proto::{CouncilStatus, ReasoningEffort};
+    use std::sync::atomic::Ordering;
+
+    struct FakeProfileProvider {
+        summary: String,
+        revision: String,
+        block_on_call: Option<usize>,
+        entered: Arc<Notify>,
+        calls: AtomicUsize,
+        seen_models: Mutex<Vec<String>>,
+    }
+
+    impl FakeProfileProvider {
+        fn new(summary: &str, revision: &str, block_on_call: Option<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                summary: summary.to_owned(),
+                revision: revision.to_owned(),
+                block_on_call,
+                entered: Arc::new(Notify::new()),
+                calls: AtomicUsize::new(0),
+                seen_models: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl HubModelProvider for FakeProfileProvider {
+        fn complete(
+            &self,
+            request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                self.seen_models.lock().unwrap().push(request.model);
+                if self.block_on_call == Some(n) {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                let text = if n == 1 {
+                    &self.summary
+                } else {
+                    &self.revision
+                };
+                Ok(HubReply {
+                    text: json!({
+                        "summary": text,
+                        "approach": format!("Approach for {text}"),
+                        "touched_paths": ["src/lib.rs"],
+                        "public_interface_changes": false,
+                        "new_dependencies": [],
+                        "security_sensitive": false,
+                        "beyond_request": false,
+                        "open_questions": [],
+                        "pros": ["clean"],
+                        "cons": []
+                    })
+                    .to_string(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    async fn start_and_interrupt(
+        app: &Router,
+        hub: &Hub,
+        provider_b: &FakeProfileProvider,
+        prompt: &str,
+        model: &str,
+    ) -> String {
+        let args = json!({
+            "hub_session_id": "hub",
+            "prompt": prompt,
+            "level": "detail",
+            "preference": "balanced",
+            "review_mode": "milestone_cross_review",
+            "seats": [{
+                "role": "council_seat",
+                "vendor": "dsh",
+                "model": model,
+                "reasoning_effort": "high",
+                "updated_at": "initial"
+            }]
+        });
+        let req = app.clone().oneshot(authed_post("/api/councils", args));
+        tokio::pin!(req);
+        tokio::select! {
+            resp = &mut req => {
+                let resp = resp.unwrap();
+                let status = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                panic!("expected pending council for {prompt}, got {status}: {}", String::from_utf8_lossy(&body));
+            }
+            _ = provider_b.entered.notified() => {}
+        }
+        let meeting = hub
+            .store
+            .list_councils()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.prompt == prompt)
+            .unwrap();
+        meeting.id
+    }
+
+    fn seed_dsh_profiles(hub: &Hub, repo_cwd: &str) {
+        let repo = repo_cwd.to_owned();
+        hub.store
+            .write(move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
+                     VALUES('dsh-a','DSH A','openai_compat','http://127.0.0.1:1','acct-a','[\"beta-1\",\"shared\"]','2026-01-02T00:00:00Z'),
+                           ('dsh-b','DSH B','openai_compat','http://127.0.0.1:2','acct-b','[\"beta-1\",\"shared\"]','2026-01-01T00:00:00Z');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr-b','Manager B','manager','dsh',?1,'dsh-b','beta-1','2026-01-01T00:00:00Z'),
+                           ('mgr-a','Manager A','manager','dsh',?1,'dsh-a','beta-1','2026-01-02T00:00:00Z')",
+                    [&repo],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // 1. Reorder so vendor lookup finds dsh-a first: resume must stay on dsh-b and reuse checkpoint.
+    let (dir, hub, _rx) = test_hub().await;
+    let repo_cwd = dir.path().join("repo").to_str().unwrap().to_owned();
+    seed_dsh_profiles(&hub, &repo_cwd);
+    let provider_a = FakeProfileProvider::new("Plan from A", "Revision from A", None);
+    let provider_b = FakeProfileProvider::new("Plan from B", "Revision from B", Some(2));
+    hub.set_council_profile_provider("dsh-a", provider_a.clone());
+    hub.set_council_profile_provider("dsh-b", provider_b.clone());
+    let app = daemon_router(&hub);
+
+    let cid = start_and_interrupt(&app, &hub, &provider_b, "Reorder test", "default").await;
+    assert_eq!(provider_b.call_count(), 2);
+    assert_eq!(provider_a.call_count(), 0);
+    // Concrete model resolved from dsh-b's models_json ("beta-1"), not "default".
+    assert_eq!(
+        *provider_b.seen_models.lock().unwrap(),
+        vec!["beta-1", "beta-1"]
+    );
+
+    let raw_plan: String = hub
+        .store
+        .read({
+            let cid = cid.clone();
+            move |db| {
+                Ok(db.query_row(
+                    "SELECT execution_json FROM councils WHERE id=?1",
+                    [cid],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap();
+    let plan_json: Value = serde_json::from_str(&raw_plan).unwrap();
+    assert_eq!(
+        plan_json["frozen_seats"][0]["profile"],
+        json!({"kind": "profile", "id": "dsh-b"})
+    );
+    assert_eq!(plan_json["frozen_seats"][0]["model"], "beta-1");
+    assert_eq!(plan_json["frozen_seats"][0]["reasoning_effort"], "high");
+
+    // Reorder sessions so vendor lookup now finds dsh-a first.
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE sessions SET created_at='2025-01-01T00:00:00Z' WHERE id='mgr-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let reordered = hub.resolve_council_participants(&repo_cwd).unwrap();
+    assert_eq!(
+        reordered[0].profile,
+        Some(SeatProfile::Profile { id: "dsh-a".into() })
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": cid,
+                "prompt": "Reorder test"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["status"], "decided");
+    assert_eq!(
+        body["proposals"][0]["payload"]["summary"],
+        "Revision from B"
+    );
+    assert_eq!(provider_a.call_count(), 0);
+    // Proposal checkpoint was reused: only cross-review ran on resume (call #3).
+    assert_eq!(provider_b.call_count(), 3);
+
+    // 2. Removing the frozen profile pauses the council without calling dsh-a.
+    // Restore mgr-b ahead of mgr-a so the new council starts on dsh-b.
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE sessions SET created_at='2026-01-02T00:00:00Z' WHERE id='mgr-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let provider_b2 = FakeProfileProvider::new("Plan from B2", "Revision from B2", Some(2));
+    hub.set_council_profile_provider("dsh-b", provider_b2.clone());
+    let cid_removed =
+        start_and_interrupt(&app, &hub, &provider_b2, "Remove B test", "beta-1").await;
+    assert_eq!(provider_b2.call_count(), 2);
+    hub.store
+        .write(|db| {
+            db.execute_batch(
+                "DELETE FROM sessions WHERE id='mgr-b';
+                 DELETE FROM provider_profiles WHERE id='dsh-b';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": cid_removed,
+                "prompt": "Remove B test"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let err_body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        err_body["message"].as_str().unwrap_or("").contains("dsh-b"),
+        "{err_body}"
+    );
+    let paused = hub.store.council(&cid_removed).unwrap();
+    assert_eq!(paused.status, CouncilStatus::AwaitingUser);
+    assert!(paused
+        .escalation_reasons
+        .iter()
+        .any(|r| r.contains("dsh-b")));
+    assert_eq!(provider_a.call_count(), 0);
+    assert_eq!(provider_b2.call_count(), 2);
+
+    // 3. Removing the frozen model from dsh-b pauses without falling back to dsh-a.
+    hub.store
+        .write({
+            let repo = repo_cwd.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
+                     VALUES('dsh-b','DSH B','openai_compat','http://127.0.0.1:2','acct-b','[\"beta-1\",\"shared\"]','2026-01-01T00:00:00Z')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr-b','Manager B','manager','dsh',?1,'dsh-b','beta-1','2024-01-01T00:00:00Z')",
+                    [&repo],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let provider_b3 = FakeProfileProvider::new("Plan from B3", "Revision from B3", Some(2));
+    hub.set_council_profile_provider("dsh-b", provider_b3.clone());
+    let cid_model =
+        start_and_interrupt(&app, &hub, &provider_b3, "Remove model test", "beta-1").await;
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE sessions SET created_at='2023-01-01T00:00:00Z' WHERE id='mgr-a'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[\"shared\"]' WHERE id='dsh-b'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let resp = app
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": cid_model,
+                "prompt": "Remove model test"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let paused_model = hub.store.council(&cid_model).unwrap();
+    assert_eq!(paused_model.status, CouncilStatus::AwaitingUser);
+    assert!(paused_model
+        .escalation_reasons
+        .iter()
+        .any(|r| r.contains("dsh-b") && r.contains("beta-1")));
+    assert_eq!(provider_a.call_count(), 0);
+    assert_eq!(provider_b3.call_count(), 2);
+
+    // 4. One-shot CLI seat stays frozen to OneShotCli even after a manager session is registered.
+    // Use Vendor::Mcode so the test never reads a host login directory in the sandbox.
+    let mut cli_req = polyclave_hub::council::CouncilOptions {
+        council_id: None,
+        ticket_id: None,
+        level: Some(polyclave_proto::CouncilLevel::Detail),
+        preference: Some(polyclave_proto::PlanningPreference::Balanced),
+        prompt: "One-shot pin".into(),
+        seats: Some(vec![RolePresetDto {
+            role: AgentRole::CouncilSeat,
+            vendor: Vendor::Mcode,
+            model: Some("default".into()),
+            reasoning_effort: Some(ReasoningEffort::Low),
+            updated_at: String::new(),
+        }]),
+        review_mode: None,
+    }
+    .prepare(
+        &hub.store,
+        repo_cwd.clone(),
+        Some("hub".into()),
+        |repo, seats| hub.resolve_policy_council_participants(repo, seats),
+    )
+    .unwrap();
+    assert_eq!(
+        cli_req.participants[0].profile,
+        Some(SeatProfile::OneShotCli {
+            cli: "mcode".into()
+        })
+    );
+    let cli_blocker = FakeProfileProvider::new("CLI plan", "CLI rev", Some(1));
+    cli_req.participants[0].provider = cli_blocker.clone();
+    {
+        let start = polyclave_hub::council::start_council(&hub.store, cli_req);
+        tokio::pin!(start);
+        tokio::select! {
+            res = &mut start => panic!("expected pending cli council, got {:?}", res.unwrap().status),
+            _ = cli_blocker.entered.notified() => {}
+        }
+    }
+    let cli_council = hub
+        .store
+        .list_councils()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.prompt == "One-shot pin")
+        .unwrap();
+    hub.store.builtin_profiles().unwrap();
+    hub.store
+        .write({
+            let repo = repo_cwd.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr-mcode','Manager Mcode','manager','mcode',?1,'builtin-mcode','default','2022-01-01T00:00:00Z')",
+                    [&repo],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let resumed_cli = polyclave_hub::council::CouncilOptions {
+        council_id: Some(cli_council.id),
+        ticket_id: None,
+        level: None,
+        preference: None,
+        prompt: "One-shot pin".into(),
+        seats: None,
+        review_mode: None,
+    }
+    .prepare(&hub.store, repo_cwd, Some("hub".into()), |repo, seats| {
+        hub.resolve_policy_council_participants(repo, seats)
+    })
+    .unwrap();
+    assert_eq!(
+        resumed_cli.participants[0].profile,
+        Some(SeatProfile::OneShotCli {
+            cli: "mcode".into()
+        })
+    );
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn council_legacy_plan_requires_unique_vendor_profile() {
+    use polyclave_proto::{CouncilLevel, CouncilStatus, PlanningPreference, ReasoningEffort};
+    use std::sync::atomic::Ordering;
+
+    struct SimpleFake {
+        summary: String,
+        calls: AtomicUsize,
+    }
+
+    impl HubModelProvider for SimpleFake {
+        fn complete(
+            &self,
+            _request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(HubReply {
+                    text: json!({
+                        "summary": self.summary,
+                        "approach": "steps",
+                        "touched_paths": ["src/a.rs"],
+                        "public_interface_changes": false,
+                        "new_dependencies": [],
+                        "security_sensitive": false,
+                        "beyond_request": false,
+                        "open_questions": [],
+                        "pros": ["simple"],
+                        "cons": []
+                    })
+                    .to_string(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 64];
+            for (i, slot) in w.iter_mut().take(16).enumerate() {
+                *slot = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        h.iter().map(|v| format!("{v:08x}")).collect()
+    }
+
+    fn legacy_execution_json(repo_cwd: &str, prompt: &str) -> String {
+        let seats = vec![RolePresetDto {
+            role: AgentRole::CouncilSeat,
+            vendor: Vendor::Dsh,
+            model: Some("beta-1".into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            updated_at: String::new(),
+        }];
+        let sys = "You are an independent technical planner participating in a blind architecture council. \
+Respond ONLY with a valid JSON object matching this exact schema (no markdown commentary): \
+{\"summary\": string, \"approach\": string, \"touched_paths\": string[], \
+\"public_interface_changes\": bool, \"new_dependencies\": string[], \
+\"security_sensitive\": bool, \"beyond_request\": bool, \"open_questions\": string[], \
+\"pros\": string[], \"cons\": string[]}. \
+Do not mention your vendor or model name anywhere in the JSON.";
+        let bytes = serde_json::to_vec(&(
+            "polyclave-council:v1",
+            (
+                "plan",
+                repo_cwd,
+                Option::<&str>::None,
+                prompt,
+                CouncilLevel::Detail,
+                PlanningPreference::Balanced,
+                Some(ReviewMode::DailyHeterogeneous),
+                &seats,
+                sys,
+                2usize,
+            ),
+        ))
+        .unwrap();
+        let digest = format!("v1:{}", sha256_hex(&bytes));
+        json!({
+            "seats": seats,
+            "review_mode": "daily_heterogeneous",
+            "preference": "balanced",
+            "digest": digest
+        })
+        .to_string()
+    }
+
+    let (dir, hub, _rx) = test_hub().await;
+    let repo_cwd = dir.path().join("repo").to_str().unwrap().to_owned();
+    let provider_a = Arc::new(SimpleFake {
+        summary: "Legacy A".into(),
+        calls: AtomicUsize::new(0),
+    });
+    let provider_b = Arc::new(SimpleFake {
+        summary: "Legacy B".into(),
+        calls: AtomicUsize::new(0),
+    });
+    hub.set_council_profile_provider("dsh-a", provider_a.clone());
+    hub.set_council_profile_provider("dsh-b", provider_b.clone());
+    hub.store
+        .write({
+            let repo = repo_cwd.clone();
+            move |db| {
+                db.execute_batch(
+                    "INSERT INTO provider_profiles(id,display_name,kind,base_url,keyring_account,models_json,created_at)
+                     VALUES('dsh-a','DSH A','openai_compat','http://127.0.0.1:1','acct-a','[\"beta-1\"]','2026-01-01T00:00:00Z'),
+                           ('dsh-b','DSH B','openai_compat','http://127.0.0.1:2','acct-b','[\"beta-1\"]','2026-01-02T00:00:00Z');",
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr-a','Manager A','manager','dsh',?1,'dsh-a','beta-1','2026-01-01T00:00:00Z'),
+                           ('mgr-b','Manager B','manager','dsh',?1,'dsh-b','beta-1','2026-01-02T00:00:00Z')",
+                    [&repo],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+    let make_legacy = |prompt: &str| {
+        hub.store
+            .create_council_for_hub(
+                polyclave_store::NewCouncil {
+                    ticket_id: None,
+                    repo_cwd: repo_cwd.clone(),
+                    level: CouncilLevel::Detail,
+                    preference: PlanningPreference::Balanced,
+                    prompt: prompt.to_owned(),
+                },
+                Some("hub".into()),
+                Some(legacy_execution_json(&repo_cwd, prompt)),
+            )
+            .unwrap()
+    };
+
+    // Two matching profiles -> pause without calling any provider.
+    let two = make_legacy("Legacy two");
+    let resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": two.id,
+                "prompt": "Legacy two"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let two_after = hub.store.council(&two.id).unwrap();
+    assert_eq!(two_after.status, CouncilStatus::AwaitingUser);
+    assert!(two_after
+        .escalation_reasons
+        .iter()
+        .any(|r| r.contains("2 available profiles")));
+    assert_eq!(provider_a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider_b.calls.load(Ordering::SeqCst), 0);
+
+    // One matching profile (dsh-b only) -> resumes on dsh-b.
+    hub.store
+        .write(|db| {
+            db.execute("DELETE FROM sessions WHERE id='mgr-a'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let one = make_legacy("Legacy one");
+    let resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": one.id,
+                "prompt": "Legacy one"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["status"], "decided");
+    assert_eq!(body["proposals"][0]["payload"]["summary"], "Legacy B");
+    assert_eq!(provider_a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider_b.calls.load(Ordering::SeqCst), 1);
+
+    // Zero matching profiles -> pause without calling any provider.
+    hub.store
+        .write(|db| {
+            db.execute("DELETE FROM sessions WHERE id='mgr-b'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let zero = make_legacy("Legacy zero");
+    let resp = app
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": zero.id,
+                "prompt": "Legacy zero"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let zero_after = hub.store.council(&zero.id).unwrap();
+    assert_eq!(zero_after.status, CouncilStatus::AwaitingUser);
+    assert!(zero_after
+        .escalation_reasons
+        .iter()
+        .any(|r| r.contains("no matching available profile")));
+    assert_eq!(provider_a.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider_b.calls.load(Ordering::SeqCst), 1);
+    hub.close().await;
 }
