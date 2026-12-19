@@ -3481,3 +3481,758 @@ async fn lead_merge_settlement_refuses_merge_commit_and_non_ancestor_base_in_run
 
     hub.close().await;
 }
+
+#[test]
+fn validate_git_cherry_lines_rejects_malformed_trailing_lines() {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let sha2 = "fedcba9876543210fedcba9876543210fedcba98";
+    assert_eq!(
+        validate_git_cherry_lines(&format!("- {sha1}\n+ {sha2}\n")),
+        Ok(())
+    );
+    assert_eq!(
+        validate_git_cherry_lines(&format!("+ {sha1}\ngarbage\n")),
+        Err(GitCherryParseError::UnexpectedLine("garbage".to_owned()))
+    );
+    assert_eq!(
+        validate_git_cherry_lines(&format!("+ {sha1}\n\n")),
+        Err(GitCherryParseError::UnexpectedLine(String::new()))
+    );
+    assert_eq!(
+        validate_git_cherry_lines(&format!("+ {sha1}\n+ deadbeef\n")),
+        Err(GitCherryParseError::UnexpectedLine("+ deadbeef".to_owned()))
+    );
+}
+
+fn create_squash_commit(repo: &FsPath, parent: &str, tree_from: &str, msg: &str) -> String {
+    let tree = git_cmd(repo, &["rev-parse", &format!("{tree_from}^{{tree}}")]);
+    git_cmd(repo, &["commit-tree", &tree, "-p", parent, "-m", msg])
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_accepts_exact_squash_chain_reopens_replays_and_closes_done() {
+    let (dir, hub, _rx) = test_hub().await;
+    let db_path = dir.path().join("hub.db");
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Two chained Runs spanning 3 commits on a lead branch (Run 1: 1 commit, Run 2: 2 commits).
+    git_cmd(&repo, &["checkout", "-b", "lead/squash-chain"]);
+    std::fs::write(repo.join("part1.txt"), "part 1\n").unwrap();
+    git_cmd(&repo, &["add", "part1.txt"]);
+    git_cmd(&repo, &["commit", "-m", "run1 commit1"]);
+    let r1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    std::fs::write(repo.join("part2.txt"), "part 2\n").unwrap();
+    git_cmd(&repo, &["add", "part2.txt"]);
+    git_cmd(&repo, &["commit", "-m", "run2 commit1"]);
+    std::fs::write(repo.join("part3.txt"), "part 3\n").unwrap();
+    git_cmd(&repo, &["add", "part3.txt"]);
+    git_cmd(&repo, &["commit", "-m", "run2 commit2"]);
+    let r2_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    // Squash all 3 commits onto the exact same base, then add a later report commit on main.
+    git_cmd(&repo, &["checkout", "main"]);
+    git_cmd(&repo, &["merge", "--squash", "lead/squash-chain"]);
+    git_cmd(&repo, &["commit", "-m", "squash of 3 chained commits"]);
+    let squash_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("REPORT.md"), "handoff report\n").unwrap();
+    git_cmd(&repo, &["add", "REPORT.md"]);
+    git_cmd(&repo, &["commit", "-m", "later report on main"]);
+    let report_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    // Confirm the previous per-commit patch-equivalence verifier genuinely saw missing patches.
+    let cherry_r1 = run_clean_git(&repo, &["cherry", &squash_sha, &r1_sha, &base_sha]).unwrap();
+    assert!(cherry_r1.status.success());
+    assert!(matches!(
+        parse_git_cherry_output(std::str::from_utf8(&cherry_r1.stdout).unwrap()),
+        Err(GitCherryParseError::MissingCommit(_))
+    ));
+    let cherry_r2 = run_clean_git(&repo, &["cherry", &squash_sha, &r2_sha, &r1_sha]).unwrap();
+    assert!(cherry_r2.status.success());
+    assert!(matches!(
+        parse_git_cherry_output(std::str::from_utf8(&cherry_r2.stdout).unwrap()),
+        Err(GitCherryParseError::MissingCommit(_))
+    ));
+
+    // Seed two tickets: normal order and reversed timestamps (r2 created_at < r1 created_at).
+    for tid in ["t-squash-ok", "t-squash-reversed-ts"] {
+        insert_ticket(&hub.store, tid, "hub", &repo_str, 4, "active");
+    }
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let r1_db = r1_sha.clone();
+    let r2_db = r2_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-sq-1','W1','worker',?1,'api','m1','now'),
+                       ('w-sq-2','W2','worker',?1,'api','m1','now'),
+                       ('w-sq-3','W3','worker',?1,'api','m1','now'),
+                       ('w-sq-4','W4','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                 VALUES('r-sq-1','t-squash-ok','hub','w-sq-1','req-sq-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-19T00:00:01Z','2026-12-19T00:00:01Z'),
+                       ('r-sq-2','t-squash-ok','hub','w-sq-2','req-sq-2',?1,'agy','task2','mirror','lead/squash-chain',?3,?4,'done','agent',NULL,0,'2026-12-19T00:00:02Z','2026-12-19T00:00:02Z'),
+                       ('r-sq-rev-1','t-squash-reversed-ts','hub','w-sq-3','req-sq-rev-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-19T00:00:10Z','2026-12-19T00:00:10Z'),
+                       ('r-sq-rev-2','t-squash-reversed-ts','hub','w-sq-4','req-sq-rev-2',?1,'agy','task2','mirror','lead/squash-chain',?3,?4,'done','agent',NULL,0,'2026-12-19T00:00:01Z','2026-12-19T00:00:01Z')",
+                params![repo_db, base_db, r1_db, r2_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+
+    // Passing the later report SHA instead of the squash SHA is refused.
+    let report_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-squash-ok/settle-lead-merge",
+            json!({ "merged_sha": report_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(report_res.status(), StatusCode::CONFLICT);
+    assert!(hub
+        .store
+        .lead_merge_settlement("t-squash-ok")
+        .unwrap()
+        .is_none());
+
+    // Passing the exact squash SHA succeeds, does not auto-close, persists on reopen, replays idempotently, and closes done.
+    let settle_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-squash-ok/settle-lead-merge",
+            json!({ "merged_sha": squash_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(settle_res.status(), StatusCode::OK);
+    let settled_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(settle_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settled_json["ticket_id"], "t-squash-ok");
+    assert_eq!(settled_json["merged_sha"], squash_sha);
+    assert_eq!(settled_json["merger"], "merge-reviewer");
+    let verified_at = settled_json["verified_at"].as_str().unwrap().to_owned();
+    let runs = settled_json["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["run_id"], "r-sq-1");
+    assert_eq!(runs[0]["result_sha"], r1_sha);
+    assert_eq!(runs[0]["verified_by"], "squash_equivalent");
+    assert_eq!(runs[1]["run_id"], "r-sq-2");
+    assert_eq!(runs[1]["result_sha"], r2_sha);
+    assert_eq!(runs[1]["verified_by"], "squash_equivalent");
+    assert_eq!(
+        hub.store
+            .hub_ticket_mandate("t-squash-ok")
+            .unwrap()
+            .0
+            .status,
+        "active"
+    );
+
+    // Verify persisted evidence after reopening the SQLite store.
+    let reopened = Store::open(&db_path).unwrap();
+    let stored = reopened
+        .lead_merge_settlement("t-squash-ok")
+        .unwrap()
+        .expect("settlement persisted");
+    assert_eq!(stored.merged_sha, squash_sha);
+    assert_eq!(stored.merger, "merge-reviewer");
+    assert_eq!(stored.verified_at, verified_at);
+    assert_eq!(stored.runs.len(), 2);
+    assert!(stored.runs.iter().any(|r| r.run_id == "r-sq-1"
+        && r.result_sha == r1_sha
+        && r.verified_by == "squash_equivalent"));
+    assert!(stored.runs.iter().any(|r| r.run_id == "r-sq-2"
+        && r.result_sha == r2_sha
+        && r.verified_by == "squash_equivalent"));
+
+    // Idempotent repeat returns the same settlement.
+    let repeat_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-squash-ok/settle-lead-merge",
+            json!({ "merged_sha": squash_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(repeat_res.status(), StatusCode::OK);
+    let repeat_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(repeat_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(repeat_json["verified_at"], verified_at);
+    assert_eq!(repeat_json["merged_sha"], squash_sha);
+
+    // Normal close done succeeds after settlement.
+    let close_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-squash-ok/close",
+            json!({ "status": "done" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(close_res.status(), StatusCode::OK);
+    assert_eq!(
+        hub.store
+            .hub_ticket_mandate("t-squash-ok")
+            .unwrap()
+            .0
+            .status,
+        "done"
+    );
+
+    // Reversed timestamps still order by base/result linkage and settle cleanly.
+    let rev_res = app
+        .oneshot(authed_post(
+            "/api/tickets/t-squash-reversed-ts/settle-lead-merge",
+            json!({ "merged_sha": squash_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rev_res.status(), StatusCode::OK);
+    let rev_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rev_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rev_runs = rev_json["runs"].as_array().unwrap();
+    assert_eq!(rev_runs.len(), 2);
+    assert!(rev_runs
+        .iter()
+        .all(|r| r["verified_by"] == "squash_equivalent"));
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_squash_supports_multi_commit_single_run_and_manual_accept_rules() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Multi-commit single Run (2 commits).
+    git_cmd(&repo, &["checkout", "-b", "lead/multi-single"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git_cmd(&repo, &["add", "a.txt"]);
+    git_cmd(&repo, &["commit", "-m", "single run c1"]);
+    let c1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    git_cmd(&repo, &["add", "b.txt"]);
+    git_cmd(&repo, &["commit", "-m", "single run c2"]);
+    let c2_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    git_cmd(&repo, &["checkout", "main"]);
+    git_cmd(&repo, &["merge", "--squash", "lead/multi-single"]);
+    git_cmd(&repo, &["commit", "-m", "squash multi-commit single run"]);
+    let squash_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    // Single-commit Run squashed/amended on same base (must be refused: < 2 commits).
+    git_cmd(&repo, &["checkout", "-b", "lead/one-commit", &base_sha]);
+    std::fs::write(repo.join("only.txt"), "only\n").unwrap();
+    git_cmd(&repo, &["add", "only.txt"]);
+    git_cmd(&repo, &["commit", "-m", "only commit"]);
+    let only_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let one_squash_sha = create_squash_commit(&repo, &base_sha, &only_sha, "amended single commit");
+    git_cmd(&repo, &["branch", "one-squash-branch", &one_squash_sha]);
+    // Make one_squash_sha reachable from main via a separate ref update? Use a merge on main so main keeps squash_sha too.
+    git_cmd(&repo, &["checkout", "main"]);
+    git_cmd(
+        &repo,
+        &[
+            "merge",
+            "--no-ff",
+            "one-squash-branch",
+            "-m",
+            "include one-squash",
+        ],
+    );
+
+    for tid in [
+        "t-sq-single-multi",
+        "t-sq-single-one",
+        "t-sq-unresolved",
+        "t-sq-manual",
+    ] {
+        insert_ticket(&hub.store, tid, "hub", &repo_str, 4, "active");
+    }
+    let repo_db = repo_str.clone();
+    let base_db = base_sha.clone();
+    let c1_db = c1_sha.clone();
+    let c2_db = c2_sha.clone();
+    let only_db = only_sha.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('w-ms-1','W1','worker',?1,'api','m1','now'),
+                       ('w-ms-2','W2','worker',?1,'api','m1','now'),
+                       ('w-ms-3','W3','worker',?1,'api','m1','now'),
+                       ('w-ms-4','W4','worker',?1,'api','m1','now'),
+                       ('w-ms-5','W5','worker',?1,'api','m1','now'),
+                       ('w-ms-6','W6','worker',?1,'api','m1','now')",
+                [&repo_db],
+            )?;
+            db.execute(
+                "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                 VALUES('r-ms-1','t-sq-single-multi','hub','w-ms-1','req-ms-1',?1,'agy','task','mirror','main',?2,?4,'done','agent',NULL,0,'2026-12-19T00:00:01Z','2026-12-19T00:00:01Z'),
+                       ('r-one-1','t-sq-single-one','hub','w-ms-2','req-one-1',?1,'agy','task','mirror','main',?2,?5,'done','agent',NULL,0,'2026-12-19T00:00:01Z','2026-12-19T00:00:01Z'),
+                       ('r-unres-1','t-sq-unresolved','hub','w-ms-3','req-unres-1',?1,'agy','task','mirror','main',?2,?4,'done','agent',NULL,0,'2026-12-19T00:00:01Z','2026-12-19T00:00:01Z'),
+                       ('r-unres-2','t-sq-unresolved','hub','w-ms-4','req-unres-2',?1,'agy','pending','mirror','main',?4,NULL,'running',NULL,NULL,0,'2026-12-19T00:00:02Z','2026-12-19T00:00:02Z'),
+                       ('r-man-1','t-sq-manual','hub','w-ms-5','req-man-1',?1,'agy','task1','mirror','main',?2,?3,'done','agent',NULL,0,'2026-12-19T00:00:01Z','2026-12-19T00:00:01Z'),
+                       ('r-man-2','t-sq-manual','hub','w-ms-6','req-man-2',?1,'agy','task2','mirror','lead/multi-single',?3,?4,'done','user','accept',0,'2026-12-19T00:00:02Z','2026-12-19T00:00:02Z')",
+                params![repo_db, base_db, c1_db, c2_db, only_db],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let app = daemon_router(&hub);
+
+    // 1. Multi-commit single Run succeeds.
+    let multi_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-sq-single-multi/settle-lead-merge",
+            json!({ "merged_sha": squash_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(multi_res.status(), StatusCode::OK);
+    let multi_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(multi_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(multi_json["runs"][0]["verified_by"], "squash_equivalent");
+    assert_eq!(multi_json["runs"][0]["result_sha"], c2_sha);
+
+    // 2. Single-commit Run with identical diff keeps using patch_equivalent (not squash_equivalent).
+    let one_res = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-sq-single-one/settle-lead-merge",
+            json!({ "merged_sha": one_squash_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(one_res.status(), StatusCode::OK);
+    let one_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(one_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(one_json["runs"][0]["verified_by"], "patch_equivalent");
+
+    // 3. Unresolved Run rule preserved: closing done is still refused after settlement.
+    let unres_settle = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-sq-unresolved/settle-lead-merge",
+            json!({ "merged_sha": squash_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unres_settle.status(), StatusCode::OK);
+    let unres_close = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/tickets/t-sq-unresolved/close",
+            json!({ "status": "done" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unres_close.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        hub.store
+            .hub_ticket_mandate("t-sq-unresolved")
+            .unwrap()
+            .0
+            .status,
+        "active"
+    );
+
+    // 4. Manually accepted user Run is included and settled with squash_equivalent.
+    let man_res = app
+        .oneshot(authed_post(
+            "/api/tickets/t-sq-manual/settle-lead-merge",
+            json!({ "merged_sha": squash_sha, "merger": "merge-reviewer" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(man_res.status(), StatusCode::OK);
+    let man_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(man_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let man_runs = man_json["runs"].as_array().unwrap();
+    assert_eq!(man_runs.len(), 2);
+    assert!(man_runs
+        .iter()
+        .all(|r| r["verified_by"] == "squash_equivalent"));
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_squash_refuses_partial_extra_wrong_parent_merge_and_side_branch() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Two chained Runs spanning 3 commits.
+    git_cmd(&repo, &["checkout", "-b", "lead/sq-neg"]);
+    std::fs::write(repo.join("f1.txt"), "one\n").unwrap();
+    git_cmd(&repo, &["add", "f1.txt"]);
+    git_cmd(&repo, &["commit", "-m", "r1 c1"]);
+    let r1_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("f2.txt"), "two\n").unwrap();
+    git_cmd(&repo, &["add", "f2.txt"]);
+    git_cmd(&repo, &["commit", "-m", "r2 c1"]);
+    std::fs::write(repo.join("f3.txt"), "three\n").unwrap();
+    git_cmd(&repo, &["add", "f3.txt"]);
+    git_cmd(&repo, &["commit", "-m", "r2 c2"]);
+    let r2_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. Partial squash (only r1 content, missing r2).
+    let partial_squash = create_squash_commit(&repo, &base_sha, &r1_sha, "partial squash");
+
+    // 2. Extra content squash (r1 + r2 + extra.txt).
+    git_cmd(&repo, &["checkout", "-b", "lead/sq-extra", &r2_sha]);
+    std::fs::write(repo.join("extra.txt"), "extra\n").unwrap();
+    git_cmd(&repo, &["add", "extra.txt"]);
+    git_cmd(&repo, &["commit", "-m", "extra commit"]);
+    let extra_tree_src = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let extra_squash = create_squash_commit(&repo, &base_sha, &extra_tree_src, "extra squash");
+
+    // 3. Different parent with identical final tree.
+    git_cmd(&repo, &["checkout", "-b", "lead/other-parent", &base_sha]);
+    std::fs::write(repo.join("f1.txt"), "temp\n").unwrap();
+    git_cmd(&repo, &["add", "f1.txt"]);
+    git_cmd(&repo, &["commit", "-m", "different parent"]);
+    let other_parent = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let wrong_parent_squash =
+        create_squash_commit(&repo, &other_parent, &r2_sha, "wrong parent same tree");
+
+    // 4. Merge commit with first parent = base_sha and identical final tree.
+    let merge_same_tree = git_cmd(
+        &repo,
+        &[
+            "commit-tree",
+            &git_cmd(&repo, &["rev-parse", &format!("{r2_sha}^{{tree}}")]),
+            "-p",
+            &base_sha,
+            "-p",
+            &other_parent,
+            "-m",
+            "merge commit same tree",
+        ],
+    );
+
+    // 5. Exact valid squash kept on a side branch outside main.
+    let side_squash = create_squash_commit(&repo, &base_sha, &r2_sha, "exact squash on side");
+    git_cmd(&repo, &["branch", "side/squash", &side_squash]);
+
+    // Publish candidates 1..4 onto main (never side_squash).
+    git_cmd(&repo, &["checkout", "main"]);
+    for (branch, sha) in [
+        ("tmp-partial", &partial_squash),
+        ("tmp-extra", &extra_squash),
+        ("tmp-wrong-parent", &wrong_parent_squash),
+        ("tmp-merge-tree", &merge_same_tree),
+    ] {
+        git_cmd(&repo, &["branch", branch, sha]);
+        git_cmd(&repo, &["merge", "--no-ff", branch, "-m", branch]);
+    }
+
+    for tid in [
+        "t-sq-partial",
+        "t-sq-extra",
+        "t-sq-wrong-parent",
+        "t-sq-merge-tree",
+        "t-sq-side",
+    ] {
+        insert_ticket(&hub.store, tid, "hub", &repo_str, 4, "active");
+        let repo_db = repo_str.clone();
+        let base_db = base_sha.clone();
+        let r1_db = r1_sha.clone();
+        let r2_db = r2_sha.clone();
+        let w1 = format!("w-{tid}-1");
+        let w2 = format!("w-{tid}-2");
+        let r1_id = format!("r-{tid}-1");
+        let r2_id = format!("r-{tid}-2");
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES(?1,'W1','worker',?3,'api','m1','now'),
+                           (?2,'W2','worker',?3,'api','m1','now')",
+                    params![w1, w2, repo_db],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                     VALUES(?1,?3,'hub',?4,?1,?6,'agy','task1','mirror','main',?7,?8,'done','agent',NULL,0,'2026-12-19T00:00:01Z','2026-12-19T00:00:01Z'),
+                           (?2,?3,'hub',?5,?2,?6,'agy','task2','mirror','lead/sq-neg',?8,?9,'done','agent',NULL,0,'2026-12-19T00:00:02Z','2026-12-19T00:00:02Z')",
+                    params![r1_id, r2_id, tid, w1, w2, repo_db, base_db, r1_db, r2_db],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let app = daemon_router(&hub);
+    for (tid, sha, expected_reason) in [
+        (
+            "t-sq-partial",
+            &partial_squash,
+            "does not match final result tree",
+        ),
+        (
+            "t-sq-extra",
+            &extra_squash,
+            "does not match final result tree",
+        ),
+        (
+            "t-sq-wrong-parent",
+            &wrong_parent_squash,
+            "does not match first base",
+        ),
+        (
+            "t-sq-merge-tree",
+            &merge_same_tree,
+            "must have exactly 1 parent",
+        ),
+        ("t-sq-side", &side_squash, "is not in main"),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(authed_post(
+                &format!("/api/tickets/{tid}/settle-lead-merge"),
+                json!({ "merged_sha": sha, "merger": "merge-reviewer" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "{tid} must be refused");
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let msg = body["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(expected_reason),
+            "{tid}: expected `{expected_reason}` in `{msg}`"
+        );
+        assert!(
+            hub.store.lead_merge_settlement(tid).unwrap().is_none(),
+            "{tid} must not write partial settlement"
+        );
+    }
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn lead_merge_settlement_squash_refuses_broken_chains_empty_delta_and_zero_net_change() {
+    let (dir, hub, _rx) = test_hub().await;
+    let repo = dir.path().join("repo");
+    let base_sha = init_real_git_repo(&repo);
+    let repo_str = repo.to_str().unwrap().to_owned();
+
+    // Linear chain A -> B -> C -> D (3 commits).
+    git_cmd(&repo, &["checkout", "-b", "lead/sq-broken"]);
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    git_cmd(&repo, &["add", "b.txt"]);
+    git_cmd(&repo, &["commit", "-m", "commit B"]);
+    let b_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+    git_cmd(&repo, &["add", "c.txt"]);
+    git_cmd(&repo, &["commit", "-m", "commit C"]);
+    let c_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("d.txt"), "d\n").unwrap();
+    git_cmd(&repo, &["add", "d.txt"]);
+    git_cmd(&repo, &["commit", "-m", "commit D"]);
+    let d_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let squash_d = create_squash_commit(&repo, &base_sha, &d_sha, "squash A..D");
+
+    // Fork from A: A -> E.
+    git_cmd(&repo, &["checkout", "-b", "lead/sq-fork", &base_sha]);
+    std::fs::write(repo.join("e.txt"), "e\n").unwrap();
+    git_cmd(&repo, &["add", "e.txt"]);
+    git_cmd(&repo, &["commit", "-m", "commit E"]);
+    let e_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    // Empty Run delta: A -> temp_add -> temp_rm (tree == tree(A), 2 commits), then -> after_empty.
+    git_cmd(&repo, &["checkout", "-b", "lead/sq-empty-delta", &base_sha]);
+    std::fs::write(repo.join("tmp.txt"), "tmp\n").unwrap();
+    git_cmd(&repo, &["add", "tmp.txt"]);
+    git_cmd(&repo, &["commit", "-m", "add tmp"]);
+    git_cmd(&repo, &["rm", "tmp.txt"]);
+    git_cmd(&repo, &["commit", "-m", "remove tmp"]);
+    let empty_delta_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("real.txt"), "real\n").unwrap();
+    git_cmd(&repo, &["add", "real.txt"]);
+    git_cmd(&repo, &["commit", "-m", "real after empty delta"]);
+    let after_empty_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let squash_after_empty = create_squash_commit(
+        &repo,
+        &base_sha,
+        &after_empty_sha,
+        "squash after empty delta",
+    );
+
+    // Zero net change across two non-empty Runs: r1 adds z.txt, r2 deletes z.txt.
+    git_cmd(&repo, &["checkout", "-b", "lead/sq-zero-net", &base_sha]);
+    std::fs::write(repo.join("z.txt"), "z\n").unwrap();
+    git_cmd(&repo, &["add", "z.txt"]);
+    git_cmd(&repo, &["commit", "-m", "add z"]);
+    let zero_mid_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    git_cmd(&repo, &["rm", "z.txt"]);
+    git_cmd(&repo, &["commit", "-m", "remove z"]);
+    let zero_end_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    let squash_zero = create_squash_commit(&repo, &base_sha, &zero_end_sha, "zero net squash");
+
+    // Put squash commits on main.
+    git_cmd(&repo, &["checkout", "main"]);
+    for (branch, sha) in [
+        ("tmp-sq-d", &squash_d),
+        ("tmp-sq-after-empty", &squash_after_empty),
+        ("tmp-sq-zero", &squash_zero),
+    ] {
+        git_cmd(&repo, &["branch", branch, sha]);
+        git_cmd(&repo, &["merge", "--no-ff", branch, "-m", branch]);
+    }
+
+    struct ChainCase<'a> {
+        tid: &'static str,
+        links: [(&'a str, &'a str); 2],
+        merged_sha: &'a str,
+        expected_reason: &'a str,
+    }
+    let cases = [
+        ChainCase {
+            tid: "t-sq-missing-link",
+            links: [(&base_sha, &b_sha), (&c_sha, &d_sha)],
+            merged_sha: &squash_d,
+            expected_reason: "broken or disconnected",
+        },
+        ChainCase {
+            tid: "t-sq-fork",
+            links: [(&base_sha, &b_sha), (&base_sha, &e_sha)],
+            merged_sha: &squash_d,
+            expected_reason: "fork or duplicate base_sha",
+        },
+        ChainCase {
+            tid: "t-sq-duplicate",
+            links: [(&base_sha, &b_sha), (&base_sha, &b_sha)],
+            merged_sha: &squash_d,
+            expected_reason: "fork or duplicate base_sha",
+        },
+        ChainCase {
+            tid: "t-sq-cycle",
+            links: [(&b_sha, &c_sha), (&c_sha, &b_sha)],
+            merged_sha: &squash_d,
+            expected_reason: "not an ancestor",
+        },
+        ChainCase {
+            tid: "t-sq-empty-delta",
+            links: [
+                (&base_sha, &empty_delta_sha),
+                (&empty_delta_sha, &after_empty_sha),
+            ],
+            merged_sha: &squash_after_empty,
+            expected_reason: "empty net delta",
+        },
+        ChainCase {
+            tid: "t-sq-zero-net",
+            links: [(&base_sha, &zero_mid_sha), (&zero_mid_sha, &zero_end_sha)],
+            merged_sha: &squash_zero,
+            expected_reason: "zero net change",
+        },
+    ];
+
+    let app = daemon_router(&hub);
+    for ChainCase {
+        tid,
+        links,
+        merged_sha,
+        expected_reason,
+    } in cases
+    {
+        insert_ticket(&hub.store, tid, "hub", &repo_str, 4, "active");
+        let repo_db = repo_str.clone();
+        let owned_links: Vec<(String, String)> = links
+            .into_iter()
+            .map(|(b, r)| (b.to_owned(), r.to_owned()))
+            .collect();
+        hub.store
+            .write(move |db| {
+                for (i, (b, r)) in owned_links.into_iter().enumerate() {
+                    let wid = format!("w-{tid}-{i}");
+                    let rid = format!("r-{tid}-{i}");
+                    let ts = format!("2026-12-19T00:00:0{}Z", i + 1);
+                    db.execute(
+                        "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES(?1,'W','worker',?2,'api','m1','now')",
+                        params![wid, repo_db],
+                    )?;
+                    db.execute(
+                        "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,result_sha,status,result_source,resolution,review_only,created_at,updated_at)
+                         VALUES(?1,?2,'hub',?3,?1,?4,'agy','task','mirror','main',?5,?6,'done','agent',NULL,0,?7,?7)",
+                        params![rid, tid, wid, repo_db, b, r, ts],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(authed_post(
+                &format!("/api/tickets/{tid}/settle-lead-merge"),
+                json!({ "merged_sha": merged_sha, "merger": "merge-reviewer" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "{tid} must be refused");
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let msg = body["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(expected_reason),
+            "{tid}: expected `{expected_reason}` in `{msg}`"
+        );
+        assert!(
+            hub.store.lead_merge_settlement(tid).unwrap().is_none(),
+            "{tid} must not write partial settlement"
+        );
+    }
+
+    hub.close().await;
+}

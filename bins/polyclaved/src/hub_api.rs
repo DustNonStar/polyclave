@@ -66,6 +66,7 @@ mod one_shot;
 #[cfg(all(test, unix))]
 mod one_shot_tests;
 mod project_cleanup;
+mod squash;
 mod tools;
 pub use http::{mesh_router, router};
 use tools::tool_list;
@@ -558,6 +559,23 @@ fn parse_git_cherry_output(stdout: &str) -> Result<usize, GitCherryParseError> {
         return Err(GitCherryParseError::EmptyRange);
     }
     Ok(matched)
+}
+
+fn validate_git_cherry_lines(stdout: &str) -> Result<(), GitCherryParseError> {
+    for line in stdout.lines() {
+        if let Some(sha) = line.strip_prefix("- ") {
+            if !is_full_commit_sha(sha) {
+                return Err(GitCherryParseError::UnexpectedLine(line.to_owned()));
+            }
+        } else if let Some(sha) = line.strip_prefix("+ ") {
+            if !is_full_commit_sha(sha) {
+                return Err(GitCherryParseError::UnexpectedLine(line.to_owned()));
+            }
+        } else {
+            return Err(GitCherryParseError::UnexpectedLine(line.to_owned()));
+        }
+    }
+    Ok(())
 }
 
 /// The commit `repo` has checked out: the commit a council seat snapshot is
@@ -1789,9 +1807,10 @@ impl Hub {
         }
 
         let mut verified_runs = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            let mut run = candidate.run;
-            let base_sha = candidate.base_sha;
+        let mut missing_patch_err: Option<String> = None;
+        for candidate in &candidates {
+            let mut run = candidate.run.clone();
+            let base_sha = &candidate.base_sha;
             if !is_full_commit_sha(&run.result_sha) {
                 return Err(polyclave_store::Error::Refused(format!(
                     "run {} result_sha `{}` is not a valid commit SHA",
@@ -1825,7 +1844,7 @@ impl Hub {
                 continue;
             }
 
-            if !is_full_commit_sha(&base_sha) {
+            if !is_full_commit_sha(base_sha) {
                 return Err(polyclave_store::Error::Refused(format!(
                     "run {} result_sha {} is not an ancestor of {merged_sha} and base_sha `{base_sha}` is missing or not a valid commit SHA",
                     run.run_id, run.result_sha
@@ -1840,7 +1859,7 @@ impl Hub {
             if !base_commit.status.success()
                 || !String::from_utf8_lossy(&base_commit.stdout)
                     .trim()
-                    .eq_ignore_ascii_case(&base_sha)
+                    .eq_ignore_ascii_case(base_sha)
             {
                 return Err(polyclave_store::Error::Refused(format!(
                     "run {} result_sha {} is not an ancestor of {merged_sha} and base_sha {base_sha} is not a commit in `{repo_cwd}`",
@@ -1849,7 +1868,7 @@ impl Hub {
             }
             let base_is_ancestor = run_clean_git(
                 repo_path,
-                &["merge-base", "--is-ancestor", &base_sha, &run.result_sha],
+                &["merge-base", "--is-ancestor", base_sha, &run.result_sha],
             )
             .map_err(polyclave_store::Error::Refused)?;
             if !base_is_ancestor.status.success() {
@@ -1879,7 +1898,7 @@ impl Hub {
             }
             let cherry = run_clean_git(
                 repo_path,
-                &["cherry", &merged_sha, &run.result_sha, &base_sha],
+                &["cherry", &merged_sha, &run.result_sha, base_sha],
             )
             .map_err(polyclave_store::Error::Refused)?;
             if !cherry.status.success() {
@@ -1898,10 +1917,22 @@ impl Hub {
             let matched = match parse_git_cherry_output(stdout) {
                 Ok(matched) => matched,
                 Err(GitCherryParseError::MissingCommit(missing_sha)) => {
-                    return Err(polyclave_store::Error::Refused(format!(
-                        "run {} result_sha {} is not an ancestor of {merged_sha} and commit {missing_sha} has no patch-equivalent in {merged_sha}",
-                        run.run_id, run.result_sha
-                    )));
+                    if let Err(GitCherryParseError::UnexpectedLine(line)) =
+                        validate_git_cherry_lines(stdout)
+                    {
+                        return Err(polyclave_store::Error::Refused(format!(
+                            "run {} result_sha {} is not an ancestor of {merged_sha} and git cherry returned unexpected output `{line}`",
+                            run.run_id, run.result_sha
+                        )));
+                    }
+                    missing_patch_err.get_or_insert_with(|| {
+                        format!(
+                            "run {} result_sha {} is not an ancestor of {merged_sha} and commit {missing_sha} has no patch-equivalent in {merged_sha}",
+                            run.run_id, run.result_sha
+                        )
+                    });
+                    verified_runs.push(run);
+                    continue;
                 }
                 Err(GitCherryParseError::EmptyRange) => {
                     return Err(polyclave_store::Error::Refused(format!(
@@ -1924,7 +1955,7 @@ impl Hub {
                     &run.result_sha,
                     "--not",
                     &merged_sha,
-                    &base_sha,
+                    base_sha,
                 ],
             )
             .map_err(polyclave_store::Error::Refused)?;
@@ -1954,6 +1985,30 @@ impl Hub {
             }
             run.verified_by = "patch_equivalent".to_owned();
             verified_runs.push(run);
+        }
+
+        if let Some(missing_err) = missing_patch_err {
+            let squash_candidates: Vec<squash::SquashCandidate<'_>> = candidates
+                .iter()
+                .map(|c| squash::SquashCandidate {
+                    run_id: c.run.run_id.as_str(),
+                    base_sha: c.base_sha.as_str(),
+                    result_sha: c.run.result_sha.as_str(),
+                })
+                .collect();
+            if let Err(squash_err) = squash::verify_exact_squash_chain(
+                repo_path,
+                &repo_cwd,
+                &merged_sha,
+                &squash_candidates,
+            ) {
+                return Err(polyclave_store::Error::Refused(format!(
+                    "{missing_err}; {squash_err}"
+                )));
+            }
+            for run in &mut verified_runs {
+                run.verified_by = "squash_equivalent".to_owned();
+            }
         }
 
         self.store
