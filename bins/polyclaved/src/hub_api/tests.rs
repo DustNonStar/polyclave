@@ -1508,6 +1508,594 @@ async fn cli_model_discovery_routes_use_fixtures_and_user_patch() {
     hub.close().await;
 }
 
+#[cfg(unix)]
+mod dsh_discovery_isolation {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    const VALID_USER_PATCH: &str = "\
+- id: agent-default-model
+  config:
+    provider: alpha
+    model: first
+- id: providers
+  config:
+    providers:
+      alpha:
+        models:
+          - id: first
+      beta:
+        models:
+          - id: second
+- insert:
+    - id: synthetic-unapproved-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: synthetic-unapproved
+";
+
+    const INVALID_USER_PATCH: &str = "\
+- insert:
+    - id: synthetic-bad
+      name: '@deepseek-ai/dsh-mcp-client'
+\tbroken: [
+";
+
+    const SYNTHETIC_SECRET: &str = "SYNTHETIC_DSH_DISCOVERY_SECRET_9f2a7c";
+
+    const FAKE_DSH_FILTER_CHECK: &str = r#"
+[ "$#" -eq 7 ] && [ "$1" = --profile ] && [ "$2" = headless ] && [ "$3" = --patch ] && [ "$5" = --patch ] && [ "$7" = --dump-config ] || exit 1
+orig="$DSH_HOME/profiles/headless/cordis.patch.yml"
+[ "$4" != "$orig" ] && [ "$6" != "$orig" ] && [ "$6" != "$4" ] || exit 2
+cmp -s "$4" "$orig" || exit 3
+grep -q 'provider: alpha' "$4" && grep -q 'alpha:' "$4" && grep -q 'beta:' "$4" && grep -q 'id: second' "$4" || exit 4
+awk '
+  $0 == "- id: synthetic-unapproved-mcp" { saw = 1; next }
+  saw && $0 == "  disabled: true" { ok = 1; saw = 0; next }
+  { saw = 0 }
+  END { exit(ok ? 0 : 1) }
+' "$6" || exit 5
+! grep -q 'mcp-polyclave' "$6" && ! grep -q 'agent-default-model' "$6" && ! grep -q 'reasoningEffort' "$6" || exit 6
+"#;
+
+    const FAKE_DSH_VALID_OUTPUT: &str = r#"
+printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'
+"#;
+
+    fn write_exec(path: &std::path::Path, script: &str) {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn mkfifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    fn dsh_patch_path(dsh_home: &std::path::Path) -> PathBuf {
+        dsh_home
+            .join("profiles")
+            .join("headless")
+            .join("cordis.patch.yml")
+    }
+
+    fn dsh_discovery_scratch_dirs(state: &std::path::Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(state).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".dsh-discovery-")
+            {
+                found.push(entry.path());
+            }
+        }
+        found
+    }
+
+    fn assert_no_dsh_scratch(state: &std::path::Path) {
+        let leftover = dsh_discovery_scratch_dirs(state);
+        assert!(
+            leftover.is_empty(),
+            "expected no .dsh-discovery-* scratch dirs, found: {leftover:?}"
+        );
+    }
+
+    fn spawn_child(
+        exact_test: &str,
+        bin: &std::path::Path,
+        dsh_home: &std::path::Path,
+        extra_env: &[(&str, &std::ffi::OsStr)],
+    ) -> std::process::Output {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", exact_test, "--nocapture"])
+            .env("POLYCLAVE_DISCOVERY_CHILD", "1")
+            .env("DSH_HOME", dsh_home)
+            .env("HOME", dsh_home)
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    bin,
+                    std::path::Path::new("/usr/bin"),
+                    std::path::Path::new("/bin"),
+                ])
+                .unwrap(),
+            );
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        cmd.output().unwrap()
+    }
+
+    async fn get_dsh_models(app: &Router) -> (String, Vec<String>) {
+        let response = app
+            .clone()
+            .oneshot(authed_get("/api/profiles"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        let profiles: Value = serde_json::from_slice(&bytes).unwrap();
+        let dsh = profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "dsh-cli")
+            .unwrap();
+        let models = dsh["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_owned())
+            .collect();
+        (raw, models)
+    }
+
+    async fn read_fifo_lines(fifo: PathBuf, count: usize) -> Vec<String> {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                let mut lines = Vec::new();
+                while lines.len() < count {
+                    let file = std::fs::File::open(&fifo).unwrap();
+                    let reader = BufReader::new(file);
+                    for line in reader.lines() {
+                        let line = line.unwrap();
+                        if !line.is_empty() {
+                            lines.push(line);
+                            if lines.len() == count {
+                                break;
+                            }
+                        }
+                    }
+                }
+                lines
+            }),
+        )
+        .await
+        .expect("timed out waiting for fake dsh arrival FIFO")
+        .unwrap()
+    }
+
+    fn read_record_pair(path: &std::path::Path) -> (PathBuf, PathBuf) {
+        let content = std::fs::read_to_string(path).unwrap();
+        let mut lines = content.lines();
+        let snapshot = PathBuf::from(lines.next().unwrap());
+        let overlay = PathBuf::from(lines.next().unwrap());
+        (snapshot, overlay)
+    }
+
+    fn assert_overlay_filters_unapproved_mcp(overlay: &std::path::Path) {
+        let text = std::fs::read_to_string(overlay).unwrap();
+        assert!(text.contains("- id: synthetic-unapproved-mcp\n  disabled: true\n"));
+        assert!(!text.contains("mcp-polyclave"));
+        assert!(!text.contains("agent-default-model"));
+        assert!(!text.contains("reasoningEffort"));
+    }
+
+    #[tokio::test]
+    async fn invalid_yaml_fails_closed_then_valid_patch_works() {
+        let test_name =
+            "hub_api::tests::dsh_discovery_isolation::invalid_yaml_fails_closed_then_valid_patch_works";
+        if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let dsh_home = dir.path().join("dsh-home");
+            let marker = dir.path().join("child-ran");
+            std::fs::create_dir_all(&bin).unwrap();
+            let patch = dsh_patch_path(&dsh_home);
+            std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+            std::fs::write(&patch, INVALID_USER_PATCH).unwrap();
+            write_exec(
+                &bin.join("dsh"),
+                &format!(
+                    "#!/bin/sh\n: > \"$DSH_MARKER\"\n{FAKE_DSH_FILTER_CHECK}\n{FAKE_DSH_VALID_OUTPUT}\n"
+                ),
+            );
+            let output = spawn_child(
+                test_name,
+                &bin,
+                &dsh_home,
+                &[("DSH_MARKER", marker.as_os_str())],
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+            assert!(marker.exists());
+            return;
+        }
+        let dsh_home = PathBuf::from(std::env::var_os("DSH_HOME").unwrap());
+        let marker = PathBuf::from(std::env::var_os("DSH_MARKER").unwrap());
+        let patch = dsh_patch_path(&dsh_home);
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.store.builtin_profiles().unwrap();
+        let app = daemon_router(&hub);
+
+        let (_raw, models) = get_dsh_models(&app).await;
+        assert_eq!(models, vec!["default"]);
+        assert!(!marker.exists(), "invalid YAML must not launch dsh");
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), INVALID_USER_PATCH);
+        assert_no_dsh_scratch(&hub.state);
+
+        let rejected = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/sessions/hub/profile",
+                json!({"profile_id":"dsh-cli","model":"beta/second"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert!(!marker.exists(), "invalid YAML must not launch dsh on POST");
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), INVALID_USER_PATCH);
+        assert_no_dsh_scratch(&hub.state);
+
+        std::fs::write(&patch, VALID_USER_PATCH).unwrap();
+        let (_raw, models) = get_dsh_models(&app).await;
+        assert!(models.contains(&"alpha/first".to_owned()), "{models:?}");
+        assert!(models.contains(&"beta/second".to_owned()), "{models:?}");
+        assert!(marker.exists(), "valid YAML should launch filtered dsh");
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+        assert_no_dsh_scratch(&hub.state);
+
+        let accepted = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/sessions/hub/profile",
+                json!({"profile_id":"dsh-cli","model":"beta/second"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_no_dsh_scratch(&hub.state);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn absent_patch_still_discovers_without_scratch() {
+        let test_name =
+            "hub_api::tests::dsh_discovery_isolation::absent_patch_still_discovers_without_scratch";
+        if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let dsh_home = dir.path().join("empty-dsh-home");
+            let marker = dir.path().join("child-ran");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&dsh_home).unwrap();
+            assert!(!dsh_patch_path(&dsh_home).exists());
+            write_exec(
+                &bin.join("dsh"),
+                &format!(
+                    "#!/bin/sh\n[ \"$#\" -eq 3 ] && [ \"$1\" = --profile ] && [ \"$2\" = headless ] && [ \"$3\" = --dump-config ] || exit 1\n: > \"$DSH_MARKER\"\n{FAKE_DSH_VALID_OUTPUT}\n"
+                ),
+            );
+            let output = spawn_child(
+                test_name,
+                &bin,
+                &dsh_home,
+                &[("DSH_MARKER", marker.as_os_str())],
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(marker.exists());
+            assert!(!dsh_patch_path(&dsh_home).exists());
+            return;
+        }
+        let marker = PathBuf::from(std::env::var_os("DSH_MARKER").unwrap());
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.store.builtin_profiles().unwrap();
+        let app = daemon_router(&hub);
+
+        let (_raw, models) = get_dsh_models(&app).await;
+        assert!(models.contains(&"alpha/first".to_owned()), "{models:?}");
+        assert!(models.contains(&"beta/second".to_owned()), "{models:?}");
+        assert!(marker.exists());
+        assert_no_dsh_scratch(&hub.state);
+
+        let accepted = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/sessions/hub/profile",
+                json!({"profile_id":"dsh-cli","model":"beta/second"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_no_dsh_scratch(&hub.state);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn child_failure_hides_synthetic_secret_and_cleans_scratch() {
+        let test_name =
+            "hub_api::tests::dsh_discovery_isolation::child_failure_hides_synthetic_secret_and_cleans_scratch";
+        if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let dsh_home = dir.path().join("dsh-home");
+            let marker = dir.path().join("child-ran");
+            std::fs::create_dir_all(&bin).unwrap();
+            let patch = dsh_patch_path(&dsh_home);
+            std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+            std::fs::write(&patch, VALID_USER_PATCH).unwrap();
+            write_exec(
+                &bin.join("dsh"),
+                &format!(
+                    "#!/bin/sh\n{FAKE_DSH_FILTER_CHECK}\n: > \"$DSH_MARKER\"\nprintf '%s\\n' '- id: providers' '    providers:' '      leaked:' '        models:' '          - id: model' '    # {SYNTHETIC_SECRET}'\nprintf '%s\\n' '{SYNTHETIC_SECRET}' >&2\nexit 17\n"
+                ),
+            );
+            let output = spawn_child(
+                test_name,
+                &bin,
+                &dsh_home,
+                &[("DSH_MARKER", marker.as_os_str())],
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(!stdout.contains(SYNTHETIC_SECRET));
+            assert!(!stderr.contains(SYNTHETIC_SECRET));
+            assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+            assert!(marker.exists());
+            return;
+        }
+        let dsh_home = PathBuf::from(std::env::var_os("DSH_HOME").unwrap());
+        let marker = PathBuf::from(std::env::var_os("DSH_MARKER").unwrap());
+        let patch = dsh_patch_path(&dsh_home);
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.store.builtin_profiles().unwrap();
+        let app = daemon_router(&hub);
+
+        let (raw, models) = get_dsh_models(&app).await;
+        assert!(marker.exists(), "expected fake dsh to execute and fail");
+        assert_eq!(models, vec!["default"]);
+        assert!(!raw.contains(SYNTHETIC_SECRET));
+        assert!(!raw.contains("leaked/model"));
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+        assert_no_dsh_scratch(&hub.state);
+
+        let rejected = app
+            .clone()
+            .oneshot(authed_post(
+                "/api/sessions/hub/profile",
+                json!({"profile_id":"dsh-cli","model":"leaked/model"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let post_body = String::from_utf8(
+            rejected
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!post_body.contains(SYNTHETIC_SECRET));
+        assert_no_dsh_scratch(&hub.state);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_use_independent_scratch_files_and_clean_up() {
+        let test_name =
+            "hub_api::tests::dsh_discovery_isolation::concurrent_calls_use_independent_scratch_files_and_clean_up";
+        if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let dsh_home = dir.path().join("dsh-home");
+            let records = dir.path().join("records");
+            let arrived = dir.path().join("arrived");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&records).unwrap();
+            mkfifo(&arrived);
+            let patch = dsh_patch_path(&dsh_home);
+            std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+            std::fs::write(&patch, VALID_USER_PATCH).unwrap();
+            write_exec(
+                &bin.join("dsh"),
+                &format!(
+                    "#!/bin/sh\n{FAKE_DSH_FILTER_CHECK}\nprintf '%s\\n%s\\n' \"$4\" \"$6\" > \"$DSH_RECORDS/$$\"\nrel=\"$DSH_RECORDS/$$.release\"\nmkfifo \"$rel\" || exit 7\nprintf '%s\\n' \"$$\" > \"$DSH_ARRIVED\"\ncat \"$rel\" > /dev/null\n{FAKE_DSH_VALID_OUTPUT}\n"
+                ),
+            );
+            let output = spawn_child(
+                test_name,
+                &bin,
+                &dsh_home,
+                &[
+                    ("DSH_RECORDS", records.as_os_str()),
+                    ("DSH_ARRIVED", arrived.as_os_str()),
+                ],
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+            return;
+        }
+        let dsh_home = PathBuf::from(std::env::var_os("DSH_HOME").unwrap());
+        let records = PathBuf::from(std::env::var_os("DSH_RECORDS").unwrap());
+        let arrived = PathBuf::from(std::env::var_os("DSH_ARRIVED").unwrap());
+        let patch = dsh_patch_path(&dsh_home);
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.store.builtin_profiles().unwrap();
+        let app = daemon_router(&hub);
+
+        let app1 = app.clone();
+        let app2 = app.clone();
+        let t1 = tokio::spawn(async move { get_dsh_models(&app1).await });
+        let t2 = tokio::spawn(async move { get_dsh_models(&app2).await });
+
+        let pids = read_fifo_lines(arrived, 2).await;
+        let (snap1, ov1) = read_record_pair(&records.join(&pids[0]));
+        let (snap2, ov2) = read_record_pair(&records.join(&pids[1]));
+        let dir1 = snap1.parent().unwrap().to_path_buf();
+        let dir2 = snap2.parent().unwrap().to_path_buf();
+        let active_dirs = dsh_discovery_scratch_dirs(&hub.state);
+        let both_files_exist = snap1.is_file() && ov1.is_file() && snap2.is_file() && ov2.is_file();
+        let snap1_matches =
+            std::fs::read_to_string(&snap1).ok().as_deref() == Some(VALID_USER_PATCH);
+        let snap2_matches =
+            std::fs::read_to_string(&snap2).ok().as_deref() == Some(VALID_USER_PATCH);
+        let ov1_text = std::fs::read_to_string(&ov1).unwrap_or_default();
+        let ov2_text = std::fs::read_to_string(&ov2).unwrap_or_default();
+
+        // Release both children before asserting so neither is left waiting on panic.
+        let release_paths = vec![
+            records.join(format!("{}.release", pids[0])),
+            records.join(format!("{}.release", pids[1])),
+        ];
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                for rel in release_paths {
+                    let _ = std::fs::File::create(rel);
+                }
+            }),
+        )
+        .await
+        .expect("timed out releasing concurrent fake dsh children")
+        .unwrap();
+
+        let (_, models1) = t1.await.unwrap();
+        let (_, models2) = t2.await.unwrap();
+
+        assert_ne!(pids[0], pids[1]);
+        assert_ne!(snap1, snap2);
+        assert_ne!(ov1, ov2);
+        assert_ne!(dir1, dir2);
+        assert_eq!(active_dirs.len(), 2, "{active_dirs:?}");
+        assert!(dir1.starts_with(&hub.state) && dir2.starts_with(&hub.state));
+        assert!(dir1
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".dsh-discovery-"));
+        assert!(dir2
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".dsh-discovery-"));
+        assert!(both_files_exist);
+        assert!(snap1_matches && snap2_matches);
+        for text in [ov1_text, ov2_text] {
+            assert!(text.contains("- id: synthetic-unapproved-mcp\n  disabled: true\n"));
+            assert!(!text.contains("mcp-polyclave"));
+            assert!(!text.contains("agent-default-model"));
+            assert!(!text.contains("reasoningEffort"));
+        }
+        assert!(models1.contains(&"beta/second".to_owned()), "{models1:?}");
+        assert!(models2.contains(&"beta/second".to_owned()), "{models2:?}");
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+        assert_no_dsh_scratch(&hub.state);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_removes_scratch_and_preserves_user_patch() {
+        let test_name =
+            "hub_api::tests::dsh_discovery_isolation::cancellation_removes_scratch_and_preserves_user_patch";
+        if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let dsh_home = dir.path().join("dsh-home");
+            let records = dir.path().join("records");
+            let arrived = dir.path().join("arrived");
+            let release = dir.path().join("release");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&records).unwrap();
+            mkfifo(&arrived);
+            mkfifo(&release);
+            let patch = dsh_patch_path(&dsh_home);
+            std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+            std::fs::write(&patch, VALID_USER_PATCH).unwrap();
+            write_exec(
+                &bin.join("dsh"),
+                &format!(
+                    "#!/bin/sh\n{FAKE_DSH_FILTER_CHECK}\nprintf '%s\\n%s\\n' \"$4\" \"$6\" > \"$DSH_RECORDS/$$\"\nprintf '%s\\n' \"$$\" > \"$DSH_ARRIVED\"\nexec cat \"$DSH_RELEASE\" > /dev/null\n"
+                ),
+            );
+            let output = spawn_child(
+                test_name,
+                &bin,
+                &dsh_home,
+                &[
+                    ("DSH_RECORDS", records.as_os_str()),
+                    ("DSH_ARRIVED", arrived.as_os_str()),
+                    ("DSH_RELEASE", release.as_os_str()),
+                ],
+            );
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+            return;
+        }
+        let dsh_home = PathBuf::from(std::env::var_os("DSH_HOME").unwrap());
+        let records = PathBuf::from(std::env::var_os("DSH_RECORDS").unwrap());
+        let arrived = PathBuf::from(std::env::var_os("DSH_ARRIVED").unwrap());
+        let patch = dsh_patch_path(&dsh_home);
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.store.builtin_profiles().unwrap();
+        let app = daemon_router(&hub);
+
+        let task = tokio::spawn(async move { get_dsh_models(&app).await });
+        let pids = read_fifo_lines(arrived, 1).await;
+        let (snap, ov) = read_record_pair(&records.join(&pids[0]));
+        assert!(snap.is_file());
+        assert!(ov.is_file());
+        assert_overlay_filters_unapproved_mcp(&ov);
+        assert_eq!(dsh_discovery_scratch_dirs(&hub.state).len(), 1);
+
+        task.abort();
+        let result = task.await;
+        assert!(result.unwrap_err().is_cancelled());
+
+        assert_no_dsh_scratch(&hub.state);
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+        hub.close().await;
+    }
+}
+
 #[tokio::test]
 async fn missing_gate_run_has_specific_http_reason() {
     let (_dir, hub, _rx) = test_hub().await;
