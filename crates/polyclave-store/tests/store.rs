@@ -4457,6 +4457,438 @@ fn lead_merge_settlement_reads_old_rows_and_json_as_ancestor_and_persists_verifi
 }
 
 #[test]
+fn lead_merge_settlement_upgrades_legacy_check_schemas_and_preserves_constraints() {
+    // 1. Database predating verified_by (no verified_by column).
+    {
+        let (dir, store) = fixture();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "UPDATE runs SET status='done', result_sha='sha1', result_source='agent' WHERE id='run';
+                     INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('w_extra','w_extra','worker','repo','profile','test','now');
+                     INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                         mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                         VALUES('r_default','ticket','hub','w_extra','req_d','repo','codex','d','mirror','main','base','sha_d','done','agent','now','now');
+                     DROP TABLE ticket_lead_merges;
+                     CREATE TABLE ticket_lead_merges(
+                         ticket_id   TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                         run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                         result_sha  TEXT NOT NULL,
+                         merged_sha  TEXT NOT NULL,
+                         merger      TEXT NOT NULL,
+                         verified_at TEXT NOT NULL,
+                         PRIMARY KEY(ticket_id, run_id));
+                     INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at)
+                         VALUES('ticket', 'run', 'sha1', '1111111111111111111111111111111111111111', 'merge-reviewer', '2026-12-16T00:00:00Z');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+        let migrated = reopened.lead_merge_settlement("ticket").unwrap().unwrap();
+        assert_eq!(
+            migrated.merged_sha,
+            "1111111111111111111111111111111111111111"
+        );
+        assert_eq!(migrated.merger, "merge-reviewer");
+        assert_eq!(migrated.verified_at, "2026-12-16T00:00:00Z");
+        assert_eq!(migrated.runs.len(), 1);
+        assert_eq!(migrated.runs[0].run_id, "run");
+        assert_eq!(migrated.runs[0].result_sha, "sha1");
+        assert_eq!(migrated.runs[0].verified_by, "ancestor");
+
+        reopened
+            .read(|db| {
+                let extra: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ticket_lead_merges_rebuilt'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(extra, 0);
+                Ok(())
+            })
+            .unwrap();
+
+        // Constraints and default remain enforced after rebuild.
+        reopened
+            .write(|db| {
+                // Omitting verified_by defaults to 'ancestor'.
+                db.execute(
+                    "INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at)
+                     VALUES('ticket', 'r_default', 'sha_d', '1111111111111111111111111111111111111111', 'merge-reviewer', '2026-12-16T01:00:00Z')",
+                    [],
+                )?;
+                let default_method: String = db.query_row(
+                    "SELECT verified_by FROM ticket_lead_merges WHERE ticket_id='ticket' AND run_id='r_default'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(default_method, "ancestor");
+
+                // Primary key rejects duplicate (ticket_id, run_id).
+                assert!(db
+                    .execute(
+                        "INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at, verified_by)
+                         VALUES('ticket', 'r_default', 'sha_d', '1111111111111111111111111111111111111111', 'merge-reviewer', '2026-12-16T01:00:00Z', 'squash_equivalent')",
+                        [],
+                    )
+                    .is_err());
+
+                // CHECK rejects invalid values and NOT NULL rejects NULL.
+                assert!(db
+                    .execute(
+                        "UPDATE ticket_lead_merges SET verified_by='bogus' WHERE run_id='r_default'",
+                        [],
+                    )
+                    .is_err());
+                assert!(db
+                    .execute(
+                        "UPDATE ticket_lead_merges SET verified_by=NULL WHERE run_id='r_default'",
+                        [],
+                    )
+                    .is_err());
+
+                // squash_equivalent is accepted by the upgraded CHECK constraint.
+                db.execute(
+                    "UPDATE ticket_lead_merges SET verified_by='squash_equivalent' WHERE run_id='r_default'",
+                    [],
+                )?;
+
+                // ON DELETE CASCADE removes the child row when the parent run is deleted.
+                db.execute("DELETE FROM runs WHERE id='r_default'", [])?;
+                let remaining: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM ticket_lead_merges WHERE run_id='r_default'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(remaining, 0);
+                Ok(())
+            })
+            .unwrap();
+
+        // Re-recording migrated ancestor row as squash_equivalent is refused.
+        let mut conflicting = migrated.runs.clone();
+        conflicting[0].verified_by = "squash_equivalent".into();
+        assert!(matches!(
+            reopened.record_lead_merge_settlement(
+                "ticket",
+                "1111111111111111111111111111111111111111",
+                "merge-reviewer",
+                &conflicting,
+            ),
+            Err(Error::Refused(_))
+        ));
+
+        // Invalid verified_by is rejected with Error::Invalid.
+        let mut invalid = migrated.runs.clone();
+        invalid[0].verified_by = "other".into();
+        assert!(matches!(
+            reopened.record_lead_merge_settlement(
+                "ticket",
+                "1111111111111111111111111111111111111111",
+                "merge-reviewer",
+                &invalid,
+            ),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    // 2. Old 2-value CHECK schema (ancestor / patch_equivalent), including ALTER TABLE layout.
+    {
+        let (dir, store) = fixture();
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                         VALUES('w2','w2','worker','repo','profile','test','now'),
+                               ('w3','w3','worker','repo','profile','test','now');
+                     INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+                         VALUES('t_anc','hub','repo','Anc','{}','explicit_user',1,'active','now','now'),
+                               ('t_patch','hub','repo','Patch','{}','explicit_user',1,'active','now','now');
+                     INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                         mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                         VALUES('r_anc','t_anc','hub','w2','req_a','repo','codex','a','mirror','main','base','sha_a','done','agent','now','now'),
+                               ('r_patch','t_patch','hub','w3','req_p','repo','codex','p','mirror','main','base','sha_p','done','agent','now','now');
+                     DROP TABLE ticket_lead_merges;
+                     CREATE TABLE ticket_lead_merges(
+                         ticket_id   TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                         run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                         result_sha  TEXT NOT NULL,
+                         merged_sha  TEXT NOT NULL,
+                         merger      TEXT NOT NULL,
+                         verified_at TEXT NOT NULL,
+                         PRIMARY KEY(ticket_id, run_id));
+                     ALTER TABLE ticket_lead_merges
+                         ADD COLUMN verified_by TEXT NOT NULL DEFAULT 'ancestor' CHECK(verified_by IN ('ancestor','patch_equivalent'));
+                     INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at, verified_by)
+                         VALUES('t_anc', 'r_anc', 'sha_a', '2222222222222222222222222222222222222222', 'merge-reviewer', '2026-12-17T01:00:00Z', 'ancestor'),
+                               ('t_patch', 'r_patch', 'sha_p', '3333333333333333333333333333333333333333', 'merge-reviewer', '2026-12-17T02:00:00Z', 'patch_equivalent');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+        let anc = reopened.lead_merge_settlement("t_anc").unwrap().unwrap();
+        assert_eq!(anc.verified_at, "2026-12-17T01:00:00Z");
+        assert_eq!(anc.runs[0].verified_by, "ancestor");
+
+        let patch = reopened.lead_merge_settlement("t_patch").unwrap().unwrap();
+        assert_eq!(patch.verified_at, "2026-12-17T02:00:00Z");
+        assert_eq!(patch.runs[0].verified_by, "patch_equivalent");
+
+        // No extra temp table left behind.
+        reopened
+            .read(|db| {
+                let extra: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ticket_lead_merges_rebuilt'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(extra, 0);
+                Ok(())
+            })
+            .unwrap();
+
+        // Cascading delete works on migrated rows when deleting either parent run or ticket.
+        reopened
+            .write(|db| {
+                db.execute("DELETE FROM runs WHERE id='r_anc'", [])?;
+                let anc_left: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM ticket_lead_merges WHERE ticket_id='t_anc'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(anc_left, 0);
+
+                // Verify ticket_lead_merges DDL still declares both cascading FKs,
+                // primary key, default, and the expanded CHECK constraint.
+                let sql: String = db.query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='ticket_lead_merges'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert!(sql.contains("REFERENCES tickets(id) ON DELETE CASCADE"));
+                assert!(sql.contains("REFERENCES runs(id) ON DELETE CASCADE"));
+                assert!(sql.contains("PRIMARY KEY(ticket_id, run_id)"));
+                assert!(sql.contains("DEFAULT 'ancestor'"));
+                assert!(sql.contains(
+                    "CHECK(verified_by IN ('ancestor','patch_equivalent','squash_equivalent'))"
+                ));
+                Ok(())
+            })
+            .unwrap();
+
+        // Verify ticket deletion cascades directly when no other table blocks tickets deletion.
+        reopened
+            .write(|db| {
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+                         VALUES('t_del','hub','repo','Del','{}','explicit_user',1,'active','now','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at, verified_by)
+                         VALUES('t_del', 'r_patch', 'sha_p', '4444444444444444444444444444444444444444', 'merge-reviewer', '2026-12-17T03:00:00Z', 'squash_equivalent')",
+                    [],
+                )?;
+                db.execute("DELETE FROM tickets WHERE id='t_del'", [])?;
+                let left: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM ticket_lead_merges WHERE ticket_id='t_del'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(left, 0);
+                // The patch_equivalent row on t_patch for r_patch is untouched.
+                let still_there: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM ticket_lead_merges WHERE ticket_id='t_patch' AND run_id='r_patch' AND verified_by='patch_equivalent'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(still_there, 1);
+                Ok(())
+            })
+            .unwrap();
+
+        // CHECK rejects invalid values after upgrade.
+        reopened
+            .write(|db| {
+                assert!(db
+                    .execute(
+                        "UPDATE ticket_lead_merges SET verified_by='invalid' WHERE ticket_id='t_patch'",
+                        [],
+                    )
+                    .is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn lead_merge_settlement_persists_replays_and_rejects_conflicts_for_squash_equivalent() {
+    let (dir, store) = fixture();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "UPDATE runs SET status='done', result_sha='sha1', result_source='agent' WHERE id='run';
+                 INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w2','w2','worker','repo','profile','test','now');
+                 INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                     mirror_remote,base_branch,base_sha,result_sha,status,result_source,created_at,updated_at)
+                     VALUES('r2','ticket','hub','w2','req2','repo','codex','task2','mirror','main','sha1','sha2','done','agent','now','now');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (_, _, mut candidates) = store.lead_merge_candidates("ticket").unwrap();
+    assert_eq!(candidates.len(), 2);
+    for c in &mut candidates {
+        c.verified_by = "squash_equivalent".into();
+    }
+    let squash_sha = "5555555555555555555555555555555555555555";
+
+    // Incomplete candidate list is refused.
+    assert!(matches!(
+        store.record_lead_merge_settlement(
+            "ticket",
+            squash_sha,
+            "merge-reviewer",
+            &candidates[..1]
+        ),
+        Err(Error::Refused(_))
+    ));
+    assert!(store.lead_merge_settlement("ticket").unwrap().is_none());
+
+    // Invalid verified_by is rejected.
+    let mut bad = candidates.clone();
+    bad[1].verified_by = "approx_squash".into();
+    assert!(matches!(
+        store.record_lead_merge_settlement("ticket", squash_sha, "merge-reviewer", &bad),
+        Err(Error::Invalid(_))
+    ));
+    assert!(store.lead_merge_settlement("ticket").unwrap().is_none());
+
+    // Fresh write persists squash_equivalent for both runs.
+    let settled = store
+        .record_lead_merge_settlement("ticket", squash_sha, "merge-reviewer", &candidates)
+        .unwrap();
+    assert_eq!(settled.merged_sha, squash_sha);
+    assert_eq!(settled.merger, "merge-reviewer");
+    assert_eq!(settled.runs.len(), 2);
+    assert!(settled
+        .runs
+        .iter()
+        .all(|r| r.verified_by == "squash_equivalent"));
+
+    // Replay is idempotent and preserves verified_at.
+    let replayed = store
+        .record_lead_merge_settlement("ticket", squash_sha, "merge-reviewer", &candidates)
+        .unwrap();
+    assert_eq!(replayed, settled);
+
+    // Reopen preserves everything identically.
+    drop(store);
+    let reopened = Store::open(dir.path().join("state.sqlite")).unwrap();
+    let loaded = reopened.lead_merge_settlement("ticket").unwrap().unwrap();
+    assert_eq!(loaded, settled);
+
+    // Replay after reopen is still idempotent.
+    let replayed_after_reopen = reopened
+        .record_lead_merge_settlement("ticket", squash_sha, "merge-reviewer", &candidates)
+        .unwrap();
+    assert_eq!(replayed_after_reopen, settled);
+
+    // Conflicting verified_by, merged_sha, and merger are refused.
+    for other_method in ["ancestor", "patch_equivalent"] {
+        let mut conflicting = candidates.clone();
+        conflicting[1].verified_by = other_method.into();
+        assert!(matches!(
+            reopened.record_lead_merge_settlement(
+                "ticket",
+                squash_sha,
+                "merge-reviewer",
+                &conflicting,
+            ),
+            Err(Error::Refused(_))
+        ));
+    }
+    assert!(matches!(
+        reopened.record_lead_merge_settlement(
+            "ticket",
+            "6666666666666666666666666666666666666666",
+            "merge-reviewer",
+            &candidates,
+        ),
+        Err(Error::Refused(_))
+    ));
+    assert!(matches!(
+        reopened.record_lead_merge_settlement("ticket", squash_sha, "other-merger", &candidates),
+        Err(Error::Refused(_))
+    ));
+
+    // JSON default stays ancestor and squash_equivalent round-trips.
+    let legacy_json: polyclave_store::LeadMergeRunEvidence =
+        serde_json::from_str(r#"{"run_id":"r1","result_sha":"sha1"}"#).unwrap();
+    assert_eq!(legacy_json.verified_by, "ancestor");
+    let encoded = serde_json::to_string(&settled.runs[0]).unwrap();
+    let decoded: polyclave_store::LeadMergeRunEvidence = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, settled.runs[0]);
+    assert_eq!(decoded.verified_by, "squash_equivalent");
+}
+
+#[test]
+fn lead_merge_settlement_migration_rolls_back_on_invalid_existing_verified_by() {
+    let (dir, store) = fixture();
+    let path = dir.path().join("state.sqlite");
+    store
+        .write(|db| {
+            db.execute_batch(
+                "DROP TABLE ticket_lead_merges;
+                 CREATE TABLE ticket_lead_merges(
+                     ticket_id   TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+                     run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                     result_sha  TEXT NOT NULL,
+                     merged_sha  TEXT NOT NULL,
+                     merger      TEXT NOT NULL,
+                     verified_at TEXT NOT NULL,
+                     verified_by TEXT NOT NULL DEFAULT 'ancestor',
+                     PRIMARY KEY(ticket_id, run_id));
+                 INSERT INTO ticket_lead_merges(ticket_id, run_id, result_sha, merged_sha, merger, verified_at, verified_by)
+                     VALUES('ticket', 'run', 'sha1', '7777777777777777777777777777777777777777', 'merge-reviewer', '2026-12-17T00:00:00Z', 'invalid_method');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    assert!(Store::open(&path).is_err());
+
+    let db = Connection::open(&path).unwrap();
+    let leftover: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ticket_lead_merges_rebuilt'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leftover, 0);
+    let kept: String = db
+        .query_row(
+            "SELECT verified_by FROM ticket_lead_merges WHERE ticket_id='ticket' AND run_id='run'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, "invalid_method");
+}
+
+#[test]
 fn migrating_tickets_classifies_legacy_blocked_rows_and_preserves_reason_on_rebuild() {
     let (dir, store) = fixture();
     let path = dir.path().join("state.sqlite");

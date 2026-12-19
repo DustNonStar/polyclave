@@ -5,6 +5,24 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+const TICKET_LEAD_MERGES_VERIFIED_BY_CHECK: &str =
+    "CHECK(verified_by IN ('ancestor','patch_equivalent','squash_equivalent'))";
+
+fn ticket_lead_merges_ddl(table_name: &str, if_not_exists: bool) -> String {
+    let clause = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    format!(
+        "CREATE TABLE {clause}{table_name}(
+            ticket_id   TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+            run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            result_sha  TEXT NOT NULL,
+            merged_sha  TEXT NOT NULL,
+            merger      TEXT NOT NULL,
+            verified_at TEXT NOT NULL,
+            verified_by TEXT NOT NULL DEFAULT 'ancestor' {TICKET_LEAD_MERGES_VERIFIED_BY_CHECK},
+            PRIMARY KEY(ticket_id, run_id));"
+    )
+}
+
 // A hold is not a delivery ACK. Keep the original message, provenance and
 // request identity intact, but never replay a possibly executed instruction
 // as a new request (including after a profile change or thread rebuild).
@@ -18,15 +36,6 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             handle TEXT NOT NULL, model TEXT NOT NULL, digests_json TEXT NOT NULL,
             PRIMARY KEY(session_id,profile_id),
             FOREIGN KEY(session_id,profile_id) REFERENCES hub_provider_threads(session_id,profile_id) ON DELETE CASCADE);
-         CREATE TABLE IF NOT EXISTS ticket_lead_merges(
-            ticket_id   TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
-            run_id      TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
-            result_sha  TEXT NOT NULL,
-            merged_sha  TEXT NOT NULL,
-            merger      TEXT NOT NULL,
-            verified_at TEXT NOT NULL,
-            verified_by TEXT NOT NULL DEFAULT 'ancestor' CHECK(verified_by IN ('ancestor','patch_equivalent')),
-            PRIMARY KEY(ticket_id, run_id));
          CREATE TABLE IF NOT EXISTS stop_unknown_processes(
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
             source          TEXT NOT NULL CHECK(source IN ('hub_turn','one_shot')),
@@ -51,15 +60,32 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_hub_api_turn_events_turn
             ON hub_api_turn_events(turn_id);",
     )?;
+    db.execute_batch(&ticket_lead_merges_ddl("ticket_lead_merges", true))?;
     let has_verified_by: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ticket_lead_merges') WHERE name='verified_by')",
         [],
         |r| r.get(0),
     )?;
-    if !has_verified_by {
-        db.execute_batch(
-            "ALTER TABLE ticket_lead_merges ADD COLUMN verified_by TEXT NOT NULL DEFAULT 'ancestor' CHECK(verified_by IN ('ancestor','patch_equivalent'));",
-        )?;
+    let lead_merges_sql: String = db.query_row(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='ticket_lead_merges'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_verified_by || !lead_merges_sql.contains(TICKET_LEAD_MERGES_VERIFIED_BY_CHECK) {
+        let verified_by_expr = if has_verified_by {
+            "verified_by"
+        } else {
+            "'ancestor'"
+        };
+        let create_rebuilt = ticket_lead_merges_ddl("ticket_lead_merges_rebuilt", false);
+        db.execute_batch(&format!(
+            "{create_rebuilt}
+             INSERT INTO ticket_lead_merges_rebuilt(ticket_id, run_id, result_sha, merged_sha, merger, verified_at, verified_by)
+                 SELECT ticket_id, run_id, result_sha, merged_sha, merger, verified_at, {verified_by_expr}
+                 FROM ticket_lead_merges;
+             DROP TABLE ticket_lead_merges;
+             ALTER TABLE ticket_lead_merges_rebuilt RENAME TO ticket_lead_merges;"
+        ))?;
     }
     let has_blocked_reason: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tickets') WHERE name='blocked_reason')",
@@ -1483,9 +1509,12 @@ impl Store {
         expected_runs: &[LeadMergeRunEvidence],
     ) -> Result<LeadMergeSettlement> {
         for run in expected_runs {
-            if !matches!(run.verified_by.as_str(), "ancestor" | "patch_equivalent") {
+            if !matches!(
+                run.verified_by.as_str(),
+                "ancestor" | "patch_equivalent" | "squash_equivalent"
+            ) {
                 return Err(Error::Invalid(
-                    "verified_by must be ancestor or patch_equivalent",
+                    "verified_by must be ancestor, patch_equivalent, or squash_equivalent",
                 ));
             }
         }
