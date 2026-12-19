@@ -4,3 +4,4 @@
 - Self-check the changed behavior through its real entry point. State which checks used fixtures, which ran on the host and which need a different platform. [Verification](../superpowers/specs/v5/24-verification.md)
 - Keep the current Attempt isolated. Preserve recoverable work on cancellation or failure. A terminal status cannot prove that every commit was delivered. [Cleanup case](../superpowers/evals/2026-12-08-c1-cleanup-bug.md)
 - Record progress, test results and open questions. Submit the required receipt once for the exact candidate. Leave approval and merge to the authorized roles. [Handoff](../superpowers/specs/v5/20-handoff.md)
+- Run the repository's completeness tests (for example every store table classified for project deletion) and clippy with `--all-targets` for touched crates; give test-only helpers their callers' `cfg`. [Lessons 53, 54](../LESSONS.md)

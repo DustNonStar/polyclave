@@ -415,3 +415,39 @@ A unit that only a person can stop turns one hung step into an hour of nobody wo
 **Incident (2026-12-09).** The merge reviewer's quota ran out mid-job. The role moved to another model because HANDOFF.md held the state, the next steps and the exact API calls. The reviewer's helper scripts lived in a session scratch folder and did not survive the session; only the handover text did.
 
 **Rule.** Before a role stops (quota, end of day, model switch), it writes a handover a newcomer can act on alone: current state with SHAs, ordered next steps, and the commands and endpoints it uses. Nothing a successor needs lives only in a session's memory or temporary files.
+
+## 53. When a test enumerates every item of a kind, every work list that adds one names that test
+
+**Incident (2026-12-18/19, `stall-watch`, `a-recovery`).** `all_project_tables_are_classified_and_deleted` requires every store table to be classified for project deletion. Two jobs in a row added a table (`host_stall_settings`, `hub_api_turn_events`) without classifying it; neither Worker sandbox ran that test, so both failures first showed up in the merge reviewer's host gate and cost a fix Run each. After the rule went into the next work list, the miss did not recur.
+
+**Rule.** For each "completeness" test (all tables, all routes, all settings, all proto types), the work list of any job that may add such an item says so in one line and names the test. Workers run it even when they run only targeted tests.
+
+## 54. A green host gate on one OS is not a merge check; read CI for every OS before and after each merge
+
+**Incident (2026-12-09 to 12-17).** Merges were judged by the macOS host gate alone. `main` stayed red on `windows-latest` for eight days (Unix-only test code without `cfg`, POSIX path literals) and took two jobs to repair. Later, a test-only helper marked `#[cfg(test)]` whose only caller sat in a `#[cfg(all(test, unix))]` module failed Windows clippy as dead code (`a-recovery`, run 50450814456); macOS cannot see that class of error.
+
+**Rule.** Before every code merge, the branch head is green on every CI platform; after the merge, check `main`'s own run. A test-only helper carries the same `cfg` as its callers. Workers run `cargo clippy --all-targets -- -D warnings` for the crates they touch.
+
+## 55. A safety-net timeout in a test is sized for the slowest runner, and the test logs what it measured
+
+**Incident (2026-12-18, `stall-watch`).** The Windows acceptance test had a 25-second outer timeout. It took 22 s on the branch and 26.4 s on `main` an hour later, turning `main` red with no code change. The fix raised the outer bound to 120 s and printed the elapsed time; the next run took 19 s.
+
+**Rule.** Behaviour in tests is driven by events or exit codes (AGENTS rule 4); the outer timeout only stops a hang, so give it several times the measured duration on the slowest platform and print the measured time, so the next failure shows whether it was slowness or a hang.
+
+## 56. An agent started for a role inherits the user's whole tool environment unless it is stripped and checked
+
+**Incident (2026-12-18, reviewer MCP isolation).** A `review_only` dsh Run started with the user's headless profile could see 149 RunPod tools (create and delete pods on a paid account) and the user's GitHub tools. Nothing in the Run asked for them; they came with the profile. Read-only file access did not limit what those tools could do.
+
+**Rule.** Each role starts with no user MCP servers by default and gets only the tools its grant lists; after start, compare the actual tool list with the grant and stop on a mismatch (roadmap M02). Probes that list tools call none of them, and no test or probe ever calls a paid external service without the user's go.
+
+## 57. Credentials copied into an isolated home flow one way only
+
+**Incident (2026-12-17, agy token refresh).** agy refreshed its login token inside a Run by rename, turning the isolated home's link into a regular file. The first fix wrote the refreshed token back into the user's real login, guarded by a receipt. It was rejected: any Worker command can write the isolated file, so a prompt-injected Worker could have replaced the user's own login.
+
+**Rule.** Nothing a Run can write is ever copied into the user's source credentials. When an isolated credential diverges, discard it (unread) and relink from the source.
+
+## 58. Try a new model on a whole job behind the usual gates, then judge it by where its misses fall
+
+**Incident (2026-12-19, Gemini Helium in `a-recovery` and `a-config-notify`).** The model was described as suited to parallel small tasks, raising doubt about cross-crate changes. Over six Worker Runs it produced correct changes across store, core, hub and daemon with no design error; its misses were peripheral (a deletion registry, a CLI model-offer check, a Windows-only `cfg`), the same kind an earlier model made, and the host gate and independent review caught all of them before merge.
+
+**Rule.** Judge a new model by a full job run behind the unchanged host gate and independent review, not by its description. Record which class each miss belongs to; misses in peripheral sync are handled by work-list lines and gates, while design errors argue for another model.

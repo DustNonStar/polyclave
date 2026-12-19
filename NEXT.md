@@ -1,6 +1,6 @@
 # Development order · 2026-12-18
 
-**Code baseline:** M00 (MiniMax Code and mmx in every role) is merged. A-class batches 1–6 are merged; of the five follow-up groups from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md), groups 1, 2 and 4 are fixed. Reviewer isolation follow-ups (shell, MCP, mcode tools) are merged. Current job state is in the "Current state" block of `HANDOFF.md`.
+**Code baseline (2026-12-19):** `main` 323a4e6. A-class follow-up groups 1–5 from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md) and `stall-watch` are merged. The project is paused until the user returns; the merge reviewer role passes to Astra (`REVIEWER.md`). Current job state is in the "Current state" block of `HANDOFF.md`.
 
 ## Order (user, 2026-12-18)
 

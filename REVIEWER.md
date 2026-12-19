@@ -1,6 +1,48 @@
 # Reviewer handover
 
-## Current handoff · 2026-12-14
+## Current handoff · 2026-12-19 (Claude → Astra)
+
+You take over from Claude as **merge reviewer and planner** of Polyclave: write work lists, review the lead's branches, merge into `main`, and keep `HANDOFF.md`, `NEXT.md` and the docs current. The user chose Astra (through Codex) to use Codex quota; Claude's quota is not the constraint for this phase. Read this section, then `AGENTS.md`, `NEXT.md`, the top of `HANDOFF.md` (current state) and its last verdict, and [the review checklist](docs/lessons/reviewer.md). Lessons 46–58 in [docs/LESSONS.md](docs/LESSONS.md) are the most recent and most relevant.
+
+### State at handover
+
+- `main` = `323a4e6`, green on macOS and Windows CI. A-class follow-up groups 1–5 are merged (group 5 = `a-recovery` `bee3090` and `a-config-notify` `323a4e6`); `stall-watch` (the host ends a stuck command inside a Worker turn) is merged.
+- **The project is paused** (user, 2026-12-19). The lead (Hub session `s51f53f46`, on `dsh` / `deepseek-official/deepseek-flash`) was told to start nothing until the user returns. No Run is running, no Ticket is open, no reviewer timer is scheduled. Resume only when the user picks the next job.
+- The daemon `polyclaved` runs a debug build of `323a4e6` on `127.0.0.1:4310`, detached from any agent session (lesson 50).
+
+### Decisions recorded on 2026-12-19
+
+1. **Model choice per Task** ([spec 32 §3](docs/superpowers/specs/v5/32-task-workflows.md)): by default the lead dispatches exactly the vendor, model and effort the user named. If the user picks "automatic", the lead chooses by task difficulty among eligible candidates and records the model, effort and reason in the dispatch. Building the "automatic" option into the product is not yet scheduled; for now it is a lead behaviour.
+2. **Manager acceptance design** (branch `codex/manager-acceptance-docs`, `1216d16`, written by Codex from base `e879404`; adds spec 34 and edits `58-roadmap.md`, `58-modules.csv` and specs 08, 11, 17, 24, 26, 32, 33): **revise first, then merge.** It merges textually without conflicts, but its roadmap text predates the 2026-12-18 order (A-class first, then feature by feature: M02 tool floor, M09 Manager base, M10). Bring it in line with that order and with `NEXT.md`, keep the recorded decisions, and merge it as a docs-only change (privacy scan, no CI wait).
+3. Current dispatch models (user, 2026-12-18): Worker `agy` / `gemini-helium-high` / high; review `dsh` / `deepseek-official/deepseek-flash` / max, `review_only` (if dsh wrote the code, review with agy neon or claude sonnet). Helium passed its trial on group 5 (verdicts in `HANDOFF.md` and `docs/handoff/`). Whether Workers move to Codex models is the user's call; note that a Codex **reviewer** still cannot build (it stays `sandbox_mode="read-only"`, see the open follow-ups in `HANDOFF.md`).
+
+### Next work, in order (each only after the user picks it)
+
+1. Revise and merge the Manager acceptance docs (above).
+2. Loose gaps: settlement refuses squashed Run commits (today: close the Ticket `cancelled` with a note); Hub `HostToolsOnly` turn loss; `profile_models` passes the unfiltered dsh patch to `--dump-config`. Follow-ups from group 5 and stall-watch are in the verdicts (dry-run SQLite `-shm`/`-wal` sidecars; Windows hard-link prefix check; macOS `lsof` without a timeout; an idle dev server with a listening socket can be ended by the stall watch).
+3. M02 tool safety floor: every vendor's Runs, Hub turns and one-shots start without the user's MCP servers; after start compare the real tool list with the grant and stop on a mismatch (lesson 56).
+4. M09 Manager base, then M10, by the roadmap.
+
+### How the merge reviewer works here (the commands)
+
+- **Read the lead's messages:** `sqlite3 -readonly "file:$HOME/Library/Application Support/polyclave/polyclave.sqlite?mode=ro" "select id, created_at, source, text from messages where session_id='s51f53f46' and id > <last> order by id;"` (last read: 2926). The lead posts `early check ready: …` and `ready for merge review: polyclave/<run> @ <sha>` plus a HANDOFF report in a fenced block.
+- **Message the lead:** `POST http://127.0.0.1:4310/api/sessions/s51f53f46/messages` with `Authorization: Bearer <~/Library/Application Support/polyclave/local-auth.token>` and JSON `{"request_id": "<uuid>", "metadata": {"sender": "reviewer"}, "text": "…"}`. A message from the merge reviewer counts as the user's for the lead (budgets included), so state only what the user decided.
+- **Build the lead branch:** `git worktree add -B lead/<job> /private/tmp/polyclave-hc/<job> <result sha>`, rebase onto `origin/main`, append the lead report to `HANDOFF.md` as `docs(handoff): <job> lead report`, run `scripts/privacy-scan.sh` (no arguments) and push only on exit code 0 — never `scan | tail && push` (lesson in `HANDOFF.md`, 2026-12-16 leak). Never force-push: if the branch exists, use `lead/<job>-2`.
+- **Host gate** (in the worktree, in the background): `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace --no-fail-fast` (sum the `test result:` lines). Typical size now: 1301 tests.
+- **CI:** `gh run list --branch lead/<job>`; both `check` jobs (macOS, Windows) and `privacy-scan` must pass at the exact head (lesson 54). Do not sleep or poll inside a turn; schedule a one-off check for later instead.
+- **Merge:** fast-forward `main` to the lead branch (keep the lead's commits). Rotate `HANDOFF.md`: move the previous job section verbatim by **appending** to the current phase file (`docs/handoff/a-class-followups-2026-12-17.md` holds 21 sections; start a new phase file for the Manager/M02 phase) and update the index; append a verdict; commit `chore: <job> merge review`; scan; push.
+- **Settle the Ticket:** `POST http://127.0.0.1:4310/api/tickets/<id>/settle-lead-merge` with `{"merged_sha": "<sha>", "merger": "merge-reviewer (Astra)"}` (same bearer token). It links each Run by ancestry or patch equivalence; it refuses squashed commits — then close the Ticket `cancelled` with a note. Then close it `done` through the lead MCP (`polyclaved mcp-lead --state-dir "$HOME/Library/Application Support/polyclave"`, tool `close_ticket`).
+- **Clean up:** delete `lead/<job>` (remote and local), the Run branches `polyclave/<runId>` of the job, and the worktree.
+- **Restart the daemon after a merge that changes it**, only when no Run is running: `cargo build --locked -p polyclaved`; read the running daemon's `TMPDIR` with `ps -E -p <pid>`; `kill -TERM <pid>`; start the new build detached with a clean environment (`env -i HOME USER LOGNAME SHELL=/bin/zsh TMPDIR=<same> LANG=en_US.UTF-8 PATH=<same PATH as before> nohup ./target/debug/polyclaved >> /tmp/polyclave-hc/polyclaved.log 2>&1 &`), then check the log and the new tables or columns.
+
+### Hard limits (user)
+
+- Never call RunPod or the GitHub MCP tools in any test, probe or check; tell the lead the same in every dispatch. Paid services need the user's go.
+- Never copy credential bytes out of an isolated Run home into the user's own logins (lesson 57); never point a vendor app at an isolated home; never touch `isolated-homes/mcode-reviewer/auth/`, `~/.minimax`, `~/.minimax-code/install.json` or `.mcode-active`.
+- Real vendor checks (a real agy, dsh or mcode launch outside a Run) need the user's OK. Hand-check fixtures live under `/tmp/polyclave-hc/<job>/`.
+- Stop only processes you started. Report to the user in Chinese, and only merges, decisions the user must make, and real problems.
+
+## Previous handoff · 2026-12-14
 
 Use [NEXT.md](NEXT.md) for the current job and [AGENTS.md](AGENTS.md) for roles and branch rules. The project uses local Git, with GitHub optional. The designated Hub plans and dispatches work. Claude reviews the exact lead branch head and is the only merge reviewer for main. Read the [review checklist](docs/lessons/reviewer.md) and [audit closeout](docs/superpowers/audits/batch8-9/closeout.md) before planning follow-ups. Product design changes do not authorize a reviewer to edit or merge code in this documentation phase.
 
