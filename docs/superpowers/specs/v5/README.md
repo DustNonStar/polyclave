@@ -8,6 +8,7 @@
 
 | 工作 | 先读 | 核心约束 |
 |---|---|---|
+| 主控等待与唤醒 | [07](07-scheduling.md)、[19](19-budget.md) | 单项即时入账，同工单并行任务收齐后统一唤醒，需要介入时提前通知 |
 | Manager 功能验收 | [34](34-manager-acceptance.md)、[33](33-native-capabilities.md) | 对照设计操作真实软件，验收时默认完全访问，结束恢复普通权限 |
 | 工作流与验收 | [32](32-task-workflows.md)、[29](29-orchestration.md) | 按类型加载必要资源，核实问题归属与真实路径，按需盲评 |
 | 原生能力与蜂群 | [33](33-native-capabilities.md)、[07](07-scheduling.md)、[19](19-budget.md) | 分入口验证，区分外层 Run、内部任务和共享额度 |
