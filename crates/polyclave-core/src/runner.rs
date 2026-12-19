@@ -10,7 +10,7 @@ use polyclave_adapters::{
 };
 use polyclave_os::{
     boot_epoch, canonical_real_path, create_private_dir, hard_stop_excludes_writers,
-    spawn_supervised, SpawnSpec,
+    is_stop_unconfirmed, spawn_supervised, SpawnSpec,
 };
 use polyclave_proto::{
     AgentEvent, ChangeTopic, EndReason, ReasoningEffort, RunDto, RunStatus, TurnDto, TurnMode,
@@ -547,8 +547,11 @@ impl TurnRunner {
                         )
                     })?;
                 }
-                let (end, writer) = outcome.evidence(release?);
-                if end == EndReason::Exit && allow_correction {
+                let (end, mut writer) = outcome.evidence(release?);
+                if self.runs.attempt_has_possible_writer(work.attempt.id)? {
+                    writer = WriterCheck::Possible;
+                }
+                if end == EndReason::Exit && writer != WriterCheck::Possible && allow_correction {
                     self.revoke(turn)?;
                     let verdict = self.runs.verdict(&work, writer, Some(turn))?;
                     let retryable =
@@ -610,11 +613,19 @@ impl TurnRunner {
                     let number = work.attempt.attempt_no;
                     let settled = self.runs.store.write(move |db| {
                         let stamp = now(db)?;
-                        let (end, writer, attempt_status, run_status) = if never_started {
-                            ("never_started", "excluded", "interrupted", "interrupted")
-                        } else {
-                            ("host_lost", "possible", "cancelled", "needs_review")
-                        };
+                        let existing_possible: bool = db
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM turns WHERE attempt_id=?1 AND mode!='consult' AND writer_check='possible')",
+                                [aid],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(true);
+                        let (end, writer, attempt_status, run_status) =
+                            if never_started && !existing_possible {
+                                ("never_started", "excluded", "interrupted", "interrupted")
+                            } else {
+                                ("host_lost", "possible", "cancelled", "needs_review")
+                            };
                         let changed = db.execute(
                             "UPDATE turns SET status='interrupted',end_reason=?3,writer_check=?4,mcp_revoked=1,ended_at=?2
                              WHERE id=?1 AND status='running'",
@@ -738,6 +749,9 @@ impl TurnRunner {
         }
         let mut wrapper = match spawn_supervised(&spec) {
             Ok(s) => s,
+            Err(err) if is_stop_unconfirmed(&err) => {
+                return Exit::unconfirmed("worker supervisor stop unconfirmed during startup");
+            }
             Err(_) => return Exit::error("worker supervisor did not become ready"),
         };
         let identity = wrapper.identity().clone();
@@ -761,13 +775,25 @@ impl TurnRunner {
             )
         });
         if authorized.is_err() {
-            wrapper.kill_and_wait();
+            if let Err(err) = wrapper.try_kill_and_wait() {
+                if is_stop_unconfirmed(&err) {
+                    return Exit::unconfirmed(
+                        "could not confirm supervisor stop after authorization failure",
+                    );
+                }
+            }
             return Exit::error("could not authorize supervisor");
         }
         if cancel.load(Ordering::Acquire) || self.runs.ensure_accepting().is_err() {
-            let _ = wrapper.cancel();
-            if wrapper.wait().is_err() {
-                wrapper.kill_and_wait();
+            let cancelled = wrapper.cancel();
+            let waited = wrapper.wait();
+            if let Err(err) = cancelled.and(waited) {
+                let killed = wrapper.try_kill_and_wait();
+                if is_stop_unconfirmed(&err) || killed.as_ref().is_err_and(is_stop_unconfirmed) {
+                    return Exit::unconfirmed(
+                        "worker supervisor stop unconfirmed after cancellation",
+                    );
+                }
             }
             return Exit::cancelled();
         }

@@ -460,11 +460,18 @@ impl CommandTree {
             WAIT_TIMEOUT => Ok(None),
             WAIT_SIGNALED => {
                 let mut code = 0;
-                ok(unsafe { GetExitCodeProcess(raw(child), &mut code) })?;
+                if let Err(err) = ok(unsafe { GetExitCodeProcess(raw(child), &mut code) }) {
+                    self.drain()?;
+                    return Err(err);
+                }
                 self.drain()?;
                 Ok(Some(ExitStatus::from_raw(code)))
             }
-            _ => Err(io::Error::last_os_error()),
+            _ => {
+                let err = io::Error::last_os_error();
+                self.drain()?;
+                Err(err)
+            }
         }
     }
 
@@ -474,12 +481,12 @@ impl CommandTree {
         };
         let child = self.child.take().expect("command owns a process handle");
         let deadline = Instant::now() + KILL_WAIT_TIMEOUT;
-        if drain_job_until(&job, &child, deadline).is_err() {
-            // This broker cannot durably quarantine its workspace. Never let
-            // staging resume after uncertain writer exclusion. Closing the Job
-            // also requests termination; Drop must not start another timeout.
+        if let Err(err) = drain_job_until(&job, &child, deadline) {
+            // Closing the Job requests termination via KILL_ON_JOB_CLOSE;
+            // propagate StopUnconfirmed so callers durably quarantine the workspace.
+            let _ = unsafe { TerminateJobObject(raw(&job), 125) };
             drop(job);
-            std::process::abort();
+            return Err(super::unconfirmed(err));
         }
         Ok(())
     }
@@ -487,7 +494,9 @@ impl CommandTree {
 
 impl Drop for CommandTree {
     fn drop(&mut self) {
-        let _ = self.drain();
+        if let Err(err) = self.drain() {
+            let _ = writeln!(std::io::stderr(), "polyclave-os: {err}");
+        }
     }
 }
 

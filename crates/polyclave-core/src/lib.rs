@@ -17,3 +17,12 @@ pub enum GitError {
     #[error("Git operation failed: {0}")]
     Command(&'static str),
 }
+
+impl GitError {
+    /// Returns `true` when the host could not confirm that a Git command's
+    /// process tree stopped. Callers must quarantine the affected Attempt
+    /// rather than treating this as an ordinary Git failure.
+    pub fn is_stop_unconfirmed(&self) -> bool {
+        matches!(self, Self::Io(err) if polyclave_os::is_stop_unconfirmed(err))
+    }
+}

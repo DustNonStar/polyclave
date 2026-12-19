@@ -260,3 +260,91 @@ fn losing_ownership_never_turns_a_missing_process_into_confirmation() {
     ));
     assert!(!spec.released.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn spawn_supervised_returns_stop_unconfirmed_when_wrapper_with_helper_cannot_be_reaped() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct KillOnDrop(Arc<Mutex<Vec<i32>>>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Ok(pids) = self.0.lock() {
+                for &pid in pids.iter() {
+                    let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sup_pid_file = dir.path().join("supervisor.pid");
+    let helper_pid_file = dir.path().join("helper.pid");
+    let proceed_file = dir.path().join("proceed");
+    let exec_target = dir.path().join("vendor-supervisor-bin");
+    std::fs::write(
+        &exec_target,
+        format!(
+            r#"#!/bin/sh
+/bin/sh -c 'trap "" TERM; printf "%s\n" "$$" > "{0}.tmp" && /bin/mv "{0}.tmp" "{0}"; while [ ! -f "{1}" ]; do :; done; printf "not-ready\n"; exec /bin/sleep 300 >/dev/null 2>&1' &
+printf '%s\n' "$$" > "{2}.tmp" && /bin/mv "{2}.tmp" "{2}"
+exit 0
+"#,
+            helper_pid_file.display(),
+            proceed_file.display(),
+            sup_pid_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exec_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let wrapper = dir.path().join("supervisor-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", exec_target.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut spawn_spec = spec(dir.path());
+    spawn_spec.supervisor = wrapper;
+
+    let pids = Arc::new(Mutex::new(Vec::new()));
+    let _cleanup = KillOnDrop(pids.clone());
+    let reaper_pids = pids.clone();
+    let sup_path = sup_pid_file.clone();
+    let helper_path = helper_pid_file.clone();
+    let proc_path = proceed_file.clone();
+    let reaper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (sup_pid, helper_pid) = loop {
+            if let (Ok(s), Ok(h)) = (
+                std::fs::read_to_string(&sup_path),
+                std::fs::read_to_string(&helper_path),
+            ) {
+                break (
+                    s.trim().parse::<i32>().unwrap(),
+                    h.trim().parse::<i32>().unwrap(),
+                );
+            }
+            assert!(Instant::now() < deadline, "wrapper did not announce PIDs");
+            std::thread::yield_now();
+        };
+        reaper_pids.lock().unwrap().push(helper_pid);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(sup_pid, &mut status, 0) }, sup_pid);
+        std::fs::write(&proc_path, b"go").unwrap();
+    });
+
+    let err = spawn_supervised(&spawn_spec)
+        .err()
+        .expect("unconfirmed stop must error");
+    reaper.join().unwrap();
+    assert!(
+        polyclave_os::is_stop_unconfirmed(&err),
+        "expected StopUnconfirmed, got: {err}"
+    );
+    assert!(!spawn_spec.released.exists());
+}

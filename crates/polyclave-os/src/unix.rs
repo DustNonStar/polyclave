@@ -269,8 +269,9 @@ impl CommandTree {
     }
 
     pub(crate) fn drain(&mut self) -> io::Result<std::process::ExitStatus> {
-        drain_owned_group(self.0.take().expect("running command"))
-            .map_err(|err| io::Error::other(format!("command stop unconfirmed: {err}")))
+        drain_owned_group(self.0.take().expect("running command")).map_err(|err| {
+            super::unconfirmed(io::Error::other(format!("command stop unconfirmed: {err}")))
+        })
     }
 }
 

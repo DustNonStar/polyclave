@@ -80,12 +80,18 @@ impl MirrorManager {
                         Ok(())
                     }
                 })
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::Interrupted => {
-                        GitError::Invalid("Turn is no longer authorized to stage")
+                .map_err(|error| {
+                    if polyclave_os::is_stop_unconfirmed(&error) {
+                        GitError::Io(error)
+                    } else {
+                        match error.kind() {
+                            io::ErrorKind::Interrupted => {
+                                GitError::Invalid("Turn is no longer authorized to stage")
+                            }
+                            io::ErrorKind::TimedOut => GitError::Invalid("Host staging timed out"),
+                            _ => GitError::Io(error),
+                        }
                     }
-                    io::ErrorKind::TimedOut => GitError::Invalid("Host staging timed out"),
-                    _ => GitError::Io(error),
                 })
             });
             broker.validate_run(&attempt.run, repo)?;
@@ -124,17 +130,17 @@ impl MirrorManager {
                         number: prev_no,
                     };
                     let candidate_ref = candidate.full_ref();
-                    if broker
-                        .fetch(
-                            admin,
-                            &attempt.run.mirror,
-                            &format!("{candidate_ref}:refs/polyclave/revision"),
-                        )
-                        .is_ok()
-                        && broker.oid(admin, "refs/polyclave/revision")? == prior
-                    {
-                        matched = true;
-                        break;
+                    match broker.fetch(
+                        admin,
+                        &attempt.run.mirror,
+                        &format!("{candidate_ref}:refs/polyclave/revision"),
+                    ) {
+                        Ok(()) if broker.oid(admin, "refs/polyclave/revision")? == prior => {
+                            matched = true;
+                            break;
+                        }
+                        Err(err) if err.is_stop_unconfirmed() => return Err(err),
+                        _ => {}
                     }
                 }
                 if !matched {
@@ -200,7 +206,11 @@ impl MirrorManager {
                 Some(1) => {
                     let identity = |key| -> Result<String> {
                         let invalid = || GitError::Invalid("Repository git user.name and user.email must be configured before committing");
-                        let output = broker.git(&attempt.run.repo, ["config", "--get", key]).map_err(|_| invalid())?;
+                        let output = match broker.git(&attempt.run.repo, ["config", "--get", key]) {
+                            Ok(output) => output,
+                            Err(err) if err.is_stop_unconfirmed() => return Err(err),
+                            Err(_) => return Err(invalid()),
+                        };
                         if !output.status.success() { return Err(invalid()); }
                         let value = String::from_utf8(output.stdout).map_err(|_| invalid())?;
                         let value = value.strip_suffix("\r\n").or_else(|| value.strip_suffix('\n')).unwrap_or(&value);

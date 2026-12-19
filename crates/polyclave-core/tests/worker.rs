@@ -3832,3 +3832,272 @@ for line in sys.stdin:
         "expected exactly two turns (initial + one correction)"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unconfirmed_supervisor_stop_quarantines_attempt_while_other_project_completes() {
+    use polyclave_adapters::mcp::{AttemptScope, HostTools};
+    use std::os::unix::fs::PermissionsExt;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+
+    struct KillOnDrop(Arc<Mutex<Vec<i32>>>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Ok(pids) = self.0.lock() {
+                for &pid in pids.iter() {
+                    let _ = unsafe { kill(pid, SIGKILL) };
+                }
+            }
+        }
+    }
+
+    let f = fixture().await;
+    let state = f._temp.path().join("state");
+    let fake_codex_home = f._temp.path().join("fake-codex-home");
+    std::fs::create_dir_all(&fake_codex_home).unwrap();
+    std::fs::write(fake_codex_home.join("auth.json"), "{}").unwrap();
+    let pids_to_clean: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+    let _cleanup = KillOnDrop(pids_to_clean.clone());
+
+    // Project A: /bin/sh wrapper that `exec`s a differently named binary and
+    // leaves a long-lived helper child ignoring SIGTERM. The helper holds stdout
+    // open until `proceed` so the test thread deterministically reaps the
+    // wrapper before `spawn_supervised`'s `read_line` returns, making
+    // `spawn_supervised` hit `StopUnconfirmed`.
+    let sup_dir = f._temp.path().join("unconfirmed-sup");
+    std::fs::create_dir_all(&sup_dir).unwrap();
+    let sup_pid_file = sup_dir.join("supervisor.pid");
+    let helper_pid_file = sup_dir.join("helper.pid");
+    let proceed_file = sup_dir.join("proceed");
+    let exec_target = sup_dir.join("vendor-supervisor-bin");
+    std::fs::write(
+        &exec_target,
+        format!(
+            r#"#!/bin/sh
+/bin/sh -c 'trap "" TERM; printf "%s\n" "$$" > "{0}.tmp" && /bin/mv "{0}.tmp" "{0}"; while [ ! -f "{1}" ]; do :; done; printf "not-ready\n"; exec /bin/sleep 300 >/dev/null 2>&1' &
+printf '%s\n' "$$" > "{2}.tmp" && /bin/mv "{2}.tmp" "{2}"
+exit 0
+"#,
+            helper_pid_file.display(),
+            proceed_file.display(),
+            sup_pid_file.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exec_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let wrapper = sup_dir.join("supervisor-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", exec_target.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let runner_a = TurnRunner::new(
+        f.manager.clone(),
+        &state,
+        "host-a".into(),
+        RunnerConfig {
+            supervisor: wrapper,
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_codex_user_home(fake_codex_home.clone());
+
+    let (admitted_a, _) = f.manager.accept(f.request.clone()).unwrap();
+    let reaper_pids = pids_to_clean.clone();
+    let sup_pid_path = sup_pid_file.clone();
+    let helper_pid_path = helper_pid_file.clone();
+    let proceed_path = proceed_file.clone();
+    let reaper = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let (sup_pid, helper_pid) = loop {
+            if let (Ok(s), Ok(h)) = (
+                std::fs::read_to_string(&sup_pid_path),
+                std::fs::read_to_string(&helper_pid_path),
+            ) {
+                break (
+                    s.trim().parse::<i32>().unwrap(),
+                    h.trim().parse::<i32>().unwrap(),
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "supervisor wrapper did not announce PIDs"
+            );
+            std::thread::yield_now();
+        };
+        reaper_pids.lock().unwrap().push(helper_pid);
+        // The helper still holds stdout open, so `spawn_supervised` is blocked
+        // in `read_line` and has not polled `waitid` yet. Reap the exited
+        // wrapper deterministically, then release the helper to emit bad ready.
+        let mut status = 0;
+        assert_eq!(unsafe { waitpid(sup_pid, &mut status, 0) }, sup_pid);
+        std::fs::write(&proceed_path, b"go").unwrap();
+    });
+
+    let job_a = runner_a
+        .schedule(&admitted_a.id, TurnMode::Start, "commit".into())
+        .unwrap();
+    let settled_a = finished(job_a).await;
+    reaper.join().unwrap();
+
+    // Run A must end quarantined (NeedsReview, Attempt cancelled, writer_check='possible'),
+    // not plain Interrupted/error and not Done.
+    assert_eq!(settled_a.status, RunStatus::NeedsReview, "{settled_a:?}");
+    let (attempt_id_a, attempt_no_a, attempt_branch_a, attempt_status_a, writer_check_a): (
+        i64,
+        u32,
+        String,
+        String,
+        Option<String>,
+    ) = f
+        .manager
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT a.id, a.attempt_no, a.branch, a.status, t.writer_check
+                 FROM attempts a JOIN turns t ON t.attempt_id=a.id
+                 WHERE a.run_id=?1 ORDER BY t.id DESC LIMIT 1",
+                [&settled_a.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(attempt_status_a, "cancelled");
+    assert_eq!(writer_check_a.as_deref(), Some("possible"));
+    assert_eq!(f.manager.r1_verified_sha(&settled_a).unwrap(), None);
+
+    // Quarantined Attempt cannot be verified or reused by Correction.
+    let scope_a = AttemptScope {
+        id: attempt_id_a,
+        number: attempt_no_a,
+        run: settled_a.id.clone(),
+        repo: settled_a.repo_cwd.clone(),
+        branch: attempt_branch_a,
+        mirror: f
+            .manager
+            .git
+            .mirror_path(std::path::Path::new(&settled_a.repo_cwd))
+            .to_string_lossy()
+            .into_owned(),
+        base: settled_a.base_sha.clone(),
+    };
+    assert!(matches!(
+        f.manager.verified_tip(&scope_a, &settled_a.base_sha),
+        Err(Error::ConflictError)
+    ));
+    assert!(matches!(
+        f.manager.begin(&settled_a.id, TurnMode::Correction),
+        Err(Error::ConflictError)
+    ));
+
+    // Ordinary supervisor start failure (wrapper cleanly reaped, no StopUnconfirmed)
+    // keeps existing Interrupted / writer_check='excluded' behavior.
+    let bad_ready = sup_dir.join("ordinary-bad-ready");
+    std::fs::write(&bad_ready, "#!/bin/sh\nprintf 'not-ready\\n'\nexit 1\n").unwrap();
+    std::fs::set_permissions(&bad_ready, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let runner_ord = TurnRunner::new(
+        f.manager.clone(),
+        &state,
+        "host-ord".into(),
+        RunnerConfig {
+            supervisor: bad_ready,
+            mcp_url: "http://127.0.0.1:1/mcp".into(),
+            codex: std::path::PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            claude: "unavailable".into(),
+            worker_isolation: None,
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .with_codex_user_home(fake_codex_home.clone());
+    let mut ord_req = f.request.clone();
+    ord_req.request_id = "ordinary-start-fail".into();
+    let (admitted_ord, _) = f.manager.accept(ord_req).unwrap();
+    let settled_ord = finished(
+        runner_ord
+            .schedule(&admitted_ord.id, TurnMode::Start, "commit".into())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        settled_ord.status,
+        RunStatus::Interrupted,
+        "{settled_ord:?}"
+    );
+    let ord_writer: Option<String> = f
+        .manager
+        .store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT writer_check FROM turns WHERE run_id=?1 ORDER BY id DESC LIMIT 1",
+                [&settled_ord.id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(ord_writer.as_deref(), Some("excluded"));
+
+    // Project B: a second Run in another project completes normally on the same store/host.
+    let repo_b = f._temp.path().join("repo-b");
+    std::fs::create_dir(&repo_b).unwrap();
+    git(&repo_b, &["init", "-b", "main", "--template="]);
+    git(&repo_b, &["config", "user.name", "Test"]);
+    git(
+        &repo_b,
+        &[
+            "config",
+            "user.email",
+            &format!("{}@{}", "test", "example.invalid"),
+        ],
+    );
+    git(&repo_b, &["commit", "--allow-empty", "-m", "base-b"]);
+    let repo_b = polyclave_os::canonical_real_path(&repo_b).unwrap();
+    let repo_b_str = repo_b.to_string_lossy().into_owned();
+    f.manager
+        .store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                 VALUES('hub-b','Hub B','hub',?1,'p','fixture','now')",
+                [repo_b_str],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let req_b = RunRequest {
+        hub_session_id: "hub-b".into(),
+        request_id: "project-b-run".into(),
+        vendor: polyclave_proto::Vendor::Codex,
+        model: None,
+        reasoning_effort: None,
+        repo_cwd: repo_b,
+        instructions: "commit".into(),
+        base_branch: "main".into(),
+        ticket_id: None,
+        review_only: false,
+    };
+    let (admitted_b, _) = f.manager.accept(req_b).unwrap();
+    let runner_b = f.runner.clone().with_codex_user_home(fake_codex_home);
+    let settled_b = finished(
+        runner_b
+            .schedule(&admitted_b.id, TurnMode::Start, "commit".into())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(settled_b.status, RunStatus::Done, "{settled_b:?}");
+    assert!(settled_b.result_sha.is_some());
+    f.server.abort();
+}

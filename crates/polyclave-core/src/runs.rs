@@ -1148,10 +1148,89 @@ impl RunManager {
         })
     }
 
+    pub(crate) fn attempt_has_possible_writer(&self, attempt_id: i64) -> Result<bool> {
+        self.store.read(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE attempt_id=?1 AND mode!='consult' AND writer_check='possible')",
+                [attempt_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub(crate) fn quarantine_attempt_writer(
+        &self,
+        work: &RunWork,
+        turn_id: i64,
+        detail: &str,
+    ) -> Result<()> {
+        let rid = work.run.id.clone();
+        let aid = work.attempt.id;
+        let attempt_no = work.attempt.attempt_no;
+        let detail = detail.to_owned();
+        self.store.write(move |db| {
+            let stamp = now(db)?;
+            let updated_turn = db.execute(
+                "UPDATE turns
+                 SET writer_check='possible',
+                     mcp_revoked=1,
+                     end_reason=COALESCE(end_reason, 'host_lost')
+                 WHERE id=?1 AND attempt_id=?2",
+                params![turn_id, aid],
+            )?;
+            if updated_turn > 0 {
+                change(
+                    db,
+                    ChangeTopic::Turn,
+                    &turn_id.to_string(),
+                    &crate::runner::load_turn(db, turn_id)?,
+                )?;
+            }
+            let updated_attempt = db.execute(
+                "UPDATE attempts
+                 SET status='cancelled',
+                     ended_at=COALESCE(ended_at, ?2)
+                 WHERE id=?1 AND status!='cancelled'",
+                params![aid, stamp],
+            )?;
+            if updated_attempt > 0 {
+                change(
+                    db,
+                    ChangeTopic::Attempt,
+                    &aid.to_string(),
+                    &load_attempt(db, aid)?,
+                )?;
+            }
+            let current = load_run(db, &rid)?;
+            if current.current_attempt == attempt_no
+                && !matches!(current.status, RunStatus::Done | RunStatus::Failed)
+            {
+                db.execute(
+                    "UPDATE runs
+                     SET status='needs_review',
+                         detail=?2,
+                         result_sha=NULL,
+                         accepted_attempt_id=NULL,
+                         result_source=NULL,
+                         updated_at=?3
+                     WHERE id=?1",
+                    params![rid, detail, stamp],
+                )?;
+                let updated = load_run(db, &rid)?;
+                change(db, ChangeTopic::Run, &rid, &updated)?;
+                record_settlement(db, &updated)?;
+            }
+            Ok(())
+        })
+    }
+
     /// A missing live row is not an exit observation. In particular, old
     /// finalizers sometimes wrote "host_lost/excluded" even after a failed
     /// same-boot hard stop. A consult never establishes Worker quiescence.
     pub(crate) fn last_writer_check(&self, attempt_id: i64) -> Result<Option<WriterCheck>> {
+        if self.attempt_has_possible_writer(attempt_id)? {
+            return Ok(Some(WriterCheck::Possible));
+        }
         let last = self.store.read(|db| {
             Ok(db
                 .query_row(
@@ -1260,6 +1339,9 @@ impl RunManager {
         let Some(attempt) = run.accepted_attempt_id else {
             return Ok(None);
         };
+        if self.attempt_has_possible_writer(attempt)? {
+            return Ok(None);
+        }
         let receipt: Option<String> = self.store.read(move |db| {
             Ok(db
                 .query_row(
@@ -1714,6 +1796,7 @@ impl HostTools for RunManager {
             || work.run.base_sha != scope.base
             || work.run.repo_cwd != scope.repo
             || !uses_host_staging(work.run.vendor)
+            || self.attempt_has_possible_writer(scope.id)?
         {
             return Err(Error::ConflictError);
         }
@@ -1748,9 +1831,19 @@ impl HostTools for RunManager {
                         .unwrap_or(false)
                 },
             )
-            .map_err(|error| match error {
-                crate::GitError::Invalid(reason) => Error::Invalid(reason),
-                _ => Error::Invalid("Host could not stage this Attempt"),
+            .map_err(|error| {
+                if error.is_stop_unconfirmed() {
+                    let _ = self.quarantine_attempt_writer(
+                        &work,
+                        turn_id,
+                        "Git staging stop unconfirmed; Attempt quarantined",
+                    );
+                    return Error::Invalid("Git staging stop unconfirmed; Attempt quarantined");
+                }
+                match error {
+                    crate::GitError::Invalid(reason) => Error::Invalid(reason),
+                    _ => Error::Invalid("Host could not stage this Attempt"),
+                }
             })
     }
 
@@ -1759,6 +1852,7 @@ impl HostTools for RunManager {
         if work.attempt.attempt_no != scope.number
             || work.attempt.branch != scope.branch
             || work.run.base_sha != scope.base
+            || self.attempt_has_possible_writer(scope.id)?
         {
             return Err(Error::ConflictError);
         }
