@@ -800,10 +800,20 @@ impl RunManager {
             Ok(())
         })?;
         self.store.ensure_writable()?;
-        let run_git = self
-            .git
-            .admit(&repo, &id, &request.base_branch)
-            .map_err(|_| Error::Invalid("cannot initialize immutable repository baseline"))?;
+        let run_git = match self.git.admit(&repo, &id, &request.base_branch) {
+            Ok(run_git) => run_git,
+            Err(err) if err.is_stop_unconfirmed() => {
+                let _ = self.quarantine_external_git_session(&request.hub_session_id);
+                return Err(Error::Invalid(
+                    "Git admission stop unconfirmed; workspace quarantined",
+                ));
+            }
+            Err(_) => {
+                return Err(Error::Invalid(
+                    "cannot initialize immutable repository baseline",
+                ));
+            }
+        };
         // Snapshot origin for the post-R1 publish step only; it never affects
         // admission, dispatch or verification.
         let origin = self.git.origin_snapshot(&repo);
@@ -1003,6 +1013,18 @@ impl RunManager {
             self.create_attempt(&run, previous, None, redelivery, thread.as_deref())?;
         let workspace = match self.git.prepare_attempt(&git) {
             Ok(workspace) => workspace,
+            Err(err) if err.is_stop_unconfirmed() => {
+                self.quarantine_external_git_attempt(
+                    &run.id,
+                    attempt.id,
+                    attempt.attempt_no,
+                    mode,
+                    "Git worktree preparation stop unconfirmed; Attempt quarantined",
+                )?;
+                return Err(Error::Invalid(
+                    "Git worktree preparation stop unconfirmed; Attempt quarantined",
+                ));
+            }
             Err(_) => {
                 self.interrupt_unstarted_attempt(attempt)?;
                 return Err(Error::Invalid("cannot prepare isolated Attempt"));
@@ -1122,6 +1144,18 @@ impl RunManager {
         )?;
         let workspace = match self.git.prepare_revision_attempt(&git, &prior) {
             Ok(workspace) => workspace,
+            Err(err) if err.is_stop_unconfirmed() => {
+                self.quarantine_external_git_attempt(
+                    &run.id,
+                    attempt.id,
+                    attempt.attempt_no,
+                    TurnMode::Retry,
+                    "Git revision preparation stop unconfirmed; Attempt quarantined",
+                )?;
+                return Err(Error::Invalid(
+                    "Git revision preparation stop unconfirmed; Attempt quarantined",
+                ));
+            }
             Err(_) => {
                 self.interrupt_unstarted_attempt(attempt)?;
                 return Err(Error::Invalid("cannot prepare the revision Attempt"));
@@ -1168,15 +1202,18 @@ impl RunManager {
         let aid = work.attempt.id;
         let attempt_no = work.attempt.attempt_no;
         let detail = detail.to_owned();
+        let boot = polyclave_os::boot_epoch().unwrap_or_default();
+        let fallback_token = format!("git-quarantine-{}", new_id('g'));
         self.store.write(move |db| {
             let stamp = now(db)?;
             let updated_turn = db.execute(
                 "UPDATE turns
                  SET writer_check='possible',
                      mcp_revoked=1,
-                     end_reason=COALESCE(end_reason, 'host_lost')
+                     end_reason=COALESCE(end_reason, 'host_lost'),
+                     boot_epoch=CASE WHEN boot_epoch='' THEN ?3 ELSE boot_epoch END
                  WHERE id=?1 AND attempt_id=?2",
-                params![turn_id, aid],
+                params![turn_id, aid, boot],
             )?;
             if updated_turn > 0 {
                 change(
@@ -1184,6 +1221,30 @@ impl RunManager {
                     ChangeTopic::Turn,
                     &turn_id.to_string(),
                     &crate::runner::load_turn(db, turn_id)?,
+                )?;
+            } else {
+                let current = load_run(db, &rid)?;
+                db.execute(
+                    "INSERT INTO turns(
+                        session_id, run_id, attempt_id, mode, status, phase,
+                        host_instance_id, boot_epoch, mcp_token, mcp_revoked,
+                        end_reason, writer_check, started_at, ended_at
+                     ) VALUES(?1, ?2, ?3, 'retry', 'interrupted', 'authorized', 'host-git', ?4, ?5, 1, 'host_lost', 'possible', ?6, ?6)",
+                    params![
+                        current.worker_session_id,
+                        rid,
+                        aid,
+                        boot,
+                        fallback_token,
+                        stamp,
+                    ],
+                )?;
+                let inserted_id = db.last_insert_rowid();
+                change(
+                    db,
+                    ChangeTopic::Turn,
+                    &inserted_id.to_string(),
+                    &crate::runner::load_turn(db, inserted_id)?,
                 )?;
             }
             let updated_attempt = db.execute(
@@ -1220,6 +1281,134 @@ impl RunManager {
                 change(db, ChangeTopic::Run, &rid, &updated)?;
                 record_settlement(db, &updated)?;
             }
+            Ok(())
+        })
+    }
+
+    fn quarantine_external_git_attempt(
+        &self,
+        run_id: &str,
+        attempt_id: i64,
+        attempt_no: u32,
+        mode: TurnMode,
+        detail: &str,
+    ) -> Result<()> {
+        let rid = run_id.to_owned();
+        let detail = detail.to_owned();
+        let boot = polyclave_os::boot_epoch().unwrap_or_default();
+        let token = format!("git-quarantine-{}", new_id('g'));
+        self.store.write(move |db| {
+            let stamp = now(db)?;
+            let current = load_run(db, &rid)?;
+            let mode_str = enum_value(mode)?;
+            db.execute(
+                "INSERT INTO turns(
+                    session_id, run_id, attempt_id, mode, status, phase,
+                    host_instance_id, boot_epoch, mcp_token, mcp_revoked,
+                    end_reason, writer_check, started_at, ended_at
+                 ) VALUES(?1, ?2, ?3, ?4, 'interrupted', 'authorized', 'host-git', ?5, ?6, 1, 'host_lost', 'possible', ?7, ?7)",
+                params![
+                    current.worker_session_id,
+                    rid,
+                    attempt_id,
+                    mode_str,
+                    boot,
+                    token,
+                    stamp,
+                ],
+            )?;
+            let turn_id = db.last_insert_rowid();
+            change(
+                db,
+                ChangeTopic::Turn,
+                &turn_id.to_string(),
+                &crate::runner::load_turn(db, turn_id)?,
+            )?;
+            if !matches!(current.status, RunStatus::Done | RunStatus::Failed) {
+                let updated_attempt = db.execute(
+                    "UPDATE attempts
+                     SET status='cancelled',
+                         ended_at=COALESCE(ended_at, ?2)
+                     WHERE id=?1 AND status!='cancelled'",
+                    params![attempt_id, stamp],
+                )?;
+                if updated_attempt > 0 {
+                    change(
+                        db,
+                        ChangeTopic::Attempt,
+                        &attempt_id.to_string(),
+                        &load_attempt(db, attempt_id)?,
+                    )?;
+                }
+                if current.current_attempt == attempt_no {
+                    db.execute(
+                        "UPDATE runs
+                         SET status='needs_review',
+                             detail=?2,
+                             result_sha=NULL,
+                             accepted_attempt_id=NULL,
+                             result_source=NULL,
+                             updated_at=?3
+                         WHERE id=?1",
+                        params![rid, detail, stamp],
+                    )?;
+                    let updated = load_run(db, &rid)?;
+                    change(db, ChangeTopic::Run, &rid, &updated)?;
+                    record_settlement(db, &updated)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn quarantine_external_git_by_number(
+        &self,
+        run_id: &str,
+        attempt_no: u32,
+        detail: &str,
+    ) -> Result<()> {
+        let attempt_id: Option<i64> = self.store.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT id FROM attempts WHERE run_id=?1 AND attempt_no=?2",
+                    params![run_id, attempt_no],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })?;
+        if let Some(attempt_id) = attempt_id {
+            self.quarantine_external_git_attempt(
+                run_id,
+                attempt_id,
+                attempt_no,
+                TurnMode::Retry,
+                detail,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn quarantine_external_git_session(&self, session_id: &str) -> Result<()> {
+        let session_id = session_id.to_owned();
+        let boot = polyclave_os::boot_epoch().unwrap_or_default();
+        let token = format!("git-quarantine-{}", new_id('g'));
+        self.store.write(move |db| {
+            let stamp = now(db)?;
+            db.execute(
+                "INSERT INTO turns(
+                    session_id, run_id, attempt_id, mode, status, phase,
+                    host_instance_id, boot_epoch, mcp_token, mcp_revoked,
+                    end_reason, writer_check, started_at, ended_at
+                 ) VALUES(?1, NULL, NULL, 'hub', 'interrupted', 'authorized', 'host-git', ?2, ?3, 1, 'host_lost', 'possible', ?4, ?4)",
+                params![session_id, boot, token, stamp],
+            )?;
+            let turn_id = db.last_insert_rowid();
+            change(
+                db,
+                ChangeTopic::Turn,
+                &turn_id.to_string(),
+                &crate::runner::load_turn(db, turn_id)?,
+            )?;
             Ok(())
         })
     }
@@ -1633,8 +1822,16 @@ impl RunManager {
                 continue;
             }
             let attempt = self.attempt_git(&run, number)?;
-            if self.git.sync_done(&attempt, &sha).is_ok() {
-                self.acknowledge_result_sync(&attempt, &sha)?;
+            match self.git.sync_done(&attempt, &sha) {
+                Ok(()) => self.acknowledge_result_sync(&attempt, &sha)?,
+                Err(err) if err.is_stop_unconfirmed() => {
+                    self.quarantine_external_git_by_number(
+                        &attempt.run.id,
+                        attempt.number,
+                        "Git result sync stop unconfirmed; Attempt quarantined",
+                    )?;
+                }
+                Err(_) => {}
             }
         }
         Ok(())
@@ -1653,18 +1850,35 @@ impl RunManager {
 
     /// Terminal state is durable before any pullback. Failure only records a warning.
     pub(crate) fn sync_verified(&self, a: &AttemptGit, sha: &str) -> Result<()> {
-        if self.git.sync_done(a, sha).is_ok() {
-            self.acknowledge_result_sync(a, sha)?;
-        } else {
-            let id = a.run.id.clone();
-            self.store.write(move |db| {
-                change(
-                    db,
-                    ChangeTopic::HubReceipt,
-                    &id,
-                    &json!({"warning":"result could not be pulled back; resync is safe"}),
-                )
-            })?;
+        match self.git.sync_done(a, sha) {
+            Ok(()) => self.acknowledge_result_sync(a, sha)?,
+            Err(err) if err.is_stop_unconfirmed() => {
+                self.quarantine_external_git_by_number(
+                    &a.run.id,
+                    a.number,
+                    "Git result sync stop unconfirmed; Attempt quarantined",
+                )?;
+                let id = a.run.id.clone();
+                self.store.write(move |db| {
+                    change(
+                        db,
+                        ChangeTopic::HubReceipt,
+                        &id,
+                        &json!({"warning":"result sync stop unconfirmed; Attempt quarantined"}),
+                    )
+                })?;
+            }
+            Err(_) => {
+                let id = a.run.id.clone();
+                self.store.write(move |db| {
+                    change(
+                        db,
+                        ChangeTopic::HubReceipt,
+                        &id,
+                        &json!({"warning":"result could not be pulled back; resync is safe"}),
+                    )
+                })?;
+            }
         }
         Ok(())
     }
@@ -3292,5 +3506,260 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(refused.to_string(), REVIEW_ONLY_FLAG_REQUIRED);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unconfirmed_external_git_writes_feed_isolation_and_recovery_clears_after_reboot() {
+        use crate::runner::{RunnerConfig, TurnRunner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+
+        fn real_stop_unconfirmed_error() -> std::io::Error {
+            for _ in 0..5 {
+                let scratch = tempfile::tempdir().unwrap();
+                let cmd_pid_file = scratch.path().join("cmd.pid");
+                let helper_pid_file = scratch.path().join("helper.pid");
+                let proceed_file = scratch.path().join("proceed");
+                let mut command = std::process::Command::new("/bin/sh");
+                command.args([
+                    "-c",
+                    &format!(
+                        r#"/bin/sh -c 'trap "" TERM; printf "%s\n" "$$" > "{0}.tmp" && mv "{0}.tmp" "{0}"; exec sleep 300' </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$$" > "{1}.tmp" && mv "{1}.tmp" "{1}"
+while [ ! -f "{2}" ]; do :; done
+exit 0"#,
+                        helper_pid_file.display(),
+                        cmd_pid_file.display(),
+                        proceed_file.display(),
+                    ),
+                ]);
+                let ctrl = scratch.path().to_path_buf();
+                let reaper = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    let (cmd_pid, helper_pid) = loop {
+                        if let (Ok(c), Ok(h)) = (
+                            std::fs::read_to_string(ctrl.join("cmd.pid")),
+                            std::fs::read_to_string(ctrl.join("helper.pid")),
+                        ) {
+                            break (
+                                c.trim().parse::<i32>().unwrap(),
+                                h.trim().parse::<i32>().unwrap(),
+                            );
+                        }
+                        assert!(std::time::Instant::now() < deadline);
+                        std::thread::yield_now();
+                    };
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let waiter = std::thread::spawn(move || {
+                        let _ = tx.send(());
+                        let mut status = 0;
+                        unsafe { waitpid(cmd_pid, &mut status, 0) }
+                    });
+                    rx.recv().unwrap();
+                    std::fs::write(ctrl.join("proceed"), b"go").unwrap();
+                    let _ = waiter.join().unwrap();
+                    helper_pid
+                });
+                let result = polyclave_os::cancellable_output(command, scratch.path(), || Ok(()));
+                let helper_pid = reaper.join().unwrap();
+                let _ = unsafe { kill(helper_pid, SIGKILL) };
+                if let Err(err) = result {
+                    if polyclave_os::is_stop_unconfirmed(&err) {
+                        return err;
+                    }
+                }
+            }
+            panic!("could not trigger StopUnconfirmed from cancellable_output");
+        }
+
+        let (dir, store, base_runs) = test_manager();
+        let repo = init_git_repo(&dir.path().join("repo"));
+        let repo_str = repo.to_string_lossy().into_owned();
+        seed_hub_and_ticket(&store, &repo_str, "t1", 10);
+
+        let fail_mode = Arc::new(AtomicUsize::new(0));
+        // 0 = passthrough, 1 = ordinary IO failure, 2 = StopUnconfirmed
+        let mode_hook = fail_mode.clone();
+        let hooked_git = Arc::new(base_runs.git.with_git_output(move |mut cmd| {
+            match mode_hook.load(Ordering::Acquire) {
+                1 => Err(crate::GitError::Io(std::io::Error::other(
+                    "ordinary git failure",
+                ))),
+                2 => Err(crate::GitError::Io(real_stop_unconfirmed_error())),
+                _ => Ok(cmd.output()?),
+            }
+        }));
+        let runs = RunManager::new(store.clone(), hooked_git);
+        let runner = TurnRunner::new(
+            runs.clone(),
+            dir.path(),
+            "host-new".into(),
+            RunnerConfig {
+                supervisor: "offline".into(),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex: "offline".into(),
+                claude: "offline".into(),
+                worker_isolation: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+
+        // 1. Ordinary admit failure does not quarantine.
+        fail_mode.store(1, Ordering::Release);
+        let err = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "req-admit-ord".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo.clone(),
+                instructions: "ordinary".into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Invalid("cannot initialize immutable repository baseline")
+        ));
+        assert!(store.project_live_work(&repo_str).unwrap().is_none());
+
+        // 2. Unconfirmed admit stop creates a persistent isolation record.
+        fail_mode.store(2, Ordering::Release);
+        let err = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "req-admit-unconf".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo.clone(),
+                instructions: "unconfirmed admit".into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Invalid("Git admission stop unconfirmed; workspace quarantined")
+        ));
+        assert!(store.project_live_work(&repo_str).unwrap().is_some());
+
+        // Same-boot recovery must NOT clear it.
+        runner.recover().unwrap();
+        assert!(store.project_live_work(&repo_str).unwrap().is_some());
+
+        // Post-reboot recovery clears it.
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET boot_epoch='prior-boot'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        runner.recover().unwrap();
+        assert!(store.project_live_work(&repo_str).unwrap().is_none());
+
+        // 3. Unconfirmed prepare_attempt stop quarantines the Attempt and sets Run to NeedsReview.
+        fail_mode.store(0, Ordering::Release);
+        let (run, _) = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "req-prep".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo.clone(),
+                instructions: "prepare test".into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap();
+        fail_mode.store(2, Ordering::Release);
+        let err = runs
+            .begin(&run.id, TurnMode::Start)
+            .err()
+            .expect("expected prepare_attempt stop-unconfirmed error");
+        assert!(matches!(
+            err,
+            Error::Invalid("Git worktree preparation stop unconfirmed; Attempt quarantined")
+        ));
+        let quarantined = runs.get(&run.id).unwrap();
+        assert_eq!(quarantined.status, RunStatus::NeedsReview);
+        assert_eq!(quarantined.current_attempt, 1);
+
+        // Even after the Run moves to Failed, project_live_work still retains it.
+        fail_mode.store(0, Ordering::Release);
+        runs.resolve(&run.id, Resolution::Fail, "move on").unwrap();
+        assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Failed);
+        assert!(store.project_live_work(&repo_str).unwrap().is_some());
+
+        // Same-boot recovery leaves it retained; reboot recovery clears it.
+        runner.recover().unwrap();
+        assert!(store.project_live_work(&repo_str).unwrap().is_some());
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET boot_epoch='prior-boot'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        runner.recover().unwrap();
+        assert!(store.project_live_work(&repo_str).unwrap().is_none());
+
+        // 4. Unconfirmed sync_done stop records writer_check='possible' without reverting Done.
+        let (run2, _) = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "req-sync".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo.clone(),
+                instructions: "sync test".into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap();
+        let work2 = runs.begin(&run2.id, TurnMode::Start).unwrap();
+        let run2_id = run2.id.clone();
+        let aid2 = work2.attempt.id;
+        store
+            .write(move |db| {
+                db.execute("UPDATE attempts SET status='completed' WHERE id=?1", [aid2])?;
+                db.execute(
+                    "UPDATE runs SET status='done', accepted_attempt_id=?2, result_sha='0123456789abcdef0123456789abcdef01234567' WHERE id=?1",
+                    params![run2_id, aid2],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        fail_mode.store(2, Ordering::Release);
+        runs.sync_verified(&work2.id, "0123456789abcdef0123456789abcdef01234567")
+            .unwrap();
+        fail_mode.store(0, Ordering::Release);
+        assert_eq!(runs.get(&run2.id).unwrap().status, RunStatus::Done);
+        assert!(runs.attempt_has_possible_writer(aid2).unwrap());
+        assert!(store.project_live_work(&repo_str).unwrap().is_some());
+
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET boot_epoch='prior-boot'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        runner.recover().unwrap();
+        assert!(!runs.attempt_has_possible_writer(aid2).unwrap());
+        assert!(store.project_live_work(&repo_str).unwrap().is_none());
     }
 }

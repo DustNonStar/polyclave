@@ -14,13 +14,14 @@ struct Stale {
     boot: String,
     pid: Option<String>,
     started: Option<String>,
+    writer_check: Option<String>,
 }
 
 impl TurnRunner {
     pub fn recover(&self) -> Result<usize> {
         let stale = self.runs.store.read(|db| {
             let mut stmt = db.prepare(
-                "SELECT id,run_id,attempt_id,boot_epoch,os_proc_id,proc_started_at
+                "SELECT id,run_id,attempt_id,boot_epoch,os_proc_id,proc_started_at,writer_check
                 FROM turns WHERE status='running' AND host_instance_id!=?1 ORDER BY id DESC",
             )?;
             let rows = stmt
@@ -32,6 +33,7 @@ impl TurnRunner {
                         boot: r.get(3)?,
                         pid: r.get(4)?,
                         started: r.get(5)?,
+                        writer_check: r.get(6)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -58,14 +60,21 @@ impl TurnRunner {
                             }),
                         _ => false,
                     });
-            let (end, writer) = match self.release_present(old.id) {
-                Ok(false) if supervisor_excluded => {
-                    (EndReason::NeverStarted, WriterCheck::Excluded)
+            let already_possible = old.writer_check.as_deref() == Some("possible");
+            let (end, writer) = if already_possible && (old.boot.is_empty() || same_boot) {
+                (EndReason::HostLost, WriterCheck::Possible)
+            } else {
+                match self.release_present(old.id) {
+                    Ok(false) if supervisor_excluded && !already_possible => {
+                        (EndReason::NeverStarted, WriterCheck::Excluded)
+                    }
+                    Ok(true) | Ok(false)
+                        if supervisor_excluded && (!same_boot || hard_stop_excludes_writers()) =>
+                    {
+                        (EndReason::HostLost, WriterCheck::Excluded)
+                    }
+                    _ => (EndReason::HostLost, WriterCheck::Possible),
                 }
-                Ok(true) if supervisor_excluded && (!same_boot || hard_stop_excludes_writers()) => {
-                    (EndReason::HostLost, WriterCheck::Excluded)
-                }
-                _ => (EndReason::HostLost, WriterCheck::Possible),
             };
             let work = match (&old.run, old.attempt) {
                 (Some(run), Some(attempt)) => Some(self.runs.old_work(run, attempt)?),
@@ -77,6 +86,42 @@ impl TurnRunner {
                     self.runs.sync_verified(&work.id, sha)?;
                 }
             }
+        }
+        // Clear settled isolation records only when recovery can prove the
+        // old writer is gone (a non-empty boot_epoch from an earlier boot).
+        // Same-boot and unknown-boot records stay 'possible' so quarantined
+        // workspaces remain retained until recovery confirms the writer exited.
+        if !self.boot.is_empty() {
+            let current_boot = self.boot.clone();
+            self.runs.store.write(move |db| {
+                let mut stmt = db.prepare(
+                    "SELECT id FROM turns
+                     WHERE status != 'running'
+                       AND writer_check = 'possible'
+                       AND boot_epoch != ''
+                       AND boot_epoch != ?1
+                     ORDER BY id ASC",
+                )?;
+                let ids = stmt
+                    .query_map([&current_boot], |r| r.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for id in ids {
+                    let changed = db.execute(
+                        "UPDATE turns SET writer_check = 'excluded'
+                         WHERE id = ?1 AND status != 'running' AND writer_check = 'possible'",
+                        [id],
+                    )?;
+                    if changed > 0 {
+                        change(
+                            db,
+                            ChangeTopic::Turn,
+                            &id.to_string(),
+                            &crate::runner::load_turn(db, id)?,
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
         }
         // A persisted admission is not permission to replay a Worker on startup.
         self.runs.store.write(|db| {

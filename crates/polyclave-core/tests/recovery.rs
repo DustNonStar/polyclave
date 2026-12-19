@@ -876,3 +876,85 @@ fn missing_live_turn_is_not_proof_the_previous_writer_exited() {
         assert_eq!(next.workspace.cwd != old.workspace.cwd, uncertain);
     }
 }
+
+#[test]
+fn settled_possible_writer_survives_same_boot_recovery_and_clears_after_reboot() {
+    let (_tmp, rm, runner, req) = fixture();
+    let repo = req.repo_cwd.to_string_lossy().into_owned();
+    let (run, _) = rm.accept(req).unwrap();
+    let old = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &old, polyclave_os::boot_epoch().unwrap());
+    let rid_quarantine = run.id.clone();
+    rm.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='interrupted', end_reason='host_lost', writer_check='possible' WHERE id=?1",
+                [turn],
+            )?;
+            db.execute("UPDATE attempts SET status='cancelled' WHERE id=?1", [old.attempt.id])?;
+            db.execute("UPDATE runs SET status='needs_review' WHERE id=?1", [&rid_quarantine])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Move the Run on to Attempt 2 and complete it.
+    let next = rm.begin(&run.id, TurnMode::WorkerChat).unwrap();
+    assert_ne!(next.workspace.cwd, old.workspace.cwd);
+    let rid = run.id.clone();
+    rm.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE attempts SET status='completed' WHERE id=?1",
+                [next.attempt.id],
+            )?;
+            db.execute(
+                "UPDATE runs SET status='done', accepted_attempt_id=?2 WHERE id=?1",
+                params![rid, next.attempt.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Same-boot recovery must NOT clear the older Attempt's possible writer.
+    assert_eq!(runner.recover().unwrap(), 0);
+    assert_eq!(end(&rm, turn), ("host_lost".into(), "possible".into()));
+    assert!(rm.store.project_live_work(&repo).unwrap().is_some());
+
+    // After a reboot (different boot_epoch), recovery confirms the writer is gone.
+    rm.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET boot_epoch='prior-boot' WHERE id=?1",
+                [turn],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(runner.recover().unwrap(), 0);
+    assert_eq!(end(&rm, turn), ("host_lost".into(), "excluded".into()));
+    assert!(rm.store.project_live_work(&repo).unwrap().is_none());
+}
+
+#[test]
+fn running_turn_already_marked_possible_stays_possible_on_same_boot_recovery() {
+    let (_tmp, rm, runner, req) = fixture();
+    let (run, _) = rm.accept(req).unwrap();
+    let work = rm.begin(&run.id, TurnMode::Start).unwrap();
+    let turn = crashed(&rm, &work, polyclave_os::boot_epoch().unwrap());
+    rm.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET writer_check='possible', mcp_revoked=1 WHERE id=?1",
+                [turn],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Even without a release marker and even if hard_stop_excludes_writers() is true,
+    // an already-recorded same-boot writer_check='possible' (e.g. external Git write)
+    // must remain 'possible' across same-boot recovery.
+    assert_eq!(runner.recover().unwrap(), 1);
+    assert_eq!(end(&rm, turn), ("host_lost".into(), "possible".into()));
+    assert_eq!(rm.get(&run.id).unwrap().status, RunStatus::NeedsReview);
+}

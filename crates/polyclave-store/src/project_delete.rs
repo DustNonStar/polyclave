@@ -84,13 +84,16 @@ fn live_work(db: &Connection, repo: &str) -> Result<Option<LiveWork>> {
         return Ok(Some(LiveWork::Run(id)));
     }
     // Include both prepared claims and authorized turns. A terminal parent
-    // Run is not proof that a Worker, consult or correction has drained.
+    // Run is not proof that a Worker, consult, correction or external Git
+    // write has drained. Retain the project while any generation still has
+    // writer_check='possible' that recovery has not cleared, regardless of
+    // the current Run's status.
     let turn = db
         .query_row(
             "SELECT t.id,t.mode FROM turns t LEFT JOIN sessions s ON s.id=t.session_id
          LEFT JOIN runs r ON r.id=t.run_id
          WHERE (s.repo_cwd=?1 OR r.repo_cwd=?1)
-           AND (t.status='running' OR (t.writer_check='possible' AND r.status='needs_review'))
+           AND (t.status='running' OR t.writer_check='possible')
          LIMIT 1",
             [repo],
             |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
@@ -219,7 +222,7 @@ impl Store {
                 ("pd_runs", "SELECT id FROM runs WHERE repo_cwd=?1"),
                 ("pd_tickets", "SELECT id FROM tickets WHERE repo_cwd=?1"),
                 ("pd_attempts", "SELECT id FROM attempts WHERE run_id IN (SELECT id FROM pd_runs) AND ?1 IS NOT NULL"),
-                ("pd_turns", "SELECT id FROM turns WHERE session_id IN (SELECT id FROM pd_sessions) AND ?1 IS NOT NULL"),
+                ("pd_turns", "SELECT id FROM turns WHERE (session_id IN (SELECT id FROM pd_sessions) OR run_id IN (SELECT id FROM pd_runs)) AND ?1 IS NOT NULL"),
                 ("pd_messages", "SELECT id FROM messages WHERE session_id IN (SELECT id FROM pd_sessions) AND ?1 IS NOT NULL"),
                 ("pd_gates", "SELECT id FROM pr_gates WHERE run_id IN (SELECT id FROM pd_runs) AND ?1 IS NOT NULL"),
                 ("pd_councils", "SELECT id FROM councils WHERE repo_cwd=?1"),

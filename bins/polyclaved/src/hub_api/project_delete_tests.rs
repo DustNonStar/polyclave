@@ -454,3 +454,257 @@ async fn owner_retry_after_partial_cleanup_does_not_delete_a_neighbor() {
     );
     hub.close().await;
 }
+
+#[tokio::test]
+async fn joint_older_attempt_unconfirmed_writer_retains_workspace_until_recovery() {
+    use http_body_util::BodyExt;
+    use polyclave_core::runs::{Resolution, RunRequest};
+    use polyclave_proto::{RunStatus, TurnMode, Vendor};
+
+    let (_dir, hub, repos) = make_hub().await;
+    let repo_a = &repos[0];
+    let repo_b = &repos[1];
+    let repo_a_str = repo_a.to_string_lossy().into_owned();
+    let (hub_a, _) = hub.store.project_hub(&repo_a_str, "a").unwrap();
+
+    // 1. Redispatch path: Attempt 1 ends with an unconfirmed writer, then the
+    //    Run moves on to Attempt 2 and completes as Done.
+    let (run, _) = hub
+        .runs
+        .accept(RunRequest {
+            hub_session_id: hub_a.clone(),
+            request_id: "req-joint-redispatch".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: repo_a.clone(),
+            instructions: "implement change".into(),
+            base_branch: "main".into(),
+            ticket_id: None,
+            review_only: false,
+        })
+        .unwrap();
+    let attempt1 = hub.runs.begin(&run.id, TurnMode::Start).unwrap();
+    let old_worktree = attempt1.workspace.cwd.clone();
+    assert!(old_worktree.is_dir());
+
+    let current_boot = polyclave_os::boot_epoch().unwrap();
+    let run_id_1 = run.id.clone();
+    let worker_1 = run.worker_session_id.clone();
+    let aid_1 = attempt1.attempt.id;
+    let boot_1 = current_boot.clone();
+    let quarantined_turn: i64 = hub
+        .store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,mcp_revoked,end_reason,writer_check,started_at,ended_at)
+                 VALUES(?1,?2,?3,'start','interrupted','authorized','host-git',?4,'tok-joint-1',1,'host_lost','possible','now','now')",
+                params![worker_1, run_id_1, aid_1, boot_1],
+            )?;
+            let turn_id = db.last_insert_rowid();
+            db.execute(
+                "UPDATE attempts SET status='cancelled', ended_at='now' WHERE id=?1",
+                [aid_1],
+            )?;
+            db.execute(
+                "UPDATE runs SET status='needs_review', detail='unconfirmed stop' WHERE id=?1",
+                [&run_id_1],
+            )?;
+            Ok(turn_id)
+        })
+        .unwrap();
+
+    // Move the Run on via AllowRetry + Retry into Attempt 2 and complete it.
+    hub.runs
+        .resolve(&run.id, Resolution::AllowRetry, "retry on fresh attempt")
+        .unwrap();
+    let attempt2 = hub.runs.begin(&run.id, TurnMode::Retry).unwrap();
+    let new_worktree = attempt2.workspace.cwd.clone();
+    assert_ne!(new_worktree, old_worktree);
+    assert!(new_worktree.is_dir());
+    let run_id_done = run.id.clone();
+    let worker_2 = run.worker_session_id.clone();
+    let aid_2 = attempt2.attempt.id;
+    let boot_2 = current_boot.clone();
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,mcp_revoked,end_reason,writer_check,started_at,ended_at)
+                 VALUES(?1,?2,?3,'retry','completed','authorized','host',?4,'tok-joint-2',1,'exit','excluded','now','now')",
+                params![worker_2, run_id_done, aid_2, boot_2],
+            )?;
+            db.execute(
+                "UPDATE attempts SET status='completed', ended_at='now' WHERE id=?1",
+                [aid_2],
+            )?;
+            db.execute(
+                "UPDATE runs SET status='done', accepted_attempt_id=?2 WHERE id=?1",
+                params![run_id_done, aid_2],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(hub.runs.get(&run.id).unwrap().status, RunStatus::Done);
+
+    // Production delete entry must refuse and retain the old workspace even
+    // though the Run is now Done on Attempt 2.
+    let response = delete(&hub, repo_a, "owner").await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(body_text.contains("project_live_work"), "{body_text}");
+    assert!(old_worktree.is_dir(), "old workspace must be retained");
+    assert!(new_worktree.is_dir(), "new workspace must be retained");
+    assert!(hub.runs.git.mirror_path(repo_a).exists());
+
+    // Unrelated project B still deletes normally.
+    assert_eq!(delete(&hub, repo_b, "owner").await.status(), StatusCode::OK);
+    assert!(!hub.runs.git.mirror_path(repo_b).exists());
+    assert!(old_worktree.is_dir());
+
+    // Same-boot recovery cannot prove the old writer exited; delete still retains.
+    hub.runner.recover().unwrap();
+    let still_blocked = delete(&hub, repo_a, "owner").await;
+    assert_eq!(still_blocked.status(), StatusCode::CONFLICT);
+    assert!(old_worktree.is_dir());
+
+    // After reboot recovery confirms the writer is gone, delete proceeds.
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET boot_epoch='prior-boot' WHERE id=?1",
+                [quarantined_turn],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.runner.recover().unwrap();
+
+    let deleted = delete(&hub, repo_a, "owner").await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let body = deleted.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["cleanup_errors"],
+        json!([])
+    );
+    assert!(
+        !old_worktree.exists(),
+        "old workspace should be removed after recovery"
+    );
+    assert!(
+        !new_worktree.exists(),
+        "new workspace should be removed after recovery"
+    );
+    assert!(!hub.runs.git.mirror_path(repo_a).exists());
+
+    // 2. Accept path: re-register repo_a, quarantine Attempt 1 with a staged
+    //    commit, then resolve with Resolution::Accept so Run moves to Done.
+    let (hub_a2, _) = hub.store.project_hub(&repo_a_str, "a-accept").unwrap();
+    let (run_acc, _) = hub
+        .runs
+        .accept(RunRequest {
+            hub_session_id: hub_a2,
+            request_id: "req-joint-accept".into(),
+            vendor: Vendor::Codex,
+            model: None,
+            reasoning_effort: None,
+            repo_cwd: repo_a.clone(),
+            instructions: "accept path".into(),
+            base_branch: "main".into(),
+            ticket_id: None,
+            review_only: false,
+        })
+        .unwrap();
+    let acc_work = hub.runs.begin(&run_acc.id, TurnMode::Start).unwrap();
+    let acc_worktree = acc_work.workspace.cwd.clone();
+    std::fs::write(acc_worktree.join("change.txt"), b"accepted change\n").unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&acc_worktree)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["add", "change.txt"]);
+    run_git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-m",
+        "accepted work",
+        "--trailer",
+        &format!("Run-Id: {}", run_acc.id),
+    ]);
+    let tip = run_git(&["rev-parse", "HEAD"]);
+    let full_ref = acc_work.id.full_ref();
+    run_git(&[
+        "push",
+        "polyclave-staging",
+        &format!("{full_ref}:{full_ref}"),
+    ]);
+
+    let run_acc_id = run_acc.id.clone();
+    let worker_acc = run_acc.worker_session_id.clone();
+    let aid_acc = acc_work.attempt.id;
+    let acc_turn: i64 = hub
+        .store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,mcp_revoked,end_reason,writer_check,started_at,ended_at)
+                 VALUES(?1,?2,?3,'start','interrupted','authorized','host-git',?4,'tok-joint-acc',1,'host_lost','possible','now','now')",
+                params![worker_acc, run_acc_id, aid_acc, current_boot],
+            )?;
+            let turn_id = db.last_insert_rowid();
+            db.execute(
+                "UPDATE attempts SET status='cancelled', ended_at='now' WHERE id=?1",
+                [aid_acc],
+            )?;
+            db.execute(
+                "UPDATE runs SET status='needs_review', detail='unconfirmed stop' WHERE id=?1",
+                [&run_acc_id],
+            )?;
+            Ok(turn_id)
+        })
+        .unwrap();
+
+    hub.runs
+        .resolve_seen(
+            &run_acc.id,
+            Resolution::Accept,
+            "accept staged commit despite unconfirmed writer",
+            Some(&tip),
+        )
+        .unwrap();
+    assert_eq!(hub.runs.get(&run_acc.id).unwrap().status, RunStatus::Done);
+
+    // Delete still retains the workspace while writer_check='possible' is uncleared.
+    let blocked_acc = delete(&hub, repo_a, "owner").await;
+    assert_eq!(blocked_acc.status(), StatusCode::CONFLICT);
+    assert!(acc_worktree.is_dir());
+
+    // After reboot recovery clears writer_check='possible', delete proceeds.
+    hub.store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET boot_epoch='prior-boot' WHERE id=?1",
+                [acc_turn],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    hub.runner.recover().unwrap();
+
+    let deleted_acc = delete(&hub, repo_a, "owner").await;
+    assert_eq!(deleted_acc.status(), StatusCode::OK);
+    assert!(!acc_worktree.exists());
+    hub.close().await;
+}

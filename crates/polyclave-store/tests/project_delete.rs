@@ -633,3 +633,102 @@ fn cleanup_fence_survives_restart_and_only_explicit_registration_reopens_the_pro
     ));
     store.finish_project_cleanup(next).unwrap();
 }
+
+#[test]
+fn older_generation_possible_writer_retains_project_regardless_of_run_status() {
+    for run_status in ["done", "failed", "interrupted", "needs_review"] {
+        let (_dir, store) = setup();
+        store
+            .write(move |db| {
+                // Attempt 1 (older generation) ended with an unconfirmed writer.
+                db.execute(
+                    "UPDATE attempts SET status='superseded' WHERE id=1",
+                    [],
+                )?;
+                db.execute(
+                    "UPDATE turns SET status='interrupted', end_reason='host_lost', writer_check='possible' WHERE id=1",
+                    [],
+                )?;
+                // Attempt 2 (current generation) moved on and settled cleanly.
+                db.execute(
+                    "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES(10,'run-a',2,'branch-2','/tmp/wt-a-2','completed','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,end_reason,writer_check,started_at,ended_at)
+                     VALUES(10,'worker-a','run-a',10,'retry','completed','authorized','host','boot','tok-a-2','exit','excluded','now','now')",
+                    [],
+                )?;
+                db.execute(
+                    "UPDATE runs SET status=?1, current_attempt=2 WHERE id='run-a'",
+                    [run_status],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.project_live_work("/a").unwrap(),
+            Some(polyclave_store::LiveWork::OtherTurn(1)),
+            "run_status={run_status}"
+        );
+        assert!(
+            matches!(
+                store.delete_project("/a"),
+                Err(Error::ProjectLiveWork(
+                    polyclave_store::LiveWork::OtherTurn(1)
+                ))
+            ),
+            "run_status={run_status}"
+        );
+        // Unrelated project retention does not change.
+        assert_eq!(store.project_live_work("/b").unwrap(), None);
+
+        // Once recovery confirms the writer is gone, deletion proceeds.
+        store
+            .write(|db| {
+                db.execute("UPDATE turns SET writer_check='excluded' WHERE id=1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.project_live_work("/a").unwrap(), None);
+        store.delete_project("/a").unwrap();
+    }
+}
+
+#[test]
+fn session_level_possible_writer_retains_project_until_cleared() {
+    let (_dir, store) = setup();
+    store
+        .write(|db| {
+            db.execute(
+                "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,mcp_revoked,end_reason,writer_check,started_at,ended_at)
+                 VALUES((SELECT id FROM sessions WHERE repo_cwd='/a' AND role='hub'),NULL,NULL,'hub','interrupted','authorized','host-git','boot','tok-git-admit',1,'host_lost','possible','now','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        store.project_live_work("/a").unwrap(),
+        Some(polyclave_store::LiveWork::HubTurn(_))
+    ));
+    assert!(matches!(
+        store.delete_project("/a"),
+        Err(Error::ProjectLiveWork(polyclave_store::LiveWork::HubTurn(
+            _
+        )))
+    ));
+    assert_eq!(store.project_live_work("/b").unwrap(), None);
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE turns SET writer_check='excluded' WHERE mcp_token='tok-git-admit'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.project_live_work("/a").unwrap(), None);
+    store.delete_project("/a").unwrap();
+}
