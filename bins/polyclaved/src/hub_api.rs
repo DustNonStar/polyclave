@@ -5194,7 +5194,7 @@ fn classify_hub_turn_end_reason(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn finish_error(
     store: &Store,
     tmp: &FsPath,
