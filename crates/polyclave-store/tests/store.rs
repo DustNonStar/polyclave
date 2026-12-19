@@ -936,7 +936,7 @@ fn extending_only_unblocks_exhausted_tickets_and_preserves_create_replays() {
             let id = ticket.id.clone();
             move |db| {
                 db.execute(
-                    "UPDATE tickets SET status='blocked_on_user',runs_used=0 WHERE id=?1",
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason='pause',runs_used=0 WHERE id=?1",
                     [&id],
                 )?;
                 Ok(())
@@ -951,7 +951,10 @@ fn extending_only_unblocks_exhausted_tickets_and_preserves_create_replays() {
         .write({
             let id = ticket.id.clone();
             move |db| {
-                db.execute("UPDATE tickets SET runs_used=max_runs WHERE id=?1", [&id])?;
+                db.execute(
+                    "UPDATE tickets SET blocked_reason='budget',runs_used=max_runs WHERE id=?1",
+                    [&id],
+                )?;
                 Ok(())
             }
         })
@@ -4451,4 +4454,219 @@ fn lead_merge_settlement_reads_old_rows_and_json_as_ancestor_and_persists_verifi
     assert_eq!(settled.runs[0].verified_by, "patch_equivalent");
     let loaded = reopened.lead_merge_settlement("ticket").unwrap().unwrap();
     assert_eq!(loaded, settled);
+}
+
+#[test]
+fn migrating_tickets_classifies_legacy_blocked_rows_and_preserves_reason_on_rebuild() {
+    let (dir, store) = fixture();
+    let path = dir.path().join("state.sqlite");
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    db.execute_batch(
+        "DROP TABLE tickets;
+         CREATE TABLE tickets (
+           id              TEXT PRIMARY KEY,
+           hub_session_id  TEXT NOT NULL REFERENCES sessions(id),
+           repo_cwd        TEXT NOT NULL,
+           title           TEXT NOT NULL,
+           mandate_json    TEXT NOT NULL,
+           source_kind     TEXT NOT NULL CHECK (source_kind IN ('explicit_user', 'inferred_event')),
+           basis_msg_id    INTEGER UNIQUE REFERENCES messages(id),
+           max_runs        INTEGER NOT NULL DEFAULT 4 CHECK (max_runs BETWEEN 1 AND 20),
+           runs_used       INTEGER NOT NULL DEFAULT 0 CHECK (runs_used >= 0),
+           status          TEXT NOT NULL CHECK (status IN ('proposed', 'active', 'blocked_on_user', 'done', 'cancelled')),
+           created_at      TEXT NOT NULL,
+           updated_at      TEXT NOT NULL
+         );
+         INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,runs_used,status,created_at,updated_at) VALUES
+           ('ticket','hub','repo','Test','{}','explicit_user',1,0,'active','now','now'),
+           ('t-budget','hub','repo','Budget','{}','explicit_user',2,2,'blocked_on_user','now','now'),
+           ('t-over','hub','repo','Over','{}','explicit_user',1,2,'blocked_on_user','now','now'),
+           ('t-pause','hub','repo','Pause','{}','explicit_user',2,1,'blocked_on_user','now','now'),
+           ('t-active','hub','repo','Active','{}','explicit_user',2,2,'active','now','now');",
+    )
+    .unwrap();
+    drop(db);
+
+    let migrated = Store::open(&path).unwrap();
+    let reason = |id: &str| migrated.hub_ticket_mandate(id).unwrap().0.blocked_reason;
+    assert_eq!(reason("t-budget").as_deref(), Some("budget"));
+    assert_eq!(reason("t-over").as_deref(), Some("budget"));
+    assert_eq!(reason("t-pause").as_deref(), Some("pause"));
+    assert_eq!(reason("t-active"), None);
+    migrated
+        .read(|db| {
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))?,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+    migrated
+        .write(|db| {
+            db.execute("UPDATE tickets SET max_runs=100 WHERE id='t-active'", [])?;
+            db.execute("UPDATE tickets SET runs_used=2 WHERE id='t-pause'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    drop(migrated);
+
+    // Reopening does not overwrite a pause sitting at runs_used >= max_runs.
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened
+            .hub_ticket_mandate("t-pause")
+            .unwrap()
+            .0
+            .blocked_reason
+            .as_deref(),
+        Some("pause")
+    );
+}
+
+#[test]
+fn budget_paths_record_budget_reason_and_extend_preserves_pause_at_limit() {
+    let (_dir, store) = fixture();
+
+    let s1 = store.hub_enqueue("hub", "b-dispatch", "req").unwrap();
+    let t1 = store
+        .hub_ticket("hub", s1.id, "dispatch", json!({"goal":"work"}), 1)
+        .unwrap();
+    assert_eq!(t1.blocked_reason, None);
+    assert!(serde_json::to_value(&t1)
+        .unwrap()
+        .get("blocked_reason")
+        .is_none());
+    store
+        .write({
+            let id = t1.id.clone();
+            move |db| {
+                db.execute("UPDATE tickets SET runs_used=1 WHERE id=?1", [&id])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert!(store
+        .hub_ticket_for_dispatch("hub", &t1.id, "repo")
+        .is_err());
+    let blocked = store.hub_ticket_mandate(&t1.id).unwrap().0;
+    assert_eq!(blocked.status, "blocked_on_user");
+    assert_eq!(blocked.blocked_reason.as_deref(), Some("budget"));
+    assert_eq!(
+        serde_json::to_value(&blocked).unwrap()["blocked_reason"],
+        "budget"
+    );
+    let extended = store.extend_ticket_budget(&t1.id, 1).unwrap();
+    assert_eq!(extended.status, "active");
+    assert_eq!(extended.blocked_reason, None);
+
+    // hub_close_ticket_budget records "budget".
+    let s2 = store.hub_enqueue("hub", "b-close", "req").unwrap();
+    let t2 = store
+        .hub_ticket("hub", s2.id, "close", json!({"goal":"work"}), 1)
+        .unwrap();
+    store
+        .write({
+            let id = t2.id.clone();
+            move |db| {
+                db.execute("UPDATE tickets SET runs_used=1 WHERE id=?1", [&id])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    store.hub_close_ticket_budget(&t2.id).unwrap();
+    let closed = store.hub_ticket_mandate(&t2.id).unwrap().0;
+    assert_eq!(closed.status, "blocked_on_user");
+    assert_eq!(closed.blocked_reason.as_deref(), Some("budget"));
+
+    // charge_remote_dispatch exhaustion records "budget".
+    let s3 = store.hub_enqueue("hub", "b-remote", "req").unwrap();
+    let t3 = store
+        .hub_ticket("hub", s3.id, "remote", json!({"goal":"work"}), 1)
+        .unwrap();
+    store
+        .charge_remote_dispatch("hub", "rd-1", "node", &t3.id, "repo")
+        .unwrap();
+    assert!(matches!(
+        store.charge_remote_dispatch("hub", "rd-2", "node", &t3.id, "repo"),
+        Err(Error::BudgetExceededError)
+    ));
+    let remote = store.hub_ticket_mandate(&t3.id).unwrap().0;
+    assert_eq!(remote.status, "blocked_on_user");
+    assert_eq!(remote.blocked_reason.as_deref(), Some("budget"));
+
+    // A manual pause sitting at its limit stays paused after extend_ticket_budget.
+    let s4 = store.hub_enqueue("hub", "b-pause", "req").unwrap();
+    let t4 = store
+        .hub_ticket("hub", s4.id, "pause", json!({"goal":"work"}), 1)
+        .unwrap();
+    store
+        .write({
+            let id = t4.id.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason='pause',runs_used=1 WHERE id=?1",
+                    [&id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let paused_ext = store.extend_ticket_budget(&t4.id, 2).unwrap();
+    assert_eq!(paused_ext.status, "blocked_on_user");
+    assert_eq!(paused_ext.blocked_reason.as_deref(), Some("pause"));
+    assert_eq!(paused_ext.limit, 3);
+
+    // A blocked_on_user row with NULL reason is not lifted even at limit.
+    let s5 = store.hub_enqueue("hub", "b-null", "req").unwrap();
+    let t5 = store
+        .hub_ticket("hub", s5.id, "null", json!({"goal":"work"}), 1)
+        .unwrap();
+    store
+        .write({
+            let id = t5.id.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason=NULL,runs_used=1 WHERE id=?1",
+                    [&id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let null_ext = store.extend_ticket_budget(&t5.id, 1).unwrap();
+    assert_eq!(null_ext.status, "blocked_on_user");
+    assert_eq!(null_ext.blocked_reason, None);
+    assert_eq!(null_ext.limit, 2);
+
+    // A budget block stays blocked until max_runs exceeds runs_used.
+    let s6 = store.hub_enqueue("hub", "b-over", "req").unwrap();
+    let t6 = store
+        .hub_ticket("hub", s6.id, "over", json!({"goal":"work"}), 1)
+        .unwrap();
+    store
+        .write({
+            let id = t6.id.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason='budget',runs_used=3 WHERE id=?1",
+                    [&id],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let still_blocked = store.extend_ticket_budget(&t6.id, 2).unwrap();
+    assert_eq!(still_blocked.status, "blocked_on_user");
+    assert_eq!(still_blocked.blocked_reason.as_deref(), Some("budget"));
+    assert_eq!(still_blocked.limit, 3);
+    let lifted = store.extend_ticket_budget(&t6.id, 1).unwrap();
+    assert_eq!(lifted.status, "active");
+    assert_eq!(lifted.blocked_reason, None);
+    assert_eq!(lifted.limit, 4);
 }

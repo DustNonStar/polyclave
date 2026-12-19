@@ -83,6 +83,12 @@ pub(crate) fn release_unstarted(db: &Connection, run: &RunDto) -> Result<()> {
         {
             return Err(Error::ConflictError);
         }
+        db.execute(
+            "UPDATE tickets SET status='active',blocked_reason=NULL,updated_at=?2
+             WHERE id=?1 AND status='blocked_on_user' AND blocked_reason='budget'
+               AND runs_used<max_runs",
+            params![run.ticket_id, now(db)?],
+        )?;
         change(
             db,
             ChangeTopic::Ticket,

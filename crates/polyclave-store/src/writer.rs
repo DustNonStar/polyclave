@@ -582,8 +582,10 @@ fn upgrade_ticket_budget(db: &mut Connection) -> Result<()> {
           max_runs INTEGER NOT NULL DEFAULT 4 CHECK (max_runs BETWEEN 1 AND 100),
           runs_used INTEGER NOT NULL DEFAULT 0 CHECK (runs_used >= 0),
           status TEXT NOT NULL CHECK (status IN ('proposed', 'active', 'blocked_on_user', 'done', 'cancelled')),
+          blocked_reason TEXT CHECK (blocked_reason IS NULL OR blocked_reason IN ('budget', 'pause')),
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-          INSERT INTO tickets_rebuilt SELECT id,hub_session_id,repo_cwd,title,mandate_json,source_kind,basis_msg_id,max_runs,runs_used,status,created_at,updated_at FROM tickets;
+          INSERT INTO tickets_rebuilt(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,basis_msg_id,max_runs,runs_used,status,blocked_reason,created_at,updated_at)
+            SELECT id,hub_session_id,repo_cwd,title,mandate_json,source_kind,basis_msg_id,max_runs,runs_used,status,blocked_reason,created_at,updated_at FROM tickets;
           DROP TABLE tickets;
           ALTER TABLE tickets_rebuilt RENAME TO tickets;")?;
         tx.commit()?;

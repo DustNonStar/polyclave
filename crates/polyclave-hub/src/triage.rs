@@ -542,4 +542,50 @@ mod tests {
         let saved = store.hub_ticket_mandate(&ticket.id).unwrap().0;
         assert_eq!((saved.used, saved.status.as_str()), (1, "active"));
     }
+
+    #[test]
+    fn dispatch_exhaustion_records_budget_blocked_reason_and_refund_reopens() {
+        let (tmp, store, triage, mut request) = fixture();
+        let runner = polyclave_core::runner::TurnRunner::new(
+            triage.runs.clone(),
+            &tmp.path().join("state"),
+            "fixture-boot".into(),
+            polyclave_core::runner::RunnerConfig {
+                supervisor: "fixture-only".into(),
+                mcp_url: "http://127.0.0.1:4310/mcp".into(),
+                codex: "fixture-only".into(),
+                claude: "fixture-only".into(),
+                worker_isolation: None,
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        let msg = store.hub_enqueue("hub", "budget-triage", "work").unwrap();
+        let ticket = triage.explicit("hub", msg.id, "one", mandate(), 1).unwrap();
+        request.ticket_id = Some(ticket.id.clone());
+        let (run1, created) = triage.dispatch(request.clone()).unwrap();
+        assert!(created);
+
+        let mut req2 = request.clone();
+        req2.request_id = "dispatch-2".into();
+        assert!(triage.dispatch(req2).is_err());
+        let blocked = store.hub_ticket_mandate(&ticket.id).unwrap().0;
+        assert_eq!(blocked.status, "blocked_on_user");
+        assert_eq!(blocked.blocked_reason.as_deref(), Some("budget"));
+
+        assert_eq!(runner.recover().unwrap(), 0);
+        assert_eq!(
+            triage.runs.get(&run1.id).unwrap().status,
+            polyclave_proto::RunStatus::Interrupted
+        );
+        let reopened = store.hub_ticket_mandate(&ticket.id).unwrap().0;
+        assert_eq!(reopened.status, "active");
+        assert_eq!(reopened.blocked_reason, None);
+        assert_eq!(reopened.used, 0);
+
+        let mut req3 = request;
+        req3.request_id = "dispatch-3".into();
+        let (_, created) = triage.dispatch(req3).unwrap();
+        assert!(created);
+    }
 }

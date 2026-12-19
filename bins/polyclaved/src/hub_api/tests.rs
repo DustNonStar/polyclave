@@ -9609,3 +9609,100 @@ async fn gate_mode_job_branch_requires_an_independent_review_and_keeps_its_snaps
     assert_eq!(hub.store.pr_gate(&gate.id).unwrap(), gate);
     hub.close().await;
 }
+
+#[tokio::test]
+async fn ticket_tool_pause_records_reason_and_preserves_budget_on_title_edit() {
+    let (_dir, hub, _rx) = test_hub().await;
+    hub.store
+        .hub_enqueue("hub", "pause-msg", "make ticket")
+        .unwrap();
+    let claim = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(claim.id, None).unwrap();
+    let scope = ToolScope::new(claim.id, "hub", "hub", &claim.repo);
+    let created = hub
+        .call_tool(
+            &scope,
+            "create_or_update_ticket",
+            json!({
+                "title": "Pause me",
+                "mandate": {
+                    "goal": "Do work",
+                    "allowed_paths": ["src/"],
+                    "forbidden_actions": [],
+                    "acceptance_criteria": ["passes"]
+                },
+                "max_runs": 1
+            }),
+        )
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    // Pause via ticket tool records blocked_reason="pause".
+    let paused = hub
+        .call_tool(
+            &scope,
+            "create_or_update_ticket",
+            json!({"ticket_id": id, "status": "blocked_on_user"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused["status"], "blocked_on_user");
+    assert_eq!(paused["blocked_reason"], "pause");
+
+    // Put the paused ticket at its limit and extend budget: it must stay paused.
+    hub.store
+        .write({
+            let tid = id.clone();
+            move |db| {
+                db.execute("UPDATE tickets SET runs_used=max_runs WHERE id=?1", [tid])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let extended = hub.store.extend_ticket_budget(&id, 1).unwrap();
+    assert_eq!(extended.status, "blocked_on_user");
+    assert_eq!(extended.blocked_reason.as_deref(), Some("pause"));
+    assert_eq!(extended.limit, 2);
+
+    // Title-only edit on a budget-blocked ticket preserves blocked_reason="budget".
+    hub.store
+        .write({
+            let tid = id.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE tickets SET blocked_reason='budget',runs_used=max_runs WHERE id=?1",
+                    [tid],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let renamed = hub
+        .call_tool(
+            &scope,
+            "create_or_update_ticket",
+            json!({"ticket_id": id, "title": "Renamed"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed["status"], "blocked_on_user");
+    assert_eq!(renamed["blocked_reason"], "budget");
+
+    // Explicit status="blocked_on_user" upgrades a budget block to a manual pause.
+    let repaused = hub
+        .call_tool(
+            &scope,
+            "create_or_update_ticket",
+            json!({"ticket_id": id, "status": "blocked_on_user"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(repaused["status"], "blocked_on_user");
+    assert_eq!(repaused["blocked_reason"], "pause");
+    hub.close().await;
+}

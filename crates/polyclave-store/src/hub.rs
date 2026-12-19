@@ -50,6 +50,19 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             "ALTER TABLE ticket_lead_merges ADD COLUMN verified_by TEXT NOT NULL DEFAULT 'ancestor' CHECK(verified_by IN ('ancestor','patch_equivalent'));",
         )?;
     }
+    let has_blocked_reason: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tickets') WHERE name='blocked_reason')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_blocked_reason {
+        db.execute_batch(
+            "ALTER TABLE tickets ADD COLUMN blocked_reason TEXT CHECK (blocked_reason IS NULL OR blocked_reason IN ('budget', 'pause'));
+             UPDATE tickets
+                SET blocked_reason = CASE WHEN runs_used >= max_runs THEN 'budget' ELSE 'pause' END
+              WHERE status = 'blocked_on_user';",
+        )?;
+    }
     Ok(())
 }
 
@@ -295,7 +308,7 @@ impl Store {
             }
 
             db.execute(
-                "UPDATE tickets SET status='done',updated_at=?2 WHERE id=?1",
+                "UPDATE tickets SET status='done',blocked_reason=NULL,updated_at=?2 WHERE id=?1",
                 params![ticket, now(db)?],
             )?;
             let closed = publish_ticket(db, &ticket)?;
@@ -1170,6 +1183,8 @@ pub struct TicketIntent {
     pub used: u32,
     pub limit: u32,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 impl Store {
     /// Call in the transaction changing the ticket, including a tool's combined
@@ -1312,7 +1327,7 @@ impl Store {
             }
             Self::ensure_ticket_close(db, &ticket, &status)?;
             db.execute(
-                "UPDATE tickets SET status=?2,updated_at=?3 WHERE id=?1",
+                "UPDATE tickets SET status=?2,blocked_reason=NULL,updated_at=?3 WHERE id=?1",
                 params![ticket, status, now(db)?],
             )?;
             publish_ticket(db, &ticket)
@@ -1511,14 +1526,17 @@ impl Store {
             if matches!(t.status.as_str(), "done" | "cancelled") || t.limit + add > 100 {
                 return Err(Error::ConflictError);
             }
-            let status = if t.status == "blocked_on_user" && t.used >= t.limit {
-                "active"
+            let (status, blocked_reason): (&str, Option<&str>) = if t.status == "blocked_on_user"
+                && t.blocked_reason.as_deref() == Some("budget")
+                && t.used < t.limit + add
+            {
+                ("active", None)
             } else {
-                &t.status
+                (&t.status, t.blocked_reason.as_deref())
             };
             db.execute(
-                "UPDATE tickets SET max_runs=?2,status=?3,updated_at=?4 WHERE id=?1",
-                params![ticket, t.limit + add, status, now(db)?],
+                "UPDATE tickets SET max_runs=?2,status=?3,blocked_reason=?4,updated_at=?5 WHERE id=?1",
+                params![ticket, t.limit + add, status, blocked_reason, now(db)?],
             )?;
             publish_ticket(db, &ticket)
         })
@@ -1598,7 +1616,7 @@ impl Store {
             }
             if t.used >= t.limit {
                 db.execute(
-                    "UPDATE tickets SET status='blocked_on_user',updated_at=?2 WHERE id=?1",
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason='budget',updated_at=?2 WHERE id=?1",
                     params![ticket, now(db)?],
                 )?;
                 publish_ticket(db, &ticket)?;
@@ -1614,7 +1632,7 @@ impl Store {
             let t = load_ticket(db, &ticket)?;
             if t.status == "active" && t.used >= t.limit {
                 db.execute(
-                    "UPDATE tickets SET status='blocked_on_user',updated_at=?2 WHERE id=?1",
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason='budget',updated_at=?2 WHERE id=?1",
                     params![ticket, now(db)?],
                 )?;
                 publish_ticket(db, &ticket)?;
@@ -1744,7 +1762,7 @@ impl Store {
 }
 fn load_ticket(db: &Connection, id: &str) -> Result<TicketIntent> {
     db.query_row(
-        "SELECT id,hub_session_id,repo_cwd,runs_used,max_runs,status FROM tickets WHERE id=?1",
+        "SELECT id,hub_session_id,repo_cwd,runs_used,max_runs,status,blocked_reason FROM tickets WHERE id=?1",
         [id],
         |r| {
             Ok(TicketIntent {
@@ -1754,6 +1772,7 @@ fn load_ticket(db: &Connection, id: &str) -> Result<TicketIntent> {
                 used: r.get(3)?,
                 limit: r.get(4)?,
                 status: r.get(5)?,
+                blocked_reason: r.get(6)?,
             })
         },
     )

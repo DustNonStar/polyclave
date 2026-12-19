@@ -958,3 +958,193 @@ fn running_turn_already_marked_possible_stays_possible_on_same_boot_recovery() {
     assert_eq!(end(&rm, turn), ("host_lost".into(), "possible".into()));
     assert_eq!(rm.get(&run.id).unwrap().status, RunStatus::NeedsReview);
 }
+
+#[test]
+fn refunding_unstarted_run_lifts_budget_block_but_never_pause() {
+    let (_tmp, rm, runner, base_req) = fixture();
+    let repo = base_req.repo_cwd.to_string_lossy().into_owned();
+    let (hub, _) = rm.store.project_hub(&repo, "Hub").unwrap();
+    let msg_budget = rm.store.hub_enqueue(&hub, "budget-req", "work").unwrap();
+    let budget_ticket = rm
+        .store
+        .hub_ticket(
+            &hub,
+            msg_budget.id,
+            "Budget",
+            serde_json::json!({"goal":"work"}),
+            1,
+        )
+        .unwrap();
+
+    let mut req1 = base_req.clone();
+    req1.hub_session_id = hub.clone();
+    req1.ticket_id = Some(budget_ticket.id.clone());
+    req1.request_id = "run-1".into();
+    let (run1, created) = rm.accept_hub_task(req1).unwrap();
+    assert!(created);
+    assert_eq!(
+        rm.store
+            .hub_ticket_mandate(&budget_ticket.id)
+            .unwrap()
+            .0
+            .used,
+        1
+    );
+
+    // Second dispatch hits the Ticket limit and records a budget block.
+    let mut req2 = base_req.clone();
+    req2.hub_session_id = hub.clone();
+    req2.ticket_id = Some(budget_ticket.id.clone());
+    req2.request_id = "run-2".into();
+    assert!(matches!(
+        rm.accept_hub_task(req2),
+        Err(Error::ConflictError)
+    ));
+    let blocked = rm.store.hub_ticket_mandate(&budget_ticket.id).unwrap().0;
+    assert_eq!(blocked.status, "blocked_on_user");
+    assert_eq!(blocked.blocked_reason.as_deref(), Some("budget"));
+
+    let seq_before: i64 = rm
+        .store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT COALESCE(MAX(seq),0) FROM change_log", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+
+    // Production recovery interrupts the never-started Run and refunds its slot.
+    assert_eq!(runner.recover().unwrap(), 0);
+    assert_eq!(rm.get(&run1.id).unwrap().status, RunStatus::Interrupted);
+    let lifted = rm.store.hub_ticket_mandate(&budget_ticket.id).unwrap().0;
+    assert_eq!(lifted.status, "active");
+    assert_eq!(lifted.blocked_reason, None);
+    assert_eq!(lifted.used, 0);
+
+    let events: Vec<(String, String)> = rm
+        .store
+        .read({
+            let tid = budget_ticket.id.clone();
+            move |db| {
+                let mut stmt = db.prepare(
+                    "SELECT topic,payload_json FROM change_log WHERE seq>?1 AND entity_id=?2 ORDER BY seq ASC",
+                )?;
+                let rows = stmt
+                    .query_map(params![seq_before, tid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows)
+            }
+        })
+        .unwrap();
+    assert!(
+        events.iter().any(|(topic, payload)| {
+            let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+            topic == "ticket" && v["status"] == "active" && v["runs_used"] == 0
+        }),
+        "expected active ticket change event after refund, got {events:?}"
+    );
+
+    // Next dispatch through the production path succeeds.
+    let mut req3 = base_req.clone();
+    req3.hub_session_id = hub.clone();
+    req3.ticket_id = Some(budget_ticket.id.clone());
+    req3.request_id = "run-3".into();
+    let (_run3, created) = rm.accept_hub_task(req3).unwrap();
+    assert!(created);
+    assert_eq!(
+        rm.store
+            .hub_ticket_mandate(&budget_ticket.id)
+            .unwrap()
+            .0
+            .used,
+        1
+    );
+
+    // Same sequence on a manually paused Ticket sitting at its limit:
+    // refund and extend_ticket_budget must both keep it paused.
+    let msg_pause = rm.store.hub_enqueue(&hub, "pause-req", "work").unwrap();
+    let pause_ticket = rm
+        .store
+        .hub_ticket(
+            &hub,
+            msg_pause.id,
+            "Pause",
+            serde_json::json!({"goal":"work"}),
+            1,
+        )
+        .unwrap();
+    let mut preq1 = base_req.clone();
+    preq1.hub_session_id = hub.clone();
+    preq1.ticket_id = Some(pause_ticket.id.clone());
+    preq1.request_id = "pause-run-1".into();
+    let (prun1, _) = rm.accept_hub_task(preq1).unwrap();
+    rm.store
+        .write({
+            let tid = pause_ticket.id.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason='pause' WHERE id=?1",
+                    [tid],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(runner.recover().unwrap(), 0);
+    assert_eq!(rm.get(&prun1.id).unwrap().status, RunStatus::Interrupted);
+    let after_refund = rm.store.hub_ticket_mandate(&pause_ticket.id).unwrap().0;
+    assert_eq!(after_refund.status, "blocked_on_user");
+    assert_eq!(after_refund.blocked_reason.as_deref(), Some("pause"));
+    assert_eq!(after_refund.used, 0);
+
+    let after_extend = rm.store.extend_ticket_budget(&pause_ticket.id, 1).unwrap();
+    assert_eq!(after_extend.status, "blocked_on_user");
+    assert_eq!(after_extend.blocked_reason.as_deref(), Some("pause"));
+    assert_eq!(after_extend.limit, 2);
+
+    let mut preq2 = base_req.clone();
+    preq2.hub_session_id = hub.clone();
+    preq2.ticket_id = Some(pause_ticket.id.clone());
+    preq2.request_id = "pause-run-2".into();
+    assert!(matches!(
+        rm.accept_hub_task(preq2),
+        Err(Error::ConflictError)
+    ));
+
+    // A budget block whose runs_used still meets max_runs after refund stays blocked.
+    let msg_over = rm.store.hub_enqueue(&hub, "over-req", "work").unwrap();
+    let over_ticket = rm
+        .store
+        .hub_ticket(
+            &hub,
+            msg_over.id,
+            "Over",
+            serde_json::json!({"goal":"work"}),
+            1,
+        )
+        .unwrap();
+    let mut oreq1 = base_req;
+    oreq1.hub_session_id = hub;
+    oreq1.ticket_id = Some(over_ticket.id.clone());
+    oreq1.request_id = "over-run-1".into();
+    rm.accept_hub_task(oreq1).unwrap();
+    rm.store
+        .write({
+            let tid = over_ticket.id.clone();
+            move |db| {
+                db.execute(
+                    "UPDATE tickets SET status='blocked_on_user',blocked_reason='budget',runs_used=2 WHERE id=?1",
+                    [tid],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(runner.recover().unwrap(), 0);
+    let still_over = rm.store.hub_ticket_mandate(&over_ticket.id).unwrap().0;
+    assert_eq!(still_over.status, "blocked_on_user");
+    assert_eq!(still_over.blocked_reason.as_deref(), Some("budget"));
+    assert_eq!(still_over.used, 1);
+}

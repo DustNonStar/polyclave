@@ -63,6 +63,7 @@ CREATE TABLE tickets (
   max_runs        INTEGER NOT NULL DEFAULT 4 CHECK (max_runs BETWEEN 1 AND 100),
   runs_used       INTEGER NOT NULL DEFAULT 0 CHECK (runs_used >= 0),
   status          TEXT NOT NULL CHECK (status IN ('proposed', 'active', 'blocked_on_user', 'done', 'cancelled')),
+  blocked_reason  TEXT CHECK (blocked_reason IS NULL OR blocked_reason IN ('budget', 'pause')),
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL
 );

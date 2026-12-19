@@ -636,16 +636,24 @@ impl Hub {
         if let Some(id) = req.ticket_id {
             let caller = caller.clone();
             return self.store.write(move |db| {
-                let (basis, title, mandate, budget, status):(Option<i64>,String,String,u32,String) = db.query_row(
-                    "SELECT basis_msg_id,title,mandate_json,max_runs,status FROM tickets
+                let (basis, title, mandate, budget, status, current_blocked_reason): (
+                    Option<i64>,
+                    String,
+                    String,
+                    u32,
+                    String,
+                    Option<String>,
+                ) = db.query_row(
+                    "SELECT basis_msg_id,title,mandate_json,max_runs,status,blocked_reason FROM tickets
                      WHERE id=?1 AND hub_session_id=?2 AND repo_cwd=?3",
-                    params![id,caller.session,caller.repo], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))
+                    params![id,caller.session,caller.repo], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))
                     .optional()?.ok_or_else(|| StoreError::Missing("ticket not found in this session".into()))?;
                 let saved_mandate:Value = serde_json::from_str(&mandate)?;
                 if req.message_id.is_some_and(|b| Some(b)!=basis) { return Err(StoreError::Refused("ticket message cannot be changed".into())); }
                 if req.max_runs.is_some_and(|v|v>budget) { return Err(StoreError::Refused("ticket budget cannot be increased by this tool".into())); }
                 if req.mandate.as_ref().is_some_and(|v|json!(v)!=saved_mandate) { return Err(StoreError::Refused("ticket mandate cannot be changed".into())); }
-                let next = req.status.unwrap_or_else(||status.clone());
+                let paused_explicitly = req.status.as_deref() == Some("blocked_on_user");
+                let next = req.status.unwrap_or_else(|| status.clone());
                 let title = req.title.unwrap_or(title);
                 if title.trim().is_empty() || title.len()>256 { return Err(StoreError::Refused("ticket title must be non-empty and at most 256 bytes".into())); }
                 if status!=next && (status!="active" || !matches!(next.as_str(),"done"|"cancelled"|"blocked_on_user")) {
@@ -654,10 +662,20 @@ impl Hub {
                 if status != next && matches!(next.as_str(), "done" | "cancelled") {
                     Store::ensure_ticket_close(db, &id, &next)?;
                 }
-                db.execute("UPDATE tickets SET title=?2,status=?3,updated_at=?4 WHERE id=?1",
-                    params![id,title,next,now(db)?])?;
-                let value=json!({"id":id,"hub":caller.session,"repo":caller.repo,"title":title,"mandate":saved_mandate,
+                let blocked_reason: Option<String> = if paused_explicitly {
+                    Some("pause".into())
+                } else if status != next {
+                    None
+                } else {
+                    current_blocked_reason
+                };
+                db.execute("UPDATE tickets SET title=?2,status=?3,blocked_reason=?4,updated_at=?5 WHERE id=?1",
+                    params![id,title,next,blocked_reason,now(db)?])?;
+                let mut value=json!({"id":id,"hub":caller.session,"repo":caller.repo,"title":title,"mandate":saved_mandate,
                     "status":next,"limit":budget,"used":db.query_row("SELECT runs_used FROM tickets WHERE id=?1",[&id],|r|r.get::<_,u32>(0))?});
+                if let Some(reason) = blocked_reason {
+                    value["blocked_reason"] = json!(reason);
+                }
                 Store::append_change(db,ChangeTopic::Ticket,&id,&value)?;
                 Ok(value)
             }).map_err(|err| match err {

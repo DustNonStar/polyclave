@@ -257,7 +257,7 @@ impl Store {
                 Err(Error::BudgetExceededError) => {
                     // Same as dispatch_task: an exhausted Ticket waits on the user.
                     db.execute(
-                        "UPDATE tickets SET status='blocked_on_user',updated_at=?2
+                        "UPDATE tickets SET status='blocked_on_user',blocked_reason='budget',updated_at=?2
                          WHERE id=?1 AND status='active'",
                         params![ticket, now(db)?],
                     )?;
