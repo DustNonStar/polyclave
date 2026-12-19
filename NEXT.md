@@ -83,4 +83,4 @@ Branch `lead/m00-docs` from the latest `main`. Two Tasks, one Worker Run each, o
 
 Lead: Hub session `s51f53f46` on `agy-cli` / `gemini-4-neon-medium` (user, 2026-12-08).
 
-Dispatch (user, 2026-12-18, from 20:00 EST): Workers `agy` / `gemini-4-neon-medium` / `medium`; reviews `dsh` / `deepseek-official/deepseek-flash` / `max`, `review_only`. A review never uses the same vendor and model as the job's authors; then use agy neon or `claude` / `claude-sonnet-5-5`. If a vendor hits its quota, stop and ask the user.
+Dispatch (user, 2026-12-18 late, "后续的任务试试 Gemini Helium，思考额度用 high"): Workers `agy` / `gemini-helium-high` / `high` (agy's new Gemini Helium; the effort is in the model id and passed as `reasoning_effort` `high`); reviews `dsh` / `deepseek-official/deepseek-flash` / `max`, `review_only`. A review never uses the same vendor and model as the job's authors; then use agy neon or `claude` / `claude-sonnet-5-5`. If a vendor hits its quota, stop and ask the user.

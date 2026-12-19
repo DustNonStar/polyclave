@@ -9,7 +9,7 @@
 
 ## Dispatch
 
-New Ticket, budget 5 Runs (three Workers, one review, one fix). Workers `agy` / `gemini-4-neon-medium` / `medium`. Review `dsh` / `deepseek-official/deepseek-flash` / `max`, `review_only`. Branch `lead/a-recovery` from main `6300b51`. Workers run only the tests they add or touch (a full `cargo test --workspace` hangs in Worker sandboxes on host-only tests); the host gate runs the rest. Send the early check line after Task 1; post the ready line when the work is done. Every Gemini commit carries the Gemini co-author line from AGENTS.md rule 6. Test fixtures must not contain literal home or user paths; build them at run time (`scripts/privacy-scan.sh` scans every commit). Never call any RunPod or GitHub MCP tool.
+New Ticket, budget 5 Runs (three Workers, one review, one fix). Workers `agy` / `gemini-helium-high` / `high` (user, 2026-12-18 late). Review `dsh` / `deepseek-official/deepseek-flash` / `max`, `review_only`. Branch `lead/a-recovery` from main `6300b51`. Workers run only the tests they add or touch (a full `cargo test --workspace` hangs in Worker sandboxes on host-only tests); the host gate runs the rest. Send the early check line after Task 1; post the ready line when the work is done. Every Gemini commit carries the Gemini co-author line from AGENTS.md rule 6. Test fixtures must not contain literal home or user paths; build them at run time (`scripts/privacy-scan.sh` scans every commit). Never call any RunPod or GitHub MCP tool.
 
 ### Task 1 · S5a-C08 — a refund lifts a budget block, never a pause
 
