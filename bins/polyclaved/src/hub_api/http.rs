@@ -1241,12 +1241,62 @@ fn parse_dsh_dump_config_models(output: &str) -> Vec<String> {
     models
 }
 
+fn default_models() -> Vec<String> {
+    vec!["default".to_owned()]
+}
+
+struct DshDiscoveryScratch {
+    dir: PathBuf,
+}
+
+impl DshDiscoveryScratch {
+    fn create(state: &FsPath) -> std::io::Result<Self> {
+        let dir = state.join(format!(".dsh-discovery-{}", uuid::Uuid::new_v4()));
+        polyclave_os::create_private_dir(&dir)?;
+        Ok(Self { dir })
+    }
+
+    fn prepare_patches(&self, user_patch: &FsPath) -> Option<(PathBuf, PathBuf)> {
+        let bytes = std::fs::read(user_patch).ok()?;
+        let snapshot = self.dir.join("source.patch.yml");
+        polyclave_os::write_private_file(&snapshot, &bytes).ok()?;
+        let overlay_yaml = polyclave_adapters::render_dsh_patch_yaml_for_profile(
+            None,
+            None,
+            None,
+            Some(&snapshot),
+        )
+        .ok()?;
+        let overlay = self.dir.join("overlay.patch.yml");
+        polyclave_os::write_private_file(&overlay, overlay_yaml.as_bytes()).ok()?;
+        Some((snapshot, overlay))
+    }
+}
+
+impl Drop for DshDiscoveryScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn dsh_discovery_args(snapshot: &FsPath, overlay: &FsPath) -> Vec<std::ffi::OsString> {
+    vec![
+        "--profile".into(),
+        "headless".into(),
+        "--patch".into(),
+        snapshot.as_os_str().to_owned(),
+        "--patch".into(),
+        overlay.as_os_str().to_owned(),
+        "--dump-config".into(),
+    ]
+}
+
 async fn discover_models(
     binary: &str,
     args: &[std::ffi::OsString],
     parse: fn(&str) -> Vec<String>,
 ) -> Vec<String> {
-    let mut result = vec!["default".to_owned()];
+    let mut result = default_models();
     let Ok(binary) = polyclave_os::resolve_cli_binary(std::path::Path::new(binary)) else {
         return result;
     };
@@ -1264,28 +1314,42 @@ async fn discover_models(
     result
 }
 
-async fn profile_models(profile: &str) -> Option<Vec<String>> {
+async fn profile_models(state: &FsPath, profile: &str) -> Option<Vec<String>> {
     match profile {
         "agy-cli" => {
             Some(discover_models("agy", &["models".into()], parse_agy_models_output).await)
         }
         "dsh-cli" => {
-            let patch = polyclave_adapters::dsh_user_headless_patch();
-            let mut args = vec!["--profile".into(), "headless".into()];
-            if let Some(path) = patch {
-                args.extend(["--patch".into(), path.into_os_string()]);
-            }
-            args.push("--dump-config".into());
-            Some(discover_models("dsh", &args, parse_dsh_dump_config_models).await)
+            let Some(user_patch) = polyclave_adapters::dsh_user_headless_patch() else {
+                let args = vec![
+                    "--profile".into(),
+                    "headless".into(),
+                    "--dump-config".into(),
+                ];
+                return Some(discover_models("dsh", &args, parse_dsh_dump_config_models).await);
+            };
+            let Ok(scratch) = DshDiscoveryScratch::create(state) else {
+                return Some(default_models());
+            };
+            let Some((snapshot, overlay)) = scratch.prepare_patches(&user_patch) else {
+                return Some(default_models());
+            };
+            let args = dsh_discovery_args(&snapshot, &overlay);
+            let models = discover_models("dsh", &args, parse_dsh_dump_config_models).await;
+            drop(scratch);
+            Some(models)
         }
         _ => None,
     }
 }
 
 async fn profiles(State(hub): State<Hub>) -> Reply {
-    let mut list = run_blocking(move || hub.store.hub_profiles().map_err(HttpError::from)).await?;
+    let store = hub.store.clone();
+    let mut list = run_blocking(move || store.hub_profiles().map_err(HttpError::from)).await?;
     for profile in &mut list {
-        if let Some(models) = profile_models(profile["id"].as_str().unwrap_or_default()).await {
+        if let Some(models) =
+            profile_models(&hub.state, profile["id"].as_str().unwrap_or_default()).await
+        {
             profile["models"] = json!(models);
         }
     }
@@ -1298,7 +1362,7 @@ struct Profile {
     model: String,
 }
 async fn profile(State(hub): State<Hub>, Path(id): Path<String>, Json(p): Json<Profile>) -> Reply {
-    let models = profile_models(&p.profile_id).await;
+    let models = profile_models(&hub.state, &p.profile_id).await;
     let store = hub.store.clone();
     let session = id.clone();
     run_blocking(move || {

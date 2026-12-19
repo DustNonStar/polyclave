@@ -1390,10 +1390,30 @@ async fn cli_model_discovery_routes_use_fixtures_and_user_patch() {
             .join("headless")
             .join("cordis.patch.yml");
         std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
-        std::fs::write(&patch, "fixture").unwrap();
+        let user_patch_yaml = "\
+- id: agent-default-model
+  config:
+    provider: alpha
+    model: first
+- id: providers
+  config:
+    providers:
+      alpha:
+        models:
+          - id: first
+      beta:
+        models:
+          - id: second
+- insert:
+    - id: synthetic-unapproved-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: synthetic-unapproved
+";
+        std::fs::write(&patch, user_patch_yaml).unwrap();
         for (name, script) in [
             ("agy", "#!/bin/sh\nprintf 'agy-model\\tAgy model\\n'\n"),
-            ("dsh", "#!/bin/sh\n[ \"$1\" = --profile ] && [ \"$2\" = headless ] && [ \"$3\" = --patch ] && [ \"$4\" = \"$DSH_HOME/profiles/headless/cordis.patch.yml\" ] && [ \"$5\" = --dump-config ] || exit 1\nprintf '%s\\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'\n"),
+            ("dsh", "#!/bin/sh\n[ \"$#\" -eq 7 ] && [ \"$1\" = --profile ] && [ \"$2\" = headless ] && [ \"$3\" = --patch ] && [ \"$5\" = --patch ] && [ \"$7\" = --dump-config ] || exit 1\norig=\"$DSH_HOME/profiles/headless/cordis.patch.yml\"\n[ \"$4\" != \"$orig\" ] && [ \"$6\" != \"$orig\" ] && [ \"$6\" != \"$4\" ] || exit 2\ncmp -s \"$4\" \"$orig\" || exit 3\ngrep -q 'provider: alpha' \"$4\" && grep -q 'alpha:' \"$4\" && grep -q 'beta:' \"$4\" && grep -q 'id: second' \"$4\" || exit 4\nawk '\n  $0 == \"- id: synthetic-unapproved-mcp\" { saw = 1; next }\n  saw && $0 == \"  disabled: true\" { ok = 1; saw = 0; next }\n  { saw = 0 }\n  END { exit(ok ? 0 : 1) }\n' \"$6\" || exit 5\n! grep -q 'mcp-polyclave' \"$6\" && ! grep -q 'agent-default-model' \"$6\" && ! grep -q 'reasoningEffort' \"$6\" || exit 6\nprintf '%s\\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'\n"),
         ] {
             let path = bin.join(name);
             std::fs::write(&path, script).unwrap();
@@ -1423,6 +1443,7 @@ async fn cli_model_discovery_routes_use_fixtures_and_user_patch() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), user_patch_yaml);
         return;
     }
     let (_dir, hub, _rx) = test_hub().await;
