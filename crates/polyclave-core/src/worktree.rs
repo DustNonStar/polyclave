@@ -391,102 +391,104 @@ impl MirrorManager {
         a: &AttemptGit,
         from: Option<&str>,
     ) -> Result<Workspace, GitError> {
-        self.with_repo(&a.run.repo, |repo| {
-            self.validate_run(&a.run, repo)?;
-            validate_attempt(a)?;
-            let workspace = self.attempt_workspace(a);
-            let Workspace {
-                cwd,
-                staging,
-                branch,
-            } = &workspace;
-            create_private_dir(staging)?;
-            self.require(
-                staging,
-                ["init", "--bare", "--template="],
-                "init Attempt staging",
-            )?;
-            for key in ["receive.denyDeletes", "receive.denyNonFastForwards"] {
+        self.with_run_scope(&a.run.id, || {
+            self.with_repo(&a.run.repo, |repo| {
+                self.validate_run(&a.run, repo)?;
+                validate_attempt(a)?;
+                let workspace = self.attempt_workspace(a);
+                let Workspace {
+                    cwd,
+                    staging,
+                    branch,
+                } = &workspace;
+                create_private_dir(staging)?;
                 self.require(
                     staging,
-                    ["config", "--local", key, "true"],
-                    "set staging policy",
+                    ["init", "--bare", "--template="],
+                    "init Attempt staging",
                 )?;
-            }
-            create_private_dir(cwd)?;
-            self.require(cwd, ["init", "--template="], "init Attempt checkout")?;
-            let base_ref = a.run.base_ref();
-            self.fetch(
-                cwd,
-                &a.run.mirror,
-                &format!("{base_ref}:refs/polyclave/base"),
-            )?;
-            if self.oid(cwd, "refs/polyclave/base")? != a.run.base {
-                return Err(GitError::Invalid("checkout baseline differs from the Run"));
-            }
-            // A revision starts at the previous Attempt's verified SHA. It is
-            // fetched by its own attempt ref, so the start commit must be
-            // exactly what that ref serves - never a caller's loose SHA.
-            let start = match from {
-                Some(from) => {
-                    let mut matched = false;
-                    for prev_no in (1..a.number).rev() {
-                        let candidate = AttemptGit {
-                            run: a.run.clone(),
-                            number: prev_no,
-                        };
-                        let candidate_ref = candidate.full_ref();
-                        if self
-                            .fetch(
-                                cwd,
-                                &a.run.mirror,
-                                &format!("{candidate_ref}:refs/polyclave/revision"),
-                            )
-                            .is_ok()
-                            && self.oid(cwd, "refs/polyclave/revision")? == from
-                        {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if !matched {
-                        return Err(GitError::Invalid(
-                            "no prior Attempt tip matches the revision base",
-                        ));
-                    }
-                    let ancestor =
-                        self.git(cwd, ["merge-base", "--is-ancestor", &a.run.base, from])?;
-                    if ancestor.status.code() != Some(0) {
-                        return Err(GitError::Invalid(
-                            "the revision base is not descended from the Run baseline",
-                        ));
-                    }
-                    from
+                for key in ["receive.denyDeletes", "receive.denyNonFastForwards"] {
+                    self.require(
+                        staging,
+                        ["config", "--local", key, "true"],
+                        "set staging policy",
+                    )?;
                 }
-                None => &a.run.base,
-            };
-            self.require(
-                cwd,
-                ["checkout", "--no-recurse-submodules", "-b", branch, start],
-                if from.is_some() {
-                    "checkout revision base"
-                } else {
-                    "checkout immutable base"
-                },
-            )?;
-            let args = [
-                OsString::from("remote"),
-                "add".into(),
-                "polyclave-staging".into(),
-                staging.as_os_str().to_owned(),
-            ];
-            self.require(cwd, args, "set the writable staging destination")?;
-            ensure_real(cwd)?;
-            ensure_real(staging)?;
-            // A reservation made by older code could have a Worker-writable
-            // Git configuration. Only freshly prepared staging is brokered.
-            create_private_dir(&self.commit_stage_dir(a))?;
-            Ok(workspace)
+                create_private_dir(cwd)?;
+                self.require(cwd, ["init", "--template="], "init Attempt checkout")?;
+                let base_ref = a.run.base_ref();
+                self.fetch(
+                    cwd,
+                    &a.run.mirror,
+                    &format!("{base_ref}:refs/polyclave/base"),
+                )?;
+                if self.oid(cwd, "refs/polyclave/base")? != a.run.base {
+                    return Err(GitError::Invalid("checkout baseline differs from the Run"));
+                }
+                // A revision starts at the previous Attempt's verified SHA. It is
+                // fetched by its own attempt ref, so the start commit must be
+                // exactly what that ref serves - never a caller's loose SHA.
+                let start = match from {
+                    Some(from) => {
+                        let mut matched = false;
+                        for prev_no in (1..a.number).rev() {
+                            let candidate = AttemptGit {
+                                run: a.run.clone(),
+                                number: prev_no,
+                            };
+                            let candidate_ref = candidate.full_ref();
+                            if self
+                                .fetch(
+                                    cwd,
+                                    &a.run.mirror,
+                                    &format!("{candidate_ref}:refs/polyclave/revision"),
+                                )
+                                .is_ok()
+                                && self.oid(cwd, "refs/polyclave/revision")? == from
+                            {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if !matched {
+                            return Err(GitError::Invalid(
+                                "no prior Attempt tip matches the revision base",
+                            ));
+                        }
+                        let ancestor =
+                            self.git(cwd, ["merge-base", "--is-ancestor", &a.run.base, from])?;
+                        if ancestor.status.code() != Some(0) {
+                            return Err(GitError::Invalid(
+                                "the revision base is not descended from the Run baseline",
+                            ));
+                        }
+                        from
+                    }
+                    None => &a.run.base,
+                };
+                self.require(
+                    cwd,
+                    ["checkout", "--no-recurse-submodules", "-b", branch, start],
+                    if from.is_some() {
+                        "checkout revision base"
+                    } else {
+                        "checkout immutable base"
+                    },
+                )?;
+                let args = [
+                    OsString::from("remote"),
+                    "add".into(),
+                    "polyclave-staging".into(),
+                    staging.as_os_str().to_owned(),
+                ];
+                self.require(cwd, args, "set the writable staging destination")?;
+                ensure_real(cwd)?;
+                ensure_real(staging)?;
+                // A reservation made by older code could have a Worker-writable
+                // Git configuration. Only freshly prepared staging is brokered.
+                create_private_dir(&self.commit_stage_dir(a))?;
+                Ok(workspace)
+            })
         })
     }
 }

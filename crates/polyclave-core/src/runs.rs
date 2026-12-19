@@ -473,12 +473,14 @@ impl RunManager {
 
     pub fn new(store: Store, git: Arc<MirrorManager>) -> Self {
         let cache_dir = crate::worktree::default_cache_dir_for_state(&git.root);
+        let closing = Arc::new(AtomicBool::new(false));
+        git.register_shutdown_flag(Arc::downgrade(&closing));
         Self {
             store,
             git,
             cache_dir,
             gate: Arc::new(Mutex::new(())),
-            closing: Arc::default(),
+            closing,
         }
     }
 
@@ -2070,7 +2072,10 @@ impl HostTools for RunManager {
         {
             return Err(Error::ConflictError);
         }
-        match self.git.reconcile(&work.id) {
+        match self
+            .git
+            .with_run_scope(&work.run.id, || self.git.reconcile(&work.id))
+        {
             BranchCheck::Unreadable => Err(Error::Invalid("mirror read failed")),
             BranchCheck::Present { tip, problem: None } => Ok(tip == sha),
             _ => Ok(false),

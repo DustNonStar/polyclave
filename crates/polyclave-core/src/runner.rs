@@ -156,6 +156,8 @@ impl TurnRunner {
     #[cfg(test)]
     pub(crate) fn for_sweep_test(runs: RunManager, state: PathBuf) -> Self {
         let cache_dir = runs.cache_dir().to_path_buf();
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        runs.git.register_run_cancels(Arc::downgrade(&active));
         Self {
             runs,
             state,
@@ -172,7 +174,7 @@ impl TurnRunner {
             dsh_user_home: None,
             mcode: "unused".into(),
             confinement: None,
-            active: Arc::new(Mutex::new(HashMap::new())),
+            active,
             idle: Arc::new(Condvar::new()),
             events: Arc::new(|_, _| {}),
             completion: Arc::new(Mutex::new(None)),
@@ -225,6 +227,8 @@ impl TurnRunner {
             }
         }
         let cache_dir = runs.cache_dir().to_path_buf();
+        let active = Arc::new(Mutex::new(HashMap::new()));
+        runs.git.register_run_cancels(Arc::downgrade(&active));
         Ok(Self {
             runs,
             state,
@@ -241,7 +245,7 @@ impl TurnRunner {
             dsh_user_home: None,
             mcode: PathBuf::from("mcode"),
             confinement: config.worker_isolation,
-            active: Arc::new(Mutex::new(HashMap::new())),
+            active,
             idle: Arc::new(Condvar::new()),
             events: Arc::new(events),
             completion: Arc::new(Mutex::new(None)),

@@ -2,16 +2,111 @@ use crate::{classify::BranchCheck, GitError};
 use polyclave_os::{canonical_real_path, create_private_dir, resolve_cli_binary};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
 };
 
 type Result<T> = std::result::Result<T, GitError>;
 type RepoLocks = HashMap<PathBuf, Weak<Mutex<()>>>;
 type GitOutput = dyn Fn(Command) -> Result<Output> + Send + Sync;
+type RunCancelMap = HashMap<String, Arc<AtomicBool>>;
+
+#[derive(Default)]
+struct GitCancelState {
+    shutdown: Mutex<Vec<Weak<AtomicBool>>>,
+    runs: Mutex<Vec<Weak<Mutex<RunCancelMap>>>>,
+}
+
+impl GitCancelState {
+    fn register_shutdown(&self, flag: Weak<AtomicBool>) {
+        if let Ok(mut flags) = self.shutdown.lock() {
+            flags.retain(|existing| existing.strong_count() > 0);
+            if !flags.iter().any(|existing| Weak::ptr_eq(existing, &flag)) {
+                flags.push(flag);
+            }
+        }
+    }
+
+    fn register_runs(&self, map: Weak<Mutex<RunCancelMap>>) {
+        if let Ok(mut maps) = self.runs.lock() {
+            maps.retain(|existing| existing.strong_count() > 0);
+            if !maps.iter().any(|existing| Weak::ptr_eq(existing, &map)) {
+                maps.push(map);
+            }
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        let flags: Vec<Arc<AtomicBool>> = self
+            .shutdown
+            .lock()
+            .map(|guard| guard.iter().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default();
+        flags.iter().any(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn is_run_cancelled(&self, run_id: &str) -> bool {
+        let maps: Vec<Arc<Mutex<RunCancelMap>>> = self
+            .runs
+            .lock()
+            .map(|guard| guard.iter().filter_map(Weak::upgrade).collect())
+            .unwrap_or_default();
+        for map in maps {
+            let cancelled = map
+                .lock()
+                .ok()
+                .and_then(|guard| guard.get(run_id).cloned())
+                .is_some_and(|flag| flag.load(Ordering::Acquire));
+            if cancelled {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn check(&self, owner_run_id: Option<&str>) -> std::io::Result<()> {
+        if self.is_shutting_down() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                crate::runs::DAEMON_SHUTDOWN,
+            ));
+        }
+        if let Some(run_id) = owner_run_id {
+            if self.is_run_cancelled(run_id) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "run cancelled",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+thread_local! {
+    static CURRENT_RUN_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn current_run_id() -> Option<String> {
+    CURRENT_RUN_ID.with(|cell| cell.borrow().clone())
+}
+
+struct RunScopeGuard(Option<String>);
+
+impl Drop for RunScopeGuard {
+    fn drop(&mut self) {
+        CURRENT_RUN_ID.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
+}
 
 /// A local delivery always refers to two named refs and one reviewed range.
 #[derive(Clone, Copy)]
@@ -27,6 +122,7 @@ pub struct MirrorManager {
     git: PathBuf,
     hooks: PathBuf,
     output: Option<Box<GitOutput>>,
+    cancel: Arc<GitCancelState>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,7 +172,22 @@ impl MirrorManager {
             hooks: root.join("empty-hooks"),
             root,
             output: None,
+            cancel: Arc::new(GitCancelState::default()),
         })
+    }
+
+    pub(crate) fn register_shutdown_flag(&self, flag: Weak<AtomicBool>) {
+        self.cancel.register_shutdown(flag);
+    }
+
+    pub(crate) fn register_run_cancels(&self, cancels: Weak<Mutex<RunCancelMap>>) {
+        self.cancel.register_runs(cancels);
+    }
+
+    pub(crate) fn with_run_scope<T>(&self, run_id: &str, job: impl FnOnce() -> T) -> T {
+        let previous = CURRENT_RUN_ID.with(|cell| cell.borrow_mut().replace(run_id.to_owned()));
+        let _guard = RunScopeGuard(previous);
+        job()
     }
 
     pub(crate) fn with_git_output(
@@ -88,6 +199,7 @@ impl MirrorManager {
             git: self.git.clone(),
             hooks: self.hooks.clone(),
             output: Some(Box::new(output)),
+            cancel: self.cancel.clone(),
         }
     }
 
@@ -127,6 +239,7 @@ impl MirrorManager {
             git: resolve_cli_binary(Path::new("git"))?,
             hooks: PathBuf::new(),
             output: None,
+            cancel: Arc::new(GitCancelState::default()),
         })
     }
 
@@ -204,13 +317,9 @@ impl MirrorManager {
         }
         let scratch = GitScratch(stage_root.join(format!("git-{}", uuid::Uuid::new_v4().simple())));
         create_private_dir(&scratch.0)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let owner_run_id = current_run_id();
         let out = polyclave_os::cancellable_output(cmd, &scratch.0, || {
-            if std::time::Instant::now() >= deadline {
-                Err(std::io::ErrorKind::TimedOut.into())
-            } else {
-                Ok(())
-            }
+            self.cancel.check(owner_run_id.as_deref())
         })?;
         Ok(out)
     }
@@ -2292,5 +2401,376 @@ exec git "$@"
         );
         assert!(user_git(&repo, &["for-each-ref", "refs/polyclave-ff"]).is_empty());
         assert!(user_git(&bare, &["for-each-ref", "refs/polyclave-publish-job"]).is_empty());
+    }
+
+    #[test]
+    fn git_cancel_state_checks_owner_and_shutdown_only() {
+        use super::GitCancelState;
+        use std::{
+            collections::HashMap,
+            io,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc, Mutex,
+            },
+        };
+
+        let state = GitCancelState::default();
+        assert!(state.check(None).is_ok());
+        assert!(state.check(Some("r1")).is_ok());
+
+        let r1 = Arc::new(AtomicBool::new(false));
+        let r2 = Arc::new(AtomicBool::new(true));
+        let mut map = HashMap::new();
+        map.insert("r1".to_owned(), r1.clone());
+        map.insert("r2".to_owned(), r2);
+        let active = Arc::new(Mutex::new(map));
+        state.register_runs(Arc::downgrade(&active));
+
+        assert!(state.check(None).is_ok());
+        assert!(state.check(Some("r1")).is_ok());
+        assert_eq!(
+            state.check(Some("r2")).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+
+        r1.store(true, Ordering::Release);
+        assert_eq!(
+            state.check(Some("r1")).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        // No-owner calls are unaffected by Run cancellation.
+        assert!(state.check(None).is_ok());
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        state.register_shutdown(Arc::downgrade(&shutdown));
+        assert!(state.check(None).is_ok());
+
+        shutdown.store(true, Ordering::Release);
+        assert_eq!(
+            state.check(None).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(
+            state.check(Some("r3")).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mirror_git_has_no_wall_clock_limit_and_stops_on_run_cancel_or_shutdown() {
+        use super::{GitError, MirrorManager};
+        use crate::runs::RunManager;
+        use polyclave_store::Store;
+        use std::{
+            collections::HashMap,
+            fs::{self, OpenOptions},
+            io::{self, Read, Write},
+            os::unix::fs::PermissionsExt,
+            process::Command,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc, Arc, Mutex,
+            },
+            time::Duration,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let mut mirror = MirrorManager::new(temp.path()).unwrap();
+        let root = mirror.root.clone();
+        let started_fifo = root.join("started.fifo");
+        let hold_fifo = root.join("hold.fifo");
+        for fifo in [&started_fifo, &hold_fifo] {
+            assert!(Command::new("/usr/bin/mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut started_rd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&started_fifo)
+            .unwrap();
+        let mut hold_rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hold_fifo)
+            .unwrap();
+
+        let wrapper = root.join("slow-git");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+dir=${0%/*}
+printf 'x' > "$dir/started.fifo"
+read -r _line < "$dir/hold.fifo"
+exit 0
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        mirror.git = wrapper;
+
+        let mirror = Arc::new(mirror);
+        let store = Store::open(temp.path().join("store.sqlite")).unwrap();
+        let runs = RunManager::new(store, mirror.clone());
+
+        let run_a_cancel = Arc::new(AtomicBool::new(false));
+        let run_other_cancel = Arc::new(AtomicBool::new(false));
+        let mut active_map = HashMap::new();
+        active_map.insert("run-a".to_owned(), run_a_cancel.clone());
+        active_map.insert("run-other".to_owned(), run_other_cancel.clone());
+        let active = Arc::new(Mutex::new(active_map));
+        mirror.register_run_cancels(Arc::downgrade(&active));
+
+        // 1. Slow Run-owned call is NOT ended by elapsed time or another Run's cancellation,
+        //    and succeeds when the slow git finishes.
+        let (tx, rx) = mpsc::channel();
+        let m1 = mirror.clone();
+        let r1 = repo.clone();
+        let t1 = std::thread::spawn(move || {
+            let res = m1.with_run_scope("run-a", || m1.git(&r1, ["fetch"]));
+            let _ = tx.send(res);
+        });
+        let mut byte = [0u8; 1];
+        started_rd.read_exact(&mut byte).unwrap();
+        run_other_cancel.store(true, Ordering::Release);
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(200)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "Run-owned mirror Git call must not be ended by time or unrelated Run cancellation"
+        );
+        writeln!(hold_rw, "release").unwrap();
+        let out = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("released mirror Git call should finish")
+            .expect("slow mirror Git call should succeed without cancellation");
+        assert!(out.status.success());
+        t1.join().unwrap();
+
+        // 2. The same Run-owned call IS ended promptly when its owning Run is cancelled.
+        let (tx, rx) = mpsc::channel();
+        let m2 = mirror.clone();
+        let r2 = repo.clone();
+        let t2 = std::thread::spawn(move || {
+            let res = m2.with_run_scope("run-a", || m2.git(&r2, ["fetch"]));
+            let _ = tx.send(res);
+        });
+        started_rd.read_exact(&mut byte).unwrap();
+        run_a_cancel.store(true, Ordering::Release);
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelled Run mirror Git call must stop promptly")
+            .unwrap_err();
+        assert!(
+            matches!(err, GitError::Io(ref e) if e.kind() == io::ErrorKind::Interrupted),
+            "expected Interrupted on Run cancellation, got {err:?}"
+        );
+        t2.join().unwrap();
+
+        // 3. No-owner call (e.g. first fetch/admission) is NOT ended by time or Run cancellation,
+        //    and IS ended promptly on host shutdown.
+        let (tx, rx) = mpsc::channel();
+        let m3 = mirror.clone();
+        let r3 = repo.clone();
+        let t3 = std::thread::spawn(move || {
+            let res = m3.git(&r3, ["fetch"]);
+            let _ = tx.send(res);
+        });
+        started_rd.read_exact(&mut byte).unwrap();
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_millis(200)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "no-owner mirror Git call must not be ended by time or Run cancellation"
+        );
+        runs.close_admission();
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("host shutdown must stop no-owner mirror Git call promptly")
+            .unwrap_err();
+        assert!(
+            matches!(err, GitError::Io(ref e) if e.kind() == io::ErrorKind::Interrupted),
+            "expected Interrupted on host shutdown, got {err:?}"
+        );
+        t3.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turn_runner_cancel_aborts_in_flight_prepare_attempt_git() {
+        use super::MirrorManager;
+        use crate::{
+            runner::{RunnerConfig, TurnRunner},
+            runs::{RunManager, RunRequest},
+        };
+        use polyclave_proto::{RunStatus, TurnMode, Vendor};
+        use polyclave_store::{Error, Store};
+        use std::{
+            fs::{self, OpenOptions},
+            io::Read,
+            os::unix::fs::PermissionsExt,
+            process::Command,
+            sync::mpsc,
+            time::Duration,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+
+        let mut mirror = MirrorManager::new(&state).unwrap();
+        let real_git = mirror.git.clone();
+        let repo = polyclave_os::canonical_real_path(&repo).unwrap();
+        mirror
+            .require(&repo, ["init", "-b", "main", "--template="], "init")
+            .unwrap();
+        mirror
+            .require(
+                &repo,
+                [
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ],
+                "base",
+            )
+            .unwrap();
+
+        let root = mirror.root.clone();
+        let started_fifo = root.join("checkout-started.fifo");
+        let hold_fifo = root.join("checkout-hold.fifo");
+        for fifo in [&started_fifo, &hold_fifo] {
+            assert!(Command::new("/usr/bin/mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let mut started_rd = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&started_fifo)
+            .unwrap();
+        let _hold_rw = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hold_fifo)
+            .unwrap();
+
+        let wrapper = root.join("stall-checkout-git");
+        fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/sh
+for arg do
+  if [ "$arg" = "checkout" ]; then
+    dir=${{0%/*}}
+    printf 'x' > "$dir/checkout-started.fifo"
+    read -r _line < "$dir/checkout-hold.fifo"
+    break
+  fi
+done
+exec "{}" "$@"
+"#,
+                real_git.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        mirror.git = wrapper;
+
+        let store = Store::open(state.join("store.sqlite")).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute(
+                    "INSERT OR IGNORE INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('p','Test','codex_cli','[]','now')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT OR IGNORE INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('hub','Hub','hub',?1,'p','default','now')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,max_runs,status,created_at,updated_at)
+                     VALUES('t1','hub',?1,'Test','{\"goal\":\"g\",\"allowed_paths\":[\"README.md\"]}','explicit_user',4,'active','now','now')",
+                    [&repo_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let runs = RunManager::new(store, std::sync::Arc::new(mirror));
+        let runner = TurnRunner::new(
+            runs.clone(),
+            &state,
+            "host-test".into(),
+            RunnerConfig {
+                supervisor: state.join("never-run"),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex: "unused".into(),
+                claude: "unused".into(),
+                worker_isolation: None,
+            },
+            |_, _| {},
+        )
+        .unwrap()
+        .with_free_space_probe(|_| Ok(u64::MAX));
+
+        let (run, _) = runs
+            .accept(RunRequest {
+                hub_session_id: "hub".into(),
+                request_id: "req-1".into(),
+                vendor: Vendor::Codex,
+                model: None,
+                reasoning_effort: None,
+                repo_cwd: repo.clone(),
+                instructions: "do work".into(),
+                base_branch: "main".into(),
+                ticket_id: Some("t1".into()),
+                review_only: false,
+            })
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let start = runner.clone();
+        let rid = run.id.clone();
+        let job = std::thread::spawn(move || {
+            let res = start.schedule(&rid, TurnMode::Start, "go".into());
+            let _ = tx.send(res.map(|_| ()));
+        });
+
+        let mut byte = [0u8; 1];
+        started_rd.read_exact(&mut byte).unwrap();
+        runner.cancel(&run.id).unwrap();
+
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("cancelling Run must abort in-flight prepare_attempt Git call promptly")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "unexpected error: {err:?}"
+        );
+        job.join().unwrap();
+        assert!(runner.wait_idle(Duration::from_secs(5)));
+        assert_eq!(runs.get(&run.id).unwrap().status, RunStatus::Interrupted);
     }
 }
