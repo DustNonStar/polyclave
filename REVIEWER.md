@@ -4,6 +4,10 @@
 
 You take over from Claude as **merge reviewer and planner** of Polyclave: write work lists, review the lead's branches, merge into `main`, and keep `HANDOFF.md`, `NEXT.md` and the docs current. The user chose Astra (through Codex) to use Codex quota; Claude's quota is not the constraint for this phase. Read this section, then `AGENTS.md`, `NEXT.md`, the top of `HANDOFF.md` (current state) and its last verdict, and [the review checklist](docs/lessons/reviewer.md). Lessons 46–58 in [docs/LESSONS.md](docs/LESSONS.md) are the most recent and most relevant.
 
+### Astra update · 2026-12-19
+
+The user resumed development after the docs merges (main 6475cab). NEXT.md and HANDOFF.md supersede the pause, job selection and model defaults below. The lead must wait for each work list from Astra. Check every 20 minutes, no in-turn polling. Worker AGY Helium high or verified xhigh, independent reviewer DeepSeek Flash max. First job settle-squashed. The user may pause at any time. Do not stop the inherited daemon. All hard limits below still apply.
+
 ### State at handover
 
 - `main` = `323a4e6`, green on macOS and Windows CI. A-class follow-up groups 1–5 are merged (group 5 = `a-recovery` `bee3090` and `a-config-notify` `323a4e6`); `stall-watch` (the host ends a stuck command inside a Worker turn) is merged.

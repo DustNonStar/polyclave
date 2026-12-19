@@ -1,18 +1,22 @@
 # Development order · 2026-12-18
 
-**Code baseline (2026-12-19):** `main` 323a4e6. A-class follow-up groups 1–5 from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md) and `stall-watch` are merged. The project is paused until the user returns; the merge reviewer role passes to Astra (`REVIEWER.md`). Current job state is in the "Current state" block of `HANDOFF.md`.
+**Code baseline (2026-12-19):** `main` 323a4e6. A-class follow-up groups 1–5 from the [astra review](docs/superpowers/reviews/2026-12-17-a-class-followup/astra-review.md) and `stall-watch` are merged. Astra is the merge reviewer and planner. The user resumed development on 2026-12-19. Current job state is in the "Current state" block of `HANDOFF.md`.
+
+## Active job · settle-squashed
+
+[Work list](docs/superpowers/plans/2026-12-19-polyclave-v5-settle-squashed.md). The user authorized continued work in roadmap order. One job at a time, with a 20-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
 
 ## Order (user, 2026-12-18)
 
 The user chose to finish the A-class items first and then build feature by feature, instead of completing every module layer by layer. Full text: [roadmap, current order](docs/superpowers/plans/v5/58-roadmap.md).
 
-1. **Finish A-class.** Group 3 (stop evidence and retention, merged 35e5e96), then `stall-watch` (merged 6300b51) (the host ends a stuck command inside a Worker turn; user, 2026-12-18; [work list](docs/superpowers/plans/2026-12-18-polyclave-v5-stall-watch.md)), then group 5 (recovery, concurrency and usability), split into two jobs: `a-recovery` ([work list](docs/superpowers/plans/2026-12-18-polyclave-v5-a-recovery.md): S5a-C08, S3-C04, S3-C10) and `a-config-notify` ([work list](docs/superpowers/plans/2026-12-18-polyclave-v5-a-config-notify.md): R36, S3-C05, R70), each dispatched only after the user picks it; then the loose gaps. Fix small issues found in daily use alongside: settlement cannot handle squashed Run commits, Hub HostToolsOnly turn loss, `profile_models` passes the unfiltered dsh patch to `--dump-config`.
+1. **Finish loose gaps.** After squash settlement, address Hub HostToolsOnly turn loss and the unfiltered dsh patch in profile_models. Assess group 5 and stall-watch follow-ups by risk and evidence.
 2. **M02 tool safety floor.** Every vendor's Runs, Hub turns and one-shots start without the user's MCP servers; after start, compare the actual tool list with the grant and terminate on a mismatch. The unified MCP entry stays in M10.
-3. **M09 Manager base (old Batch 9).** Starts when A-class is done; B- and C-class items are handled with the features that need them.
+3. **M09 Manager base (old Batch 9).** Starts after the M02 tool safety floor; B- and C-class items are handled with the features that need them.
 4. **M10 tools, memory and context.** Unified MCP entry, layered Skill/MCP loading, per-task grants by the lead or a Manager with risk tiers ([spec 03](docs/superpowers/specs/v5/03-tools.md)).
 5. **M11 onward** by the roadmap dependencies. At the end of each stage, check a fresh-user install: clean HOME, no MCP or Skill setup, main path works.
 
-Each job still starts only when the user picks it. Workers run host checks while coding; the host gate stays independent.
+Start the next job after the previous one is verified and settled. Workers run host checks while coding; the host gate stays independent.
 
 ## Done job · `m00-oneshot-sandbox` (user, 2026-12-16; merged 2026-12-16, Task 3 real check by the merge reviewer)
 
@@ -81,6 +85,4 @@ Branch `lead/m00-docs` from the latest `main`. Two Tasks, one Worker Run each, o
 
 ## Models
 
-Lead: Hub session `s51f53f46` on `agy-cli` / `gemini-4-neon-medium` (user, 2026-12-08).
-
-Dispatch (user, 2026-12-18 late, "后续的任务试试 Gemini Helium，思考额度用 high"): Workers `agy` / `gemini-helium-high` / `high` (agy's new Gemini Helium; the effort is in the model id and passed as `reasoning_effort` `high`); reviews `dsh` / `deepseek-official/deepseek-flash` / `max`, `review_only`. A review never uses the same vendor and model as the job's authors; then use agy neon or `claude` / `claude-sonnet-5-5`. If a vendor hits its quota, stop and ask the user.
+Lead: Hub session `s51f53f46` on DeepSeek Flash. Workers use agy Helium high or xhigh (use high for settle-squashed, verify support before selecting xhigh). Independent review uses dsh / deepseek-official/deepseek-flash / max, review_only. No silent fallback.
