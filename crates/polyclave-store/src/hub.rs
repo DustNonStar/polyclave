@@ -39,6 +39,8 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
             reason          TEXT NOT NULL,
             created_at      TEXT NOT NULL,
             cleared_at      TEXT);
+         -- Reminder: every new store table must be classified in project_delete.rs
+         -- and crates/polyclave-store/tests/project_delete.rs.
          CREATE TABLE IF NOT EXISTS hub_api_turn_events(
             id           INTEGER PRIMARY KEY AUTOINCREMENT,
             turn_id      INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
@@ -70,6 +72,16 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
              UPDATE tickets
                 SET blocked_reason = CASE WHEN runs_used >= max_runs THEN 'budget' ELSE 'pause' END
               WHERE status = 'blocked_on_user';",
+        )?;
+    }
+    let has_api_effect_tracked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name='api_effect_tracked')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_api_effect_tracked {
+        db.execute_batch(
+            "ALTER TABLE turns ADD COLUMN api_effect_tracked INTEGER NOT NULL DEFAULT 0;",
         )?;
     }
     Ok(())
@@ -592,10 +604,27 @@ impl Store {
     }
 
     pub fn hub_authorize(&self, turn: i64, process: Option<(u32, String)>) -> Result<()> {
+        self.authorize_hub_turn(turn, process, false)
+    }
+
+    /// Authorize an API Hub turn whose `request_send` and `tool_call` effects
+    /// are durably recorded in `hub_api_turn_events`, allowing crash recovery
+    /// to requeue it as `never_started` only when no durable effect, receipt,
+    /// or hold exists.
+    pub fn hub_authorize_api(&self, turn: i64) -> Result<()> {
+        self.authorize_hub_turn(turn, None, true)
+    }
+
+    fn authorize_hub_turn(
+        &self,
+        turn: i64,
+        process: Option<(u32, String)>,
+        api_effect_tracked: bool,
+    ) -> Result<()> {
         self.write(move|db|{
             let (pid,start)=process.map(|(pid,start)|(Some(pid.to_string()),Some(start))).unwrap_or_default();
-            if db.execute("UPDATE turns SET phase='authorized',os_proc_id=?2,proc_started_at=?3
-                WHERE id=?1 AND phase='prepared' AND status='running' AND mode IN ('hub','manager')",params![turn,pid,start])?!=1 {
+            if db.execute("UPDATE turns SET phase='authorized',os_proc_id=?2,proc_started_at=?3,api_effect_tracked=?4
+                WHERE id=?1 AND phase='prepared' AND status='running' AND mode IN ('hub','manager')",params![turn,pid,start,api_effect_tracked as i64])?!=1 {
                 return Err(Error::ConflictError);
             }
             Store::append_change(
@@ -1027,14 +1056,17 @@ fn end_without_reply(db: &Connection, turn: i64, reason: &str, recovered: bool) 
         return Ok(());
     }
     // Check the turn's durable effects before deciding whether inputs may replay.
-    // A recovered API turn does not use a supervisor, so absence of a release
-    // file cannot prove it was never sent. Durable send/tool records, native
-    // receipts, and unsettled holds always prevent requeue (live or recovered).
+    // A legacy recovered turn (api_effect_tracked=0) with phase='authorized'
+    // and os_proc_id IS NULL predates durable API effect tracking, so absence
+    // of events cannot prove nothing was sent; treat it conservatively as
+    // host_lost. A tracked API turn (api_effect_tracked=1) with no durable
+    // send/tool event, native receipt, or unsettled hold proves nothing went
+    // out and may requeue as never_started even on crash recovery.
     let uncertain_start: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM hub_api_turn_events WHERE turn_id=t.id)
              OR EXISTS(SELECT 1 FROM messages m JOIN hub_thread_ack a ON a.message_id=m.id WHERE m.turn_id=t.id)
              OR EXISTS(SELECT 1 FROM messages m JOIN hub_input_holds h ON h.message_id=m.id WHERE m.turn_id=t.id)
-             OR (?2 AND ?3='never_started' AND t.phase='authorized' AND t.os_proc_id IS NULL)
+             OR (?2 AND ?3='never_started' AND t.phase='authorized' AND t.os_proc_id IS NULL AND t.api_effect_tracked=0)
          FROM turns t WHERE t.id=?1",
         params![turn, recovered, reason],
         |r| r.get(0),

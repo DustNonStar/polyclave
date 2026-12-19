@@ -221,3 +221,162 @@ fn hub_recover_inputs_applies_real_phase_rule_for_prepared_api_and_cli_turns() {
     assert_eq!(message_state(&store, m_tool.id), (false, Some(tool_id)));
     assert!(has_hold(&store, m_tool.id));
 }
+
+#[test]
+fn hub_recover_inputs_requeues_tracked_api_pre_send_and_keeps_legacy_conservative() {
+    let (_dir, store, hub) = store_with_hub();
+
+    // 1. New tracked API turn (hub_authorize_api) crashed before any send, tool,
+    // receipt, or hold: recovery requeues it as never_started.
+    let m_tracked = store.hub_enqueue(&hub, "tracked", "safe to retry").unwrap();
+    let t_tracked = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+    let tracked_id = t_tracked.id;
+    store.hub_authorize_api(tracked_id).unwrap();
+    store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='interrupted', end_reason='never_started', mcp_revoked=1 WHERE id=?1",
+                [tracked_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_recover_inputs().unwrap();
+    assert_eq!(
+        turn_state(&store, tracked_id),
+        ("interrupted".into(), Some("never_started".into()))
+    );
+    assert_eq!(message_state(&store, m_tracked.id), (true, None));
+    assert!(!has_hold(&store, m_tracked.id));
+    assert_eq!(store.hub_idle_sessions().unwrap(), vec![hub.clone()]);
+
+    // 2. Tracked API turn with a recorded request_send still flips to host_lost.
+    let t_sent = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+    assert_eq!(t_sent.input.id, m_tracked.id);
+    let sent_id = t_sent.id;
+    store.hub_authorize_api(sent_id).unwrap();
+    store.hub_record_api_request_send(sent_id).unwrap();
+    store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='interrupted', end_reason='never_started', mcp_revoked=1 WHERE id=?1",
+                [sent_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_recover_inputs().unwrap();
+    assert_eq!(
+        turn_state(&store, sent_id),
+        ("interrupted".into(), Some("host_lost".into()))
+    );
+    assert_eq!(message_state(&store, m_tracked.id), (false, Some(sent_id)));
+    assert!(has_hold(&store, m_tracked.id));
+
+    // 3. Tracked API turn with a recorded tool_call (no request_send) flips to host_lost.
+    let m_tool = store.hub_enqueue(&hub, "tracked-tool", "ran tool").unwrap();
+    let t_tool = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+    let tool_id = t_tool.id;
+    store.hub_authorize_api(tool_id).unwrap();
+    store
+        .hub_record_api_tool_call(tool_id, "call-t", "memory_propose")
+        .unwrap();
+    store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='interrupted', end_reason='never_started', mcp_revoked=1 WHERE id=?1",
+                [tool_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_recover_inputs().unwrap();
+    assert_eq!(
+        turn_state(&store, tool_id),
+        ("interrupted".into(), Some("host_lost".into()))
+    );
+    assert_eq!(message_state(&store, m_tool.id), (false, Some(tool_id)));
+    assert!(has_hold(&store, m_tool.id));
+
+    // 4. Tracked API turn with a native receipt (hub_thread_ack) flips to host_lost.
+    let m_ack = store.hub_enqueue(&hub, "tracked-ack", "acked").unwrap();
+    let t_ack = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+    let ack_id = t_ack.id;
+    let ack_profile = t_ack.profile.clone();
+    let ack_session = hub.clone();
+    store.hub_authorize_api(ack_id).unwrap();
+    store
+        .write(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO hub_provider_threads(session_id, profile_id, agent_thread_id, last_synced_msg_id, updated_at) VALUES(?1,?2,'thread-ack',0,'now')",
+                rusqlite::params![ack_session, ack_profile],
+            )?;
+            db.execute(
+                "INSERT INTO hub_thread_ack(session_id, profile_id, message_id) VALUES(?1,?2,?3)",
+                rusqlite::params![ack_session, ack_profile, m_ack.id],
+            )?;
+            db.execute(
+                "UPDATE turns SET status='interrupted', end_reason='never_started', mcp_revoked=1 WHERE id=?1",
+                [ack_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_recover_inputs().unwrap();
+    assert_eq!(
+        turn_state(&store, ack_id),
+        ("interrupted".into(), Some("host_lost".into()))
+    );
+    assert_eq!(message_state(&store, m_ack.id), (false, Some(ack_id)));
+    assert!(has_hold(&store, m_ack.id));
+
+    // 5. Tracked API turn with an unsettled hold (hub_input_holds) flips to host_lost.
+    let m_hold = store.hub_enqueue(&hub, "tracked-hold", "held").unwrap();
+    let t_hold = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+    let hold_id = t_hold.id;
+    store.hub_authorize_api(hold_id).unwrap();
+    store
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO hub_input_holds(message_id, delivery) VALUES(?1,'unknown')",
+                [m_hold.id],
+            )?;
+            db.execute(
+                "UPDATE turns SET status='interrupted', end_reason='never_started', mcp_revoked=1 WHERE id=?1",
+                [hold_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_recover_inputs().unwrap();
+    assert_eq!(
+        turn_state(&store, hold_id),
+        ("interrupted".into(), Some("host_lost".into()))
+    );
+    assert_eq!(message_state(&store, m_hold.id), (false, Some(hold_id)));
+    assert!(has_hold(&store, m_hold.id));
+
+    // 6. Legacy/untracked authorized turn (api_effect_tracked=0, os_proc_id IS NULL)
+    // stays conservative: recovery flips never_started to host_lost and holds input.
+    let m_legacy = store.hub_enqueue(&hub, "legacy", "unknown state").unwrap();
+    let t_legacy = store.hub_claim(&hub, "host", "boot").unwrap().unwrap();
+    let legacy_id = t_legacy.id;
+    store.hub_authorize(legacy_id, None).unwrap();
+    store
+        .write(move |db| {
+            db.execute(
+                "UPDATE turns SET status='interrupted', end_reason='never_started', mcp_revoked=1 WHERE id=?1",
+                [legacy_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_recover_inputs().unwrap();
+    assert_eq!(
+        turn_state(&store, legacy_id),
+        ("interrupted".into(), Some("host_lost".into()))
+    );
+    assert_eq!(message_state(&store, m_legacy.id), (false, Some(legacy_id)));
+    assert!(has_hold(&store, m_legacy.id));
+    assert!(store.hub_idle_sessions().unwrap().is_empty());
+}

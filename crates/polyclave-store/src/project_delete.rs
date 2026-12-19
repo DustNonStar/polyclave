@@ -256,6 +256,8 @@ impl Store {
                 [&repo], |row| row.get(0))?;
             if cross { return Err(Error::ProjectReferenced); }
             db.execute_batch("UPDATE memory_items SET source_run_id=CASE WHEN source_run_id IN (SELECT id FROM pd_runs) THEN NULL ELSE source_run_id END, source_turn_id=CASE WHEN source_turn_id IN (SELECT id FROM pd_turns) THEN NULL ELSE source_turn_id END, supersedes_id=CASE WHEN supersedes_id IN (SELECT id FROM pd_memory) THEN NULL ELSE supersedes_id END WHERE scope='global' AND (source_run_id IN (SELECT id FROM pd_runs) OR source_turn_id IN (SELECT id FROM pd_turns) OR supersedes_id IN (SELECT id FROM pd_memory));")?;
+            // Reminder: every new store table must be classified in project_delete.rs
+            // and crates/polyclave-store/tests/project_delete.rs.
             for sql in [
                 "DELETE FROM change_log WHERE (topic='message' AND entity_id IN (SELECT CAST(id AS TEXT) FROM pd_messages)) OR (topic='turn' AND entity_id IN (SELECT CAST(id AS TEXT) FROM pd_turns)) OR (topic='attempt' AND entity_id IN (SELECT CAST(id AS TEXT) FROM pd_attempts)) OR (topic='ticket' AND entity_id IN (SELECT id FROM pd_tickets)) OR (topic IN ('run','hub_receipt','inbox') AND entity_id IN (SELECT id FROM pd_runs)) OR (topic='inbox' AND entity_id IN (SELECT id FROM pd_sessions)) OR (topic='memory' AND entity_id IN (SELECT id FROM pd_memory)) OR (topic='council' AND entity_id IN (SELECT id FROM pd_councils)) OR (topic='pr_gate' AND entity_id IN (SELECT id FROM pd_gates))",
                 "DELETE FROM hub_thread_ack WHERE session_id IN (SELECT id FROM pd_sessions)",
@@ -264,6 +266,7 @@ impl Store {
                 "DELETE FROM hub_turn_profiles WHERE turn_id IN (SELECT id FROM pd_turns)",
                 "DELETE FROM stop_unknown_processes WHERE turn_id IN (SELECT id FROM pd_turns)",
                 "DELETE FROM hub_api_replay WHERE message_id IN (SELECT id FROM pd_messages)",
+                "DELETE FROM hub_api_turn_events WHERE turn_id IN (SELECT id FROM pd_turns)",
                 "DELETE FROM hub_provider_threads WHERE session_id IN (SELECT id FROM pd_sessions)",
                 "DELETE FROM remote_dispatches WHERE hub_session_id IN (SELECT id FROM pd_sessions)",
                 "DELETE FROM events WHERE turn_id IN (SELECT id FROM pd_turns)",

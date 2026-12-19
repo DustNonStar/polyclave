@@ -131,6 +131,7 @@ CREATE TABLE turns (
   exit_code        INTEGER,
   end_reason       TEXT CHECK (end_reason IN ('exit', 'cancel', 'host_lost', 'never_started', 'dispatch_closed')),
   writer_check     TEXT CHECK (writer_check IN ('excluded', 'possible')),
+  api_effect_tracked INTEGER NOT NULL DEFAULT 0,
   started_at       TEXT NOT NULL,
   ended_at         TEXT,
   CHECK (

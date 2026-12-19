@@ -1133,6 +1133,65 @@ fn resolve_concrete_model(
     }
 }
 
+/// Validate that a registered profile still offers the requested council seat
+/// model before any provider call on resume.
+///
+/// Semantics across all profile kinds (`openai_compat` and CLI profiles
+/// `codex_cli`, `claude_cli`, `agy_cli`, `dsh_cli`, `mcode_cli`), matching
+/// `register_manager` and `hub_switch_profile_with_models`:
+/// - Invalid JSON or an empty `models_json` list pauses the council.
+/// - For frozen seats (`is_frozen = true`), the frozen model must be present
+///   verbatim in `models_json` for every profile kind.
+/// - For legacy seats (`is_frozen = false`), `openai_compat` seats with an
+///   empty or `"default"` model require a non-empty `models_json` (resolved
+///   to the smallest entry when starting), while CLI seats resolve an empty
+///   model to `"default"` and require that effective model in `models_json`.
+fn validate_profile_model_offer(
+    id: &str,
+    kind: &str,
+    models_json: &str,
+    requested_model: Option<&str>,
+    is_frozen: bool,
+) -> HubResult<()> {
+    let models: Vec<String> = serde_json::from_str(models_json).map_err(|_| {
+        Error::Refused(format!(
+            "Council paused: seat profile '{id}' has invalid model configuration"
+        ))
+    })?;
+    if models.is_empty() {
+        return Err(Error::Refused(format!(
+            "Council paused: seat profile '{id}' no longer offers any model"
+        )));
+    }
+    let trimmed = requested_model.map(str::trim).filter(|m| !m.is_empty());
+    if is_frozen {
+        let model = trimmed.unwrap_or("default");
+        if !models.iter().any(|m| m == model) {
+            return Err(Error::Refused(format!(
+                "Council paused: seat profile '{id}' no longer offers model '{model}'"
+            )));
+        }
+        return Ok(());
+    }
+    if kind == "openai_compat" {
+        if let Some(model) = trimmed.filter(|m| *m != "default") {
+            if !models.iter().any(|m| m == model) {
+                return Err(Error::Refused(format!(
+                    "Council paused: seat profile '{id}' no longer offers model '{model}'"
+                )));
+            }
+        }
+    } else {
+        let effective = trimmed.unwrap_or("default");
+        if !models.iter().any(|m| m == effective) {
+            return Err(Error::Refused(format!(
+                "Council paused: seat profile '{id}' no longer offers model '{effective}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The reviewer CLI binary name for vendors that have a one-shot CLI reviewer.
 fn reviewer_cli_name(vendor: Vendor) -> Option<&'static str> {
     match vendor {
@@ -2447,26 +2506,7 @@ impl Hub {
                     "Council paused: seat profile '{id}' no longer exists"
                 )));
             };
-            if kind == "openai_compat" {
-                let models: Vec<String> = serde_json::from_str(&models_json).map_err(|_| {
-                    Error::Refused(format!(
-                        "Council paused: seat profile '{id}' has invalid model configuration"
-                    ))
-                })?;
-                match requested_model.filter(|m| !m.is_empty() && *m != "default") {
-                    Some(model) if !models.iter().any(|m| m == model) => {
-                        return Err(Error::Refused(format!(
-                            "Council paused: seat profile '{id}' no longer offers model '{model}'"
-                        )));
-                    }
-                    None if models.is_empty() => {
-                        return Err(Error::Refused(format!(
-                            "Council paused: seat profile '{id}' no longer offers any model"
-                        )));
-                    }
-                    _ => {}
-                }
-            }
+            validate_profile_model_offer(id, &kind, &models_json, requested_model, false)?;
         }
         Ok(CouncilParticipant {
             vendor: seat.vendor,
@@ -2523,18 +2563,13 @@ impl Hub {
                 };
                 match kind.as_str() {
                     "openai_compat" => {
-                        let models: Vec<String> =
-                            serde_json::from_str(&models_json).map_err(|_| {
-                                Error::Refused(format!(
-                                    "Council paused: seat profile '{id}' has invalid model configuration"
-                                ))
-                            })?;
-                        if !models.iter().any(|m| m == &frozen.model) {
-                            return Err(Error::Refused(format!(
-                                "Council paused: seat profile '{id}' no longer offers model '{}'",
-                                frozen.model
-                            )));
-                        }
+                        validate_profile_model_offer(
+                            id,
+                            "openai_compat",
+                            &models_json,
+                            Some(&frozen.model),
+                            true,
+                        )?;
                         let api =
                             ApiHubProvider::from_registered(&self.store, id).map_err(|_| {
                                 Error::Refused(format!(
@@ -2555,6 +2590,13 @@ impl Hub {
                                 frozen.vendor
                             )));
                         }
+                        validate_profile_model_offer(
+                            id,
+                            other,
+                            &models_json,
+                            Some(&frozen.model),
+                            true,
+                        )?;
                         let cli = OneShotCliModelProvider::for_council_seat(
                             cli_vendor,
                             &self.state,
@@ -4974,7 +5016,12 @@ impl Hub {
                 &json!({"hub_session_id":claim.session,"repo_cwd":claim.repo,"current_event":claim.input.metadata}),
                 first_input)?;
             messages.extend(inputs);
-            store.hub_authorize(claim.id, None).map_err(|_|Error::Store)?;
+            match &provider {
+                ProcessProvider::Api(_) => store.hub_authorize_api(claim.id),
+                #[cfg(test)]
+                ProcessProvider::Test(_) => store.hub_authorize(claim.id, None),
+            }
+            .map_err(|_| Error::Store)?;
             Ok((claim,provider,messages))
         }).await?;
         let deepseek = provider.is_official_deepseek();

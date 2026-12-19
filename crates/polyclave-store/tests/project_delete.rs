@@ -25,6 +25,7 @@ fn setup() -> (tempfile::TempDir, Store) {
                 INSERT INTO hub_prompt_revisions VALUES('{hub}','builtin-hub','thread','default','["system","memory","summary"]');
                 INSERT INTO hub_turn_profiles VALUES({id},'builtin-hub');
                 INSERT INTO hub_api_replay VALUES({id},'[]');
+                INSERT INTO hub_api_turn_events(turn_id,kind,created_at) VALUES({id},'request_send','now');
                 INSERT INTO remote_dispatches(hub_session_id,request_id,node_id,ticket_id,remote_run_id,outcome,detail,created_at,updated_at) VALUES('{hub}','request','node','ticket-{name}',NULL,'admitted',NULL,'now','now');
                 INSERT INTO events(turn_id,event_kind,payload_json,created_at) VALUES({id},'event','{{}}','now');
                 INSERT INTO results(run_id,attempt_id,turn_id,accepted,payload_json,created_at) VALUES('run-{name}',{id},{id},0,'{{}}','now');
@@ -71,6 +72,7 @@ const DELETED_TABLES: &[&str] = &[
     "hub_prompt_revisions",
     "hub_turn_profiles",
     "hub_api_replay",
+    "hub_api_turn_events",
     "remote_dispatches",
     "events",
     "results",
@@ -191,6 +193,7 @@ fn all_project_tables_are_classified_and_deleted() {
                 ),
                 ("hub_turn_profiles", "turn_id=2", 1),
                 ("hub_api_replay", "message_id=2", 1),
+                ("hub_api_turn_events", "turn_id=2", 1),
                 ("remote_dispatches", "ticket_id='ticket-b'", 1),
                 ("events", "turn_id=2", 1),
                 ("results", "run_id='run-b'", 1),

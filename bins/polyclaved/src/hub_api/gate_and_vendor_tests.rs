@@ -6417,3 +6417,388 @@ Do not mention your vendor or model name anywhere in the JSON.";
     assert_eq!(provider_b.calls.load(Ordering::SeqCst), 1);
     hub.close().await;
 }
+
+#[tokio::test]
+async fn council_frozen_and_legacy_cli_profiles_validate_model_offer_on_resume() {
+    use polyclave_proto::{CouncilLevel, CouncilStatus, PlanningPreference, ReasoningEffort};
+    use std::sync::atomic::Ordering;
+
+    struct BlockingCliFake {
+        summary: String,
+        calls: AtomicUsize,
+        block_after: Option<usize>,
+        entered: Notify,
+    }
+
+    impl BlockingCliFake {
+        fn new(summary: &str, block_after: Option<usize>) -> Arc<Self> {
+            Arc::new(Self {
+                summary: summary.into(),
+                calls: AtomicUsize::new(0),
+                block_after,
+                entered: Notify::new(),
+            })
+        }
+    }
+
+    impl HubModelProvider for BlockingCliFake {
+        fn complete(
+            &self,
+            _request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.block_after == Some(n) {
+                    self.entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(HubReply {
+                    text: json!({
+                        "summary": self.summary,
+                        "approach": "steps",
+                        "touched_paths": ["src/a.rs"],
+                        "public_interface_changes": false,
+                        "new_dependencies": [],
+                        "security_sensitive": false,
+                        "beyond_request": false,
+                        "open_questions": [],
+                        "pros": ["clear"],
+                        "cons": []
+                    })
+                    .to_string(),
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    async fn start_and_interrupt(
+        app: &Router,
+        hub: &Hub,
+        provider: &BlockingCliFake,
+        prompt: &str,
+        model: &str,
+    ) -> String {
+        let req = app.clone().oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "prompt": prompt,
+                "level": "detail",
+                "preference": "balanced",
+                "review_mode": "milestone_cross_review",
+                "seats": [{
+                    "role": "council_seat",
+                    "vendor": "mcode",
+                    "model": model,
+                    "reasoning_effort": "high",
+                    "updated_at": "init"
+                }]
+            }),
+        ));
+        tokio::pin!(req);
+        tokio::select! {
+            resp = &mut req => panic!("expected pending council, got {:?}", resp.unwrap().status()),
+            _ = provider.entered.notified() => {}
+        }
+        hub.store
+            .list_councils()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.prompt == prompt)
+            .unwrap()
+            .id
+    }
+
+    fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.as_chunks::<64>().0 {
+            let mut w = [0u32; 64];
+            for (i, slot) in w.iter_mut().take(16).enumerate() {
+                *slot = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+                *slot = slot.wrapping_add(delta);
+            }
+        }
+        h.iter().map(|v| format!("{v:08x}")).collect()
+    }
+
+    fn legacy_cli_execution_json(repo_cwd: &str, prompt: &str, model: &str) -> String {
+        let seats = vec![RolePresetDto {
+            role: AgentRole::CouncilSeat,
+            vendor: Vendor::Mcode,
+            model: Some(model.into()),
+            reasoning_effort: Some(ReasoningEffort::High),
+            updated_at: String::new(),
+        }];
+        let sys = "You are an independent technical planner participating in a blind architecture council. \
+Respond ONLY with a valid JSON object matching this exact schema (no markdown commentary): \
+{\"summary\": string, \"approach\": string, \"touched_paths\": string[], \
+\"public_interface_changes\": bool, \"new_dependencies\": string[], \
+\"security_sensitive\": bool, \"beyond_request\": bool, \"open_questions\": string[], \
+\"pros\": string[], \"cons\": string[]}. \
+Do not mention your vendor or model name anywhere in the JSON.";
+        let bytes = serde_json::to_vec(&(
+            "polyclave-council:v1",
+            (
+                "plan",
+                repo_cwd,
+                Option::<&str>::None,
+                prompt,
+                CouncilLevel::Detail,
+                PlanningPreference::Balanced,
+                Some(ReviewMode::DailyHeterogeneous),
+                &seats,
+                sys,
+                2usize,
+            ),
+        ))
+        .unwrap();
+        let digest = format!("v1:{}", sha256_hex(&bytes));
+        json!({
+            "seats": seats,
+            "review_mode": "daily_heterogeneous",
+            "preference": "balanced",
+            "digest": digest
+        })
+        .to_string()
+    }
+
+    let (dir, hub, _rx) = test_hub().await;
+    let repo_cwd = dir.path().join("repo").to_str().unwrap().to_owned();
+    hub.store
+        .write({
+            let repo = repo_cwd.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                     VALUES('mcode-prof','Mcode CLI','mcode_cli','[\"default\",\"MiniMax-M4\"]','2026-01-01T00:00:00Z')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,vendor,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr-mcode','Manager Mcode','manager','mcode',?1,'mcode-prof','MiniMax-M4','2026-01-01T00:00:00Z')",
+                    [&repo],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // 1. Frozen CLI profile with offered model resumes and reuses its checkpoint.
+    let provider_ok = BlockingCliFake::new("CLI plan ok", Some(2));
+    hub.set_council_profile_provider("mcode-prof", provider_ok.clone());
+    let app = daemon_router(&hub);
+    let cid_ok = start_and_interrupt(&app, &hub, &provider_ok, "CLI frozen ok", "MiniMax-M4").await;
+    assert_eq!(provider_ok.calls.load(Ordering::SeqCst), 2);
+    let resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": cid_ok,
+                "prompt": "CLI frozen ok"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ok_body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_body["status"], "decided");
+    assert_eq!(provider_ok.calls.load(Ordering::SeqCst), 3);
+
+    // 2. Frozen CLI profile: remove frozen model from models_json -> resume pauses
+    // awaiting_user with a clear reason and zero additional provider calls.
+    let provider = BlockingCliFake::new("CLI plan", Some(2));
+    hub.set_council_profile_provider("mcode-prof", provider.clone());
+    let cid = start_and_interrupt(&app, &hub, &provider, "CLI frozen model", "MiniMax-M4").await;
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[\"default\"]' WHERE id='mcode-prof'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": cid,
+                "prompt": "CLI frozen model"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let paused = hub.store.council(&cid).unwrap();
+    assert_eq!(paused.status, CouncilStatus::AwaitingUser);
+    assert!(
+        paused
+            .escalation_reasons
+            .iter()
+            .any(|r| r.contains("mcode-prof") && r.contains("MiniMax-M4")),
+        "expected clear reason naming profile and model, got {:?}",
+        paused.escalation_reasons
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+
+    // 3. Frozen CLI profile with default model and emptied models_json pauses before call.
+    let provider_default = BlockingCliFake::new("CLI default plan", Some(2));
+    hub.set_council_profile_provider("mcode-prof", provider_default.clone());
+    let cid_default = start_and_interrupt(
+        &app,
+        &hub,
+        &provider_default,
+        "CLI default model",
+        "default",
+    )
+    .await;
+    assert_eq!(provider_default.calls.load(Ordering::SeqCst), 2);
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[]' WHERE id='mcode-prof'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": cid_default,
+                "prompt": "CLI default model"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let paused_default = hub.store.council(&cid_default).unwrap();
+    assert_eq!(paused_default.status, CouncilStatus::AwaitingUser);
+    assert!(
+        paused_default
+            .escalation_reasons
+            .iter()
+            .any(|r| r.contains("mcode-prof") && r.contains("no longer offers any model")),
+        "expected empty models reason, got {:?}",
+        paused_default.escalation_reasons
+    );
+    assert_eq!(provider_default.calls.load(Ordering::SeqCst), 2);
+
+    // 4. Legacy CLI profile missing the requested model also pauses before any provider call.
+    hub.store
+        .write(|db| {
+            db.execute(
+                "UPDATE provider_profiles SET models_json='[\"default\"]' WHERE id='mcode-prof'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let legacy_missing = hub
+        .store
+        .create_council_for_hub(
+            polyclave_store::NewCouncil {
+                ticket_id: None,
+                repo_cwd: repo_cwd.clone(),
+                level: CouncilLevel::Detail,
+                preference: PlanningPreference::Balanced,
+                prompt: "Legacy CLI missing model".into(),
+            },
+            Some("hub".into()),
+            Some(legacy_cli_execution_json(
+                &repo_cwd,
+                "Legacy CLI missing model",
+                "MiniMax-M4",
+            )),
+        )
+        .unwrap();
+    let resp = app
+        .oneshot(authed_post(
+            "/api/councils",
+            json!({
+                "hub_session_id": "hub",
+                "council_id": legacy_missing.id,
+                "prompt": "Legacy CLI missing model"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let paused_legacy = hub.store.council(&legacy_missing.id).unwrap();
+    assert_eq!(paused_legacy.status, CouncilStatus::AwaitingUser);
+    assert!(
+        paused_legacy
+            .escalation_reasons
+            .iter()
+            .any(|r| r.contains("mcode-prof") && r.contains("MiniMax-M4")),
+        "expected clear legacy reason naming profile and model, got {:?}",
+        paused_legacy.escalation_reasons
+    );
+    assert_eq!(provider_default.calls.load(Ordering::SeqCst), 2);
+    hub.close().await;
+}
