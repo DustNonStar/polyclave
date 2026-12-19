@@ -2,6 +2,12 @@
 
 [本轮设计复核与处置](../../audits/batch8-9/design-review-disposition.md) · [六项用户决定](11-decisions.md#设计复核后的六项决定)
 
+## 如何判读实施状态
+
+每篇开头标注设计范围、核对日期、基线、已有证据与待验范围。基线指本次文档核对的仓库版本，不代表该版本通过所有功能测试。未列实证的能力按待验处理。分篇中的用户决定定义方向，字段、阈值与实施建议按各节标识处理。旧快照与被取代的步骤仅供追溯。
+
+交付时更新对应篇首，写明代码提交、平台、入口、测试或 Run 证据和未验条件。修改决定时写明替代关系，同步主规范、路线与模块表。当前任务只查 NEXT.md 和 HANDOFF.md。2026-12-19 同步取代逐 Run 唤醒、强制全走 PR 和 M4 重复盲评的旧要求。选型统一按 [D32 §3](32-task-workflows.md)。
+
 ## 按工作查阅
 
 [主规范](../2026-11-26-polyclave-v5-rust-design.md) · [路线与台账](../../plans/v5/README.md) · [角色清单](../../../lessons/README.md) · [当前委托](../../../../NEXT.md)
@@ -23,7 +29,7 @@
 
 2026-12-18 已确认　[Manager 交互式功能验收](34-manager-acceptance.md) · [原生能力优先原则](33-native-capabilities.md)
 
-[33 · 原生能力与多层并发](33-native-capabilities.md) · [32 · 任务工作流与验收](32-task-workflows.md) · [31 · 优先接入 MiniMax Code](31-minimax.md) · [30 · 跨 Agent 项目识别与会话归集](30-project-identity.md)
+[33 · 原生能力与多层并发](33-native-capabilities.md) · [32 · 任务工作流与验收](32-task-workflows.md) · [31 · MiniMax Code 接入与验证](31-minimax.md) · [30 · 跨 Agent 项目识别与会话归集](30-project-identity.md)
 
 2026-12-14 已确认　[直改免独立模型复审](06-fast-track.md) · [用户委托 Hub 解除重大标记](17-authorization.md) · [关联组批准齐全后合并](08-merge.md) · [取消成果默认保留 7 天](13-storage.md)
 

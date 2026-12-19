@@ -1,30 +1,30 @@
 # Polyclave v5 设计规范：全栈 Rust 守护进程 + Tauri v2 轻量中枢控制台
 
 - 日期：2026-11-26
-- 状态：2026-12-14 正式设计同步。已合入 8.4c，阶段审查已收尾。下列目标按模块实施，实际能力以当前候选的验收结果为准。
+- 状态：2026-12-19 设计同步。M00 与 A 类五组复审已合入，零散缺口按 NEXT.md 推进。下列目标按模块实施，实际能力以当前候选的验收结果为准。
 - 取代：`docs/superpowers/specs/2026-11-25-agent-console-design-v4.md` 中的 Node.js 26 后端、Capacitor 手机壳、纯外部 CLI 托管总主会话模式，以及“点取消即冻结整个会话”的旧交互。
 - 仓库归档策略：本规范面向全栈 Rust 演进。进入阶段 1A 实施时，先将现有 Node 26 实现移入 `legacy-node/` 归档对照（用于逐条迁移现有的 133 个幂等、竞态与崩溃恢复边界测试），保留 `docs/superpowers/research/` 与 `DESIGN.md` 资产；阶段 1A 验收通过后移除 `legacy-node/`（2026-11-26 用户决定）。
 
 ---
 
-## 2026-12-14 生效范围
+## 2026-12-19 生效范围
 
-[设计分篇 D01–D33](v5/README.md) · [开发路线](../plans/v5/58-roadmap.md) · [审查收尾](../audits/batch8-9/closeout.md) · [当前任务](../../../NEXT.md)
+[设计分篇 D01–D34](v5/README.md) · [开发路线](../plans/v5/58-roadmap.md) · [审查收尾](../audits/batch8-9/closeout.md) · [当前任务](../../../NEXT.md)
 
 以下修订是产品设计基线。与历史决定、旧接口示例或旧路线有差异时，以下表和对应分篇的用户确认条款为准。保留原编号便于追溯。示例参数、候选阈值和待测能力不能作为已发布承诺。当前仓库的操作权限仍由 AGENTS.md、NEXT.md 和实际委托决定。
 
 | 领域 | 生效的产品规则 | 详细规范 |
 |---|---|---|
 | 执行与原生能力 | 按任务提供最少资源与分类验收。优先发挥各 Agent 的原生能力，按入口独立验证。允许跨会话与内部并行，宿主保留工单、权限、预算和交付责任。 | [D32](v5/32-task-workflows.md)、[D33](v5/33-native-capabilities.md) |
-| 模型与项目身份 | 下一阶段优先验证 MiniMax Code 及可用文本通路。实际型号通过 C1 后再决定 Manager 任职，不静默改用付费 API。跨厂商项目归一前移到 M01。已授权历史按项目增量归集，保留原线程、来源和权限。导出另行授权。 | [D31](v5/31-minimax.md)、[D30](v5/30-project-identity.md)、[D01](v5/01-project.md) |
-| 角色与会议 | Hub 协调。Manager 查询任务进度与证据时按当前有效责任只读，其他权限按第 28 条和 D06。Worker 自检后交独立 Reviewer，Worker 不合并。圆桌由用户主动发起，用户持续参与时保留控场，结束后压缩并保留原记录。 | [D26](v5/26-manager-task-access.md)、[D02](v5/02-roundtable.md) |
+| 模型与项目身份 | MiniMax Code 已接入。M4 已获角色授权，Manager 入口仍验能力与隔离，免重复盲评，不静默改用付费 API。跨厂商项目归一前移到 M01。已授权历史按项目增量归集，保留原线程、来源和权限。导出另行授权。 | [D31](v5/31-minimax.md)、[D30](v5/30-project-identity.md)、[D01](v5/01-project.md) |
+| 角色与会议 | Hub 协调。Manager 查询任务进度与证据时按当前有效责任只读，普通权限按第 28 条和 D06。交互验收期间执行者默认完全访问，结束恢复，见 [D34](v5/34-manager-acceptance.md)。Worker 自检后交独立 Reviewer，Worker 不合并。圆桌由用户主动发起，用户持续参与时保留控场，结束后压缩并保留原记录。 | [D26](v5/26-manager-task-access.md)、[D02](v5/02-roundtable.md) |
 | 审查与直改 | 常规首次独立盲审。返工在同基线、覆盖完整、低风险时允许独立增量复审，新结论绑定新版本。Hub、Manager、Reviewer 合规直改无需另派 Worker 或独立模型复审，记录实际修改、原因、定向测试和结果。旧批准不转移，其他门禁仍生效。 | [D06](v5/06-fast-track.md)、[D12](v5/12-review.md)、[D29](v5/29-orchestration.md) |
-| 任务与预算 | 相关功能一张总工单，逐仓绑定授权。按任务数量增加 50% 共享余量，Hub 总额内调配，越额交用户。两轮普通返工后同一门禁在授权和预算内最多一次负责人修正。咨询来回单独计数。 | [D19](v5/19-budget.md)、[D20](v5/20-handoff.md) |
+| 任务与预算 | 按 [D07](v5/07-scheduling.md) 逐项入账，同工单本轮收齐后合并唤醒，需介入时提前通知。相关功能一张总工单，逐仓绑定授权。按任务数量增加 50% 共享余量，Hub 总额内调配，越额交用户。两轮普通返工后同一门禁在授权和预算内最多一次负责人修正。咨询来回单独计数。 | [D19](v5/19-budget.md)、[D20](v5/20-handoff.md) |
 | 暂停与交付 | 暂停期间不合并，恢复范围显式选择。缺失必需检查默认自动补验，可改手动。CI 默认要求全部明确必需项通过，可选全部适用项通过；来源不全或必需性未知均等待。关联组联合验证并收齐各仓所需批准后按依赖落地。只有用户决定解除重大标记，Hub 可按明确指令代办。 | [D08](v5/08-merge.md)、[D17](v5/17-authorization.md) |
 | 验证与人工接受 | 独立验证只交证据。人工接受用 manually_accepted 独立终态，提供存档、继续验收、继续开发三种选择。不能据此生成 R1、合并批准或交付事实。 | [D18](v5/18-acceptance.md)、[D24](v5/24-verification.md)、[D25](v5/25-verification-contract.md) |
 | 存储和恢复 | 不确定旧执行已退出时隔离旧代。缓存默认 24 小时可调或关闭，可恢复冗余副本 24 小时，失败、中断和取消成果默认 7 天，完成归档默认 30 天。取消确认并安全停写后计时。唯一未交付且无法证明可恢复的成果到期转待确认，通知 Hub 和用户。 | [D13](v5/13-storage.md) |
-| 记忆与工具 | 项目共享记忆分范围、可追溯，私有笔记不自动共享。Hub 与长期 Manager 会话空闲 15 分钟检查是否需要压缩。必需工具预载，低频按需；宿主本地校验。 | [D03](v5/03-tools.md)、[D05](v5/05-context.md)、[D14](v5/14-memory.md) |
-| 设备与网络 | 本人新配对设备默认同权，可选角色。项目删除仍需同等显式确认。审查者身份单独授权。Tailcat 优先，能力不足时使用 Tailscale Serve；Tailcat 仅用官方免费 DERP。Worker 默认自主联网，私有资料外发与发布仍需授权。 | [D21](v5/21-tailcat.md)、[D22](v5/22-worker-network.md) |
+| 记忆与工具 | 项目共享记忆分范围、可追溯，私有笔记不自动共享。Hub 与长期 Manager 会话空闲 15 分钟检查是否需要压缩。先核对入口实际工具与授权，默认不带用户 MCP，不符即停。按任务授权后必需工具预载，低频按需；宿主本地校验。 | [D03](v5/03-tools.md)、[D05](v5/05-context.md)、[D14](v5/14-memory.md) |
+| 设备与网络 | 本人新配对设备默认同权，可选角色。项目删除仍需同等显式确认。审查者身份单独授权。Tailcat 优先，能力不足时使用 Tailscale Serve；Tailcat 仅用官方免费 DERP。Worker 与只读 Reviewer 默认可联网，审查可运行已有检查，工作区与 Git 保持只读，私有资料外发与发布仍需授权。 | [D21](v5/21-tailcat.md)、[D22](v5/22-worker-network.md) |
 | 排期和成本 | 功能完成后整体重做 UI。对抗审查依据实际影响、可恢复性和成本收敛。额外抽检默认关闭，本地模型对照实验最后实施。 | [D23](v5/23-review-tradeoffs.md)、[D27](v5/27-ui-schedule.md)、[D28](v5/28-review-sampling.md) |
 
 ## 1. 文档定位与演进背景
@@ -67,7 +67,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
    - 主控会话允许切换两类模型驱动方式（实现统一的 `HubModelProvider` trait）：
      - **原生 API 接入（如通过 DeepSeek API 调用 `deepseek-flash`（默认）或 `deepseek-v4-pro`）**：由 `polyclaved` 直接发起流式 HTTPS API 请求，保存思维链与工具调用记录。
      - **借用 `codex` 或 `claude` CLI 作为主控模型提供方（增量续接 + 双写归档）**：允许利用本地已登录的 Codex 或 Claude Code CLI 执行主控推理，在 `isolated-homes/<vendor>/` 下持久保留各家 CLI 的原生线程与记忆，通过 `hub_provider_threads` 表记录 `(session_id, profile_id, agent_thread_id, last_synced_msg_id)`：连续使用同一 CLI 时直接 `--resume` 仅发送增量消息（吃满原生记忆与 Prompt Cache）；跨模型/API 切回原 CLI 时继续 `--resume` 并只补齐其缺席期间的差量消息；同时**绝不让外部 Agent 独享主控状态**，每轮结束后把 CLI 的回复全文、推理摘要与调度意图完整双写归档回 `polyclave.sqlite` 的 `messages` 表（一旦外部 CLI 线程损坏或丢失，宿主随时基于 `rolling_summary` 与近期 `messages` 无损重建）。
-5. **中枢集中调度（信息流开放、控制流收口）**（2026-11-26 用户决定）：平时子智能体完成后，宿主核证结果并将交付摘要自动回传给主控会话，由主控会话在 `Ticket` 预算（`max_runs`）内决定下一步派谁（前序产物路径、SHA 与摘要通过 `context_refs` 传给后续智能体）；除 `council` 盲评阶段外不强制隔绝信息，但子智能体绝不相互私自派活。
+5. **中枢集中调度（信息流开放、控制流收口）**（2026-11-26 用户决定）：宿主逐项核证结果，按 D07 汇总投递给主控会话，由主控会话在 `Ticket` 预算（`max_runs`）内决定下一步派谁（前序产物路径、SHA 与摘要通过 `context_refs` 传给后续智能体）；独立盲审与 `council` 按各自范围隔离材料，但子智能体绝不相互私自派活。
 6. **主控升级为“主动值守的个人管家 Bot（Personal Superagent）” + 纯私有 Tailscale 触达**（2026-11-26 用户决定）：主控不仅是被动聊天框，而是具备统一事件收件箱（Event Triage Loop）、准入策略（`Admission Policy`）与 `Ticket / Mandate` 预算控制的主动大脑中枢；所有交互与通知严格限定在自研 Tauri 客户端与 Tailscale 私有网自托管开源通知渠道内，不依赖任何第三方聊天软件。
 7. **三类可直聊会话角色（`hub` / `manager` / `worker`）与全写操作 Worktree 隔离**（2026-11-26 用户决定）：保留主控管家（`hub`）、各家常驻顾问（`manager`）和任务执行会话（`worker`）三类均可直接对话的会话。`hub` 与 `manager` 严格只读看仓，任何文件修改一律隔离在 `worker` 的独立 Attempt Worktree 中，彻底取消直接在主仓库 `repo_cwd` 原位改文件的无保护聊天模式，从架构根源消除主工作区并发写坏风险。
 8. **稳健里程碑切分（阶段 1A → 阶段 1B）**（2026-11-26 用户决定）：先交付 **阶段 1A（`polyclave-core` 执行底座 + 双平台进程/存储/本地裸镜像 R1/Worker 闭环 + `memory_items` 底座与基础记忆 MCP）** 并跑通双平台测试与真实 CLI 探针门禁、淘汰 `legacy-node/`；再交付 **阶段 1B（`polyclave-hub` 主动管家主控引擎、`hub_provider_threads` 增量续接、记忆晋升策展、常驻顾问会话 + `polyclave-app` Tauri v2 轻量 TS 桌面端）**。
@@ -135,7 +135,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 同一 PR Gate 的返工上限定为 **2 轮**（代码中现为 `MAX_REVISE_ROUNDS = 3`，需改为 2）。返工 2 次后仍不通过，视为设计出现偏差或问题，不再局部打补丁。
     - 第 2 轮返工后仍有问题时，Reviewer 按四要素写出结构化报告（发生了什么与证据、为什么出现及是否暴露设计前提问题、2–3 个选项及取舍、推荐方案），上报给负责该部分设计的 **`manager`**。负责人按第 31 条“设计决定归属”确定，替补按第 32 条；与 Worker 实现中遇到问题的上报走同一套路由（第 33 条）。
     - `manager` 出修正方案，由宿主派给对应的 Worker 执行；`manager` 认为需要用户决定时，上报主控，由主控通知用户。The same PR Gate permits at most one Manager-led correction, separate from the two ordinary revision rounds, only within the existing authorization and Ticket budget. Escalate to Hub if no eligible Manager can handle it, the correction cannot be dispatched within those limits, or independent review still fails. Do not auto-extend the budget; consultation exchanges use a separate counter.
-    - 角色区分：`manager` 是可直聊的长期顾问会话（权限见第 28 条）；`reviewer` 是 PR Gate 每次临时启动、在一次性 worktree 中盲审精确 SHA 的审查，不是会话。（2026-12-04 修订：原写“只读”，现按第 28 条扩大权限。）
+    - 角色区分：`manager` 是长期顾问会话（权限见第 28 条），`reviewer` 在临时环境中独立审查精确 SHA。普通审查按 D22 保持只读，隔离直改按 D06 另行授权。
 23. **Run 会话导出到厂商自己的历史目录（PLAN-ISSUES 方案 A）**（2026-12-03 用户决定）：
     - 每个 Run 的会话在去除令牌、把 `cwd` 映射回真实项目路径后，导出到该厂商自己的历史目录，并归到对应的项目下；该项目在厂商目录中不存在时新建。
     - 用户希望放在厂商的**归档区**中按项目分类，便于查找。实测本机布局（2026-12-03）：Codex 的 `~/.codex/archived_sessions/` 是平铺目录（`rollout-*.jsonl.zst`），App 依靠会话内的 `cwd` 与自身索引按项目归类；Claude 在文件层面没有归档区，只有按项目编码分目录的 `~/.claude/projects/<编码路径>/`；agy 与 dsh 的历史格式尚未调研。
@@ -154,19 +154,19 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - **自举测试**（在 Polyclave 中由主控驱动 Polyclave 自身开发）由用户后续自行测试；当前主控在 Gemini App 中，其不允许外部调用。
 27. **角色总览：一个主控 + 每个模型厂商一个 manager + 按任务派发的 Worker 与 Reviewer**（2026-12-04 用户决定）：
     - **主控（`hub`）**：每个项目 1 个长期会话（第 21 条）。与用户讨论需求，组织 manager 调研，整合报告并与用户定案，生成任务清单，派发任务，处理 manager 上交的问题并通知用户。
-    - **`manager`**：每个项目、每个**模型厂商**一个长期会话（例如 OpenAI 用 Sol、Anthropic 用 Opus、Google 用 Gemini 4 Neon、DeepSeek 用 v4.1 flash，可增减；模型下限与默认值见第 39 条；MiniMax 最小通路按 [D31](v5/31-minimax.md) 前移到 M00，M4 任职前须通过 C1 盲评）。负责深度调研、出方案、对自己负责的设计决定答疑与修正、在里程碑审核项目方向。原生线程与记忆长期保留，设计阶段的调研上下文在实施阶段仍可用。
+    - **`manager`**：每个项目、每个**模型厂商**一个长期会话（例如 OpenAI 用 Sol、Anthropic 用 Opus、Google 用 Gemini 4 Neon、DeepSeek 用 v4.1 flash，可增减；模型下限与默认值见第 39 条；MiniMax 最小通路按 [D31](v5/31-minimax.md) 前移到 M00，M4 不重复盲评）。负责深度调研、出方案、对自己负责的设计决定答疑与修正、在里程碑审核项目方向。原生线程与记忆长期保留，设计阶段的调研上下文在实施阶段仍可用。
     - **Worker**：按任务临时派发，一个 Run 一个会话，只在自己的 Attempt worktree 中写代码。
-    - **Reviewer**：每次 PR Gate 临时启动，在一次性 worktree 中盲审精确 SHA，审完即销毁。
-    - 接入方式不限于 CLI：manager 可以是 CLI 型（codex、claude、agy、dsh）或 API 型（OpenAI 兼容端点，例如 DeepSeek；MiniMax 的最小通路已于 2026-12-14 按 [D31](v5/31-minimax.md) 前移到 M00，任职 Manager 前须通过 C1 盲评）。agy 可调用 Gemini 4 Neon / Carbon / Hydrogen 以及 Claude Opus / Sonnet（2026-12-04 用户截图确认）。
-28. **manager 权限扩大**（2026-12-04 用户决定，取代第 7 条中 `manager` “严格只读看仓”的部分）：
+    - **Reviewer**：按候选临时启动，独立审查精确 SHA，保留证据后释放临时环境。
+    - 接入方式不限于 CLI：manager 可以是 CLI 型（codex、claude、agy、dsh）或 API 型（OpenAI 兼容端点，例如 DeepSeek；MiniMax 的最小通路已于 2026-12-14 按 [D31](v5/31-minimax.md) 前移到 M00，Manager 入口按 M09 验证）。agy 可调用 Gemini 4 Neon / Carbon / Hydrogen 以及 Claude Opus / Sonnet（2026-12-04 用户截图确认）。
+28. **manager 日常权限**（验收执行期另按 [D34](v5/34-manager-acceptance.md)）（2026-12-04 用户决定，取代第 7 条中 `manager` “严格只读看仓”的部分）：
     - **允许**：联网（搜索、读取网页与文档）；读取本项目代码（目标分支与已合并内容，不含 Run/Attempt 结果引用和工作区，见 [D26](v5/26-manager-task-access.md)）；把外部项目拉取到 manager 专属临时目录并阅读；在宿主沙箱中运行拉下来的代码；写方案与调研文件。
     - **禁止**：写本项目的代码或工作区（仅 [D06](v5/06-fast-track.md) 的一次性隔离直改例外，D26 查询权不含写权）、`git push`、自行派发 Worker、读取钥匙串与用户登录凭据。修正方案的派发由宿主执行。
     - **专属临时目录**：`<state-dir>/manager-scratch/<project-id>/<model-vendor>/`，跨轮次保留，可由用户在设置中清理；不放进项目仓库。
     - **沙箱**：运行拉下来的代码时使用宿主沙箱（macOS 为 Seatbelt），可写范围仅限该临时目录与该厂商隔离 home 及 state `tmp`，不可读钥匙串与 `~/.ssh` 等凭据目录，允许联网。
     - **联网工具**：有原生联网工具的厂商使用其原生工具（Codex、Claude、agy）；API 型 manager 使用宿主提供的统一 `web_search` / `web_fetch` 工具。网页内容按不可信数据处理。
     - **泄露风险的取舍**：读私有代码与联网同时存在时，无法完全杜绝内容被带出；这与所有同类 agent 一样，用户接受此风险，不做严格限制。宿主只记录 manager 访问过的网址，供事后查看。
-    - **推理强度**：manager 默认 `high`（Worker 与 Reviewer 仍默认 `medium`，见 2026-12-02 决定）。
-    - **时长**：调研默认**不限时**。设置中提供以 15 分钟为一档的调节项，最高 3 小时，“不限”为默认档。不限时不等于不管：宿主做存活检查（长时间无任何输出即判定卡死并通知用户），用户可随时停止。现有 `CLI_TIMEOUT = 600s` 对 manager 调研不再适用。调研作为后台任务运行，不阻塞用户与主控对话，并定期上报进度。
+    - **推理强度**：按 [D32 §3](v5/32-task-workflows.md) 使用指定配置，只有用户选择自动时才选型。旧角色默认值不能覆盖指定强度。
+    - **时长**：调研默认**不限时**。设置中提供以 15 分钟为一档的调节项，最高 3 小时，“不限”为默认档。不限时不等于不管：宿主做存活检查（静默只触发宿主核查，按 D33 区分正常等待和需要介入的阻塞），用户可随时停止。现有 `CLI_TIMEOUT = 600s` 对 manager 调研不再适用。调研作为后台任务运行，不阻塞用户与主控对话，并定期上报进度。
 29. **方案文件与调研报告必须署名，不做匿名**（2026-12-04 用户决定，设计阶段取代 council 的匿名呈递）：
     - 每份调研报告与方案文件都署名：模型厂商、模型、推理强度、生成时间、对应调研题目。署名用于在最终方案中标注每条设计决定的第一、第二负责人。
     - manager 可以在专属临时目录中起草文件，最终通过宿主工具提交，存入 `polyclave.sqlite` 并保留文件版本；定案后由宿主把最终方案提交进项目仓库（例如 `docs/` 下），与 Worker 代码由宿主代为提交的方式一致。
@@ -193,7 +193,7 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
     - 每到一个里程碑或阶段结束，由所有（或用户选中的）manager 对照**当前最新批准版本**的项目方案与当前实现做一次审核，确认方向与功能实现正确。设计决定需保留版本记录：用户中途改过方向时，以新版本为准，不以最初版本为准。
     - 审核开关根据方案中的里程碑动态生成：大阶段默认开启、小阶段默认关闭，每个开关显示预计 token 花费，用户可随时关闭（例如为了节省 token 跳过中期审核）。
 36. **按模型厂商判断异构**（2026-12-04 用户决定）：
-    - “异构”按**模型厂商**（OpenAI、Anthropic、Google、DeepSeek、MiniMax 等）判断，不按 CLI 工具判断。例如 agy 调用 Claude Opus 审查 Claude Code 写的代码属于同厂商，不算异构。当前代码（`crates/polyclave-hub/src/pr_gate.rs` 的 `is_distinct_reviewer`）只比较 CLI 工具，需要修正。
+    - “异构”按**模型厂商**（OpenAI、Anthropic、Google、DeepSeek、MiniMax 等）判断，不按 CLI 工具判断。例如 agy 调用 Claude Opus 审查 Claude Code 写的代码属于同厂商，不算异构。当前代码（`crates/polyclave-hub/src/pr_gate.rs` 的 `is_distinct_reviewer`）已通过 model_vendor 判断实际模型厂商。
     - 宿主维护“模型 → 模型厂商”对照表；遇到不认识的模型按同厂商处理（不放行）。蜂群按 [D33](v5/33-native-capabilities.md) 的实际主模型与主要执行者判断，辅助成员不强制逐一异构。该对照表同时用于 Reviewer 异构判断、manager 的厂商划分与第 31、32 条的负责人排序。
 37. **跨厂商识别同一项目**（2026-12-04 用户决定）：同一个项目在 Codex、Claude Code 等不同 agent 的历史中出现时，Polyclave 要能自动识别为同一项目。识别依据依次为：git 公共目录的真实路径（同一仓库的所有 worktree 都指向它）、规范化的远端地址、仓库根提交哈希（项目移动或重新 clone 后不变）。2026-12-14 按 [D30](v5/30-project-identity.md) 细化：仅根提交命中、分叉或多个候选时只产生待用户核对的建议，不自动归并。同一仓库可以绑定多个项目，仓库命中后还须确认项目归属。这也是第 23 条会话导出的前提。
 38. **AI 贡献者署名**（2026-12-04 用户决定）：每一个参与本项目的 AI（Claude、Gemini、ChatGPT/Codex、DeepSeek 等）都有资格列在贡献者中。各 AI 在自己的提交中用其厂商的官方身份添加 `Co-authored-by:` 署名（不得编造邮箱；使用前确认该地址属于厂商官方账号）。README 贡献者栏同时列出人类与 AI 贡献者（该栏仍按第 26 条放到最后做）。
@@ -206,9 +206,10 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
       | OpenAI（ChatGPT / Codex） | Astra、Sol、Luna | **Sol** | 最低 Luna；Luna 以下不允许 |
       | Anthropic（Claude） | Fable、Opus、Sonnet | **Opus** | 顺序 Fable > Opus > Sonnet > Haiku；最低 Sonnet（第三级），Haiku 不允许 |
       | Google（Gemini） | Carbon、Neon | **Neon** | 最低 Neon；顺序 Carbon > Neon > Hydrogen，Hydrogen 不允许 |
+      | MiniMax | MiniMax-M4 | 依项目设置 | 按 D31 授权，M09 验角色能力 |
       | DeepSeek | flash（v4.1）、pro（v4） | **flash** | 两者能力接近，都允许 |
 
-    - 默认值的原则：OpenAI 与 Anthropic 默认用第二级模型（Sol、Opus），兼顾深度与额度；推理强度默认 `high`（第 28 条）。
+    - 默认值的原则：OpenAI 与 Anthropic 默认用第二级模型（Sol、Opus），兼顾深度与额度；未指定时建议强度 `high`。默认列仅用于初始化建议，不替换 D32 的用户指定配置。
     - 宿主维护“模型 → 厂商与档位”对照表（与第 36 条的厂商对照表合并），用户可在设置中为新出的模型补充档位；不在表中的模型不能作为 manager，直到用户补充。
     - Gemini 4 的档位顺序（2026-12-04 用户确认）：Carbon 高于 Neon，Hydrogen 低于 Neon。因此 Carbon 与 Neon 可做 manager，Hydrogen 不行（Hydrogen 仍可做 Worker 或 Reviewer）。
     - MiniMax 使用 OpenAI 兼容 API，推迟到最后的“agent 与 API 扩容支持”阶段再接入（修订第 27 条中的示例）。2026-12-14 已由 [D31](v5/31-minimax.md) 取代：最小模型通路前移到 M00，完整角色能力留在 M09。
@@ -242,13 +243,13 @@ Polyclave 的核心使命始终不变：**在本机运行的、绝对私有可�
 
 42. **主控是用户的秘书**（2026-12-05 用户决定）：
     - 主控只做这些：与用户讨论方向、写计划 / Ticket / 工作清单、派发 Run、汇报进度与问题。
-    - 主控**不**编辑代码、不在主检出里切换分支、不跑 `gate.sh`、不 push、不盯 CI。派发完就结束回合；结果以宿主通知的形式回来，开启新的一轮。
-    - 一个回合结束不代表工作结束：Run 在后台继续，完成时宿主唤醒主控。
-43. **每个 Worker 结果都走 PR gate 流水线**（2026-12-05 用户决定）：
-    - 流程：异构审查 → revision (at most two ordinary rounds, then use the Manager escalation path in decision 22)→ 宿主 push、开 PR、盯 CI → gate 停在 `awaiting_human_approval`。
-    - 合并审查（Claude）做最后核查：diff、CI、UI 在 1440 与 375 的浏览器检查，然后批准；随后宿主合并、关闭 Ticket、通知主控。
+    - 除 D06 授权的隔离直改外，主控不编辑代码、不在主检出里切换分支、不跑 `gate.sh`、不 push、不盯 CI。派发完就结束回合；结果由宿主登记。
+    - 一个回合结束不代表工作结束：Run 在后台继续，按 D07 收齐本轮后唤醒，需介入时提前唤醒。
+43. **按交付目标执行门禁**（2026-12-19 同步，取代逐 Run 必经 PR 的旧流程）：
+    - 常规候选按 D12 独立审查，按 D19 控制返工。D06 仅豁免合规直改增量的独立复审。核对必需检查、D34 必验项和关联组批准后才可交付。
+    - 按 [D08](v5/08-merge.md) 选择 human（默认）、direct 或 by_risk。本地目标核对实际落地版本，托管目标按仓库要求核对 PR、CI 与远端回执。结果分支就绪不能关票。
     - push 与合并都由宿主用**自己的凭据**完成；任何 agent 沙箱都不持有 GitHub 凭据。厂商远端工作区按 [D33](v5/33-native-capabilities.md) 首次单独授权，不能隔离其写仓凭据时改用无凭据的受控副本或本地执行。
-    - 在流水线稳定运行之前，**永不自动合并**；用户明确切换后才考虑自动合并。
+    - 自动合并须在路径验收并明确启用后执行。本仓库仍按 AGENTS.md 由合并审查者合入 main。
 44. **并行工作用标准 git 流程**（2026-12-05 用户决定）：
     - 每个作业从最新 `main` 开自己的分支。
     - 两个作业只有在**不碰同一批文件**时才可并行；一个合并后，另一个 rebase 到新 `main` 并重跑 CI 才能批准。
@@ -669,7 +670,7 @@ CREATE TABLE change_log (
 - **三类入站事件**：（1）客户端本人 `source = 'user'` 显式指令（`explicit`）；（2）下层 `Run` 终态/阻塞回执（`worker_receipt`）；（3）仓库/系统信号（`inferred`，受 `admission_policies` 约束：`off` 丢弃、`observe` 仅起草 `proposed` 提案、`auto` 仅认白名单人工触发并严防外部 Bot 账号自激）。
 - **闭环自动接力与 `Ticket` 配额硬限制（闭合 `[P0-2]`）**：
   - `create_or_update_ticket` 对显式用户消息绑定唯一 `basis_msg_id` 并锁死 `repo_cwd` 与 `max_runs`（默认 4）。
-  - 当下层 `Run` 完成后自动唤醒 `hub` 会话继续推进同一张 `Ticket` 时，宿主在 `BEGIN IMMEDIATE` 事务中原子检查 `ticket.status == 'active'`、`ticket.repo_cwd == run.repo_cwd` 且 `runs_used < max_runs` 才允许执行 `dispatch_task` 并递增 `runs_used`。配额耗尽或试图越仓派活立即拒收并把 `Ticket` 转为 `blocked_on_user`，必须由你发新消息才能解锁继续。
+  - 当宿主按 D07 投递汇总或介入请求并唤醒 `hub` 会话继续推进同一张 `Ticket` 时，宿主在 `BEGIN IMMEDIATE` 事务中原子检查 `ticket.status == 'active'`、`ticket.repo_cwd == run.repo_cwd` 且 `runs_used < max_runs` 才允许执行 `dispatch_task` 并递增 `runs_used`。配额耗尽或试图越仓派活立即拒收并把 `Ticket` 转为 `blocked_on_user`，必须由你发新消息才能解锁继续。
 - **Attention-Budget 汇报纪律**：常规单次纠偏或 `Ticket` 中间步静默更新卡片进度；仅当整张 `Ticket` 验收完毕、出现路径超界/路线分叉或进入 `needs_review` 时主动发出决策卡片。
 
 #### 下层编码 Worker（Codex / Claude）
