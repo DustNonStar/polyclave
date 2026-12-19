@@ -796,10 +796,52 @@ impl CliTransport for SupervisedCli {
         self.execute_with_budgets(claim, conversation, events, TurnBudgets::from_env())
     }
     fn terminal(&self, turn: i64) {
-        let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
+        let stop_unknown = self
+            .store
+            .read(move |db| {
+                let mut stmt =
+                    db.prepare("SELECT writer_check='possible' FROM turns WHERE id=?1")?;
+                let mut rows = stmt.query([turn])?;
+                Ok(rows
+                    .next()?
+                    .and_then(|r| r.get::<_, Option<bool>>(0).ok().flatten())
+                    .unwrap_or(false))
+            })
+            .unwrap_or(false);
+        if !stop_unknown {
+            let _ = std::fs::remove_file(self.tmp.join(format!("turn-{turn}.released")));
+        }
         let _ = std::fs::remove_file(self.tmp.join(format!("dsh-patch-turn-{turn}.yml")));
         let _ = std::fs::remove_file(self.tmp.join(format!("mcp-turn-{turn}.json")));
     }
+}
+
+fn record_hub_turn_stop_unknown(
+    store: &Store,
+    turn_id: i64,
+    identity: Option<&polyclave_os::ProcessIdentity>,
+    reason: &str,
+) {
+    let pid = identity.map(|id| id.pid.to_string());
+    let started_at = identity.map(|id| id.started_at.clone());
+    let _ = store.write(move |db| {
+        db.execute(
+            "UPDATE turns
+             SET writer_check = 'possible',
+                 os_proc_id = COALESCE(os_proc_id, ?2),
+                 proc_started_at = COALESCE(proc_started_at, ?3),
+                 mcp_revoked = 1
+             WHERE id = ?1",
+            (turn_id, pid, started_at),
+        )?;
+        Ok(())
+    });
+    crate::hand_off_stop_unknown(crate::StopUnknownRecord {
+        source: crate::StopUnknownSource::HubTurn,
+        turn_id: Some(turn_id),
+        identity: identity.cloned(),
+        reason: reason.to_owned(),
+    });
 }
 
 impl SupervisedCli {
@@ -809,6 +851,23 @@ impl SupervisedCli {
         conversation: &Conversation,
         events: broadcast::Sender<ProviderEvent>,
         budgets: TurnBudgets,
+    ) -> Result<HubReply> {
+        self.execute_with_budgets_and_stop_bound(
+            claim,
+            conversation,
+            events,
+            budgets,
+            crate::UNCONFIRMABLE_STOP_WAIT_BOUND,
+        )
+    }
+
+    fn execute_with_budgets_and_stop_bound(
+        &self,
+        claim: &HubTurn,
+        conversation: &Conversation,
+        events: broadcast::Sender<ProviderEvent>,
+        budgets: TurnBudgets,
+        stop_bound: Duration,
     ) -> Result<HubReply> {
         use std::sync::atomic::Ordering;
         let PreparedLaunch {
@@ -823,21 +882,71 @@ impl SupervisedCli {
             .store
             .guard_turn_output(claim.id, move |value| !contains_secret(value, &material))
             .map_err(|_| Error::Store)?;
-        let child = polyclave_os::spawn_supervised(&spec).map_err(|_| Error::NotStarted)?;
+        let child = match polyclave_os::spawn_supervised(&spec) {
+            Ok(child) => child,
+            Err(err) if polyclave_os::is_stop_unconfirmed(&err) => {
+                let identity = polyclave_os::stop_unconfirmed_identity(&err).cloned();
+                record_hub_turn_stop_unknown(
+                    &self.store,
+                    claim.id,
+                    identity.as_ref(),
+                    "hub supervisor start stop unconfirmed",
+                );
+                return Err(Error::Transport);
+            }
+            Err(_) => return Err(Error::NotStarted),
+        };
         let mut child = ChildGuard(Some(child));
         let identity = child.get_mut()?.identity().clone();
         if self
             .store
-            .hub_authorize(claim.id, Some((identity.pid, identity.started_at)))
+            .hub_authorize(claim.id, Some((identity.pid, identity.started_at.clone())))
             .is_err()
         {
+            if let Err(err) = child.try_kill_and_wait() {
+                if polyclave_os::is_stop_unconfirmed(&err) {
+                    child.abandon_unconfirmed();
+                    record_hub_turn_stop_unknown(
+                        &self.store,
+                        claim.id,
+                        Some(&identity),
+                        "hub supervisor stop unconfirmed after authorize failure",
+                    );
+                    return Err(Error::Transport);
+                }
+            }
             child.kill_and_wait();
             return Err(Error::NotStarted);
         }
         if self.stop.load(Ordering::Acquire) {
+            if let Err(err) = child.try_kill_and_wait() {
+                if polyclave_os::is_stop_unconfirmed(&err) {
+                    child.abandon_unconfirmed();
+                    record_hub_turn_stop_unknown(
+                        &self.store,
+                        claim.id,
+                        Some(&identity),
+                        "hub supervisor stop unconfirmed before release",
+                    );
+                    return Err(Error::Transport);
+                }
+            }
+            child.kill_and_wait();
             return Err(Error::CancelledBeforeStart);
         }
         if child.get_mut()?.go(prompt_text.as_bytes()).is_err() {
+            if let Err(err) = child.try_kill_and_wait() {
+                if polyclave_os::is_stop_unconfirmed(&err) {
+                    child.abandon_unconfirmed();
+                    record_hub_turn_stop_unknown(
+                        &self.store,
+                        claim.id,
+                        Some(&identity),
+                        "hub supervisor stop unconfirmed after release failure",
+                    );
+                    return Err(Error::Transport);
+                }
+            }
             child.kill_and_wait();
             return Err(Error::Transport);
         }
@@ -882,26 +991,39 @@ impl SupervisedCli {
         });
         // An early error can leave the stdout pump blocked on a full channel.
         drop(receive);
-        let status = child.settle(stream, &self.stop, budgets, || {
+        let settled = child.settle(identity, stream, &self.stop, budgets, stop_bound, || {
             stdout_handle.is_finished()
                 && stderr_handle
                     .as_ref()
                     .is_none_or(std::thread::JoinHandle::is_finished)
         });
-        let stdout = stdout_handle.join();
-        let stderr = stderr_handle.map(std::thread::JoinHandle::join).transpose();
-        drop(cleanup);
-        let status = status?;
-        stdout.map_err(|_| Error::Transport)?;
-        let stderr_text = stderr.map_err(|_| Error::Transport)?.unwrap_or_default();
-        collector.finish(
-            status,
-            &stderr_text,
-            &secrets,
-            claim,
-            conversation.native_thread.clone(),
-            &events,
-        )
+        match settled {
+            SettleOutcome::Confirmed(status) => {
+                let stdout = stdout_handle.join();
+                let stderr = stderr_handle.map(std::thread::JoinHandle::join).transpose();
+                drop(cleanup);
+                let status = status?;
+                stdout.map_err(|_| Error::Transport)?;
+                let stderr_text = stderr.map_err(|_| Error::Transport)?.unwrap_or_default();
+                collector.finish(
+                    status,
+                    &stderr_text,
+                    &secrets,
+                    claim,
+                    conversation.native_thread.clone(),
+                    &events,
+                )
+            }
+            SettleOutcome::StopUnknown { identity, reason } => {
+                // Do not join blocked pipe readers whose fds are still held by
+                // an unconfirmed descendant; hand the identity to recovery.
+                drop(stdout_handle);
+                drop(stderr_handle);
+                drop(cleanup);
+                record_hub_turn_stop_unknown(&self.store, claim.id, Some(&identity), reason);
+                Err(Error::Transport)
+            }
+        }
     }
 }
 
@@ -1508,6 +1630,14 @@ fn confirms_native_input(vendor: Vendor, line: &str, handle: &str) -> bool {
     }
 }
 
+enum SettleOutcome {
+    Confirmed(Result<i32>),
+    StopUnknown {
+        identity: polyclave_os::ProcessIdentity,
+        reason: &'static str,
+    },
+}
+
 struct ChildGuard(Option<polyclave_os::Supervised>);
 impl ChildGuard {
     fn get_mut(&mut self) -> Result<&mut polyclave_os::Supervised> {
@@ -1515,17 +1645,24 @@ impl ChildGuard {
     }
     /// EOF ends the protocol, not the turn. Carry the remaining idle budget
     /// through process and pipe shutdown; a lingering helper alone cannot renew it.
+    /// An unconfirmable stop or pipe drain waits at most `stop_bound` before
+    /// returning `SettleOutcome::StopUnknown` for isolation recovery.
     fn settle(
         mut self,
+        identity: polyclave_os::ProcessIdentity,
         mut stream: Result<Instant>,
         stop: &std::sync::atomic::AtomicBool,
         budgets: TurnBudgets,
+        stop_bound: Duration,
         drained: impl Fn() -> bool,
-    ) -> Result<i32> {
+    ) -> SettleOutcome {
         let mut exit = None;
         let mut cancelled_at = None;
         let mut escalated = false;
-        let mut unconfirmed = false;
+        let mut wait_unconfirmed = false;
+        let mut unconfirmed_since: Option<Instant> = None;
+        let mut drain_deadline_start: Option<Instant> = None;
+        let mut unconfirmed_reason = "hub supervisor stop unconfirmed";
         loop {
             if let Ok(last_activity) = stream {
                 if stop.load(std::sync::atomic::Ordering::Acquire) {
@@ -1542,7 +1679,14 @@ impl ChildGuard {
                     cancelled_at = Some(Instant::now());
                     // The control-pipe guard / Job owns termination. Requesting
                     // it (even successfully) is not a receipt for the exit.
-                    let _ = child.cancel();
+                    if let Err(err) = child.cancel() {
+                        if polyclave_os::is_stop_unconfirmed(&err) && !wait_unconfirmed {
+                            wait_unconfirmed = true;
+                            unconfirmed_since = Some(Instant::now());
+                            unconfirmed_reason = "hub supervisor cancel stop unconfirmed";
+                            stream = Err(Error::Transport);
+                        }
+                    }
                 }
                 match child.try_wait() {
                     Ok(Some(code)) => {
@@ -1554,21 +1698,33 @@ impl ChildGuard {
                         // this handle can reap its leader; while it is pinned,
                         // escalate once if the two-second EOF guard itself hung.
                         if cfg!(unix)
-                            && !unconfirmed
+                            && !wait_unconfirmed
                             && !escalated
                             && cancelled_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
                         {
                             escalated = true;
                             let _ = polyclave_os::kill_process_tree(child.identity());
                         }
+                        if cancelled_at
+                            .is_some_and(|at| at.elapsed() >= Duration::from_secs(2) + stop_bound)
+                        {
+                            self.abandon_unconfirmed();
+                            return SettleOutcome::StopUnknown {
+                                identity,
+                                reason: "hub supervisor did not exit within stop bound",
+                            };
+                        }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => {
-                        // Returning any result releases the host's turn. Keep
-                        // only this claim occupied until a positive wait.
-                        if !unconfirmed {
-                            eprintln!("CLI Hub supervisor stop unconfirmed; retaining turn");
-                            unconfirmed = true;
+                        if !wait_unconfirmed {
+                            eprintln!(
+                                "CLI Hub supervisor stop unconfirmed; waiting up to {:?} before isolation recovery",
+                                stop_bound
+                            );
+                            wait_unconfirmed = true;
+                            unconfirmed_since = Some(Instant::now());
+                            unconfirmed_reason = "hub supervisor wait stop unconfirmed";
                             stream = Err(Error::Transport);
                         }
                     }
@@ -1576,15 +1732,45 @@ impl ChildGuard {
             }
             if let Some(code) = exit {
                 if drained() {
-                    return stream.map(|_| code);
+                    if wait_unconfirmed {
+                        return SettleOutcome::StopUnknown {
+                            identity,
+                            reason: unconfirmed_reason,
+                        };
+                    }
+                    return SettleOutcome::Confirmed(stream.map(|_| code));
+                }
+                let since = *drain_deadline_start.get_or_insert_with(Instant::now);
+                if since.elapsed() >= stop_bound {
+                    return SettleOutcome::StopUnknown {
+                        identity,
+                        reason: "hub pipe drain unconfirmed after supervisor exit",
+                    };
                 }
             }
-            std::thread::park_timeout(if unconfirmed {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_millis(25)
-            });
+            if wait_unconfirmed
+                && unconfirmed_since.is_some_and(|since| since.elapsed() >= stop_bound)
+            {
+                self.abandon_unconfirmed();
+                return SettleOutcome::StopUnknown {
+                    identity,
+                    reason: unconfirmed_reason,
+                };
+            }
+            std::thread::park_timeout(Duration::from_millis(25));
         }
+    }
+    fn try_kill_and_wait(&mut self) -> std::io::Result<()> {
+        if let Some(child) = self.0.as_mut() {
+            child.try_kill_and_wait()?;
+            self.0.take();
+        }
+        Ok(())
+    }
+    fn abandon_unconfirmed(&mut self) -> Option<polyclave_os::ProcessIdentity> {
+        self.0
+            .take()
+            .map(polyclave_os::Supervised::abandon_unconfirmed)
     }
     fn kill_and_wait(mut self) {
         if let Some(mut child) = self.0.take() {
@@ -1595,10 +1781,7 @@ impl ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.cancel();
-            if child.wait().is_err() {
-                child.kill_and_wait();
-            }
+            child.kill_and_wait();
         }
     }
 }
@@ -2257,6 +2440,292 @@ if event == 'ignore':
     fn supervised_eof_stall_uses_the_existing_limit() {
         assert!(
             matches!(supervised_eof("stall"), Err(Error::TurnStalled { limit, .. }) if limit == Duration::from_millis(500))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_turn_bounds_unconfirmable_wrapper_helper_stop_and_other_project_completes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct KillPidOnDrop(Option<i32>);
+        impl Drop for KillPidOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    // Best-effort cleanup of the detached test helper.
+                    let _ = std::process::Command::new("/bin/kill")
+                        .args(["-9", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+
+        let (_db, store, _) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let scratch1 = dir.path().join("scratch1");
+        let repo1 = dir.path().join("repo1");
+        let home1 = dir.path().join("home1");
+        let scratch2 = dir.path().join("scratch2");
+        let repo2 = dir.path().join("repo2");
+        let home2 = dir.path().join("home2");
+        for path in [&scratch1, &repo1, &home1, &scratch2, &repo2, &home2] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let repo2_str = repo2.to_string_lossy().into_owned();
+        store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,rolling_summary,created_at)
+                     VALUES('s2','Hub2','hub',?1,'cli','test','project 2 summary','now')",
+                    [&repo2_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store.hub_enqueue("s", "first", "hello stuck").unwrap();
+        let mut turn1 = claim(&store);
+        turn1.repo = repo1.to_string_lossy().into_owned();
+        let turn1_id = turn1.id;
+
+        store.hub_enqueue("s2", "second", "hello healthy").unwrap();
+        let mut turn2 = store
+            .hub_claim("s2", "fixture-host", "boot")
+            .unwrap()
+            .unwrap();
+        turn2.repo = repo2.to_string_lossy().into_owned();
+
+        // Real /bin/sh wrapper -> exec differently named Python binary ->
+        // spawns a detached helper that holds stdout open and ignores SIGTERM.
+        let supervisor1 = dir.path().join("sup1");
+        let helper_ready = dir.path().join("helper.pid");
+        let sup_pid_file = dir.path().join("sup1.pid");
+        let worker_py1 = dir.path().join("stuck_worker.py");
+        let wrapper1 = dir.path().join("stuck_wrapper");
+        std::fs::write(
+            &supervisor1,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec \"$3\" \"$@\"\n",
+                sup_pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &worker_py1,
+            format!(
+                r#"import os, signal, subprocess, sys
+from pathlib import Path
+assert sys.argv[1] == '--supervisor-exec'
+# Handshake using our own pid's started_at is not available inside python, so
+# the test writes the expected ready line only when launched via real polyclaved;
+# here we read our own started_at from ps/proc? Wait: use the real supervisor
+# protocol via ready file written by test.
+gate = Path('{gate}')
+while not gate.exists():
+    import time; time.sleep(0.01)
+start = gate.read_text().strip()
+print('ready\t' + start, flush=True)
+control = sys.stdin.buffer
+assert control.readline() == b'go\n'
+n = int(control.readline())
+_ = control.read(n)
+with open(sys.argv[2], 'wb') as marker:
+    marker.write(b'released\n')
+helper_env = {{k: v for k, v in os.environ.items() if k != 'POLYCLAVE_TURN_SCOPE'}}
+helper = subprocess.Popen(
+    [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],
+    stdin=subprocess.DEVNULL,
+    stdout=1,
+    stderr=subprocess.DEVNULL,
+    env=helper_env,
+    start_new_session=True,
+    close_fds=False,
+)
+tmp = Path('{ready}.tmp')
+tmp.write_text(str(helper.pid))
+tmp.replace('{ready}')
+print('{{"type":"thread.started","thread_id":"stuck-thread"}}', flush=True)
+# Exit promptly once control closes, leaving the detached helper holding stdout.
+control.read()
+"#,
+                gate = dir.path().join("sup1.start").display(),
+                ready = helper_ready.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &wrapper1,
+            format!(
+                "#!/bin/sh\nexec python3 -u '{}' \"$@\"\n",
+                worker_py1.display()
+            ),
+        )
+        .unwrap();
+
+        // Healthy second project wrapper/worker.
+        let supervisor2 = dir.path().join("sup2");
+        let sup2_pid_file = dir.path().join("sup2.pid");
+        let worker_py2 = dir.path().join("ok_worker.py");
+        std::fs::write(
+            &supervisor2,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec python3 -u \"$3\" \"$@\"\n",
+                sup2_pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &worker_py2,
+            format!(
+                r#"import sys, time
+from pathlib import Path
+gate = Path('{gate}')
+while not gate.exists():
+    time.sleep(0.01)
+start = gate.read_text().strip()
+print('ready\t' + start, flush=True)
+control = sys.stdin.buffer
+assert control.readline() == b'go\n'
+_ = control.read(int(control.readline()))
+with open(sys.argv[2], 'wb') as marker:
+    marker.write(b'released\n')
+print('{{"type":"thread.started","thread_id":"ok-thread"}}', flush=True)
+print('{{"type":"item.completed","item":{{"type":"agent_message","text":"project-2-ok"}}}}', flush=True)
+print('{{"type":"turn.completed"}}', flush=True)
+"#,
+                gate = dir.path().join("sup2.start").display(),
+            ),
+        )
+        .unwrap();
+        for path in [
+            &supervisor1,
+            &wrapper1,
+            &worker_py1,
+            &supervisor2,
+            &worker_py2,
+        ] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let cli1 = SupervisedCli {
+            store: store.clone(),
+            vendor: Vendor::Codex,
+            supervisor: supervisor1,
+            executable: wrapper1,
+            home: home1,
+            scratch: scratch1,
+            tmp: dir.path().to_owned(),
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            manager: false,
+            stop: stop1.clone(),
+        };
+        let cli2 = SupervisedCli {
+            store: store.clone(),
+            vendor: Vendor::Codex,
+            supervisor: supervisor2,
+            executable: worker_py2,
+            home: home2,
+            scratch: scratch2,
+            tmp: dir.path().to_owned(),
+            mcp_url: "http://127.0.0.1:4310/mcp".into(),
+            manager: false,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (done1_tx, done1_rx) = std::sync::mpsc::channel();
+        let (events1, _) = broadcast::channel(8);
+        std::thread::spawn(move || {
+            let conv = Conversation {
+                native_thread: None,
+                history: vec![ChatMessage::text(Role::User, "hello stuck")],
+                included: vec![],
+                reasoning_effort: None,
+            };
+            let res = cli1.execute_with_budgets(&turn1, &conv, events1, TurnBudgets::default());
+            let _ = done1_tx.send(res);
+        });
+
+        let wait_file = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !path.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {}",
+                    path.display()
+                );
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+            std::fs::read_to_string(path).unwrap().trim().to_owned()
+        };
+
+        let sup1_pid: u32 = wait_file(&sup_pid_file).parse().unwrap();
+        let sup1_identity = polyclave_os::process_identity(sup1_pid).unwrap().unwrap();
+        std::fs::write(dir.path().join("sup1.start"), &sup1_identity.started_at).unwrap();
+
+        let helper_pid: i32 = wait_file(&helper_ready).parse().unwrap();
+        let _cleanup_helper = KillPidOnDrop(Some(helper_pid));
+
+        // Request cancellation of project 1's turn and simultaneously run project 2's turn.
+        let started_cancel = Instant::now();
+        stop1.store(true, Ordering::Release);
+
+        let (done2_tx, done2_rx) = std::sync::mpsc::channel();
+        let (events2, _) = broadcast::channel(8);
+        std::thread::spawn(move || {
+            let conv = Conversation {
+                native_thread: None,
+                history: vec![ChatMessage::text(Role::User, "hello healthy")],
+                included: vec![],
+                reasoning_effort: None,
+            };
+            let res = cli2.execute_with_budgets(&turn2, &conv, events2, TurnBudgets::default());
+            let _ = done2_tx.send(res);
+        });
+        let sup2_pid: u32 = wait_file(&sup2_pid_file).parse().unwrap();
+        let sup2_identity = polyclave_os::process_identity(sup2_pid).unwrap().unwrap();
+        std::fs::write(dir.path().join("sup2.start"), &sup2_identity.started_at).unwrap();
+
+        let reply2 = done2_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("concurrent project 2 turn timed out")
+            .expect("concurrent project 2 turn should succeed");
+        assert_eq!(reply2.text, "project-2-ok");
+
+        // Outer timeout so regression (hang on main 09fab38) fails instead of hanging CI.
+        let outer_limit = crate::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(6);
+        let res1 = done1_rx
+            .recv_timeout(outer_limit)
+            .expect("Hub turn hung past unconfirmable-stop bound");
+        assert!(
+            started_cancel.elapsed() < outer_limit,
+            "Hub turn exceeded bound"
+        );
+        assert!(
+            matches!(res1, Err(Error::Transport)),
+            "expected stop-unknown Transport error (not Ok/Cancelled/NotStarted), got: {res1:?}"
+        );
+
+        // Verify stop-unknown is recorded in SQLite turns table and handed to isolation recovery.
+        let (writer_check, proc_id): (Option<String>, Option<String>) = store
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT writer_check, os_proc_id FROM turns WHERE id = ?1",
+                    [turn1_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(writer_check.as_deref(), Some("possible"));
+        assert_eq!(proc_id.as_deref(), Some(sup1_pid.to_string().as_str()));
+
+        let records = crate::pending_stop_unknown_records();
+        assert!(
+            records.iter().any(|r| {
+                r.source == crate::StopUnknownSource::HubTurn
+                    && r.turn_id == Some(turn1_id)
+                    && r.identity.as_ref() == Some(&sup1_identity)
+            }),
+            "expected HubTurn stop-unknown record for turn {turn1_id}, got: {records:?}"
         );
     }
 

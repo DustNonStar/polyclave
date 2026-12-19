@@ -261,18 +261,28 @@ pub struct SpawnSpec {
 }
 
 #[derive(Debug)]
-struct StopUnconfirmed(io::Error);
+struct StopUnconfirmed {
+    error: io::Error,
+    identity: Option<ProcessIdentity>,
+}
 
 impl std::fmt::Display for StopUnconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "supervisor stop unconfirmed: {}", self.0)
+        write!(f, "supervisor stop unconfirmed: {}", self.error)
     }
 }
 
 impl std::error::Error for StopUnconfirmed {}
 
 fn unconfirmed(error: io::Error) -> io::Error {
-    io::Error::other(StopUnconfirmed(error))
+    io::Error::other(StopUnconfirmed {
+        error,
+        identity: None,
+    })
+}
+
+fn unconfirmed_with_identity(error: io::Error, identity: Option<ProcessIdentity>) -> io::Error {
+    io::Error::other(StopUnconfirmed { error, identity })
 }
 
 /// A failed start or wait with this error must not authorize workspace reuse.
@@ -281,6 +291,15 @@ pub fn is_stop_unconfirmed(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<StopUnconfirmed>())
+}
+
+/// Returns the supervisor process identity attached to an unconfirmed-stop
+/// error, when available.
+pub fn stop_unconfirmed_identity(error: &io::Error) -> Option<&ProcessIdentity> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<StopUnconfirmed>())
+        .and_then(|inner| inner.identity.as_ref())
 }
 
 pub struct Supervised {
@@ -326,11 +345,18 @@ impl Supervised {
     /// Request termination. Only wait/try_wait or try_kill_and_wait confirms it.
     pub fn cancel(&mut self) -> io::Result<()> {
         self.control.take();
-        self.process.cancel().map_err(unconfirmed)
+        let id = self.identity.clone();
+        self.process
+            .cancel()
+            .map_err(|e| unconfirmed_with_identity(e, Some(id)))
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        let status = self.process.try_wait().map_err(unconfirmed)?;
+        let id = self.identity.clone();
+        let status = self
+            .process
+            .try_wait()
+            .map_err(|e| unconfirmed_with_identity(e, Some(id)))?;
         if status.is_some() {
             self.stopped = true;
             self.process.cleanup_scope();
@@ -339,7 +365,11 @@ impl Supervised {
     }
 
     pub fn wait(&mut self) -> io::Result<i32> {
-        let status = self.process.wait().map_err(unconfirmed)?;
+        let id = self.identity.clone();
+        let status = self
+            .process
+            .wait()
+            .map_err(|e| unconfirmed_with_identity(e, Some(id)))?;
         self.stopped = true;
         self.process.cleanup_scope();
         Ok(status)
@@ -349,7 +379,10 @@ impl Supervised {
     pub fn try_kill_and_wait(&mut self) -> io::Result<()> {
         self.control.take();
         if !self.stopped {
-            self.process.kill_and_wait().map_err(unconfirmed)?;
+            let id = self.identity.clone();
+            self.process
+                .kill_and_wait()
+                .map_err(|e| unconfirmed_with_identity(e, Some(id)))?;
             self.stopped = true;
         }
         Ok(())
@@ -360,6 +393,21 @@ impl Supervised {
         if let Err(error) = self.try_kill_and_wait() {
             let _ = writeln!(io::stderr(), "polyclave-os: {error}");
         }
+    }
+
+    /// Hand an unconfirmable supervisor handle to a background reaper thread so
+    /// the caller returns within its bound without blocking in `Drop`.
+    pub fn abandon_unconfirmed(mut self) -> ProcessIdentity {
+        let identity = self.identity.clone();
+        self.control.take();
+        if !self.stopped {
+            let _ = std::thread::Builder::new()
+                .name("unconfirmed-stop-reaper".into())
+                .spawn(move || {
+                    self.kill_and_wait();
+                });
+        }
+        identity
     }
 }
 
@@ -408,7 +456,10 @@ pub fn spawn_supervised(spec: &SpawnSpec) -> io::Result<Supervised> {
             control.take();
             // A broken wrapper may never observe EOF or even install its
             // parent guard. Reap it here, before the caller can retry.
-            process.kill_and_wait().map_err(unconfirmed)?;
+            let identity = process_identity(process.pid()).ok().flatten();
+            process
+                .kill_and_wait()
+                .map_err(|e| unconfirmed_with_identity(e, identity))?;
             return Err(error);
         }
     };

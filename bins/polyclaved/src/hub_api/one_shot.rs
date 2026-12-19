@@ -100,9 +100,12 @@ impl Drop for CancelOnDrop {
         if self.stop.send(()).is_err() {
             return;
         }
-        // Give the OS wrapper's two-second TERM/KILL guard time to acknowledge
-        // shutdown. A stuck wait still owns *its own* scratch and pumps below.
-        let wait = || self.done.recv_timeout(Duration::from_secs(4));
+        // Give the OS wrapper's two-second TERM/KILL guard plus the bounded
+        // unconfirmable-stop wait time to finish and hand off to recovery.
+        let wait = || {
+            self.done
+                .recv_timeout(polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(3))
+        };
         let received = if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
             runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         }) {
@@ -143,92 +146,143 @@ impl Review {
         deadline: Instant,
         cancelled: &mpsc::Receiver<()>,
     ) -> HubResult<HubReply> {
-        let secrets = env_launch_secrets(&spec.env).ok_or(Error::Credential)?;
-        check_start(deadline, cancelled)?;
-        let mut child = polyclave_os::spawn_supervised(spec).map_err(|_| Error::NotStarted)?;
-        let stdout = child.take_stdout().ok_or(Error::NotStarted)?;
-        let mut stderr = child.take_stderr().ok_or(Error::NotStarted)?;
-        std::thread::scope(|scope| {
-            // The wrapper receives the full frame before starting the CLI.
-            // Its dedicated input pump writes concurrently with both drains.
-            let reader = scope.spawn(|| self.read_output(stdout, &secrets));
-            let drain = scope.spawn(move || io::copy(&mut stderr, &mut io::sink()));
-            let start = check_start(deadline, cancelled).and_then(|_| {
-                child
-                    .go(self.prompt.as_bytes())
-                    .map_err(|_| Error::NotStarted)
-            });
-            settle(
-                start,
-                deadline,
-                cancelled,
-                |stop| {
-                    if stop {
-                        let _ = child.cancel();
-                    }
-                    child.try_wait()
-                },
-                || reader.is_finished() && drain.is_finished(),
-            )?;
-            drain
-                .join()
-                .map_err(|_| Error::Transport)?
-                .map_err(|_| Error::Transport)?;
-            let output = reader.join().map_err(|_| Error::Transport)??;
-            let reply = output.finish(&secrets, &self.events);
-            let _ = self.events.send(ProviderEvent::Finished);
-            Ok(reply)
-        })
+        self.execute_with_stop_bound(
+            spec,
+            deadline,
+            cancelled,
+            polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND,
+        )
     }
 
-    fn read_output(&self, stdout: impl BufRead, secrets: &[String]) -> HubResult<OneShotOutput> {
+    fn execute_with_stop_bound(
+        &self,
+        spec: &polyclave_os::SpawnSpec,
+        deadline: Instant,
+        cancelled: &mpsc::Receiver<()>,
+        stop_bound: Duration,
+    ) -> HubResult<HubReply> {
+        let secrets = env_launch_secrets(&spec.env).ok_or(Error::Credential)?;
+        check_start(deadline, cancelled)?;
+        let mut child = match polyclave_os::spawn_supervised(spec) {
+            Ok(child) => child,
+            Err(err) if polyclave_os::is_stop_unconfirmed(&err) => {
+                let identity = polyclave_os::stop_unconfirmed_identity(&err).cloned();
+                polyclave_hub::hand_off_stop_unknown(polyclave_hub::StopUnknownRecord {
+                    source: polyclave_hub::StopUnknownSource::OneShot,
+                    turn_id: None,
+                    identity,
+                    reason: "one-shot supervisor start stop unconfirmed".into(),
+                });
+                return Err(Error::Transport);
+            }
+            Err(_) => return Err(Error::NotStarted),
+        };
+        let stdout = child.take_stdout().ok_or(Error::NotStarted)?;
+        let mut stderr = child.take_stderr().ok_or(Error::NotStarted)?;
+        // Spawn detached OS threads rather than `std::thread::scope` so an
+        // unconfirmable descendant holding stdout/stderr open cannot hang the
+        // caller past `stop_bound` when `execute` returns.
         let vendor = self.vendor;
-        let events = &self.events;
-        let mut output = OneShotOutput::default();
-        let mut saw_error = false;
-        let mut saw_final_success = false;
-        for line in stdout.lines() {
-            let line = line.map_err(|_| Error::Transport)?;
-            let dsh_final_text = (vendor == Vendor::Dsh)
-                .then(|| serde_json::from_str::<Value>(&line).ok())
-                .flatten()
-                .filter(|v| v["type"] == "final")
-                .and_then(|v| v["text"].as_str().map(str::to_owned));
-            let ev = match vendor {
-                Vendor::Codex => polyclave_adapters::parse_codex(&line),
-                Vendor::Claude => polyclave_adapters::parse_claude(&line),
-                Vendor::Dsh => polyclave_adapters::parse_dsh(&line),
-                _ => None,
-            };
-            if let Some(ev) = ev {
-                match ev {
-                    AgentEvent::TextDelta { text: t } => {
-                        output.push_text(&t, secrets, events);
-                    }
-                    AgentEvent::ReasoningDelta { text: r } => {
-                        output.push_reasoning(&r, secrets, events);
-                    }
-                    AgentEvent::Finished { success: true } => {
-                        saw_final_success = true;
-                        if output.text.is_empty() && !output.text_redactor.has_pending() {
-                            if let Some(fallback) = dsh_final_text.filter(|s| !s.trim().is_empty())
-                            {
-                                output.push_text(&fallback, secrets, events);
-                            }
-                        }
-                    }
-                    AgentEvent::Finished { success: false } => {
-                        saw_error = true;
-                    }
-                    AgentEvent::Session { .. } => {}
+        let events = self.events.clone();
+        let reader_secrets = secrets.clone();
+        let reader =
+            std::thread::spawn(move || read_output(vendor, &events, stdout, &reader_secrets));
+        let drain = std::thread::spawn(move || io::copy(&mut stderr, &mut io::sink()));
+        let start = check_start(deadline, cancelled).and_then(|_| {
+            child
+                .go(self.prompt.as_bytes())
+                .map_err(|_| Error::NotStarted)
+        });
+        let settled = settle_bounded(
+            start,
+            deadline,
+            cancelled,
+            stop_bound,
+            |stop| {
+                if stop {
+                    child.cancel()?;
                 }
+                child.try_wait()
+            },
+            || reader.is_finished() && drain.is_finished(),
+        );
+        match settled {
+            SettleOutcome::Confirmed(result) => {
+                result?;
+                drain
+                    .join()
+                    .map_err(|_| Error::Transport)?
+                    .map_err(|_| Error::Transport)?;
+                let output = reader.join().map_err(|_| Error::Transport)??;
+                let reply = output.finish(&secrets, &self.events);
+                let _ = self.events.send(ProviderEvent::Finished);
+                Ok(reply)
+            }
+            SettleOutcome::StopUnknown(reason) => {
+                let identity = child.abandon_unconfirmed();
+                drop(reader);
+                drop(drain);
+                polyclave_hub::hand_off_stop_unknown(polyclave_hub::StopUnknownRecord {
+                    source: polyclave_hub::StopUnknownSource::OneShot,
+                    turn_id: None,
+                    identity: Some(identity),
+                    reason: reason.into(),
+                });
+                Err(Error::Transport)
             }
         }
-        if saw_error || (vendor == Vendor::Dsh && !saw_final_success) {
-            return Err(Error::Transport);
-        }
-        Ok(output)
     }
+}
+
+fn read_output(
+    vendor: Vendor,
+    events: &broadcast::Sender<ProviderEvent>,
+    stdout: impl BufRead,
+    secrets: &[String],
+) -> HubResult<OneShotOutput> {
+    let mut output = OneShotOutput::default();
+    let mut saw_error = false;
+    let mut saw_final_success = false;
+    for line in stdout.lines() {
+        let line = line.map_err(|_| Error::Transport)?;
+        let dsh_final_text = (vendor == Vendor::Dsh)
+            .then(|| serde_json::from_str::<Value>(&line).ok())
+            .flatten()
+            .filter(|v| v["type"] == "final")
+            .and_then(|v| v["text"].as_str().map(str::to_owned));
+        let ev = match vendor {
+            Vendor::Codex => polyclave_adapters::parse_codex(&line),
+            Vendor::Claude => polyclave_adapters::parse_claude(&line),
+            Vendor::Dsh => polyclave_adapters::parse_dsh(&line),
+            _ => None,
+        };
+        if let Some(ev) = ev {
+            match ev {
+                AgentEvent::TextDelta { text: t } => {
+                    output.push_text(&t, secrets, events);
+                }
+                AgentEvent::ReasoningDelta { text: r } => {
+                    output.push_reasoning(&r, secrets, events);
+                }
+                AgentEvent::Finished { success: true } => {
+                    saw_final_success = true;
+                    if output.text.is_empty() && !output.text_redactor.has_pending() {
+                        if let Some(fallback) = dsh_final_text.filter(|s| !s.trim().is_empty()) {
+                            output.push_text(&fallback, secrets, events);
+                        }
+                    }
+                }
+                AgentEvent::Finished { success: false } => {
+                    saw_error = true;
+                }
+                AgentEvent::Session { .. } => {}
+            }
+        }
+    }
+    if saw_error || (vendor == Vendor::Dsh && !saw_final_success) {
+        return Err(Error::Transport);
+    }
+    Ok(output)
 }
 
 #[derive(Default)]
@@ -295,25 +349,39 @@ fn check_start(deadline: Instant, cancelled: &mpsc::Receiver<()>) -> HubResult<(
     }
 }
 
+enum SettleOutcome {
+    Confirmed(HubResult<()>),
+    StopUnknown(&'static str),
+}
+
 // Neither stdout EOF nor a successful cancel request is an exit receipt. Only
-// this invocation waits on an uncertain stop; no global lock or re-dispatch.
-fn settle(
+// this invocation waits on an uncertain stop, and only up to `stop_bound`,
+// before returning `StopUnknown` for isolation recovery.
+fn settle_bounded(
     mut outcome: HubResult<()>,
     deadline: Instant,
     cancelled: &mpsc::Receiver<()>,
+    stop_bound: Duration,
     mut poll: impl FnMut(bool) -> io::Result<Option<i32>>,
     drained: impl Fn() -> bool,
-) -> HubResult<()> {
+) -> SettleOutcome {
     let mut exited = false;
     let mut requested_stop = false;
-    let mut unconfirmed = false;
+    let mut requested_stop_at: Option<Instant> = None;
+    let mut wait_unconfirmed = false;
+    let mut unconfirmed_since: Option<Instant> = None;
+    let mut drain_deadline_start: Option<Instant> = None;
+    let mut unconfirmed_reason = "one-shot supervisor stop unconfirmed";
     loop {
         if outcome.is_ok() && Instant::now() >= deadline {
             outcome = Err(Error::Transport);
         }
         if !exited {
             let stop = outcome.is_err() && !requested_stop;
-            requested_stop |= stop;
+            if stop {
+                requested_stop = true;
+                requested_stop_at = Some(Instant::now());
+            }
             match poll(stop) {
                 Ok(Some(code)) => {
                     exited = true;
@@ -321,12 +389,25 @@ fn settle(
                         outcome = Err(Error::Transport);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if requested_stop_at
+                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(2) + stop_bound)
+                    {
+                        return SettleOutcome::StopUnknown(
+                            "one-shot supervisor did not exit within stop bound",
+                        );
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
-                    if !unconfirmed {
-                        eprintln!("one-shot supervisor stop unconfirmed; retaining invocation");
-                        unconfirmed = true;
+                    if !wait_unconfirmed {
+                        eprintln!(
+                            "one-shot supervisor stop unconfirmed; waiting up to {:?} before isolation recovery",
+                            stop_bound
+                        );
+                        wait_unconfirmed = true;
+                        unconfirmed_since = Some(Instant::now());
+                        unconfirmed_reason = "one-shot supervisor wait stop unconfirmed";
                     }
                     outcome = Err(Error::Transport);
                 }
@@ -335,14 +416,26 @@ fn settle(
         if outcome.is_err() && !exited && !requested_stop {
             continue;
         }
-        if exited && drained() {
-            return outcome;
+        if exited {
+            if drained() {
+                return if wait_unconfirmed {
+                    SettleOutcome::Confirmed(Err(Error::Transport))
+                } else {
+                    SettleOutcome::Confirmed(outcome)
+                };
+            }
+            let since = *drain_deadline_start.get_or_insert_with(Instant::now);
+            if since.elapsed() >= stop_bound {
+                return SettleOutcome::StopUnknown(
+                    "one-shot pipe drain unconfirmed after supervisor exit",
+                );
+            }
         }
-        let tick = if unconfirmed {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_millis(25)
-        };
+        if wait_unconfirmed && unconfirmed_since.is_some_and(|since| since.elapsed() >= stop_bound)
+        {
+            return SettleOutcome::StopUnknown(unconfirmed_reason);
+        }
+        let tick = Duration::from_millis(25);
         if outcome.is_err() {
             std::thread::park_timeout(tick);
         } else if !matches!(
@@ -351,6 +444,27 @@ fn settle(
         ) {
             outcome = Err(Error::Cancelled);
         }
+    }
+}
+
+#[cfg(test)]
+fn settle(
+    outcome: HubResult<()>,
+    deadline: Instant,
+    cancelled: &mpsc::Receiver<()>,
+    poll: impl FnMut(bool) -> io::Result<Option<i32>>,
+    drained: impl Fn() -> bool,
+) -> HubResult<()> {
+    match settle_bounded(
+        outcome,
+        deadline,
+        cancelled,
+        polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND,
+        poll,
+        drained,
+    ) {
+        SettleOutcome::Confirmed(res) => res,
+        SettleOutcome::StopUnknown(_) => Err(Error::Transport),
     }
 }
 
@@ -394,4 +508,46 @@ fn one_shot_unconfirmed_stop_retains_only_its_invocation() {
     resume.send(()).unwrap();
     assert!(matches!(task.join().unwrap(), Err(Error::Transport)));
     assert!(!path.exists() && other.0.is_dir());
+}
+
+#[cfg(test)]
+#[test]
+fn one_shot_settle_bounded_stops_waiting_on_unconfirmable_wait_or_pipe() {
+    let (_stop, cancelled) = mpsc::channel();
+    let bound = Duration::from_millis(120);
+    let started = Instant::now();
+    let res = settle_bounded(
+        Ok(()),
+        Instant::now() + Duration::from_secs(10),
+        &cancelled,
+        bound,
+        |_stop| Err(io::Error::other("fixture: persistent stop unconfirmed")),
+        || false,
+    );
+    assert!(
+        matches!(res, SettleOutcome::StopUnknown(_)),
+        "expected StopUnknown on persistent wait error"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "persistent wait error exceeded bound"
+    );
+
+    let started = Instant::now();
+    let res = settle_bounded(
+        Err(Error::Cancelled),
+        Instant::now() + Duration::from_secs(10),
+        &cancelled,
+        bound,
+        |_stop| Ok(Some(0)),
+        || false,
+    );
+    assert!(
+        matches!(res, SettleOutcome::StopUnknown(_)),
+        "expected StopUnknown when pipe stays open past bound after exit"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "unconfirmable pipe drain exceeded bound"
+    );
 }

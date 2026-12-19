@@ -644,3 +644,330 @@ signal.pause()
     hub.close().await;
     fs::write(root.join("verified"), "ok").unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_and_hub_turn_bound_unconfirmable_wrapper_helper_and_other_project_completes() {
+    struct KillPidsOnDrop(Vec<i32>);
+    impl Drop for KillPidsOnDrop {
+        fn drop(&mut self) {
+            for pid in self.0.drain(..) {
+                let _ = Command::new("/bin/kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut cleanup_pids = KillPidsOnDrop(Vec::new());
+    let helper_pid_file = root.path().join("oneshot_helper.pid");
+    let before_count = polyclave_hub::pending_stop_unknown_records().len();
+
+    // Real /bin/sh wrapper that execs a differently-named Python binary, which
+    // spawns a detached helper holding stdout open and ignoring SIGTERM.
+    let stuck_one_shot = fake_codex(
+        root.path(),
+        &format!(
+            r#"
+import json, os, signal, subprocess, sys
+from pathlib import Path
+sys.stdin.read()
+helper_env = {{k: v for k, v in os.environ.items() if k != 'POLYCLAVE_TURN_SCOPE'}}
+helper = subprocess.Popen(
+    [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],
+    stdin=subprocess.DEVNULL,
+    stdout=1,
+    stderr=subprocess.DEVNULL,
+    env=helper_env,
+    start_new_session=True,
+    close_fds=False,
+)
+tmp = Path('{pid}.tmp')
+tmp.write_text(str(helper.pid))
+tmp.replace('{pid}')
+print(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':'ready'}}}}), flush=True)
+"#,
+            pid = helper_pid_file.display()
+        ),
+    );
+
+    // Concurrent healthy one-shot in another project directory.
+    let other_root = tempfile::tempdir().unwrap();
+    let healthy_one_shot = fake_codex(
+        other_root.path(),
+        r#"
+import json, sys
+sys.stdin.read()
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'other-project-ok'}}), flush=True)
+"#,
+    );
+
+    let (stuck_tx, mut stuck_rx) = broadcast::channel(8);
+    let stuck_task = tokio::spawn(async move {
+        stuck_one_shot
+            .complete_with_timeout(request("review"), stuck_tx, Duration::from_secs(1))
+            .await
+    });
+
+    // Wait for the wrapper-plus-helper barrier event (no fixed sleep).
+    let ev = tokio::time::timeout(Duration::from_secs(10), stuck_rx.recv())
+        .await
+        .expect("timed out waiting for stuck one-shot ready event")
+        .unwrap();
+    assert!(matches!(ev, ProviderEvent::Text(ref t) if t == "ready"));
+    let helper_pid: i32 = fs::read_to_string(&helper_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    cleanup_pids.0.push(helper_pid);
+
+    // Run the other project's one-shot concurrently and verify it completes.
+    let healthy_reply = tokio::time::timeout(
+        Duration::from_secs(10),
+        healthy_one_shot.complete(request("review other"), broadcast::channel(8).0),
+    )
+    .await
+    .expect("other project one-shot timed out")
+    .expect("other project one-shot should succeed");
+    assert_eq!(healthy_reply.text, "other-project-ok");
+
+    // Outer timeout so regression (hang on main 09fab38) fails instead of hanging CI.
+    let outer_limit = polyclave_hub::UNCONFIRMABLE_STOP_WAIT_BOUND + Duration::from_secs(8);
+    let stuck_result = tokio::time::timeout(outer_limit, stuck_task)
+        .await
+        .expect("one-shot hung past unconfirmable-stop bound")
+        .unwrap();
+    assert!(
+        matches!(stuck_result, Err(Error::Transport)),
+        "expected Transport (not Ok or NotStarted), got: {stuck_result:?}"
+    );
+    let records = polyclave_hub::pending_stop_unknown_records();
+    assert!(
+        records[before_count..].iter().any(|r| {
+            r.source == polyclave_hub::StopUnknownSource::OneShot && r.identity.is_some()
+        }),
+        "expected OneShot stop-unknown record handed to isolation recovery, got: {:?}",
+        &records[before_count..]
+    );
+
+    // Now exercise a real-supervisor Hub turn + finish_error with the same
+    // wrapper-plus-helper shape alongside a concurrent Hub turn in another project.
+    let hub_root = tempfile::tempdir().unwrap();
+    let store = Store::open(hub_root.path().join("hub.db")).unwrap();
+    let repo1 = hub_root.path().join("repo1");
+    let scratch1 = hub_root.path().join("scratch1");
+    let home1 = hub_root.path().join("home1");
+    let repo2 = hub_root.path().join("repo2");
+    let scratch2 = hub_root.path().join("scratch2");
+    let home2 = hub_root.path().join("home2");
+    let tmp = hub_root.path().join("tmp");
+    for dir in [&repo1, &scratch1, &home1, &repo2, &scratch2, &home2, &tmp] {
+        polyclave_os::create_private_dir(dir).unwrap();
+    }
+    let repo1_str = repo1.to_string_lossy().into_owned();
+    let repo2_str = repo2.to_string_lossy().into_owned();
+    store
+        .write(move |db| {
+            db.execute_batch(
+                "INSERT INTO provider_profiles(id,display_name,kind,models_json,created_at)
+                 VALUES('cli','CLI','codex_cli','[\"test\"]','now');",
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,rolling_summary,created_at)
+                 VALUES('hub1','Hub1','hub',?1,'cli','test','summary1','now')",
+                [&repo1_str],
+            )?;
+            db.execute(
+                "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,rolling_summary,created_at)
+                 VALUES('hub2','Hub2','hub',?1,'cli','test','summary2','now')",
+                [&repo2_str],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store.hub_enqueue("hub1", "m1", "stuck hub turn").unwrap();
+    let claim1 = store
+        .hub_claim("hub1", "host-1", "boot-1")
+        .unwrap()
+        .unwrap();
+    let turn1_id = claim1.id;
+    let input1_id = claim1.input.id;
+    store.hub_enqueue("hub2", "m2", "healthy hub turn").unwrap();
+    let claim2 = store
+        .hub_claim("hub2", "host-1", "boot-1")
+        .unwrap()
+        .unwrap();
+
+    let hub_helper_pid_file = hub_root.path().join("hub_helper.pid");
+    let stuck_cli_py = hub_root.path().join("hub_stuck.py");
+    let stuck_cli_sh = hub_root.path().join("hub_stuck_wrapper");
+    fs::write(
+        &stuck_cli_py,
+        format!(
+            r#"
+import json, os, signal, subprocess, sys
+from pathlib import Path
+sys.stdin.read()
+helper_env = {{k: v for k, v in os.environ.items() if k != 'POLYCLAVE_TURN_SCOPE'}}
+helper = subprocess.Popen(
+    [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],
+    stdin=subprocess.DEVNULL,
+    stdout=1,
+    stderr=subprocess.DEVNULL,
+    env=helper_env,
+    start_new_session=True,
+    close_fds=False,
+)
+tmp = Path('{pid}.tmp')
+tmp.write_text(str(helper.pid))
+tmp.replace('{pid}')
+print(json.dumps({{'type':'thread.started','thread_id':'hub-stuck-thread'}}), flush=True)
+print(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':'hub-ready'}}}}), flush=True)
+"#,
+            pid = hub_helper_pid_file.display()
+        ),
+    )
+    .unwrap();
+    executable(
+        &stuck_cli_sh,
+        &format!("#!/bin/sh\nexec python3 -u '{}'\n", stuck_cli_py.display()),
+    );
+
+    let healthy_cli_py = hub_root.path().join("hub_ok.py");
+    let healthy_cli_sh = hub_root.path().join("hub_ok_wrapper");
+    fs::write(
+        &healthy_cli_py,
+        r#"
+import json, sys
+sys.stdin.read()
+print(json.dumps({'type':'thread.started','thread_id':'hub-ok-thread'}), flush=True)
+print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'hub-other-project-ok'}}), flush=True)
+print(json.dumps({'type':'turn.completed'}), flush=True)
+"#,
+    )
+    .unwrap();
+    executable(
+        &healthy_cli_sh,
+        &format!(
+            "#!/bin/sh\nexec python3 -u '{}'\n",
+            healthy_cli_py.display()
+        ),
+    );
+
+    let supervisor = one_shot::supervisor().unwrap();
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let transport1 = polyclave_hub::cli_provider::SupervisedCli {
+        store: store.clone(),
+        vendor: Vendor::Codex,
+        supervisor: supervisor.clone(),
+        executable: stuck_cli_sh,
+        home: home1,
+        scratch: scratch1,
+        tmp: tmp.clone(),
+        mcp_url: "http://127.0.0.1:4310/mcp".into(),
+        manager: false,
+        stop: stop1.clone(),
+    };
+    let transport2 = polyclave_hub::cli_provider::SupervisedCli {
+        store: store.clone(),
+        vendor: Vendor::Codex,
+        supervisor,
+        executable: healthy_cli_sh,
+        home: home2,
+        scratch: scratch2,
+        tmp: tmp.clone(),
+        mcp_url: "http://127.0.0.1:4310/mcp".into(),
+        manager: false,
+        stop: Arc::new(AtomicBool::new(false)),
+    };
+
+    let (hub1_tx, mut hub1_rx) = broadcast::channel(8);
+    let store1 = store.clone();
+    let hub1_task = tokio::task::spawn_blocking(move || {
+        polyclave_hub::cli_provider::CliHubProvider::new(store1, Arc::new(transport1)).reply(
+            claim1,
+            "system",
+            &[],
+            hub1_tx,
+        )
+    });
+
+    let ev = tokio::time::timeout(Duration::from_secs(10), hub1_rx.recv())
+        .await
+        .expect("timed out waiting for stuck Hub turn ready event")
+        .unwrap();
+    assert!(matches!(ev, ProviderEvent::Text(ref t) if t == "hub-ready"));
+    let hub_helper_pid: i32 = fs::read_to_string(&hub_helper_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    cleanup_pids.0.push(hub_helper_pid);
+
+    // Cancel project 1's Hub turn and run project 2's Hub turn concurrently.
+    stop1.store(true, Ordering::Release);
+    let store2 = store.clone();
+    let hub2_reply =
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                polyclave_hub::cli_provider::CliHubProvider::new(store2, Arc::new(transport2))
+                    .reply(claim2, "system", &[], broadcast::channel(8).0)
+            }),
+        )
+        .await
+        .expect("other project Hub turn timed out")
+        .unwrap()
+        .expect("other project Hub turn should succeed");
+    assert_eq!(hub2_reply.text, "hub-other-project-ok");
+
+    let hub1_err = tokio::time::timeout(outer_limit, hub1_task)
+        .await
+        .expect("Hub turn hung past unconfirmable-stop bound")
+        .unwrap()
+        .expect_err("stuck Hub turn must not succeed");
+    assert!(
+        matches!(hub1_err, Error::Transport),
+        "expected Transport (not NotStarted or Cancelled), got: {hub1_err:?}"
+    );
+
+    // Finalize through daemon's `finish_error` and verify stop-unknown persists.
+    let stop_unknown = finish_error(&store, &tmp, turn1_id, input1_id, "exit", hub1_err).unwrap();
+    assert!(stop_unknown);
+    let (status, end_reason, writer_check, os_proc_id): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT status, end_reason, writer_check, os_proc_id FROM turns WHERE id = ?1",
+                [turn1_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "interrupted");
+    assert_eq!(end_reason.as_deref(), Some("host_lost"));
+    assert_eq!(writer_check.as_deref(), Some("possible"));
+    assert!(os_proc_id.is_some());
+    assert!(
+        tmp.join(format!("turn-{turn1_id}.released")).exists(),
+        "release marker must be preserved when stop is unknown"
+    );
+    let host_msg: String = store
+        .read(move |db| {
+            Ok(db.query_row(
+                "SELECT text FROM messages WHERE turn_id = ?1 AND source = 'host'",
+                [turn1_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(
+        host_msg.contains("stop could not be confirmed"),
+        "host message must not claim process stopped: {host_msg}"
+    );
+}

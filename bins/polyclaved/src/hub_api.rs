@@ -4442,13 +4442,18 @@ impl Hub {
                 pause = reason != "exit";
                 let store = self.store.clone();
                 let tmp = self.state.join("tmp");
-                if !matches!(
-                    spawn_blocking(move || finish_error(&store, &tmp, turn, input, reason, error))
-                        .await,
-                    Ok(Ok(()))
-                ) {
-                    eprintln!("Could not finalize Hub turn {turn} in the conversation ledger");
-                    pause = true;
+                match spawn_blocking(move || finish_error(&store, &tmp, turn, input, reason, error))
+                    .await
+                {
+                    Ok(Ok(stop_unknown)) => {
+                        if stop_unknown {
+                            pause = true;
+                        }
+                    }
+                    _ => {
+                        eprintln!("Could not finalize Hub turn {turn} in the conversation ledger");
+                        pause = true;
+                    }
                 }
             }
             let _ = self
@@ -4722,11 +4727,29 @@ fn finish_error(
     input: i64,
     reason: &str,
     error: Error,
-) -> polyclave_store::Result<()> {
+) -> polyclave_store::Result<bool> {
     // A missing native thread may have caused the ledger to replace the claim.
-    let turn = store.write(move |db| {
-        let turn = db.query_row("SELECT coalesce(turn_id,?2) FROM messages WHERE id=?1",params![input,original_turn],|r| r.get::<_,i64>(0))?;
-        let text = format!("Hub turn failed: {error}.");
+    let (turn, stop_unknown) = store.write(move |db| {
+        let turn = db.query_row(
+            "SELECT coalesce(turn_id,?2) FROM messages WHERE id=?1",
+            params![input, original_turn],
+            |r| r.get::<_, i64>(0),
+        )?;
+        let stop_unknown = db
+            .query_row(
+                "SELECT writer_check='possible' FROM turns WHERE id=?1",
+                [turn],
+                |r| r.get::<_, Option<bool>>(0),
+            )
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        let text = if stop_unknown {
+            "Hub turn failed: stop could not be confirmed; process handed to isolation recovery."
+                .to_owned()
+        } else {
+            format!("Hub turn failed: {error}.")
+        };
         let added = db.execute("INSERT INTO messages(session_id,turn_id,source,text,metadata_json,created_at)
             SELECT session_id,id,'host',?2,'{\"kind\":\"hub_error\"}',?3 FROM turns t WHERE id=?1 AND status='running'
             AND NOT EXISTS(SELECT 1 FROM messages WHERE turn_id=t.id AND json_extract(metadata_json,'$.kind')='hub_error')",
@@ -4735,13 +4758,26 @@ fn finish_error(
             let id = db.last_insert_rowid();
             Store::append_change(db,ChangeTopic::Message,&id.to_string(),&json!({"id":id,"turn_id":turn,"source":"host","text":text,"queued":false}))?;
         }
-        Ok(turn)
+        Ok((turn, stop_unknown))
     })?;
-    store.hub_end_without_reply(turn, reason)?;
-    let _ = std::fs::remove_file(tmp.join(format!("turn-{turn}.released")));
+    let effective_reason = if stop_unknown { "host_lost" } else { reason };
+    store.hub_end_without_reply(turn, effective_reason)?;
+    if stop_unknown {
+        // Preserve the stop-unknown isolation record for startup recovery and
+        // workspace retention; `hub_end_without_reply` defaults to `excluded`.
+        store.write(move |db| {
+            db.execute(
+                "UPDATE turns SET writer_check = 'possible' WHERE id = ?1",
+                [turn],
+            )?;
+            Ok(())
+        })?;
+    } else {
+        let _ = std::fs::remove_file(tmp.join(format!("turn-{turn}.released")));
+    }
     let _ = std::fs::remove_file(tmp.join(format!("dsh-patch-turn-{turn}.yml")));
     let _ = std::fs::remove_file(tmp.join(format!("mcp-turn-{turn}.json")));
-    Ok(())
+    Ok(stop_unknown)
 }
 fn record_usage(store: &Store, turn: i64, usage: Value) -> HubResult<()> {
     store.write(move |db| {

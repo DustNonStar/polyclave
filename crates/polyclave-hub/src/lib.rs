@@ -85,3 +85,80 @@ fn format_turn_stalled(limit: std::time::Duration) -> String {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Fixed upper bound for waiting on an unconfirmable Hub turn or one-shot stop
+/// or pipe drain before recording stop-unknown, handing the process identity
+/// to isolation recovery, and returning.
+pub const UNCONFIRMABLE_STOP_WAIT_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopUnknownSource {
+    HubTurn,
+    OneShot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StopUnknownRecord {
+    pub source: StopUnknownSource,
+    pub turn_id: Option<i64>,
+    pub identity: Option<polyclave_os::ProcessIdentity>,
+    pub reason: String,
+}
+
+static ISOLATION_RECOVERY: std::sync::OnceLock<std::sync::Mutex<Vec<StopUnknownRecord>>> =
+    std::sync::OnceLock::new();
+
+fn isolation_recovery_queue() -> &'static std::sync::Mutex<Vec<StopUnknownRecord>> {
+    ISOLATION_RECOVERY.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Hand an unconfirmed Hub turn or one-shot process identity to isolation
+/// recovery so callers never claim the process stopped and recovery can track
+/// and sweep the identity.
+pub fn hand_off_stop_unknown(record: StopUnknownRecord) {
+    if let Some(identity) = &record.identity {
+        eprintln!(
+            "polyclave-hub: {:?} stop unconfirmed (pid={}, started_at={}); handed to isolation recovery: {}",
+            record.source, identity.pid, identity.started_at, record.reason
+        );
+    } else {
+        eprintln!(
+            "polyclave-hub: {:?} stop unconfirmed (no process identity); handed to isolation recovery: {}",
+            record.source, record.reason
+        );
+    }
+    if let Ok(mut queue) = isolation_recovery_queue().lock() {
+        queue.push(record);
+    }
+}
+
+/// Snapshot all stop-unknown records currently handed to isolation recovery.
+pub fn pending_stop_unknown_records() -> Vec<StopUnknownRecord> {
+    isolation_recovery_queue()
+        .lock()
+        .map(|q| q.clone())
+        .unwrap_or_default()
+}
+
+/// Attempt to exclude any process identities handed to isolation recovery.
+/// Records whose process cannot yet be confirmed gone remain queued.
+pub fn sweep_stop_unknown_recovery() -> usize {
+    let mut queue = match isolation_recovery_queue().lock() {
+        Ok(q) => q,
+        Err(_) => return 0,
+    };
+    let mut excluded = 0usize;
+    queue.retain(|record| {
+        let Some(identity) = &record.identity else {
+            return true;
+        };
+        match polyclave_os::exclude_old_supervisor(identity) {
+            Ok(()) => {
+                excluded += 1;
+                false
+            }
+            Err(_) => true,
+        }
+    });
+    excluded
+}
