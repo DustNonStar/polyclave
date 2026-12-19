@@ -11,7 +11,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 | 8.2 Hub chat, agy ACP, 8.3 project delete, 8.4 CLI edition | 2026-12-08 – 12-09 | [hub-chat-agy-acp-cli-2026-12-08_12-09.md](docs/handoff/hub-chat-agy-acp-cli-2026-12-08_12-09.md) |
 | M00: pre-Batch-9 docs and MiniMax onboarding (mmx, mcode ACP/Worker/Hub/perm) | 2026-12-14 – 12-16 | [m00-docs-minimax-2026-12-14_12-16.md](docs/handoff/m00-docs-minimax-2026-12-14_12-16.md) |
 | A-class batch 1–6 integration, agy login fixes, Windows CI and tests, dsh effort | 2026-12-16 – 12-17 | [integration-a-class-2026-12-16_12-17.md](docs/handoff/integration-a-class-2026-12-16_12-17.md) |
-| A-class follow-up groups (astra review), Windows cancellation flake, CI caches, agy token refresh, read-only reviewers, ACP reviewer refusals, review correction prompt, reviewer shell and its follow-ups, rebased settlement, reviewer MCP isolation, mcode reviewer tools, dsh MCP filter for every role, mcode reviewer allowlist, A-class group 3 stop evidence | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
+| A-class follow-up groups (astra review), Windows cancellation flake, CI caches, agy token refresh, read-only reviewers, ACP reviewer refusals, review correction prompt, reviewer shell and its follow-ups, rebased settlement, reviewer MCP isolation, mcode reviewer tools, dsh MCP filter for every role, mcode reviewer allowlist, A-class group 3 stop evidence, stall watch | 2026-12-17 | [a-class-followups-2026-12-17.md](docs/handoff/a-class-followups-2026-12-17.md) |
 
 ### Sections by file
 
@@ -99,6 +99,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 - dsh-all-roles-mcp — every dsh role (Worker, Hub, Manager, one-shot) filters the user's MCP servers (with its verdict and the RunPod incident note)
 - mcode-reviewer-allowlist — narrow the mcode reviewer's session tools (with its verdict, the archive repair note and the live tool-list probes)
 - a-stop-evidence — A-class group 3: unconfirmed stops isolate the Attempt, bounded waits, retention, mirror Git cancellation (with its verdict)
+- stall-watch — the host ends a stuck command inside a Worker turn (S7-C08 revised; with its verdict)
 
 ## Current state (2026-12-18)
 
@@ -110,33 +111,12 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Recent jobs
 
-## stall-watch — host ends a stuck command inside a Worker turn
-
-Commits (result branch polyclave/re60815ca @ 5e615ab, based on main 35e5e96):
-cffdd42 feat(core): end a stuck command inside a Worker turn (Task 1)
-c2c969a feat(daemon): stall limit setting and stuck-command records (Task 2)
-5e615ab fix(core): clean stall-watch privacy and table classification (final fix for review r5e9dd161)
-
-Changes:
-- Moved shared turn-scope baseline/tree sampling to polyclave_os::TurnScopeProbe; Hub OsLivenessProbe delegates (Hub behavior unchanged). Worker runner adds four-condition stall watch (named constants DEFAULT_STALL_LIMIT_MINUTES=10, STALL_CPU_GROWTH_THRESHOLD=50ms, DEFAULT_STALL_POLL_INTERVAL=5s; configurable via TurnRunner stall provider): no CLI stdout/stderr/agent output, no worktree change outside root target/, summed post-baseline CPU growth below threshold, no host-visible network connection or Polyclave reference lock. Target = deepest process of newest post-baseline descendant chain; stop_single_process sends SIGTERM/SIGKILL (Unix) or TerminateProcess on rechecked handle (Windows) to that single process only, never CLI/supervisor/bridge/Run; PID reuse check compares sampled/fresh started_at. Each action records a stuck_command turn event (Run, turn, redacted command line, pid, duration, ended) and one lead Hub host message.
-- Host setting stall_limit_minutes (default 10, 0 = record+lead message only, max 1440) via GET/PUT /api/settings/stall-limit; TurnRunner default provider reads Store setting live. Stuck-command records exposed on RunDto.stuck_commands (HTTP GET /api/runs/{id}, MCP get_run RunReportView) and GET /api/runs/{id}/events; additive proto DTO + generated proto.ts only.
-- Fix 5e615ab: privacy-scan-safe runtime-split home-path fixtures in stall.rs (NOTE: earlier commits cffdd42/c2c969a still carry the literal blob in history; squash/rebase before privacy scan of all commits); classify host_stall_settings in all_project_tables_are_classified_and_deleted kept list (main test named in commit body); PID reuse guard, stop-failure recording, constant dedup, lsof -b, parser unit tests, doc/TS-derive cleanup; Windows condition-4 network check documented Unix-only.
-- Tests: stall_watch real-path spawn_supervised /bin/sh wrapper exec differently named fake CLI child sleep 0% CPU holds output with short limit: ends child only, CLI sees failure writes file finishes turn normally, record names child; negatives CPU busy loop, CLI keeps printing, worktree writes untouched; all 5 passed on host gate at c2c969a (4 TurnRunner-level require host due private_fs sandbox). Unit tests stall::tests, single_stop, parser tests, store stall_settings, HTTP settings/get_run/events tests. Review r5e9dd161 checks: fmt clean, clippy clean, store 86+59, HTTP 3/3, proto 9+1, hub liveness 1/1, single_stop 1/1, core stall 4/4, runner 9/9; privacy scan failed at cffdd42 (fixed in new tree; history requires squash), project_delete classification failed at c2c969a (fixed in 5e615ab).
-- Follow-up recorded: idle background dev server with listening socket could be selected by condition 3 if CLI quiet past limit; optionally exclude listening-socket processes from target selection later. Windows condition-4 network check is Unix-only without new Win32 IP Helper dependency.
-- Checks pending: host gate on 5e615ab (fmt/clippy/workspace tests/privacy scan; squash required for privacy scan across history) and macOS/Windows CI.
-
-### Merge review verdict — stall-watch (merge reviewer, 2026-12-18): MERGED
-
-S7-C08 revised (user, 2026-12-18): the host ends a stuck command inside a Worker turn. Ticket t75aeed12, 4 Runs: Workers r16d0384b (Task 1) and r561f55b1 (Task 2); review r5e9dd161 (dsh deepseek-flash max) REQUEST CHANGES with B1 (literal Unix home and Windows Users paths in the new `redact_command_line` test, rejected by the privacy scan) and B2 (`host_stall_settings` unclassified in `all_project_tables_are_classified_and_deleted`; the merge reviewer's host gate at c2c969a found the same failure: 1264 passed, 1 failed); fix re60815ca fixed both plus the PID-reuse recheck, stop-failure recording, `lsof -b`, parser unit tests and doc nits.
-
-Merged as one squashed commit 2a8a8b1 (tree identical to polyclave/re60815ca @ 5e615ab) plus report ae40a7f. Squash reason: cffdd42 and c2c969a still carry the literal home-path fixture blob and the per-commit privacy scan would reject them; the Run commit messages are kept in the squash body. Changed main test: `all_project_tables_are_classified_and_deleted` (adds `host_stall_settings` to the kept host-level list; named in the body; no assertion weakened).
-
-Host gates: c2c969a — all 5 `stall_watch` acceptance tests passed including the four TurnRunner-level ones the Worker and reviewer sandboxes could not run (stuck child ended without stopping the CLI and recorded; CPU-busy child, printing CLI and file-writing turn untouched); final ae40a7f — fmt and clippy `-D warnings` clean, 1268 passed, 0 failed. CI at ae40a7f: check 50439692714 macOS and Windows passed; privacy-scan 50439692704 passed. The merge reviewer read the target selection and stop code: the window resets on any new process, CPU growth past 50 ms or worktree change; the stop signals only the single rechecked pid, never a process group, and refuses the caller and its ancestors.
-
-Follow-ups (not blocking): an idle background dev server with a listening socket could be chosen if the CLI is also quiet for the whole limit (exclude listening-socket processes from target selection); the macOS `lsof` call has no timeout (only `-b`); Windows condition 4 (network wait) always reports false.
-
 ## windows-stall-timeout — give the Windows stall acceptance test room on slow runners
 
 Commit (result branch polyclave/rffadc2f0 @ e5ed9d5, on main e654da3): `test(core): give the Windows stall acceptance test room on slow runners` (Run rffadc2f0, agy / gemini-4-neon-medium / medium; Ticket td03dfe65, no review Run — the merge reviewer reviews this one-file test change).
 
 Why: main 6300b51 check run 50441925018 failed on Windows only — `windows_acceptance::stuck_child_is_ended_without_stopping_cli_and_recorded_windows` hit its 25 s outer guard after 26.41 s; the same test had passed on the branch in 22.14 s. Change: outer `recv_timeout` 25 s → named `OUTER_TIMEOUT` 120 s; the 60 s child sleep, 2 s stall limit, assertions and the Unix tests are unchanged (a regression still fails with "turn failed" after the child's 60 s). Adds `eprintln!` timing lines (shown in CI only when the test fails). Changed main test named in the commit body (AGENTS.md rule 4); no assertion weakened.
+
+### Merge review verdict — windows-stall-timeout (merge reviewer, 2026-12-19): MERGED
+
+Ticket td03dfe65: Worker rffadc2f0 (agy / gemini-4-neon-medium; dispatched before the Helium switch), no review Run — the merge reviewer reviewed the one-file test change. Merged as fba1433 + report ed2638a (rebased onto 7ed2245; code tree unchanged from the CI-tested 833c47e). Fixes main 6300b51's red Windows run 50441925018. CI at 833c47e: check 50445287771 macOS and Windows passed (the Windows test ran in 18.98 s, inside the old 25 s guard this time, so the earlier failure was runner speed); privacy-scan 50445287708 passed. Host: fmt, clippy for polyclave-core and all 5 `stall_watch` tests passed. The new `eprintln!` timing lines print only when the test fails, so green logs carry no timing; if a later failure shows stall detection itself taking far longer than its limit on Windows, record that as a product follow-up.
