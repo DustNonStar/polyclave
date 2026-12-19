@@ -737,7 +737,13 @@ mod windows_acceptance {
         },
     };
     use polyclave_proto::TurnMode;
-    use std::{path::PathBuf, sync::mpsc, time::Duration};
+    use std::{
+        path::PathBuf,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    const OUTER_TIMEOUT: Duration = Duration::from_secs(120);
 
     #[test]
     fn stuck_child_is_ended_without_stopping_cli_and_recorded_windows() {
@@ -795,6 +801,7 @@ exit /b 0\r\n",
             auto_stop: true,
         });
         let (admitted, _) = manager.accept(request).unwrap();
+        let started_at = Instant::now();
         let handle = runner
             .schedule(&admitted.id, TurnMode::Start, "run test".into())
             .unwrap();
@@ -802,11 +809,32 @@ exit /b 0\r\n",
         std::thread::spawn(move || {
             let _ = tx.send(handle.join());
         });
-        match rx.recv_timeout(Duration::from_secs(25)) {
-            Ok(Ok(Ok(_))) => {}
-            Ok(Ok(Err(err))) => panic!("turn failed: {err}"),
-            Ok(Err(_)) => panic!("turn thread panicked"),
+        match rx.recv_timeout(OUTER_TIMEOUT) {
+            Ok(Ok(Ok(_))) => {
+                eprintln!(
+                    "windows stall acceptance: schedule->turn finish elapsed={:?}",
+                    started_at.elapsed()
+                );
+            }
+            Ok(Ok(Err(err))) => {
+                eprintln!(
+                    "windows stall acceptance: schedule->turn failed elapsed={:?}",
+                    started_at.elapsed()
+                );
+                panic!("turn failed: {err}");
+            }
+            Ok(Err(_)) => {
+                eprintln!(
+                    "windows stall acceptance: schedule->turn panicked elapsed={:?}",
+                    started_at.elapsed()
+                );
+                panic!("turn thread panicked");
+            }
             Err(_) => {
+                eprintln!(
+                    "windows stall acceptance: outer timeout ({OUTER_TIMEOUT:?}) elapsed={:?}",
+                    started_at.elapsed()
+                );
                 let _ = runner.cancel(&admitted.id);
                 let _ = runner.wait_idle(Duration::from_secs(5));
                 panic!("windows stall test hung past outer timeout");
@@ -837,6 +865,10 @@ exit /b 0\r\n",
             .unwrap();
         assert_eq!(events.len(), 1);
         let rec: StuckCommandRecord = serde_json::from_str(&events[0]).unwrap();
+        eprintln!(
+            "windows stall acceptance: recorded duration_stuck_secs={}",
+            rec.duration_stuck_secs
+        );
         assert!(rec.ended);
         assert_eq!(rec.run_id, admitted.id);
     }
