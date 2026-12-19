@@ -83,4 +83,4 @@ Branch `lead/m00-docs` from the latest `main`. Two Tasks, one Worker Run each, o
 
 Lead: Hub session `s51f53f46` on `agy-cli` / `gemini-4-neon-medium` (user, 2026-12-08).
 
-Dispatch (user, 2026-12-18): Workers `agy` / `gemini-4-neon-medium` / `medium`; reviews `dsh` / `deepseek-official/deepseek-flash` / `max`, `review_only`. If a vendor hits its quota, stop and ask the user.
+Dispatch (user, 2026-12-18, later): Workers `claude` / `claude-opus-5-5` / `medium`; reviews `agy` / `gemini-4-neon-medium`, `review_only`. A review never uses the same vendor and model as the job's authors; then use `dsh` / `deepseek-official/deepseek-flash` / `max`. If a vendor hits its quota, stop and ask the user.
