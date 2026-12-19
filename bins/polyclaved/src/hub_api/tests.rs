@@ -1450,9 +1450,10 @@ async fn cli_model_discovery_routes_use_fixtures_and_user_patch() {
 #[cfg(unix)]
 mod dsh_discovery_isolation {
     use super::*;
-    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
     const VALID_USER_PATCH: &str = "\
 - id: agent-default-model
@@ -1503,9 +1504,78 @@ awk '
 printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '    model: first' '- id: providers' '    providers:' '      alpha:' '        models:' '          - id: first' '      beta:' '        models:' '          - id: second'
 "#;
 
+    const FAKE_DSH_BARRIER_PY: &str = r#"import errno, json, os, select, sys
+arrived_path, records_dir = os.environ["DSH_ARRIVED"], os.environ["DSH_RECORDS"]
+pid = str(os.getpid())
+rel_path = os.path.join(records_dir, f"{pid}.rel")
+os.mkfifo(rel_path)
+rel_fd = os.open(rel_path, os.O_RDWR | os.O_NONBLOCK)
+try:
+    tmp_path = os.path.join(records_dir, f"{pid}.tmp")
+    final_path = os.path.join(records_dir, f"{pid}.json")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump([pid, sys.argv[1], sys.argv[2]], f)
+    os.replace(tmp_path, final_path)
+    arr_fd = os.open(arrived_path, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(arr_fd, f"{pid}\n".encode())
+    finally:
+        os.close(arr_fd)
+    ready, _, _ = select.select([rel_fd], [], [], 10.0)
+    if not ready:
+        sys.exit(8)
+    data = os.read(rel_fd, 64)
+    sys.exit(0 if data == b"go\n" else 8)
+except OSError as e:
+    sys.exit(9 if e.errno == errno.ENXIO else 10)
+finally:
+    os.close(rel_fd)
+"#;
+
+    const BARRIER_HELPER_PY: &str = r#"import os, select, sys
+arrived_path, records_dir = sys.argv[1], sys.argv[2]
+arr_fd = os.open(arrived_path, os.O_RDWR | os.O_NONBLOCK)
+stdin_fd = sys.stdin.fileno()
+print("ready", flush=True)
+buf = b""
+try:
+    while True:
+        r, _, _ = select.select([arr_fd, stdin_fd], [], [], 30.0)
+        if not r:
+            break
+        if stdin_fd in r:
+            if not os.read(stdin_fd, 64):
+                break
+        if arr_fd in r:
+            while True:
+                try:
+                    chunk = os.read(arr_fd, 4096)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    pid = line.decode("utf-8", "replace").strip()
+                    if not pid:
+                        continue
+                    with open(os.path.join(records_dir, f"{pid}.json"), "r", encoding="utf-8") as f:
+                        print(f.read().strip(), flush=True)
+finally:
+    os.close(arr_fd)
+"#;
+
     fn write_exec(path: &std::path::Path, script: &str) {
         std::fs::write(path, script).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn write_fake_agy(bin: &std::path::Path) {
+        write_exec(
+            &bin.join("agy"),
+            "#!/bin/sh\nprintf 'agy-model\\tAgy model\\n'\n",
+        );
     }
 
     fn mkfifo(path: &std::path::Path) {
@@ -1514,6 +1584,132 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
             .status()
             .unwrap();
         assert!(status.success(), "mkfifo failed for {}", path.display());
+    }
+
+    struct Arrival {
+        pid: String,
+        snapshot: PathBuf,
+        overlay: PathBuf,
+    }
+
+    struct Barrier {
+        child: tokio::process::Child,
+        stdout: tokio::io::BufReader<tokio::process::ChildStdout>,
+        stdin: Option<tokio::process::ChildStdin>,
+        records: PathBuf,
+    }
+
+    impl Barrier {
+        async fn start(arrived_fifo: &std::path::Path, records: &std::path::Path) -> Self {
+            use std::process::Stdio;
+            use tokio::io::AsyncBufReadExt;
+            let mut cmd = tokio::process::Command::new("python3");
+            cmd.args(["-c", BARRIER_HELPER_PY])
+                .arg(arrived_fifo)
+                .arg(records)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().expect("failed to spawn barrier helper");
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take().unwrap();
+            let mut stdout = tokio::io::BufReader::new(stdout);
+            let mut ready = String::new();
+            let n = tokio::time::timeout(BARRIER_TIMEOUT, stdout.read_line(&mut ready))
+                .await
+                .expect("timed out waiting for barrier helper readiness")
+                .expect("failed reading barrier helper readiness");
+            assert!(n > 0, "barrier helper exited before becoming ready");
+            assert_eq!(
+                ready.trim(),
+                "ready",
+                "unexpected barrier greeting: {ready:?}"
+            );
+            Self {
+                child,
+                stdout,
+                stdin,
+                records: records.to_path_buf(),
+            }
+        }
+
+        async fn accept_arrival(&mut self, timeout: Duration) -> Result<Arrival, String> {
+            use tokio::io::AsyncBufReadExt;
+            let mut line = String::new();
+            let n = tokio::time::timeout(timeout, self.stdout.read_line(&mut line))
+                .await
+                .map_err(|_| format!("timed out after {timeout:?} waiting for fake dsh arrival"))?
+                .map_err(|e| format!("barrier stdout read failed: {e}"))?;
+            if n == 0 {
+                return Err("barrier helper exited before sending arrival".to_owned());
+            }
+            let (pid, snapshot, overlay): (String, PathBuf, PathBuf) =
+                serde_json::from_str(line.trim())
+                    .map_err(|e| format!("invalid arrival JSON ({line:?}): {e}"))?;
+            Ok(Arrival {
+                pid,
+                snapshot,
+                overlay,
+            })
+        }
+
+        async fn release_arrival(&self, pid: &str, timeout: Duration) -> Result<(), String> {
+            let rel = self.records.join(format!("{pid}.rel"));
+            let mut cmd = tokio::process::Command::new("python3");
+            cmd.args([
+                "-c",
+                "import os, sys\nfd = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)\ntry:\n    os.write(fd, b'go\\n')\nfinally:\n    os.close(fd)\n",
+            ])
+            .arg(&rel)
+            .kill_on_drop(true);
+            let output = tokio::time::timeout(timeout, cmd.output())
+                .await
+                .map_err(|_| format!("timed out after {timeout:?} releasing fake dsh {pid}"))?
+                .map_err(|e| format!("failed to spawn release helper for {pid}: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "release helper failed for {pid}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+
+        async fn close(mut self) {
+            drop(self.stdin.take());
+            if tokio::time::timeout(Duration::from_secs(2), self.child.wait())
+                .await
+                .is_err()
+            {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+            }
+        }
+    }
+
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+    impl<T> AbortOnDrop<T> {
+        fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+            Self(Some(handle))
+        }
+
+        async fn join(mut self) -> T {
+            self.0.take().unwrap().await.unwrap()
+        }
+
+        fn take(&mut self) -> tokio::task::JoinHandle<T> {
+            self.0.take().unwrap()
+        }
+    }
+
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
     }
 
     fn dsh_patch_path(dsh_home: &std::path::Path) -> PathBuf {
@@ -1597,40 +1793,6 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
         (raw, models)
     }
 
-    async fn read_fifo_lines(fifo: PathBuf, count: usize) -> Vec<String> {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || {
-                let mut lines = Vec::new();
-                while lines.len() < count {
-                    let file = std::fs::File::open(&fifo).unwrap();
-                    let reader = BufReader::new(file);
-                    for line in reader.lines() {
-                        let line = line.unwrap();
-                        if !line.is_empty() {
-                            lines.push(line);
-                            if lines.len() == count {
-                                break;
-                            }
-                        }
-                    }
-                }
-                lines
-            }),
-        )
-        .await
-        .expect("timed out waiting for fake dsh arrival FIFO")
-        .unwrap()
-    }
-
-    fn read_record_pair(path: &std::path::Path) -> (PathBuf, PathBuf) {
-        let content = std::fs::read_to_string(path).unwrap();
-        let mut lines = content.lines();
-        let snapshot = PathBuf::from(lines.next().unwrap());
-        let overlay = PathBuf::from(lines.next().unwrap());
-        (snapshot, overlay)
-    }
-
     fn assert_overlay_filters_unapproved_mcp(overlay: &std::path::Path) {
         let text = std::fs::read_to_string(overlay).unwrap();
         assert!(text.contains("- id: synthetic-unapproved-mcp\n  disabled: true\n"));
@@ -1649,6 +1811,7 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
             let dsh_home = dir.path().join("dsh-home");
             let marker = dir.path().join("child-ran");
             std::fs::create_dir_all(&bin).unwrap();
+            write_fake_agy(&bin);
             let patch = dsh_patch_path(&dsh_home);
             std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
             std::fs::write(&patch, INVALID_USER_PATCH).unwrap();
@@ -1730,6 +1893,7 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
             let dsh_home = dir.path().join("empty-dsh-home");
             let marker = dir.path().join("child-ran");
             std::fs::create_dir_all(&bin).unwrap();
+            write_fake_agy(&bin);
             std::fs::create_dir_all(&dsh_home).unwrap();
             assert!(!dsh_patch_path(&dsh_home).exists());
             write_exec(
@@ -1787,6 +1951,7 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
             let dsh_home = dir.path().join("dsh-home");
             let marker = dir.path().join("child-ran");
             std::fs::create_dir_all(&bin).unwrap();
+            write_fake_agy(&bin);
             let patch = dsh_patch_path(&dsh_home);
             std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
             std::fs::write(&patch, VALID_USER_PATCH).unwrap();
@@ -1863,13 +2028,14 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::create_dir_all(&records).unwrap();
             mkfifo(&arrived);
+            write_fake_agy(&bin);
             let patch = dsh_patch_path(&dsh_home);
             std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
             std::fs::write(&patch, VALID_USER_PATCH).unwrap();
             write_exec(
                 &bin.join("dsh"),
                 &format!(
-                    "#!/bin/sh\n{FAKE_DSH_FILTER_CHECK}\nprintf '%s\\n%s\\n' \"$4\" \"$6\" > \"$DSH_RECORDS/$$\"\nrel=\"$DSH_RECORDS/$$.release\"\nmkfifo \"$rel\" || exit 7\nprintf '%s\\n' \"$$\" > \"$DSH_ARRIVED\"\ncat \"$rel\" > /dev/null\n{FAKE_DSH_VALID_OUTPUT}\n"
+                    "#!/bin/sh\n{FAKE_DSH_FILTER_CHECK}\npython3 -c '{FAKE_DSH_BARRIER_PY}' \"$4\" \"$6\" || exit 7\n{FAKE_DSH_VALID_OUTPUT}\n"
                 ),
             );
             let output = spawn_child(
@@ -1893,52 +2059,51 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
         let records = PathBuf::from(std::env::var_os("DSH_RECORDS").unwrap());
         let arrived = PathBuf::from(std::env::var_os("DSH_ARRIVED").unwrap());
         let patch = dsh_patch_path(&dsh_home);
+        let mut barrier = Barrier::start(&arrived, &records).await;
         let (_dir, hub, _rx) = test_hub().await;
         hub.store.builtin_profiles().unwrap();
         let app = daemon_router(&hub);
 
         let app1 = app.clone();
         let app2 = app.clone();
-        let t1 = tokio::spawn(async move { get_dsh_models(&app1).await });
-        let t2 = tokio::spawn(async move { get_dsh_models(&app2).await });
+        let t1 = AbortOnDrop::new(tokio::spawn(async move { get_dsh_models(&app1).await }));
+        let t2 = AbortOnDrop::new(tokio::spawn(async move { get_dsh_models(&app2).await }));
 
-        let pids = read_fifo_lines(arrived, 2).await;
-        let (snap1, ov1) = read_record_pair(&records.join(&pids[0]));
-        let (snap2, ov2) = read_record_pair(&records.join(&pids[1]));
-        let dir1 = snap1.parent().unwrap().to_path_buf();
-        let dir2 = snap2.parent().unwrap().to_path_buf();
+        let arr1 = barrier
+            .accept_arrival(BARRIER_TIMEOUT)
+            .await
+            .expect("first fake dsh arrival");
+        let arr2 = barrier
+            .accept_arrival(BARRIER_TIMEOUT)
+            .await
+            .expect("second fake dsh arrival");
+        let dir1 = arr1.snapshot.parent().unwrap().to_path_buf();
+        let dir2 = arr2.snapshot.parent().unwrap().to_path_buf();
         let active_dirs = dsh_discovery_scratch_dirs(&hub.state);
-        let both_files_exist = snap1.is_file() && ov1.is_file() && snap2.is_file() && ov2.is_file();
+        let both_files_exist = arr1.snapshot.is_file()
+            && arr1.overlay.is_file()
+            && arr2.snapshot.is_file()
+            && arr2.overlay.is_file();
         let snap1_matches =
-            std::fs::read_to_string(&snap1).ok().as_deref() == Some(VALID_USER_PATCH);
+            std::fs::read_to_string(&arr1.snapshot).ok().as_deref() == Some(VALID_USER_PATCH);
         let snap2_matches =
-            std::fs::read_to_string(&snap2).ok().as_deref() == Some(VALID_USER_PATCH);
-        let ov1_text = std::fs::read_to_string(&ov1).unwrap_or_default();
-        let ov2_text = std::fs::read_to_string(&ov2).unwrap_or_default();
+            std::fs::read_to_string(&arr2.snapshot).ok().as_deref() == Some(VALID_USER_PATCH);
+        let ov1_text = std::fs::read_to_string(&arr1.overlay).unwrap_or_default();
+        let ov2_text = std::fs::read_to_string(&arr2.overlay).unwrap_or_default();
 
         // Release both children before asserting so neither is left waiting on panic.
-        let release_paths = vec![
-            records.join(format!("{}.release", pids[0])),
-            records.join(format!("{}.release", pids[1])),
-        ];
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || {
-                for rel in release_paths {
-                    let _ = std::fs::File::create(rel);
-                }
-            }),
-        )
-        .await
-        .expect("timed out releasing concurrent fake dsh children")
-        .unwrap();
+        let r1 = barrier.release_arrival(&arr1.pid, BARRIER_TIMEOUT).await;
+        let r2 = barrier.release_arrival(&arr2.pid, BARRIER_TIMEOUT).await;
 
-        let (_, models1) = t1.await.unwrap();
-        let (_, models2) = t2.await.unwrap();
+        let (_, models1) = t1.join().await;
+        let (_, models2) = t2.join().await;
+        barrier.close().await;
+        r1.expect("release first fake dsh");
+        r2.expect("release second fake dsh");
 
-        assert_ne!(pids[0], pids[1]);
-        assert_ne!(snap1, snap2);
-        assert_ne!(ov1, ov2);
+        assert_ne!(arr1.pid, arr2.pid);
+        assert_ne!(arr1.snapshot, arr2.snapshot);
+        assert_ne!(arr1.overlay, arr2.overlay);
         assert_ne!(dir1, dir2);
         assert_eq!(active_dirs.len(), 2, "{active_dirs:?}");
         assert!(dir1.starts_with(&hub.state) && dir2.starts_with(&hub.state));
@@ -1977,18 +2142,17 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
             let dsh_home = dir.path().join("dsh-home");
             let records = dir.path().join("records");
             let arrived = dir.path().join("arrived");
-            let release = dir.path().join("release");
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::create_dir_all(&records).unwrap();
             mkfifo(&arrived);
-            mkfifo(&release);
+            write_fake_agy(&bin);
             let patch = dsh_patch_path(&dsh_home);
             std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
             std::fs::write(&patch, VALID_USER_PATCH).unwrap();
             write_exec(
                 &bin.join("dsh"),
                 &format!(
-                    "#!/bin/sh\n{FAKE_DSH_FILTER_CHECK}\nprintf '%s\\n%s\\n' \"$4\" \"$6\" > \"$DSH_RECORDS/$$\"\nprintf '%s\\n' \"$$\" > \"$DSH_ARRIVED\"\nexec cat \"$DSH_RELEASE\" > /dev/null\n"
+                    "#!/bin/sh\n{FAKE_DSH_FILTER_CHECK}\nexec python3 -c '{FAKE_DSH_BARRIER_PY}' \"$4\" \"$6\"\n"
                 ),
             );
             let output = spawn_child(
@@ -1998,7 +2162,6 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
                 &[
                     ("DSH_RECORDS", records.as_os_str()),
                     ("DSH_ARRIVED", arrived.as_os_str()),
-                    ("DSH_RELEASE", release.as_os_str()),
                 ],
             );
             assert!(
@@ -2013,24 +2176,127 @@ printf '%s\n' '- id: agent-default-model' '  config:' '    provider: alpha' '   
         let records = PathBuf::from(std::env::var_os("DSH_RECORDS").unwrap());
         let arrived = PathBuf::from(std::env::var_os("DSH_ARRIVED").unwrap());
         let patch = dsh_patch_path(&dsh_home);
+        let mut barrier = Barrier::start(&arrived, &records).await;
         let (_dir, hub, _rx) = test_hub().await;
         hub.store.builtin_profiles().unwrap();
         let app = daemon_router(&hub);
 
-        let task = tokio::spawn(async move { get_dsh_models(&app).await });
-        let pids = read_fifo_lines(arrived, 1).await;
-        let (snap, ov) = read_record_pair(&records.join(&pids[0]));
-        assert!(snap.is_file());
-        assert!(ov.is_file());
-        assert_overlay_filters_unapproved_mcp(&ov);
+        let mut task = AbortOnDrop::new(tokio::spawn(async move { get_dsh_models(&app).await }));
+        let arrival = barrier
+            .accept_arrival(BARRIER_TIMEOUT)
+            .await
+            .expect("fake dsh arrival");
+        assert!(arrival.snapshot.is_file());
+        assert!(arrival.overlay.is_file());
+        assert_overlay_filters_unapproved_mcp(&arrival.overlay);
         assert_eq!(dsh_discovery_scratch_dirs(&hub.state).len(), 1);
 
-        task.abort();
-        let result = task.await;
+        let handle = task.take();
+        handle.abort();
+        let result = handle.await;
         assert!(result.unwrap_err().is_cancelled());
+        barrier.close().await;
 
         assert_no_dsh_scratch(&hub.state);
         assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn missing_arrival_times_out_promptly_and_cleans_up() {
+        let test_name =
+            "hub_api::tests::dsh_discovery_isolation::missing_arrival_times_out_promptly_and_cleans_up";
+        if std::env::var_os("POLYCLAVE_DISCOVERY_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            let dsh_home = dir.path().join("dsh-home");
+            let records = dir.path().join("records");
+            let arrived = dir.path().join("arrived");
+            let marker = dir.path().join("child-ran");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&records).unwrap();
+            mkfifo(&arrived);
+            write_fake_agy(&bin);
+            let patch = dsh_patch_path(&dsh_home);
+            std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+            std::fs::write(&patch, VALID_USER_PATCH).unwrap();
+            write_exec(
+                &bin.join("dsh"),
+                &format!(
+                    "#!/bin/sh\n: > \"$DSH_MARKER\"\nprintf '%s\\n' '{SYNTHETIC_SECRET}' >&2\nexit 19\n"
+                ),
+            );
+            let output = spawn_child(
+                test_name,
+                &bin,
+                &dsh_home,
+                &[
+                    ("DSH_MARKER", marker.as_os_str()),
+                    ("DSH_RECORDS", records.as_os_str()),
+                    ("DSH_ARRIVED", arrived.as_os_str()),
+                ],
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            assert!(!stdout.contains(SYNTHETIC_SECRET));
+            assert!(!stderr.contains(SYNTHETIC_SECRET));
+            assert!(marker.exists());
+            assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+            return;
+        }
+        let dsh_home = PathBuf::from(std::env::var_os("DSH_HOME").unwrap());
+        let records = PathBuf::from(std::env::var_os("DSH_RECORDS").unwrap());
+        let arrived = PathBuf::from(std::env::var_os("DSH_ARRIVED").unwrap());
+        let marker = PathBuf::from(std::env::var_os("DSH_MARKER").unwrap());
+        let patch = dsh_patch_path(&dsh_home);
+        let mut barrier = Barrier::start(&arrived, &records).await;
+        let (_dir, hub, _rx) = test_hub().await;
+        hub.store.builtin_profiles().unwrap();
+        let app = daemon_router(&hub);
+
+        let (raw, models) = get_dsh_models(&app).await;
+        assert!(
+            marker.exists(),
+            "expected fake dsh to exit before connecting"
+        );
+        assert_eq!(models, vec!["default"]);
+        assert!(!raw.contains(SYNTHETIC_SECRET));
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), VALID_USER_PATCH);
+        assert_no_dsh_scratch(&hub.state);
+
+        let wait_start = Instant::now();
+        let missing = barrier.accept_arrival(Duration::from_millis(250)).await;
+        assert!(missing.is_err(), "expected missing arrival timeout");
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "missing arrival wait took too long: {:?}",
+            wait_start.elapsed()
+        );
+
+        let partial = tokio::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, sys\nfd = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)\ntry:\n    os.write(fd, b'partial')\nfinally:\n    os.close(fd)\n",
+            ])
+            .arg(&arrived)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(partial.status.success());
+
+        let silent_start = Instant::now();
+        let silent = barrier.accept_arrival(Duration::from_millis(150)).await;
+        assert!(silent.is_err(), "expected partial arrival timeout");
+        assert!(
+            silent_start.elapsed() < Duration::from_secs(2),
+            "partial arrival wait took too long: {:?}",
+            silent_start.elapsed()
+        );
+
+        barrier.close().await;
+        assert_no_dsh_scratch(&hub.state);
         hub.close().await;
     }
 }
