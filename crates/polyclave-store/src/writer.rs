@@ -173,6 +173,7 @@ impl Store {
         crate::test_results::upgrade(&migration)?;
         crate::stage3::upgrade_device_access(&migration)?;
         migration.execute_batch("CREATE TABLE IF NOT EXISTS host_codex_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), service_tier TEXT); INSERT OR IGNORE INTO host_codex_settings(singleton, service_tier) VALUES(1, NULL);")?;
+        migration.execute_batch("CREATE TABLE IF NOT EXISTS host_stall_settings (singleton INTEGER PRIMARY KEY CHECK(singleton=1), limit_minutes INTEGER NOT NULL DEFAULT 10 CHECK(limit_minutes BETWEEN 0 AND 1440)); INSERT OR IGNORE INTO host_stall_settings(singleton, limit_minutes) VALUES(1, 10);")?;
         if version <= 10 {
             merge_project_hubs(&migration)?;
             migration.pragma_update(None, "user_version", 11)?;

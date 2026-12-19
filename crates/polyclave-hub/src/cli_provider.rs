@@ -1129,73 +1129,26 @@ pub trait LivenessProbe {
     fn capture_baseline(&self) {}
 }
 
-/// Process-tree probe backed by `polyclave_os::scope_children` and `tree_cpu_time`.
-///
-/// A turn's own processes — the supervisor's child, whatever a launcher renamed it to,
-/// and the MCP servers opened before the first answer — live for the whole turn, so
-/// counting every scope member would report work forever and no turn could stall.
-/// The probe therefore records those processes as a baseline when the CLI prints its
-/// first line (by pid, never by name, because a real CLI may run under an Electron or
-/// wrapper name) and reports only what appeared afterwards: a compile, a test, a shell
-/// command, a dev server.
-struct OsLivenessProbe {
-    marker: Option<String>,
-    root_pid: Option<u32>,
-    baseline: std::cell::RefCell<Option<std::collections::HashSet<u32>>>,
-}
+/// Process-tree probe backed by the shared [`polyclave_os::TurnScopeProbe`].
+struct OsLivenessProbe(polyclave_os::TurnScopeProbe);
 
 impl OsLivenessProbe {
-    fn sample(&self) -> Vec<polyclave_os::ProcessSample> {
-        let (Some(marker), Some(root)) = (self.marker.as_deref(), self.root_pid) else {
-            return Vec::new();
-        };
-        if marker.is_empty() {
-            return Vec::new();
-        }
-        let baseline = self.baseline.borrow();
-        polyclave_os::scope_children(marker, Some(root))
-            .into_iter()
-            .filter(|sample| {
-                !baseline
-                    .as_ref()
-                    .is_some_and(|set| set.contains(&sample.pid))
-            })
-            .collect()
+    fn new(marker: Option<String>, root_pid: Option<u32>) -> Self {
+        Self(polyclave_os::TurnScopeProbe::new(marker, root_pid))
     }
 }
 
 impl LivenessProbe for OsLivenessProbe {
     fn children(&self) -> usize {
-        self.sample().len()
+        self.0.children()
     }
 
     fn cpu(&self) -> Duration {
-        polyclave_os::tree_cpu_time(&self.sample())
+        self.0.cpu()
     }
 
     fn capture_baseline(&self) {
-        let (Some(marker), Some(root)) = (self.marker.as_deref(), self.root_pid) else {
-            return;
-        };
-        if marker.is_empty() || self.baseline.borrow().is_some() {
-            return;
-        }
-        // Two sources on purpose: the whole subtree by parent pid (a helper that was just
-        // forked may be mid-exec, so its marker cannot be read yet, and a marker-only
-        // baseline would miss it and later call it new work) plus every marker-carrying
-        // process that has escaped the tree. `scope_subtree` needs the root; when it is
-        // absent only the marker set is available.
-        let mut pids: std::collections::HashSet<u32> =
-            polyclave_os::scope_children(marker, Some(root))
-                .into_iter()
-                .map(|sample| sample.pid)
-                .collect();
-        pids.extend(
-            polyclave_os::scope_subtree(root)
-                .into_iter()
-                .map(|sample| sample.pid),
-        );
-        *self.baseline.borrow_mut() = Some(pids);
+        self.0.capture_baseline();
     }
 }
 
@@ -1218,11 +1171,7 @@ where
     Liveness::new(
         budgets,
         now,
-        OsLivenessProbe {
-            marker: input.scope,
-            root_pid: input.root_pid,
-            baseline: std::cell::RefCell::new(None),
-        },
+        OsLivenessProbe::new(input.scope, input.root_pid),
         move || store.last_hub_mcp_activity(turn_id),
     )
 }
@@ -4264,11 +4213,7 @@ for i in range(12):
                 .spawn()
                 .unwrap();
             let root_pid = root.id();
-            let probe = OsLivenessProbe {
-                marker: Some(marker),
-                root_pid: Some(root_pid),
-                baseline: std::cell::RefCell::new(None),
-            };
+            let probe = OsLivenessProbe::new(Some(marker), Some(root_pid));
             let base = Instant::now();
             let clock = std::cell::Cell::new(base);
             let mut liveness =

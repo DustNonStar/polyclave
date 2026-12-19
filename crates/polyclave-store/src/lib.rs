@@ -38,6 +38,12 @@ pub use test_results::{record_test_result, test_results_for_sha, NewTestResult, 
 pub use writer::{Changes, Store};
 
 pub const MAX_TICKET_RUNS: u32 = 20;
+/// Default Worker turn stall limit in minutes (Decision S7-C08 revision).
+pub const DEFAULT_STALL_LIMIT_MINUTES: u64 = 10;
+/// Upper bound for the host stall limit setting (24 hours).
+pub const MAX_STALL_LIMIT_MINUTES: u64 = 1440;
+/// `events.event_kind` value for host stuck-command records.
+pub const STUCK_COMMAND_EVENT_KIND: &str = "stuck_command";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -128,6 +134,102 @@ impl Store {
             Ok(())
         })
     }
+
+    pub fn stall_limit_minutes(&self) -> Result<u64> {
+        self.read(|db| {
+            let minutes: i64 = db.query_row(
+                "SELECT limit_minutes FROM host_stall_settings WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?;
+            u64::try_from(minutes).map_err(|_| Error::Invalid("invalid stall limit in storage"))
+        })
+    }
+
+    pub fn set_stall_limit_minutes(&self, minutes: u64) -> Result<u64> {
+        if minutes > MAX_STALL_LIMIT_MINUTES {
+            return Err(Error::InvalidDetail(format!(
+                "stall_limit_minutes must be an integer between 0 and {MAX_STALL_LIMIT_MINUTES}"
+            )));
+        }
+        let stored = i64::try_from(minutes).map_err(|_| Error::Invalid("invalid stall limit"))?;
+        self.write(move |db| {
+            db.execute(
+                "UPDATE host_stall_settings SET limit_minutes=?1 WHERE singleton=1",
+                [stored],
+            )?;
+            Ok(minutes)
+        })
+    }
+
+    pub fn stuck_commands_for_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<polyclave_proto::StuckCommandRecordDto>> {
+        let run_id = run_id.to_owned();
+        self.read(move |db| stuck_commands_for_run(db, &run_id))
+    }
+
+    pub fn run_events(&self, run_id: &str) -> Result<Vec<polyclave_proto::RunEventDto>> {
+        let run_id = run_id.to_owned();
+        self.read(move |db| {
+            let exists: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1)",
+                [&run_id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(Error::NotFound);
+            }
+            let mut stmt = db.prepare(
+                "SELECT e.id, e.turn_id, e.event_kind, e.payload_json, e.created_at
+                 FROM events e
+                 JOIN turns t ON t.id = e.turn_id
+                 WHERE t.run_id = ?1
+                 ORDER BY e.id ASC",
+            )?;
+            let rows = stmt
+                .query_map([&run_id], |row| {
+                    let raw: String = row.get(3)?;
+                    let payload_json = serde_json::from_str::<serde_json::Value>(&raw)
+                        .unwrap_or(serde_json::Value::String(raw));
+                    Ok(polyclave_proto::RunEventDto {
+                        id: row.get(0)?,
+                        turn_id: row.get(1)?,
+                        event_kind: row.get(2)?,
+                        payload_json,
+                        created_at: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+}
+
+pub fn stuck_commands_for_run(
+    db: &Connection,
+    run_id: &str,
+) -> Result<Vec<polyclave_proto::StuckCommandRecordDto>> {
+    let mut stmt = db.prepare(
+        "SELECT e.payload_json, e.created_at
+         FROM events e
+         JOIN turns t ON t.id = e.turn_id
+         WHERE t.run_id = ?1 AND e.event_kind = ?2
+         ORDER BY e.id ASC",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![run_id, STUCK_COMMAND_EVENT_KIND], |row| {
+            let payload: String = row.get(0)?;
+            let created_at: String = row.get(1)?;
+            let mut record: polyclave_proto::StuckCommandRecordDto = parse_json(payload, 0)?;
+            if record.created_at.is_empty() {
+                record.created_at = created_at;
+            }
+            Ok(record)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 pub fn now(db: &Connection) -> Result<String> {

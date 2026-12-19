@@ -332,6 +332,29 @@ pub struct TicketDto {
     pub updated_at: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, TS)]
+pub struct StuckCommandRecordDto {
+    pub run_id: String,
+    #[ts(type = "number")]
+    pub turn_id: i64,
+    pub command_line: String,
+    pub pid: u32,
+    #[ts(type = "number")]
+    pub duration_stuck_secs: u64,
+    pub ended: bool,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RunEventDto {
+    pub id: i64,
+    pub turn_id: i64,
+    pub event_kind: String,
+    pub payload_json: Value,
+    pub created_at: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, TS)]
 pub struct RunDto {
     pub id: String,
@@ -356,6 +379,9 @@ pub struct RunDto {
     pub observed_sha: Option<String>,
     pub result_source: Option<ResultSource>,
     pub resolution: Option<String>,
+    #[serde(default)]
+    #[ts(inline)]
+    pub stuck_commands: Vec<StuckCommandRecordDto>,
     pub created_at: String,
     pub updated_at: String,
 }

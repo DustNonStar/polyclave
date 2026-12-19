@@ -29,8 +29,9 @@ pub use path::{
     augmented_path_env, canonical_real_path, prepare_isolated_link, resolve_cli_binary,
 };
 pub use platform::{
-    boot_epoch, create_private_dir, desktop_idle_secs, is_owned_by_current_user, process_identity,
-    scope_children, scope_subtree, write_private_file,
+    boot_epoch, create_private_dir, desktop_idle_secs, has_active_network_connection,
+    is_owned_by_current_user, process_identity, process_start_key, scope_children, scope_subtree,
+    stop_single_process, write_private_file,
 };
 
 /// Sample of a live process belonging to a turn scope.
@@ -50,6 +51,105 @@ pub fn tree_cpu_time(samples: &[ProcessSample]) -> Duration {
     samples.iter().fold(Duration::ZERO, |acc, sample| {
         acc.saturating_add(sample.cpu_time)
     })
+}
+
+/// Shared process-tree liveness probe for Hub and Worker turns.
+///
+/// A turn's own processes — the supervisor's child, whatever a launcher renamed
+/// it to, and the MCP servers opened before the first answer — live for the whole
+/// turn, so counting every scope member would report work forever. The probe
+/// therefore records those processes as a baseline when `capture_baseline` is
+/// called (by pid, never by name, because a real CLI may run under an Electron or
+/// wrapper name) and reports only what appeared afterwards: a compile, a test, a
+/// shell command, a dev server.
+pub struct TurnScopeProbe {
+    marker: Option<String>,
+    root_pid: Option<u32>,
+    baseline: Mutex<Option<std::collections::HashSet<u32>>>,
+}
+
+impl TurnScopeProbe {
+    pub fn new(marker: Option<String>, root_pid: Option<u32>) -> Self {
+        Self {
+            marker,
+            root_pid,
+            baseline: Mutex::new(None),
+        }
+    }
+
+    pub fn marker(&self) -> Option<&str> {
+        self.marker.as_deref()
+    }
+
+    pub fn root_pid(&self) -> Option<u32> {
+        self.root_pid
+    }
+
+    pub fn has_baseline(&self) -> bool {
+        self.baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn is_in_baseline(&self, pid: u32) -> bool {
+        self.baseline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(&pid))
+    }
+
+    pub fn sample(&self) -> Vec<ProcessSample> {
+        let (Some(marker), Some(root)) = (self.marker.as_deref(), self.root_pid) else {
+            return Vec::new();
+        };
+        if marker.is_empty() {
+            return Vec::new();
+        }
+        let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        scope_children(marker, Some(root))
+            .into_iter()
+            .filter(|sample| {
+                !baseline
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&sample.pid))
+            })
+            .collect()
+    }
+
+    pub fn children(&self) -> usize {
+        self.sample().len()
+    }
+
+    pub fn cpu(&self) -> Duration {
+        tree_cpu_time(&self.sample())
+    }
+
+    /// Captures the turn's baseline process set once.
+    ///
+    /// Two sources on purpose: the whole subtree by parent pid (a helper that was
+    /// just forked may be mid-exec, so its marker cannot be read yet, and a
+    /// marker-only baseline would miss it and later call it new work) plus every
+    /// marker-carrying process that has escaped the tree.
+    pub fn capture_baseline(&self) {
+        let (Some(marker), Some(root)) = (self.marker.as_deref(), self.root_pid) else {
+            return;
+        };
+        if marker.is_empty() {
+            return;
+        }
+        let mut slot = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let mut pids: std::collections::HashSet<u32> = scope_children(marker, Some(root))
+            .into_iter()
+            .map(|sample| sample.pid)
+            .collect();
+        pids.extend(scope_subtree(root).into_iter().map(|sample| sample.pid));
+        *slot = Some(pids);
+    }
 }
 
 /// Returns `true` if `command_line` identifies a turn's own long-lived MCP

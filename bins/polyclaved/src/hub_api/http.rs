@@ -185,6 +185,10 @@ pub fn router(hub: Hub) -> Router {
             axum::routing::get(codex_service_tier).put(save_codex_service_tier),
         )
         .route(
+            "/settings/stall-limit",
+            axum::routing::get(stall_limit_setting).put(save_stall_limit_setting),
+        )
+        .route(
             "/settings/role-presets",
             axum::routing::get(role_presets).put(save_role_preset),
         )
@@ -236,6 +240,7 @@ pub fn router(hub: Hub) -> Router {
             "/runs/{id}/pr-gate-defaults",
             axum::routing::get(pr_gate_defaults),
         )
+        .route("/runs/{id}/events", axum::routing::get(run_events))
         .route("/pr-gates", axum::routing::get(pr_gates))
         .route("/pr-gates/{id}", axum::routing::get(pr_gate))
         .route("/pr-gates/{id}/run", post(run_pr_gate))
@@ -326,6 +331,53 @@ async fn save_codex_service_tier(
     })
     .await?;
     Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StallLimitBody {
+    stall_limit_minutes: Value,
+}
+
+fn stall_limit_payload(minutes: u64) -> Value {
+    json!({
+        "stall_limit_minutes": minutes,
+        "auto_stop": minutes > 0,
+        "default_minutes": polyclave_store::DEFAULT_STALL_LIMIT_MINUTES,
+        "max_minutes": polyclave_store::MAX_STALL_LIMIT_MINUTES,
+    })
+}
+
+async fn stall_limit_setting(State(hub): State<Hub>) -> Reply {
+    let minutes =
+        run_blocking(move || hub.store.stall_limit_minutes().map_err(HttpError::from)).await?;
+    Ok(Json(stall_limit_payload(minutes)))
+}
+
+async fn save_stall_limit_setting(
+    State(hub): State<Hub>,
+    Json(body): Json<StallLimitBody>,
+) -> Reply {
+    let Some(minutes) = body.stall_limit_minutes.as_u64() else {
+        return Err(HttpError::from(polyclave_store::Error::InvalidDetail(
+            format!(
+                "stall_limit_minutes must be an integer between 0 and {}",
+                polyclave_store::MAX_STALL_LIMIT_MINUTES
+            ),
+        )));
+    };
+    let saved = run_blocking(move || {
+        hub.store
+            .set_stall_limit_minutes(minutes)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(stall_limit_payload(saved)))
+}
+
+async fn run_events(State(hub): State<Hub>, Path(id): Path<String>) -> Reply {
+    let events = run_blocking(move || hub.store.run_events(&id).map_err(HttpError::from)).await?;
+    Ok(Json(json!(events)))
 }
 
 async fn role_presets(State(hub): State<Hub>) -> Reply {
@@ -2689,7 +2741,12 @@ async fn mesh_run_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use std::time::Duration;
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn map_page_err_preserves_dynamic_github_error_without_leaking() {
@@ -2703,5 +2760,251 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["code"], "github_error");
         assert_eq!(parsed["message"], "custom upstream error");
+    }
+
+    #[tokio::test]
+    async fn stall_limit_http_setting_validates_updates_runner_and_supports_zero_record_only() {
+        let (_dir, hub, _rx) = super::super::tests::test_hub().await;
+        let app = super::super::tests::daemon_router(&hub);
+        let path = "/api/settings/stall-limit";
+
+        // Default is 10 minutes with auto-stop enabled.
+        let resp = app
+            .clone()
+            .oneshot(super::super::tests::authed_get(path))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            body["stall_limit_minutes"],
+            polyclave_store::DEFAULT_STALL_LIMIT_MINUTES
+        );
+        assert_eq!(body["auto_stop"], true);
+        let cfg = hub.runner.stall_watch_config();
+        assert_eq!(cfg.limit, Duration::from_secs(10 * 60));
+        assert!(cfg.auto_stop);
+
+        // Invalid values are rejected with 400 and leave the stored setting untouched.
+        for bad in [
+            json!(-1),
+            json!(polyclave_store::MAX_STALL_LIMIT_MINUTES + 1),
+            json!("ten"),
+            json!(1.5),
+            json!(null),
+        ] {
+            let mut req =
+                super::super::tests::authed_post(path, json!({"stall_limit_minutes": bad}));
+            *req.method_mut() = axum::http::Method::PUT;
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad input: {bad}");
+        }
+        assert_eq!(
+            hub.store.stall_limit_minutes().unwrap(),
+            polyclave_store::DEFAULT_STALL_LIMIT_MINUTES
+        );
+
+        // Valid positive value updates both HTTP state and live TurnRunner config.
+        let mut req = super::super::tests::authed_post(path, json!({"stall_limit_minutes": 15}));
+        *req.method_mut() = axum::http::Method::PUT;
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["stall_limit_minutes"], 15);
+        assert_eq!(body["auto_stop"], true);
+        let cfg = hub.runner.stall_watch_config();
+        assert_eq!(cfg.limit, Duration::from_secs(15 * 60));
+        assert!(cfg.auto_stop);
+
+        // 0 disables auto-stop (record + lead message only).
+        let mut req = super::super::tests::authed_post(path, json!({"stall_limit_minutes": 0}));
+        *req.method_mut() = axum::http::Method::PUT;
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["stall_limit_minutes"], 0);
+        assert_eq!(body["auto_stop"], false);
+
+        let resp = app
+            .clone()
+            .oneshot(super::super::tests::authed_get(path))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["stall_limit_minutes"], 0);
+        assert_eq!(body["auto_stop"], false);
+
+        let cfg0 = hub.runner.stall_watch_config();
+        assert_eq!(cfg0.limit, polyclave_core::stall::DEFAULT_STALL_LIMIT);
+        assert!(!cfg0.auto_stop);
+
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn get_run_and_run_events_expose_stuck_command_records_through_http() {
+        let (dir, hub, _rx) = super::super::tests::test_hub().await;
+        let repo = dir.path().join("repo");
+        let repo_str = polyclave_os::canonical_real_path(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let turn_id: i64 = hub
+            .store
+            .write(move |db| {
+                db.execute(
+                    "UPDATE sessions SET repo_cwd=?1 WHERE id='hub'",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('w-stall','Worker','worker',?1,'api','m1','2026-12-18T00:00:00Z')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO tickets(id,hub_session_id,repo_cwd,title,mandate_json,source_kind,status,created_at,updated_at)
+                     VALUES('t-stall','hub',?1,'Stall','{}','explicit_user','active','2026-12-18T00:00:00Z','2026-12-18T00:00:00Z')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,mirror_remote,base_branch,base_sha,status,current_attempt,created_at,updated_at)
+                     VALUES('r-stall','t-stall','hub','w-stall','req-stall',?1,'codex','run tests','/mirror','main','deadbeef','running',1,'2026-12-18T00:00:00Z','2026-12-18T00:00:00Z')",
+                    [&repo_str],
+                )?;
+                db.execute(
+                    "INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                     VALUES(1,'r-stall',1,'agent/r-stall/a1','/wt','running','2026-12-18T00:00:00Z')",
+                    [],
+                )?;
+                db.execute(
+                    "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES('w-stall','r-stall',1,'start','running','authorized','fixture-host','b','tok-w-stall','2026-12-18T00:00:00Z')",
+                    [],
+                )?;
+                Ok(db.last_insert_rowid())
+            })
+            .unwrap();
+
+        let record = polyclave_core::stall::StuckCommandRecord {
+            run_id: "r-stall".into(),
+            turn_id,
+            command_line: "<worktree>/stuck-test-bin --nocapture".into(),
+            pid: 9876,
+            duration_stuck_secs: 612,
+            ended: true,
+        };
+        polyclave_core::stall::record_stuck_command(&hub.store, "hub", &record).unwrap();
+
+        let app = super::super::tests::daemon_router(&hub);
+
+        // 1. GET /api/runs/{id} exposes stuck_commands on the RunDto.
+        let resp = app
+            .clone()
+            .oneshot(super::super::tests::authed_get("/api/runs/r-stall"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let run_body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        let stuck_list = run_body["run"]["stuck_commands"].as_array().unwrap();
+        assert_eq!(stuck_list.len(), 1);
+        assert_eq!(stuck_list[0]["run_id"], "r-stall");
+        assert_eq!(stuck_list[0]["turn_id"], turn_id);
+        assert_eq!(
+            stuck_list[0]["command_line"],
+            "<worktree>/stuck-test-bin --nocapture"
+        );
+        assert_eq!(stuck_list[0]["pid"], 9876);
+        assert_eq!(stuck_list[0]["duration_stuck_secs"], 612);
+        assert_eq!(stuck_list[0]["ended"], true);
+        assert!(!stuck_list[0]["created_at"].as_str().unwrap().is_empty());
+
+        // 2. GET /api/runs/{id}/events exposes the stuck_command turn event.
+        let resp = app
+            .clone()
+            .oneshot(super::super::tests::authed_get("/api/runs/r-stall/events"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let events_body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        let events = events_body.as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["event_kind"],
+            polyclave_store::STUCK_COMMAND_EVENT_KIND
+        );
+        assert_eq!(events[0]["turn_id"], turn_id);
+        assert_eq!(events[0]["payload_json"]["pid"], 9876);
+        assert_eq!(events[0]["payload_json"]["ended"], true);
+        assert_eq!(
+            events[0]["payload_json"]["command_line"],
+            "<worktree>/stuck-test-bin --nocapture"
+        );
+
+        // Missing run returns 404 on /api/runs/{id}/events.
+        let resp = app
+            .clone()
+            .oneshot(super::super::tests::authed_get(
+                "/api/runs/r-missing/events",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 3. MCP get_run through HTTP POST /mcp also returns stuck_commands.
+        hub.store
+            .hub_enqueue("hub", "inspect-stall", "check run")
+            .unwrap();
+        let hub_turn = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        let _guard = hub.store.guard_turn_output(hub_turn.id, |_| true).unwrap();
+        hub.store
+            .hub_authorize(hub_turn.id, Some((42, "fake".into())))
+            .unwrap();
+        let mcp_app = Router::new()
+            .route("/mcp", post(mcp))
+            .with_state(hub.clone());
+        let mcp_req = Request::post("/mcp")
+            .header(
+                "authorization",
+                format!("Bearer {}", hub_turn.turn_credential()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_run",
+                        "arguments": {"run_id": "r-stall"}
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let mcp_resp = mcp_app.oneshot(mcp_req).await.unwrap();
+        assert_eq!(mcp_resp.status(), StatusCode::OK);
+        let mcp_body: Value =
+            serde_json::from_slice(&to_bytes(mcp_resp.into_body(), 65536).await.unwrap()).unwrap();
+        let text = mcp_body["result"]["content"][0]["text"].as_str().unwrap();
+        let view: Value = serde_json::from_str(text).unwrap();
+        let view_stuck = view["stuck_commands"].as_array().unwrap();
+        assert_eq!(view_stuck.len(), 1);
+        assert_eq!(view_stuck[0]["pid"], 9876);
+        assert_eq!(view_stuck[0]["duration_stuck_secs"], 612);
+        assert_eq!(view_stuck[0]["ended"], true);
+
+        hub.close().await;
     }
 }

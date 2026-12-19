@@ -527,7 +527,12 @@ impl RunManager {
             let mut s = db.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs ORDER BY created_at,id"
             ))?;
-            let rows = s.query_map([], row_run)?.collect::<rusqlite::Result<_>>()?;
+            let mut rows = s
+                .query_map([], row_run)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for run in &mut rows {
+                run.stuck_commands = polyclave_store::stuck_commands_for_run(db, &run.id)?;
+            }
             Ok(rows)
         })
     }
@@ -2151,13 +2156,16 @@ fn ticket_state(db: &Connection, id: &str) -> Result<serde_json::Value> {
 const RUN_COLUMNS:&str="id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,model,instructions,context_refs_json,
     base_branch,base_sha,status,current_attempt,max_attempts,accepted_attempt_id,detail,result_sha,observed_sha,result_source,resolution,created_at,updated_at";
 pub(crate) fn load_run(db: &Connection, id: &str) -> Result<RunDto> {
-    db.query_row(
-        &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1"),
-        [id],
-        row_run,
-    )
-    .optional()?
-    .ok_or(Error::NotFound)
+    let mut run = db
+        .query_row(
+            &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1"),
+            [id],
+            row_run,
+        )
+        .optional()?
+        .ok_or(Error::NotFound)?;
+    run.stuck_commands = polyclave_store::stuck_commands_for_run(db, &run.id)?;
+    Ok(run)
 }
 fn row_run(r: &Row<'_>) -> rusqlite::Result<RunDto> {
     Ok(RunDto {
@@ -2189,6 +2197,7 @@ fn row_run(r: &Row<'_>) -> rusqlite::Result<RunDto> {
             .map(decode_enum)
             .transpose()?,
         resolution: r.get(20)?,
+        stuck_commands: Vec::new(),
         created_at: r.get(21)?,
         updated_at: r.get(22)?,
     })

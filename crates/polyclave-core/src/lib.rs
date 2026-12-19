@@ -6,6 +6,7 @@ pub mod runner;
 pub mod runs;
 pub mod scope;
 mod stage;
+pub mod stall;
 pub mod worktree;
 
 #[derive(Debug, thiserror::Error)]

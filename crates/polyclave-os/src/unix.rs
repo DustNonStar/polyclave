@@ -1321,6 +1321,264 @@ pub(crate) fn kill_process_tree(id: &ProcessIdentity) -> io::Result<()> {
     Ok(())
 }
 
+/// Monotonic start-time sort key for `pid` (microseconds on macOS, ticks on Linux).
+pub fn process_start_key(pid: u32) -> Option<u64> {
+    let identity = process_identity(pid).ok().flatten()?;
+    #[cfg(target_os = "macos")]
+    {
+        let (secs, usecs) = identity.started_at.split_once('.')?;
+        let s: u64 = secs.parse().ok()?;
+        let u: u64 = usecs.parse().ok()?;
+        Some(s.saturating_mul(1_000_000).saturating_add(u))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        identity.started_at.parse::<u64>().ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = identity;
+        None
+    }
+}
+
+/// Returns `true` when `pid` holds a host-visible active IPv4/IPv6 network
+/// connection (non-listening TCP or connected UDP socket).
+pub fn has_active_network_connection(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_has_active_network_connection(pid as i32)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_has_active_network_connection(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_has_active_network_connection(pid: i32) -> bool {
+    let bytes =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return false;
+    }
+    let elem_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let count = (bytes as usize / elem_size).saturating_add(16);
+    let mut fds = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        };
+        count
+    ];
+    let buf_bytes = (fds.len() * elem_size) as i32;
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast(),
+            buf_bytes,
+        )
+    };
+    if got <= 0 {
+        return false;
+    }
+    let actual = (got as usize / elem_size).min(fds.len());
+    let has_socket = fds[..actual]
+        .iter()
+        .any(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32);
+    if !has_socket {
+        return false;
+    }
+    let lsof = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let Ok(output) = Command::new(lsof)
+        .args([
+            "-b",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-i",
+            "-n",
+            "-P",
+            "-F",
+            "Tn",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    parse_lsof_has_active_inet(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_has_active_inet(stdout: &str) -> bool {
+    for line in stdout.lines() {
+        if let Some(name) = line.strip_prefix('n') {
+            if name.contains("->") {
+                return true;
+            }
+        } else if let Some(state) = line.strip_prefix("TST=") {
+            if !matches!(state, "LISTEN" | "CLOSED") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_active_network_connection(pid: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let mut inodes = HashSet::new();
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(text) = target.to_str() else {
+            continue;
+        };
+        if let Some(rest) = text
+            .strip_prefix("socket:[")
+            .and_then(|s| s.strip_suffix(']'))
+        {
+            inodes.insert(rest.to_owned());
+        }
+    }
+    if inodes.is_empty() {
+        return false;
+    }
+    for path in [
+        "/proc/net/tcp",
+        "/proc/net/tcp6",
+        "/proc/net/udp",
+        "/proc/net/udp6",
+    ] {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if parse_proc_net_has_active_socket(&contents, path.contains("tcp"), &inodes) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_has_active_socket(
+    contents: &str,
+    is_tcp: bool,
+    inodes: &HashSet<String>,
+) -> bool {
+    for line in contents.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let _sl = cols.next();
+        let _local = cols.next();
+        let Some(remote) = cols.next() else { continue };
+        let Some(state) = cols.next() else { continue };
+        // Skip tx/rx, tr/tm, retrnsmt, uid, timeout -> inode is column index 9
+        let Some(inode) = cols.nth(5) else { continue };
+        if !inodes.contains(inode) {
+            continue;
+        }
+        // TCP LISTEN = 0A, CLOSE = 07; for UDP check non-zero remote port.
+        if is_tcp {
+            if state != "0A" && state != "07" {
+                return true;
+            }
+        } else if !remote.ends_with(":0000") {
+            return true;
+        }
+    }
+    false
+}
+
+const SINGLE_STOP_TERM_GRACE: Duration = Duration::from_millis(500);
+const SINGLE_STOP_KILL_WAIT: Duration = Duration::from_millis(500);
+
+/// Stops ONLY the single process identified by `identity` without signalling its
+/// process group, so the supervisor, CLI, and ACP bridge remain untouched.
+///
+/// Verifies `process_identity(pid) == Some(identity)` before each signal so a
+/// recycled PID is never signalled. Returns `Ok(true)` if the target was
+/// signalled, or `Ok(false)` if it had already exited or its identity changed.
+pub fn stop_single_process(
+    identity: &ProcessIdentity,
+    _scope_marker: Option<&str>,
+) -> io::Result<bool> {
+    let pid = i32::try_from(identity.pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"))?;
+    if pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to signal pid <= 1",
+        ));
+    }
+    let procs = list_same_uid_processes();
+    let protected = caller_and_ancestors(&procs);
+    if protected.contains(&pid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to signal caller or ancestor",
+        ));
+    }
+    if process_identity(identity.pid)?.as_ref() != Some(identity) {
+        return Ok(false);
+    }
+    // Signal ONLY this single pid (positive pid, never -pid / process group).
+    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    let term_deadline = Instant::now() + SINGLE_STOP_TERM_GRACE;
+    while Instant::now() < term_deadline {
+        if process_identity(identity.pid)?.as_ref() != Some(identity) {
+            return Ok(true);
+        }
+        std::thread::park_timeout(Duration::from_millis(15));
+    }
+    if process_identity(identity.pid)?.as_ref() != Some(identity) {
+        return Ok(true);
+    }
+    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(true);
+        }
+        return Err(err);
+    }
+    let kill_deadline = Instant::now() + SINGLE_STOP_KILL_WAIT;
+    while Instant::now() < kill_deadline {
+        if process_identity(identity.pid)?.as_ref() != Some(identity) {
+            break;
+        }
+        std::thread::park_timeout(Duration::from_millis(15));
+    }
+    Ok(true)
+}
+
 #[cfg(target_os = "macos")]
 fn parse_ioreg_hid_idle_secs(stdout: &str) -> Option<u32> {
     for line in stdout.lines() {
@@ -2089,5 +2347,66 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
             !reports.iter().any(|msg| msg.contains("unbounded")),
             "no report should claim an unbounded wait: {reports:?}"
         );
+    }
+
+    #[test]
+    fn parse_lsof_detects_active_inet_and_ignores_listen_only() {
+        let listen_only = "p123\nf4\nn*:8080\nTST=LISTEN\n";
+        assert!(!super::parse_lsof_has_active_inet(listen_only));
+
+        let closed_only = "p123\nf4\nn127.0.0.1:5000\nTST=CLOSED\n";
+        assert!(!super::parse_lsof_has_active_inet(closed_only));
+
+        let established = "p123\nf5\nn127.0.0.1:51234->93.184.216.34:443\nTST=ESTABLISHED\n";
+        assert!(super::parse_lsof_has_active_inet(established));
+
+        let syn_sent = "p123\nf6\nn127.0.0.1:51235\nTST=SYN_SENT\n";
+        assert!(super::parse_lsof_has_active_inet(syn_sent));
+    }
+
+    #[test]
+    fn parse_proc_net_detects_active_tcp_and_connected_udp() {
+        let inodes: std::collections::HashSet<String> =
+            ["1001".into(), "2002".into()].into_iter().collect();
+
+        let tcp_listen_only = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1001 1 0
+";
+        assert!(!super::parse_proc_net_has_active_socket(
+            tcp_listen_only,
+            true,
+            &inodes
+        ));
+
+        let tcp_established = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C350 22D8B85D:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 1001 1 0
+";
+        assert!(super::parse_proc_net_has_active_socket(
+            tcp_established,
+            true,
+            &inodes
+        ));
+
+        let udp_unconnected = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 2002 2 0
+";
+        assert!(!super::parse_proc_net_has_active_socket(
+            udp_unconnected,
+            false,
+            &inodes
+        ));
+
+        let udp_connected = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:C351 08080808:0035 01 00000000:00000000 00:00000000 00000000  1000        0 2002 2 0
+";
+        assert!(super::parse_proc_net_has_active_socket(
+            udp_connected,
+            false,
+            &inodes
+        ));
     }
 }

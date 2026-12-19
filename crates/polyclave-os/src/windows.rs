@@ -1114,7 +1114,7 @@ pub fn scope_subtree(root_pid: u32) -> Vec<ProcessSample> {
             Duration::from_nanos(ticks.saturating_mul(100).min(u128::from(u64::MAX)) as u64);
         samples.push(ProcessSample {
             pid,
-            ppid: 0,
+            ppid: process_parent_pid(&handle),
             command_line: process_image_name(&handle).into_iter().collect(),
             cpu_time,
         });
@@ -1174,12 +1174,39 @@ pub fn scope_children(marker: &str, root_pid: Option<u32>) -> Vec<ProcessSample>
         }
         samples.push(ProcessSample {
             pid,
-            ppid: 0,
+            ppid: process_parent_pid(&handle),
             command_line,
             cpu_time,
         });
     }
     samples
+}
+
+#[repr(C)]
+struct ProcessBasicInformation {
+    reserved1: *mut c_void,
+    peb_base_address: *mut c_void,
+    reserved2: [*mut c_void; 2],
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+fn process_parent_pid(handle: &OwnedHandle) -> u32 {
+    let mut info: ProcessBasicInformation = unsafe { zeroed() };
+    let status = unsafe {
+        NtQueryInformationProcess(
+            raw(handle),
+            0,
+            (&mut info as *mut ProcessBasicInformation).cast(),
+            size_of::<ProcessBasicInformation>() as u32,
+            null_mut(),
+        )
+    };
+    if status >= 0 {
+        u32::try_from(info.inherited_from_unique_process_id).unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 fn is_windows_turn_mcp_image(command_line: &[String]) -> bool {
@@ -1225,6 +1252,88 @@ pub fn process_identity(pid: u32) -> io::Result<Option<ProcessIdentity>> {
     }))
 }
 
+/// Monotonic start-time sort key for `pid` (100ns FILETIME ticks on Windows).
+pub fn process_start_key(pid: u32) -> Option<u64> {
+    process_identity(pid)
+        .ok()
+        .flatten()?
+        .started_at
+        .parse::<u64>()
+        .ok()
+}
+
+/// Host-visible network socket inspection is currently Unix-only: without
+/// additional Win32 IP Helper features (`GetExtendedTcpTable`/`GetExtendedUdpTable`),
+/// Windows returns `false` here (Polyclave lock inspection and Job-safe
+/// single-process termination still apply on Windows).
+pub fn has_active_network_connection(_pid: u32) -> bool {
+    false
+}
+
+/// Stops ONLY the single process identified by `identity` without terminating
+/// the turn's Job Object, so the supervisor, CLI, and ACP bridge remain untouched.
+///
+/// Verifies creation time (and Job Object membership when `scope_marker` is
+/// supplied) before calling `TerminateProcess`.
+pub fn stop_single_process(
+    identity: &ProcessIdentity,
+    scope_marker: Option<&str>,
+) -> io::Result<bool> {
+    let self_pid = unsafe { GetCurrentProcessId() };
+    if identity.pid == 0 || identity.pid == self_pid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to terminate pid 0 or self",
+        ));
+    }
+    let handle = match owned(unsafe { OpenProcess(STOP_MEMBER_ACCESS, 0, identity.pid) }) {
+        Ok(handle) => handle,
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if unsafe { WaitForSingleObject(raw(&handle), 0) } == WAIT_SIGNALED {
+        return Ok(false);
+    }
+    let (mut created, mut exited, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) =
+        unsafe { zeroed() };
+    ok(unsafe {
+        GetProcessTimes(
+            raw(&handle),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    })?;
+    let started_at = filetime_to_u64(created).to_string();
+    if started_at != identity.started_at {
+        return Ok(false);
+    }
+    if let Some(marker) = scope_marker.filter(|m| !m.is_empty()) {
+        let job = {
+            let map = scope_jobs().lock().unwrap_or_else(|e| e.into_inner());
+            map.get(marker).and_then(Weak::upgrade)
+        };
+        if let Some(job) = job {
+            let mut member = 0;
+            ok(unsafe { IsProcessInJob(raw(&handle), raw(&job), &mut member) })?;
+            if member == 0 {
+                return Ok(false);
+            }
+        }
+    }
+    if let Err(err) = ok(unsafe { TerminateProcess(raw(&handle), 125) }) {
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+            && unsafe { WaitForSingleObject(raw(&handle), 0) } == WAIT_SIGNALED
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    let _ = wait_for_handle(raw(&handle), 1000);
+    Ok(true)
+}
+
 pub(crate) fn kill_process_tree(id: &ProcessIdentity) -> io::Result<()> {
     // The host owns the only Job handle: after it dies, the kernel terminates the job.
     // A still-matching process is not proof that its job has quiesced.
@@ -1240,6 +1349,13 @@ pub(crate) fn kill_process_tree(id: &ProcessIdentity) -> io::Result<()> {
 #[link(name = "ntdll")]
 extern "system" {
     fn NtQuerySystemInformation(class: u32, data: *mut c_void, len: u32, used: *mut u32) -> i32;
+    fn NtQueryInformationProcess(
+        handle: HANDLE,
+        class: u32,
+        data: *mut c_void,
+        len: u32,
+        used: *mut u32,
+    ) -> i32;
 }
 
 #[repr(C)]

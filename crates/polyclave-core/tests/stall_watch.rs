@@ -1,0 +1,843 @@
+//! Real-path acceptance tests for Worker turn stall watch (`stall-watch`).
+//!
+//! Exercises `TurnRunner` -> `spawn_supervised` with a `/bin/sh` wrapper that
+//! `exec`s a differently named fake CLI (AGENTS.md delivery rule 2).
+
+mod common;
+
+#[cfg(unix)]
+mod unix_acceptance {
+    use super::common;
+    use polyclave_core::{
+        runner::{RunnerConfig, TurnRunner},
+        stall::{
+            StallWatchConfig, StuckCommandRecord, STALL_CPU_GROWTH_THRESHOLD,
+            STUCK_COMMAND_EVENT_KIND,
+        },
+    };
+    use polyclave_proto::TurnMode;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    const TEST_STALL_LIMIT: Duration = Duration::from_millis(800);
+    const TEST_POLL_INTERVAL: Duration = Duration::from_millis(50);
+    const OUTER_TIMEOUT: Duration = Duration::from_secs(15);
+
+    fn write_executable(path: &Path, content: &str) {
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Creates a `/bin/sh` wrapper that `exec`s a differently named fake CLI,
+    /// matching real vendor launchers (AGENTS.md delivery rule 2).
+    fn create_wrapped_fake_cli(dir: &Path, real_cli_body: &str) -> PathBuf {
+        let real_cli = dir.path_join_safe("opaque-vendor-runtime");
+        write_executable(&real_cli, real_cli_body);
+        let wrapper = dir.path_join_safe("codex-launcher.sh");
+        write_executable(
+            &wrapper,
+            &format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_cli.display()),
+        );
+        wrapper
+    }
+
+    trait PathJoinSafe {
+        fn path_join_safe(&self, name: &str) -> PathBuf;
+    }
+    impl PathJoinSafe for Path {
+        fn path_join_safe(&self, name: &str) -> PathBuf {
+            self.join(name)
+        }
+    }
+
+    fn run_with_timeout(
+        runner: &TurnRunner,
+        run_id: &str,
+        timeout: Duration,
+    ) -> polyclave_proto::RunDto {
+        let handle = runner
+            .schedule(run_id, TurnMode::Start, "run test".into())
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.join());
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(Ok(run))) => run,
+            Ok(Ok(Err(err))) => panic!("turn failed: {err}"),
+            Ok(Err(_)) => panic!("turn thread panicked"),
+            Err(_) => {
+                let _ = runner.cancel(run_id);
+                let _ = runner.wait_idle(Duration::from_secs(5));
+                panic!("turn hung past outer timeout ({timeout:?})");
+            }
+        }
+    }
+
+    fn stuck_command_events(store: &polyclave_store::Store) -> Vec<(i64, StuckCommandRecord)> {
+        store
+            .read(|db| {
+                let mut stmt = db.prepare(
+                    "SELECT turn_id, payload_json FROM events WHERE event_kind=?1 ORDER BY id ASC",
+                )?;
+                let rows = stmt
+                    .query_map([STUCK_COMMAND_EVENT_KIND], |row| {
+                        let turn_id: i64 = row.get(0)?;
+                        let payload: String = row.get(1)?;
+                        Ok((turn_id, payload))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap()
+            .into_iter()
+            .map(|(turn_id, payload)| {
+                let rec: StuckCommandRecord = serde_json::from_str(&payload).unwrap();
+                (turn_id, rec)
+            })
+            .collect()
+    }
+
+    fn attempt_worktree(store: &polyclave_store::Store, run_id: &str) -> PathBuf {
+        let path: String = store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT worktree_path FROM attempts WHERE run_id=?1 ORDER BY id DESC LIMIT 1",
+                    [run_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        PathBuf::from(path)
+    }
+
+    fn first_turn_status(
+        store: &polyclave_store::Store,
+        run_id: &str,
+    ) -> (i64, String, Option<i32>, Option<String>) {
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT id, status, exit_code, end_reason FROM turns WHERE run_id=?1 ORDER BY id ASC LIMIT 1",
+                    [run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?)
+            })
+            .unwrap()
+    }
+
+    fn test_runner(
+        manager: &polyclave_core::runs::RunManager,
+        tmp_dir: &Path,
+        codex: PathBuf,
+        gate: PathBuf,
+    ) -> TurnRunner {
+        let user_codex = tmp_dir.join("user-codex");
+        std::fs::create_dir_all(&user_codex).unwrap();
+        TurnRunner::new(
+            manager.clone(),
+            &tmp_dir.join("state"),
+            "stall-test".into(),
+            RunnerConfig {
+                supervisor: PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex,
+                claude: "unavailable".into(),
+                worker_isolation: None,
+            },
+            move |_, ev| {
+                if matches!(ev, polyclave_proto::AgentEvent::Session { .. }) {
+                    let _ = std::fs::write(&gate, b"go");
+                }
+            },
+        )
+        .unwrap()
+        .with_codex_user_home(user_codex)
+        .with_stall_config(StallWatchConfig {
+            limit: TEST_STALL_LIMIT,
+            cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+            poll_interval: TEST_POLL_INTERVAL,
+            auto_stop: true,
+        })
+    }
+
+    #[test]
+    fn stuck_child_is_ended_without_stopping_cli_and_recorded() {
+        let (tmp, manager, request) = common::repository();
+        let gate = tmp.path().join("baseline-gate");
+        let fake_cli = create_wrapped_fake_cli(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+if [ -f recovered-after-child-failure.txt ]; then
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+printf '{{"type":"thread.started","thread_id":"stall-pos-1"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+# Start a child command that sleeps at 0% CPU and holds stdout open.
+/bin/sleep 60
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    printf 'child_rc=%s\n' "$rc" > recovered-after-child-failure.txt
+    printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"recovered"}}}}\n'
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+exit 1
+"#,
+                gate = gate.display()
+            ),
+        );
+        let runner = test_runner(&manager, tmp.path(), fake_cli, gate);
+        let (admitted, _) = manager.accept(request).unwrap();
+
+        let run = run_with_timeout(&runner, &admitted.id, OUTER_TIMEOUT);
+
+        let wt = attempt_worktree(&manager.store, &admitted.id);
+        let marker = std::fs::read_to_string(wt.join("recovered-after-child-failure.txt"))
+            .unwrap_or_else(|e| {
+                panic!("CLI should have seen child failure and written recovery file: {e}; run={run:?}")
+            });
+        assert!(
+            marker.starts_with("child_rc=") && marker.trim() != "child_rc=0",
+            "expected non-zero child exit status, got {marker:?}"
+        );
+
+        let (turn1_id, status, exit_code, end_reason) =
+            first_turn_status(&manager.store, &admitted.id);
+        assert_eq!(status, "completed");
+        assert_eq!(exit_code, Some(0));
+        assert_eq!(end_reason.as_deref(), Some("exit"));
+
+        let events = stuck_command_events(&manager.store);
+        assert_eq!(events.len(), 1, "expected exactly 1 stuck_command event");
+        let (event_turn_id, rec) = &events[0];
+        assert_eq!(*event_turn_id, turn1_id);
+        assert_eq!(rec.run_id, admitted.id);
+        assert_eq!(rec.turn_id, turn1_id);
+        assert!(rec.ended);
+        assert!(rec.pid > 0);
+        assert!(
+            rec.command_line.contains("sleep") && rec.command_line.contains("60"),
+            "record should name the child command, got: {}",
+            rec.command_line
+        );
+
+        let hub_msgs = manager.store.hub_messages("hub").unwrap();
+        let host_msgs: Vec<_> = hub_msgs.iter().filter(|m| m.source == "host").collect();
+        assert_eq!(
+            host_msgs.len(),
+            1,
+            "expected exactly 1 host message to lead Hub session, got: {host_msgs:?}"
+        );
+        assert!(host_msgs[0].text.contains(&admitted.id));
+        assert!(host_msgs[0].text.contains("sleep"));
+    }
+
+    #[test]
+    fn child_burning_cpu_is_not_touched_past_limit() {
+        let (tmp, manager, request) = common::repository();
+        let gate = tmp.path().join("baseline-gate");
+        let fake_cli = create_wrapped_fake_cli(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+if [ -f busy-finished-intact.txt ]; then
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+printf '{{"type":"thread.started","thread_id":"stall-neg-cpu"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+# Busy loop burning CPU for 1.6s (> 2x the 800ms stall limit).
+python3 -c 'import time; end = time.monotonic() + 1.6
+x = 0
+while time.monotonic() < end:
+    x = (x + 1) & 0xffff
+'
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    printf 'ok\n' > busy-finished-intact.txt
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+exit "$rc"
+"#,
+                gate = gate.display()
+            ),
+        );
+        let runner = test_runner(&manager, tmp.path(), fake_cli, gate);
+        let (admitted, _) = manager.accept(request).unwrap();
+
+        let _run = run_with_timeout(&runner, &admitted.id, OUTER_TIMEOUT);
+
+        let wt = attempt_worktree(&manager.store, &admitted.id);
+        assert!(
+            wt.join("busy-finished-intact.txt").is_file(),
+            "CPU-burning child should not have been terminated"
+        );
+        assert!(stuck_command_events(&manager.store).is_empty());
+        assert!(manager
+            .store
+            .hub_messages("hub")
+            .unwrap()
+            .iter()
+            .all(|m| m.source != "host"));
+    }
+
+    #[test]
+    fn cli_that_keeps_printing_is_not_touched_past_limit() {
+        let (tmp, manager, request) = common::repository();
+        let gate = tmp.path().join("baseline-gate");
+        let fake_cli = create_wrapped_fake_cli(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+if [ -f printing-kept-child-alive.txt ]; then
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+printf '{{"type":"thread.started","thread_id":"stall-neg-print"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+/bin/sleep 30 &
+child_pid=$!
+i=0
+while [ "$i" -lt 9 ]; do
+    /bin/sleep 0.2
+    printf '{{"type":"item.completed","item":{{"type":"agent_message","text":"tick %s"}}}}\n' "$i"
+    i=$((i + 1))
+done
+if kill -0 "$child_pid" 2>/dev/null; then
+    kill "$child_pid" 2>/dev/null
+    wait "$child_pid" 2>/dev/null
+    printf 'alive\n' > printing-kept-child-alive.txt
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+exit 1
+"#,
+                gate = gate.display()
+            ),
+        );
+        let runner = test_runner(&manager, tmp.path(), fake_cli, gate);
+        let (admitted, _) = manager.accept(request).unwrap();
+
+        let _run = run_with_timeout(&runner, &admitted.id, OUTER_TIMEOUT);
+
+        let wt = attempt_worktree(&manager.store, &admitted.id);
+        assert!(
+            wt.join("printing-kept-child-alive.txt").is_file(),
+            "sleeping child should not be touched while CLI keeps printing"
+        );
+        assert!(stuck_command_events(&manager.store).is_empty());
+        assert!(manager
+            .store
+            .hub_messages("hub")
+            .unwrap()
+            .iter()
+            .all(|m| m.source != "host"));
+    }
+
+    #[test]
+    fn turn_writing_files_is_not_touched_past_limit() {
+        let (tmp, manager, request) = common::repository();
+        let gate = tmp.path().join("baseline-gate");
+        let fake_cli = create_wrapped_fake_cli(
+            tmp.path(),
+            &format!(
+                r#"#!/bin/sh
+if [ -f writing-kept-child-alive.txt ]; then
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+printf '{{"type":"thread.started","thread_id":"stall-neg-write"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+/bin/sleep 30 &
+child_pid=$!
+i=0
+while [ "$i" -lt 9 ]; do
+    /bin/sleep 0.2
+    printf 'step %s\n' "$i" >> progress-file.txt
+    i=$((i + 1))
+done
+if kill -0 "$child_pid" 2>/dev/null; then
+    kill "$child_pid" 2>/dev/null
+    wait "$child_pid" 2>/dev/null
+    printf 'alive\n' > writing-kept-child-alive.txt
+    printf '{{"type":"turn.completed"}}\n'
+    exit 0
+fi
+exit 1
+"#,
+                gate = gate.display()
+            ),
+        );
+        let runner = test_runner(&manager, tmp.path(), fake_cli, gate);
+        let (admitted, _) = manager.accept(request).unwrap();
+
+        let _run = run_with_timeout(&runner, &admitted.id, OUTER_TIMEOUT);
+
+        let wt = attempt_worktree(&manager.store, &admitted.id);
+        assert!(
+            wt.join("writing-kept-child-alive.txt").is_file(),
+            "sleeping child should not be touched while worktree files are changing"
+        );
+        assert!(stuck_command_events(&manager.store).is_empty());
+        assert!(manager
+            .store
+            .hub_messages("hub")
+            .unwrap()
+            .iter()
+            .all(|m| m.source != "host"));
+    }
+
+    /// Runs the real `spawn_supervised` + `/bin/sh` wrapper `exec`ing a
+    /// differently named fake CLI + `OsStallProbe` + `StallWatcher` +
+    /// `record_stuck_command` loop without `prepare_isolated_home_from`, so
+    /// every real-OS case also executes in sandboxed Worker environments where
+    /// isolated-home setup is restricted.
+    fn run_supervised_stall_loop(
+        wrapper: &Path,
+        gate: &Path,
+        work: &polyclave_core::runs::RunWork,
+        state: &Path,
+        store: &polyclave_store::Store,
+        turn_id: i64,
+    ) -> i32 {
+        use polyclave_core::stall::{
+            record_stuck_command, redact_command_line, OsStallProbe, StallWatcher,
+        };
+        use polyclave_os::{spawn_supervised, SpawnSpec, TURN_SCOPE_ENV};
+        use std::{
+            ffi::OsString,
+            io::BufRead,
+            sync::{
+                atomic::{AtomicU64, Ordering},
+                Arc,
+            },
+            time::Instant,
+        };
+
+        let worktree = &work.workspace.cwd;
+        let repo = &work.id.run.repo;
+        let run_id = work.run.id.as_str();
+
+        let turn_scope = format!("test-stall-{}", uuid::Uuid::new_v4());
+        let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        env.push((OsString::from(TURN_SCOPE_ENV), OsString::from(&turn_scope)));
+        let released = state.join(format!("turn-{turn_id}.released"));
+        let spec = SpawnSpec {
+            supervisor: PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+            worker: wrapper.to_path_buf(),
+            args: Vec::new(),
+            cwd: worktree.to_path_buf(),
+            env,
+            released,
+        };
+        let mut supervised = spawn_supervised(&spec).unwrap();
+        let root_pid = supervised.identity().pid;
+        supervised.go(b"go").unwrap();
+
+        let probe = OsStallProbe::new(
+            Some(turn_scope),
+            Some(root_pid),
+            worktree.to_path_buf(),
+            repo.to_path_buf(),
+        );
+        let reader_scope = probe.scope();
+        let gate_path = gate.to_path_buf();
+        let output_seq = Arc::new(AtomicU64::new(0));
+        let reader_seq = output_seq.clone();
+        let mut stdout = supervised.take_stdout().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            let mut opened_gate = false;
+            loop {
+                line.clear();
+                match stdout.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        reader_scope.capture_baseline();
+                        if !opened_gate {
+                            let _ = std::fs::write(&gate_path, b"go");
+                            opened_gate = true;
+                        }
+                        reader_seq.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        });
+
+        let mut watcher = StallWatcher::new(
+            StallWatchConfig {
+                limit: TEST_STALL_LIMIT,
+                cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+                poll_interval: TEST_POLL_INTERVAL,
+                auto_stop: true,
+            },
+            probe,
+        );
+        let mut seen = 0u64;
+        let deadline = Instant::now() + OUTER_TIMEOUT;
+        let code = loop {
+            assert!(
+                Instant::now() < deadline,
+                "supervised turn hung past outer timeout ({OUTER_TIMEOUT:?})"
+            );
+            let cur = output_seq.load(Ordering::Acquire);
+            if cur != seen {
+                seen = cur;
+                watcher.on_output(Instant::now());
+            } else if let Some(action) = watcher.poll(Instant::now()) {
+                let command_line =
+                    redact_command_line(&action.target.command_line, worktree, state, &[]);
+                let record = StuckCommandRecord {
+                    run_id: run_id.to_owned(),
+                    turn_id,
+                    command_line,
+                    pid: action.target.pid,
+                    duration_stuck_secs: action.duration_stuck.as_secs(),
+                    ended: action.ended,
+                };
+                record_stuck_command(store, "hub", &record).unwrap();
+            }
+            if let Some(code) = supervised.try_wait().unwrap() {
+                break code;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let _ = reader.join();
+        code
+    }
+
+    fn seed_turn_row(store: &polyclave_store::Store, run_id: &str) -> i64 {
+        store
+            .write({
+                let run_id = run_id.to_owned();
+                move |db| {
+                    let (worker_session_id, attempt_id): (String, i64) = db.query_row(
+                        "SELECT r.worker_session_id, a.id FROM runs r JOIN attempts a ON a.run_id=r.id WHERE r.id=?1 LIMIT 1",
+                        [&run_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    db.execute(
+                        "INSERT INTO turns(session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                         VALUES(?1,?2,?3,'start','running','authorized','test','test','tok','now')",
+                        rusqlite::params![worker_session_id, run_id, attempt_id],
+                    )?;
+                    Ok(db.last_insert_rowid())
+                }
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn supervised_real_path_ends_only_stuck_child_and_leaves_active_cases_alone() {
+        // 1. Positive case: sleeping 0% CPU child holding output is ended; CLI sees failure,
+        //    writes a file, finishes normally; record + lead message name the child.
+        {
+            let (tmp, manager, request) = common::repository();
+            let (admitted, _) = manager.accept(request).unwrap();
+            let work = manager.begin(&admitted.id, TurnMode::Start).unwrap();
+            let turn_id = seed_turn_row(&manager.store, &admitted.id);
+            let gate = tmp.path().join("gate");
+            let wrapper = create_wrapped_fake_cli(
+                tmp.path(),
+                &format!(
+                    r#"#!/bin/sh
+printf '{{"type":"thread.started","thread_id":"sup-pos"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+/bin/sleep 60
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    printf 'child_rc=%s\n' "$rc" > recovered.txt
+    exit 0
+fi
+exit 1
+"#,
+                    gate = gate.display()
+                ),
+            );
+            let code = run_supervised_stall_loop(
+                &wrapper,
+                &gate,
+                &work,
+                &tmp.path().join("state"),
+                &manager.store,
+                turn_id,
+            );
+            assert_eq!(code, 0, "fake CLI should finish normally after child ends");
+            let marker = std::fs::read_to_string(work.workspace.cwd.join("recovered.txt"))
+                .expect("fake CLI should write recovery file");
+            assert!(marker.starts_with("child_rc=") && marker.trim() != "child_rc=0");
+            let events = stuck_command_events(&manager.store);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].0, turn_id);
+            assert!(events[0].1.ended);
+            assert!(
+                events[0].1.command_line.contains("sleep")
+                    && events[0].1.command_line.contains("60"),
+                "record should name child: {}",
+                events[0].1.command_line
+            );
+            let host_msgs: Vec<_> = manager
+                .store
+                .hub_messages("hub")
+                .unwrap()
+                .into_iter()
+                .filter(|m| m.source == "host")
+                .collect();
+            assert_eq!(host_msgs.len(), 1);
+            assert!(host_msgs[0].text.contains(&admitted.id));
+            assert!(host_msgs[0].text.contains("sleep"));
+        }
+
+        // 2. Negative case: child burning CPU (busy loop) is not touched past limit.
+        {
+            let (tmp, manager, request) = common::repository();
+            let (admitted, _) = manager.accept(request).unwrap();
+            let work = manager.begin(&admitted.id, TurnMode::Start).unwrap();
+            let turn_id = seed_turn_row(&manager.store, &admitted.id);
+            let gate = tmp.path().join("gate");
+            let wrapper = create_wrapped_fake_cli(
+                tmp.path(),
+                &format!(
+                    r#"#!/bin/sh
+printf '{{"type":"thread.started","thread_id":"sup-neg-cpu"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+python3 -c 'import time; end = time.monotonic() + 1.6
+x = 0
+while time.monotonic() < end:
+    x = (x + 1) & 0xffff
+'
+rc=$?
+[ "$rc" -eq 0 ] && printf 'ok\n' > busy-ok.txt && exit 0
+exit "$rc"
+"#,
+                    gate = gate.display()
+                ),
+            );
+            let code = run_supervised_stall_loop(
+                &wrapper,
+                &gate,
+                &work,
+                &tmp.path().join("state"),
+                &manager.store,
+                turn_id,
+            );
+            assert_eq!(code, 0);
+            assert!(work.workspace.cwd.join("busy-ok.txt").is_file());
+            assert!(stuck_command_events(&manager.store).is_empty());
+        }
+
+        // 3. Negative case: CLI keeps printing while child sleeps -> not touched past limit.
+        {
+            let (tmp, manager, request) = common::repository();
+            let (admitted, _) = manager.accept(request).unwrap();
+            let work = manager.begin(&admitted.id, TurnMode::Start).unwrap();
+            let turn_id = seed_turn_row(&manager.store, &admitted.id);
+            let gate = tmp.path().join("gate");
+            let wrapper = create_wrapped_fake_cli(
+                tmp.path(),
+                &format!(
+                    r#"#!/bin/sh
+printf '{{"type":"thread.started","thread_id":"sup-neg-print"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+/bin/sleep 30 &
+child_pid=$!
+i=0
+while [ "$i" -lt 9 ]; do
+    /bin/sleep 0.2
+    printf 'tick %s\n' "$i"
+    i=$((i + 1))
+done
+if kill -0 "$child_pid" 2>/dev/null; then
+    kill "$child_pid" 2>/dev/null
+    wait "$child_pid" 2>/dev/null
+    printf 'alive\n' > print-ok.txt
+    exit 0
+fi
+exit 1
+"#,
+                    gate = gate.display()
+                ),
+            );
+            let code = run_supervised_stall_loop(
+                &wrapper,
+                &gate,
+                &work,
+                &tmp.path().join("state"),
+                &manager.store,
+                turn_id,
+            );
+            assert_eq!(code, 0);
+            assert!(work.workspace.cwd.join("print-ok.txt").is_file());
+            assert!(stuck_command_events(&manager.store).is_empty());
+        }
+
+        // 4. Negative case: turn writing files outside target/ while child sleeps -> not touched.
+        {
+            let (tmp, manager, request) = common::repository();
+            let (admitted, _) = manager.accept(request).unwrap();
+            let work = manager.begin(&admitted.id, TurnMode::Start).unwrap();
+            let turn_id = seed_turn_row(&manager.store, &admitted.id);
+            let gate = tmp.path().join("gate");
+            let wrapper = create_wrapped_fake_cli(
+                tmp.path(),
+                &format!(
+                    r#"#!/bin/sh
+printf '{{"type":"thread.started","thread_id":"sup-neg-write"}}\n'
+while [ ! -f '{gate}' ]; do /bin/sleep 0.01; done
+/bin/sleep 30 &
+child_pid=$!
+i=0
+while [ "$i" -lt 9 ]; do
+    /bin/sleep 0.2
+    printf 'step %s\n' "$i" >> progress.txt
+    i=$((i + 1))
+done
+if kill -0 "$child_pid" 2>/dev/null; then
+    kill "$child_pid" 2>/dev/null
+    wait "$child_pid" 2>/dev/null
+    printf 'alive\n' > write-ok.txt
+    exit 0
+fi
+exit 1
+"#,
+                    gate = gate.display()
+                ),
+            );
+            let code = run_supervised_stall_loop(
+                &wrapper,
+                &gate,
+                &work,
+                &tmp.path().join("state"),
+                &manager.store,
+                turn_id,
+            );
+            assert_eq!(code, 0);
+            assert!(work.workspace.cwd.join("write-ok.txt").is_file());
+            assert!(stuck_command_events(&manager.store).is_empty());
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_acceptance {
+    use super::common;
+    use polyclave_core::{
+        runner::{RunnerConfig, TurnRunner},
+        stall::{
+            StallWatchConfig, StuckCommandRecord, STALL_CPU_GROWTH_THRESHOLD,
+            STUCK_COMMAND_EVENT_KIND,
+        },
+    };
+    use polyclave_proto::TurnMode;
+    use std::{path::PathBuf, sync::mpsc, time::Duration};
+
+    #[test]
+    fn stuck_child_is_ended_without_stopping_cli_and_recorded_windows() {
+        let (tmp, manager, request) = common::repository();
+        let gate = tmp.path().join("baseline-gate");
+        let fake_cli = tmp.path().join("fake-codex.cmd");
+        std::fs::write(
+            &fake_cli,
+            format!(
+                "@echo off\r\n\
+if exist recovered-after-child-failure.txt (\r\n\
+  echo {{\"type\":\"turn.completed\"}}\r\n\
+  exit /b 0\r\n\
+)\r\n\
+echo {{\"type\":\"thread.started\",\"thread_id\":\"stall-win-1\"}}\r\n\
+:wait_gate\r\n\
+if not exist \"{gate}\" (\r\n\
+  ping -n 1 127.0.0.1 >nul\r\n\
+  goto wait_gate\r\n\
+)\r\n\
+powershell -NoProfile -Command \"Start-Sleep -Seconds 60\"\r\n\
+if not errorlevel 1 exit /b 1\r\n\
+echo recovered> recovered-after-child-failure.txt\r\n\
+echo {{\"type\":\"turn.completed\"}}\r\n\
+exit /b 0\r\n",
+                gate = gate.display()
+            ),
+        )
+        .unwrap();
+        let user_codex = tmp.path().join("user-codex");
+        std::fs::create_dir_all(&user_codex).unwrap();
+        let runner = TurnRunner::new(
+            manager.clone(),
+            &tmp.path().join("state"),
+            "stall-win-test".into(),
+            RunnerConfig {
+                supervisor: PathBuf::from(env!("CARGO_BIN_EXE_polyclave-fake-agent")),
+                mcp_url: "http://127.0.0.1:1/mcp".into(),
+                codex: fake_cli,
+                claude: "unavailable".into(),
+                worker_isolation: None,
+            },
+            move |_, ev| {
+                if matches!(ev, polyclave_proto::AgentEvent::Session { .. }) {
+                    let _ = std::fs::write(&gate, b"go");
+                }
+            },
+        )
+        .unwrap()
+        .with_codex_user_home(user_codex)
+        .with_stall_config(StallWatchConfig {
+            limit: Duration::from_secs(2),
+            cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+            poll_interval: Duration::from_millis(100),
+            auto_stop: true,
+        });
+        let (admitted, _) = manager.accept(request).unwrap();
+        let handle = runner
+            .schedule(&admitted.id, TurnMode::Start, "run test".into())
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.join());
+        });
+        match rx.recv_timeout(Duration::from_secs(25)) {
+            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Err(err))) => panic!("turn failed: {err}"),
+            Ok(Err(_)) => panic!("turn thread panicked"),
+            Err(_) => {
+                let _ = runner.cancel(&admitted.id);
+                let _ = runner.wait_idle(Duration::from_secs(5));
+                panic!("windows stall test hung past outer timeout");
+            }
+        }
+        let wt: String = manager
+            .store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT worktree_path FROM attempts WHERE run_id=?1 ORDER BY id DESC LIMIT 1",
+                    [&admitted.id],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(PathBuf::from(wt)
+            .join("recovered-after-child-failure.txt")
+            .is_file());
+        let events: Vec<String> = manager
+            .store
+            .read(|db| {
+                let mut stmt = db.prepare("SELECT payload_json FROM events WHERE event_kind=?1")?;
+                let rows = stmt
+                    .query_map([STUCK_COMMAND_EVENT_KIND], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        let rec: StuckCommandRecord = serde_json::from_str(&events[0]).unwrap();
+        assert!(rec.ended);
+        assert_eq!(rec.run_id, admitted.id);
+    }
+}

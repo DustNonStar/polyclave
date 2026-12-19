@@ -1,6 +1,6 @@
 use crate::{Error, Result};
 use polyclave_core::runs::RunManager;
-use polyclave_proto::{AttemptStatus, EndReason, RunStatus};
+use polyclave_proto::{AttemptStatus, EndReason, RunStatus, StuckCommandRecordDto};
 use polyclave_store::parse_review_report_verdict;
 use serde::Serialize;
 use std::{
@@ -33,6 +33,7 @@ pub struct RunReportView {
     pub missing_sections: Vec<String>,
     pub valid_review: Option<bool>,
     pub worker_claim: Option<String>,
+    pub stuck_commands: Vec<StuckCommandRecordDto>,
 }
 
 pub struct RepoScope(PathBuf);
@@ -304,6 +305,7 @@ impl RepoScope {
             missing_sections,
             valid_review,
             worker_claim: redact_opt(evidence.worker_claim),
+            stuck_commands: run.stuck_commands,
         })
     }
 }

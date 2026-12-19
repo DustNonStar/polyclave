@@ -23,7 +23,7 @@ use std::{
     io::{BufRead, Read},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
     time::{Duration, Instant},
@@ -34,6 +34,7 @@ pub(crate) type Active = HashMap<String, Arc<AtomicBool>>;
 type EventSink = dyn Fn(&str, AgentEvent) + Send + Sync;
 type CompletionSink = dyn Fn(String) + Send + Sync;
 type FreeSpaceProbe = dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync;
+type StallConfigProvider = dyn Fn() -> crate::stall::StallWatchConfig + Send + Sync;
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 20_000_000_000;
 
 #[cfg(unix)]
@@ -142,6 +143,7 @@ pub struct TurnRunner {
     events: Arc<EventSink>,
     completion: Arc<Mutex<Option<Arc<CompletionSink>>>>,
     free_space: Arc<FreeSpaceProbe>,
+    stall_config: Arc<StallConfigProvider>,
 }
 
 pub struct RunnerConfig {
@@ -179,6 +181,7 @@ impl TurnRunner {
             events: Arc::new(|_, _| {}),
             completion: Arc::new(Mutex::new(None)),
             free_space: Arc::new(free_space),
+            stall_config: Arc::new(crate::stall::StallWatchConfig::default),
         }
     }
     pub fn sweep_build_caches(&self) {
@@ -227,6 +230,7 @@ impl TurnRunner {
             }
         }
         let cache_dir = runs.cache_dir().to_path_buf();
+        let stall_store = runs.store.clone();
         let active = Arc::new(Mutex::new(HashMap::new()));
         runs.git.register_run_cancels(Arc::downgrade(&active));
         Ok(Self {
@@ -250,7 +254,30 @@ impl TurnRunner {
             events: Arc::new(events),
             completion: Arc::new(Mutex::new(None)),
             free_space: Arc::new(free_space),
+            stall_config: Arc::new(move || {
+                let minutes = stall_store
+                    .stall_limit_minutes()
+                    .unwrap_or(crate::stall::DEFAULT_STALL_LIMIT_MINUTES);
+                crate::stall::StallWatchConfig::from_limit_minutes(minutes)
+            }),
         })
+    }
+
+    pub fn with_stall_config(mut self, config: crate::stall::StallWatchConfig) -> Self {
+        self.stall_config = Arc::new(move || config);
+        self
+    }
+
+    pub fn with_stall_config_provider(
+        mut self,
+        provider: impl Fn() -> crate::stall::StallWatchConfig + Send + Sync + 'static,
+    ) -> Self {
+        self.stall_config = Arc::new(provider);
+        self
+    }
+
+    pub fn stall_watch_config(&self) -> crate::stall::StallWatchConfig {
+        (self.stall_config)()
     }
 
     pub fn with_free_space_probe(
@@ -728,17 +755,15 @@ impl TurnRunner {
         else {
             return Exit::error("worker output protection unavailable");
         };
-        #[cfg(unix)]
+        let turn_scope = polyclave_adapters::new_turn_scope();
         let env = {
             let mut env = command.env;
             env.push((
                 std::ffi::OsString::from(polyclave_os::TURN_SCOPE_ENV),
-                std::ffi::OsString::from(polyclave_adapters::new_turn_scope()),
+                std::ffi::OsString::from(&turn_scope),
             ));
             env
         };
-        #[cfg(not(unix))]
-        let env = command.env;
         let spec = SpawnSpec {
             supervisor: self.supervisor.clone(),
             worker: command.executable,
@@ -811,6 +836,17 @@ impl TurnRunner {
         let (events, receiver) = std::sync::mpsc::sync_channel(256);
         let vendor = work.run.vendor;
         let stdout_secrets = secrets.clone();
+        let stall_secrets = secrets.clone();
+        let output_seq = Arc::new(AtomicU64::new(0));
+        let stdout_output_seq = output_seq.clone();
+        let stderr_output_seq = output_seq.clone();
+        let stall_probe = crate::stall::OsStallProbe::new(
+            Some(turn_scope),
+            Some(identity.pid),
+            work.workspace.cwd.clone(),
+            work.id.run.repo.clone(),
+        );
+        let reader_scope = stall_probe.scope();
         // The CLI's own failure report (e.g. Claude's "Not logged in") arrives on
         // stdout, not stderr; keep the last one so a failed turn is diagnosable.
         let reported_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -835,11 +871,16 @@ impl TurnRunner {
                         }
                         Ok(0) | Err(_) => break,
                         Ok(n) if n > 1024 * 1024 && !text.ends_with('\n') => {
+                            reader_scope.capture_baseline();
+                            stdout_output_seq.fetch_add(1, Ordering::Release);
                             let mut byte = [0_u8; 1];
                             while matches!(stdout.read(&mut byte), Ok(1)) && byte[0] != b'\n' {}
                             continue;
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            reader_scope.capture_baseline();
+                            stdout_output_seq.fetch_add(1, Ordering::Release);
+                        }
                     }
                     if stdout_secrets.iter().any(|s| text.contains(s)) {
                         continue;
@@ -910,8 +951,15 @@ impl TurnRunner {
             drop(events);
             None
         };
-        let stderr_thread =
-            stderr.map(|stderr| std::thread::spawn(move || read_stderr_tail(stderr, &secrets)));
+        let stderr_thread = stderr.map(|stderr| {
+            std::thread::spawn(move || {
+                read_stderr_tail_with_activity(stderr, &secrets, || {
+                    stderr_output_seq.fetch_add(1, Ordering::Release);
+                })
+            })
+        });
+        let mut stall_watcher = crate::stall::StallWatcher::new((self.stall_config)(), stall_probe);
+        let mut seen_output_seq = 0u64;
         loop {
             if cancel.load(Ordering::Acquire) {
                 let cancelled = wrapper.cancel();
@@ -922,11 +970,40 @@ impl TurnRunner {
                 return Exit::cancelled();
             }
             match receiver.recv_timeout(Duration::from_millis(15)) {
-                Ok(ev) => self.emit(work, ev),
+                Ok(ev) => {
+                    self.emit(work, ev);
+                    seen_output_seq = output_seq.load(Ordering::Acquire);
+                    stall_watcher.on_output(Instant::now());
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     std::thread::park_timeout(Duration::from_millis(10))
                 }
                 Err(_) => (),
+            }
+            let current_seq = output_seq.load(Ordering::Acquire);
+            if current_seq != seen_output_seq {
+                seen_output_seq = current_seq;
+                stall_watcher.on_output(Instant::now());
+            } else if let Some(action) = stall_watcher.poll(Instant::now()) {
+                let command_line = crate::stall::redact_command_line(
+                    &action.target.command_line,
+                    &work.workspace.cwd,
+                    &self.state,
+                    &stall_secrets,
+                );
+                let record = crate::stall::StuckCommandRecord {
+                    run_id: work.run.id.clone(),
+                    turn_id: turn,
+                    command_line,
+                    pid: action.target.pid,
+                    duration_stuck_secs: action.duration_stuck.as_secs(),
+                    ended: action.ended,
+                };
+                let _ = crate::stall::record_stuck_command(
+                    &self.runs.store,
+                    &work.run.hub_session_id,
+                    &record,
+                );
             }
             match wrapper.try_wait() {
                 Ok(Some(code)) => {
@@ -1384,7 +1461,16 @@ pub(crate) fn reported_worker_error(line: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-fn read_stderr_tail(mut stderr: impl Read, secrets: &[String]) -> Option<String> {
+#[cfg(test)]
+fn read_stderr_tail(stderr: impl Read, secrets: &[String]) -> Option<String> {
+    read_stderr_tail_with_activity(stderr, secrets, || {})
+}
+
+fn read_stderr_tail_with_activity(
+    mut stderr: impl Read,
+    secrets: &[String],
+    mut on_chunk: impl FnMut(),
+) -> Option<String> {
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 4096];
     let mut filter = Redactor::for_diagnostics();
@@ -1392,6 +1478,7 @@ fn read_stderr_tail(mut stderr: impl Read, secrets: &[String]) -> Option<String>
         if n == 0 {
             break;
         }
+        on_chunk();
         buf.extend(filter.push_bytes(&chunk[..n], secrets));
         if buf.len() > 64 * 1024 {
             let excess = buf.len() - 16 * 1024;
@@ -1629,6 +1716,7 @@ mod tests {
                 observed_sha: None,
                 result_source: None,
                 resolution: None,
+                stuck_commands: Vec::new(),
                 created_at: "now".into(),
                 updated_at: "now".into(),
             },
@@ -1722,6 +1810,7 @@ mod tests {
                 observed_sha: None,
                 result_source: None,
                 resolution: None,
+                stuck_commands: Vec::new(),
                 created_at: "now".into(),
                 updated_at: "now".into(),
             },
