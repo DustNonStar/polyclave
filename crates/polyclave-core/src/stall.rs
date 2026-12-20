@@ -298,6 +298,7 @@ struct StallWindow {
     started_at: Instant,
     start_cpu: Duration,
     pids: HashSet<u32>,
+    target: (u32, Option<u64>),
 }
 
 /// Four-condition continuous stall watcher for a single Worker turn.
@@ -382,6 +383,15 @@ impl<P: StallProbe> StallWatcher<P> {
             }
         };
 
+        // Protected listeners and their post-baseline ancestors must not accrue
+        // stop time; each eligible target needs its own full continuous interval
+        // before stop or warning.
+        let Some(target) = select_stop_target(&candidates, &network_states) else {
+            self.window = None;
+            return None;
+        };
+        let target_key = (target.sample.pid, target.started_at);
+
         // Condition 3: summed CPU growth of post-baseline processes stays below threshold.
         let cpu_now = candidates.iter().fold(Duration::ZERO, |acc, c| {
             acc.saturating_add(c.sample.cpu_time)
@@ -394,17 +404,22 @@ impl<P: StallProbe> StallWatcher<P> {
                     started_at: now,
                     start_cpu: cpu_now,
                     pids: pids_now,
+                    target: target_key,
                 });
                 None
             }
             Some(win) => {
                 let new_process_appeared = pids_now.iter().any(|pid| !win.pids.contains(pid));
                 let cpu_growth = cpu_now.saturating_sub(win.start_cpu);
-                if new_process_appeared || cpu_growth >= self.config.cpu_threshold {
+                if win.target != target_key
+                    || new_process_appeared
+                    || cpu_growth >= self.config.cpu_threshold
+                {
                     *win = StallWindow {
                         started_at: now,
                         start_cpu: cpu_now,
                         pids: pids_now,
+                        target: target_key,
                     };
                     return None;
                 }
@@ -412,8 +427,10 @@ impl<P: StallProbe> StallWatcher<P> {
                 if stuck_for < self.config.limit {
                     return None;
                 }
-                let target = select_stop_target(&candidates, &network_states)?;
-                let identity = self.probe.process_identity(target.sample.pid)?;
+                let Some(identity) = self.probe.process_identity(target.sample.pid) else {
+                    self.window = None;
+                    return None;
+                };
                 if let (Some(sampled_start), Some(identity_start)) = (
                     target.started_at,
                     parse_identity_start_key(&identity.started_at),
@@ -1401,5 +1418,505 @@ mod tests {
         );
         assert_eq!(active_seen, vec![1, 2]);
         assert_eq!(res, NetworkInspection::Blocked);
+    }
+
+    #[test]
+    fn newly_eligible_target_after_listener_protection_requires_full_interval() {
+        struct TransitionProbe {
+            baseline_captured: Cell<bool>,
+            candidates: RefCell<Vec<CandidateProcess>>,
+            inspection: RefCell<NetworkInspection>,
+            identity_present: Cell<bool>,
+            stopped: RefCell<Vec<ProcessIdentity>>,
+        }
+
+        impl TransitionProbe {
+            fn new(candidates: Vec<CandidateProcess>, states: Vec<NetworkState>) -> Self {
+                Self {
+                    baseline_captured: Cell::new(false),
+                    candidates: RefCell::new(candidates),
+                    inspection: RefCell::new(NetworkInspection::Checked(states)),
+                    identity_present: Cell::new(true),
+                    stopped: RefCell::new(Vec::new()),
+                }
+            }
+
+            fn set(&self, candidates: Vec<CandidateProcess>, states: Vec<NetworkState>) {
+                self.candidates.replace(candidates);
+                self.inspection.replace(NetworkInspection::Checked(states));
+            }
+        }
+
+        impl StallProbe for &TransitionProbe {
+            fn capture_baseline(&self) {
+                self.baseline_captured.set(true);
+            }
+            fn has_baseline(&self) -> bool {
+                self.baseline_captured.get()
+            }
+            fn sample_post_baseline(&self) -> Vec<CandidateProcess> {
+                self.candidates.borrow().clone()
+            }
+            fn worktree_fingerprint(&self) -> u64 {
+                1
+            }
+            fn is_waiting_on_network_or_lock(&self, _: &[CandidateProcess]) -> bool {
+                matches!(*self.inspection.borrow(), NetworkInspection::Blocked)
+            }
+            fn inspect_network_or_lock(&self, _: &[CandidateProcess]) -> NetworkInspection {
+                self.inspection.borrow().clone()
+            }
+            fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+                self.identity_present.get().then(|| {
+                    let started_at = self
+                        .candidates
+                        .borrow()
+                        .iter()
+                        .find(|c| c.sample.pid == pid)
+                        .and_then(|c| c.started_at)
+                        .map_or_else(|| format!("start-{pid}"), |s| s.to_string());
+                    ProcessIdentity { pid, started_at }
+                })
+            }
+            fn stop_single_process(&self, identity: &ProcessIdentity) -> std::io::Result<bool> {
+                self.stopped.borrow_mut().push(identity.clone());
+                Ok(true)
+            }
+        }
+
+        let cfg = StallWatchConfig {
+            limit: Duration::from_secs(60),
+            cpu_threshold: STALL_CPU_GROWTH_THRESHOLD,
+            poll_interval: Duration::from_secs(5),
+            auto_stop: true,
+        };
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+
+        // 1a) Listener only: closes (Listening -> Clear) BEFORE threshold.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Listening],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+            assert!(watcher.poll(t0 + secs(30)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(35)).is_none());
+            assert!(watcher.poll(t0 + secs(65)).is_none());
+            assert!(watcher.poll(t0 + secs(94)).is_none());
+            assert!(probe.stopped.borrow().is_empty());
+            let action = watcher.poll(t0 + secs(100)).unwrap();
+            assert_eq!(action.target.pid, 101);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
+
+        // 1b) Listener only: disappears BEFORE threshold, leaving ancestor shell.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Listening],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+            assert!(watcher.poll(t0 + secs(30)).is_none());
+
+            probe.set(
+                vec![cand(100, 10, 1000, 0, "sh")],
+                vec![NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(35)).is_none());
+            assert!(watcher.poll(t0 + secs(65)).is_none());
+            assert!(watcher.poll(t0 + secs(94)).is_none());
+            assert!(probe.stopped.borrow().is_empty());
+            let action = watcher.poll(t0 + secs(100)).unwrap();
+            assert_eq!(action.target.pid, 100);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
+
+        // 2a) Listener only: closes AFTER threshold.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Listening],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+            assert!(watcher.poll(t0 + secs(70)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(75)).is_none());
+            assert!(watcher.poll(t0 + secs(134)).is_none());
+            assert!(probe.stopped.borrow().is_empty());
+            let action = watcher.poll(t0 + secs(140)).unwrap();
+            assert_eq!(action.target.pid, 101);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
+
+        // 2b) Listener only: disappears AFTER threshold, leaving ancestor shell.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Listening],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+            assert!(watcher.poll(t0 + secs(70)).is_none());
+
+            probe.set(
+                vec![cand(100, 10, 1000, 0, "sh")],
+                vec![NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(75)).is_none());
+            assert!(watcher.poll(t0 + secs(134)).is_none());
+            assert!(probe.stopped.borrow().is_empty());
+            let action = watcher.poll(t0 + secs(140)).unwrap();
+            assert_eq!(action.target.pid, 100);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
+
+        // 2c) Warning mode (auto_stop = false): listener closes AFTER threshold.
+        {
+            let cfg_warn = StallWatchConfig {
+                auto_stop: false,
+                ..cfg
+            };
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Listening],
+            );
+            let mut watcher = StallWatcher::new(cfg_warn, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+            assert!(watcher.poll(t0 + secs(70)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(75)).is_none());
+            assert!(watcher.poll(t0 + secs(134)).is_none());
+            let warn = watcher.poll(t0 + secs(140)).unwrap();
+            assert_eq!(warn.target.pid, 101);
+            assert!(!warn.ended);
+            assert_eq!(warn.duration_stuck, secs(65));
+            assert!(probe.stopped.borrow().is_empty());
+            // Once-only preserved.
+            assert!(watcher.poll(t0 + secs(205)).is_none());
+        }
+
+        // 3a) Mixed same-parent chain: newer listener closes BEFORE threshold
+        // while older unrelated sibling was continuously eligible.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1002, 0, "dev-server"),
+                    cand(102, 100, 1001, 0, "sleep"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Listening,
+                    NetworkState::Clear,
+                ],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1002, 0, "dev-server"),
+                    cand(102, 100, 1001, 0, "sleep"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                ],
+            );
+            assert!(watcher.poll(t0 + secs(35)).is_none());
+            assert!(watcher.poll(t0 + secs(65)).is_none());
+            assert!(watcher.poll(t0 + secs(94)).is_none());
+            assert!(probe.stopped.borrow().is_empty());
+            let action = watcher.poll(t0 + secs(100)).unwrap();
+            assert_eq!(action.target.pid, 101);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
+
+        // 3b) Mixed same-parent chain: listener disappears BEFORE threshold;
+        // continuously eligible sibling still stops on time, then newly exposed
+        // ancestor needs a full interval.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1002, 0, "dev-server"),
+                    cand(102, 100, 1001, 0, "sleep"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Listening,
+                    NetworkState::Clear,
+                ],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(102, 100, 1001, 0, "sleep"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(35)).is_none());
+            assert!(watcher.poll(t0 + secs(64)).is_none());
+            let action = watcher.poll(t0 + secs(70)).unwrap();
+            assert_eq!(action.target.pid, 102);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+
+            probe.set(
+                vec![cand(100, 10, 1000, 0, "sh")],
+                vec![NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(75)).is_none());
+            assert!(watcher.poll(t0 + secs(134)).is_none());
+            let action2 = watcher.poll(t0 + secs(140)).unwrap();
+            assert_eq!(action2.target.pid, 100);
+            assert!(action2.ended);
+            assert_eq!(action2.duration_stuck, secs(65));
+        }
+
+        // 3c) Mixed same-parent chain in warning mode: sibling warned at threshold,
+        // listener closes AFTER threshold and must wait a full interval before warning.
+        {
+            let cfg_warn = StallWatchConfig {
+                auto_stop: false,
+                ..cfg
+            };
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1002, 0, "dev-server"),
+                    cand(102, 100, 1001, 0, "sleep"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Listening,
+                    NetworkState::Clear,
+                ],
+            );
+            let mut watcher = StallWatcher::new(cfg_warn, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+            let warn_sib = watcher.poll(t0 + secs(65)).unwrap();
+            assert_eq!(warn_sib.target.pid, 102);
+            assert!(!warn_sib.ended);
+            assert!(watcher.poll(t0 + secs(70)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1002, 0, "dev-server"),
+                    cand(102, 100, 1001, 0, "sleep"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                ],
+            );
+            assert!(watcher.poll(t0 + secs(75)).is_none());
+            assert!(watcher.poll(t0 + secs(134)).is_none());
+            let warn_srv = watcher.poll(t0 + secs(140)).unwrap();
+            assert_eq!(warn_srv.target.pid, 101);
+            assert!(!warn_srv.ended);
+            assert_eq!(warn_srv.duration_stuck, secs(65));
+        }
+
+        // 4a) Separate chains: newer listener disappears BEFORE threshold, exposing
+        // its supervising shell above an older continuously eligible sibling.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh-stuck"),
+                    cand(101, 100, 1001, 0, "sleep"),
+                    cand(200, 10, 2000, 0, "sh-server"),
+                    cand(201, 200, 2001, 0, "dev-server"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                    NetworkState::Listening,
+                ],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh-stuck"),
+                    cand(101, 100, 1001, 0, "sleep"),
+                    cand(200, 10, 2000, 0, "sh-server"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                ],
+            );
+            assert!(watcher.poll(t0 + secs(35)).is_none());
+            assert!(watcher.poll(t0 + secs(65)).is_none());
+            assert!(watcher.poll(t0 + secs(94)).is_none());
+            assert!(probe.stopped.borrow().is_empty());
+            let action = watcher.poll(t0 + secs(100)).unwrap();
+            assert_eq!(action.target.pid, 200);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
+
+        // 4b) Separate chains: older listener closes BEFORE threshold while newer
+        // unrelated sibling is continuously eligible -> newer sibling stops on time.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh-server"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                    cand(200, 10, 2000, 0, "sh-stuck"),
+                    cand(201, 200, 2001, 0, "sleep"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Listening,
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                ],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh-server"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                    cand(200, 10, 2000, 0, "sh-stuck"),
+                    cand(201, 200, 2001, 0, "sleep"),
+                ],
+                vec![
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                    NetworkState::Clear,
+                ],
+            );
+            assert!(watcher.poll(t0 + secs(35)).is_none());
+            assert!(watcher.poll(t0 + secs(64)).is_none());
+            let action = watcher.poll(t0 + secs(70)).unwrap();
+            assert_eq!(action.target.pid, 201);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
+
+        // 5) Flap Clear -> Listening -> Clear resets the eligible interval;
+        // missing process_identity clears the window instead of reusing stale time.
+        {
+            let probe = TransitionProbe::new(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Listening],
+            );
+            let mut watcher = StallWatcher::new(cfg, &probe);
+            watcher.on_output(t0);
+            assert!(watcher.poll(t0 + secs(5)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(35)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Listening],
+            );
+            assert!(watcher.poll(t0 + secs(40)).is_none());
+
+            probe.set(
+                vec![
+                    cand(100, 10, 1000, 0, "sh"),
+                    cand(101, 100, 1001, 0, "dev-server"),
+                ],
+                vec![NetworkState::Clear, NetworkState::Clear],
+            );
+            assert!(watcher.poll(t0 + secs(60)).is_none());
+            assert!(watcher.poll(t0 + secs(119)).is_none());
+
+            // Identity lookup failure at limit clears the window.
+            probe.identity_present.set(false);
+            assert!(watcher.poll(t0 + secs(125)).is_none());
+            probe.identity_present.set(true);
+            assert!(watcher.poll(t0 + secs(130)).is_none());
+            assert!(watcher.poll(t0 + secs(189)).is_none());
+            let action = watcher.poll(t0 + secs(195)).unwrap();
+            assert_eq!(action.target.pid, 101);
+            assert!(action.ended);
+            assert_eq!(action.duration_stuck, secs(65));
+        }
     }
 }
