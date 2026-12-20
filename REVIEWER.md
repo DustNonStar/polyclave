@@ -6,7 +6,7 @@ You take over from Claude as **merge reviewer and planner** of Polyclave: write 
 
 ### Astra update · 2026-12-19
 
-The user resumed development after the docs merges (main 6475cab). NEXT.md and HANDOFF.md supersede the pause, job selection and model defaults below. The lead must wait for each work list from Astra. Check every 20 minutes, no in-turn polling. Worker AGY Helium high or verified xhigh, independent reviewer DeepSeek Flash max. First job settle-squashed. The user may pause at any time. Do not stop the inherited daemon. All hard limits below still apply.
+The user resumed development after the docs merges (main 6475cab). NEXT.md and HANDOFF.md supersede the pause, job selection and model defaults below. The lead must wait for each work list from Astra. Check every 20 minutes, no in-turn polling. Worker AGY Helium high or verified xhigh, independent reviewer DeepSeek Flash max. The user authorized Astra to decide on necessary additional Runs for this repository. Record reason and count, keep increments small and distinguish Ticket budget from actual vendor quota. Follow the active job in NEXT.md. The user may pause at any time. Do not stop the inherited daemon. All hard limits below still apply.
 
 ### State at handover
 
