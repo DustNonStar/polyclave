@@ -1,0 +1,399 @@
+use super::tests::{authed_get, authed_post, daemon_router, setup_git_run_fixture, test_hub};
+use super::*;
+use axum::{body::Body, http::Request};
+use polyclave_store::ControlMode;
+use tower::ServiceExt;
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn hub_repo_cwd(hub: &Hub) -> String {
+    hub.store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT repo_cwd FROM sessions WHERE id='hub'", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap()
+}
+
+fn table_count(hub: &Hub, table: &str) -> i64 {
+    hub.store
+        .read(|db| Ok(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn external_hub_skips_wake_on_offer_pr_gate_and_preserves_event_then_internal_hub_wakes() {
+    let (dir, hub, _rx) = test_hub().await;
+    let (run_id, _base, _head) = setup_git_run_fixture(dir.path(), &hub);
+    let repo = hub_repo_cwd(&hub);
+
+    hub.store
+        .set_project_control_state(&repo, ControlMode::ExternalHub, Some(1), Some("lead"))
+        .unwrap();
+
+    let (entered_tx, mut entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *hub.lifecycle.claim_fault.lock().unwrap() = Some((entered_tx, release_rx));
+
+    hub.offer_pr_gate_for_done_locked(&run_id).await;
+
+    // Event is persisted in SQLite for full internal Hub history.
+    let offer_key = format!("pr_gate_offer:{run_id}");
+    let persisted: bool = hub
+        .store
+        .read({
+            let offer_key = offer_key.clone();
+            move |db| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM hub_input_requests h
+                         JOIN messages m ON m.id=h.message_id
+                         WHERE h.session_id='hub' AND h.request_id=?1
+                     )",
+                    [offer_key],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap();
+    assert!(persisted, "pr_gate_offer event must be persisted");
+
+    // No internal Hub turn was woken or claimed.
+    assert!(hub.lifecycle.sessions.lock().unwrap().is_empty());
+    assert!(entered_rx.try_recv().is_err());
+
+    // Direct gated wake also stays suppressed while in external_hub mode.
+    hub.kick_if_internal_control("hub".into());
+    assert!(hub.lifecycle.sessions.lock().unwrap().is_empty());
+    assert!(entered_rx.try_recv().is_err());
+
+    // Switching back to internal_hub restores automatic waking immediately.
+    hub.store
+        .set_project_control_state(&repo, ControlMode::InternalHub, Some(2), None)
+        .unwrap();
+    hub.kick_if_internal_control("hub".into());
+
+    tokio::time::timeout(Duration::from_secs(5), &mut entered_rx)
+        .await
+        .expect("internal Hub should wake once restored to internal_hub mode")
+        .unwrap();
+    let _ = release_tx.send(());
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn external_hub_refuses_all_control_write_tools_and_allows_reads() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let repo = hub_repo_cwd(&hub);
+    hub.store
+        .set_project_control_state(&repo, ControlMode::ExternalHub, Some(1), Some("ext-lead"))
+        .unwrap();
+
+    let scope = ToolScope::new(1, "hub", "hub", &repo);
+
+    for (name, args) in [
+        (
+            "create_or_update_ticket",
+            json!({
+                "title": "Blocked ticket",
+                "mandate": {
+                    "goal": "should not persist",
+                    "allowed_paths": ["src/"],
+                    "forbidden_actions": [],
+                    "acceptance_criteria": []
+                }
+            }),
+        ),
+        (
+            "dispatch_task",
+            json!({
+                "ticket_id": "t-none",
+                "hub_session_id": "hub",
+                "request_id": "req-1",
+                "repo_cwd": repo,
+                "base_branch": "main",
+                "instructions": "should not run"
+            }),
+        ),
+        (
+            "start_council",
+            json!({
+                "ticket_id": "t-none",
+                "level": "detail",
+                "preference": "balanced",
+                "prompt": "should not start"
+            }),
+        ),
+        (
+            "run_pr_gate",
+            json!({
+                "run_id": "r-none"
+            }),
+        ),
+        (
+            "dispatch_remote",
+            json!({
+                "node_id": "node-none",
+                "action": "worker_run",
+                "ticket_id": "t-none",
+                "request_id": "req-remote-1",
+                "instructions": "should not dispatch"
+            }),
+        ),
+    ] {
+        let err = hub
+            .execute_tool(scope.clone(), name.into(), args.clone(), Stop::default())
+            .await
+            .expect_err(&format!("{name} must be refused in external_hub mode"));
+        assert!(
+            matches!(&err, Error::Refused(msg) if msg.contains("external_hub")),
+            "unexpected error for {name}: {err:?}"
+        );
+        // call_tool (MCP path) enforces the same guard.
+        let mcp_err = hub.call_tool(&scope, name, args).await.expect_err(&format!(
+            "{name} MCP call must be refused in external_hub mode"
+        ));
+        assert!(
+            matches!(&mcp_err, Error::Refused(msg) if msg.contains("external_hub")),
+            "unexpected MCP error for {name}: {mcp_err:?}"
+        );
+    }
+
+    assert_eq!(table_count(&hub, "tickets"), 0);
+    assert_eq!(table_count(&hub, "runs"), 0);
+    assert_eq!(table_count(&hub, "councils"), 0);
+    assert_eq!(table_count(&hub, "pr_gates"), 0);
+
+    // Read-only inspection tools remain allowed.
+    let read = hub
+        .execute_tool(
+            scope.clone(),
+            "read_repo_file".into(),
+            json!({"rel_path": "hello.txt"}),
+            Stop::default(),
+        )
+        .await
+        .expect("read_repo_file must stay allowed in external_hub mode");
+    assert!(read.to_string().contains("line1"));
+
+    // Switching back to internal_hub restores write tools.
+    hub.store
+        .set_project_control_state(&repo, ControlMode::InternalHub, Some(2), None)
+        .unwrap();
+    let msg = hub
+        .store
+        .hub_enqueue("hub", "ticket-msg", "do work")
+        .unwrap();
+    let turn = hub
+        .store
+        .hub_claim("hub", "fixture-host", &hub.boot)
+        .unwrap()
+        .unwrap();
+    hub.store.hub_authorize(turn.id, None).unwrap();
+    let restored_scope = ToolScope::new(turn.id, "hub", "hub", &repo);
+    let created = hub
+        .execute_tool(
+            restored_scope,
+            "create_or_update_ticket".into(),
+            json!({
+                "message_id": msg.id,
+                "title": "Restored ticket",
+                "mandate": {
+                    "goal": "works in internal_hub",
+                    "allowed_paths": ["hello.txt"],
+                    "forbidden_actions": [],
+                    "acceptance_criteria": ["ok"]
+                }
+            }),
+            Stop::default(),
+        )
+        .await
+        .expect("create_or_update_ticket should work once back in internal_hub mode");
+    assert!(created.get("id").is_some());
+    assert_eq!(table_count(&hub, "tickets"), 1);
+
+    hub.close().await;
+}
+
+#[tokio::test]
+async fn http_control_mode_endpoints_handle_auth_roundtrip_stale_epoch_and_validation() {
+    let (_dir, hub, _rx) = test_hub().await;
+    let repo = hub_repo_cwd(&hub);
+    let canonical_repo = std::fs::canonicalize(&repo)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let app = daemon_router(&hub);
+    let encoded_repo = percent_encode(&repo);
+
+    // Unauthenticated requests are rejected with 401.
+    let unauth_get = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/projects/control-mode?repo_cwd={encoded_repo}"
+            ))
+            .header("host", "127.0.0.1:4310")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_get.status(), StatusCode::UNAUTHORIZED);
+
+    let unauth_post = app
+        .clone()
+        .oneshot(
+            Request::post("/api/projects/control-mode")
+                .header("host", "127.0.0.1:4310")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"repo_cwd": repo, "control_mode": "external_hub"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+
+    // Default GET returns internal_hub epoch 1.
+    let get_res = app
+        .clone()
+        .oneshot(authed_get(&format!(
+            "/api/projects/control-mode?repo_cwd={encoded_repo}"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let initial: Value = serde_json::from_slice(
+        &axum::body::to_bytes(get_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(initial["repo_cwd"], canonical_repo);
+    assert_eq!(initial["control_mode"], "internal_hub");
+    assert_eq!(initial["control_epoch"], 1);
+    assert_eq!(initial["primary_controller_kind"], "internal_hub");
+
+    // Validation failures return 400.
+    for bad_get in [
+        "/api/projects/control-mode",
+        "/api/projects/control-mode?repo_cwd=%20%20",
+    ] {
+        let res = app.clone().oneshot(authed_get(bad_get)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "GET {bad_get}");
+    }
+    for bad_body in [
+        json!({"repo_cwd": repo, "control_mode": "hybrid_hub"}),
+        json!({"repo_cwd": repo, "control_mode": "bogus"}),
+        json!({"repo_cwd": "   ", "control_mode": "external_hub"}),
+    ] {
+        let res = app
+            .clone()
+            .oneshot(authed_post("/api/projects/control-mode", bad_body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "POST {bad_body}");
+    }
+
+    // Switch to external_hub with expected_epoch=1.
+    let to_ext = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/projects/control-mode",
+            json!({
+                "repo_cwd": repo,
+                "control_mode": "external_hub",
+                "expected_epoch": 1,
+                "controller_label": "lead-cli"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(to_ext.status(), StatusCode::OK);
+    let ext_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(to_ext.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ext_body["control_mode"], "external_hub");
+    assert_eq!(ext_body["control_epoch"], 2);
+    assert_eq!(ext_body["primary_controller_kind"], "external_hub");
+    assert_eq!(ext_body["primary_controller_label"], "lead-cli");
+
+    // Stale expected_epoch returns 409 Conflict.
+    let stale = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/projects/control-mode",
+            json!({
+                "repo_cwd": repo,
+                "control_mode": "internal_hub",
+                "expected_epoch": 1
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    // Toggle back to internal_hub with expected_epoch=2.
+    let to_int = app
+        .clone()
+        .oneshot(authed_post(
+            "/api/projects/control-mode",
+            json!({
+                "repo_cwd": repo,
+                "control_mode": "internal_hub",
+                "expected_epoch": 2
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(to_int.status(), StatusCode::OK);
+    let int_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(to_int.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(int_body["control_mode"], "internal_hub");
+    assert_eq!(int_body["control_epoch"], 3);
+    assert_eq!(int_body["primary_controller_kind"], "internal_hub");
+    assert_eq!(int_body["primary_controller_label"], "");
+
+    // Confirm GET reflects updated state.
+    let after_res = app
+        .clone()
+        .oneshot(authed_get(&format!(
+            "/api/projects/control-mode?repo_cwd={encoded_repo}"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(after_res.status(), StatusCode::OK);
+    let after_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(after_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(after_body, int_body);
+
+    hub.close().await;
+}

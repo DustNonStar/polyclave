@@ -10,7 +10,48 @@ use polyclave_proto::ReasoningEffort;
 use polyclave_store::{new_id, remote_dispatch::RemoteOutcome, Error as StoreError};
 use rusqlite::OptionalExtension;
 
+fn is_hub_control_write_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "create_or_update_ticket"
+            | "dispatch_task"
+            | "start_council"
+            | "run_pr_gate"
+            | "dispatch_remote"
+    )
+}
+
 impl Hub {
+    fn check_external_hub_write_guard_sync(&self, caller: &ToolScope, name: &str) -> HubResult<()> {
+        if caller.role != "hub" || !is_hub_control_write_tool(name) {
+            return Ok(());
+        }
+        let external = self
+            .store
+            .is_external_hub_mode(&caller.repo)
+            .map_err(|_| Error::Store)?;
+        if external {
+            return Err(Error::Refused(format!(
+                "tool '{name}' refused: project is in external_hub control mode"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn check_external_hub_write_guard(
+        &self,
+        caller: &ToolScope,
+        name: &str,
+    ) -> HubResult<()> {
+        if caller.role != "hub" || !is_hub_control_write_tool(name) {
+            return Ok(());
+        }
+        let hub = self.clone();
+        let caller = caller.clone();
+        let name = name.to_owned();
+        blocking(move || hub.check_external_hub_write_guard_sync(&caller, &name)).await
+    }
+
     pub(super) async fn execute_tool(
         &self,
         caller: ToolScope,
@@ -19,6 +60,7 @@ impl Hub {
         stop: Stop,
     ) -> HubResult<Value> {
         stop.check()?;
+        self.check_external_hub_write_guard(&caller, &name).await?;
         if matches!(
             name.as_str(),
             "start_council"
@@ -60,6 +102,7 @@ impl Hub {
         if !grant.allows_tool(name) {
             return Err(Error::Policy);
         }
+        self.check_external_hub_write_guard(caller, name).await?;
         match name {
             "list_branches" | "branch_commits" | "read_branch_file" | "branch_ci_runs" => {
                 let hub = self.clone();
@@ -493,6 +536,7 @@ impl Hub {
         if !grant.allows_tool(name) {
             return Err(Error::Policy);
         }
+        self.check_external_hub_write_guard_sync(caller, name)?;
         let scope = validate_caller_repo_scope(repo, &mut args)?;
         let field = |key: &str| args[key].as_str().ok_or(Error::Policy);
         match name {

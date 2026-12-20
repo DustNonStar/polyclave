@@ -52,6 +52,15 @@ CREATE TABLE admission_policies (
   updated_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS project_control_state (
+  repo_cwd                 TEXT PRIMARY KEY,
+  control_mode             TEXT NOT NULL DEFAULT 'internal_hub' CHECK(control_mode IN ('internal_hub', 'external_hub')),
+  control_epoch            INTEGER NOT NULL DEFAULT 1,
+  primary_controller_kind  TEXT NOT NULL DEFAULT 'internal_hub',
+  primary_controller_label TEXT NOT NULL DEFAULT '',
+  updated_at               TEXT NOT NULL
+);
+
 CREATE TABLE tickets (
   id              TEXT PRIMARY KEY,
   hub_session_id  TEXT NOT NULL REFERENCES sessions(id),

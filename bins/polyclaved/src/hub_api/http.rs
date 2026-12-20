@@ -287,6 +287,10 @@ pub fn router(hub: Hub) -> Router {
             "/settings/hidden-projects",
             axum::routing::get(hidden_projects).put(save_hidden_project),
         )
+        .route(
+            "/projects/control-mode",
+            axum::routing::get(get_project_control_mode).post(set_project_control_mode),
+        )
         .route("/settings/projects/delete", post(delete_project))
         .route(
             "/settings/repo-scm/apply-protection",
@@ -526,6 +530,93 @@ async fn hidden_projects(State(hub): State<Hub>) -> Reply {
     let projects =
         run_blocking(move || hub.store.list_hidden_projects().map_err(HttpError::from)).await?;
     Ok(Json(json!(projects)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectControlModeQuery {
+    repo_cwd: String,
+}
+
+async fn get_project_control_mode(
+    State(hub): State<Hub>,
+    query: Result<
+        axum::extract::Query<ProjectControlModeQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> Reply {
+    let axum::extract::Query(query) = query.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_cwd query parameter is required",
+        )
+    })?;
+    let repo_cwd = query.repo_cwd.trim().to_owned();
+    if repo_cwd.is_empty() {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_cwd must not be empty",
+        ));
+    }
+    let state = run_blocking(move || {
+        hub.store
+            .get_project_control_state(&repo_cwd)
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(state)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetProjectControlModeBody {
+    repo_cwd: String,
+    control_mode: polyclave_store::ControlMode,
+    expected_epoch: Option<i64>,
+    controller_label: Option<String>,
+}
+
+async fn set_project_control_mode(
+    State(hub): State<Hub>,
+    device: Option<axum::extract::Extension<crate::auth::AuthenticatedDeviceId>>,
+    body: Result<Json<SetProjectControlModeBody>, axum::extract::rejection::JsonRejection>,
+) -> Reply {
+    if device.is_some_and(|d| !d.0.can_manage_ticket()) {
+        return Err(HttpError(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Owner token required",
+        ));
+    }
+    let Json(body) = body.map_err(|_| {
+        HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid control mode request; control_mode must be 'internal_hub' or 'external_hub'",
+        )
+    })?;
+    let repo_cwd = body.repo_cwd.trim().to_owned();
+    if repo_cwd.is_empty() {
+        return Err(HttpError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "repo_cwd must not be empty",
+        ));
+    }
+    let state = run_blocking(move || {
+        hub.store
+            .set_project_control_state(
+                &repo_cwd,
+                body.control_mode,
+                body.expected_epoch,
+                body.controller_label.as_deref(),
+            )
+            .map_err(HttpError::from)
+    })
+    .await?;
+    Ok(Json(json!(state)))
 }
 
 #[derive(Deserialize)]

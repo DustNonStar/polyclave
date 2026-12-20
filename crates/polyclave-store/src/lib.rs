@@ -1,5 +1,6 @@
 //! SQLite is owned by this crate; mutation jobs are serialized on one writer.
 mod attempts;
+mod control_mode;
 mod hidden_projects;
 mod hub;
 mod memory;
@@ -11,6 +12,7 @@ mod repo_scm;
 pub mod role_presets;
 mod scm_cursors;
 pub mod test_results;
+pub use control_mode::{ControlMode, ProjectControlState};
 pub use hub::{
     ApiHistoryRow, HubCompletion, HubMessage, HubTurn, LeadMergeRunEvidence, LeadMergeSettlement,
     StopUnknownProcess, ThreadDelta, TicketBasis, TicketIntent, HOST_OBSERVATION_KIND,

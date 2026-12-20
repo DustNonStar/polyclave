@@ -40,6 +40,7 @@ pub(crate) fn upgrade(db: &Connection) -> Result<()> {
         "tickets",
         "councils",
         "admission_policies",
+        "project_control_state",
         "hidden_projects",
         "project_settings",
         "project_branch_cleanups",
@@ -222,7 +223,7 @@ impl Store {
                     return Ok((id, serde_json::from_str(&inventory)?));
                 }
             }
-            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM runs WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM tickets WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM councils WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM hidden_projects WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM project_settings WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM admission_policies WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM project_branch_cleanups WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM merge_branch_cleanups WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM memory_items WHERE repo_cwd=?1 AND scope IN ('project','run'))", [&repo], |row| row.get(0))?;
+            let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM runs WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM tickets WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM councils WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM hidden_projects WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM project_settings WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM project_control_state WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM admission_policies WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM project_branch_cleanups WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM merge_branch_cleanups WHERE repo_cwd=?1 UNION ALL SELECT 1 FROM memory_items WHERE repo_cwd=?1 AND scope IN ('project','run'))", [&repo], |row| row.get(0))?;
             if !exists { return Err(Error::NotFound); }
             if let Some(work) = live_work(db, &repo)? { return Err(Error::ProjectLiveWork(work)); }
             let deleted = DeletedProject {
@@ -290,7 +291,7 @@ impl Store {
                 "DELETE FROM tickets WHERE id IN (SELECT id FROM pd_tickets)",
                 "DELETE FROM sessions WHERE id IN (SELECT id FROM pd_sessions)",
             ] { db.execute(sql, [])?; }
-            for table in ["admission_policies", "project_settings", "project_branch_cleanups", "merge_branch_cleanups", "hidden_projects", "stop_unknown_processes"] {
+            for table in ["admission_policies", "project_settings", "project_control_state", "project_branch_cleanups", "merge_branch_cleanups", "hidden_projects", "stop_unknown_processes"] {
                 db.execute(&format!("DELETE FROM {table} WHERE repo_cwd=?1"), [&repo])?;
             }
             db.execute("DELETE FROM change_log WHERE topic='project_deleted' AND entity_id=?1", [&repo])?;

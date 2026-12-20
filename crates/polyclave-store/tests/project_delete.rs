@@ -44,6 +44,7 @@ fn setup() -> (tempfile::TempDir, Store) {
                 INSERT INTO pr_gate_fix_commits VALUES('gate-{name}','ticket-{name}','sha','now');
                 INSERT INTO ticket_lead_merges(ticket_id,run_id,result_sha,merged_sha,merger,verified_at) VALUES('ticket-{name}','run-{name}','result','merged','merge-reviewer','now');
                 INSERT INTO admission_policies(repo_cwd,updated_at) VALUES('{repo}','now');
+                INSERT INTO project_control_state(repo_cwd,updated_at) VALUES('{repo}','now');
                 INSERT INTO project_settings(repo_cwd,updated_at) VALUES('{repo}','now');
                 INSERT INTO project_branch_cleanups VALUES('{repo}','now','{{}}');
                 INSERT INTO merge_branch_cleanups VALUES('gate-{name}','{repo}','now','{{}}');
@@ -90,6 +91,7 @@ const DELETED_TABLES: &[&str] = &[
     "pr_gate_fix_commits",
     "ticket_lead_merges",
     "admission_policies",
+    "project_control_state",
     "project_settings",
     "project_branch_cleanups",
     "merge_branch_cleanups",
@@ -210,6 +212,7 @@ fn all_project_tables_are_classified_and_deleted() {
                 ("pr_gate_checks", "pr_gate_id='gate-b'", 1),
                 ("pr_gate_fix_commits", "pr_gate_id='gate-b'", 1),
                 ("admission_policies", "repo_cwd='/b'", 1),
+                ("project_control_state", "repo_cwd='/b'", 1),
                 ("project_settings", "repo_cwd='/b'", 1),
                 ("project_branch_cleanups", "repo_cwd='/b'", 1),
                 ("merge_branch_cleanups", "repo_cwd='/b'", 1),

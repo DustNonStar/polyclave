@@ -73,6 +73,8 @@ pub use http::{mesh_router, router};
 #[cfg(test)]
 use tools::tool_list;
 #[cfg(test)]
+mod control_mode_tests;
+#[cfg(test)]
 mod gate_and_vendor_tests;
 #[cfg(test)]
 mod project_delete_tests;
@@ -2247,8 +2249,9 @@ impl Hub {
     /// drive the production wiring instead of a hand-built copy.
     pub fn scm_observer(&self, scm: Arc<dyn ScmClient>) -> ScmObserver {
         let hub = self.clone();
-        ScmObserver::new(self.store.clone(), scm)
-            .with_wake(Arc::new(move |session: &str| hub.kick(session.to_owned())))
+        ScmObserver::new(self.store.clone(), scm).with_wake(Arc::new(move |session: &str| {
+            hub.kick_if_internal_control(session.to_owned())
+        }))
     }
     /// Starts the SCM observer. Each event goes to the Hub that owns the Run it
     /// is about — resolved per gate, so a project registered after startup is
@@ -3984,7 +3987,7 @@ impl Hub {
             .hub_enqueue_external(&run.hub_session_id, &format!("pr_gate_offer:{id}"), &text)
             .is_ok()
         {
-            self.kick(run.hub_session_id.clone());
+            self.kick_if_internal_control(run.hub_session_id.clone());
         }
         let run_id = id.to_owned();
         let has_allowed_paths = self.store.read(move |db| {
@@ -4036,7 +4039,7 @@ impl Hub {
                 )
                 .is_ok()
             {
-                self.kick(run.hub_session_id.clone());
+                self.kick_if_internal_control(run.hub_session_id.clone());
             }
         }
     }
@@ -4825,9 +4828,20 @@ impl Hub {
             })
             .await;
             if let Ok(Ok(Some(session))) = receipt {
-                hub.kick(session);
+                hub.kick_if_internal_control(session);
             }
         });
+    }
+    pub(crate) fn kick_if_internal_control(&self, session: String) {
+        match self.store.session_is_external_hub_mode(&session) {
+            Ok(true) => {}
+            Ok(false) => self.kick(session),
+            Err(err) => {
+                eprintln!(
+                    "Skipping automatic Hub wake for session {session}: failed to read control mode: {err}"
+                );
+            }
+        }
     }
     pub fn kick(&self, session: String) {
         let mut active = self.lifecycle.sessions.lock().unwrap();
