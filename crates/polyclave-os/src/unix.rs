@@ -1342,6 +1342,46 @@ pub fn process_start_key(pid: u32) -> Option<u64> {
     }
 }
 
+/// Result of inspecting a macOS process's IPv4/IPv6 sockets.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NetworkSocketStatus {
+    /// Confirmed no socket descriptors, or only non-network, closed, or
+    /// unconnected IP sockets.
+    NoRelevantSocket,
+    /// At least one listening IPv4/IPv6 TCP socket, no active connection, and
+    /// all socket descriptors inspected cleanly.
+    ListeningTcp,
+    /// At least one active IPv4/IPv6 network socket (non-listening, non-closed
+    /// TCP, or connected/connecting IPv4/IPv6 socket).
+    ActiveTraffic,
+    /// Inspection failed, was denied, truncated, exceeded bounds, or encountered
+    /// unexpected socket metadata.
+    Inconclusive,
+}
+
+/// Default per-inspection wall-clock bound for [`inspect_network_sockets`].
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SOCKET_INSPECT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Inspects IPv4/IPv6 sockets owned by `pid` on macOS using native `libproc`
+/// descriptor queries (`PROC_PIDLISTFDS` + `PROC_PIDFDSOCKETINFO`), bounded by
+/// `deadline` and descriptor count caps.
+#[cfg(target_os = "macos")]
+pub fn inspect_network_sockets_until(pid: u32, deadline: Instant) -> NetworkSocketStatus {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return NetworkSocketStatus::Inconclusive;
+    }
+    macos_inspect_network_sockets_until(pid as i32, deadline)
+}
+
+/// Convenience wrapper around [`inspect_network_sockets_until`] using
+/// [`DEFAULT_SOCKET_INSPECT_TIMEOUT`].
+#[cfg(target_os = "macos")]
+pub fn inspect_network_sockets(pid: u32) -> NetworkSocketStatus {
+    inspect_network_sockets_until(pid, Instant::now() + DEFAULT_SOCKET_INSPECT_TIMEOUT)
+}
+
 /// Returns `true` when `pid` holds a host-visible active IPv4/IPv6 network
 /// connection (non-listening TCP or connected UDP socket).
 pub fn has_active_network_connection(pid: u32) -> bool {
@@ -1350,7 +1390,10 @@ pub fn has_active_network_connection(pid: u32) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        macos_has_active_network_connection(pid as i32)
+        matches!(
+            inspect_network_sockets(pid),
+            NetworkSocketStatus::ActiveTraffic
+        )
     }
     #[cfg(target_os = "linux")]
     {
@@ -1363,72 +1406,261 @@ pub fn has_active_network_connection(pid: u32) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn macos_has_active_network_connection(pid: i32) -> bool {
-    let bytes =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if bytes <= 0 {
-        return false;
-    }
-    let elem_size = std::mem::size_of::<libc::proc_fdinfo>();
-    let count = (bytes as usize / elem_size).saturating_add(16);
-    let mut fds = vec![
-        libc::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0,
-        };
-        count
-    ];
-    let buf_bytes = (fds.len() * elem_size) as i32;
-    let got = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            fds.as_mut_ptr().cast(),
-            buf_bytes,
-        )
-    };
-    if got <= 0 {
-        return false;
-    }
-    let actual = (got as usize / elem_size).min(fds.len());
-    let has_socket = fds[..actual]
-        .iter()
-        .any(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32);
-    if !has_socket {
-        return false;
-    }
-    let lsof = if Path::new("/usr/sbin/lsof").is_file() {
-        "/usr/sbin/lsof"
-    } else {
-        "lsof"
-    };
-    let Ok(output) = Command::new(lsof)
-        .args([
-            "-b",
-            "-a",
-            "-p",
-            &pid.to_string(),
-            "-i",
-            "-n",
-            "-P",
-            "-F",
-            "Tn",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    parse_lsof_has_active_inet(&String::from_utf8_lossy(&output.stdout))
+/// ABI constants for Darwin `struct socket_fdinfo` (`<sys/proc_info.h>`),
+/// verified identically on x86_64 and arm64.
+#[cfg(any(target_os = "macos", test))]
+mod macos_socket_abi {
+    pub const SOCKET_FDINFO_SIZE: usize = 792;
+    pub const OFF_SOI_FAMILY: usize = 184;
+    pub const OFF_SOI_STATE: usize = 192;
+    pub const OFF_SOI_KIND: usize = 256;
+    pub const OFF_IN_FPORT: usize = 264;
+    pub const OFF_TCP_STATE: usize = 344;
+
+    pub const AF_INET: i32 = 2;
+    pub const AF_INET6: i32 = 30;
+
+    pub const SOCKINFO_IN: i32 = 1;
+    pub const SOCKINFO_TCP: i32 = 2;
+
+    pub const SOI_S_ISCONNECTED: i16 = 0x0002;
+    pub const SOI_S_ISCONNECTING: i16 = 0x0004;
+
+    pub const TSI_S_CLOSED: i32 = 0;
+    pub const TSI_S_LISTEN: i32 = 1;
+    pub const TSI_S_SYN_SENT: i32 = 2;
+    pub const TSI_S_TIME_WAIT: i32 = 10;
+
+    #[cfg(target_os = "macos")]
+    pub const PROC_PIDFDSOCKETINFO: i32 = 3;
 }
 
 #[cfg(any(target_os = "macos", test))]
+fn read_i16_ne(buf: &[u8], offset: usize) -> i16 {
+    i16::from_ne_bytes([buf[offset], buf[offset + 1]])
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn read_i32_ne(buf: &[u8], offset: usize) -> i32 {
+    i32::from_ne_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ])
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_macos_socket_fdinfo(buf: &[u8]) -> NetworkSocketStatus {
+    use macos_socket_abi::*;
+    if buf.len() != SOCKET_FDINFO_SIZE {
+        return NetworkSocketStatus::Inconclusive;
+    }
+    let family = read_i32_ne(buf, OFF_SOI_FAMILY);
+    if family <= 0 {
+        return NetworkSocketStatus::Inconclusive;
+    }
+    if family != AF_INET && family != AF_INET6 {
+        return NetworkSocketStatus::NoRelevantSocket;
+    }
+    let kind = read_i32_ne(buf, OFF_SOI_KIND);
+    match kind {
+        SOCKINFO_TCP => match read_i32_ne(buf, OFF_TCP_STATE) {
+            TSI_S_CLOSED => NetworkSocketStatus::NoRelevantSocket,
+            TSI_S_LISTEN => NetworkSocketStatus::ListeningTcp,
+            TSI_S_SYN_SENT..=TSI_S_TIME_WAIT => NetworkSocketStatus::ActiveTraffic,
+            _ => NetworkSocketStatus::Inconclusive,
+        },
+        SOCKINFO_IN => {
+            let fport = read_i32_ne(buf, OFF_IN_FPORT);
+            let soi_state = read_i16_ne(buf, OFF_SOI_STATE);
+            if fport != 0 || (soi_state & (SOI_S_ISCONNECTED | SOI_S_ISCONNECTING)) != 0 {
+                NetworkSocketStatus::ActiveTraffic
+            } else {
+                NetworkSocketStatus::NoRelevantSocket
+            }
+        }
+        _ => NetworkSocketStatus::Inconclusive,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn inspect_macos_fds_with<F, N>(
+    socket_fds: &[i32],
+    truncated: bool,
+    deadline: Instant,
+    mut now: N,
+    mut inspect_fd: F,
+) -> NetworkSocketStatus
+where
+    F: FnMut(i32) -> NetworkSocketStatus,
+    N: FnMut() -> Instant,
+{
+    const MAX_SOCKET_FDS: usize = 1024;
+    if socket_fds.is_empty() {
+        return if truncated {
+            NetworkSocketStatus::Inconclusive
+        } else {
+            NetworkSocketStatus::NoRelevantSocket
+        };
+    }
+    let mut saw_listening = false;
+    let mut saw_inconclusive = truncated;
+    for (idx, &fd) in socket_fds.iter().enumerate() {
+        if idx >= MAX_SOCKET_FDS || now() >= deadline {
+            saw_inconclusive = true;
+            break;
+        }
+        match inspect_fd(fd) {
+            NetworkSocketStatus::ActiveTraffic => return NetworkSocketStatus::ActiveTraffic,
+            NetworkSocketStatus::ListeningTcp => saw_listening = true,
+            NetworkSocketStatus::Inconclusive => saw_inconclusive = true,
+            NetworkSocketStatus::NoRelevantSocket => {}
+        }
+    }
+    if saw_inconclusive {
+        NetworkSocketStatus::Inconclusive
+    } else if saw_listening {
+        NetworkSocketStatus::ListeningTcp
+    } else {
+        NetworkSocketStatus::NoRelevantSocket
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_errno() {
+    unsafe {
+        *libc::__error() = 0;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn list_macos_socket_fds(pid: i32, deadline: Instant) -> Result<(Vec<i32>, bool), ()> {
+    const MAX_LIST_FDS: usize = 16_384;
+    const LIST_FDS_SLACK: usize = 64;
+    const LIST_FDS_MAX_ATTEMPTS: usize = 2;
+
+    if Instant::now() >= deadline {
+        return Err(());
+    }
+    clear_errno();
+    let bytes =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if bytes < 0 {
+        return Err(());
+    }
+    if bytes == 0 {
+        return if io::Error::last_os_error().raw_os_error() == Some(0) {
+            Ok((Vec::new(), false))
+        } else {
+            Err(())
+        };
+    }
+    let elem_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let hinted = bytes as usize / elem_size;
+    if hinted > MAX_LIST_FDS {
+        return Err(());
+    }
+    let mut cap = hinted.saturating_add(LIST_FDS_SLACK).min(MAX_LIST_FDS);
+    for attempt in 0..LIST_FDS_MAX_ATTEMPTS {
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        let mut fds = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            cap
+        ];
+        let buf_bytes = (fds.len() * elem_size) as i32;
+        clear_errno();
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                buf_bytes,
+            )
+        };
+        if got < 0 {
+            return Err(());
+        }
+        if got == 0 {
+            return if io::Error::last_os_error().raw_os_error() == Some(0) {
+                Ok((Vec::new(), false))
+            } else {
+                Err(())
+            };
+        }
+        let actual = (got as usize / elem_size).min(fds.len());
+        let truncated = actual >= fds.len();
+        if truncated && attempt + 1 < LIST_FDS_MAX_ATTEMPTS && cap < MAX_LIST_FDS {
+            cap = cap.saturating_mul(2).min(MAX_LIST_FDS);
+            continue;
+        }
+        let socket_fds = fds[..actual]
+            .iter()
+            .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+            .map(|fd| fd.proc_fd)
+            .collect();
+        return Ok((socket_fds, truncated));
+    }
+    Err(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_inspect_single_socket_fd(pid: i32, fd: i32) -> NetworkSocketStatus {
+    use macos_socket_abi::{PROC_PIDFDSOCKETINFO, SOCKET_FDINFO_SIZE};
+
+    #[repr(C, align(8))]
+    struct SocketFdInfoBuf([u8; SOCKET_FDINFO_SIZE]);
+
+    let mut buf = SocketFdInfoBuf([0u8; SOCKET_FDINFO_SIZE]);
+    for _ in 0..2 {
+        clear_errno();
+        let got = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDSOCKETINFO,
+                buf.0.as_mut_ptr().cast(),
+                SOCKET_FDINFO_SIZE as i32,
+            )
+        };
+        if got == SOCKET_FDINFO_SIZE as i32 {
+            return classify_macos_socket_fdinfo(&buf.0);
+        }
+        if got <= 0 {
+            match io::Error::last_os_error().raw_os_error() {
+                // Socket closed or descriptor reused as non-socket between calls.
+                Some(libc::EBADF | libc::ENOENT | libc::ENOTSOCK) => {
+                    return NetworkSocketStatus::NoRelevantSocket;
+                }
+                Some(libc::EINTR) => continue,
+                _ => return NetworkSocketStatus::Inconclusive,
+            }
+        }
+        return NetworkSocketStatus::Inconclusive;
+    }
+    NetworkSocketStatus::Inconclusive
+}
+
+#[cfg(target_os = "macos")]
+fn macos_inspect_network_sockets_until(pid: i32, deadline: Instant) -> NetworkSocketStatus {
+    let Ok((socket_fds, truncated)) = list_macos_socket_fds(pid, deadline) else {
+        return NetworkSocketStatus::Inconclusive;
+    };
+    if socket_fds.is_empty() && !truncated {
+        return NetworkSocketStatus::NoRelevantSocket;
+    }
+    inspect_macos_fds_with(&socket_fds, truncated, deadline, Instant::now, |fd| {
+        macos_inspect_single_socket_fd(pid, fd)
+    })
+}
+
+#[cfg(test)]
 fn parse_lsof_has_active_inet(stdout: &str) -> bool {
     for line in stdout.lines() {
         if let Some(name) = line.strip_prefix('n') {
@@ -2408,5 +2640,437 @@ printf "%s\n" "$$" > "$1.tmp" && mv "$1.tmp" "$1"
             false,
             &inodes
         ));
+    }
+
+    fn make_socket_fdinfo(
+        family: i32,
+        kind: i32,
+        soi_state: i16,
+        fport: i32,
+        tcp_state: i32,
+    ) -> Vec<u8> {
+        use super::macos_socket_abi::*;
+        let mut buf = vec![0u8; SOCKET_FDINFO_SIZE];
+        buf[OFF_SOI_FAMILY..OFF_SOI_FAMILY + 4].copy_from_slice(&family.to_ne_bytes());
+        buf[OFF_SOI_STATE..OFF_SOI_STATE + 2].copy_from_slice(&soi_state.to_ne_bytes());
+        buf[OFF_SOI_KIND..OFF_SOI_KIND + 4].copy_from_slice(&kind.to_ne_bytes());
+        buf[OFF_IN_FPORT..OFF_IN_FPORT + 4].copy_from_slice(&fport.to_ne_bytes());
+        buf[OFF_TCP_STATE..OFF_TCP_STATE + 4].copy_from_slice(&tcp_state.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn classify_macos_socket_fdinfo_distinguishes_active_listening_non_network_and_malformed() {
+        use super::macos_socket_abi::*;
+        use super::{classify_macos_socket_fdinfo, NetworkSocketStatus};
+
+        for family in [AF_INET, AF_INET6] {
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(
+                    family,
+                    SOCKINFO_TCP,
+                    0,
+                    0,
+                    TSI_S_CLOSED
+                )),
+                NetworkSocketStatus::NoRelevantSocket
+            );
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(
+                    family,
+                    SOCKINFO_TCP,
+                    0,
+                    0,
+                    TSI_S_LISTEN
+                )),
+                NetworkSocketStatus::ListeningTcp
+            );
+            for state in TSI_S_SYN_SENT..=TSI_S_TIME_WAIT {
+                assert_eq!(
+                    classify_macos_socket_fdinfo(&make_socket_fdinfo(
+                        family,
+                        SOCKINFO_TCP,
+                        0,
+                        0,
+                        state
+                    )),
+                    NetworkSocketStatus::ActiveTraffic,
+                    "family={family} tcp_state={state}"
+                );
+            }
+            // Reserved or invalid TCP states are inconclusive.
+            for bad_state in [-1, 11, 99] {
+                assert_eq!(
+                    classify_macos_socket_fdinfo(&make_socket_fdinfo(
+                        family,
+                        SOCKINFO_TCP,
+                        0,
+                        0,
+                        bad_state
+                    )),
+                    NetworkSocketStatus::Inconclusive
+                );
+            }
+            // Unconnected UDP / IN socket is not active traffic.
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(family, SOCKINFO_IN, 0, 0, 0)),
+                NetworkSocketStatus::NoRelevantSocket
+            );
+            // Connected / connecting UDP / IN socket is active traffic.
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(family, SOCKINFO_IN, 0, 443, 0)),
+                NetworkSocketStatus::ActiveTraffic
+            );
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(
+                    family,
+                    SOCKINFO_IN,
+                    SOI_S_ISCONNECTED,
+                    0,
+                    0
+                )),
+                NetworkSocketStatus::ActiveTraffic
+            );
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(
+                    family,
+                    SOCKINFO_IN,
+                    SOI_S_ISCONNECTING,
+                    0,
+                    0
+                )),
+                NetworkSocketStatus::ActiveTraffic
+            );
+            // Unknown socket kind for AF_INET / AF_INET6 is inconclusive.
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(family, 0, 0, 0, 0)),
+                NetworkSocketStatus::Inconclusive
+            );
+            assert_eq!(
+                classify_macos_socket_fdinfo(&make_socket_fdinfo(family, 99, 0, 0, 0)),
+                NetworkSocketStatus::Inconclusive
+            );
+        }
+
+        // Ordinary non-network sockets (even connected AF_UNIX socketpair) are not active traffic.
+        const AF_UNIX_VAL: i32 = 1;
+        const AF_ROUTE_VAL: i32 = 17;
+        const AF_SYSTEM_VAL: i32 = 32;
+        assert_eq!(
+            classify_macos_socket_fdinfo(&make_socket_fdinfo(
+                AF_UNIX_VAL,
+                3,
+                SOI_S_ISCONNECTED,
+                58414,
+                0
+            )),
+            NetworkSocketStatus::NoRelevantSocket
+        );
+        assert_eq!(
+            classify_macos_socket_fdinfo(&make_socket_fdinfo(AF_ROUTE_VAL, 0, 0, 0, 0)),
+            NetworkSocketStatus::NoRelevantSocket
+        );
+        assert_eq!(
+            classify_macos_socket_fdinfo(&make_socket_fdinfo(AF_SYSTEM_VAL, 6, 0, 0, 0)),
+            NetworkSocketStatus::NoRelevantSocket
+        );
+
+        // Zeroed/negative family or wrong buffer length is inconclusive.
+        assert_eq!(
+            classify_macos_socket_fdinfo(&make_socket_fdinfo(0, 0, 0, 0, 0)),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert_eq!(
+            classify_macos_socket_fdinfo(&make_socket_fdinfo(-1, 0, 0, 0, 0)),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert_eq!(
+            classify_macos_socket_fdinfo(&[]),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert_eq!(
+            classify_macos_socket_fdinfo(&vec![0u8; SOCKET_FDINFO_SIZE - 1]),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert_eq!(
+            classify_macos_socket_fdinfo(&vec![0u8; SOCKET_FDINFO_SIZE + 1]),
+            NetworkSocketStatus::Inconclusive
+        );
+    }
+
+    #[test]
+    fn inspect_macos_fds_with_enforces_precedence_and_bounds() {
+        use super::{inspect_macos_fds_with, NetworkSocketStatus};
+
+        let base = Instant::now();
+        let future = base + Duration::from_secs(10);
+
+        // Cheap no-socket path: callback is never invoked.
+        let mut calls = 0usize;
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[],
+                false,
+                future,
+                || base,
+                |_| {
+                    calls += 1;
+                    NetworkSocketStatus::ActiveTraffic
+                }
+            ),
+            NetworkSocketStatus::NoRelevantSocket
+        );
+        assert_eq!(calls, 0);
+
+        // Truncated empty list is inconclusive.
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[],
+                true,
+                future,
+                || base,
+                |_| {
+                    calls += 1;
+                    NetworkSocketStatus::NoRelevantSocket
+                }
+            ),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert_eq!(calls, 0);
+
+        // Listening + non-network => ListeningTcp.
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[1, 2],
+                false,
+                future,
+                || base,
+                |fd| match fd {
+                    1 => NetworkSocketStatus::ListeningTcp,
+                    _ => NetworkSocketStatus::NoRelevantSocket,
+                }
+            ),
+            NetworkSocketStatus::ListeningTcp
+        );
+
+        // Listening + inconclusive => Inconclusive.
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[1, 2],
+                false,
+                future,
+                || base,
+                |fd| match fd {
+                    1 => NetworkSocketStatus::ListeningTcp,
+                    _ => NetworkSocketStatus::Inconclusive,
+                }
+            ),
+            NetworkSocketStatus::Inconclusive
+        );
+
+        // ActiveTraffic beats ListeningTcp and Inconclusive and short-circuits.
+        let mut seen = Vec::new();
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[1, 2, 3, 4],
+                true,
+                future,
+                || base,
+                |fd| {
+                    seen.push(fd);
+                    match fd {
+                        1 => NetworkSocketStatus::ListeningTcp,
+                        2 => NetworkSocketStatus::Inconclusive,
+                        3 => NetworkSocketStatus::ActiveTraffic,
+                        _ => NetworkSocketStatus::NoRelevantSocket,
+                    }
+                }
+            ),
+            NetworkSocketStatus::ActiveTraffic
+        );
+        assert_eq!(seen, vec![1, 2, 3]);
+
+        // Truncated list with only NoRelevantSocket is inconclusive.
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[1],
+                true,
+                future,
+                || base,
+                |_| NetworkSocketStatus::NoRelevantSocket
+            ),
+            NetworkSocketStatus::Inconclusive
+        );
+
+        // Expired deadline before first fd never calls inspector.
+        let mut called = false;
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[1, 2],
+                false,
+                base,
+                || base,
+                |_| {
+                    called = true;
+                    NetworkSocketStatus::NoRelevantSocket
+                }
+            ),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert!(!called);
+
+        // Deadline expiring mid-scan after ListeningTcp returns Inconclusive.
+        let mut ticks = 0usize;
+        assert_eq!(
+            inspect_macos_fds_with(
+                &[1, 2],
+                false,
+                future,
+                || {
+                    ticks += 1;
+                    if ticks == 1 {
+                        base
+                    } else {
+                        future
+                    }
+                },
+                |_| NetworkSocketStatus::ListeningTcp
+            ),
+            NetworkSocketStatus::Inconclusive
+        );
+
+        // FD count bound stops at 1024 and reports Inconclusive when not ActiveTraffic.
+        let many: Vec<i32> = (0..1025).collect();
+        let mut inspected = 0usize;
+        assert_eq!(
+            inspect_macos_fds_with(
+                &many,
+                false,
+                future,
+                || base,
+                |_| {
+                    inspected += 1;
+                    NetworkSocketStatus::NoRelevantSocket
+                }
+            ),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert_eq!(inspected, 1024);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_inspect_network_sockets_distinguishes_live_sockets() {
+        use super::{
+            has_active_network_connection, inspect_network_sockets, inspect_network_sockets_until,
+            NetworkSocketStatus,
+        };
+        use std::io::{BufRead, BufReader};
+
+        // Invalid and privileged PIDs.
+        assert_eq!(
+            inspect_network_sockets(0),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert!(!has_active_network_connection(0));
+        assert_eq!(
+            inspect_network_sockets(u32::MAX),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert_eq!(
+            inspect_network_sockets(1),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert!(!has_active_network_connection(1));
+
+        // Already-expired deadline is bounded and inconclusive.
+        assert_eq!(
+            inspect_network_sockets_until(std::process::id(), Instant::now()),
+            NetworkSocketStatus::Inconclusive
+        );
+
+        // Exited and reaped child is inconclusive.
+        let mut exited = Command::new("/usr/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let exited_pid = exited.id();
+        assert!(exited.wait().unwrap().success());
+        assert_eq!(
+            inspect_network_sockets(exited_pid),
+            NetworkSocketStatus::Inconclusive
+        );
+        assert!(!has_active_network_connection(exited_pid));
+
+        // Synchronized helper child stepping through socket states with no fixed sleeps.
+        let py = r#"
+import socket, sys
+def sync(label):
+    sys.stdout.write(label + "\n")
+    sys.stdout.flush()
+    if not sys.stdin.readline():
+        sys.exit(0)
+
+sync("none")
+
+sp = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+sync("unix")
+sp[0].close()
+sp[1].close()
+
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u.bind(("127.0.0.1", 0))
+sync("udp4")
+u.close()
+
+t4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+t4.bind(("127.0.0.1", 0))
+t4.listen(1)
+sync("tcp4_listen")
+t4.close()
+
+t6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+t6.bind(("::1", 0))
+t6.listen(1)
+sync("tcp6_listen")
+t6.close()
+"#;
+        let mut child = Command::new("/usr/bin/python3")
+            .args(["-u", "-c", py])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _guard = KillOnDrop(vec![pid as i32]);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+        let expected = [
+            ("none", NetworkSocketStatus::NoRelevantSocket),
+            ("unix", NetworkSocketStatus::NoRelevantSocket),
+            ("udp4", NetworkSocketStatus::NoRelevantSocket),
+            ("tcp4_listen", NetworkSocketStatus::ListeningTcp),
+            ("tcp6_listen", NetworkSocketStatus::ListeningTcp),
+        ];
+        for (label, want) in expected {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), label);
+            let got = inspect_network_sockets(pid);
+            assert_eq!(got, want, "phase={label}");
+            assert!(
+                !has_active_network_connection(pid),
+                "phase={label} must not count as active traffic"
+            );
+            stdin.write_all(b"next\n").unwrap();
+            stdin.flush().unwrap();
+        }
+        drop(stdin);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "helper exited with {status}");
     }
 }

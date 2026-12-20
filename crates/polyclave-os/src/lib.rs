@@ -33,6 +33,11 @@ pub use platform::{
     is_owned_by_current_user, process_identity, process_start_key, scope_children, scope_subtree,
     stop_single_process, write_private_file,
 };
+#[cfg(target_os = "macos")]
+pub use platform::{
+    inspect_network_sockets, inspect_network_sockets_until, NetworkSocketStatus,
+    DEFAULT_SOCKET_INSPECT_TIMEOUT,
+};
 
 /// Sample of a live process belonging to a turn scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
