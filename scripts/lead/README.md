@@ -1,12 +1,14 @@
 # Lead playbook (on the user's machine)
 
-## Current dispatch · 2026-12-19
+## Dispatch procedure after explicit resume · 2026-12-20
 
-Apply the Review cadence in AGENTS.md. Workers run relevant checks per Task. Send a final-code signal with SHA immediately so Astra can start the host suite during independent review. Include in review prompts: read the whole diff, run bounded targeted checks only, no workspace suite, report sandbox gaps. Send a concise verdict and fenced report. Route mechanical findings to Astra for verification before spending another Run. Never call RunPod or GitHub MCP tools in any test, probe or check. Repeat this in every dispatch.
+Check NEXT.md first. A pause overrides all dispatch examples below.
+
+Apply the Review cadence in AGENTS.md. Workers run relevant checks per Task. Send a final-code signal with SHA immediately so the merge reviewer can start the host suite during independent review. Include in review prompts: read the whole diff, run bounded targeted checks only, no workspace suite, report sandbox gaps. Send a concise verdict and fenced report. Route mechanical findings to the merge reviewer for verification before spending another Run. Never call RunPod or GitHub MCP tools in any test, probe or check. Repeat this in every dispatch.
 
 ## Planning after the audit
 
-Read [NEXT.md](../../NEXT.md), the [lead notes](../../docs/lessons/lead.md) and the relevant [module](../../docs/superpowers/plans/v5/58-roadmap.md). Dispatch only the active job assigned by Astra. NEXT.md supersedes historical model and job examples below. Do not change the model roster or use a paid fallback based on a local installation alone.
+Read [NEXT.md](../../NEXT.md), the [lead notes](../../docs/lessons/lead.md) and the relevant [module](../../docs/superpowers/plans/v5/58-roadmap.md). Dispatch only the active job authorized in NEXT.md by the active merge reviewer. NEXT.md supersedes historical model and job examples below. Do not change the model roster or use a paid fallback based on a local installation alone.
 
 For each job, cite the tracking key, affected member IDs, evidence limits and one real-path acceptance check. Keep checks for other platforms separate. At merge, record new reusable lessons in the appropriate [role file](../../docs/lessons/README.md) alongside the verdict. Preserve the existing review and merge protocol until an authorized change replaces it: the lead branch flow in [AGENTS.md](../../AGENTS.md) governs, so only the merge reviewer merges into `main`. The host push, PR and CI steps below apply only to projects that use GitHub; a local-only project uses the host checks instead.
 
