@@ -117,7 +117,7 @@ How this file works (user, 2026-12-16): it holds this index, the current state, 
 
 ## Current state (2026-12-20)
 
-- **Active:** m02-run-grants merged, awaiting settlement. The user resumed development on 2026-12-19. Astra plans and reviews, checks every 20 minutes and proceeds one job at a time under NEXT.md. Manager acceptance and grouped receipts are design only.
+- **Active:** m02-acp-phase. Worker grants and the 20-minute interval landed in 397b328. t9bcb8c26 closed done with two verified ancestors. The user resumed development on 2026-12-19. Astra plans and reviews, checks every 20 minutes and proceeds one job at a time under NEXT.md. Manager acceptance and grouped receipts are design only.
 - **Next:** remaining M02 isolation and effective inventory verification, M09 Manager base and M10.
 - **Dispatch models:** AGY Helium high or verified xhigh for Workers, DeepSeek Flash max for independent review. No silent substitution.
 - **On hold (user):** the dsh review of the cloud/* branches (message 2401) waits for the user.
