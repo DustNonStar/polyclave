@@ -4,7 +4,7 @@
 
 ## Active job · m02-run-grants
 
-[Work list](docs/superpowers/plans/2026-12-20-polyclave-v5-m02-run-grants.md). The user authorized continued work in roadmap order. One job at a time, with a 5-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
+[Work list](docs/superpowers/plans/2026-12-20-polyclave-v5-m02-run-grants.md). The user authorized continued work in roadmap order. One job at a time, with a 20-minute reviewer check. Loose gaps first, then M02 tool safety, M09 Manager base, M10. Escalate product decisions, unavailable models and quota limits. Never use RunPod or GitHub MCP tools in tests, probes or checks.
 
 ## Order (user, 2026-12-18)
 
