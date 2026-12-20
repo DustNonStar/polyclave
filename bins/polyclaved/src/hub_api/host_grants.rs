@@ -9,9 +9,11 @@ use polyclave_hub::{
     cli_provider::{CENTRAL_TOOLS, HUB_TOOLS},
     Error, Result as HubResult,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::Arc;
 use std::{collections::BTreeSet, fmt, sync::OnceLock};
 
 pub(super) const HOST_SERVICE_NAME: &str = "polyclave-hub";
@@ -83,6 +85,7 @@ impl std::error::Error for HostGrantError {}
 pub(super) struct HostGrant {
     role: HostRole,
     tools: Vec<Value>,
+    api_tools: Vec<Value>,
     allowed_names: BTreeSet<String>,
 }
 
@@ -104,9 +107,37 @@ impl HostGrant {
         self.tools.clone()
     }
 
+    pub(super) fn api_tools_cloned(&self) -> Vec<Value> {
+        self.api_tools.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn tools(&self) -> &[Value] {
         &self.tools
+    }
+
+    #[cfg(test)]
+    pub(super) fn api_tools(&self) -> &[Value] {
+        &self.api_tools
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum ResolvedHostGrant {
+    Static(&'static HostGrant),
+    #[cfg(test)]
+    Dynamic(Arc<HostGrant>),
+}
+
+impl std::ops::Deref for ResolvedHostGrant {
+    type Target = HostGrant;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(grant) => grant,
+            #[cfg(test)]
+            Self::Dynamic(grant) => grant.as_ref(),
+        }
     }
 }
 
@@ -220,9 +251,18 @@ pub(super) fn validate_host_catalog(
         }
     }
 
+    let api_tools = declared
+        .iter()
+        .map(|v| {
+            json!({"type":"function","function":{
+                "name":v["name"],"description":v["description"],"parameters":v["inputSchema"]}})
+        })
+        .collect();
+
     Ok(HostGrant {
         role,
         tools: declared.to_vec(),
+        api_tools,
         allowed_names: seen,
     })
 }
@@ -260,8 +300,20 @@ pub(super) fn checked_host_grant(raw_role: &str) -> HubResult<&'static HostGrant
     static_grant(role).map_err(|_| Error::Policy)
 }
 
+#[cfg(test)]
+pub(super) fn checked_host_grant_with_catalog(
+    raw_role: &str,
+    declared: &[Value],
+) -> HubResult<ResolvedHostGrant> {
+    let role = HostRole::parse_exact(raw_role).ok_or(Error::Policy)?;
+    let grant = validate_host_catalog(role, HUB_TOOLS, CENTRAL_TOOLS, declared)
+        .map_err(|_| Error::Policy)?;
+    Ok(ResolvedHostGrant::Dynamic(Arc::new(grant)))
+}
+
 /// Infallible compatibility wrapper for `tools::tool_list(bool)`.
 /// Exposes zero tools if static catalog validation ever fails.
+#[cfg(test)]
 pub(super) fn checked_tool_list(hub: bool) -> Vec<Value> {
     let role = if hub {
         HostRole::Hub
@@ -276,7 +328,10 @@ pub(super) fn checked_tool_list(hub: bool) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub_api::{Stop, ToolScope};
+    use crate::hub_api::{
+        broadcast, http, params, post, ChatMessage, Hub, HubModelProvider, HubReply, HubRequest,
+        HubTurn, Mutex, ProviderEvent, ProviderFuture, Role, Router, StatusCode, Stop, ToolScope,
+    };
     use serde_json::json;
 
     #[test]
@@ -716,6 +771,800 @@ mod tests {
             static_declaration_build_count(),
             warmed_builds,
             "per-call dispatch rebuilt static JSON tool declarations"
+        );
+
+        hub.close().await;
+    }
+
+    #[derive(Default)]
+    struct RecordingApiProvider {
+        requests: Mutex<Vec<HubRequest>>,
+        replies: Mutex<std::collections::VecDeque<HubReply>>,
+    }
+
+    impl RecordingApiProvider {
+        fn with_replies(replies: Vec<HubReply>) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.into_iter().collect()),
+            }
+        }
+
+        fn recorded(&self) -> Vec<HubRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn call_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+    }
+
+    impl HubModelProvider for RecordingApiProvider {
+        fn complete(
+            &self,
+            request: HubRequest,
+            _events: broadcast::Sender<ProviderEvent>,
+        ) -> ProviderFuture<'_> {
+            self.requests.lock().unwrap().push(request);
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| HubReply {
+                    text: "recorded-ok".into(),
+                    ..Default::default()
+                });
+            Box::pin(async move { Ok(reply) })
+        }
+    }
+
+    fn insert_manager_session(hub: &Hub, repo_str: &str) {
+        let repo = repo_str.to_owned();
+        hub.store
+            .write(move |db| {
+                db.execute(
+                    "INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                     VALUES('mgr','Manager','manager',?1,'api','m1','now')",
+                    [&repo],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn authorize_mcp_turn(hub: &Hub, session: &str, req_id: &str) -> HubTurn {
+        hub.store
+            .hub_enqueue(session, req_id, "mcp fixture")
+            .unwrap();
+        let turn = hub
+            .store
+            .hub_claim(session, "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        hub.store.hub_authorize(turn.id, None).unwrap();
+        turn
+    }
+
+    fn corrupt_catalog_variants(role: HostRole) -> Vec<(&'static str, Vec<Value>)> {
+        let base = raw_tool_declarations(role);
+        let mut duplicate = base.clone();
+        duplicate.push(base[0].clone());
+
+        let mut missing = base.clone();
+        missing.pop();
+
+        let mut extra = base.clone();
+        extra.push(json!({
+            "name": "shell_exec",
+            "description": "unexpected extra tool",
+            "inputSchema": {"type": "object", "properties": {}}
+        }));
+
+        let mut malformed = base.clone();
+        malformed[0]["name"] = json!("mcp__other__read_repo_file");
+
+        let mut foreign = base;
+        foreign[0]["service"] = json!("other-service");
+
+        vec![
+            ("duplicate", duplicate),
+            ("missing", missing),
+            ("extra", extra),
+            ("malformed", malformed),
+            ("foreign_service", foreign),
+        ]
+    }
+
+    async fn post_mcp(
+        app: &Router,
+        bearer: Option<&str>,
+        origin: Option<&str>,
+        payload: Value,
+    ) -> (StatusCode, Vec<u8>) {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let mut builder = Request::post("/mcp").header("content-type", "application/json");
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(origin_val) = origin {
+            builder = builder.header("origin", origin_val);
+        }
+        let req = builder.body(Body::from(payload.to_string())).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn http_mcp_tools_list_and_call_enforce_checked_grants_and_preserve_transport() {
+        let (dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let repo_str = dir.path().join("repo").to_str().unwrap().to_owned();
+        insert_manager_session(&hub, &repo_str);
+
+        let hub_turn = authorize_mcp_turn(&hub, "hub", "mcp-hub-valid");
+        let mgr_turn = authorize_mcp_turn(&hub, "mgr", "mcp-mgr-valid");
+        let app = Router::new()
+            .route("/mcp", post(http::mcp))
+            .with_state(hub.clone());
+
+        // Preserved transport protections: origin 403, missing/bad auth 401, secret leak 401.
+        let (status, body) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            Some("https://evil.example"),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.is_empty());
+
+        let (status, body) = post_mcp(
+            &app,
+            None,
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.is_empty());
+
+        let (status, body) = post_mcp(
+            &app,
+            Some("invalid-bearer"),
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.is_empty());
+        assert!(hub.store.last_hub_mcp_activity(hub_turn.id).is_none());
+
+        let (status, body) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_repo_file","arguments":{"rel_path":hub_turn.turn_credential()}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.is_empty());
+
+        // Notification (no id) returns 202 and records activity.
+        let (status, _) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(hub.store.last_hub_mcp_activity(hub_turn.id).is_some());
+
+        // Initialize and ping remain unchanged.
+        let (status, body) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let init: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], HOST_SERVICE_NAME);
+
+        let (status, body) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ping: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ping["result"], json!({}));
+
+        // Valid Hub tools/list equals checked_host_grant("hub").tools().
+        let (status, body) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let hub_list: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            hub_list["result"]["tools"].as_array().unwrap().as_slice(),
+            checked_host_grant("hub").unwrap().tools()
+        );
+
+        // Valid Hub read_repo_file succeeds.
+        let (status, body) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_repo_file","arguments":{"rel_path":"hello.txt"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let hub_read: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(hub_read["result"]["isError"], false);
+        assert!(hub_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("line1"));
+
+        // Valid Manager tools/list equals checked_host_grant("manager").tools() and excludes all central tools.
+        let (status, body) = post_mcp(
+            &app,
+            Some(mgr_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/list"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mgr_list: Value = serde_json::from_slice(&body).unwrap();
+        let mgr_tools = mgr_list["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            mgr_tools.as_slice(),
+            checked_host_grant("manager").unwrap().tools()
+        );
+        let mgr_names: BTreeSet<&str> = mgr_tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for central in CENTRAL_TOOLS {
+            assert!(
+                !mgr_names.contains(central),
+                "manager MCP tools/list must exclude central tool {central}"
+            );
+        }
+
+        // Valid Manager local read succeeds.
+        let (status, body) = post_mcp(
+            &app,
+            Some(mgr_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"read_repo_file","arguments":{"rel_path":"hello.txt"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mgr_read: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mgr_read["result"]["isError"], false);
+        assert!(mgr_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("line1"));
+
+        // Manager calling any central tool through /mcp is refused with zero side effects.
+        for central in CENTRAL_TOOLS {
+            let (status, body) = post_mcp(
+                &app,
+                Some(mgr_turn.turn_credential()),
+                None,
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":central,"arguments":{"title":"blocked","prompt":"blocked","node_id":"n1","action":"worker_run","run_id":"r1","id":"m1","prior":"m0"}}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let resp: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(resp["result"]["isError"], true, "central tool {central}");
+            assert_eq!(resp["result"]["content"][0]["text"], "Tool request refused");
+        }
+        let (ticket_count, run_count, memory_count): (i64, i64, i64) = hub
+            .store
+            .read(|db| {
+                Ok((
+                    db.query_row("SELECT COUNT(*) FROM tickets", [], |r| r.get(0))?,
+                    db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?,
+                    db.query_row("SELECT COUNT(*) FROM memory_items", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((ticket_count, run_count, memory_count), (0, 0, 0));
+
+        // Revoked turn is rejected for both tools/list and tools/call.
+        let revoked_id = mgr_turn.id;
+        hub.store
+            .write(move |db| {
+                db.execute("UPDATE turns SET mcp_revoked=1 WHERE id=?1", [revoked_id])?;
+                Ok(())
+            })
+            .unwrap();
+        for method in ["tools/list", "tools/call"] {
+            let (status, body) = post_mcp(
+                &app,
+                Some(mgr_turn.turn_credential()),
+                None,
+                json!({"jsonrpc":"2.0","id":8,"method":method,"params":{"name":"read_repo_file","arguments":{"rel_path":"hello.txt"}}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(body.is_empty());
+        }
+
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn http_mcp_fails_closed_on_invalid_role_and_corrupt_catalog() {
+        let (dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let repo_str = dir.path().join("repo").to_str().unwrap().to_owned();
+        insert_manager_session(&hub, &repo_str);
+        let app = Router::new()
+            .route("/mcp", post(http::mcp))
+            .with_state(hub.clone());
+
+        // Layer 1: non-hub/manager role and role/mode mismatch fail closed at POST /mcp with 401 and empty body.
+        for (session_role, turn_mode, label) in [
+            ("worker", "hub", "worker-session-hub-mode"),
+            ("worker", "manager", "worker-session-manager-mode"),
+            ("manager", "hub", "manager-session-hub-mode"),
+            ("hub", "manager", "hub-session-manager-mode"),
+        ] {
+            let turn = authorize_mcp_turn(&hub, "hub", label);
+            let sr = session_role.to_owned();
+            let tm = turn_mode.to_owned();
+            let tid = turn.id;
+            hub.store
+                .write(move |db| {
+                    db.execute("UPDATE sessions SET role=?1 WHERE id='hub'", [&sr])?;
+                    db.execute("UPDATE turns SET mode=?1 WHERE id=?2", params![tm, tid])?;
+                    Ok(())
+                })
+                .unwrap();
+
+            for payload in [
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_repo_file","arguments":{"rel_path":"hello.txt"}}}),
+            ] {
+                let (status, body) =
+                    post_mcp(&app, Some(turn.turn_credential()), None, payload).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "case {label}");
+                assert!(body.is_empty(), "must not leak body or tools for {label}");
+                assert!(
+                    !String::from_utf8_lossy(&body).contains(turn.turn_credential()),
+                    "must not leak credential"
+                );
+            }
+            assert!(hub.store.last_hub_mcp_activity(turn.id).is_none());
+
+            // Restore hub role and close out turn before next case.
+            hub.store
+                .write(move |db| {
+                    db.execute("UPDATE sessions SET role='hub' WHERE id='hub'", [])?;
+                    db.execute("UPDATE turns SET mode='hub' WHERE id=?1", [tid])?;
+                    Ok(())
+                })
+                .unwrap();
+            hub.store.hub_end_without_reply(tid, "cancel").unwrap();
+        }
+
+        // Layer 2: defense-in-depth in handle_mcp_scoped rejects invalid roles with 403 and no activity.
+        let hub_turn = authorize_mcp_turn(&hub, "hub", "mcp-scoped-defense");
+        for bad_role in ["", "worker", "HUB", "Manager", "hub ", "manager\n"] {
+            for payload in [
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_repo_file","arguments":{"rel_path":"hello.txt"}}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"initialize"}),
+                json!({"jsonrpc":"2.0","id":4,"method":"ping"}),
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            ] {
+                let resp =
+                    http::handle_mcp_scoped(&hub, hub_turn.id, "hub", bad_role, &repo_str, payload)
+                        .await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "role {bad_role:?}");
+                let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+                assert!(bytes.is_empty(), "must not fabricate empty tools result");
+            }
+            assert!(hub.store.last_hub_mcp_activity(hub_turn.id).is_none());
+        }
+
+        // Corrupt catalogs fail closed through the real POST /mcp route for both Hub and Manager.
+        let mgr_turn = authorize_mcp_turn(&hub, "mgr", "mcp-mgr-corrupt");
+        for (session_role, turn) in [(HostRole::Hub, &hub_turn), (HostRole::Manager, &mgr_turn)] {
+            for (label, bad_catalog) in corrupt_catalog_variants(session_role) {
+                hub.set_host_catalog_override_for_tests(Some(bad_catalog));
+                for payload in [
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                    json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_repo_file","arguments":{"rel_path":"hello.txt"}}}),
+                ] {
+                    let (status, body) =
+                        post_mcp(&app, Some(turn.turn_credential()), None, payload).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::FORBIDDEN,
+                        "{session_role:?} corrupt catalog {label}"
+                    );
+                    assert!(
+                        body.is_empty(),
+                        "{session_role:?} corrupt catalog {label} must not fabricate tools/error details"
+                    );
+                    let text = String::from_utf8_lossy(&body);
+                    assert!(!text.contains(turn.turn_credential()));
+                    assert!(!text.contains("shell_exec"));
+                    assert!(!text.contains("other-service"));
+                }
+                assert!(
+                    hub.store.last_hub_mcp_activity(turn.id).is_none(),
+                    "{session_role:?} corrupt catalog {label} must not record activity"
+                );
+            }
+        }
+
+        // Clearing override restores valid tools/list responses.
+        hub.set_host_catalog_override_for_tests(None);
+        let (status, body) = post_mcp(
+            &app,
+            Some(hub_turn.turn_credential()),
+            None,
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let restored: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            restored["result"]["tools"].as_array().unwrap().len(),
+            HUB_TOOLS.len() + CENTRAL_TOOLS.len()
+        );
+
+        hub.close().await;
+    }
+
+    #[tokio::test]
+    async fn api_turn_and_process_enforce_checked_grants_with_zero_provider_calls_on_invalid_scope()
+    {
+        let (dir, hub, _rx) = crate::hub_api::tests::test_hub().await;
+        let repo_str = dir.path().join("repo").to_str().unwrap().to_owned();
+        insert_manager_session(&hub, &repo_str);
+
+        // Warm static grants and verify deterministic zero-rebuild cost across MCP + API paths.
+        let expected_hub_api = checked_host_grant("hub").unwrap().api_tools();
+        let expected_mgr_api = checked_host_grant("manager").unwrap().api_tools();
+        let warmed_builds = static_declaration_build_count();
+
+        let expected_inline_hub: Vec<Value> = checked_host_grant("hub")
+            .unwrap()
+            .tools()
+            .iter()
+            .map(|v| {
+                json!({"type":"function","function":{
+                    "name":v["name"],"description":v["description"],"parameters":v["inputSchema"]}})
+            })
+            .collect();
+        assert_eq!(expected_hub_api, expected_inline_hub.as_slice());
+
+        // Valid Hub turn via drain -> process -> api_turn receives exact HUB + CENTRAL api_tools.
+        let hub_provider = Arc::new(RecordingApiProvider::default());
+        hub.set_test_provider(hub_provider.clone());
+        hub.store
+            .hub_enqueue("hub", "api-hub-ok", "hello hub")
+            .unwrap();
+        assert!(hub.drain("hub", &Stop::default()).await);
+        let hub_reqs = hub_provider.recorded();
+        assert_eq!(hub_reqs.len(), 1);
+        assert_eq!(hub_reqs[0].tools.as_slice(), expected_hub_api);
+
+        // Valid Manager turn receives ONLY HUB_TOOLS and refuses any central tool call emitted by provider.
+        let central_calls = CENTRAL_TOOLS
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| polyclave_hub::provider::ToolCall {
+                id: format!("mgr_central_{idx}"),
+                kind: "function".into(),
+                function: polyclave_hub::provider::FunctionCall {
+                    name: (*name).to_owned(),
+                    arguments: json!({"title":"blocked","prompt":"blocked","node_id":"n1","action":"worker_run","run_id":"r1","id":"m1","prior":"m0"}).to_string(),
+                },
+            })
+            .collect();
+        let mgr_provider = Arc::new(RecordingApiProvider::with_replies(vec![
+            HubReply {
+                calls: central_calls,
+                ..Default::default()
+            },
+            HubReply {
+                text: "mgr-done".into(),
+                ..Default::default()
+            },
+        ]));
+        hub.set_test_provider(mgr_provider.clone());
+        hub.store
+            .hub_enqueue("mgr", "api-mgr-ok", "hello manager")
+            .unwrap();
+        assert!(hub.drain("mgr", &Stop::default()).await);
+        let mgr_reqs = mgr_provider.recorded();
+        assert_eq!(mgr_reqs.len(), 2);
+        assert_eq!(mgr_reqs[0].tools.as_slice(), expected_mgr_api);
+        let mgr_tool_names: BTreeSet<&str> = mgr_reqs[0]
+            .tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        for central in CENTRAL_TOOLS {
+            assert!(
+                !mgr_tool_names.contains(central),
+                "manager HubRequest must exclude central tool {central}"
+            );
+        }
+        let tool_msgs: Vec<_> = mgr_reqs[1]
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .collect();
+        assert_eq!(tool_msgs.len(), CENTRAL_TOOLS.len());
+        for msg in tool_msgs {
+            assert_eq!(
+                serde_json::from_str::<Value>(&msg.content).unwrap(),
+                json!({"error":"tool request refused"})
+            );
+        }
+        let (ticket_count, run_count, memory_count): (i64, i64, i64) = hub
+            .store
+            .read(|db| {
+                Ok((
+                    db.query_row("SELECT COUNT(*) FROM tickets", [], |r| r.get(0))?,
+                    db.query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))?,
+                    db.query_row("SELECT COUNT(*) FROM memory_items", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((ticket_count, run_count, memory_count), (0, 0, 0));
+
+        // Negative case: invalid roles passed directly to api_turn produce ZERO provider calls and ZERO events.
+        let neg_provider = Arc::new(RecordingApiProvider::default());
+        for bad_role in [
+            "", "worker", "reviewer", "admin", "HUB", "Manager", "hub ", " manager", "hub\n",
+            "other",
+        ] {
+            hub.store
+                .hub_enqueue("hub", &format!("api-bad-{bad_role}"), "should fail")
+                .unwrap();
+            let claim = hub
+                .store
+                .hub_claim("hub", "fixture-host", &hub.boot)
+                .unwrap()
+                .unwrap();
+            let tid = claim.id;
+            let (ev_tx, _ev_rx) = broadcast::channel(8);
+            let err = hub
+                .api_turn(
+                    neg_provider.as_ref(),
+                    false,
+                    claim,
+                    bad_role,
+                    vec![ChatMessage::text(Role::User, "should fail")],
+                    None,
+                    &Stop::default(),
+                    ev_tx,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Policy),
+                "api_turn must refuse invalid role {bad_role:?}: {err:?}"
+            );
+            let events: i64 = hub
+                .store
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT COUNT(*) FROM hub_api_turn_events WHERE turn_id=?1",
+                        [tid],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(events, 0);
+            hub.store.hub_end_without_reply(tid, "exit").unwrap();
+        }
+        assert_eq!(
+            neg_provider.call_count(),
+            0,
+            "invalid role must trigger zero provider calls"
+        );
+
+        // Negative case: corrupt catalog fails closed in drain -> process -> api_turn with zero provider calls and clean turn teardown.
+        hub.set_test_provider(neg_provider.clone());
+        for (session, role) in [("hub", HostRole::Hub), ("mgr", HostRole::Manager)] {
+            for (label, bad_catalog) in corrupt_catalog_variants(role) {
+                hub.set_host_catalog_override_for_tests(Some(bad_catalog));
+                let msg = hub
+                    .store
+                    .hub_enqueue(
+                        session,
+                        &format!("corrupt-{session}-{label}"),
+                        "must not send",
+                    )
+                    .unwrap();
+                assert!(hub.drain(session, &Stop::default()).await);
+                assert_eq!(
+                    neg_provider.call_count(),
+                    0,
+                    "{session} corrupt catalog {label} must make zero provider calls"
+                );
+                let (turn_id, status, end_reason, phase, mcp_revoked, events, err_text): (
+                    i64,
+                    String,
+                    Option<String>,
+                    String,
+                    i64,
+                    i64,
+                    String,
+                ) = hub
+                    .store
+                    .read(move |db| {
+                        let (tid, status, end_reason, phase, mcp_revoked) = db.query_row(
+                            "SELECT id, status, end_reason, phase, mcp_revoked FROM turns WHERE id=(SELECT turn_id FROM messages WHERE id=?1)",
+                            [msg.id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                        )?;
+                        let events = db.query_row(
+                            "SELECT COUNT(*) FROM hub_api_turn_events WHERE turn_id=?1",
+                            [tid],
+                            |r| r.get(0),
+                        )?;
+                        let err_text = db.query_row(
+                            "SELECT text FROM messages WHERE turn_id=?1 AND json_extract(metadata_json,'$.kind')='hub_error'",
+                            [tid],
+                            |r| r.get(0),
+                        )?;
+                        Ok((tid, status, end_reason, phase, mcp_revoked, events, err_text))
+                    })
+                    .unwrap();
+                assert_eq!(status, "failed");
+                assert_eq!(end_reason.as_deref(), Some("exit"));
+                assert_eq!(phase, "prepared");
+                assert_eq!(mcp_revoked, 1);
+                assert_eq!(events, 0);
+                assert!(!err_text.contains("shell_exec"));
+                assert!(!err_text.contains("other-service"));
+                let queued: i64 = hub
+                    .store
+                    .read(move |db| {
+                        Ok(db.query_row(
+                            "SELECT queued FROM messages WHERE id=?1",
+                            [msg.id],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                assert_eq!(queued, 0);
+                assert!(hub.store.last_hub_mcp_activity(turn_id).is_none());
+            }
+        }
+
+        // Direct api_turn with corrupt catalog also returns Err(Error::Policy) with zero provider calls.
+        let (_, bad_catalog) = corrupt_catalog_variants(HostRole::Hub)
+            .into_iter()
+            .next()
+            .unwrap();
+        hub.set_host_catalog_override_for_tests(Some(bad_catalog));
+        hub.store
+            .hub_enqueue("hub", "direct-api-corrupt", "blocked")
+            .unwrap();
+        let claim = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        let tid = claim.id;
+        let (ev_tx, _ev_rx) = broadcast::channel(8);
+        assert!(matches!(
+            hub.api_turn(
+                neg_provider.as_ref(),
+                false,
+                claim,
+                "hub",
+                vec![ChatMessage::text(Role::User, "blocked")],
+                None,
+                &Stop::default(),
+                ev_tx,
+            )
+            .await,
+            Err(Error::Policy)
+        ));
+        assert_eq!(neg_provider.call_count(), 0);
+        hub.store.hub_end_without_reply(tid, "exit").unwrap();
+
+        // Corrupt catalog fails with Error::Policy BEFORE credential/profile resolution when no test provider is set.
+        *hub.lifecycle.api_provider.lock().unwrap() = None;
+        hub.store
+            .hub_enqueue("hub", "no-cred-lookup-corrupt", "blocked")
+            .unwrap();
+        let claim = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        let tid = claim.id;
+        let (ev_tx, _ev_rx) = broadcast::channel(8);
+        let err = hub
+            .process(claim, &Stop::default(), ev_tx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Policy),
+            "grant check must precede ApiHubProvider::from_registered credential/profile resolution: {err:?}"
+        );
+        hub.store.hub_end_without_reply(tid, "exit").unwrap();
+
+        // Contrast: with a valid catalog, the same unconfigured API profile reaches Profile/Credential resolution instead of Policy.
+        hub.set_host_catalog_override_for_tests(None);
+        hub.store
+            .hub_enqueue("hub", "no-cred-lookup-valid", "reaches provider")
+            .unwrap();
+        let claim = hub
+            .store
+            .hub_claim("hub", "fixture-host", &hub.boot)
+            .unwrap()
+            .unwrap();
+        let tid = claim.id;
+        let (ev_tx, _ev_rx) = broadcast::channel(8);
+        let err = hub
+            .process(claim, &Stop::default(), ev_tx)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Profile | Error::Credential),
+            "valid grant must proceed to ApiHubProvider::from_registered: {err:?}"
+        );
+        hub.store
+            .hub_end_without_reply(tid, "never_started")
+            .unwrap();
+
+        // Deterministic cost check: zero static declaration rebuilds across all HTTP MCP + API turns.
+        let app = Router::new()
+            .route("/mcp", post(http::mcp))
+            .with_state(hub.clone());
+        let hub_mcp_turn = authorize_mcp_turn(&hub, "hub", "cost-mcp-hub");
+        let mgr_mcp_turn = authorize_mcp_turn(&hub, "mgr", "cost-mcp-mgr");
+        for _ in 0..4 {
+            let (s1, _) = post_mcp(
+                &app,
+                Some(hub_mcp_turn.turn_credential()),
+                None,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            )
+            .await;
+            let (s2, _) = post_mcp(
+                &app,
+                Some(mgr_mcp_turn.turn_credential()),
+                None,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            )
+            .await;
+            assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+        }
+        assert_eq!(
+            static_declaration_build_count(),
+            warmed_builds,
+            "MCP tools/list and API turns must not rebuild static JSON tool declarations"
         );
 
         hub.close().await;

@@ -70,6 +70,7 @@ mod project_cleanup;
 mod squash;
 mod tools;
 pub use http::{mesh_router, router};
+#[cfg(test)]
 use tools::tool_list;
 #[cfg(test)]
 mod gate_and_vendor_tests;
@@ -153,6 +154,8 @@ struct Lifecycle {
     >,
     #[cfg(test)]
     api_provider: Mutex<Option<Arc<dyn HubModelProvider>>>,
+    #[cfg(test)]
+    host_catalog_override: Mutex<Option<Vec<Value>>>,
     server: tokio::sync::Mutex<Option<JoinHandle<std::io::Result<()>>>>,
     observer: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
     notifier: tokio::sync::Mutex<Option<(watch::Sender<bool>, JoinHandle<()>)>>,
@@ -2166,6 +2169,23 @@ impl Hub {
     #[cfg(test)]
     pub(crate) fn set_default_reviewers(&self, reviewers: Vec<ReviewerSpec>) {
         *self.stage2.default_reviewers.lock().unwrap() = Some(reviewers);
+    }
+    fn checked_host_grant(&self, raw_role: &str) -> HubResult<host_grants::ResolvedHostGrant> {
+        #[cfg(test)]
+        if let Some(catalog) = self
+            .lifecycle
+            .host_catalog_override
+            .lock()
+            .unwrap()
+            .as_deref()
+        {
+            return host_grants::checked_host_grant_with_catalog(raw_role, catalog);
+        }
+        host_grants::checked_host_grant(raw_role).map(host_grants::ResolvedHostGrant::Static)
+    }
+    #[cfg(test)]
+    fn set_host_catalog_override_for_tests(&self, catalog: Option<Vec<Value>>) {
+        *self.lifecycle.host_catalog_override.lock().unwrap() = catalog;
     }
     #[cfg(test)]
     pub(crate) fn set_test_provider(&self, provider: Arc<dyn HubModelProvider>) {
@@ -4949,8 +4969,10 @@ impl Hub {
         events: broadcast::Sender<ProviderEvent>,
     ) -> HubResult<()> {
         let store = self.store.clone();
+        let hub = self.clone();
         let (claim, role, kind, memory, hub_preset) = blocking(move || {
             let (role, _, kind) = store.hub_scope(&claim.session).map_err(|_| Error::Store)?;
+            let grant = hub.checked_host_grant(&role)?;
             let memory = store
                 .find_memory(MemoryFilter {
                     repo: Some(&claim.repo),
@@ -4958,7 +4980,7 @@ impl Hub {
                     ..Default::default()
                 })
                 .map_err(|_| Error::Store)?;
-            let hub_preset = if role == "hub" {
+            let hub_preset = if matches!(grant.role(), host_grants::HostRole::Hub) {
                 store
                     .get_role_presets()
                     .map_err(|_| Error::Store)?
@@ -4967,7 +4989,7 @@ impl Hub {
             } else {
                 None
             };
-            Ok((claim, role, kind, memory, hub_preset))
+            Ok((claim, grant.role(), kind, memory, hub_preset))
         })
         .await?;
         if matches!(
@@ -5008,7 +5030,7 @@ impl Hub {
                     scratch,
                     tmp: hub.state.join("tmp"),
                     mcp_url: hub.mcp,
-                    manager: role == "manager",
+                    manager: matches!(role, host_grants::HostRole::Manager),
                     stop: flag,
                 };
                 CliHubProvider::new(hub.store, Arc::new(transport))
@@ -5091,7 +5113,7 @@ impl Hub {
             provider.as_dyn(),
             deepseek,
             claim,
-            &role,
+            role.as_str(),
             messages,
             hub_effort,
             stop,
@@ -5112,13 +5134,9 @@ impl Hub {
         stop: &Stop,
         events: broadcast::Sender<ProviderEvent>,
     ) -> HubResult<()> {
-        let tools: Vec<_> = tool_list(role == "hub")
-            .into_iter()
-            .map(|v| {
-                json!({"type":"function","function":{
-            "name":v["name"],"description":v["description"],"parameters":v["inputSchema"]}})
-            })
-            .collect();
+        let grant = self.checked_host_grant(role)?;
+        let tools = grant.api_tools_cloned();
+        let checked_role = grant.role().as_str();
         let replay_start = messages.len();
         let mut tool_log = vec![];
         for _ in 0..8 {
@@ -5183,7 +5201,7 @@ impl Hub {
                 let result = match serde_json::from_str::<Value>(&tool.function.arguments) {
                     Ok(args) if args.is_object() => self
                         .execute_tool(
-                            ToolScope::new(claim.id, &claim.session, role, &claim.repo),
+                            ToolScope::new(claim.id, &claim.session, checked_role, &claim.repo),
                             name.clone(),
                             args,
                             stop.clone(),

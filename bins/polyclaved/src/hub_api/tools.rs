@@ -1,4 +1,6 @@
-use super::host_grants::{checked_host_grant, checked_tool_list, HostRole};
+#[cfg(test)]
+use super::host_grants::checked_tool_list;
+use super::host_grants::HostRole;
 use super::*;
 use polyclave_hub::{
     council::{start_council as run_start_council, CouncilOptions},
@@ -54,7 +56,7 @@ impl Hub {
         mut args: Value,
     ) -> HubResult<Value> {
         self.lifecycle.shutdown.check()?;
-        let grant = checked_host_grant(&caller.role)?;
+        let grant = self.checked_host_grant(&caller.role)?;
         if !grant.allows_tool(name) {
             return Err(Error::Policy);
         }
@@ -487,7 +489,7 @@ impl Hub {
     pub(super) fn tool(&self, caller: &ToolScope, name: &str, mut args: Value) -> HubResult<Value> {
         let session = caller.session.as_str();
         let repo = caller.repo.as_str();
-        let grant = checked_host_grant(&caller.role)?;
+        let grant = self.checked_host_grant(&caller.role)?;
         if !grant.allows_tool(name) {
             return Err(Error::Policy);
         }
@@ -868,6 +870,7 @@ fn propose_memory(store: &Store, caller: &ToolScope, proposal: Proposal) -> HubR
     }).map_err(|_|Error::Policy)
 }
 
+#[cfg(test)]
 pub(super) fn tool_list(hub: bool) -> Vec<Value> {
     checked_tool_list(hub)
 }

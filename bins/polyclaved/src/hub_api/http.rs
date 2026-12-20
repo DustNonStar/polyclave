@@ -160,6 +160,20 @@ pub(super) async fn mcp(
     else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    handle_mcp_scoped(&hub, turn, &session, &role, &repo, input).await
+}
+
+pub(super) async fn handle_mcp_scoped(
+    hub: &Hub,
+    turn: i64,
+    session: &str,
+    role: &str,
+    repo: &str,
+    input: Value,
+) -> Response {
+    let Ok(grant) = hub.checked_host_grant(role) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     hub.store.record_hub_mcp_activity(turn);
     let id = input.get("id").cloned().unwrap_or(Value::Null);
     if input.get("id").is_none() {
@@ -169,13 +183,13 @@ pub(super) async fn mcp(
         Some("initialize") => {
             json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"polyclave-hub","version":"0.1.0"}})
         }
-        Some("tools/list") => json!({"tools":tool_list(role=="hub")}),
+        Some("tools/list") => json!({"tools": grant.tools_cloned()}),
         Some("tools/call") => {
             let Some(name) = input["params"]["name"].as_str().map(str::to_owned) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
             let args = input["params"]["arguments"].clone();
-            let scope = ToolScope::new(turn, &session, &role, &repo);
+            let scope = ToolScope::new(turn, session, grant.role().as_str(), repo);
             match hub.call_tool(&scope, &name, args).await {
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"isError":false})
