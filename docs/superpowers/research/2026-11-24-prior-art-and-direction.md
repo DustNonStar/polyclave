@@ -1,6 +1,7 @@
 # 多厂商 agent 控制台：现有项目调研与方向总结
 
 - 日期：2026-11-24
+- 调研补充 · 2026-12-19 20:05（UTC−05:00） · 增补 NVIDIA AutoFA 参考，详见[设计 28](../specs/v5/28-review-sampling.md)。
 - 状态：调研结论。**方向已定（2026-11-24）：结合方案**，即 T3 Code + 总主会话 + 我们自己的宿主服务和 workflow，见当时的 T3 结合方案（未公开）。之后方向又改为自建宿主，见 `docs/superpowers/specs/2026-11-25-agent-console-design-v4.md`。
 - 相关文档：当时的控制台总体设计、dev 流程与安全门禁（v5.3）及其计划均为早期设计（未公开）。
 
@@ -28,6 +29,7 @@
 | [metaswarm](https://github.com/dsifry/metaswarm) | "会自我改进"的多 agent 编排；JSONL 知识库；写代码的总由另一个模型 review | Shell / MIT | 借鉴它的知识库和评审门 |
 | [karpathy/llm-council](https://github.com/karpathy/llm-council) | 多个模型各自作答、匿名互评、主席模型汇总 | Python | 印证了"隐去来源"的方案讨论设计 |
 | [Harness²](https://github.com/google-research/harness2) | 离线优化 harness 的研究框架 | Python / Apache-2.0 | 借鉴它的经验库格式（cue / lesson / evidence） |
+| [NVIDIA AutoFA](https://github.com/NVIDIA/AutoFA) | 从已完成的执行记录中分析失败与成本的研究预览 | Python，代码 Apache-2.0，文档 CC BY 4.0 | [设计 28](../specs/v5/28-review-sampling.md) 借鉴预检、归因、检测规则验证、证据清单和分组对照。仅参考方法，未运行或引入其代码。 |
 
 前三个深度对比（AionUi、zeroshot、vibe-kanban）读的是浅克隆的源码；T3 Code 读的是文档和 workflow skill；**都没有实际运行**。
 
