@@ -26,13 +26,52 @@ pub struct AttemptScope {
     pub base: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerMode {
+    Start,
+    Correction,
+    Retry,
+    WorkerChat,
+    Consult,
+}
+
+impl WorkerMode {
+    fn from_turn_mode(mode: polyclave_proto::TurnMode) -> Option<Self> {
+        match mode {
+            polyclave_proto::TurnMode::Start => Some(Self::Start),
+            polyclave_proto::TurnMode::Correction => Some(Self::Correction),
+            polyclave_proto::TurnMode::Retry => Some(Self::Retry),
+            polyclave_proto::TurnMode::WorkerChat => Some(Self::WorkerChat),
+            polyclave_proto::TurnMode::Consult => Some(Self::Consult),
+            polyclave_proto::TurnMode::Hub | polyclave_proto::TurnMode::Manager => None,
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        polyclave_store::decode_enum::<polyclave_proto::TurnMode>(raw)
+            .ok()
+            .and_then(Self::from_turn_mode)
+    }
+
+    fn is_consult(self) -> bool {
+        matches!(self, Self::Consult)
+    }
+
+    fn allows_staging(self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::Correction | Self::Retry | Self::WorkerChat
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActiveTurn {
     id: i64,
-    mode: String,
+    mode: WorkerMode,
     can_stage: bool,
     review_only: bool,
-    attempt: Option<AttemptScope>,
+    attempt: AttemptScope,
 }
 
 /// A trusted host implementation checks its own Git mirror; the Worker cannot choose it.
@@ -133,11 +172,11 @@ impl Mcp {
             }
             "ping" => json!({}),
             "tools/list" => {
-                json!({"tools":definitions(turn.mode == "consult", turn.can_stage, turn.review_only)})
+                json!({"tools":definitions(turn.mode.is_consult(), turn.can_stage, turn.review_only)})
             }
             "tools/call" => {
                 let name = request["params"]["name"].as_str().unwrap_or_default();
-                if !definitions(turn.mode == "consult", turn.can_stage, turn.review_only)
+                if !definitions(turn.mode.is_consult(), turn.can_stage, turn.review_only)
                     .iter()
                     .any(|t| t["name"] == name)
                 {
@@ -168,9 +207,7 @@ impl Mcp {
         token: &str,
         turn: ActiveTurn,
     ) -> std::result::Result<Value, CallError> {
-        let Some(attempt) = turn.attempt.as_ref() else {
-            return Ok(tool_text("Rejected: this session has no active task", true));
-        };
+        let attempt = &turn.attempt;
         match name {
             "commit_and_stage" => {
                 let args: StageCommit = decode(args)?;
@@ -511,31 +548,81 @@ pub fn memory_tool_result(
 }
 
 fn active(db: &Connection, token: &str, host: &str) -> Result<Option<ActiveTurn>> {
-    Ok(db.query_row(
-        "SELECT t.id,t.mode,a.id,r.id,r.repo_cwd,a.branch,r.mirror_remote,r.base_sha,a.attempt_no,r.vendor,COALESCE(r.review_only,0)
-         FROM turns t LEFT JOIN runs r ON r.id=t.run_id LEFT JOIN attempts a ON a.id=t.attempt_id AND a.run_id=r.id
-         WHERE t.mcp_token=?1 AND t.host_instance_id=?2 AND t.status='running' AND t.phase='authorized' AND t.mcp_revoked=0
-           AND (t.run_id IS NULL OR (a.attempt_no=r.current_attempt AND a.status NOT IN ('superseded','cancelled')
-                                    AND r.status NOT IN ('done','failed')))",
-        [token,host], |r| {
-            let mode: String = r.get(1)?;
-            let vendor: Option<String> = r.get(9)?;
-            let review_only: bool = r.get::<_, Option<bool>>(10)?.unwrap_or(false);
-            let can_stage = !review_only
-                && vendor
-                    .as_deref()
-                    .and_then(|v| polyclave_store::decode_enum::<polyclave_proto::Vendor>(v).ok())
-                    .is_some_and(|v| {
-                        crate::vendor_capabilities(v).uses_host_staging
-                            && matches!(mode.as_str(), "start" | "retry" | "correction" | "worker_chat")
-                    });
-            let attempt=match r.get::<_,Option<i64>>(2)? {
-                Some(id)=>Some(AttemptScope{id,run:r.get(3)?,repo:r.get(4)?,branch:r.get(5)?,mirror:r.get(6)?,base:r.get(7)?,number:r.get(8)?}),
-                None=>None,
-            };
-            Ok(ActiveTurn{id:r.get(0)?,mode,attempt,can_stage,review_only})
-        }
-    ).optional()?)
+    let row = db
+        .query_row(
+            "SELECT t.id,t.mode,a.id,r.id,r.repo_cwd,a.branch,r.mirror_remote,r.base_sha,a.attempt_no,r.vendor,COALESCE(r.review_only,0)
+             FROM turns t
+             JOIN runs r ON r.id=t.run_id
+             JOIN attempts a ON a.id=t.attempt_id AND a.run_id=r.id
+             JOIN sessions s ON s.id=t.session_id
+             WHERE t.mcp_token=?1 AND t.host_instance_id=?2 AND t.status='running' AND t.phase='authorized' AND t.mcp_revoked=0
+               AND t.mode IN ('start','correction','retry','worker_chat','consult')
+               AND (t.mode!='consult' OR t.parent_turn_id IS NOT NULL)
+               AND t.session_id=r.worker_session_id AND s.role='worker'
+               AND a.attempt_no=r.current_attempt AND a.status NOT IN ('superseded','cancelled')
+               AND r.status NOT IN ('done','failed')",
+            [token, host],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, u32>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        id,
+        mode_raw,
+        attempt_id,
+        run,
+        repo,
+        branch,
+        mirror,
+        base,
+        number,
+        vendor,
+        review_raw,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    let Some(mode) = WorkerMode::parse(&mode_raw) else {
+        return Ok(None);
+    };
+    let review_only = match review_raw {
+        0 => false,
+        1 => true,
+        _ => return Ok(None),
+    };
+    let can_stage = !review_only
+        && mode.allows_staging()
+        && polyclave_store::decode_enum::<polyclave_proto::Vendor>(&vendor)
+            .ok()
+            .is_some_and(|v| crate::vendor_capabilities(v).uses_host_staging);
+    Ok(Some(ActiveTurn {
+        id,
+        mode,
+        can_stage,
+        review_only,
+        attempt: AttemptScope {
+            id: attempt_id,
+            number,
+            run,
+            repo,
+            branch,
+            mirror,
+            base,
+        },
+    }))
 }
 
 fn receipt(db: &Connection, id: i64) -> Result<Option<Submit>> {

@@ -671,3 +671,342 @@ async fn r31_launch_material_is_scoped_and_rejected_before_worker_tool_writes() 
         })
         .unwrap();
 }
+
+fn effect_counts(store: &Store) -> (i64, i64, i64, i64) {
+    store
+        .read(|db| {
+            Ok((
+                db.query_row("SELECT count(*) FROM results", [], |r| r.get(0))?,
+                db.query_row("SELECT count(*) FROM events", [], |r| r.get(0))?,
+                db.query_row("SELECT count(*) FROM memory_items", [], |r| r.get(0))?,
+                db.query_row("SELECT count(*) FROM test_results", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap()
+}
+
+fn tool_names(body: &Value) -> Vec<&str> {
+    body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn worker_endpoint_rejects_wrong_role_missing_or_mismatched_scope_and_unknown_modes() {
+    let (_dir, store, app) = fixture(None);
+    store
+        .write(|db| {
+            db.execute_batch(
+                "
+                DELETE FROM turns WHERE id = 5;
+                DELETE FROM turns WHERE id IN (1, 2, 3, 4);
+                INSERT INTO sessions(id,name,role,repo_cwd,profile_id,provider_model,created_at)
+                    VALUES('m','Manager','manager','repo','p','test','now'),
+                          ('w2','Worker 2','worker','repo','p','test','now'),
+                          ('wh','Hub acting as worker','hub','repo2','p','test','now');
+                INSERT INTO runs(id,ticket_id,hub_session_id,worker_session_id,request_id,repo_cwd,vendor,instructions,
+                    mirror_remote,base_branch,base_sha,status,current_attempt,created_at,updated_at)
+                    VALUES('run2','t','s','w2','request2','repo','codex','test','host-mirror','main','base','running',1,'now','now'),
+                          ('run-bad-role','t','s','wh','request3','repo2','codex','test','host-mirror','main','base','running',1,'now','now');
+                INSERT INTO attempts(id,run_id,attempt_no,branch,worktree_path,status,created_at)
+                    VALUES(2,'run2',1,'agent/run2/a1','worktree2','running','now'),
+                          (3,'run',2,'agent/run/a2','worktree-a2','running','now'),
+                          (4,'run-bad-role',1,'agent/run-bad-role/a1','worktree-wh','running','now');
+                -- Valid parent turn row (completed) for consult cases.
+                INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                    VALUES(1,'w','run',1,'start','completed','authorized','host','boot','fixture-parent','now');
+                ",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let before = effect_counts(&store);
+    let cases = [
+        (
+            "live_hub_no_run",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'s',NULL,NULL,'hub','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "live_manager_no_run",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'m',NULL,NULL,'manager','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "live_hub_forged_with_run",
+            true,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'s','run',1,'hub','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "live_manager_forged_with_run",
+            true,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'m','run',1,'manager','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "consult_missing_run_and_attempt",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,parent_turn_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w',NULL,NULL,1,'consult','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "consult_missing_attempt",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,parent_turn_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w','run',NULL,1,'consult','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "consult_missing_parent",
+            true,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,parent_turn_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w','run',1,NULL,'consult','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "start_missing_run_and_attempt",
+            true,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w',NULL,NULL,'start','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "start_missing_attempt",
+            true,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w','run',NULL,'start','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "start_missing_run_with_attempt",
+            true,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w',NULL,1,'start','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "mismatched_run_and_attempt",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w2','run2',1,'start','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "non_current_attempt",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w','run',3,'start','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "wrong_session_for_run",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'s','run',1,'start','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "worker_session_wrong_role",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'wh','run-bad-role',4,'start','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "unknown_mode",
+            true,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'w','run',1,'unknown','running','authorized','host','boot','tok-case','now')",
+        ),
+        (
+            "revoked_valid_turn",
+            false,
+            "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,mcp_revoked,started_at) VALUES(10,'w','run',1,'start','running','authorized','host','boot','tok-case',1,'now')",
+        ),
+    ];
+
+    for (label, bypass_check, insert_sql) in cases {
+        store
+            .write(move |db| {
+                db.execute("DELETE FROM turns WHERE id=10", [])?;
+                if bypass_check {
+                    db.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+                }
+                let result = db.execute_batch(insert_sql);
+                if bypass_check {
+                    let _ = db.execute_batch("PRAGMA ignore_check_constraints = OFF;");
+                }
+                result?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (list_status, list_body) = rpc(app.clone(), "tok-case", "tools/list", json!({})).await;
+        assert_eq!(
+            list_status,
+            StatusCode::UNAUTHORIZED,
+            "{label} tools/list: {list_body}"
+        );
+        let (init_status, init_body) = rpc(
+            app.clone(),
+            "tok-case",
+            "initialize",
+            json!({"protocolVersion":"2025-06-18"}),
+        )
+        .await;
+        assert_eq!(
+            init_status,
+            StatusCode::UNAUTHORIZED,
+            "{label} initialize: {init_body}"
+        );
+        for (tool, args) in [
+            ("submit_result", submit("a")),
+            ("report_progress", json!({"text":"should not save"})),
+            ("report_blocked", json!({"reason":"should not save"})),
+            (
+                "memory_propose",
+                json!({"kind":"decision","title":"t","content":"should not save"}),
+            ),
+        ] {
+            let (call_status, call_body) = call(app.clone(), "tok-case", tool, args).await;
+            assert_eq!(
+                call_status,
+                StatusCode::UNAUTHORIZED,
+                "{label} tools/call {tool}: {call_body}"
+            );
+        }
+        let (ping_status, _) = rpc(app.clone(), "tok-case", "ping", json!({})).await;
+        assert_eq!(ping_status, StatusCode::UNAUTHORIZED, "{label} ping");
+        assert_eq!(effect_counts(&store), before, "{label} mutated ledger");
+    }
+    // Verify malformed JSON on a live wrong-role turn also returns 401.
+    store
+        .write(|db| {
+            db.execute("DELETE FROM turns WHERE id=10", [])?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at) VALUES(10,'s',NULL,NULL,'hub','running','authorized','host','boot','tok-case','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let bad_req = Request::post("/mcp")
+        .header("authorization", "Bearer tok-case")
+        .body(Body::from("{not json"))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(bad_req).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(effect_counts(&store), before);
+
+    // Malformed review_only value (outside 0/1) fails closed.
+    store
+        .write(|db| {
+            db.execute("DELETE FROM turns WHERE id=10", [])?;
+            db.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+            let result = db.execute_batch(
+                "UPDATE runs SET review_only=2 WHERE id='run';
+                 INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(10,'w','run',1,'start','running','authorized','host','boot','tok-bad-review','now');",
+            );
+            let _ = db.execute_batch("PRAGMA ignore_check_constraints = OFF;");
+            result?;
+            Ok(())
+        })
+        .unwrap();
+    let (status, _) = rpc(app, "tok-bad-review", "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(effect_counts(&store), before);
+}
+
+#[tokio::test]
+async fn worker_endpoint_preserves_valid_run_modes_and_status_checks() {
+    let (_dir, store, app) = fixture(None);
+    store
+        .write(|db| {
+            db.execute("DELETE FROM turns WHERE id=5", [])?;
+            db.execute("DELETE FROM turns WHERE id=1", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    for (idx, mode) in ["start", "correction", "retry", "worker_chat"]
+        .into_iter()
+        .enumerate()
+    {
+        let turn_id = 20 + idx as i64;
+        let token = format!("tok-ok-{mode}");
+        let tok_ref = token.clone();
+        store
+            .write(move |db| {
+                db.execute("UPDATE turns SET status='completed' WHERE status='running' AND run_id='run'", [])?;
+                db.execute(
+                    "INSERT INTO turns(id,session_id,run_id,attempt_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                     VALUES(?1,'w','run',1,?2,'running','authorized','host','boot',?3,'now')",
+                    rusqlite::params![turn_id, mode, tok_ref],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let (init_status, init_body) = rpc(
+            app.clone(),
+            &token,
+            "initialize",
+            json!({"protocolVersion":"2025-06-18"}),
+        )
+        .await;
+        assert_eq!(init_status, StatusCode::OK, "{mode}: {init_body}");
+        let (list_status, list_body) = rpc(app.clone(), &token, "tools/list", json!({})).await;
+        assert_eq!(list_status, StatusCode::OK, "{mode}: {list_body}");
+        let names = tool_names(&list_body);
+        assert!(names.contains(&"commit_and_stage"), "{mode}: {names:?}");
+        assert!(names.contains(&"submit_result"), "{mode}: {names:?}");
+        assert!(names.contains(&"consult"), "{mode}: {names:?}");
+        let (call_status, call_body) = call(
+            app.clone(),
+            &token,
+            "report_progress",
+            json!({"text":format!("ok {mode}")}),
+        )
+        .await;
+        assert_eq!(call_status, StatusCode::OK, "{mode}: {call_body}");
+        assert_eq!(call_body["result"]["isError"], false, "{mode}: {call_body}");
+    }
+
+    // Valid consult turn on an ordinary run retains read-only memory tools.
+    store
+        .write(|db| {
+            db.execute("UPDATE turns SET status='completed' WHERE status='running' AND run_id='run'", [])?;
+            db.execute(
+                "INSERT INTO turns(id,session_id,run_id,attempt_id,parent_turn_id,mode,status,phase,host_instance_id,boot_epoch,mcp_token,started_at)
+                 VALUES(30,'w','run',1,20,'consult','running','authorized','host','boot','tok-consult','now')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (init_status, _) = rpc(
+        app.clone(),
+        "tok-consult",
+        "initialize",
+        json!({"protocolVersion":"2025-06-18"}),
+    )
+    .await;
+    assert_eq!(init_status, StatusCode::OK);
+    let (list_status, list_body) = rpc(app.clone(), "tok-consult", "tools/list", json!({})).await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(tool_names(&list_body), ["memory_brief", "memory_search"]);
+    let (brief_status, brief_body) =
+        call(app.clone(), "tok-consult", "memory_brief", json!({})).await;
+    assert_eq!(brief_status, StatusCode::OK);
+    assert_eq!(brief_body["result"]["isError"], false);
+
+    // Existing empty nested review consult policy stays intact.
+    store
+        .write(|db| {
+            db.execute("UPDATE runs SET review_only=1 WHERE id='run'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (list_status, list_body) = rpc(app.clone(), "tok-consult", "tools/list", json!({})).await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(list_body["result"]["tools"], json!([]));
+    let (_, denied_brief) = call(app.clone(), "tok-consult", "memory_brief", json!({})).await;
+    assert_eq!(denied_brief["error"]["code"], -32601);
+
+    // Existing status exclusions for done/failed runs and superseded/cancelled attempts.
+    for (label, sql) in [
+        ("attempt_superseded", "UPDATE runs SET review_only=0 WHERE id='run'; UPDATE attempts SET status='superseded' WHERE id=1;"),
+        ("attempt_cancelled", "UPDATE attempts SET status='cancelled' WHERE id=1;"),
+        ("run_done", "UPDATE attempts SET status='running' WHERE id=1; UPDATE runs SET status='done' WHERE id='run';"),
+        ("run_failed", "UPDATE runs SET status='failed' WHERE id='run';"),
+    ] {
+        store.write(move |db| { db.execute_batch(sql)?; Ok(()) }).unwrap();
+        let (status, _) = rpc(app.clone(), "tok-consult", "tools/list", json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+    }
+}
